@@ -25,10 +25,8 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import _engine
@@ -176,20 +174,25 @@ def parser_ready() -> bool:
 
 
 class Repository:
-    """The repository's v1 files, each read and mapped at most once."""
+    """Files observed once; text, mapping and edit fingerprints share the bytes."""
 
     def __init__(self, root: str, files: list[str]) -> None:
         self.root = root
         self.files = files
         self._texts: dict[str, str | None] = {}
+        self._snapshots: dict[str, _engine.SourceSnapshot] = {}
         self._children: dict[str, list | None] = {}
         self.unreadable: list[tuple[str, str]] = []
 
     def text(self, rel: str) -> str | None:
+        """Decode and retain one immutable observation, including its raw hash."""
         if rel not in self._texts:
             try:
-                data = (Path(self.root) / rel).read_bytes()
-                self._texts[rel] = data.decode("utf-8")
+                path = Path(self.root) / rel
+                data = path.read_bytes()
+                snapshot = _engine.source_snapshot_from_bytes(data, os.path.realpath(path))
+                self._snapshots[rel] = snapshot
+                self._texts[rel] = snapshot.parse_text
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 self._texts[rel] = None
                 self.unreadable.append((rel, str(exc)))
@@ -200,7 +203,7 @@ class Repository:
         return text is not None and BEACON_MARKER in text
 
     def children(self, rel: str) -> list | None:
-        """The file's mapped nodes, or None when it cannot be read or mapped."""
+        """Map the retained observation, or None when it cannot be read or mapped."""
         if rel in self._children:
             return self._children[rel]
         nodes: list | None = None
@@ -210,12 +213,12 @@ class Repository:
             abs_path = str(Path(self.root) / rel)
             try:
                 if ext == ".py":
-                    nodes = _engine.parse_file_outline_core(abs_path)[0]
+                    nodes = _engine.parse_file_outline_core(abs_path, snapshot=self._snapshots[rel])[0]
                 elif ext in JS_TS_EXTENSIONS:
-                    nodes = _engine.parse_js_ts_outline_core(abs_path)[0]
+                    nodes = _engine.parse_js_ts_outline_core(abs_path, snapshot=self._snapshots[rel])[0]
                 else:
                     language = SPAN_PARSER_NAME_BY_EXT[ext]
-                    lines = text.splitlines()
+                    lines = list(self._snapshots[rel].physical_lines)
                     nodes = []
                     beacons = getattr(_engine, "parse_" + language + "_beacon_blocks")(lines)
                     getattr(_engine, "apply_" + language + "_beacons")(lines, nodes, beacons)
@@ -226,13 +229,13 @@ class Repository:
         return nodes
 
     def blocks(self, rel: str) -> list[dict]:
-        """The file's parsed beacon blocks, or [] when it cannot be read."""
+        """Parse retained physical rows, or [] when the file cannot be read."""
         text = self.text(rel)
         if text is None:
             return []
         ext = os.path.splitext(rel)[1].lower()
         parser = getattr(_engine, BLOCK_PARSER_BY_EXT[ext])
-        return parser(text.splitlines())
+        return parser(list(self._snapshots[rel].physical_lines))
 
 
 def report_unreadable(repo: Repository) -> None:
@@ -1101,96 +1104,80 @@ def _attached_block(
     return attached[0], extent, records
 
 
-def _atomic_replace(path: Path, data: bytes) -> None:
-    """One atomic replacement: temp file in the same directory, the
-    original's mode bits, then the rename."""
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    tmp_path = Path(tmp_name)
+def _atomic_replace(path: Path, data: bytes, *, expected_sha256: str, language: str) -> dict:
+    """Restore only our just-published bytes, through the shared publisher.
+
+    This observation must match our successful publication, and the publisher
+    checks it again immediately before replace. A newer save is never restored
+    over. The final check-to-replace instruction gap is not an OS compare/swap.
+    """
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        shutil.copymode(str(path), str(tmp_path))
-        os.replace(str(tmp_path), str(path))
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        snapshot = _engine.read_source_snapshot(path)
+        if snapshot.sha256 != expected_sha256:
+            return {"success": False, "error_kind": "source_changed_since_plan",
+                    "evidence": {"expected": expected_sha256, "actual": snapshot.sha256}}
+        start = snapshot.byte_offsets[0]
+        return _engine.commit_beacon_edit_plan(_engine.BeaconEditPlan(
+            snapshot, language, (_engine.BeaconEdit(start, len(snapshot.raw_bytes), data[start:], "document"),),
+            permitted_structural_effects=("whole_document",),
+        ))
+    except (FileNotFoundError, UnicodeDecodeError) as exc:
+        return {"success": False, "error_kind": "source_changed_since_plan",
+                "evidence": {"expected": expected_sha256, "actual": str(exc)}}
+    except OSError as exc:
+        return {"success": False, "error_kind": "disk_write_failed", "error": str(exc)}
 
 
-def _write_source_text(root: str, rel: str, new_text: str) -> bytes:
-    """Atomically replace the file with `new_text`; returns the original
-    bytes so a failed verification can restore them."""
-    path = Path(root) / rel
-    original_bytes = path.read_bytes()
-    _atomic_replace(path, new_text.encode("utf-8"))
-    return original_bytes
+# @beacon[
+#   id=code-map@_source_edit_plan,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Projects the existing selected block or insertion row into shared byte edits and target witnesses from the retained snapshot; no private splice or ownership proof.,
+# ]
+def _source_edit_plan(snapshot, language, start, stop, rows, block, expected):
+    """Project the existing selection into shared physical ownership and intent."""
+    if block is None:
+        owner = "insertion"
+        witnesses, slots = (), (snapshot.byte_offsets[start],)
+    else:
+        record = next((r for r in _engine._scan_edit_snapshot(snapshot, language)
+                       if r["marker"] == "open" and r["line"] == block.get("comment_line")), None)
+        owner = record["opener_range"][0] if record else "unowned"
+        witnesses, slots = (owner,), ()
+    intent = {"owner": owner, "operation": "absent" if expected is None else "present"}
+    if expected is not None:
+        bid, labels = expected
+        intent.update(complete=True, fields={"id": bid, "kind": "ast", "slice_labels": ",".join(labels)})
+    return _engine.BeaconEditPlan(snapshot, language,
+        (_engine.source_line_edit(snapshot, start, stop, rows, owner),), witnesses, (intent,),
+        insertion_slots=slots)
 
 
-# The characters str.splitlines() treats as line boundaries; a line's
-# content never contains one, so they are exactly the separator bytes.
-_BREAK_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
-
-
-def _line_starts(text: str) -> list[int]:
-    """The start offset of every str.splitlines() line, with one final
-    sentinel at len(text).  The engine's parser coordinates are
-    splitlines() coordinates, so a block's extent maps to original byte
-    boundaries through these starts -- and every byte outside the replaced
-    range is the original byte."""
-    starts: list[int] = []
-    position = 0
-    for part in text.splitlines(keepends=True):
-        starts.append(position)
-        position += len(part)
-    starts.append(position)
-    return starts
-
-
-def _detected_newline(text: str) -> str:
-    """The spec's newline style for NEW block lines: \\r\\n when the file's
-    first line ends so, else \\n.  It is never applied to existing lines."""
-    return "\r\n" if text.split("\n", 1)[0].endswith("\r") else "\n"
-
-
-def _block_text(block_lines: list[str], newline: str, final_newline: bool) -> str:
-    text = newline.join(block_lines)
-    if final_newline:
-        text += newline
-    return text
-
-
-def _replace_lines_new_text(
-    text: str, start_idx: int, end_idx: int, block_lines: list[str], newline: str
-) -> str:
-    """The file with lines start_idx..end_idx (inclusive) replaced by
-    block_lines; every byte outside that range is the original byte."""
-    starts = _line_starts(text)
-    begin = starts[start_idx]
-    finish = starts[end_idx + 1]
-    final_newline = finish > begin and text[finish - 1] in _BREAK_CHARS
-    return text[:begin] + _block_text(block_lines, newline, final_newline) + text[finish:]
-
-
-def _insert_lines_new_text(
-    text: str, insert_idx: int, block_lines: list[str], newline: str
-) -> str:
-    """The file with block_lines inserted above line insert_idx; each
-    inserted line ends with the detected newline, and every original byte
-    (separators included) stays exactly as it was."""
-    starts = _line_starts(text)
-    begin = starts[insert_idx]
-    return text[:begin] + _block_text(block_lines, newline, True) + text[begin:]
-
-
-def _delete_lines_new_text(text: str, start_idx: int, end_idx: int) -> str:
-    """The file with lines start_idx..end_idx (inclusive) deleted; every
-    remaining byte is the original byte."""
-    starts = _line_starts(text)
-    begin = starts[start_idx]
-    finish = starts[end_idx + 1]
-    return text[:begin] + text[finish:]
+# @beacon[
+#   id=code-map@_write_source_text,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Publishes a snapshot-owned edit through the shared proof and binary publisher; checks attachment afterward and restores only if the file still holds this invocation's own bytes; newer saves are reported and preserved.,
+# ]
+def _write_source_text(root: str, rel: str, plan, qualname: str, expected) -> bool:
+    """Publish the observed plan; retain the attachment check with guarded restore."""
+    result = _engine.commit_beacon_edit_plan(plan)
+    if not result["success"]:
+        print(f"error: cannot write {rel}: {result.get('error_kind')}: "
+              f"{result.get('error', '')}; {result.get('evidence', {})}", file=sys.stderr)
+        return False
+    if _verify_written_block(root, rel, qualname, expected):
+        return True
+    restored = _atomic_replace(Path(root) / rel, plan.snapshot.raw_bytes,
+                               expected_sha256=result["after_sha256"], language=plan.language)
+    if restored["success"]:
+        detail = "the original file was restored"
+    elif restored.get("error_kind") == "source_changed_since_plan":
+        detail = f"restore conflict: newer content left unchanged; {restored.get('evidence', {})}"
+    else:
+        detail = f"restore failed; current content left unchanged: {restored}"
+    print(f"error: the written change did not attach to {qualname} on the re-read; {detail}", file=sys.stderr)
+    return False
 
 
 def _verify_written_block(
@@ -1233,36 +1220,16 @@ def _comment_intent(args):
     return _engine.BeaconCommentIntent.preserve()
 
 
-def _ast_physical_row(text: str, physical_line: int) -> int:
-    """The first str.splitlines() row that belongs to the AST physical line
-    `physical_line` (1-based).  Python's ast coordinates count lines
-    separated by \\n only; the engine's line lists and block extents are
-    str.splitlines() rows, which are more numerous when a valid string
-    carries a form feed, U+2028 or one of the other boundary characters
-    above the coordinate.  Translating keeps an insertion on the physical
-    line the coordinate names, whatever sits above it."""
-    if physical_line <= 1:
-        return 0
-    seen = 0
-    for index, part in enumerate(text.splitlines(keepends=True)):
-        seen += part.count("\n")
-        if seen >= physical_line - 1:
-            return index + 1
-    rows = text.splitlines()
-    return max(len(rows) - 1, 0)
-
-
 def _python_insert_row(text: str, lines: list[str], node: dict) -> int | None:
-    """The str.splitlines() row a new Python block is inserted above: the
-    symbol's first decorator when it has one, else its definition line.
-    The definition's AST physical line is translated to its first row; the
-    decorators come from the engine's own decorator-range authority run on
-    the same rows (its per-definition index is keyed by row there, so it is
-    exact even when earlier strings carry boundary characters)."""
+    """Insert above the first decorator or definition on shared physical rows.
+
+    The outline and decorator authority already use these same coordinates;
+    Unicode separators inside strings never create extra edit rows.
+    """
     def_line = node.get("orig_lineno_start_unused")
     if not isinstance(def_line, int) or def_line < 1:
         return None
-    def_row = _ast_physical_row(text, def_line)
+    def_row = def_line - 1
     if def_row >= len(lines):
         return None
     ranges = _engine._python_decorator_ranges_by_definition(lines).get(def_row, [])
@@ -1272,6 +1239,7 @@ def _python_insert_row(text: str, lines: list[str], node: dict) -> int | None:
 
 
 def cmd_tag(args) -> int:
+    """Add labels with existing selection; verify and publish one snapshot plan."""
     problem = _label_grammar_problem(args.labels)
     if problem:
         print(
@@ -1301,7 +1269,8 @@ def cmd_tag(args) -> int:
     if text is None:
         print(f"error: cannot read {rel}", file=sys.stderr)
         return 1
-    lines = text.splitlines()
+    snapshot = repo._snapshots[rel]
+    lines = list(snapshot.physical_lines)
     state = _attached_block(repo, rel, language, lines, node, qualname)
     if isinstance(state, int):
         return state
@@ -1340,10 +1309,8 @@ def cmd_tag(args) -> int:
         if lines[extent[0] : extent[1] + 1] == indented:
             print(f"unchanged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
             return 0
-        new_text = _replace_lines_new_text(
-            text, extent[0], extent[1], indented, _detected_newline(text)
-        )
         expected = (bid, new_labels)
+        plan = _source_edit_plan(snapshot, language, extent[0], extent[1] + 1, indented, block, expected)
     else:
         new_labels = list(args.labels)
         taken = {str(b.get("id") or "") for b in repo.blocks(rel)}
@@ -1374,22 +1341,16 @@ def cmd_tag(args) -> int:
                 return 1
             insert_idx = start_line - 1
         indented = _engine._indent_beacon_block(rebuilt, lines, insert_idx)
-        new_text = _insert_lines_new_text(text, insert_idx, indented, _detected_newline(text))
         expected = (bid, new_labels)
-    original_bytes = _write_source_text(root, rel, new_text)
-    if not _verify_written_block(root, rel, qualname, expected):
-        _atomic_replace(Path(root) / rel, original_bytes)
-        print(
-            f"error: the written block did not attach to {qualname} on the "
-            "re-read; the original file was restored",
-            file=sys.stderr,
-        )
+        plan = _source_edit_plan(snapshot, language, insert_idx, insert_idx, indented, None, expected)
+    if not _write_source_text(root, rel, plan, qualname, expected):
         return 1
     print(f"tagged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
     return 0
 
 
 def cmd_untag(args) -> int:
+    """Remove exact labels through the shared proof; restore only our own write."""
     problem = _label_grammar_problem(args.labels)
     if problem:
         print(
@@ -1410,7 +1371,8 @@ def cmd_untag(args) -> int:
     if text is None:
         print(f"error: cannot read {rel}", file=sys.stderr)
         return 1
-    lines = text.splitlines()
+    snapshot = repo._snapshots[rel]
+    lines = list(snapshot.physical_lines)
     state = _attached_block(repo, rel, language, lines, node, qualname)
     if isinstance(state, int):
         return state
@@ -1450,23 +1412,14 @@ def cmd_untag(args) -> int:
         if lines[extent[0] : extent[1] + 1] == indented:
             print(f"unchanged {rel} {qualname}: {', '.join(kept)} (block {bid})")
             return 0
-        new_text = _replace_lines_new_text(
-            text, extent[0], extent[1], indented, _detected_newline(text)
-        )
         expected = (bid, kept)
         message = f"untagged {rel} {qualname}: {', '.join(kept)} (block {bid})"
     else:
-        new_text = _delete_lines_new_text(text, extent[0], extent[1])
+        indented = []
         expected = None
         message = f"untagged {rel} {qualname}: removed block {bid}"
-    original_bytes = _write_source_text(root, rel, new_text)
-    if not _verify_written_block(root, rel, qualname, expected):
-        _atomic_replace(Path(root) / rel, original_bytes)
-        print(
-            f"error: the written change did not attach to {qualname} on the "
-            "re-read; the original file was restored",
-            file=sys.stderr,
-        )
+    plan = _source_edit_plan(snapshot, language, extent[0], extent[1] + 1, indented, block, expected)
+    if not _write_source_text(root, rel, plan, qualname, expected):
         return 1
     print(message)
     return 0

@@ -7,6 +7,9 @@ the same mapping a reader would use.
 """
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -710,14 +713,219 @@ def test_w2_exotic_separators_above_decorated_target_use_physical_rows(tmp_path:
     removed = run_kit(repo, "untag", "Holder.meth", "demo")
     assert removed.returncode == 0, removed.stderr
     assert read_bytes(repo, "pkg/exotic.py") == before
-    # the translation itself aims exactly at the opener row the WorkOrder
-    # names: one contiguous insertion before `    @decorator(`.
+    # The shared physical coordinates aim exactly at the decorator opener;
+    # Unicode characters inside the earlier string create no extra edit rows.
     text = before.decode("utf-8")
-    lines = text.splitlines()
+    lines = text.split("\n")
     physical = text.split("\n").index("    def meth(self):") + 1
     assert code_map._python_insert_row(text, lines, {"orig_lineno_start_unused": physical}) == (
         lines.index("    @decorator(")
     )
+
+
+def _u02_kit_source(language="python", ending="\n"):
+    prefix = "# " if language == "python" else "// "
+    rows = [prefix + value for value in ("@beacon[", "  id=old@target,", "  slice_labels=old,", "  kind=ast,", "  comment=Kept.,", "]")]
+    code = ["def target():", "    return 1", "", "def safe():", "    return 2"] if language == "python" else ["function target() { return 1; }", "", "function safe() { return 2; }"]
+    return (ending.join(rows) + ending).encode(), ending.join(code).encode()
+
+
+@pytest.mark.parametrize("language,suffix", [("python", ".py"), ("js_ts", ".ts")])
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+@pytest.mark.parametrize("operation", ["tag", "untag-label", "untag-last"])
+def test_u02_kit_byte_table(tmp_path, language, suffix, regime, operation):
+    """42131b6: private splitlines splices lose BOM or overshoot exotic rows;
+    CR-only replacement also invents LF. The new result uses physical bytes.
+    """
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'TEXT = "{controls}"' + ("\r\n" if regime == "mixed" else ending)).encode()
+    block, tail = _u02_kit_source(language, ending)
+    if operation == "untag-label":
+        block = block.replace(b"slice_labels=old,", b"slice_labels=old,extra,")
+    tail += ("" if regime == "no-eof" else ending * (4 if regime == "trailing" else 1)).encode()
+    bom = b"\xef\xbb\xbf" if regime == "bom" else b""
+    # BOM immediately before a first-row block is a separate delete witness.
+    if regime == "bom":
+        prefix = b""
+    raw = bom + prefix + block + tail
+    rel = "pkg/source" + suffix
+    repo = make_repo(tmp_path, {rel: raw.decode()})
+    path = repo / rel
+    os.chmod(path, 0o744)
+    args = ("tag", "target", "extra") if operation == "tag" else ("untag", "target", "extra" if operation == "untag-label" else "old")
+    result = run_kit(repo, *args)
+    assert result.returncode == 0, result.stderr
+    replacement = block.replace(b"slice_labels=old,", b"slice_labels=old,extra,") if operation == "tag" else block.replace(b"slice_labels=old,extra,", b"slice_labels=old,") if operation == "untag-label" else b""
+    assert path.read_bytes() == bom + prefix + replacement + tail
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+
+
+@pytest.mark.parametrize("language,suffix", [("python", ".py"), ("js_ts", ".ts")])
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+def test_u02_kit_create_byte_table(tmp_path, language, suffix, regime):
+    """42131b6: BOM create and exotic-prefix geometry fail attachment; CR uses LF."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'TEXT = "{controls}"' + ("\r\n" if regime == "mixed" else ending)).encode()
+    _, tail = _u02_kit_source(language, ending)
+    tail += ("" if regime == "no-eof" else ending * (4 if regime == "trailing" else 1)).encode()
+    raw = (b"\xef\xbb\xbf" if regime == "bom" else b"") + prefix + tail
+    rel = "a" + suffix
+    repo = make_repo(tmp_path, {rel: raw.decode()})
+    path = repo / rel
+    os.chmod(path, 0o744)
+    result = run_kit(repo, "tag", "target", "extra")
+    assert result.returncode == 0, result.stderr
+    _assert_insertion_byte_exact(path.read_bytes(), raw)
+    assert (ending + "def target" if language == "python" else ending + "function target").encode() in path.read_bytes()
+    removed = run_kit(repo, "untag", "target", "extra")
+    assert removed.returncode == 0, removed.stderr
+    assert path.read_bytes() == raw
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+
+
+@pytest.mark.parametrize("operation", ["tag", "untag"])
+def test_u02_kit_fingerprints_the_bytes_text_decoded(tmp_path, monkeypatch, capsys, operation):
+    """42131b6: the second original read silently accepts/overwrites a later save."""
+    import code_map as cm
+    block, tail = _u02_kit_source()
+    raw = block + tail + b"\n"
+    repo = make_repo(tmp_path, {"a.py": raw.decode()})
+    path = repo / "a.py"
+    external = raw + b"external_save = 3\r\n"
+    read = cm.Repository.text
+    state = {}
+    def observe_then_save(self, rel):
+        text = read(self, rel)
+        if rel == "a.py" and not state:
+            path.write_bytes(external)
+            state["mtime"] = path.stat().st_mtime_ns
+        return text
+    monkeypatch.chdir(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(cm.Repository, "text", observe_then_save)
+        assert cm.main([operation, "target", "extra" if operation == "tag" else "old"]) == 1
+    assert "source_changed_since_plan" in capsys.readouterr().err
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (external, state["mtime"])
+    assert cm.main(["tag", "safe", "fresh"]) == 0
+    assert path.read_bytes().endswith(b"    return 2\nexternal_save = 3\r\n")
+
+
+@pytest.mark.parametrize("operation", ["tag", "untag"])
+@pytest.mark.parametrize("when", ["own-bytes", "before-restore", "during-restore"])
+def test_u02_kit_postverify_restores_only_its_own_bytes(tmp_path, monkeypatch, capsys, operation, when):
+    """42131b6: forced verify failure unconditionally restores over newer bytes."""
+    import code_map as cm
+    block, tail = _u02_kit_source()
+    raw = block + tail + b"\n"
+    repo = make_repo(tmp_path, {"a.py": raw.decode()})
+    path = repo / "a.py"
+    state = {"copies": 0}
+    def save():
+        state["external"] = path.read_bytes() + b"external_save = 3\r\n"
+        path.write_bytes(state["external"])
+        state["mtime"] = path.stat().st_mtime_ns
+    def fail_verify(*args):
+        assert path.read_bytes() != raw
+        if when == "before-restore":
+            save()
+        return False
+    monkeypatch.chdir(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(cm, "_verify_written_block", fail_verify)
+        if when == "during-restore":
+            copymode = shutil.copymode
+            def copy_then_save(*args, **kwargs):
+                copymode(*args, **kwargs)
+                state["copies"] += 1
+                if state["copies"] == 2:
+                    save()
+            patch.setattr(shutil, "copymode", copy_then_save)
+        assert cm.main([operation, "target", "extra" if operation == "tag" else "old"]) == 1
+    error = capsys.readouterr().err
+    if when == "own-bytes":
+        assert path.read_bytes() == raw
+        assert "original file was restored" in error
+    else:
+        assert "restore conflict" in error
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (state["external"], state["mtime"])
+    assert not list(repo.glob(".beacon_atomic_*"))
+    assert cm.main(["tag", "safe", "fresh"]) == 0
+
+
+@pytest.mark.parametrize("operation", ["tag", "untag"])
+def test_u02_kit_proof_refuses_before_publication_and_safe_neighbour_works(tmp_path, monkeypatch, capsys, operation):
+    """42131b6: overshoot reaches IO and is restored only after the mtime changed."""
+    import code_map as cm
+    block, tail = _u02_kit_source()
+    raw = block + tail + b"\n"
+    repo = make_repo(tmp_path, {"a.py": raw.decode()})
+    path = repo / "a.py"
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    attached = cm._attached_block
+    def crossing(*args):
+        block, extent, records = attached(*args)
+        return block, (extent[0], extent[1] + 1), records
+    monkeypatch.chdir(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(cm, "_attached_block", crossing)
+        assert cm.main([operation, "target", "extra" if operation == "tag" else "old"]) == 1
+    assert "plan_mismatch" in capsys.readouterr().err
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert cm.main(["tag", "safe", "fresh"]) == 0
+    assert path.read_bytes().startswith(block + b"def target():\n    return 1\n\n")
+
+
+@pytest.mark.parametrize("operation", ["tag", "untag"])
+def test_u02_kit_binary_temp_is_fsynced_and_failure_is_local(tmp_path, monkeypatch, capsys, operation):
+    """42131b6: kit temp publication never fsyncs, so the injected fault is missed."""
+    import code_map as cm
+    block, tail = _u02_kit_source()
+    raw = block + tail + b"\n"
+    repo = make_repo(tmp_path, {"a.py": raw.decode()})
+    path = repo / "a.py"
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    fsynced = []
+    def fail_fsync(fd):
+        fsynced.append(fd)
+        raise PermissionError("injected fsync failure")
+    monkeypatch.chdir(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_fsync)
+        assert cm.main([operation, "target", "extra" if operation == "tag" else "old"]) == 1
+    assert fsynced and "disk_write_failed" in capsys.readouterr().err
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert not list(repo.glob(".beacon_atomic_*"))
+    calls = []
+    fsync, fdopen = os.fsync, os.fdopen
+    def record_fsync(fd):
+        calls.append("fsync")
+        return fsync(fd)
+    def windows_fdopen(fd, mode="r", *args, **kwargs):
+        calls.append(mode)
+        if "b" not in mode:
+            kwargs["newline"] = "\r\n"
+        return fdopen(fd, mode, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", record_fsync)
+        patch.setattr(os, "fdopen", windows_fdopen)
+        assert cm.main(["tag", "safe", "fresh"]) == 0
+    assert calls == ["wb", "fsync"]
+    assert b"\r" not in path.read_bytes()
+
+
+def test_u02_kit_damaged_neighbour_does_not_block_safe_tag(tmp_path, monkeypatch):
+    """A malformed opener is not a file-wide veto in the shared proof."""
+    import code_map as cm
+    raw = b"# @beacon[\n# id=broken,\n# kind=ast,\nvalue = 1\n\ndef safe():\n    return 2\n"
+    repo = make_repo(tmp_path, {"a.py": raw.decode()})
+    monkeypatch.chdir(repo)
+    assert cm.main(["tag", "safe", "fresh"]) == 0
+    after = (repo / "a.py").read_bytes()
+    assert after.startswith(raw[:raw.index(b"def safe")])
+    assert cm.main(["untag", "safe", "fresh"]) == 0
+    assert (repo / "a.py").read_bytes() == raw
 
 
 def test_w2_multiline_decorator_places_block_above_opener(tmp_path: Path):

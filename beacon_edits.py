@@ -22,7 +22,7 @@ from beacon_source import (
 
 # @beacon[
 #   id=beacon-edits@BeaconEdit,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=One half-open original-byte splice with a physical metadata owner or an explicitly authorized insertion/document intent; no text-coordinate conversion.,
 # ]
@@ -42,7 +42,7 @@ class BeaconEdit:
 
 # @beacon[
 #   id=beacon-edits@BeaconEditPlan,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=One snapshot/hash plus physical target witnesses and byte edits; keeps intended field states and permitted structural effects separate from selection and from filesystem IO.,
 # ]
@@ -73,7 +73,7 @@ class BeaconEditPlan:
 
 # @beacon[
 #   id=beacon-edits@EditOffsetMap,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Reusable original-to-candidate byte boundary mapping with explicit insertion affinity; replaced interiors have no surviving coordinate and untouched ranges map independently of line-number drift.,
 # ]
@@ -111,7 +111,7 @@ class EditOffsetMap:
 
 # @beacon[
 #   id=beacon-edits@source_line_edit,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Turns a selected physical-row interval into one original-byte splice using snapshot offsets and local newline precedence; keeps BOM outside the edit and preserves unterminated EOF without normalizing unrelated rows.,
 # ]
@@ -222,7 +222,7 @@ def _proof_failure(reason: str, expected, actual) -> dict:
 
 # @beacon[
 #   id=beacon-edits@verify_beacon_edit_plan,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=The one pure pre-commit proof: scanner-owned ranges or authorized slots; exact untouched bytes and offset-mapped neighbour identity/attachment and span coverage; intended target state; damaged-neighbour improvements reported without a diagnostic gate.,
 # ]
@@ -382,7 +382,7 @@ def verify_beacon_edit_plan(
 
 # @beacon[
 #   id=beacon-edits@commit_beacon_edit_plan,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Only source publication authority: pure proof then same-directory binary temp flush/fsync and mode copy; existing claimed-repair cancellation callback before the final existence/raw-hash comparison immediately followed by atomic replace; typed item-local failure and temp cleanup without retries or rollback.,
 # ]

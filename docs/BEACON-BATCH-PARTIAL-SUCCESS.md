@@ -27,7 +27,8 @@ not a claim that the in-progress mutation/coherence integration is complete.
 - Preflight noops still skip writing. JIT failures/noops and commit failures
   retain their established per-item behavior.
 - Successful items keep input order and are JIT-replanned against the current
-  file, including prior same-batch writes. CAS and per-write atomicity remain.
+  file, including prior same-batch writes. Final-hash checks and per-write
+  atomic replacement remain.
 
 The planner parses and fingerprints one immutable binary observation. The
 executor parses its precheck observation, verifies owned byte splices in memory,
@@ -79,7 +80,7 @@ planner rejection, disk-target collision), every other row becomes
 `not_run_due_to_batch_preflight_failure` with zero writes and no lease. The
 veto runs after Phase C and before lease acquisition; the failing item keeps
 its error row. A mid-batch commit failure is still reported per item — each
-write is individually CAS-atomic, and no batch rollback exists. The default
+  write uses a final hash check and atomic replacement, and no batch rollback exists. The default
 (false) keeps the per-item partial-success behavior this document describes.
 
 ## The one-line summary ([ap:LPC157] residue)

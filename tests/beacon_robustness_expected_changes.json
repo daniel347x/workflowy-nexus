@@ -3,6 +3,48 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_w2_exotic_separators_above_decorated_target_use_physical_rows",
+      "case": "U02/kit-private-insertion-coordinate-assertion",
+      "old_result": "private _python_insert_row takes Unicode splitlines rows and returns their synthetic row index",
+      "new_result": "private _python_insert_row takes shared physical rows and returns the actual decorator row; public insertion remains byte-identical",
+      "clause": "U02 §6.1/§6.5/§14: consume snapshot coordinates, retire the second text-coordinate splice authority."
+    },
+    {
+      "test": "test_u02_kit_byte_table; test_u02_kit_create_byte_table",
+      "case": "U02/kit-local-endings-BOM-and-exotic-row-geometry",
+      "old_result": "CR-only and mixed-ending replacement uses file-first LF; first-row block deletion drops BOM; exotic rows may misplace a JS create",
+      "new_result": "shared physical byte splice preserves BOM and outside bytes, uses replaced-region/insertion-neighbour ending and retains mode",
+      "clause": "U02 §6.1/§6.5: one portable byte-edit core for kit tag/untag."
+    },
+    {
+      "test": "test_u02_kit_fingerprints_the_bytes_text_decoded",
+      "case": "U02/kit-initial-observation-conflict",
+      "old_result": "a second pre-write original read accepts and overwrites a save made after repo.text",
+      "new_result": "source_changed_since_plan, exit 1; external bytes and mtime exact; next safe symbol can be tagged",
+      "clause": "U02 §6.5: fingerprint the bytes supplying repo.text, not a reread."
+    },
+    {
+      "test": "test_u02_kit_postverify_restores_only_its_own_bytes",
+      "case": "U02/kit-restore-conflict-before-and-during-restore",
+      "old_result": "failed attachment verification unconditionally restores over a newer save",
+      "new_result": "restore only while current hash equals own publication; newer content remains byte/mtime exact and exit 1 reports restore conflict",
+      "clause": "U02 §6.5/§14: no unguarded rollback; shared publisher owns the final hash and replacement."
+    },
+    {
+      "test": "test_u02_kit_proof_refuses_before_publication_and_safe_neighbour_works",
+      "case": "U02/kit-code-crossing-proof-before-IO",
+      "old_result": "inherited extent overshoot publishes source damage before the attachment check restores it and changes mtime",
+      "new_result": "plan_mismatch before source publication; raw bytes/mtime exact and the safe neighbour still works",
+      "clause": "U02 §6.2/§6.5: shared pre-commit ownership proof, not new target-selection policy."
+    },
+    {
+      "test": "test_u02_kit_binary_temp_is_fsynced_and_failure_is_local",
+      "case": "U02/kit-fsync-failure",
+      "old_result": "the kit never fsyncs its temporary source; injected fsync failure is not observed",
+      "new_result": "binary temp is fsynced; an IO failure exits 1 with disk_write_failed, source bytes/mtime exact, safe neighbour proceeds",
+      "clause": "U02 §6.3/§6.5: shared durable atomic publication and file-local evidence."
+    },
+    {
       "test": "test_mgp_eof_byte_table_changes_only_generation_tail",
       "case": "U02/phase-7.5-EOF-tail-only",
       "old_result": "EOF normalization reserializes all physical/Unicode lines and internal endings; text-mode truncation",

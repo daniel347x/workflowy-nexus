@@ -33,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCE_FILES = [
     "beacon_mutation_contract.py",
     "beacon_source.py",
+    "beacon_edits.py",
     "nexus_map_codebase.py",
     "src/workflowy_mcp/snippet_view.py",
     "src/workflowy_mcp/f8_slice_policy.py",
@@ -784,6 +785,7 @@ def module_import_bindings(texts: dict[str, str]) -> dict[str, list[tuple[str, s
 SOURCE_MODULE_BY_NAME = {
     "beacon_mutation_contract": "beacon_mutation_contract.py",
     "beacon_source": "beacon_source.py",
+    "beacon_edits": "beacon_edits.py",
     "nexus_map_codebase": "nexus_map_codebase.py",
     "workflowy_mcp.snippet_view": "src/workflowy_mcp/snippet_view.py",
     "workflowy_mcp.f8_slice_policy": "src/workflowy_mcp/f8_slice_policy.py",

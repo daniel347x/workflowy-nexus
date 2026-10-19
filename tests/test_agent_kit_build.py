@@ -35,6 +35,17 @@ from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
     repository_view_entry_display,
 )
 
+
+def test_byte_edit_core_comes_from_the_canonical_vendor_module():
+    """42131b6: the kit has no shared byte plan/proof/publisher module."""
+    assert "beacon_edits.py" in bak.SOURCE_FILES
+    assert bak.SOURCE_MODULE_BY_NAME["beacon_edits"] == "beacon_edits.py"
+    roots = bak.discover_roots(REPO_ROOT, [])
+    for name in ("BeaconEdit", "BeaconEditPlan", "EditOffsetMap", "source_line_edit",
+                 "verify_beacon_edit_plan", "commit_beacon_edit_plan"):
+        assert roots[name] == "beacon_edits.py"
+        assert callable(getattr(_engine, name))
+
 # ---------------------------------------------------------------------------
 # Fixture F1 (spec 14): five files, each exactly this text, LF, one final \n.
 # ---------------------------------------------------------------------------

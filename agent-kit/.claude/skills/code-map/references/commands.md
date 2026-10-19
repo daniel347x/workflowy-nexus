@@ -63,6 +63,17 @@ Removes the labels from the symbol's block. Only the labels named are removed, c
 
 - `--file PATH`: as for `read`.
 
+`tag` and `untag` verify the selected byte edit before publishing a binary,
+fsynced temporary file with an atomic replacement. The fingerprint comes from
+the bytes used to read and map the source. A failed proof, a changed source or
+an IO failure exits `1` with the reason and leaves that attempted edit unwritten;
+it does not prohibit editing another symbol or file. No lock or retry is added.
+If the attachment re-check fails, the original bytes are restored only while
+the file still holds this invocation's own write. A newer save is left alone
+and reported as a restore conflict. A save strictly between the final hash
+check and replacement is still an instruction-gap race, not a serialization
+guarantee.
+
 ## `check`
 
 Reports, and exits `1` if it finds any:

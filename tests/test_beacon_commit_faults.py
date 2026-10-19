@@ -264,6 +264,15 @@ OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
     ("src/workflowy_mcp/server.py", "_handle_bulk_materialize_markdown.prepare"): (1, "bulk Markdown materialization source writer outside U02 §14; BR-07"),
 }
 
+# The kit has NO source filesystem front: its source writes use the generated
+# publisher. These three pre-existing outputs are the catalog/slice artifacts,
+# not source mutation exceptions and not part of the nine server exceptions.
+KIT_MAP_ARTIFACT_WRITE_INVENTORY = {
+    ("agent-kit/.claude/skills/code-map/scripts/code_map.py", "write_catalog"): (1, "generated label catalog"),
+    ("agent-kit/.claude/skills/code-map/scripts/code_map.py", "_slice_write"): (1, "generated Markdown slice"),
+    ("agent-kit/.claude/skills/code-map/scripts/code_map.py", "cmd_init"): (1, "initial catalog from template"),
+}
+
 
 def _is_source_write_call(node):
     if not isinstance(node, ast.Call):
@@ -297,11 +306,14 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
     """42131b6: hygiene/alias/EOF/id still contain unclassified raw writes."""
     root = Path(__file__).resolve().parents[1]
     files = ("nexus_map_codebase.py", "beacon_edits.py", "markdown_roundtrip.py",
-             "src/workflowy_mcp/markdown_generate_pipeline.py", "src/workflowy_mcp/server.py")
+             "src/workflowy_mcp/markdown_generate_pipeline.py", "src/workflowy_mcp/server.py",
+             "agent-kit/.claude/skills/code-map/scripts/code_map.py")
+    # Generated _engine.py is intentionally excluded: test_agent_kit_build B1
+    # pins it byte-for-byte to the source closure (including beacon_edits.py).
     sources = {file: (root / file).read_text(encoding="utf-8") for file in files}
     assert not OWNED_PATH_WRITE_INVENTORY.keys() & OUT_OF_SCOPE_SERVER_WRITE_INVENTORY.keys()
     expected = {key: count for key, (count, reason) in {
-        **OWNED_PATH_WRITE_INVENTORY, **OUT_OF_SCOPE_SERVER_WRITE_INVENTORY,
+        **OWNED_PATH_WRITE_INVENTORY, **OUT_OF_SCOPE_SERVER_WRITE_INVENTORY, **KIT_MAP_ARTIFACT_WRITE_INVENTORY,
     }.items() if reason}
     assert _source_write_inventory(sources) == expected
 
@@ -320,6 +332,13 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
                 assert not any(_is_source_write_call(n) for n in calls), (file, function.name)
                 assert not any(ast.unparse(n.func).split(".")[-1] == "_write_markdown_lines_sanitized" for n in calls), (file, function.name)
     assert found == owned
+    kit = ast.parse(sources["agent-kit/.claude/skills/code-map/scripts/code_map.py"])
+    retired = {"_line_starts", "_detected_newline", "_block_text", "_replace_lines_new_text",
+               "_insert_lines_new_text", "_delete_lines_new_text", "_ast_physical_row"}
+    assert not retired & {n.name for n in kit.body if isinstance(n, ast.FunctionDef)}
+    for function in kit.body:
+        if isinstance(function, ast.FunctionDef) and function.name in {"_atomic_replace", "_write_source_text", "cmd_tag", "cmd_untag"}:
+            assert not any(_is_source_write_call(n) for n in ast.walk(function)), function.name
 
 
 @pytest.mark.parametrize("call", ["open(p, 'w')", "open(p, mode='wb')", "open(p, 'a')", "open(p, 'x')",

@@ -152,9 +152,15 @@ Remaining limits are separate from that structural contract:
   crossing unowned code is refused for that node with `plan_mismatch` evidence,
   not repaired by the commit guard. Ordinary Markdown label edits never run a
   whole-document C0 cleanup; that remains an explicit claimed repair.
-- Vue template/style tag deltas remain outside the existing script-only
-  writer capability (`operation_not_supported_for_target`). Their parser and
-  mapper views are section-local and template records are counted once.
+- Duplicate-AST hygiene, comment-alias canonicalization, the explicit C0
+  repair, generation EOF/id helpers and standalone kit tag/untag also use
+  the shared byte proof and binary publisher. Their existing selection/merge
+  policies are unchanged. Generation EOF normalization edits the tail only;
+  protected phase-6 whole-file publication is still deferred to U08/U09/J.
+- Plan-based Vue template/style tag deltas remain outside its script-only
+  capability (`operation_not_supported_for_target`); the no-plan helper keeps
+  its existing template/style updates and deletes. Parser and mapper views
+  are section-local and template records are counted once.
 - Ignore-file logging on stderr remains unchanged.
 - The public check still has its existing 22 code names. Richer structural
   findings and updated daemon `describe`/legacy finding messages are deferred
