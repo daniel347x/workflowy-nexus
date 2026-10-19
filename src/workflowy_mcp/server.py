@@ -12526,7 +12526,7 @@ def _prepare_bulk_candidate(operation: str, value: Any) -> Any:
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=One shared F12+2/F12+3 candidate loop under its caller complete grant; joins text preparation and semantic in-sync decisions off-loop even for skipped candidates while cache-name patches disk updates and progress/log callbacks retain their original loop order.,
+#   comment=One shared candidate loop under its caller complete grant; text decisions are joined off-loop and loop-side log then counter then progress callbacks retain their order; the daemon caller joins their owned artifact batch before another candidate or send.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -12536,6 +12536,8 @@ async def _bulk_apply_per_file_inner_loop(
     cancel_check: Callable[[], bool],
     log: Callable[[str], None],
     progress_tick: Callable[[], None],
+    *,
+    flush_artifacts: Callable[[], Any] | None = None,
 ) -> tuple[int, bool]:
     """Run the per-candidate inner loop for ONE file. Single-source-of-truth.
 
@@ -12582,6 +12584,9 @@ async def _bulk_apply_per_file_inner_loop(
         flush the running counter into the job JSON for live widget
         progress display. May be a no-op if the caller doesn't track
         progress at this granularity.
+    flush_artifacts() -> awaitable, optional
+        Joins only the daemon caller's queued owned artifact values. Arbitrary
+        legacy callbacks still run synchronously on the owning loop, unchanged.
 
     Side effects on ``summary`` (in place)
     --------------------------------------
@@ -12621,6 +12626,8 @@ async def _bulk_apply_per_file_inner_loop(
                 )
             except Exception as e:  # noqa: BLE001
                 log(f"WARNING: update_cached_node_name failed for {node_id}: {e}")
+                if flush_artifacts is not None:
+                    await flush_artifacts()
 
         # Bug #2 in-sync filter (Dan, 2026-05-01). Skips the slow
         # update_beacon_from_node path when the candidate's NAME #tags
@@ -12635,6 +12642,8 @@ async def _bulk_apply_per_file_inner_loop(
             continue
         if filter_error is not None:
             log(f"WARNING: in-sync filter raised for {node_id}: {filter_error}; running slow path.")
+            if flush_artifacts is not None:
+                await flush_artifacts()
 
         try:
             node_result = await client.update_beacon_from_node(
@@ -12678,6 +12687,9 @@ async def _bulk_apply_per_file_inner_loop(
             summary["errors"].append(msg)
             summary["nodes_skipped"] += 1
             log(f"ERROR: {msg}")
+
+        if flush_artifacts is not None:
+            await flush_artifacts()
 
     return file_successful_node_updates, False
 
@@ -12866,12 +12878,34 @@ def _collect_bulk_visible_apply_groups(
     )
 
 
+def _bulk_job_snapshot(job):
+    """Detach fixed-shape counters; owned diagnostic lists stay quiescent until joined."""
+    return {**job, "progress": dict(job.get("progress") or {}),
+            "result_summary": dict(job.get("result_summary") or {})}
+
+
+# @beacon[
+#   id=carto-runtime@bulk-job-artifact,
+#   slice_labels=ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
+#   kind=ast,
+#   comment=Serializes a sequential owned bulk log and atomic status batch off-loop from explicit paths and value snapshots; no client callback task context or registry enters the writer and no writer outlives the caller grant.,
+# ]
+def _write_bulk_job_artifacts(job_file, log_file, batch):
+    for operation, value in batch:
+        if operation == "status":
+            _write_carto_job_payload(job_file, value)
+        elif operation == "log":
+            _append_carto_job_log(log_file, value)
+        else:
+            raise ValueError(f"Unknown bulk artifact operation: {operation}")
+
+
 # @beacon[
 #   id=bulk-visible-apply@_run_carto_bulk_visible_apply_job,
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Runs frozen visible groups under the common task complete grant; restart stops at group heads after the current group refresh and real counters finish. Grouping and ordering run off-loop and the task latches possible effects before any candidate patch or send; user probes never contain restart state.,
+#   comment=Runs frozen groups under one complete grant with joined explicit-path log and status batches; loop callbacks snapshot real counters before the next candidate checkpoint and complete-group restart boundary. Data workers own serialization only and user probes never contain restart state.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str, *,
@@ -12881,8 +12915,31 @@ async def _run_carto_bulk_visible_apply_job(
     """Complete each current file group; honor restart stop only at safe group heads."""
     client = get_client()
     context = current_carto_job_context()
-    job = _read_carto_job_payload(job_file) or {}
+    job = await run_carto_cpu("bulk-artifact:read", _read_carto_job_payload, job_file) or {}
     log_file = job.get("logs_path")
+
+    pending_artifacts = []
+
+    def queue_status():
+        pending_artifacts.append(("status", _bulk_job_snapshot(job)))
+
+    def queue_log(message):
+        pending_artifacts.append(("log", message))
+
+    async def flush_artifacts():
+        nonlocal pending_artifacts
+        if pending_artifacts:
+            batch, pending_artifacts = pending_artifacts, []
+            await run_carto_cpu("bulk-artifact:batch", _write_bulk_job_artifacts,
+                                job_file, log_file, batch)
+
+    async def persist():
+        queue_status()
+        await flush_artifacts()
+
+    async def append(message):
+        queue_log(message)
+        await flush_artifacts()
 
     result_summary = job.setdefault("result_summary", {})
     errors = result_summary.setdefault("errors", [])
@@ -12924,8 +12981,8 @@ async def _run_carto_bulk_visible_apply_job(
         progress["current_phase"] = "waiting"
         job["status"] = "waiting"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(log_file, f"Waiting to start bulk visible apply (mode={mode})")
+        await persist()
+        await append(f"Waiting to start bulk visible apply (mode={mode})")
 
         await _await_nodes_export_cache_quiescent(
             f"bulk visible apply preflight for {job.get('root_uuid')}",
@@ -12940,10 +12997,8 @@ async def _run_carto_bulk_visible_apply_job(
             progress["current_phase"] = "cancelling"
             job["cache_refresh_required"] = False
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file, "Cancellation observed before batch execution; stopping."
-            )
+            await persist()
+            await append("Cancellation observed before batch execution; stopping.")
             return
 
         if prepared_groups is None:
@@ -12959,12 +13014,11 @@ async def _run_carto_bulk_visible_apply_job(
         if grouping_warnings:
             warnings.extend(grouping_warnings)
             for msg in grouping_warnings:
-                _append_carto_job_log(log_file, f"WARNING: {msg}")
+                await append(f"WARNING: {msg}")
         if skipped_unchanged:
             result_summary["nodes_skipped"] += int(skipped_unchanged)
             result_summary["nodes_unchanged"] = int(skipped_unchanged)
-            _append_carto_job_log(
-                log_file,
+            await append(
                 f"Skipping {skipped_unchanged} unchanged visible node(s) after semantic compare.",
             )
 
@@ -12979,10 +13033,8 @@ async def _run_carto_bulk_visible_apply_job(
         progress["current_phase"] = "running"
         job["status"] = "running"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(
-            log_file, f"Starting bulk visible apply across {len(file_items)} file(s)."
-        )
+        await persist()
+        await append(f"Starting bulk visible apply across {len(file_items)} file(s).")
         await _refresh_carto_job_tracker_once()
 
         if not file_items:
@@ -12991,10 +13043,8 @@ async def _run_carto_bulk_visible_apply_job(
             progress["current_phase"] = "done"
             result_summary["message"] = "No eligible visible AST/beacon nodes found."
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file, "No eligible visible AST/beacon nodes found; nothing to do."
-            )
+            await persist()
+            await append("No eligible visible AST/beacon nodes found; nothing to do.")
             return
 
         processed_files = 0
@@ -13002,9 +13052,7 @@ async def _run_carto_bulk_visible_apply_job(
             if _carto_job_cancel_requested(job_file) or restart_stop_requested():
                 job["status"] = "cancelling"
                 progress["current_phase"] = "cancelling"
-                _append_carto_job_log(
-                    log_file, "Cancellation requested; stopping before next file refresh."
-                )
+                await append("Cancellation requested; stopping before next file refresh.")
                 break
 
             file_node = file_group.get("file_node") or {}
@@ -13016,9 +13064,8 @@ async def _run_carto_bulk_visible_apply_job(
             progress["current_file"] = file_id
             progress["current_phase"] = "update-beacons"
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file,
+            await persist()
+            await append(
                 f"Updating {len(candidate_nodes)} visible node(s) for file {file_name} ({file_id}).",
             )
 
@@ -13033,11 +13080,12 @@ async def _run_carto_bulk_visible_apply_job(
             #   role=_run_carto_bulk_visible_apply_job._server_progress_tick,
             #   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-full,
             #   kind=ast,
+            #   comment=Updates loop-owned successful counters then queues their detached status value after the original log callback; the candidate boundary joins the ordered artifact batch before another item.,
             # ]
             def _server_progress_tick() -> None:
                 progress["nodes_updated"] = result_summary["node_updates"]
                 job["updated_at"] = datetime.utcnow().isoformat()
-                _write_carto_job_payload(job_file, job)
+                queue_status()
 
             file_successful_node_updates, was_cancelled = await _bulk_apply_per_file_inner_loop(
                 client=client,
@@ -13045,14 +13093,15 @@ async def _run_carto_bulk_visible_apply_job(
                 file_name=file_name,
                 summary=result_summary,
                 cancel_check=lambda: _carto_job_cancel_requested(job_file),
-                log=lambda msg: _append_carto_job_log(log_file, msg),
+                log=queue_log,
                 progress_tick=_server_progress_tick,
+                flush_artifacts=flush_artifacts,
             )
 
             if was_cancelled:
                 job["status"] = "cancelling"
                 progress["current_phase"] = "cancelling"
-                _append_carto_job_log(log_file, "Cancellation requested during node update pass.")
+                await append("Cancellation requested during node update pass.")
 
             if _carto_job_cancel_requested(job_file):
                 break
@@ -13060,10 +13109,8 @@ async def _run_carto_bulk_visible_apply_job(
             if file_successful_node_updates > 0:
                 progress["current_phase"] = "refresh-file"
                 job["updated_at"] = datetime.utcnow().isoformat()
-                _write_carto_job_payload(job_file, job)
-                _append_carto_job_log(
-                    log_file, f"Refreshing Workflowy FILE node once for {file_name} ({file_id})."
-                )
+                await persist()
+                await append(f"Refreshing Workflowy FILE node once for {file_name} ({file_id}).")
 
                 try:
                     refresh_result = await client.refresh_file_node_beacons(
@@ -13090,24 +13137,20 @@ async def _run_carto_bulk_visible_apply_job(
                     progress["nodes_deleted"] += int(
                         (refresh_result or {}).get("nodes_deleted", 0) or 0
                     )
-                    _append_carto_job_log(
-                        log_file,
+                    await append(
                         f"Refreshed FILE node {file_name}: +{int((refresh_result or {}).get('nodes_created', 0) or 0)} ~{int((refresh_result or {}).get('nodes_updated', 0) or 0)} ↻{int((refresh_result or {}).get('nodes_moved', 0) or 0)} -{int((refresh_result or {}).get('nodes_deleted', 0) or 0)}",
                     )
                 except Exception as e:  # noqa: BLE001
                     msg = f"FILE refresh failed for {file_name} ({file_id}): {e}"
                     errors.append(msg)
-                    _append_carto_job_log(log_file, f"ERROR: {msg}")
+                    await append(f"ERROR: {msg}")
             else:
                 result_summary["files_skipped"] += 1
-                _append_carto_job_log(
-                    log_file, f"No successful node updates for {file_name}; skipping FILE refresh."
-                )
+                await append(f"No successful node updates for {file_name}; skipping FILE refresh.")
 
             # Per-file summary line so the GLIMPSE widget log makes the
             # in-sync filter behavior visible.
-            _append_carto_job_log(
-                log_file,
+            await append(
                 f"File summary for {file_name} ({file_id}): "
                 f"updated={file_successful_node_updates}, "
                 f"skipped_in_sync={result_summary['nodes_skipped_in_sync']} (cumulative).",
@@ -13117,7 +13160,7 @@ async def _run_carto_bulk_visible_apply_job(
             progress["completed_files"] = processed_files
             progress["current_file"] = None
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
+            await persist()
 
         if not _carto_job_cancel_requested(job_file) and not restart_stopped:
             progress["current_phase"] = "done"
@@ -13132,7 +13175,7 @@ async def _run_carto_bulk_visible_apply_job(
                 job["error"] = None
 
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
+        await persist()
     except asyncio.CancelledError:
         # A safe group-head checkpoint was observed, never an interrupted
         # send. Retain actual counters and the cancelling presentation until
@@ -13141,7 +13184,7 @@ async def _run_carto_bulk_visible_apply_job(
             job["status"] = "cancelling"
             progress["current_phase"] = "cancelling"
             job["cache_refresh_required"] = context.job_control.may_have_workflowy_effects
-            _write_carto_job_payload(job_file, job)
+            await persist()
         raise
     except Exception as e:  # noqa: BLE001
         msg = f"Unhandled bulk visible apply failure: {e}"
@@ -13150,9 +13193,10 @@ async def _run_carto_bulk_visible_apply_job(
         job["error"] = str(e)
         progress["current_phase"] = "failed"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(log_file, f"ERROR: {msg}")
+        await persist()
+        await append(f"ERROR: {msg}")
     finally:
+        await flush_artifacts()
         await _refresh_carto_job_tracker_once()
 
 

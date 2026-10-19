@@ -1451,6 +1451,151 @@ async def test_markdown_status_future_is_joined_and_disjoint_job_state_stays_loc
         await asyncio.gather(first, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "result-error", "cache-error", "refresh-error", "cancel-during-progress", "empty"])
+async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(task_core_environment, monkeypatch, outcome):
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    from n05_region_harness import node_uuid
+    env, loop_thread = task_core_environment, threading.get_ident()
+    path, log = env.path / "bulk-artifact.json", env.path / "bulk-artifact.log"
+    path.write_text(json.dumps({"id": "bulk-artifact", "claim_id": "fixture", "root_uuid": node_uuid("file"),
+                                "status": "preparing", "logs_path": str(log)}))
+    events, batches, disk_events, live_jobs = [], [], [], []
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = server._write_bulk_job_artifacts
+    original_snapshot = server._bulk_job_snapshot
+    original_write, original_log = server._write_carto_job_payload, server._append_carto_job_log
+    control = runtime.CartoJobControl()
+    def snapshot(job):
+        assert asyncio.current_task() is control.task
+        live_jobs.append(job)
+        return original_snapshot(job)
+    def status_write(target, value):
+        disk_events.append(("status", value))
+        assert value is not live_jobs[-1] and value["progress"] is not live_jobs[-1]["progress"]
+        assert value["result_summary"] is not live_jobs[-1]["result_summary"]
+        return original_write(target, value)
+    def log_write(target, value):
+        disk_events.append(("log", value))
+        return original_log(target, value)
+    monkeypatch.setattr(server, "_bulk_job_snapshot", snapshot)
+    monkeypatch.setattr(server, "_write_carto_job_payload", status_write)
+    monkeypatch.setattr(server, "_append_carto_job_log", log_write)
+    def artifacts(job_file, log_file, batch):
+        assert threading.get_ident() != loop_thread, "bulk artifact serialized on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+        batches.append(batch)
+        if len(batch) > 1:
+            assert batch[0][0] == "log" and batch[0][1].startswith("HELPER RESULT")
+            if outcome != "result-error":
+                assert batch[1][0] == "status" and batch[1][1]["progress"]["nodes_updated"] == 1
+            if outcome == "cancel-during-progress":
+                entered.set()
+                assert release.wait(10), "fixture did not release bulk progress write"
+        before = len(disk_events)
+        result = original(job_file, log_file, batch)
+        assert disk_events[before:] == batch, "bulk artifact batch order changed"
+        if len(batch) > 1:
+            finished.set()
+        return result
+    monkeypatch.setattr(server, "_write_bulk_job_artifacts", artifacts)
+    async def noop(*args, **kwargs):
+        pass
+    monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", noop)
+    monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", noop)
+    def loop():
+        assert asyncio.current_task() is control.task and threading.get_ident() == loop_thread
+        assert held_mutation_lock_regions() and current_operation_cache().operation_id == operation_id
+    async def cached(**kwargs):
+        loop()
+        events.append("cache")
+        if outcome == "cache-error":
+            raise ValueError("fixture cache patch failed")
+    async def disk(**kwargs):
+        loop()
+        events.append("disk")
+        return {"success": outcome != "result-error", "error": "fixture disk refused", "operation": "update"}
+    async def refresh(**kwargs):
+        loop()
+        assert finished.is_set(), "FILE refresh overtook candidate artifacts"
+        assert json.loads(path.read_text())["progress"]["nodes_updated"] == 1
+        events.append("refresh")
+        if outcome == "refresh-error":
+            raise ValueError("fixture refresh failed")
+        return {"success": True, "nodes_created": 2, "nodes_updated": 3, "nodes_moved": 4, "nodes_deleted": 5}
+    env.client.update_cached_node_name, env.client.update_beacon_from_node = cached, disk
+    env.client.refresh_file_node_beacons = refresh
+    groups = {} if outcome == "empty" else {node_uuid("file"): {
+        "file_node": {"name": "source.py"}, "nodes": [{"id": node_uuid("symbol"), "name": "Changed #fixture", "note": "body"}],
+    }}
+    async def run():
+        nonlocal operation_id
+        control.task = asyncio.current_task()
+        with runtime.carto_job_scope(job_context(env.path, control)):
+            async with cache_operation_boundary(env.client, "bulk-artifact") as snapshot:
+                operation_id = snapshot.operation_id
+                async with mutation_region_locks(client=env.client, operation_label="bulk-artifact",
+                    region_factory=lambda proof: (build_region_subtree(node_uuid("file"), cache_by_id=proof.nodes_by_id),),
+                    hold_mode="long_lived", expected_duration_seconds=None):
+                    try:
+                        await server._run_carto_bulk_visible_apply_job(str(path), {}, "file", prepared_groups=groups)
+                    finally:
+                        if outcome == "cancel-during-progress":
+                            assert finished.is_set(), "bulk grant released before progress disk future joined"
+    operation_id = None
+    task = asyncio.create_task(run())
+    try:
+        if outcome == "cancel-during-progress":
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 10), 11)
+            control.request_user_cancel()
+            assert not task.done() and not finished.is_set()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    stored = json.loads(path.read_text())
+    summary, progress = stored["result_summary"], stored["progress"]
+    if outcome == "empty":
+        assert events == [] and stored["cache_refresh_required"] is False and summary["node_updates"] == 0
+    elif outcome == "cancel-during-progress":
+        assert events == ["cache", "disk"] and summary["node_updates"] == progress["nodes_updated"] == 1
+        assert stored["status"] == "cancelling" and control.user_observed
+    elif outcome == "result-error":
+        assert events == ["cache", "disk"] and summary["node_updates"] == 0 and summary["nodes_skipped"] == 1
+        assert stored["status"] == "failed" and "fixture disk refused" in summary["errors"][0]
+    else:
+        assert events == ["cache", "disk", "refresh"] and summary["node_updates"] == 1
+        assert summary["files_refreshed"] == (0 if outcome == "refresh-error" else 1)
+        assert progress["nodes_created"] == (0 if outcome == "refresh-error" else 2)
+        assert stored["status"] == ("failed" if outcome == "refresh-error" else "completed")
+    assert control.cpu_failure is None and control.cpu_future is None
+    assert runtime.current_carto_job_context() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "result-error", "cache-error", "refresh-error", "empty"])
+async def test_bulk_artifact_witness_rejects_inline_serialization(task_core_environment, monkeypatch, outcome):
+    from workflowy_mcp import server
+    original = server.run_carto_cpu
+    async def inline(phase, function, *args, **kwargs):
+        if phase == "bulk-artifact:batch":
+            return function(*args, **kwargs)
+        return await original(phase, function, *args, **kwargs)
+    monkeypatch.setattr(server, "run_carto_cpu", inline)
+    with pytest.raises(AssertionError, match="bulk artifact serialized on loop"):
+        await test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(
+            task_core_environment, monkeypatch, outcome,
+        )
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}
