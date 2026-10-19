@@ -454,13 +454,20 @@ def test_parse_disk_beacons_with_and_without_a_sink(materialized, fixture, langu
     assert any(r["record"] == "block" for r in sink)
 
 
-def test_parse_disk_beacons_vue_refuses_a_sink(materialized):
+def test_parse_disk_beacons_vue_supports_a_sink(materialized):
+    """Before §6.2 the sink raised and the writer concatenated two whole-file parses."""
     _root, paths = materialized
     path = paths["fixture:vue_outline"]
-    with pytest.raises(ValueError, match="_vue_section_beacons"):
-        nmc._parse_disk_beacons_for_language("vue", path, diagnostics=[])
-    lines, beacons = nmc._parse_disk_beacons_for_language("vue", path)
-    assert beacons == nmc.parse_js_beacon_blocks(lines) + nmc.parse_markdown_beacon_blocks(lines)
+    sink = []
+    result = nmc._parse_disk_beacons_for_language("vue", path, diagnostics=sink)
+    assert result == nmc._parse_disk_beacons_for_language("vue", path)
+    _lines, beacons = result
+    assert [b["comment_line"] for b in beacons] == [4, 18, 30, 39, 51]
+    assert [r["line"] for r in sink if r["record"] == "block"] == [4, 18, 30, 39, 51]
+    assert [r["line"] for r in sink if r["record"] == "close"] == [13, 45]
+    assert [(r["line"], r["opener_line"]) for r in sink if r["record"] == "close_match"] == [(13, 4), (45, 39)]
+    with pytest.raises(ValueError, match="unknown Vue section type"):
+        _vue_section_beacons({"type": "custom_element", "raw_text": "", "content_row0": 0})
 
 
 # ---------------------------------------------------------------------------

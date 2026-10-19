@@ -187,7 +187,12 @@ def test_close_finder_ignores_mentions_and_other_ids(close_finder, language, pre
         'keep_this_code()',
         f'{prefix} @beacon-close[', f'{prefix} id="span-1",', f'{prefix} ]',
     ]
-    assert close_finder(language, lines, "span-1") == (8, 10)
+    # Vue geometry now belongs to actual SFC sections, not a whole-file JS
+    # interpretation. Keep the same CF-09 false-close payload in a script.
+    offset = int(language == "vue")
+    if offset:
+        lines = ["<script>", *lines, "</script>"]
+    assert close_finder(language, lines, "span-1") == (8 + offset, 10 + offset)
     assert close_finder(language, lines, "span") is None
 
 
@@ -198,6 +203,8 @@ def test_close_finder_does_not_borrow_id_or_terminator(
 ):
     lines = [f"{prefix} @beacon-close[", f"{prefix} id=span-1,"]
     if interruption == "eof":
+        if language == "vue":
+            lines = ["<script>", *lines, "</script>"]
         assert close_finder(language, lines, "span-1") is None
         return
     if interruption == "code":
@@ -205,6 +212,9 @@ def test_close_finder_does_not_borrow_id_or_terminator(
     # A new structural opener cannot finish the preceding malformed block.
     lines += [f"{prefix} @beacon-close[", f"{prefix} id=span-1,", f"{prefix} ]"]
     start = len(lines) - 3
+    if language == "vue":
+        lines = ["<script>", *lines, "</script>"]
+        start += 1
     assert close_finder(language, lines, "span-1") == (start, start + 2)
 
 

@@ -3,6 +3,20 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_parse_disk_beacons_vue_supports_a_sink",
+      "case": "fixture:vue_outline/diagnostic-sink-and-document-order",
+      "old_result": {"diagnostics": "ValueError", "default_view": "whole-file JS list followed by whole-file Markdown list"},
+      "new_result": {"block_lines": [4, 18, 30, 39, 51], "close_lines": [13, 45], "close_matches": [[13, 4], [45, 39]], "sink_changes_return_value": false},
+      "clause": "U01 §6.2: the Vue writer view uses actual SFC sections once each, accepts diagnostics and projects absolute records in document order, never concatenated whole-file grammars. Replaces the obsolete test_parse_disk_beacons_vue_refuses_a_sink declaration."
+    },
+    {
+      "test": "test_real_python_literal_openers_are_not_live",
+      "case": "a345dc7:22-python-STRING-openers",
+      "old_result": {"nexus_map_codebase.py": [3980, 8700, 8887], "tests/test_agent_kit_build.py": [45, 61, 73, 82, 96, 106, 119, 130, 146, 165, 236, 251], "tests/test_carto_dry_run_byte_purity.py": [16], "tests/test_repository_view_source_fidelity.py": [33, 57, 365, 378, 392, 426], "diagnostic_openers": 22, "kept_beacons": 19, "mapped_span_examples": [130, 146, 236, 251]},
+      "new_result": {"live_openers": [], "diagnostic_openers": 0, "kept_beacons": 0},
+      "clause": "U01 §6.8: independently verified Python STRING token ranges exclude all 22 pinned opener examples (three diagnostic-only nmc docstrings and 19 kept test fixtures). Their per-file full old/new lists and exact ids remain in the existing real-file registry rows; no baseline is regenerated and no existing old_result is changed."
+    },
+    {
       "test": "test_w2_exotic_separators_above_decorated_target_use_physical_rows",
       "case": "WO_EXOTIC_FILES/pkg/exotic.py/Holder.meth",
       "old_result": {"tag_exit": 1, "file_unchanged": true, "reason": "verification re-map used Unicode splitlines coordinates"},
@@ -6858,7 +6872,7 @@
           "kind_explicit": true
         }
       ],
-      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its real exact-id @beacon-close block (lines 14639-14641) and acquires span_lineno_start/end (63, 14638) — the physical rows between the opener's closing bracket (line 62) and that close block; the base output carried no span fields for this file-core beacon."
+      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its real exact-id @beacon-close block (lines 14639-14641) and acquires span_lineno_start/end (63, 14638) — the physical rows between the opener's closing bracket (line 62) and that close block; the base output carried no span fields for this file-core beacon. U01 §6.8 literal exclusion (diagnostic-only in this module): the three docstring example blocks — line 3980 example@1234 in parse_python_beacon_blocks, line 8700 and line 8887 segment@001 in parse_sh_beacon_blocks / parse_yaml_beacon_blocks — sat inside Python STRING tokens and were already skipped_unknown_kind in the base; they now produce no block record at all, while the file's beacons list above is unchanged by §6.8."
     },
     {
       "test": "test_real_source_parser_changes_are_individually_attributed",
@@ -20002,22 +20016,8 @@
           "start_snippet": null
         }
       ],
-      "new_result": [
-        {
-          "id": "checkout@5",
-          "role": null,
-          "slice_labels": "checkout,cache",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Prefetch cart prices in parallel and abort when the user leaves the page",
-          "comment_line": 57,
-          "show_span": true,
-          "show_span_explicit": false,
-          "kind_explicit": true
-        }
-      ],
-      "clause": "U01 §6.2 structural prefix repair: the base swallow started at the Python example row '# @beacon[' (line 10), re-labelling checkout@5's fields onto that line; the record now comes from its true '// @beacon[' block (line 57), and the SQL example row '-- @beacon[' (line 69) yields no JS/TS record (old 2 → new 1)."
+      "new_result": [],
+      "clause": "U01 §6.2 structural prefix repair: the base swallow started at the Python example row '# @beacon[' (line 10), re-labelling checkout@5's fields onto that line; the record now comes from its true '// @beacon[' block (line 57), and the SQL example row '-- @beacon[' (line 69) yields no JS/TS record (old 2 → new 1). U01 §6.8 literal exclusion now removes that survivor too: the '// @beacon[' row (line 57) sits inside the ```typescript fenced block, whose backtick run the JS lexical pass reads as a template-literal region, so no JS/TS record remains (old 2 → new 0)."
     },
     {
       "test": "test_parsers_default_call_equals_base",
@@ -27353,9 +27353,7 @@
           "comment": null,
           "comment_line": 66,
           "show_span": false,
-          "show_span_explicit": true,
-          "span_lineno_start": 73,
-          "span_lineno_end": 3886
+          "show_span_explicit": true
         },
         {
           "id": "auto-beacon@_warn_name-ts8n",
@@ -27490,78 +27488,6 @@
           "show_span_explicit": false
         },
         {
-          "id": "auto-beacon@_extract_markdown_beacon_context-4hqr",
-          "role": "_extract_markdown_beacon_context",
-          "slice_labels": "carto-fwd-markdown",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 1165,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@apply_markdown_beacons",
-          "role": "🔱 carto-js-ts",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-snippet-range-ast-beacon-md,nexus-md-header-path,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "span",
-          "comment": null,
-          "comment_line": 1238,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@apply_markdown_beacons-mdast",
-          "role": "ƒ apply_markdown_beacons(lines: list[str], root_children, beacons)",
-          "slice_labels": "nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-js-ts-beacons,carto-fwd-markdown",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Attach Markdown beacons under headings or decorate headings directly. Writes BEACON (MD AST) blocks into Workflowy heading notes — ANY field-ordering or whitespace difference between cache and on-disk reapply triggers spurious UPDATE in node_data_equal. F12+3 phase 8 reads, this writes (during F12 ingest path).",
-          "comment_line": 1247,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@apply_markdown_beacons.iter_nodes-rva1",
-          "role": "apply_markdown_beacons.iter_nodes",
-          "slice_labels": "test-beacon",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 1343,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_split_frontmatter_if_any-3p1h",
-          "role": "ƒ _split_frontmatter_if_any(text)",
-          "slice_labels": "nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 1640,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_frontmatter_has_ignore_mdformat-y9k2",
-          "role": "ƒ _frontmatter_has_ignore_mdformat(frontmatter)",
-          "slice_labels": "nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 1682,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
           "id": "auto-beacon@_sanitize_markdown_lines-4tow",
           "role": "_sanitize_markdown_lines",
           "slice_labels": "beacon-writeback",
@@ -27642,54 +27568,6 @@
           "kind": "ast",
           "comment": "Shared junk-stripper for structural comparison (markup/backtick/HTML-entity/quote/emoji handling in ONE place). collapse_whitespace gates ONLY the final whitespace removal: True (default) = the original header/name comparison behavior, byte-for-byte unchanged; False = preserve whitespace so a whitespace-only content change is still seen as a difference (used by whiten_note_for_compare for the note no-op-suppression path).",
           "comment_line": 2166,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@whiten_note_for_compare-9f2a",
-          "role": "whiten_note_for_compare(text)",
-          "slice_labels": "nexus-md-header-path,ra-reconcile,carto-fwd-source,nexus--md-preview",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Note-comparison twin of whiten_text_for_header_compare: identical junk-stripping (markup/backtick/HTML-entity/quote/emoji), but whitespace is PRESERVED (collapse_whitespace=False). Used for NOTE no-op suppression in reconcile_trees_cartographer so a whitespace-only edit to a slurped comment/docstring (e.g. '#nexus' -> '# nexus') is still seen as a real on-disk change and propagated by F12+1. Fixes the silent skipped-update where the header whitener collapsed the lone inserted space and declared the note unchanged.",
-          "comment_line": 2251,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_beacon_id_from_note-ovd8",
-          "role": "_extract_beacon_id_from_note",
-          "slice_labels": "ra-reconcile",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 2279,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_slice_labels_from_beacon_block-2nx9",
-          "role": "ƒ _extract_slice_labels_from_beacon_block(note)",
-          "slice_labels": "ra-reconcile,ra-bulk-visible-apply,nexus--tags",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Sibling of _extract_beacon_id_from_note. Reads the slice_labels: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose name #tags already match the on-disk beacon block (skipping the ~480ms MarkdownIt parse for those nodes).",
-          "comment_line": 2301,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_role_from_beacon_block-7d4q",
-          "role": "_extract_role_from_beacon_block",
-          "slice_labels": "ra-reconcile,ra-bulk-visible-apply",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Sibling of _extract_beacon_id_from_note. Reads the role: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose decoration-stripped name matches the on-disk beacon block's role (e.g. catches Workflowy heading renames that need a disk write).",
-          "comment_line": 2332,
           "show_span": true,
           "show_span_explicit": false
         },
@@ -27812,164 +27690,6 @@
           "kind": "ast",
           "comment": null,
           "comment_line": 3565,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_strip_workflowy_tag_underline_markup",
-          "role": "ƒ _strip_workflowy_tag_underline_markup(text: str)",
-          "slice_labels": "ra-reconcile,carto-fwd-source,nexus--tags",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Strip Workflowy presentation-only underline markup from tag tokens. Workflowy may expose rendered tags through /nodes-export as #<u>tag</u> or #tag<u>-emoji</u>; those <u> wrappers are visual styling, not tag content. Also removes the interim malformed <-u> artifact created by the emoji-preserving sanitizer before this fix.",
-          "comment_line": 3592,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_sanitize_slice_label_token",
-          "role": "ƒ _sanitize_slice_label_token(part: str)",
-          "slice_labels": "ra-reconcile,carto-fwd-source,nexus--tags,agent-kit-vendor",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \\ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). Also strips Workflowy's presentation-only <u> tag-underlining wrappers when they leak through /nodes-export. The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.",
-          "comment_line": 3637,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_canonicalize_slice_labels-zpcy",
-          "role": "ƒ _canonicalize_slice_labels(slice_labels, role)",
-          "slice_labels": "ra-reconcile,carto-fwd-source,nexus--tags,agent-kit-vendor",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3672,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@_coerce_boolish-jb5p",
-          "role": "ƒ _coerce_boolish(val)",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3710,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@_parse_show_span_fields-5i6q",
-          "role": "ƒ _parse_show_span_fields(fields)",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3740,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@_beacon_show_span-8v9u",
-          "role": "ƒ _beacon_show_span(beacon)",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3759,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@_extract_show_span_from_note-1q2w",
-          "role": "ƒ _extract_show_span_from_note(note)",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3777,
-          "show_span": false,
-          "show_span_explicit": true
-        },
-        {
-          "id": "carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3",
-          "role": "ƒ _strip_beacon_meta_blocks_from_context(context_lines: list[str])",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3801,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_strip_beacon_meta_blocks_from_context._normalize_meta_line-i6i7",
-          "role": "_strip_beacon_meta_blocks_from_context._normalize_meta_line",
-          "slice_labels": "carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3828,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_strip_beacon_meta_blocks_from_context._is_meta_block_end-bjdx",
-          "role": "_strip_beacon_meta_blocks_from_context._is_meta_block_end",
-          "slice_labels": "carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3848,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "nmcv1@parser-and-outline-core",
-          "role": "core keeper: parser, outline, and beacon-attachment engine",
-          "slice_labels": "nexus-portability,nexus-core-v1",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "span",
-          "comment": null,
-          "comment_line": 3894,
-          "show_span": false,
-          "show_span_explicit": true,
-          "span_lineno_start": 3901,
-          "span_lineno_end": 7720
-        },
-        {
-          "id": "carto-js-ts@parse_python_beacon_blocks",
-          "role": "carto-js-ts",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "span",
-          "comment": null,
-          "comment_line": 3901,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@parse_python_beacon_blocks-rqao",
-          "role": "parse_python_beacon_blocks",
-          "slice_labels": "carto-fwd-source,agent-kit-vendor",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3911,
           "show_span": true,
           "show_span_explicit": false
         },
@@ -29526,7 +29246,7 @@
           "show_span_explicit": false
         }
       ],
-      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its exact-id close block (lines 14300-14302) and acquires span_lineno_start/end (62, 14299); the base carried no span; nmcv1@portable-note-and-identity-core's span end moves 3869 → 3886: the base paired the code row mentioning '@beacon-close[' at line 3870; the real close block is lines 3887-3889."
+      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its exact-id close block (lines 14300-14302) and acquires span_lineno_start/end (62, 14299); the base carried no span; nmcv1@portable-note-and-identity-core's span end moves 3869 → 3886: the base paired the code row mentioning '@beacon-close[' at line 3870; the real close block is lines 3887-3889. U01 §6.8 literal exclusion (cross-language corpus copy): the shell parser now consults its own lexical evidence, and over this Python source the shell quote/heredoc rules mark 24 '#' opener rows as literal — 66 nmcv1@portable-note-and-identity-core (which also loses its span_lineno_start/end 73/3886 because its close falls in a literal region), 1165 auto-beacon@_extract_markdown_beacon_context-4hqr, 1238 carto-js-ts@apply_markdown_beacons, 1247 auto-beacon@apply_markdown_beacons-mdast, 1343 auto-beacon@apply_markdown_beacons.iter_nodes-rva1, 1640 auto-beacon@_split_frontmatter_if_any-3p1h, 1682 auto-beacon@_frontmatter_has_ignore_mdformat-y9k2, 2251 auto-beacon@whiten_note_for_compare-9f2a, 2279 auto-beacon@_extract_beacon_id_from_note-ovd8, 2301 auto-beacon@_extract_slice_labels_from_beacon_block-2nx9, 2332 auto-beacon@_extract_role_from_beacon_block-7d4q, 3592 auto-beacon@_strip_workflowy_tag_underline_markup, 3637 auto-beacon@_sanitize_slice_label_token, 3672 auto-beacon@_canonicalize_slice_labels-zpcy, 3710 carto-js-ts@_coerce_boolish-jb5p, 3740 carto-js-ts@_parse_show_span_fields-5i6q, 3759 carto-js-ts@_beacon_show_span-8v9u, 3777 carto-js-ts@_extract_show_span_from_note-1q2w, 3801 carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3, 3828 auto-beacon@_strip_beacon_meta_blocks_from_context._normalize_meta_line-i6i7, 3848 auto-beacon@_strip_beacon_meta_blocks_from_context._is_meta_block_end-bjdx, 3894 nmcv1@parser-and-outline-core, 3901 carto-js-ts@parse_python_beacon_blocks, 3911 auto-beacon@parse_python_beacon_blocks-rqao — so 24 records are not opened and one (nmcv1@portable-note-and-identity-core) changes (old 182 → new 159)."
     },
     {
       "test": "test_parsers_default_call_equals_base",
@@ -31949,18 +31669,6 @@
           "show_span_explicit": false
         },
         {
-          "id": "auto-beacon@_frontmatter_has_ignore_mdformat-y9k2",
-          "role": "ƒ _frontmatter_has_ignore_mdformat(frontmatter)",
-          "slice_labels": "nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 1682,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
           "id": "auto-beacon@_sanitize_markdown_lines-4tow",
           "role": "_sanitize_markdown_lines",
           "slice_labels": "beacon-writeback",
@@ -32065,54 +31773,6 @@
           "kind": "ast",
           "comment": null,
           "comment_line": 2279,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_slice_labels_from_beacon_block-2nx9",
-          "role": "ƒ _extract_slice_labels_from_beacon_block(note)",
-          "slice_labels": "ra-reconcile,ra-bulk-visible-apply,nexus--tags",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Sibling of _extract_beacon_id_from_note. Reads the slice_labels: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose name #tags already match the on-disk beacon block (skipping the ~480ms MarkdownIt parse for those nodes).",
-          "comment_line": 2301,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_role_from_beacon_block-7d4q",
-          "role": "_extract_role_from_beacon_block",
-          "slice_labels": "ra-reconcile,ra-bulk-visible-apply",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Sibling of _extract_beacon_id_from_note. Reads the role: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose decoration-stripped name matches the on-disk beacon block's role (e.g. catches Workflowy heading renames that need a disk write).",
-          "comment_line": 2332,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_ast_qualname_from_note-gzzl",
-          "role": "_extract_ast_qualname_from_note",
-          "slice_labels": "ra-reconcile",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 2362,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@_is_meaningful_js_local_name-p7m2",
-          "role": "ƒ _is_meaningful_js_local_name(var_name)",
-          "slice_labels": "carto-js-ts,ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Heuristic filter for noisy JS/TS local variables so F12 maps meaningful locals without single-letter spam.",
-          "comment_line": 2380,
           "show_span": true,
           "show_span_explicit": false
         },
@@ -32297,18 +31957,6 @@
           "comment_line": 3777,
           "show_span": false,
           "show_span_explicit": true
-        },
-        {
-          "id": "carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3",
-          "role": "ƒ _strip_beacon_meta_blocks_from_context(context_lines: list[str])",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 3801,
-          "show_span": true,
-          "show_span_explicit": false
         },
         {
           "id": "auto-beacon@_strip_beacon_meta_blocks_from_context._normalize_meta_line-i6i7",
@@ -33229,54 +32877,6 @@
           "show_span_explicit": false
         },
         {
-          "id": "auto-beacon@_extract_sql_beacon_context._sql_body-lr4m",
-          "role": "ƒ _sql_body(raw_line: str)",
-          "slice_labels": "ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 8829,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@_extract_sql_beacon_context._is_meta_block_end-y1eq",
-          "role": "ƒ _is_meta_block_end(body: str)",
-          "slice_labels": "ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 8840,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "carto-js-ts@apply_sql_beacons",
-          "role": "🔱 carto-js-ts",
-          "slice_labels": "carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "span",
-          "comment": null,
-          "comment_line": 8963,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@apply_sql_beacons-0rsg",
-          "role": "apply_sql_beacons",
-          "slice_labels": "carto-fwd-source,agent-kit-vendor",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 8972,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
           "id": "auto-beacon@_extract_sh_beacon_context-s7r8",
           "role": "ƒ _extract_sh_beacon_context(lines: list[str], comment_line: int, beacon_id: Optional[str])",
           "slice_labels": "ra-reconcile,ra-reconcile,carto-fwd-source",
@@ -33585,18 +33185,6 @@
           "kind": "ast",
           "comment": null,
           "comment_line": 10265,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_slashslash_body-l4zr",
-          "role": "normalize_beacon_comment_field_aliases_in_file._extract_slashslash_body",
-          "slice_labels": "carto-fwd-source",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": null,
-          "comment_line": 10274,
           "show_span": true,
           "show_span_explicit": false
         },
@@ -33925,7 +33513,7 @@
           "show_span_explicit": false
         }
       ],
-      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its exact-id close block (lines 14300-14302) and acquires span_lineno_start/end (62, 14299); the base carried no span; nmcv1@portable-note-and-identity-core's span end moves 3869 → 3886: the base paired the code row mentioning '@beacon-close[' at line 3870; the real close block is lines 3887-3889."
+      "clause": "U01 §6.7 exact pairing: nmcv1@file-core pairs its exact-id close block (lines 14300-14302) and acquires span_lineno_start/end (62, 14299); the base carried no span; nmcv1@portable-note-and-identity-core's span end moves 3869 → 3886: the base paired the code row mentioning '@beacon-close[' at line 3870; the real close block is lines 3887-3889. U01 §6.8 literal exclusion (cross-language corpus copy): the YAML parser now consults its own block-scalar/quoted-scalar evidence, and 11 '#' opener rows fall inside regions it reads as literal — 1682 auto-beacon@_frontmatter_has_ignore_mdformat-y9k2, 2301 auto-beacon@_extract_slice_labels_from_beacon_block-2nx9, 2332 auto-beacon@_extract_role_from_beacon_block-7d4q, 2362 auto-beacon@_extract_ast_qualname_from_note-gzzl, 2380 carto-js-ts@_is_meaningful_js_local_name-p7m2, 3801 carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3, 8829 auto-beacon@_extract_sql_beacon_context._sql_body-lr4m, 8840 auto-beacon@_extract_sql_beacon_context._is_meta_block_end-y1eq, 8963 carto-js-ts@apply_sql_beacons, 8972 auto-beacon@apply_sql_beacons-0rsg, 10274 auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_slashslash_body-l4zr — so the YAML output drops 11 records (old 182 → new 171)."
     },
     {
       "test": "test_parsers_default_call_equals_base",
@@ -47560,18 +47148,6 @@
           "show_span_explicit": false
         },
         {
-          "id": "bulk-visible-apply@_bulk_apply_per_file_inner_loop",
-          "role": "⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick)",
-          "slice_labels": "ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Single-source-of-truth implementation of the F12+2/F12+3 bulk-apply per-candidate inner loop. Called from BOTH _run_carto_bulk_visible_apply_job (server.py) and run_bulk_apply_inline (markdown_generate_pipeline.py) to eliminate the duplicate-codepath gotcha that hid the original Bug #2 fix from F12+3 until a follow-up patch was needed.",
-          "comment_line": 11935,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
           "id": "bulk-visible-apply@_build_bulk_visible_root_from_payload",
           "role": "ƒ _build_bulk_visible_root_from_payload(data)",
           "slice_labels": "ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full",
@@ -50110,7 +49686,7 @@
           "show_span_explicit": false
         }
       ],
-      "clause": "U01 §6.7 exact pairing: svcv1@file-boundary pairs its exact-id close block (lines 45223-45225) and acquires span_lineno_start/end (559, 45222); the base carried no span."
+      "clause": "U01 §6.7 exact pairing: svcv1@file-boundary pairs its exact-id close block (lines 45223-45225) and acquires span_lineno_start/end (559, 45222); the base carried no span. U01 §6.8 literal exclusion: the shell parser's lexical evidence marks the '#' opener row at line 11935 (bulk-visible-apply@_bulk_apply_per_file_inner_loop) as literal within this Python source, so the record disappears (old 312 → new 311)."
     },
     {
       "test": "test_parsers_default_call_equals_base",
@@ -55035,18 +54611,6 @@
           "show_span_explicit": false
         },
         {
-          "id": "auto-beacon@_name_has_trailing_tag",
-          "role": "ƒ _name_has_trailing_tag(name: str)",
-          "slice_labels": "ra-bulk-visible-apply,carto-rev-markdown-full,nexus--tags,beacon-writeback",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Universal trailing-#tag detector shared by Class 1 (AST_QUALNAME) and Class 3 (MD_PATH) of the bulk-visible-apply candidate filter. Same shape recognized by split_name_and_tags.",
-          "comment_line": 11537,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
           "id": "auto-beacon@_is_bulk_visible_apply_candidate-zg0t",
           "role": "ƒ _is_bulk_visible_apply_candidate(node)",
           "slice_labels": "ra-bulk-visible-apply,carto-rev-markdown-full,nexus--tags,beacon-writeback",
@@ -55055,18 +54619,6 @@
           "kind": "ast",
           "comment": "Bulk-visible-apply candidate filter. Class 1 (AST) and Class 3 (Markdown) both require a trailing #tag when no BEACON metadata block is present in the note. Class 2 admits any node whose note already carries a real BEACON block. See May 18 2026 archaeological-dig commentary for the full reasoning (new-paradigm name-tag-as-source-of-truth).",
           "comment_line": 11566,
-          "show_span": true,
-          "show_span_explicit": false
-        },
-        {
-          "id": "bulk-visible-apply@_node_name_tags_match_beacon_block_in_note",
-          "role": "ƒ _node_name_tags_match_beacon_block_in_note(candidate)",
-          "slice_labels": "ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback",
-          "start_snippet": null,
-          "end_snippet": null,
-          "kind": "ast",
-          "comment": "Bulk-apply pre-filter for F12+3 step [3]. Detects nodes whose name #tags + decoration-stripped base text already match the BEACON (MD AST) block in their own note and skips them - avoiding the ~480ms-per-call cost of update_beacon_from_node_markdown's full MarkdownIt parse on a fully-synced file.",
-          "comment_line": 11671,
           "show_span": true,
           "show_span_explicit": false
         },
@@ -57633,7 +57185,7 @@
           "show_span_explicit": false
         }
       ],
-      "clause": "U01 §6.7 exact pairing: svcv1@file-boundary pairs its exact-id close block (lines 45223-45225) and acquires span_lineno_start/end (559, 45222); the base carried no span."
+      "clause": "U01 §6.7 exact pairing: svcv1@file-boundary pairs its exact-id close block (lines 45223-45225) and acquires span_lineno_start/end (559, 45222); the base carried no span. U01 §6.8 literal exclusion: the YAML parser's scalar evidence marks two '#' opener rows as literal in this Python source — line 11537 auto-beacon@_name_has_trailing_tag and line 11671 bulk-visible-apply@_node_name_tags_match_beacon_block_in_note — so those records disappear (old 312 → new 310)."
     },
     {
       "test": "test_parsers_default_call_equals_base",
@@ -60874,8 +60426,8 @@
       "test": "test_parse_disk_beacons_default_call_equals_base",
       "case": "fixture:clean_vue",
       "old_result": "e2f49e9366ab03ffb54f605cfeb7b5a8b0c2c9bfab289f1058621fe3d3be184b",
-      "new_result": "bb648709b8c6a96c48779e89f5ddeed3902a7fc959589049c29e4c6ba1fc2b80",
-      "clause": "U01 §6.2 + §6.7: the whole-file JS scan no longer harvests the template's '<!--' HTML-comment block, so the duplicate clean@tpl_header record disappears (4 → 3 beacons; the script/style records remain), and the Markdown template span's inner excludes the wrapper rows ((10, 12) → (11, 11)). No per-section Vue writer migration is claimed (leg4 pending)."
+      "new_result": "1d8d9676bfe66514b67b1bf46a9e7f58941fd509fd5ee8324ed4870a61290358",
+      "clause": "U01 §6.2 + §6.7: the whole-file JS scan no longer harvests the template's '<!--' HTML-comment block, so the duplicate clean@tpl_header record disappears (4 → 3 beacons; the script/style records remain), and the Markdown template span's inner excludes the wrapper rows ((10, 12) → (11, 11)). No per-section Vue writer migration is claimed (leg4 pending). U01 §6.2 Vue section geometry: _parse_disk_beacons_for_language('vue', …) now returns the section beacons in SFC document order with absolute line numbers — clean@tpl_header (comment_line 4), clean@vue_setup (21), clean@vue_style (34) — where the base concatenated the JS-then-Markdown whole-file parse (script, style, template); the beacon set is otherwise unchanged and the digest moves bb648709… → 1d8d9676…."
     },
     {
       "test": "test_parse_disk_beacons_default_call_equals_base",
@@ -60951,8 +60503,8 @@
       "test": "test_parse_disk_beacons_default_call_equals_base",
       "case": "fixture:vue_outline",
       "old_result": "d7d587c54886a9211f36106091fc9bd679e46c37b86ea4d9446bbe7d1813a0fe",
-      "new_result": "7d8ae393710e3a5833088e47a6c7fa0dfb04433112d0508345823c00ebab0c68",
-      "clause": "U01 §6.2 + §6.7: the whole-file JS scan no longer harvests the template's HTML-comment blocks (vo@tpl_span and vo@tpl_ast disappear from the JS pass; 7 → 5 beacons, script/style records remain), and the Markdown template span's inner excludes the wrapper rows ((10, 12) → (11, 11)). No per-section Vue writer migration is claimed (leg4 pending)."
+      "new_result": "3705d0c7856181cf55120712891b4bcada112ade9e7c2f9fbf6dec900870b7ec",
+      "clause": "U01 §6.2 + §6.7: the whole-file JS scan no longer harvests the template's HTML-comment blocks (vo@tpl_span and vo@tpl_ast disappear from the JS pass; 7 → 5 beacons, script/style records remain), and the Markdown template span's inner excludes the wrapper rows ((10, 12) → (11, 11)). No per-section Vue writer migration is claimed (leg4 pending). U01 §6.2 Vue section geometry: the writer's beacons now follow section document order with absolute lines — vo@tpl_span (4), vo@tpl_ast (18), vo@dup script (30), vo@script_span (39), vo@dup style (51) — instead of the base JS-then-Markdown concatenation; the beacon set is otherwise unchanged and the digest moves 7d8ae393… → 3705d0c7…."
     },
     {
       "test": "test_parse_disk_beacons_default_call_equals_base",
@@ -62896,8 +62448,464 @@
         "trap@tpl_only"
       ],
       "clause": "U01 §6.2: the whole-file Vue writer parse no longer sees the HTML template block twice — the writer beacons drop from ['trap@tpl_only', 'trap@tpl_only'] to ['trap@tpl_only']; the check rows were already empty. Per-section writer ownership stays for a later leg."
+    },
+    {
+      "test": "test_real_source_parser_changes_are_individually_attributed",
+      "case": "tests/test_agent_kit_build.py",
+      "old_result": [
+        {
+          "id": "demo@LIMIT",
+          "role": null,
+          "slice_labels": "demo",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Largest batch, in items",
+          "comment_line": 45,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@Registry.register",
+          "role": null,
+          "slice_labels": "demo,demo-cli",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Add one handler",
+          "comment_line": 61,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@Store",
+          "role": null,
+          "slice_labels": "demo",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "The one store",
+          "comment_line": 73,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demolition@Store.drop",
+          "role": null,
+          "slice_labels": "demolition",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Not in the demo family",
+          "comment_line": 82,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@serve",
+          "role": null,
+          "slice_labels": "demo--x",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Serve requests",
+          "comment_line": 96,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@serve.handle",
+          "role": null,
+          "slice_labels": "demo",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Handle one request",
+          "comment_line": 106,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@fetch",
+          "role": null,
+          "slice_labels": "demo",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Fetch one page",
+          "comment_line": 119,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@limits",
+          "role": "limits",
+          "slice_labels": "demo",
+          "kind": "span",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Size limits",
+          "comment_line": 130,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": true,
+          "span_lineno_start": 138,
+          "span_lineno_end": 140
+        },
+        {
+          "id": "demo@quiet",
+          "role": "quiet",
+          "slice_labels": "demo",
+          "kind": "span",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Hidden region",
+          "comment_line": 146,
+          "kind_explicit": true,
+          "show_span": false,
+          "show_span_explicit": true,
+          "span_lineno_start": 154,
+          "span_lineno_end": 154
+        },
+        {
+          "id": "demo@deep",
+          "role": null,
+          "slice_labels": "demo",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Six levels down",
+          "comment_line": 165,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "demo@build",
+          "role": "build",
+          "slice_labels": "demo",
+          "kind": "span",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Build script",
+          "comment_line": 236,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": true,
+          "span_lineno_start": 244,
+          "span_lineno_end": 244
+        },
+        {
+          "id": "demo@service",
+          "role": "service",
+          "slice_labels": "demo",
+          "kind": "span",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Service block",
+          "comment_line": 251,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": true,
+          "span_lineno_start": 259,
+          "span_lineno_end": 260
+        }
+      ],
+      "new_result": [],
+      "clause": "U01 §6.8 literal exclusion: every opener row of this test module sits inside a Python STRING token — the F1 demo fixture texts held in its triple-quoted constants — so no live '#' comment syntax ever opened a block: line 45 demo@LIMIT, 61 demo@Registry.register, 73 demo@Store, 82 demolition@Store.drop, 96 demo@serve, 106 demo@serve.handle, 119 demo@fetch, 130 demo@limits (F1_CORE_PY kind=span mapped span), 146 demo@quiet (F1_CORE_PY kind=span mapped span), 165 demo@deep, 236 demo@build (F1_BUILD_SH kind=span mapped span), 251 demo@service (F1_CONFIG_YAML kind=span mapped span). All 12 beacons disappear; the file's own-language beacons list is now empty (old 12 → new 0) and no other record changes."
+    },
+    {
+      "test": "test_real_source_parser_changes_are_individually_attributed",
+      "case": "tests/test_carto_dry_run_byte_purity.py",
+      "old_result": [
+        {
+          "id": "second",
+          "role": null,
+          "slice_labels": "beta",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "canonical second",
+          "comment_line": 16,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        }
+      ],
+      "new_result": [],
+      "clause": "U01 §6.8 literal exclusion: the file's only opener row — line 16, id second — sits inside the _HYGIENE_FIXTURE bytes literal (b\"\"\"…\"\"\") and is not live '#' comment syntax, so its beacon disappears; the file's own-language beacons list is now empty (old 1 → new 0)."
+    },
+    {
+      "test": "test_real_source_parser_changes_are_individually_attributed",
+      "case": "tests/test_repository_view_source_fidelity.py",
+      "old_result": [
+        {
+          "id": "rvw3@doc-example",
+          "role": "rvw3",
+          "slice_labels": "rvw3",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "The real beacon comment.",
+          "comment_line": 33,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "rvw3@beacon-example",
+          "role": "rvw3",
+          "slice_labels": "rvw3",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "The real comment for beacon_example.",
+          "comment_line": 57,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "rvw4@leading-ast",
+          "role": "rvw4",
+          "slice_labels": "rvw4",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Real AST comment.",
+          "comment_line": 365,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "rvw4@leading-md",
+          "role": "rvw4",
+          "slice_labels": "rvw4",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Real MD comment.",
+          "comment_line": 378,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "rvw4@leading-beacon",
+          "role": "rvw4",
+          "slice_labels": "rvw4",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Real BEACON comment.",
+          "comment_line": 392,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        },
+        {
+          "id": "rvw4@leading-md-ctx",
+          "role": "rvw4",
+          "slice_labels": "rvw4",
+          "kind": "ast",
+          "start_snippet": null,
+          "end_snippet": null,
+          "comment": "Real MDCTX comment.",
+          "comment_line": 426,
+          "kind_explicit": true,
+          "show_span": true,
+          "show_span_explicit": false
+        }
+      ],
+      "new_result": [],
+      "clause": "U01 §6.8 literal exclusion: all six opener rows of this test module sit inside Python STRING tokens — per-case fixture texts held in its string constants — so no live '#' comment syntax opened a block: line 33 rvw3@doc-example, 57 rvw3@beacon-example, 365 rvw4@leading-ast, 378 rvw4@leading-md, 392 rvw4@leading-beacon, 426 rvw4@leading-md-ctx. All six beacons disappear; the file's own-language beacons list is now empty (old 6 → new 0) and no other record changes."
+    },
+    {
+      "test": "test_parsers_default_call_equals_base",
+      "case": "corpus:block-format.md|sql",
+      "old_result": [
+        {
+          "comment": "The invoices table and its indexes",
+          "comment_line": 69,
+          "end_snippet": null,
+          "id": "schema@invoices",
+          "kind": "span",
+          "role": null,
+          "show_span": true,
+          "show_span_explicit": false,
+          "slice_labels": "billing,db",
+          "span_lineno_end": 75,
+          "span_lineno_start": 75,
+          "start_snippet": null
+        }
+      ],
+      "new_result": [],
+      "clause": "U01 §6.8 literal exclusion: the file's only SQL opener row — line 69 '-- @beacon[' (id schema@invoices) — lies in a region the SQL lexical pass reads as a single-quoted literal, so it no longer supplies a live record; the SQL output is empty (old 1 → new 0)."
+    },
+    {
+      "test": "test_map_codebase_equals_base",
+      "case": "corpus:background.js",
+      "old_result": "8c8918e7373d61543703f46a4957fcc114f9be14bc310475c8b08de3d5ee9ed6",
+      "new_result": "c0b2beb1eccd507a7b76267c5631db72b55b63f72f147fd347cac915b0db18e4",
+      "clause": "U01 §6.8 literal-aware JS comment mask: the quoted URL 'https://workflowy.com/*' no longer opens comment state. Removes 87 falsely classified code lines and correctly projects 24 subsequent actual comment bodies; no newly classified comment line, beacon id, label or kind changes. Established line-leading // behavior, JSDoc stars and trailing whitespace are preserved (whole-tree digest old 8c8918e7… → new c0b2beb1…)."
+    },
+    {
+      "test": "test_map_codebase_equals_base",
+      "case": "fixture:vue_outline",
+      "old_result": "fe4685d5c9b31f272acb744b6ec4aa2c5279c27cbf68da7662a9709afdce5e54",
+      "new_result": "5367aaf9b4a9c3eaf0a9c0ac71275802ac0e274343b1cbbe2d5bfe26abf38cb9",
+      "clause": "U01 §6.2 Vue section geometry: the whole-file duplicate warning now aggregates once across the SFC sections, so the mapped outline gains one top node '🚨 Duplicate beacon ID (JS/TS): vo@dup' with _position_hint 'top' (children empty) and the template/script/style section nodes shift down one index; no section content changes (whole-tree digest old fe4685d5… → new 5367aaf9…)."
+    },
+    {
+      "test": "test_parse_vue_outline_equals_base",
+      "case": "fixture:vue_outline",
+      "old_result": [
+        {
+          "children": [
+            {
+              "children": [],
+              "name": "🔱 vo #vo-ui",
+              "note": "BEACON (VUE TEMPLATE SPAN)\nid: vo@tpl_span\nrole: vo\nslice_labels: vo-ui\nkind: span\ncomment: Template span."
+            }
+          ],
+          "name": "⦿ [template]",
+          "note": "VUE_SECTION: template_element\nVUE_START_TAG: <template>\nVUE_CONTENT_ROW0: 0",
+          "priority": 100
+        },
+        {
+          "children": [
+            {
+              "ast_name": "load",
+              "ast_qualname": "vue:script0:load",
+              "ast_type": "function",
+              "children": [],
+              "file_path": "<ROOT>/fixture_vue_outline/outline.vue",
+              "name": "ƒ function load() 🔱 #vo-logic",
+              "note": "AST_QUALNAME: vue:script0:load\nBEACON (JS/TS AST)\nid: vo@dup\nrole: vo\nslice_labels: vo-logic\nkind: ast\ncomment: Script function.",
+              "orig_lineno_end_unused": 38,
+              "orig_lineno_start_unused": 36,
+              "priority": 100
+            },
+            {
+              "ast_name": "a",
+              "ast_qualname": "vue:script0:a",
+              "ast_type": "const_decl",
+              "children": [
+                {
+                  "children": [],
+                  "name": "🔱 vo #vo-logic",
+                  "note": "BEACON (JS/TS SPAN)\nid: vo@script_span\nrole: vo\nslice_labels: vo-logic\nkind: span\n\nSPAN TEXT:\nconst a = load();",
+                  "orig_lineno_end_unused": 44,
+                  "orig_lineno_start_unused": 44
+                }
+              ],
+              "file_path": "<ROOT>/fixture_vue_outline/outline.vue",
+              "name": "ƒ const a",
+              "note": "AST_QUALNAME: vue:script0:a",
+              "orig_lineno_end_unused": 44,
+              "orig_lineno_start_unused": 44,
+              "priority": 200
+            }
+          ],
+          "name": "⦿ [script setup lang=\"ts\"]",
+          "note": "VUE_SECTION: script_element\nVUE_START_TAG: <script setup lang=\"ts\">\nVUE_CONTENT_ROW0: 28\nVUE_SCRIPT_INDEX: 0\nVUE_SCRIPT_LANG: typescript",
+          "priority": 200
+        },
+        {
+          "children": [
+            {
+              "children": [],
+              "name": "🔱 vo #vo-style",
+              "note": "BEACON (VUE STYLE SPAN)\nid: vo@dup\nrole: vo\nslice_labels: vo-style\nkind: span"
+            }
+          ],
+          "name": "⦿ [style scoped]",
+          "note": "VUE_SECTION: style_element\nVUE_START_TAG: <style scoped>\nVUE_CONTENT_ROW0: 49\nVUE_STYLE_INDEX: 0",
+          "priority": 300
+        }
+      ],
+      "new_result": [
+        {
+          "_position_hint": "top",
+          "children": [],
+          "name": "🚨 Duplicate beacon ID (JS/TS): vo@dup",
+          "note": "This file contains multiple @beacon blocks with the same id.\n\nWhy this matters:\n- F12 refresh matches nodes by beacon id.\n- Duplicate ids create ambiguous matches and may cause reorder storms.\n\nFix:\n- Make beacon ids unique (or correct @beacon-close blocks).\n- Then press F12 again."
+        },
+        {
+          "children": [
+            {
+              "children": [],
+              "name": "🔱 vo #vo-ui",
+              "note": "BEACON (VUE TEMPLATE SPAN)\nid: vo@tpl_span\nrole: vo\nslice_labels: vo-ui\nkind: span\ncomment: Template span."
+            }
+          ],
+          "name": "⦿ [template]",
+          "note": "VUE_SECTION: template_element\nVUE_START_TAG: <template>\nVUE_CONTENT_ROW0: 0",
+          "priority": 100
+        },
+        {
+          "children": [
+            {
+              "ast_name": "load",
+              "ast_qualname": "vue:script0:load",
+              "ast_type": "function",
+              "children": [],
+              "file_path": "<ROOT>/fixture_vue_outline/outline.vue",
+              "name": "ƒ function load() 🔱 #vo-logic",
+              "note": "AST_QUALNAME: vue:script0:load\nBEACON (JS/TS AST)\nid: vo@dup\nrole: vo\nslice_labels: vo-logic\nkind: ast\ncomment: Script function.",
+              "orig_lineno_end_unused": 38,
+              "orig_lineno_start_unused": 36,
+              "priority": 100
+            },
+            {
+              "ast_name": "a",
+              "ast_qualname": "vue:script0:a",
+              "ast_type": "const_decl",
+              "children": [
+                {
+                  "children": [],
+                  "name": "🔱 vo #vo-logic",
+                  "note": "BEACON (JS/TS SPAN)\nid: vo@script_span\nrole: vo\nslice_labels: vo-logic\nkind: span\n\nSPAN TEXT:\nconst a = load();",
+                  "orig_lineno_end_unused": 44,
+                  "orig_lineno_start_unused": 44
+                }
+              ],
+              "file_path": "<ROOT>/fixture_vue_outline/outline.vue",
+              "name": "ƒ const a",
+              "note": "AST_QUALNAME: vue:script0:a",
+              "orig_lineno_end_unused": 44,
+              "orig_lineno_start_unused": 44,
+              "priority": 200
+            }
+          ],
+          "name": "⦿ [script setup lang=\"ts\"]",
+          "note": "VUE_SECTION: script_element\nVUE_START_TAG: <script setup lang=\"ts\">\nVUE_CONTENT_ROW0: 28\nVUE_SCRIPT_INDEX: 0\nVUE_SCRIPT_LANG: typescript",
+          "priority": 200
+        },
+        {
+          "children": [
+            {
+              "children": [],
+              "name": "🔱 vo #vo-style",
+              "note": "BEACON (VUE STYLE SPAN)\nid: vo@dup\nrole: vo\nslice_labels: vo-style\nkind: span"
+            }
+          ],
+          "name": "⦿ [style scoped]",
+          "note": "VUE_SECTION: style_element\nVUE_START_TAG: <style scoped>\nVUE_CONTENT_ROW0: 49\nVUE_STYLE_INDEX: 0",
+          "priority": 300
+        }
+      ],
+      "clause": "U01 §6.2 Vue section geometry: parse_vue_outline's whole-file duplicate warning now aggregates once across the SFC sections, so the outline's top level grows 3 → 4 — a leading '🚨 Duplicate beacon ID (JS/TS): vo@dup' node with _position_hint 'top' before the unchanged '⦿ [template]', '⦿ [script setup lang=\"ts\"]' and '⦿ [style scoped]' section nodes."
     }
   ],
   "planned_stop_rule_delta": "beacon_robustness_corpus/area1/area1_c1c2_delta.json",
-  "note": "Original G1 corpus and baseline JSON remain immutable. Named leg-3 structural, recovery, field, wrapper and pairing repairs are explicit old/new overlays, distinct from the frozen 20 stop-rule-only keys. Literal exclusion, Vue section migration and context/slurp migration remain pending. Never regenerate a blanket baseline."
+  "note": "Original G1 corpus and baseline JSON remain immutable. Named leg-3 structural, recovery, field, wrapper and pairing repairs, the leg-4 §6.8 literal exclusions (Python strings/docstrings, JS string/template and SQL quoting, shell/YAML evidence) and the leg-4 §6.2 Vue section geometry (section document order, absolute lines, one aggregated whole-file duplicate warning) are explicit old/new overlays, distinct from the frozen 20 stop-rule-only keys. Context/slurp migration remains pending. Never regenerate a blanket baseline."
 }

@@ -2,7 +2,7 @@
 
 The old implementation swallows neighbours, loses opener/EOF fields, pairs
 substring mentions and skips adjacent closes. These are repair witnesses,
-not accept-both characterization tests. Lexical exclusion joins in leg 4.
+not accept-both characterization tests. Literal examples are never live blocks.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def block(language, bid="bad", kind="ast", close=False, inline=False):
 
 def scan(language, rows, **kwargs):
     snap = source.source_snapshot_from_bytes("\n".join(rows).encode())
-    return snap, source.scan_beacon_structure(snap, language, **kwargs)
+    return snap, nmc._scan_source_beacons(snap, language, **kwargs)
 
 
 def corrupt(language, number):
@@ -71,6 +71,8 @@ def corrupt(language, number):
                           "sql": ["SELECT '", "';"], "shell": ["cat <<'EXAMPLE'", "EXAMPLE"],
                           "yaml": ["sample: |", "next: true"]}
             a, b = boundaries[language]
+            if language == "yaml":
+                example = ["  " + row for row in example]
             rows = [a, *example, b]
     elif number == 12:
         rows = rows[:bracket] + ["values = [", "]"]
@@ -102,6 +104,9 @@ def test_fifteen_by_six_recovery_and_exact_neighbours(language, number, position
     sink = []
     got = PARSERS[language](rows, diagnostics=sink)
     assert got == PARSERS[language](rows)
+    if number in {10, 11}:
+        assert not any(r["fields"].get("id") == "bad" for r in records)
+        assert not any(b.get("id") == "bad" for b in got)
     for bid, piece in [("good-before", before), ("good-after", after)]:
         if piece not in pieces:
             continue

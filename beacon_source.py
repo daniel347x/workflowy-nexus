@@ -8,9 +8,12 @@ This module uses only the standard library and has no mutation machinery.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import bisect
 import hashlib
+import io
 import os
 import re
+import tokenize
 
 from beacon_mutation_contract import parse_beacon_field_lines, _beacon_quote_end
 
@@ -19,7 +22,7 @@ from beacon_mutation_contract import parse_beacon_field_lines, _beacon_quote_end
 #   id=beacon-source@SourceSnapshot,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=One immutable observation: original UTF-8 bytes and hash with a BOM-free parse view plus exact physical lines/endings and original-byte offsets; no IO or mutation in the record.,
+#   comment=One immutable observation: original UTF-8 bytes/hash and BOM-free physical parse coordinates; translates normalized lexer byte indexes back to disk offsets without IO or mutation.,
 # ]
 @dataclass(frozen=True, slots=True)
 class SourceSnapshot:
@@ -32,7 +35,9 @@ class SourceSnapshot:
     element is 3 with a BOM, otherwise 0, including for an empty parse view.
 
     Consumers needing normalized newlines use ``normalized_text`` while
-    retaining the original-byte coordinates for every eventual edit.
+    retaining original-byte coordinates for every eventual edit. Character
+    columns use ``byte_offset``; normalized UTF-8 parser boundaries use
+    ``normalized_byte_offset`` rather than treating parse indexes as disk bytes.
     """
 
     canonical_path: str
@@ -56,6 +61,21 @@ class SourceSnapshot:
         The end-of-content column addresses the start of that line's ending.
         """
         return self.byte_offsets[line - 1] + len(self.physical_lines[line - 1][:column].encode("utf-8"))
+
+    def normalized_byte_offset(self, offset: int) -> int:
+        """Translate a normalized UTF-8 boundary (e.g. tree-sitter) to disk.
+
+        Normalization removes only the file BOM and replaces each physical
+        ending with LF. Interior Unicode separators and UTF-8 columns retain
+        their byte widths. EOF maps to the original EOF, including its ending.
+        """
+        remaining = offset
+        for index, (line, ending) in enumerate(zip(self.physical_lines, self.line_endings)):
+            width = len(line.encode("utf-8"))
+            if remaining <= width:
+                return self.byte_offsets[index] + remaining
+            remaining -= width + bool(ending)
+        return len(self.raw_bytes)
 
 
 # @beacon[
@@ -135,6 +155,239 @@ def _source_line_view(lines: list[str]) -> SourceSnapshot:
     return source_snapshot_from_bytes(text.encode("utf-8", errors="replace"))
 
 
+def _lexical_original_ranges(snapshot: SourceSnapshot, spans: list) -> list[dict]:
+    """Translate normalized character ranges to original half-open byte ranges."""
+    starts = []
+    cursor = 0
+    for line, ending in zip(snapshot.physical_lines, snapshot.line_endings):
+        starts.append(cursor)
+        cursor += len(line) + bool(ending)
+
+    def original(position):
+        if position >= cursor:
+            return len(snapshot.raw_bytes)
+        index = bisect.bisect_right(starts, position) - 1
+        return snapshot.byte_offset(index + 1, position - starts[index])
+
+    return [{"start": original(a), "end": original(b), "certainty": certainty}
+            for a, b, certainty in spans if b > a]
+
+
+def _lexical_quoted_end(text: str, start: int, delimiter: str, *, doubled=False, multiline=True, backslash=True) -> tuple[int, bool]:
+    """A delimiter walk with explicit escape rules, never a syntax parser."""
+    cursor = start + len(delimiter)
+    while cursor < len(text):
+        if backslash and text[cursor] == "\\":
+            cursor += 2
+        elif text.startswith(delimiter, cursor):
+            cursor += len(delimiter)
+            if doubled and text.startswith(delimiter, cursor):
+                cursor += len(delimiter)
+            else:
+                return cursor, True
+        elif not multiline and text[cursor] == "\n":
+            return cursor, False
+        else:
+            cursor += 1
+    return len(text), False
+
+
+# @beacon[
+#   id=beacon-source@python_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Uses Python STRING tokens and a syntax-independent lexical continuation to exclude strings/docstrings; tokenizer failure never drops definite comments and unresolved quotes affect only their own range.,
+# ]
+def python_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
+    """STRING/comment evidence survives tokenizer errors without an AST gate.
+
+    The fallback is only a quote/comment lexer. It supplies the part a failed
+    tokenizer could not reach (including indentation errors), not another
+    structural grammar. A broken single-quoted line recovers at its newline;
+    an unclosed triple quote has genuinely uncertain context to EOF.
+    """
+    text = snapshot.normalized_text
+    starts = [0]
+    starts.extend(match.end() for match in re.finditer("\n", text))
+    tokens = []
+    literal_tokens = {tokenize.STRING}
+    literal_tokens.update(getattr(tokenize, name) for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END") if hasattr(tokenize, name))
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type in literal_tokens or token.type == tokenize.COMMENT:
+                a = starts[token.start[0] - 1] + token.start[1]
+                b = starts[token.end[0] - 1] + token.end[1]
+                tokens.append((a, b, "comment" if token.type == tokenize.COMMENT else "literal"))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    # A token cannot be made less certain by fallback evidence. The walk also
+    # handles f-string token streams on Python versions that split them.
+    spans = []
+    cursor = 0
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "#":
+            end = text.find("\n", cursor)
+            end = len(text) if end < 0 else end
+            spans.append((cursor, end, "comment"))
+            cursor = end
+        elif char in "\"'":
+            delimiter = char * 3 if text.startswith(char * 3, cursor) else char
+            end, complete = _lexical_quoted_end(text, cursor, delimiter, multiline=len(delimiter) == 3)
+            spans.append((cursor, end, "literal" if complete else "uncertain"))
+            cursor = end
+        else:
+            cursor += 1
+    # Token ranges have priority, with fallback only filling non-token gaps.
+    remainder = []
+    token_index = 0
+    for a, b, certainty in spans:
+        while token_index < len(tokens) and tokens[token_index][1] <= a:
+            token_index += 1
+        position = a
+        index = token_index
+        while index < len(tokens) and tokens[index][0] < b:
+            x, y, _ = tokens[index]
+            if position < x:
+                remainder.append((position, min(x, b), certainty))
+            position = max(position, y)
+            index += 1
+        if position < b:
+            remainder.append((position, b, certainty))
+    return _lexical_original_ranges(snapshot, sorted(tokens + remainder))
+
+
+# @beacon[
+#   id=beacon-source@js_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Lexes JS/TS comments strings regexes and template text with an iterative interpolation stack; real expression comments stay live through nested templates and malformed quotes create only local uncertainty.,
+# ]
+def js_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
+    """Lexical ranges only; nested ${...} code is not template literal text.
+
+    No tree-sitter/AST prerequisite. Stack frames avoid recursion on arbitrary
+    content. Broken single-line strings/regexes recover at the newline; an
+    unresolved raw template segment remains uncertain to its actual boundary.
+    """
+    text = snapshot.normalized_text
+    spans = []
+    stack = [{"mode": "code", "depth": 0, "regex": True, "parens": [], "control": False}]
+    cursor = 0
+    while cursor < len(text):
+        frame = stack[-1]
+        if frame["mode"] == "template":
+            start = cursor
+            while cursor < len(text):
+                if text[cursor] == "\\":
+                    cursor += 2
+                elif text[cursor] == "`":
+                    cursor += 1
+                    spans.append((start, cursor, "literal"))
+                    stack.pop()
+                    stack[-1]["regex"] = False
+                    break
+                elif text.startswith("${", cursor):
+                    cursor += 2
+                    spans.append((start, cursor, "literal"))
+                    stack.append({"mode": "expression", "depth": 1, "regex": True, "parens": [], "control": False})
+                    break
+                else:
+                    cursor += 1
+            else:
+                spans.append((start, len(text), "uncertain"))
+            continue
+        char = text[cursor]
+        if text.startswith("//", cursor):
+            end = text.find("\n", cursor)
+            end = len(text) if end < 0 else end
+            spans.append((cursor, end, "comment"))
+            cursor = end
+        elif text.startswith("/*", cursor):
+            end = text.find("*/", cursor + 2)
+            end = len(text) if end < 0 else end + 2
+            spans.append((cursor, end, "comment"))
+            cursor = end
+        elif char in "\"'":
+            end, complete = _lexical_quoted_end(text, cursor, char, multiline=False)
+            spans.append((cursor, end, "literal" if complete else "uncertain"))
+            cursor = end
+            frame["regex"] = False
+        elif char == "`":
+            spans.append((cursor, cursor + 1, "literal"))
+            cursor += 1
+            stack.append({"mode": "template"})
+        elif char == "/" and frame["regex"]:
+            start = cursor
+            cursor += 1
+            bracket = False
+            complete = False
+            while cursor < len(text) and text[cursor] != "\n":
+                c = text[cursor]
+                if c == "\\":
+                    cursor += 2
+                    continue
+                if c == "[":
+                    bracket = True
+                elif c == "]":
+                    bracket = False
+                elif c == "/" and not bracket:
+                    cursor += 1
+                    complete = True
+                    break
+                cursor += 1
+            spans.append((start, cursor, "literal" if complete else "uncertain"))
+            frame["regex"] = False
+        elif char.isalpha() or char in "_$":
+            start = cursor
+            cursor += 1
+            while cursor < len(text) and (text[cursor].isalnum() or text[cursor] in "_$"):
+                cursor += 1
+            word = text[start:cursor]
+            frame["control"] = word in {"if", "while", "for", "with", "switch", "catch"}
+            frame["regex"] = frame["control"] or word in {"return", "throw", "case", "delete", "typeof", "void", "new", "yield", "await", "else", "do", "in", "of", "instanceof"}
+        elif char == "(":
+            frame["parens"].append(frame["control"])
+            frame["control"] = False
+            frame["regex"] = True
+            cursor += 1
+        elif char == ")":
+            frame["regex"] = frame["parens"].pop() if frame["parens"] else False
+            cursor += 1
+        elif char == "{":
+            if frame["mode"] == "expression":
+                frame["depth"] += 1
+            frame["regex"] = True
+            cursor += 1
+        elif char == "}":
+            cursor += 1
+            if frame["mode"] == "expression":
+                frame["depth"] -= 1
+                if not frame["depth"]:
+                    spans.append((cursor - 1, cursor, "literal"))
+                    stack.pop()
+            frame["regex"] = False
+        elif not char.isspace():
+            # Numeric tokens, array closes and postfix ++/-- end expressions.
+            if char in "+-" and text.startswith(char * 2, cursor):
+                cursor += 2
+            else:
+                frame["regex"] = not (char.isdigit() or char in "].")
+                cursor += 1
+        else:
+            cursor += 1
+    return _lexical_original_ranges(snapshot, spans)
+
+
+def source_lexical_evidence(snapshot: SourceSnapshot, language: str) -> list[dict]:
+    """Select a language lexer; none of these adapters recognizes a beacon."""
+    adapter = {"python": python_lexical_evidence, "js": js_lexical_evidence,
+               "js_ts": js_lexical_evidence, "vue": js_lexical_evidence,
+               "sql": sql_lexical_evidence, "sh": shell_lexical_evidence,
+               "shell": shell_lexical_evidence, "yaml": yaml_lexical_evidence}.get(language)
+    return adapter(snapshot) if adapter else []
+
+
 def _beacon_marker(text: str) -> tuple[str, int] | None:
     if text.startswith("@beacon-close["):
         return "close", len("@beacon-close[")
@@ -168,13 +421,13 @@ def _beacon_inline_bracket(text: str) -> int | None:
 #   id=beacon-source@_beacon_comment_rows,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Builds physical comment-body evidence with original columns and actual C/HTML wrapper ownership; excludes Markdown fences and bounds missing wrappers without borrowing an independent comment region.,
+#   comment=Builds physical comment-body geometry with original columns and C/HTML wrapper ownership; subtracts lexical literal evidence before wrapper detection, excludes Markdown fences and clips actual section byte bounds.,
 # ]
-def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, end: int) -> list[dict]:
+def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, end: int, evidence=(), byte_start=None, byte_end=None) -> list[dict]:
     """Comment evidence/ownership only; marker and field grammar live elsewhere.
 
-    Later lexical adapters can subtract literal/uncertain ranges. Markdown
-    fences already exclude examples here. Incomplete wrappers stop locally at
+    Lexical literals cannot open a wrapper or supply structural rows. Markdown
+    fences exclude examples here. Incomplete wrappers stop locally at
     a new wrapper, a heading/fence, or a new independently prefixed marker.
     """
     rows = []
@@ -185,10 +438,26 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
         ("/*", "*/", "c") if language in {"js", "js_ts", "vue"} else None)
     active = None
     fence_char, fence_len = "", 0
+    literals = sorted((r for r in evidence if r["certainty"] == "literal"), key=lambda r: r["start"])
+    literal_index = 0
     for index in range(start - 1, end):
         raw = lines[index]
+        if byte_start is not None or byte_end is not None:
+            left = max(snapshot.byte_offsets[index], byte_start or 0)
+            right = min(snapshot.byte_offset(index + 1, len(raw)), len(snapshot.raw_bytes) if byte_end is None else byte_end)
+            if right <= left:
+                rows.append({"line": index + 1, "text": "", "column": 0, "form": None, "wrapper": None})
+                continue
+            column_start = len(snapshot.raw_bytes[snapshot.byte_offsets[index]:left].decode("utf-8"))
+            raw = " " * column_start + snapshot.raw_bytes[left:right].decode("utf-8")
         stripped = raw.lstrip()
         column = len(raw) - len(stripped)
+        offset = snapshot.byte_offset(index + 1, column)
+        while literal_index < len(literals) and literals[literal_index]["end"] <= offset:
+            literal_index += 1
+        if literal_index < len(literals) and literals[literal_index]["start"] <= offset < literals[literal_index]["end"]:
+            rows.append({"line": index + 1, "text": stripped, "column": column, "form": None, "wrapper": None})
+            continue
         fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw) if language == "markdown" else None
         if active is not None:
             # A new wrapper or definite line-comment marker is not owned by
@@ -269,10 +538,10 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
 #   id=beacon-source@_beacon_record,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Collects one bounded open/close record with shared located fields and original-byte ownership; reprocesses neighbours, preserves EOF/incomplete fields and exposes repair candidates rather than inventing a deletion extent.,
+#   comment=Collects one bounded open/close record with located fields and section-clipped original-byte ownership; reprocesses neighbours and preserves incomplete fields/repair candidates without inventing a whole-line deletion extent.,
 # ]
 def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, section: dict) -> tuple[dict, int]:
-    """Collect one bounded block, reprocessing a neighbour rather than owning it."""
+    """Collect a bounded block, owning neither neighbours nor section tags."""
     first = rows[index]
     marker, marker_size = _beacon_marker(first["text"])
     wrapper = first["wrapper"]
@@ -282,7 +551,7 @@ def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, secti
     field_rows = []
     bracket_range = None
     end_line = None
-    reason = "section_end" if section["end_line"] < len(snapshot.physical_lines) else "eof"
+    reason = "section_end" if section["end_line"] < len(snapshot.physical_lines) or section.get("end_byte", len(snapshot.raw_bytes)) < len(snapshot.raw_bytes) else "eof"
     offending = None
     read_end = opener_range[1]
     cursor = index
@@ -374,8 +643,11 @@ def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, secti
         suffix_bytes = snapshot.raw_bytes[owned[1]:content_end]
         # Line-comment sugar is part of its own whole-line write ownership.
         if not wrapper:
-            whole_line_extent = (first_line - 1, last_line - 1)
-            write_ranges = [(line_start, snapshot.byte_offsets[last_line])]
+            left = max(line_start, section.get("start_byte", line_start))
+            right = min(snapshot.byte_offsets[last_line], section.get("end_byte", snapshot.byte_offsets[last_line]))
+            if left == line_start and right == snapshot.byte_offsets[last_line]:
+                whole_line_extent = (first_line - 1, last_line - 1)
+            write_ranges = [(left, right)]
         elif not prefix_bytes.strip() and not suffix_bytes.strip() and dedicated:
             whole_line_extent = (first_line - 1, last_line - 1)
             write_ranges = [(line_start, snapshot.byte_offsets[last_line])]
@@ -408,21 +680,22 @@ def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, secti
 #   id=beacon-source@_pair_beacon_records,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Processes every complete exact-id close once within its section; pairs distinct interleaved/nested spans, preserves empty/open-only ranges and retains ambiguous candidate relations without guessing a destructive target.,
+#   comment=Processes complete exact-id closes once within their section; retains distinct nested/interleaved and empty pairs, bounds open-only byte ranges to the actual section and never pairs a lexically uncertain close.,
 # ]
 def _pair_beacon_records(records: list[dict], snapshot: SourceSnapshot, section: dict) -> None:
-    """Pair each complete exact-id close once; retain ambiguous candidate edges."""
+    """Pair definite closes once; keep ambiguous edges and actual section EOF."""
     pending: dict[str, list[dict]] = {}
     for record in records:
         bid = record["fields"].get("id")
         if record["marker"] == "open":
             if (record["fields"].get("kind") or "span").strip().lower() != "span" or not bid:
                 continue
-            record["pair_state"] = "ambiguous" if record["id_conflicting"] else "open_only"
-            if not record["id_conflicting"]:
+            uncertain = record["literal_certainty"] == "uncertain"
+            record["pair_state"] = "ambiguous" if record["id_conflicting"] or uncertain else "open_only"
+            if not record["id_conflicting"] and not uncertain:
                 pending.setdefault(bid, []).append(record)
             continue
-        if not record["complete"] or record["id_conflicting"] or not bid:
+        if not record["complete"] or record["literal_certainty"] == "uncertain" or record["id_conflicting"] or not bid:
             record["pair_state"] = "incomplete" if not record["complete"] else "ambiguous"
             continue
         candidates = pending.get(bid, [])
@@ -454,7 +727,7 @@ def _pair_beacon_records(records: list[dict], snapshot: SourceSnapshot, section:
         if record["pair_state"] == "open_only":
             a = (snapshot.byte_offsets[record["line_extent"][1] + 1] if record["line_extent"]
                  else record["wrapper_range"][1] if record["wrapper_range"] else record["read_end"])
-            b = snapshot.byte_offsets[section["end_line"]]
+            b = section.get("end_byte", snapshot.byte_offsets[section["end_line"]])
             record["inner_range"] = (a, b)
             record["inner_lines"] = (record["line_extent"][1] + 2 if record["line_extent"] else record["read_end_line"] + 1,
                                       section["end_line"])
@@ -464,22 +737,28 @@ def _pair_beacon_records(records: list[dict], snapshot: SourceSnapshot, section:
 #   id=beacon-source@scan_beacon_structure,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Single in-memory structural authority: bounded comment-owned open/close records with original-byte fields/wrappers and incomplete read data; stop locally and pair complete exact ids once, retaining ambiguity candidates without a file-wide gate.,
+#   comment=Single in-memory structural authority: bounded original-byte records with lexical evidence and exact SFC section limits; excludes literals, localizes uncertainty and pairs definite exact-id closes without a file-wide gate.,
 # ]
 def scan_beacon_structure(
     snapshot: SourceSnapshot, language: str, *, evidence: list | None = None,
     section_type: str | None = None, section_start: int = 1, section_end: int | None = None,
+    section_byte_start: int | None = None, section_byte_end: int | None = None,
 ) -> list[dict]:
     """Return bounded records; no IO, syntax prerequisite or content exceptions.
 
     ``evidence`` contains half-open original-byte ranges with certainty literal
     or uncertain. Adapters supply language lexical evidence, not block grammar.
-    Section coordinates are absolute physical lines in the supplied snapshot.
+    Section coordinates are absolute physical lines and optional original-byte
+    limits in the supplied snapshot (never normalized tree-sitter indexes).
     """
     end = len(snapshot.physical_lines) if section_end is None else min(section_end, len(snapshot.physical_lines))
     start = max(1, section_start)
     section = {"type": section_type or language, "start_line": start, "end_line": end}
-    rows = _beacon_comment_rows(snapshot, language, start, end)
+    if section_byte_start is not None:
+        section["start_byte"] = section_byte_start
+    if section_byte_end is not None:
+        section["end_byte"] = section_byte_end
+    rows = _beacon_comment_rows(snapshot, language, start, end, evidence or (), section_byte_start, section_byte_end)
     records = []
     index = 0
     while index < len(rows):
@@ -491,12 +770,493 @@ def scan_beacon_structure(
                 index += 1
                 continue
             record, index = _beacon_record(snapshot, rows, index, section)
+            # Any uncertainty in owned metadata affects this block only. It
+            # cannot authorize a close or a whole-block replacement.
+            if any(r.get("certainty") == "uncertain" and r["start"] < record["read_end"] and offset < r["end"] for r in evidence or ()):
+                certainty = "uncertain"
             record["literal_certainty"] = certainty
             if certainty == "uncertain":
                 record["write_ranges"] = record["line_extent"] = None
+                record["repair_unambiguous"] = False
                 record["diagnostics"].append({"code": "lexical_uncertainty", "line": record["line"]})
             records.append(record)
         else:
             index += 1
     _pair_beacon_records(records, snapshot, section)
     return records
+
+
+# ---------------------------------------------------------------------------
+# SQL, shell and YAML lexical evidence
+# ---------------------------------------------------------------------------
+
+
+def _sql_line_leading(text: str, index: int) -> bool:
+    """True when only line-start whitespace precedes this position."""
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] in " \t":
+        cursor -= 1
+    return cursor < 0 or text[cursor] == "\n"
+
+
+def _sql_dollar_quote(text: str, index: int) -> str | None:
+    """The $tag$ delimiter of a PostgreSQL dollar-quoted body, or None.
+
+    A dollar sign inside an identifier and a positional parameter ($1) are
+    not openers; the tag obeys identifier rules and contains no dollar.
+    """
+    if index and (text[index - 1].isalnum() or text[index - 1] in "_$"):
+        return None
+    cursor = index + 1
+    if cursor < len(text) and text[cursor] == "$":
+        return "$$"
+    if cursor >= len(text) or not (text[cursor].isalpha() or text[cursor] == "_"):
+        return None
+    while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == "_"):
+        cursor += 1
+    if cursor < len(text) and text[cursor] == "$":
+        return text[index:cursor + 1]
+    return None
+
+
+def _lexical_escaped_delimiter(text: str, start: int, end: int, delimiter: str) -> bool:
+    """True when an escaped delimiter sits inside one completed region.
+
+    A delimiter character behind an odd backslash run is the one place a
+    completed region's extent can depend on which dialect's escape rule
+    applies, so such a region is never claimed as definitely literal.
+    """
+    for index in range(start, min(end, len(text))):
+        if text[index] != delimiter:
+            continue
+        back = 0
+        cursor = index - 1
+        while cursor >= start and text[cursor] == "\\":
+            back += 1
+            cursor -= 1
+        if back % 2:
+            return True
+    return False
+
+
+# @beacon[
+#   id=beacon-source@sql_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=One bounded lexical pass over the normalized source: SQL line and nested block comments are recognized first, then single/double/backtick strings with doubled quotes, E-strings and $tag$ bodies. A completed region is literal; an unterminated one or a dialect-dependent backslash-escaped delimiter stays locally uncertain, so examples never become live blocks and no later comment is suppressed.,
+# ]
+def sql_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
+    """Comment and string certainty only; never a block, field or dialect parser."""
+    text = snapshot.normalized_text
+    size = len(text)
+    spans: list[tuple[int, int, str]] = []
+    cursor = 0
+    while cursor < size:
+        char = text[cursor]
+        if text.startswith("--", cursor):
+            end = text.find("\n", cursor)
+            spans.append((cursor, size if end < 0 else end, "comment"))
+            cursor = size if end < 0 else end
+        elif char == "#" and _sql_line_leading(text, cursor):
+            # A line-leading '#' comment (MySQL/MariaDB); elsewhere '#' is an
+            # ordinary operator character and never opens one.
+            end = text.find("\n", cursor)
+            spans.append((cursor, size if end < 0 else end, "comment"))
+            cursor = size if end < 0 else end
+        elif text.startswith("/*", cursor):
+            # PostgreSQL block comments nest; the scan stays total either way.
+            end = cursor + 2
+            depth = 1
+            while depth and end < size:
+                if text.startswith("/*", end):
+                    depth += 1
+                    end += 2
+                elif text.startswith("*/", end):
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+            spans.append((cursor, end, "comment"))
+            cursor = end
+        elif char == "$":
+            delimiter = _sql_dollar_quote(text, cursor)
+            if delimiter is None:
+                cursor += 1
+                continue
+            close = text.find(delimiter, cursor + len(delimiter))
+            end = size if close < 0 else close + len(delimiter)
+            spans.append((cursor, end, "literal" if close >= 0 else "uncertain"))
+            cursor = end
+        elif char in "'\"`":
+            # E'...' makes backslash escapes definite; a plain quote's
+            # backslash rule is dialect-dependent.
+            prefix = text[cursor - 1:cursor].lower()
+            definite = (prefix == "e"
+                        and (cursor < 2 or not (text[cursor - 2].isalnum() or text[cursor - 2] == "_")))
+            end, complete = _lexical_quoted_end(text, cursor, char, doubled=True, multiline=True)
+            if complete and not definite and _lexical_escaped_delimiter(text, cursor, end, char):
+                spans.append((cursor, end, "uncertain"))
+            else:
+                spans.append((cursor, end, "literal" if complete else "uncertain"))
+            cursor = end
+        else:
+            cursor += 1
+    return _lexical_original_ranges(snapshot, sorted(spans))
+
+
+def _shell_word_break(text: str, index: int) -> bool:
+    """True when the '#' at this position begins a comment word."""
+    if index == 0:
+        return True
+    return text[index - 1] in " \t\n;|&()<>"
+
+
+def _shell_heredoc_header(text: str, index: int):
+    """(delimiter, strip_tabs, end) for a << or <<- operator; None otherwise.
+
+    A here-string (<<<) is not a here-document. Arithmetic shifts are excluded
+    by the caller's arithmetic frame, not by forbidding legal delimiter words
+    such as 123 or $END. Quote removal follows shell single/double rules.
+    """
+    size = len(text)
+    cursor = index + 2
+    if cursor < size and text[cursor] == "<":
+        return None
+    strip_tabs = False
+    if cursor < size and text[cursor] == "-":
+        strip_tabs = True
+        cursor += 1
+    while cursor < size and text[cursor] in " \t":
+        cursor += 1
+    if cursor >= size or text[cursor] in "\n;&|()<>`":
+        return None
+    pieces: list[str] = []
+    while cursor < size:
+        char = text[cursor]
+        if char in " \t\n;&|()<>`":
+            break
+        if char in "'\"":
+            end, complete = _lexical_quoted_end(text, cursor, char, multiline=True, backslash=char != "'")
+            if not complete:
+                return None
+            pieces.append(text[cursor + 1:end - 1])
+            cursor = end
+        elif char == "\\":
+            pieces.append(text[cursor + 1:cursor + 2])
+            cursor += 2
+        else:
+            pieces.append(char)
+            cursor += 1
+    if not pieces:
+        return None
+    return "".join(pieces), strip_tabs, cursor
+
+
+def _shell_heredoc_bodies(text: str, cursor: int, pending: list, spans: list) -> int:
+    """Consume every queued here-document body; return the cursor after them.
+
+    Bodies queue in source order and each one ends at its own delimiter line
+    (leading tabs stripped only for <<-). A body with no delimiter line stays
+    uncertain to EOF rather than being claimed as literal.
+    """
+    size = len(text)
+    for delimiter, strip_tabs in pending:
+        if cursor > size:
+            break
+        start = cursor
+        found = None
+        while cursor < size:
+            line_end = text.find("\n", cursor)
+            stop = size if line_end < 0 else line_end
+            line = text[cursor:stop]
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                found = cursor
+                cursor = stop if line_end < 0 else line_end + 1
+                break
+            cursor = stop if line_end < 0 else line_end + 1
+        if found is None:
+            cursor = size
+        spans.append((start, found if found is not None else size,
+                      "literal" if found is not None else "uncertain"))
+    pending.clear()
+    return cursor
+
+
+# @beacon[
+#   id=beacon-source@shell_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Lexes shell comment words and single/ANSI/double quotes with command-substitution nesting; consumes queued << / <<- bodies with legal quoted or numeric delimiters, excluding <<< and arithmetic shifts. Unresolved regions stay local evidence, not a file-wide gate.,
+# ]
+def shell_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
+    """Comment/quote/heredoc evidence, including arithmetic-vs-redirection context."""
+    text = snapshot.normalized_text
+    size = len(text)
+    spans: list[tuple[int, int, str]] = []
+    stack: list[dict] = [{"kind": "code", "end": None}]
+    pending: list[tuple[str, bool]] = []
+    cursor = 0
+
+    def resume() -> None:
+        """Restart an interrupted double-quoted literal after nested code."""
+        if stack and stack[-1]["kind"] == "double" and stack[-1]["literal_start"] is None:
+            stack[-1]["literal_start"] = cursor
+
+    while cursor < size:
+        frame = stack[-1]
+        kind = frame["kind"]
+        if kind == "code":
+            char = text[cursor]
+            end_kind = frame["end"]
+            if char == "\\":
+                cursor += 2
+            elif char == "\n":
+                cursor += 1
+                if pending:
+                    cursor = _shell_heredoc_bodies(text, cursor, pending, spans)
+            elif char == "#" and end_kind not in {"arith", "arith_bracket"} and _shell_word_break(text, cursor):
+                end = text.find("\n", cursor)
+                spans.append((cursor, size if end < 0 else end, "comment"))
+                cursor = size if end < 0 else end
+            elif char == "'":
+                # Shell single quotes never take a backslash escape.
+                end = text.find("'", cursor + 1)
+                spans.append((cursor, size if end < 0 else end + 1,
+                              "literal" if end >= 0 else "uncertain"))
+                cursor = size if end < 0 else end + 1
+            elif text.startswith("$'", cursor):
+                walk = cursor + 2
+                while walk < size and text[walk] != "'":
+                    walk += 2 if text[walk] == "\\" else 1
+                closed = walk < size
+                spans.append((cursor, walk + 1 if closed else size,
+                              "literal" if closed else "uncertain"))
+                cursor = walk + 1 if closed else size
+            elif char == '"':
+                stack.append({"kind": "double", "start": cursor, "literal_start": cursor})
+                cursor += 1
+            elif text.startswith('$"', cursor):
+                stack.append({"kind": "double", "start": cursor, "literal_start": cursor})
+                cursor += 2
+            elif char == "`":
+                if end_kind == "backtick":
+                    stack.pop()
+                    cursor += 1
+                    resume()
+                else:
+                    stack.append({"kind": "code", "end": "backtick"})
+                    cursor += 1
+            elif text.startswith("$((", cursor):
+                stack.append({"kind": "code", "end": "arith", "depth": 2})
+                cursor += 3
+            elif text.startswith("$[", cursor):
+                stack.append({"kind": "code", "end": "arith_bracket", "depth": 1})
+                cursor += 2
+            elif text.startswith("$(", cursor):
+                stack.append({"kind": "code", "end": "paren", "depth": 1})
+                cursor += 2
+            elif text.startswith("((", cursor) and end_kind != "arith":
+                stack.append({"kind": "code", "end": "arith", "depth": 2})
+                cursor += 2
+            elif char == "(" and end_kind in ("paren", "arith"):
+                frame["depth"] = frame["depth"] + 1
+                cursor += 1
+            elif char == ")" and end_kind in ("paren", "arith"):
+                frame["depth"] = frame["depth"] - 1
+                cursor += 1
+                if frame["depth"] <= 0:
+                    stack.pop()
+                    resume()
+            elif char in "[]" and end_kind == "arith_bracket":
+                frame["depth"] += 1 if char == "[" else -1
+                cursor += 1
+                if frame["depth"] <= 0:
+                    stack.pop()
+                    resume()
+            elif text.startswith("<<<", cursor) and end_kind not in {"arith", "arith_bracket"}:
+                cursor += 3          # a here-string operator, never a heredoc
+            elif text.startswith("<<", cursor) and end_kind not in {"arith", "arith_bracket"}:
+                header = _shell_heredoc_header(text, cursor)
+                if header is None:
+                    cursor += 1
+                else:
+                    delimiter, strip_tabs, cursor = header
+                    pending.append((delimiter, strip_tabs))
+            else:
+                cursor += 1
+        elif kind == "double":
+            literal_start = frame["literal_start"]
+            while cursor < size:
+                char = text[cursor]
+                if char == "\\":
+                    cursor += 2
+                elif char == '"':
+                    spans.append((literal_start, cursor + 1, "literal"))
+                    stack.pop()
+                    cursor += 1
+                    break
+                elif text.startswith("$((", cursor):
+                    spans.append((literal_start, cursor, "literal"))
+                    frame["literal_start"] = None
+                    stack.append({"kind": "code", "end": "arith", "depth": 2})
+                    cursor += 3
+                    break
+                elif text.startswith("$[", cursor):
+                    spans.append((literal_start, cursor, "literal"))
+                    frame["literal_start"] = None
+                    stack.append({"kind": "code", "end": "arith_bracket", "depth": 1})
+                    cursor += 2
+                    break
+                elif text.startswith("$(", cursor):
+                    spans.append((literal_start, cursor, "literal"))
+                    frame["literal_start"] = None
+                    stack.append({"kind": "code", "end": "paren", "depth": 1})
+                    cursor += 2
+                    break
+                elif char == "`":
+                    spans.append((literal_start, cursor, "literal"))
+                    frame["literal_start"] = None
+                    stack.append({"kind": "code", "end": "backtick"})
+                    cursor += 1
+                    break
+                else:
+                    cursor += 1
+        else:
+            cursor += 1
+    for frame in reversed(stack):
+        if frame["kind"] == "double" and frame["literal_start"] is not None and frame["literal_start"] < size:
+            spans.append((frame["literal_start"], size, "uncertain"))
+    return _lexical_original_ranges(snapshot, sorted(spans))
+
+
+def _yaml_dash_position(text: str, index: int) -> bool:
+    """True when the '-' at this position is a sequence dash."""
+    if text[index] != "-":
+        return False
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] in " \t":
+        cursor -= 1
+    return cursor < 0 or text[cursor] in "\n-"
+
+
+def _yaml_node_position(text: str, index: int, flow: bool = False) -> bool:
+    """True when a |, >, ' or " here begins a node value.
+
+    A line start, mapping colon or sequence dash opens a node. Brackets and
+    commas open a node only within an actual flow collection, not when they
+    are punctuation belonging to a plain scalar.
+    """
+    before = index - 1
+    while before >= 0 and text[before] in " \t":
+        before -= 1
+    return (before < 0 or text[before] in "\n:"
+            or (flow and text[before] in "[{,?")
+            or (text[before] == "-" and _yaml_dash_position(text, before)))
+
+
+def _yaml_block_header(text: str, index: int):
+    """The end of a |/> indicator line after chomp/indent digits, or None."""
+    size = len(text)
+    cursor = index + 1
+    while cursor < size and text[cursor] in "+-0123456789":
+        cursor += 1
+    while cursor < size and text[cursor] in " \t":
+        cursor += 1
+    if cursor >= size:
+        return size
+    if text[cursor] == "#":
+        line_end = text.find("\n", cursor)
+        return size if line_end < 0 else line_end
+    if text[cursor] == "\n":
+        return cursor
+    return None
+
+
+def _yaml_block_body(text: str, index: int, line_end: int, spans: list) -> int:
+    """Mark one block scalar's actual indented body; return the next cursor.
+
+    Honor an explicit indent relative to the containing mapping/sequence;
+    otherwise the first nonblank content line determines it. Extra indentation
+    on that first line must not hide later, less-indented scalar content.
+    """
+    size = len(text)
+    line_start = text.rfind("\n", 0, index) + 1
+    base = 0
+    while line_start + base < size and text[line_start + base] in " \t":
+        base += 1
+    prefix = text[line_start:index]
+    last_dash = None
+    while True:
+        dash = re.match(r"-[ \t]+", prefix[base:])
+        if dash is None:
+            break
+        last_dash = base
+        base += dash.end()
+    if last_dash is not None and ":" not in prefix[base:]:
+        base = last_dash
+    first = size if line_end >= size else line_end + 1
+    cursor = first
+    header = text[index:line_end].split("#", 1)[0].strip()
+    explicit = next((int(char) for char in header[1:] if char in "123456789"), None)
+    indent = base + explicit if explicit is not None else None
+    body_end = first
+    while cursor < size:
+        stop = text.find("\n", cursor)
+        stop = size if stop < 0 else stop
+        content = text[cursor:stop].lstrip(" \t")
+        if content:
+            current = stop - cursor - len(content)
+            if indent is None:
+                if current <= base:
+                    return first
+                indent = current
+            elif current < indent:
+                break
+            body_end = size if stop >= size else stop + 1
+        elif indent is not None:
+            body_end = size if stop >= size else stop + 1
+        cursor = size if stop >= size else stop + 1
+    if indent is None:
+        return first
+    spans.append((first, body_end, "literal"))
+    return body_end
+
+
+# @beacon[
+#   id=beacon-source@yaml_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Lexes YAML comments before block/flow quoted scalars with their actual single/double escape rules and |/> block bodies with explicit or inferred indentation; plain-scalar punctuation stays text and unterminated quotes create only local uncertainty.,
+# ]
+def yaml_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
+    """Lexical scalar evidence with real indentation/escapes, not YAML syntax validation."""
+    text = snapshot.normalized_text
+    size = len(text)
+    spans: list[tuple[int, int, str]] = []
+    cursor = 0
+    flow = []
+    while cursor < size:
+        char = text[cursor]
+        if char == "#" and (cursor == 0 or text[cursor - 1] in " \t\n"):
+            end = text.find("\n", cursor)
+            spans.append((cursor, size if end < 0 else end, "comment"))
+            cursor = size if end < 0 else end
+        elif char in "[{" and _yaml_node_position(text, cursor, bool(flow)):
+            flow.append(char)
+            cursor += 1
+        elif char in "]}" and flow:
+            flow.pop()
+            cursor += 1
+        elif char in "|>" and not flow and _yaml_node_position(text, cursor):
+            line_end = _yaml_block_header(text, cursor)
+            if line_end is None:
+                cursor += 1
+            else:
+                cursor = _yaml_block_body(text, cursor, line_end, spans)
+        elif char in "'\"" and _yaml_node_position(text, cursor, bool(flow)):
+            end, complete = _lexical_quoted_end(text, cursor, char, doubled=char == "'", multiline=True, backslash=char != "'")
+            spans.append((cursor, end, "literal" if complete else "uncertain"))
+            cursor = end
+        else:
+            cursor += 1
+    return _lexical_original_ranges(snapshot, sorted(spans))

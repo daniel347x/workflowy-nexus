@@ -31,7 +31,9 @@ from beacon_mutation_contract import (  # noqa: F401
     beacon_field_unknown_keys,
     normalize_beacon_id,
 )
-from beacon_source import SourceSnapshot, physical_source_lines, read_source_snapshot, _source_line_view, scan_beacon_structure
+from beacon_source import (SourceSnapshot, physical_source_lines, read_source_snapshot, source_snapshot_from_bytes,
+                           _source_line_view, scan_beacon_structure, source_lexical_evidence,
+                           js_lexical_evidence)
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -837,11 +839,13 @@ def _beacon_block_diagnostic(
 #   id=beacon-source@_parse_structural_beacons,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Compatibility projection of the one scanner: preserves language list shapes and semantic defaults while recovering incomplete records locally; diagnostics and span geometry come only from structural records.,
+#   comment=Compatibility projection of lexical-aware structural records: preserves language list shapes/defaults and local incomplete reads; supplied snapshot/section records avoid rescanning or losing original-byte geometry.,
 # ]
-def _parse_structural_beacons(language: str, lines: list[str], diagnostics: list | None = None) -> list[dict]:
-    """Project records, not another opener/end/pair grammar, into legacy lists."""
-    records = scan_beacon_structure(_source_line_view(lines), language)
+def _parse_structural_beacons(language: str, lines: list[str], diagnostics: list | None = None, *, snapshot=None, records=None) -> list[dict]:
+    """Project lexical-aware records, optionally supplied by an SFC section."""
+    if records is None:
+        snapshot = snapshot if snapshot is not None else _source_line_view(lines)
+        records = _scan_source_beacons(snapshot, language)
     beacons = []
     for record in records:
         if record["marker"] != "open":
@@ -886,6 +890,23 @@ def _parse_structural_beacons(language: str, lines: list[str], diagnostics: list
                 if record["pair_state"] == "matched":
                     diagnostics.append({"record": "close_match", "line": record["line"], "opener_line": record["opener_line"]})
     return beacons
+
+
+def _scan_source_beacons(snapshot: SourceSnapshot, language: str, **kwargs) -> list[dict]:
+    """Feed section-local lexical evidence to the original-coordinate scanner.
+
+    An SFC section never inherits quote state from another language's section.
+    Only the lexical evidence view is sliced; structural records keep the
+    original snapshot, byte ranges and physical line numbers throughout.
+    """
+    if any(key in kwargs for key in ("section_start", "section_end", "section_byte_start", "section_byte_end")):
+        left = kwargs.get("section_byte_start", snapshot.byte_offsets[max(0, kwargs.get("section_start", 1) - 1)])
+        right = kwargs.get("section_byte_end", snapshot.byte_offsets[kwargs.get("section_end", len(snapshot.physical_lines))])
+        local = source_snapshot_from_bytes(snapshot.raw_bytes[left:right])
+        evidence = [{**r, "start": r["start"] + left, "end": r["end"] + left} for r in source_lexical_evidence(local, language)]
+    else:
+        evidence = source_lexical_evidence(snapshot, language)
+    return scan_beacon_structure(snapshot, language, evidence=evidence, **kwargs)
 
 
 def _markdown_beacon_snippet_range(beacon: dict, lines: list[str], records: list[dict]) -> None:
@@ -5585,76 +5606,50 @@ def parse_file_outline(
 #   role=_build_js_comment_mask,
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
+#   comment=Projects shared JS/TS lexical comments into the established mask/body surface: line comments must lead the line, inline C comments keep their old projection, and literal/template text never opens comment state; real interpolation comments remain live.,
 # ]
 def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]:
-    """Build a per-line comment mask + cleaned-text array for JS/TS source.
+    """Project shared lexical comments, without a private beacon grammar.
 
-    Returns ``(comment_mask, cleaned)`` where ``comment_mask[i]`` is True iff
-    line ``i+1`` is part of a JS/TS comment region (either ``//`` line
-    comments or interior lines of a ``/* ... */`` block), and ``cleaned[i]``
-    is the comment body with the language sugar stripped (for ``//`` lines:
-    everything after ``//`` left-stripped; for block-comment interiors: the
-    line content with any leading ``*`` removed and the closing ``*/``
-    trimmed when present on the same line).
-
-    Module-level shared helper. Used by:
-      - parse_js_ts_outline (Workflowy CONTEXT COMMENTS slurp)
-      - _parse_js_ts_outline_from_source (Vue script-block outline)
-      - beacon_obtain_code_snippet._comment_block_span_js (snippet core span)
-
-    Lifted to module level in May 2026 so that the snippet engine in
-    ``beacon_obtain_code_snippet.py`` can share the same comment-detection
-    logic as the Cartographer outline builders. Prior to that lift, each
-    consumer had its own near-identical copy, which is exactly the class of
-    duplication that caused the duplicate CONTEXT COMMENTS / beacon-block
-    leakage bugs fixed earlier in this same session.
-
-    NOTE: we intentionally do NOT pre-filter ``@beacon[`` / ``@beacon-close[``
-    opener lines here. They are flagged as ordinary comments and the
-    delimiter block is stripped as a whole unit downstream by
-    ``_strip_beacon_meta_blocks_from_context(...)``. See the inline comment
-    history at the call sites for the rationale.
+    The existing mask/body call shape is kept for outline and snippet callers.
+    A quoted ``/*`` cannot start a comment; template expressions can contain
+    actual comments. Preserve the existing line-leading // and inline C-body
+    projection: a trailing // on a code line must not make that code a context
+    comment. Metadata remains ordinary comment text for later stripping.
     """
-    comment_mask: list[bool] = [False] * len(src_lines)
-    cleaned: list[str] = ["" for _ in range(len(src_lines))]
-    in_block = False
-
-    for idx, raw in enumerate(src_lines, start=1):
-        stripped = raw.lstrip()
-        if not stripped:
+    snapshot = _source_line_view(src_lines)
+    ranges = [r for r in js_lexical_evidence(snapshot) if r["certainty"] == "comment"]
+    mask = [False] * len(src_lines)
+    cleaned = [""] * len(src_lines)
+    range_index = 0
+    for index, raw in enumerate(snapshot.physical_lines):
+        if not raw.strip():
             continue
-
-        is_comment = False
-        text = ""
-
-        if not in_block:
-            if stripped.startswith("//"):
-                is_comment = True
-                text = stripped[2:].lstrip()
-            elif "/*" in stripped:
-                is_comment = True
-                in_block = True
-                after = stripped.split("/*", 1)[1]
-                if "*/" in after:
-                    before_close, _ = after.split("*/", 1)
-                    text = before_close.strip()
-                    in_block = False
-                else:
-                    text = after.strip()
-        else:
-            is_comment = True
-            if "*/" in stripped:
-                before_close, _ = stripped.split("*/", 1)
-                text = before_close.strip()
-                in_block = False
-            else:
-                text = stripped
-
-        if is_comment:
-            comment_mask[idx - 1] = True
-            cleaned[idx - 1] = text
-
-    return comment_mask, cleaned
+        start = snapshot.byte_offsets[index]
+        end = snapshot.byte_offset(index + 1, len(raw))
+        parts = []
+        while range_index < len(ranges) and ranges[range_index]["end"] <= start:
+            range_index += 1
+        current = range_index
+        while current < len(ranges) and ranges[current]["start"] < end:
+            region = ranges[current]
+            current += 1
+            a, b = max(start, region["start"]), min(end, region["end"])
+            if a >= b:
+                continue
+            comment_prefix = snapshot.raw_bytes[region["start"]:region["start"] + 2]
+            if (comment_prefix == b"//"
+                    and region["start"] > snapshot.byte_offset(index + 1, len(raw) - len(raw.lstrip()))):
+                continue
+            mask[index] = True
+            body = snapshot.raw_bytes[a:b].decode("utf-8").lstrip()
+            if a == region["start"]:
+                body = body[2:].strip() if comment_prefix == b"/*" else body[2:].lstrip()
+            if comment_prefix == b"/*" and body.endswith("*/"):
+                body = body[:-2].strip()
+            parts.append(body)
+        cleaned[index] = " ".join(parts)
+    return mask, cleaned
 
 
 # @beacon[
@@ -7091,7 +7086,12 @@ def _parse_js_ts_outline_from_source(
 
 def _parse_vue_sfc_tree(source_bytes: bytes) -> Any:
     """Parse a Vue SFC with tree-sitter and return its root node (raises on
-    failure; the caller decides what a failure becomes)."""
+    failure; the caller decides what a failure becomes).
+
+    ``source_bytes`` is the observation's normalized UTF-8 parse view
+    (``snapshot.normalized_text.encode("utf-8")``); the routes translate the
+    resulting normalized-view indexes back through that snapshot.
+    """
     parser = Parser()
     parser.language = get_language("vue")  # type: ignore[operator]
     tree = parser.parse(source_bytes)
@@ -7102,16 +7102,30 @@ def _parse_vue_sfc_tree(source_bytes: bytes) -> Any:
 #   id=auto-beacon@_vue_sfc_sections-sfcs,
 #   slice_labels=carto-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=THE Vue SFC section split: the top-level template / script / style elements of a parsed .vue file, in order, each as {type, start_tag, content_row0, raw_text}. Extracted from parse_vue_outline, which calls it with _parse_vue_sfc_tree's root; the beacon check calls the same pair.,
+#   comment=THE Vue SFC split: top-level sections with physical-line and original-byte windows translated through SourceSnapshot; the legacy bytes call projects the same split to its original four-key read shape, while snapshot consumers retain exact geometry.,
 # ]
-def _vue_sfc_sections(source_bytes: bytes, root: Any) -> list[dict[str, Any]]:
+def _vue_sfc_sections(snapshot: SourceSnapshot | bytes, root: Any) -> list[dict[str, Any]]:
     """Return the top-level SFC sections of a Vue file, in order of appearance.
 
-    ``root`` is ``_parse_vue_sfc_tree(source_bytes)``. Each section is
-    ``{"type", "start_tag", "content_row0", "raw_text"}``: the element type,
-    the compacted start tag, the 0-based file row of the content's first line
-    and the content text.
+    For snapshot input, ``root`` is the tree of its normalized UTF-8 view.
+    The legacy bytes call retains a root indexing exactly those supplied bytes.
+    Each section is ``{"type", "start_tag", "content_row0", "raw_text",
+    "content_start_line", "content_end_line", "content_byte_start",
+    "content_byte_end"}``: the element type, the compacted start tag, the
+    0-based file row of the content's first line, the content text, and the
+    absolute 1-based physical-line plus half-open ORIGINAL-byte window the
+    content occupies. Tree-sitter indexes address the normalized UTF-8 view,
+    so both byte bounds pass through ``snapshot.normalized_byte_offset``; the
+    physical rows are the same in both views. A template without an end tag
+    has no bounded content and is skipped, as before. The existing bytes call
+    shape remains a read-only compatibility projection with its four original
+    keys; production geometry consumers supply the original snapshot.
     """
+    legacy_bytes = isinstance(snapshot, (bytes, bytearray))
+    legacy_source = bytes(snapshot) if legacy_bytes else None
+    if legacy_bytes:
+        snapshot = source_snapshot_from_bytes(snapshot)
+    norm_bytes = legacy_source if legacy_bytes else snapshot.normalized_text.encode("utf-8")
     blocks: list[dict[str, Any]] = []
     for ch in root.children:
         if ch.type not in {"template_element", "script_element", "style_element"}:
@@ -7131,62 +7145,153 @@ def _vue_sfc_sections(source_bytes: bytes, root: Any) -> list[dict[str, Any]]:
         if start_tag is None:
             continue
 
-        start_tag_text = source_bytes[start_tag.start_byte:start_tag.end_byte].decode("utf-8", errors="ignore")
+        start_tag_text = norm_bytes[start_tag.start_byte:start_tag.end_byte].decode("utf-8", errors="ignore")
         start_tag_compact = _vue_compact_start_tag_text(start_tag_text)
 
-        # Extract content bytes.
+        # Content bounds. A script/style section owns a raw_text child; a
+        # template expands its inner HTML into child nodes, so its bounded
+        # content runs between the tags.
         if raw_text is not None:
-            # script/style blocks: raw_text is present.
             content_row0 = int(raw_text.start_point[0])
-            content_text = source_bytes[raw_text.start_byte:raw_text.end_byte].decode("utf-8", errors="ignore")
+            norm_start, norm_end = int(raw_text.start_byte), int(raw_text.end_byte)
         else:
-            # template blocks: Vue grammar expands inner HTML into child nodes.
             if end_tag is None:
                 continue
             content_row0 = int(start_tag.end_point[0])
-            content_text = source_bytes[start_tag.end_byte:end_tag.start_byte].decode("utf-8", errors="ignore")
+            norm_start, norm_end = int(start_tag.end_byte), int(end_tag.start_byte)
+
+        content_start = norm_start if legacy_bytes else snapshot.normalized_byte_offset(norm_start)
+        content_end = norm_end if legacy_bytes else snapshot.normalized_byte_offset(norm_end)
+        content_start_line = content_row0 + 1
+        content_end_line = (
+            _vue_content_end_line(snapshot, content_start_line, content_end)
+            if content_end > content_start else content_start_line - 1
+        )
 
         blocks.append({
             "type": ch.type,
             "start_tag": start_tag_compact,
             "content_row0": content_row0,
-            "raw_text": content_text,
+            "raw_text": snapshot.raw_bytes[content_start:content_end].decode("utf-8", errors="ignore"),
+            "content_start_line": content_start_line,
+            "content_end_line": content_end_line,
+            "content_byte_start": content_start,
+            "content_byte_end": content_end,
         })
+    if legacy_bytes:
+        return [{key: section[key] for key in ("type", "start_tag", "content_row0", "raw_text")} for section in blocks]
     return blocks
+
+
+def _vue_content_end_line(snapshot: SourceSnapshot, start_line: int, content_end: int) -> int:
+    """The last physical line holding a non-empty content window's bytes."""
+    line = start_line
+    for index in range(start_line, len(snapshot.byte_offsets)):
+        if snapshot.byte_offsets[index] > content_end - 1:
+            break
+        line = index + 1
+    return line
+
+
+# The one comment grammar each SFC section's scanner call uses: a template
+# section supplies HTML-comment (Markdown) forms, a script or style section
+# JS forms. The section type is still recorded as the SFC element type.
+_VUE_SECTION_GRAMMAR = {
+    "template_element": "markdown",
+    "script_element": "js_ts",
+    "style_element": "js_ts",
+}
 
 
 # @beacon[
 #   id=auto-beacon@_vue_section_beacons-sfcb,
 #   slice_labels=carto-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=THE per-section Vue beacon parse: shared physical source lines, template via Markdown and script/style via JS, with beacon and optional diagnostic lines rebased to the file. Section-bounded structural records are still supplied by those parsers.,
+#   comment=THE per-section Vue structural scan: snapshot callers receive absolute section-clipped records from one lexical-aware scan; legacy section-only callers project the same scanner through bounded local text and rebase read locators, preserving their existing list/diagnostics surface.,
 # ]
 def _vue_section_beacons(
-    section: dict[str, Any], *, diagnostics: list | None = None
+    section: dict[str, Any], *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse one section's physical source rows and rebase them to file lines.
+    """Return one SFC section's structural records from the one shared scanner.
 
-    ``diagnostics``, when a list, receives the section parser's diagnostics
-    records with ``line`` / ``end_line`` / ``opener_line`` rebased to file
-    lines.
+    The section's grammar is chosen by its type (template: HTML-comment /
+    Markdown forms; script and style: JS forms) and the scanner is clipped to
+    the section's absolute physical-line and original-byte window, so a record
+    never crosses into a neighbouring section and no template block is counted
+    twice. The returned records are scanner records (``line``, ``fields``,
+    ``line_extent``, ``section`` ...), not the projected legacy beacon dicts;
+    ``_parse_structural_beacons`` projects them per section. Without a snapshot
+    the existing section-only call returns its legacy beacon list, delegating
+    entirely to that projector/scanner over the bounded section text. It has
+    no original-file byte ownership to advertise. Unknown section types raise
+    ``ValueError``, as before.
     """
-    local_lines = physical_source_lines(str(section.get("raw_text") or ""))
-    content_row0 = int(section.get("content_row0") or 0)
     section_type = section.get("type")
-    local_diagnostics: list | None = [] if diagnostics is not None else None
-    if section_type == "template_element":
-        beacons_local = parse_markdown_beacon_blocks(local_lines, diagnostics=local_diagnostics)
-    elif section_type in ("script_element", "style_element"):
-        beacons_local = parse_js_beacon_blocks(local_lines, diagnostics=local_diagnostics)
-    else:
+    grammar = _VUE_SECTION_GRAMMAR.get(section_type)
+    if grammar is None:
         raise ValueError(f"unknown Vue section type {section_type!r}")
-    if diagnostics is not None:
-        diagnostics.extend(
-            _vue_rebase_beacons(
-                local_diagnostics, content_row0, keys=("line", "end_line", "opener_line")
-            )
-        )
-    return _vue_rebase_beacons(beacons_local, content_row0)
+    if snapshot is None:
+        local_lines = physical_source_lines(str(section.get("raw_text") or ""))
+        offset = int(section.get("content_row0") or 0)
+        local_diagnostics = [] if diagnostics is not None else None
+        beacons = _parse_structural_beacons(grammar, local_lines, diagnostics=local_diagnostics)
+        if diagnostics is not None:
+            diagnostics.extend(_vue_rebase_beacons(local_diagnostics, offset, keys=("line", "end_line", "opener_line", "read_end_line", "offending_line")))
+        return _vue_rebase_beacons(beacons, offset)
+    start = int(section.get("content_start_line") or 0)
+    end = int(section.get("content_end_line") or 0)
+    if end < start:
+        return []
+    return _scan_source_beacons(
+        snapshot,
+        grammar,
+        section_type=section_type,
+        section_start=start,
+        section_end=end,
+        section_byte_start=section.get("content_byte_start"),
+        section_byte_end=section.get("content_byte_end"),
+    )
+
+
+# @beacon[
+#   id=auto-beacon@_vue_section_records-vsct,
+#   slice_labels=carto-js-ts,carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=THE snapshot Vue route: one SFC split and one scan per actual section in document order; disk parse, outline, extent/close selection and classification select these absolute section-bounded records, not a whole-file dialect parse.,
+# ]
+def _vue_section_records(
+    snapshot: SourceSnapshot, *, root: Any = None,
+) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """One section split and one scan per section: ``(section, records)`` pairs.
+
+    The route snapshot/geometry consumers start from, so none parses a
+    dialect over the whole file. A tree-sitter failure propagates from the
+    split; each caller decides what it becomes (the map keeps its Parse Error
+    node, the writer helpers refuse the one block).
+    """
+    if root is None:
+        root = _parse_vue_sfc_tree(snapshot.normalized_text.encode("utf-8"))
+    return [
+        (section, _vue_section_beacons(section, snapshot=snapshot))
+        for section in _vue_sfc_sections(snapshot, root)
+    ]
+
+
+def _vue_records_for_lines(lines: list[str]) -> list[dict[str, Any]]:
+    """The Vue section route over a writer's physical rows, flattened and total.
+
+    The writer helpers (whole-block extent, close selection, section
+    classification) receive rows rather than a snapshot; this observes them
+    through ``_source_line_view`` (the one legacy adapter) and returns the same
+    absolute section-bounded records the disk parse and the outline read. A
+    failed SFC split (for example no tree-sitter) yields no records, so the one
+    block is refused locally instead of being located by a whole-file grammar.
+    """
+    try:
+        pairs = _vue_section_records(_source_line_view(lines))
+    except Exception:  # noqa: BLE001 -- a split failure refuses the block alone
+        return []
+    return [record for _section, records in pairs for record in records]
 
 
 # @beacon[
@@ -7194,7 +7299,7 @@ def _vue_section_beacons(
 #   role=ƒ parse_vue_outline(file_path: str),
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Builds Vue section nodes from one supplied snapshot or binary read; normalized physical rows feed the shared SFC split and per-section outline/beacon adapters. Source and script failures remain local diagnostic nodes/data.,
+#   comment=Builds Vue section nodes from one supplied snapshot or binary read; the ONE section route splits the SFC once and scans each section once, and the duplicate-id rule is applied once over every section's beacons so a duplicate is never reported twice. Source and script failures remain local diagnostic nodes/data.,
 # ]
 def parse_vue_outline(
     file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
@@ -7206,9 +7311,14 @@ def parse_vue_outline(
       - ⦿ <script ...> / <script setup ...> (AST + span beacons)
       - ⦿ <style ...> (span beacons only, MVP)
 
-    A supplied snapshot is never reopened. Script AST nodes are built by running the existing JS/TS outline builder
-    against the extracted script raw_text, then rebasing line numbers back
-    into the .vue file.
+    A supplied snapshot is never reopened. The SFC split and each section's
+    scan happen once for the file through ``_vue_section_records``, whose
+    records already carry absolute file coordinates; script AST nodes are
+    built by running the existing JS/TS outline builder against the script
+    section's own text with those coordinates threaded through the shared
+    context. The template uses HTML-comment grammar; script/style use their
+    own bounded JS/C-comment views. No section inherits a neighbour's lexical
+    state and no block is counted twice.
     """
     if not _HAVE_TREE_SITTER:
         return [{
@@ -7232,11 +7342,10 @@ def parse_vue_outline(
             "children": [],
         }]
 
-    source_bytes = snapshot.normalized_text.encode("utf-8")
     file_lines = list(snapshot.physical_lines)
 
     try:
-        root = _parse_vue_sfc_tree(source_bytes)
+        root = _parse_vue_sfc_tree(snapshot.normalized_text.encode("utf-8"))
     except Exception as e:  # pragma: no cover
         if diagnostics is not None:
             diagnostics.append({"record": "outline_error", "file": file_path, "language": "vue", "exception": str(e)})
@@ -7246,8 +7355,17 @@ def parse_vue_outline(
             "children": [],
         }]
 
-    # Collect top-level SFC blocks in order of appearance.
-    blocks = _vue_sfc_sections(source_bytes, root)
+    # One section route for the whole file: the SFC split once, one scanner
+    # call per section, then the ONE legacy projector per section. Every later
+    # use in this function reads these records/beacons instead of re-parsing.
+    section_beacons: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    all_beacons: list[dict[str, Any]] = []
+    for _section, _records in _vue_section_records(snapshot, root=root):
+        _beacons = _parse_structural_beacons(
+            _VUE_SECTION_GRAMMAR[_section["type"]], file_lines, records=_records, snapshot=snapshot,
+        )
+        section_beacons.append((_section, _beacons))
+        all_beacons.extend(_beacons)
 
     # Build section nodes.
     out_nodes: list[dict[str, Any]] = []
@@ -7256,7 +7374,7 @@ def parse_vue_outline(
     script_ix = 0
     style_ix = 0
 
-    for blk in blocks:
+    for blk, beacons_abs in section_beacons:
         btype = blk.get("type")
         start_tag_compact = str(blk.get("start_tag") or "").strip() or "<unknown>"
         raw_text_str = str(blk.get("raw_text") or "")
@@ -7277,11 +7395,6 @@ def parse_vue_outline(
 
         if btype == "template_element":
             # Template: HTML-comment beacons (Markdown-style) as SPAN nodes.
-            try:
-                beacons_abs = _vue_section_beacons(blk)
-            except Exception:
-                beacons_abs = []
-
             for b in beacons_abs:
                 if (b.get("kind") or "").strip().lower() != "span":
                     continue
@@ -7336,8 +7449,9 @@ def parse_vue_outline(
             # Attach JS/TS beacons inside this script block.
             try:
                 local_lines = physical_source_lines(raw_text_str)
-                beacons_abs = _vue_section_beacons(blk)
-                apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs)
+                # The SFC parent aggregates duplicates once across all its
+                # sections; do not manufacture then filter local warnings.
+                apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs, report_duplicates=False)
                 outline_nodes = group_outline_by_carto_markers(
                     lines=local_lines,
                     outline_nodes=outline_nodes,
@@ -7355,11 +7469,6 @@ def parse_vue_outline(
             section_note_lines.append(f"VUE_STYLE_INDEX: {style_ix}")
 
             # Style: CSS comment beacons (block-comment syntax) treated as span-only.
-            try:
-                beacons_abs = _vue_section_beacons(blk)
-            except Exception:
-                beacons_abs = []
-
             for b in beacons_abs:
                 if (b.get("kind") or "").strip().lower() != "span":
                     continue
@@ -7401,6 +7510,14 @@ def parse_vue_outline(
             }
         )
         priority += 100
+
+    # THE duplicate-id rule, once over every section's beacons: an id used by
+    # two sections (script + template) was previously reported nowhere, and a
+    # section-local warning would name the same id twice. The ONE builder
+    # renders the aggregate at the file top.
+    warning_nodes: list[dict[str, Any]] = []
+    _prepend_duplicate_beacon_id_warning_nodes(warning_nodes, all_beacons, language="JS/TS")
+    out_nodes[:0] = warning_nodes
 
     return out_nodes
 
@@ -8627,13 +8744,16 @@ def apply_yaml_beacons(
 #   role=apply_js_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Attaches JS/TS AST and span beacons using existing context rules; ordinary callers report duplicates here, while Vue delegates that one aggregation to its whole-SFC parent.,
 # ]
 def apply_js_beacons(
     file_path: str,
     lines: list[str],
     outline_nodes: List[Dict[str, Any]],
     beacons: list[dict[str, Any]],
+    *, report_duplicates: bool = True,
 ) -> None:
+    """Attach beacons; an SFC parent may own the single duplicate aggregation."""
     if not beacons:
         return
 
@@ -8642,7 +8762,8 @@ def apply_js_beacons(
     ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
 
     n = len(lines)
-    _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
+    if report_duplicates:
+        _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
 
     # @beacon[
     #   id=auto-beacon@apply_js_beacons._js_next_anchor_line_after-kuk8,
@@ -9527,7 +9648,7 @@ def _generate_auto_beacon_hash() -> str:
 #   role=_parse_disk_beacons_for_language(language, source_path),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7); parse_markdown_structure is not called on this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file. Optional keyword-only diagnostics= list is forwarded to the one parser called; refused for Vue (a whole-file Vue parse sees template blocks twice: use _vue_section_beacons).,
+#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7); parse_markdown_structure is not called on this path. A Vue file is observed once and parsed through the ONE section route (one SFC split, one scan per actual section), so each block is counted once with absolute original-byte geometry; optional keyword-only diagnostics= is forwarded to every section's projection.,
 # ]
 def _parse_disk_beacons_for_language(
     language: str, source_path: str, *, diagnostics: list | None = None
@@ -9538,33 +9659,41 @@ def _parse_disk_beacons_for_language(
     IN-MEMORY ONLY on this path (SPEC v5 §7 zero-preliminary-writes), and
     ``parse_markdown_structure`` is not called here.
 
-    ``diagnostics``, when a list, is passed to the language's block parser.
-    A Vue file is parsed whole by two parsers here, so a sink is refused for
-    ``vue`` with ``ValueError``: per-block facts of a Vue file come from
-    ``_vue_section_beacons``.
+    ``diagnostics``, when a list, is passed to the language's block parser;
+    for ``vue`` it receives each section's projected block/close records.
+
+    A Vue file is read once in binary mode: the parse view is the source
+    snapshot and ``lines`` is the writer's physical text view, in which a
+    leading BOM stays a character of row 1 so a later same-bytes write keeps
+    it. Each actual SFC section is scanned once by ``_vue_section_beacons``
+    and projected by the one legacy projector, so a template block is never
+    counted twice and no beacon record crosses a section. An SFC split
+    failure propagates as a typed error: callers refuse the file, item-local.
     """
-    if language == "vue" and diagnostics is not None:
-        raise ValueError(
-            "_parse_disk_beacons_for_language('vue') parses the whole file with two "
-            "parsers; take per-block diagnostics from _vue_section_beacons"
-        )
     if language == "markdown":
         with open(source_path, "r", encoding="utf-8") as f:
             raw_text = f.read()
         safe_text = _strip_disallowed_markdown_control_chars(raw_text)
         lines = _markdown_source_lines(safe_text)
         return lines, parse_markdown_beacon_blocks(lines, diagnostics=diagnostics)
+    if language == "vue":
+        snapshot = read_source_snapshot(source_path)
+        lines = list(snapshot.physical_lines)
+        if snapshot.had_bom and lines:
+            lines[0] = "\ufeff" + lines[0]
+        beacons: list[dict] = []
+        for section, records in _vue_section_records(snapshot):
+            beacons.extend(_parse_structural_beacons(
+                _VUE_SECTION_GRAMMAR[section["type"]], lines,
+                diagnostics=diagnostics, records=records, snapshot=snapshot,
+            ))
+        return lines, beacons
     with open(source_path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
     if language == "python":
         return lines, parse_python_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "js_ts":
         return lines, parse_js_beacon_blocks(lines, diagnostics=diagnostics)
-    if language == "vue":
-        # Script beacons (// style) + style blocks (/* */ style) via the JS
-        # parser; template beacons (<!-- --> style) via the Markdown parser,
-        # so id-cardinality checks see every beacon in the file.
-        return lines, parse_js_beacon_blocks(lines) + parse_markdown_beacon_blocks(lines)
     if language == "sql":
         return lines, parse_sql_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "shell":
@@ -9579,15 +9708,26 @@ def _parse_disk_beacons_for_language(
 #   role=_beacon_block_extent_for_language(language, lines, beacon),
 #   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=Delegate whole-line replacement geometry to the structural record at this opener; incomplete or mixed-byte ownership has no whole-line extent and never falls back to an opener-only or EOF deletion.,
+#   comment=Delegate whole-line replacement geometry to the structural record at this opener; a Vue block selects that record from the SFC section route (never a whole-file dialect pass) and a split failure yields no extent, so incomplete or mixed-byte ownership never falls back to an opener-only or EOF deletion.,
 # ]
 def _beacon_block_extent_for_language(
     language: str,
     lines: list[str],
     beacon: dict,
 ) -> Optional[tuple[int, int]]:
-    """Return only a complete, unambiguous record's owned whole-line extent."""
-    return next((r["line_extent"] for r in scan_beacon_structure(_source_line_view(lines), language)
+    """Return only a complete, unambiguous record's owned whole-line extent.
+
+    A Vue file selects from its SFC section route -- the same absolute,
+    section-bounded records the disk parse and the outline read -- so a
+    template block's geometry can never come from a script grammar and no
+    extent crosses a section. A failed split yields ``None``: the one block is
+    refused, nothing wider.
+    """
+    if language == "vue":
+        records = _vue_records_for_lines(lines)
+    else:
+        records = _scan_source_beacons(_source_line_view(lines), language)
+    return next((r["line_extent"] for r in records
                  if r["marker"] == "open" and r["line"] == beacon.get("comment_line")), None)
 
 
@@ -9883,7 +10023,7 @@ def _build_beacon_block_for_language(
 #   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
 #   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=Delegate span-close selection and geometry to the scanner's exact pairing records; keep the close-only lookup call shape without a second structural grammar or an ambiguous destructive choice.,
+#   comment=Delegate span-close selection and geometry to the scanner's exact pairing records; a Vue file selects from its SFC section route, so a close is never read across a section boundary and a split failure yields no close: no second structural grammar and no ambiguous destructive choice.,
 # ]
 def _find_beacon_close_block_extent(
     language: str,
@@ -9894,10 +10034,15 @@ def _find_beacon_close_block_extent(
     """Select the scanner's exact paired close (or an isolated close lookup).
 
     The latter preserves the public helper's close-only input shape. When
-    openings exist, only their already-established pair relation is used.
+    openings exist, only their already-established pair relation is used. A
+    Vue file selects from its SFC section route, whose records are bounded by
+    their own section; a failed split yields no close.
     """
     wanted = normalize_beacon_id(bid)
-    records = scan_beacon_structure(_source_line_view(lines), language)
+    if language == "vue":
+        records = _vue_records_for_lines(lines)
+    else:
+        records = _scan_source_beacons(_source_line_view(lines), language)
     openings = [r for r in records if r["marker"] == "open" and r["fields"].get("id") == wanted]
     if openings:
         preceding = [r for r in openings if r["read_end_line"] <= search_from_idx]
@@ -9917,15 +10062,28 @@ def _find_beacon_close_block_extent(
 #   role=_vue_beacon_section_for_extent,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Classify a Vue beacon block's SFC section from the same section-bounded records the disk parse and the extent/close helpers select, instead of guessing from the opener line's text; it returns script, template, style or unresolved, and an unresolved block is never treated as a writable script block.,
 # ]
 def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
-    """Classify a Vue beacon block's comment style from its opener line."""
-    opener = (lines[start_idx] if 0 <= start_idx < len(lines) else "").lstrip()
-    if opener.startswith("<!--"):
-        return "template"
-    if opener.startswith("/*"):
-        return "style"
-    return "script"
+    """Return the SFC section (``script``/``template``/``style``) owning a block.
+
+    ``start_idx`` is the 0-based file row of the block's first owned line (its
+    opener line, or a dedicated wrapper's first line when one is owned). The
+    answer comes from the record's own section type, never from a text guess
+    about that line, so a template block whose marker sits on its own line can
+    no longer be classified as a script block. ``"unresolved"`` (no record, or
+    a failed SFC split) is deliberately not a writable section: the block is
+    refused alone rather than mutated on a guess.
+    """
+    target_line = start_idx + 1
+    for record in _vue_records_for_lines(lines):
+        if record["marker"] != "open":
+            continue
+        first = record["line_extent"][0] + 1 if record["line_extent"] else record["line"]
+        if first <= target_line <= record["read_end_line"]:
+            section_type = (record.get("section") or {}).get("type")
+            return {"template_element": "template", "style_element": "style"}.get(section_type, "script")
+    return "unresolved"
 
 
 # @beacon[
