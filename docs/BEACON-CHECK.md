@@ -85,32 +85,67 @@ the resolved path on a `file_path` call), `line` (1-based; 0 means the whole
 file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 `message` naming the block and the consequence, and `detail`.
 
+Each row also carries `finding_id`, `kind`, `producer`, `observed`, `members`
+and `fix`. `finding_id` is `bf1:` plus a full SHA-256 over the canonical real
+file, code/kind, owned metadata bytes and semantic anchors. Display roots,
+producer and absolute lines do not enter it. Two worktrees are different files.
+`observed` pins the current file hash, metadata ranges and the U03/U04 physical
+member witnesses (section, opener byte, raw block hash, owned-range hashes and
+anchor). Identical members are explicitly ambiguous; an ordinal is not proof
+of identity after source changes. A later fix must revalidate the witness.
+
+`fix` describes available resolutions, never executes them: class
+`auto | choice | manual | none`, resolutions with `params_schema`, and an
+optional recommendation. Auto on a read is not consent. Choices include `keep`
+(no write or stored waiver) and a bounded correcting action where geometry is
+known. Otherwise manual instructions name the missing evidence. No resolution
+offers deletion of code/prose. Field/comment work remains independent of label
+work. Duplicate-id keeper/renames and id resemblance are never auto-selected.
+Same-id compatible merges and safe aliases use the existing pure planners'
+verdicts; skipped groups retain their exact reason and physical members.
+
 ## The codes
+
+The one code table is in repository-root `beacon_findings.py`, re-exported by
+`beacon_integrity`; describe projects it rather than maintaining a second list.
+The original 22 names, severities, views and authority strings are retained.
 
 | code | severity | view | authority | what the row means | how to fix it |
 |---|---|---|---|---|---|
-| `file_unreadable` | error | file | the strict UTF-8 read the writer and mapper share | the file cannot be read or decoded; neither the mapper nor the writer can use it | re-save the file as UTF-8 (the row's `detail.exception` names the bad bytes) |
+| `file_unreadable` | error | file | `_parse_disk_beacons_for_language / map_codebase (strict UTF-8 read)` | the file cannot be read or decoded; it carries an explicit unreadable identity when no whole-file snapshot exists | restore readable UTF-8 source and retry; `detail.exception` names the failure |
 | `file_missing` | warning | file | `resolve_cartographer_path_from_node` | the map lists this FILE node but nothing is on disk at its path (folder checks) | restore the file, or run one `beacon.map.refresh` over its folder so the map stops listing it |
-| `mapper_parse_error` | error | mapper | `_is_cartographer_parse_error_sentinel` over `map_codebase` | Cartographer's outline builder failed: no beacon in the file (or in that Vue section) reaches the map | fix the syntax error the row's `detail` names, then check again |
-| `unterminated_block` | error | parser | `parse_*_beacon_blocks` → `scan_beacon_structure` | no structural closing bracket: this record is bounded at the next marker, non-comment line, wrapper/section end or EOF; later independent blocks remain visible | restore the delimiter at the intended boundary; inspect recorded body/field-end candidates when the boundary is ambiguous |
+| `mapper_parse_error` | error | mapper | `_is_cartographer_parse_error_sentinel over map_codebase` | Cartographer's outline builder failed: no beacon in the file (or in that Vue section) reaches the map | fix the syntax error the row's `detail` names, then check again |
+| `unterminated_block` | error | parser | `parse_*_beacon_blocks` | no structural closing bracket: this record is bounded at the next marker, non-comment line, wrapper/section end or EOF; later independent blocks remain visible | insert at a recorded candidate; auto only under the scanner's exact unambiguous rule, otherwise choose the intended boundary |
 | `unknown_kind` | error | parser | `parse_*_beacon_blocks` | `kind=` is neither `ast` nor `span`: the block is skipped and does not exist for Cartographer or the writers | set `kind=ast` or `kind=span` |
 | `missing_id` | error | parser | `parse_*_beacon_blocks` | the block has no id: Markdown drops it; other languages map it under a fallback name the writer cannot address | add an `id=` line, unique in the file |
-| `unknown_field_key` | warning | parser | `parse_beacon_field_lines` / `beacon_field_unknown_keys` | a line starting with a `key=` outside the beacon field keys is glued onto the previous field (or ignored before the first) | correct the misspelled key; if the line is a deliberately wrapped value, leave it |
+| `unknown_field_key` | warning | parser | `parse_beacon_field_lines / beacon_field_unknown_keys` | an unknown assignment remains opaque, with its raw occurrence retained | choose a known key/value, preserve opaque text, or delete the selected field only |
 | `legacy_field` | info | parser | `parse_beacon_field_lines` | `role=` (deprecated) or `comments=` (read as `comment=`) | write `comment=` instead of `comments=`; drop `role=` (or move its text into the comment) |
 | `duplicate_id` | error | mapper | `_duplicate_beacon_ids` | two or more blocks share this id: the refresh adds a 🚨 warning node; independently anchored copies remain writable, while exact-id-only ambiguity returns candidates | inspect the physical members before choosing which ids to change |
-| `block_not_mapped` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | no mapped node carries this block's id: Cartographer drops it silently | put a `kind=ast` block directly above the symbol it tags; in SQL, shell and YAML use `kind=span`; a `.markdown` or `.bash` file is mapped as a plain file |
-| `two_blocks_one_symbol` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | one mapped node carries two or more beacon records | merge the blocks into one (labels comma-separated) |
-| `kind_changed_by_mapper` | warning | mapper | `map_codebase` (`apply_markdown_beacons` demotion) | an explicit `kind=` maps as the other kind: a Markdown `ast` block with no later heading becomes a span | put the block above its intended heading, or say `kind=span`; missing-wrapper ownership is a separate structural finding, not permission to consume later headings |
-| `no_slice_labels` | warning | mapper | the mapped record's `slice_labels:` | the beacon maps with no label: it is in no slice | add `slice_labels=` with the Slice Catalog tag it belongs to |
-| `slice_labels_derived` | info | mapper | the mapped record vs the parsed block | `slice_labels` is absent; the mapper derived the tag from `role` or the id prefix | write the label explicitly |
-| `span_without_close` | info | parser | `scan_beacon_structure` exact pairing | a legal open-only span runs to file EOF, or its actual Vue section end; an empty paired span is still closed | add an exact-id close where it should end, or leave the open-only span |
-| `orphan_close` | info | parser | `scan_beacon_structure` exact pairing | a structural close with no eligible exact-id opener in its section; closes above opens and adjacent closes are all examined | beside a `span_without_close`, correct the close's id; a marker mentioned in ordinary prose/code is not a close |
-| `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language` → structural records | a legacy whole-line writer has no complete unambiguous owned extent; incomplete and mixed-wrapper metadata still have bounded read/field geometry | restore missing delimiters only at an unambiguous boundary, or use a field/subrange-capable writer when available; canonical comma/space terminators and complete dedicated inline wrappers are accepted |
-| `writer_anchor_mismatch` | error | writer | `beacon_attachment_index` via `_find_anchor_matched_beacons` vs mapper projection | a mapped block has no complete writer tuple at this target; ordinary comments and owned decorators no longer cause a disagreement | inspect the block's structural extent and current target; preserve unrelated code when repairing damaged metadata |
-| `writer_anchor_ambiguous` | error | writer | `beacon_attachment_index` via `_find_anchor_matched_beacons` | two or more AST blocks physically attach to this symbol; all stack members are visible to the writer view | inspect the reported ids and blocks; physical member selection is being migrated separately |
+| `block_not_mapped` | error | mapper | `map_codebase + parse_cartographer_note_for_preview` | this physical copy reaches no mapped node, even when another copy of its id maps | relocate, convert to span, delete metadata only, or keep; no automatic FILE-node capability |
+| `two_blocks_one_symbol` | error | mapper | `map_codebase + parse_cartographer_note_for_preview` | one target carries several physical records; an incompatible merge needs choices | same-id compatible merge is proposed auto; otherwise choose survivor/fields, union labels, convert, delete metadata only, or keep |
+| `kind_changed_by_mapper` | warning | mapper | `map_codebase` | an explicit kind maps as the other kind, such as Markdown AST demotion without a later heading | choose span conversion or a current target; missing-wrapper ownership is separate |
+| `no_slice_labels` | warning | mapper | `map_codebase (_canonicalize_slice_labels)` | the beacon maps with no label, so it is in no slice | set explicit `slice_labels` |
+| `slice_labels_derived` | info | mapper | `map_codebase vs parse_*_beacon_blocks` | absent labels were derived from role or id prefix | write the label explicitly |
+| `span_without_close` | info | parser | `parse_*_beacon_blocks` | a legal open-only span runs to file/section end; an empty paired span is closed | explicitly add/select an exact-id close, or keep |
+| `orphan_close` | info | parser | `parse_*_beacon_blocks` | a structural close has no unique eligible exact-id opener in its section; every close is examined, not marker mentions | select a physical pair or explicit close id, delete selected orphan metadata, or keep |
+| `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language vs parse_*_beacon_blocks` | no complete whole-line extent; bounded field/subrange ownership remains distinct | inspect the shown metadata boundaries; field-local edits may still proceed without rewriting ordinary source |
+| `writer_anchor_mismatch` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons vs map_codebase` | a mapped block has no complete whole-line tuple at this target; field/subrange work can remain valid | inspect extent and current target; tuple absence is not permission to create another block |
+| `writer_anchor_ambiguous` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons` | several complete AST blocks physically attach to this target | inspect all physical members and the shared planner verdict; independently identifiable members remain writable |
 | `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions): `ambiguous_beacon_anchor` | tag a uniquely named symbol, or rename one of the twins |
 | `comment_rejected` | info | comment | `validate_beacon_comment_text` | the comment would be refused if sent as a new comment; on disk it maps and is kept as is; the validator's message says why | reword it before re-sending it through `tags.ensure`; otherwise optional |
-| `empty_comment` | info | comment | the grammar (comment recommended) | the block has no comment | add a one-sentence `comment=` saying what the code does |
+| `empty_comment` | info | comment | `beacon grammar (comment recommended)` | the block has no comment; label work remains valid | explicitly replace/append a description, or keep |
+| `check_failed` | error | file | `check_beacon_file` | an analyzer failed for this file | inspect the exception, recover the reader/source and retry; no structural repair without evidence |
+| `noncanonical_terminator` | info | parser | `scan_beacon_structure bracket_range` | complete comma/space terminator is accepted | normalize metadata only, or keep |
+| `missing_wrapper` | error | parser | `scan_beacon_structure wrapper ownership` | no owned HTML/C close at the metadata boundary; later arrows/headings are not owned | insert wrapper at the shown boundary, edit bounded metadata, delete selected metadata, or keep; inspect retained text/headings |
+| `mixed_comment_ownership` | warning | parser | `scan_beacon_structure write_ranges` | metadata shares an ordinary comment | edit only metadata ranges, retaining the reported ordinary text, or keep |
+| `duplicate_field` | warning | parser | `parse_beacon_field_lines occurrences` | all repeated occurrences/raw values are retained | identical repeats may normalize; otherwise choose a value/occurrence, delete a selected field or keep |
+| `inline_field_ambiguity` | warning | parser | `parse_beacon_field_lines diagnostics` | one-line metadata has several possible splits | choose a parsed alternative, explicit field value, or keep the opaque text |
+| `pair_ambiguous` | warning | parser | `scan_beacon_structure exact pairing` | several exact-id span members could pair | choose physical opener/close, retag, add a close, delete metadata only, or keep; never auto-pair by spelling |
+| `lexical_uncertainty` | warning | parser | `scan_beacon_structure lexical evidence` | ownership is uncertain for this local record | choose a bounded metadata field/extent; otherwise manual source edit; definite examples are not live targets |
+| `writer_anchor_foreign` | error | writer | `beacon_attachment_index vs mapper projection` | metadata attaches to a target whose mapper projection does not carry it | inspect physical candidates/capability, then relocate/convert/edit metadata or keep |
+| `implicit_kind_promoted` | info | mapper | `beacon_attachment_index effective_kind` | an implicit kind is promoted to AST | retain it, make span explicit or relocate metadata |
+| `id_unlike_symbol` | info | attachment | `beacon_id_resemblance` | file-local R3/R7/R8 spelling evidence names another symbol/path | keep, rename explicitly, relocate or edit descriptive metadata; no hard error or automatic rename |
+| `vue_capability` | info | writer | `beacon_attachment_index section capability` | actual template/style bounds are known; tags deltas stay script-only, legacy absolute actions remain supported | choose supported metadata/relocation action, or keep; not parser corruption |
 
 **A close-id typo shows as two rows together:** `span_without_close` on the
 opener and `orphan_close` on the close (MasterSpec R3). Both rows are info;
@@ -145,19 +180,20 @@ Remaining limits are separate from that structural contract:
   Markdown explicit AST still attaches to the strictly-next parsed heading;
   the index retains intervening prose as gap evidence. Plan and all seven
   legacy writers consume the same physical selector and field planner.
-- `duplicate_id` still counts mapped copies, not the full physical-selection
-  policy: the selector resolves each anchor before considering id multiplicity.
+- `duplicate_id` counts all physical open records using the shared exact stripped
+  nonempty-id rule, including unmapped copies. Each copy retains its own findings.
+  The selector resolves each anchor before considering id multiplicity.
   Vue's legacy lost-bracket path uses section-owned records; an incomplete
   template delete does not hide a complete script neighbour.
 - The planner and writers return file-local R3 enclosing-path, R7 near-spelling
   and R8 other-symbol resemblance suggestions, using only the retained snapshot.
   They are information, never selection, refusal or automatic rename authority;
-  unrelated concept ids stay valid. Public finding codes/projection remain the
-  findings/integration work.
+  unrelated concept ids stay valid. The check exposes `id_unlike_symbol`;
+  protected gesture propagation remains the integration work.
 - A second Markdown block on a heading can show as `block_not_mapped`, not
   `two_blocks_one_symbol`. Markdown writer targets remain heading lines.
-- The check's writer view tests updates on mapped symbols, not every possible
-  create operation. A structural record's field/subrange ownership is not a
+- The check's attachment/writer view includes every current outline target,
+  untagged twins included. A structural record's field/subrange ownership is not a
   claim that every legacy writer already uses byte-local splices.
 - Planned and no-plan legacy tag mutations splice snapshot-owned bytes and use
   the shared binary atomic commit, preserving the BOM, physical endings,
@@ -195,11 +231,10 @@ Remaining limits are separate from that structural contract:
   capability (`operation_not_supported_for_target`); the no-plan helper keeps
   its existing template/style updates and deletes. Parser and mapper views
   are section-local and template records are counted once.
-- Ignore-file logging on stderr remains unchanged.
-- The public check still has its existing 22 code names. Richer structural
-  findings and updated daemon `describe`/legacy finding messages are deferred
-  to the findings/integration work; old prose about swallowing later blocks
-  or substring closes is not the current shared parser's behavior.
+- The snapshot map seam performs no ignore discovery, so checks do not emit
+  one ignore-file log per file. General path/directory mapping logs are unchanged.
+- The 22 original code names remain; additive structural/choice codes carry
+  current witnesses and offered resolutions. Checks never execute those actions.
 
 And what it does not cover at all:
 
@@ -208,8 +243,8 @@ And what it does not cover at all:
   which files a folder holds exist only inside the map refresh.
 - **T3.2 · Files the map does not list yet** (created since the last refresh)
   are not part of a folder check. Check them by `file_path`.
-- **T3.3 · Files edited while the check reads them** may be read differently
-  by each of its up to three reads.
+- **Read races:** every file's rows belong to one binary snapshot and carry its
+  hash. Files in a folder may be observed at different times; no read lease is taken.
 - **T3.4 · Non-UTF-8 files** are `file_unreadable` rows and are not analysed
   further.
 - **T3.5 · A daemon without tree-sitter** reports JS/TS/Vue blocks as
@@ -224,7 +259,7 @@ refresh and needs no Workflowy tab (it never reads the `#wfy-suppress` list).
 Handles resolve through the family's own resolver against the pinned
 operation cache, paths through the shared tool-path resolver, and the files
 are read, parsed and mapped in a worker thread. The tests prove the checked
-files byte-for-byte and mtime unchanged, and that every write, lease, refresh,
+files byte-for-byte and mtime unchanged, and that the named write, lease, refresh,
 job and Workflowy entry point is never entered.
 
 The single-file mapper uses one immutable binary source snapshot for its

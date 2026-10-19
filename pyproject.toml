@@ -135,7 +135,7 @@ workflowy-glimpse-broker = "workflowy_mcp.broker:main"
 # ---------------------------------------------------------------------------
 # Two-tier layout:
 #   - The MCP server package lives under src/workflowy_mcp/
-#   - Seven repo-root scripts are imported via importlib walk-up (NOT as part
+#   - Eight repo-root scripts are imported via importlib walk-up (NOT as part
 #     of the workflowy_mcp package). They MUST live at the installed
 #     repo/site-packages root, alongside the package, so the walk-up
 #     resolves them correctly:
@@ -148,6 +148,7 @@ workflowy-glimpse-broker = "workflowy_mcp.broker:main"
 #         so it can never live inside the package -- SPEC v5 §2)
 #       - beacon_source.py              (immutable source/physical-line model)
 #       - beacon_edits.py               (bounded byte proof and atomic commit)
+#       - beacon_findings.py            (portable finding identity and analysis)
 # The Chrome extension under workflowy-glimpse-cache/ is NOT a Python module
 # and is intentionally NOT pip-installed; users install it as an unpacked
 # Chrome extension (or, later, via the Chrome Web Store). It ships in the
@@ -163,6 +164,7 @@ include = [
     "beacon_mutation_contract.py",
     "beacon_source.py",
     "beacon_edits.py",
+    "beacon_findings.py",
     "workflowy_nexus.config.example.json",
     "README.md",
     "LICENSE",
@@ -171,7 +173,7 @@ include = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/workflowy_mcp"]
 
-# Also ship the seven repo-root scripts as top-level modules so importlib
+# Also ship the eight repo-root scripts as top-level modules so importlib
 # walk-up can find them after `pip install`.
 [tool.hatch.build.targets.wheel.force-include]
 "nexus_map_codebase.py" = "nexus_map_codebase.py"
@@ -181,6 +183,7 @@ packages = ["src/workflowy_mcp"]
 "beacon_mutation_contract.py" = "beacon_mutation_contract.py"
 "beacon_source.py" = "beacon_source.py"
 "beacon_edits.py" = "beacon_edits.py"
+"beacon_findings.py" = "beacon_findings.py"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -192,6 +195,7 @@ include = [
     "beacon_mutation_contract.py",
     "beacon_source.py",
     "beacon_edits.py",
+    "beacon_findings.py",
     "workflowy_nexus.config.example.json",
     "workflowy-glimpse-cache/**/*",
     "README.md",

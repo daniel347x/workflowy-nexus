@@ -503,6 +503,9 @@ def test_describe_teaches_every_code_and_names_the_doc():
     description = full["returns"]["description"]
     for code in bi.BEACON_CHECK_CODES:
         assert code in description, code
+        assert bi.BEACON_CHECK_CODES[code]["authority"] in description
+    for field in ("finding_id", "observed", "members", "params_schema"):
+        assert field in description
     assert "docs/BEACON-CHECK.md" in full["summary"]
     assert "\n" not in registry.resolve("check").summary and len(registry.resolve("check").summary) <= 300
     assert "ADVISORY FRAMING" in description and "min_severity: 'info'" in description
@@ -521,4 +524,5 @@ def test_reference_doc_lists_every_code():
     for line in table_rows:
         code = line.split("`")[1]
         assert f"| {bi.BEACON_CHECK_CODES[code]['severity']} | {bi.BEACON_CHECK_CODES[code]['view']} |" in line, code
+        assert f"`{bi.BEACON_CHECK_CODES[code]['authority']}`" in line, code
     assert "docs/BEACON-CHECK.md" in server.BEACON_REGISTRY.resolve("check").describe_suffix

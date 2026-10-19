@@ -1087,6 +1087,60 @@ SEAM_FIXTURES: dict[str, tuple[str, str]] = {
 }
 
 
+FINDING_FIXTURES = {
+    "module_ast": ("module.py", _text(
+        "# @beacon[", "#   id=demo@module,", "#   slice_labels=demo,", "#   kind=ast,",
+        "#   comment=Module metadata.,", "# ]", '"""Module docstring."""', "value = 1",
+    )),
+    "unmapped_duplicate": ("duplicate.py", _text(
+        "# @beacon[", "#   id=demo@dup,", "#   slice_labels=demo,", "#   kind=ast,",
+        "#   comment=Attached copy.,", "# ]", "def f():", "    return 1", "",
+        "# @beacon[", "#   id=demo@dup,", "#   kind=ast,", "# ]", "value = 2",
+    )),
+    "unlike_symbol": ("unlike.py", _text(
+        "# @beacon[", "#   id=demo@g,", "#   slice_labels=demo,", "#   kind=ast,",
+        "#   comment=Describes g.,", "# ]", "def f():", "    return 1", "def g():", "    return 2",
+    )),
+    "identical_field": ("identical.py", _text(
+        "# @beacon[", "#   id=demo@f,", "#   slice_labels=demo,", "#   kind=ast,",
+        "#   kind=ast,", "#   comment=A description.,", "# ]", "def f():", "    return 1",
+    )),
+    "conflicting_field": ("conflicting.py", _text(
+        "# @beacon[", "#   id=demo@f,", "#   slice_labels=demo,", "#   kind=ast,",
+        "#   comment=First.,", "#   comment=Second.,", "# ]", "def f():", "    return 1",
+    )),
+    "inline_ambiguity": ("inline.py", _text(
+        "# @beacon[id=demo@f, kind=ast, slice_labels=demo, comment=Meaning, role=other]",
+        "def f():", "    return 1",
+    )),
+    "mixed_wrapper": ("mixed.js", _text(
+        "/* ordinary note", " * @beacon[", " *   id=demo@f,", " *   kind=ast,",
+        " *   slice_labels=demo,", " *   comment=Description.,", " * ]", " * retained ordinary comment", " */",
+        "function f() { return 1; }",
+    )),
+    "implicit_promoted": ("implicit.py", _text(
+        "# @beacon[", "#   id=demo@f,", "#   slice_labels=demo,", "#   comment=Description.,",
+        "# ]", "def f():", "    return 1",
+    )),
+    "uncertain": ("uncertain.py", _text(
+        "# @beacon[", "#   id=demo@safe,", "#   slice_labels=demo,", "#   kind=span,",
+        "#   comment=Safe metadata.,", "# ]", '# @beacon-close[id=demo@safe]',
+        'example = """', "# @beacon[", "#   id=demo@maybe,", "#   slice_labels=demo,",
+        "#   kind=span,", "#   comment=Uncertain metadata.,", "# ]",
+    )),
+    "pair_ambiguity": ("pair.py", _text(
+        "# @beacon[id=demo@pair, kind=span, slice_labels=demo, comment=First.]",
+        "# @beacon[id=demo@pair, kind=span, slice_labels=demo, comment=Second.]",
+        "value = 1", "# @beacon-close[id=demo@pair]",
+    )),
+    "same_id_stack": ("stack.py", _text(
+        "# @beacon[id=demo@f, kind=ast, slice_labels=demo, comment=First.]",
+        "# @beacon[id=demo@f, kind=ast, slice_labels=other, comment=Second.]",
+        "def f():", "    return 1",
+    )),
+}
+
+
 def all_text_fixtures() -> dict[str, tuple[str, str]]:
     """Every text fixture, by name: the §9.2 problem and clean fixtures, the
     two Vue fixtures and the §9.1 diagnostics and seam fixtures."""
