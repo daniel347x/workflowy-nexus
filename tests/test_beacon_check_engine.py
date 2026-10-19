@@ -298,6 +298,7 @@ _FORBIDDEN = (
     "_normalize_duplicate_ast_beacons_python",
     "_normalize_duplicate_ast_beacons_js_ts",
     "_normalize_duplicate_ast_beacons_markdown",
+    "_normalize_duplicate_ast_beacons",
     "normalize_beacon_comment_field_aliases_in_file",
     "repair_markdown_c0_controls_on_disk",
     "_execute_beacon_write_plan",

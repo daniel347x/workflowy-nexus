@@ -319,7 +319,7 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
     }.items() if reason}
     assert _source_write_inventory(sources) == expected
 
-    owned = {"_execute_beacon_write_plan", "_commit_beacon_row_changes", "_update_beacon_from_node_absolute",
+    owned = {"_execute_beacon_write_plan", "_normalize_duplicate_ast_beacons", "_update_beacon_from_node_absolute",
              "normalize_duplicate_ast_beacons_in_file", "_normalize_duplicate_ast_beacons_markdown",
              "_normalize_duplicate_ast_beacons_python", "_normalize_duplicate_ast_beacons_js_ts",
              "normalize_beacon_comment_field_aliases_in_file", "repair_markdown_c0_controls_on_disk",
@@ -379,10 +379,11 @@ def test_seven_legacy_adapters_have_exact_delegation_and_one_publication_recipe(
     assert not any(calls[n] for n in ('_commit_beacon_row_changes', '_find_anchor_matched_beacons',
         '_find_beacon_close_block_extent', '_build_beacon_block_for_language', '_extract_show_span_from_note'))
     assert '_find_vue_beacon_block_by_exact_id' not in functions
-    bridge_callers = {fn.name for fn in functions.values() if any(isinstance(n, ast.Call) and
-        ast.unparse(n.func) == '_commit_beacon_row_changes' for n in ast.walk(fn))}
-    assert bridge_callers == {'_normalize_duplicate_ast_beacons_markdown', '_normalize_duplicate_ast_beacons_python',
-                              '_normalize_duplicate_ast_beacons_js_ts'}
+    assert '_commit_beacon_row_changes' not in functions
+    adapter_callers = {fn.name for fn in functions.values() if any(isinstance(n, ast.Call) and
+        ast.unparse(n.func) == '_normalize_duplicate_ast_beacons' for n in ast.walk(fn))}
+    assert adapter_callers == {'_normalize_duplicate_ast_beacons_markdown', '_normalize_duplicate_ast_beacons_python',
+                               '_normalize_duplicate_ast_beacons_js_ts'}
 
 
 def test_kit_ordinary_updates_have_only_shared_selection_and_field_planning():
@@ -493,7 +494,8 @@ def test_legacy_recipe_observes_once_and_cas_failure_is_local(tmp_path, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(nmc, 'read_source_snapshot', observe)
         patch.setattr(nmc, 'commit_beacon_edit_plan', save_after_plan)
-        patch.setattr(nmc, '_commit_beacon_row_changes', forbidden)
+        assert not hasattr(nmc, '_commit_beacon_row_changes')
+        patch.setattr(nmc, '_normalize_duplicate_ast_beacons', forbidden)
         result = writer(str(path), 'target #new', 'BEACON (SPAN)\nid: target\n')
     assert len(seen) == 1
     assert result['operation'] == 'noop' and result['error_kind'] == 'source_changed_since_plan', result

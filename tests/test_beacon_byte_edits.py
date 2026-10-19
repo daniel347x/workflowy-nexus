@@ -78,7 +78,7 @@ def test_executor_outside_bytes_are_identical(tmp_path, language, operation, reg
 
 def hygiene_fixture(language, ending="\n"):
     opening = ending.join(block(language, "first", kind="ast")) + ending
-    duplicate = ending.join(block(language, "other@000001", kind="ast")).replace("slice_labels=old,", "slice_labels=second,") + ending
+    duplicate = ending.join(block(language, "first", kind="ast")).replace("slice_labels=old,", "slice_labels=second,") + ending
     target = "# Target" if language == "markdown" else "def target():\n    return 1" if language == "python" else "function target() { return 1; }"
     safe = ending.join(block(language, "safe", kind="ast")) + ending
     safe_code = "# Safe" if language == "markdown" else "def safe():\n    return 2" if language == "python" else "function safe() { return 2; }"
@@ -110,7 +110,7 @@ def test_hygiene_byte_table_preserves_source_outside_merged_blocks(tmp_path, lan
     assert_outside_edits_identical(raw, path.read_bytes(), result)
     assert stat.S_IMODE(path.stat().st_mode) == 0o744
     records = nmc._beacon_edit_records(read_source_snapshot(path), language)
-    assert [r["fields"]["id"] for r in records] == ["other@000001", "safe"]
+    assert [r["fields"]["id"] for r in records] == ["first", "safe"]
     assert records[0]["fields"]["slice_labels"] == "old,second"
     written, mtime = path.read_bytes(), path.stat().st_mtime_ns
     assert nmc.normalize_duplicate_ast_beacons_in_file(str(path))["changed"] is False

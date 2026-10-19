@@ -173,8 +173,14 @@ Remaining limits are separate from that structural contract:
   whole-document C0 cleanup; that remains an explicit claimed repair.
 - Duplicate-AST hygiene, comment-alias canonicalization, the explicit C0
   repair, generation EOF/id helpers and standalone kit tag/untag also use
-  the shared byte proof and binary publisher. Their existing selection/merge
-  policies are unchanged. Generation EOF normalization edits the tail only;
+  the shared byte proof and binary publisher. Duplicate hygiene now groups
+  explicit AST blocks by the shared physical attachment: only same-id,
+  compatible groups merge, splicing labels/comments at the nearest member
+  without changing its wrapper or other fields. Broken or conflicting groups
+  retain member/range evidence as local choices; independent groups proceed.
+  Structured preparation-result propagation in the protected refresh remains
+  deferred to U09/J. Alias selection and C0 outcomes are not yet migrated.
+  Generation EOF normalization edits the tail only;
   protected phase-6 whole-file publication is still deferred to U08/U09/J.
 - Plan-based Vue template/style tag deltas remain outside its script-only
   capability (`operation_not_supported_for_target`); the no-plan helper keeps

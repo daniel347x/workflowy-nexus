@@ -30,6 +30,7 @@ from beacon_mutation_contract import (  # noqa: F401
     parse_beacon_field_lines,
     beacon_field_unknown_keys,
     normalize_beacon_id,
+    validate_beacon_comment_text,
     parse_beacon_note_metadata,
     resolve_beacon_comment,
     BeaconCommentIntent,
@@ -37,7 +38,7 @@ from beacon_mutation_contract import (  # noqa: F401
 from beacon_source import (SourceSnapshot, physical_source_lines, read_source_snapshot, source_snapshot_from_bytes,
                            _source_line_view, scan_beacon_structure, source_lexical_evidence,
                             js_lexical_evidence, beacon_context_lines, _beacon_comment_rows)
-from beacon_edits import BeaconEdit, BeaconEditPlan, source_line_edit, commit_beacon_edit_plan
+from beacon_edits import BeaconEdit, BeaconEditPlan, source_line_edit, verify_beacon_edit_plan, commit_beacon_edit_plan
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -3623,24 +3624,6 @@ def parse_python_beacon_blocks(
 # ---------------------------------------------------------------------------
 
 # @beacon[
-#   id=carto-hygiene@_is_numeric_suffix_beacon_id,
-#   role=ƒ _is_numeric_suffix_beacon_id(beacon_id),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
-#   kind=ast,
-#   comment=Helper: True iff id looks like prefix@000123 (digits after @). Used by F12 beacon normalization.,
-# ]
-def _is_numeric_suffix_beacon_id(beacon_id: str | None) -> bool:
-    """Return True when beacon_id looks like 'prefix@000123' (digits after @)."""
-    if not isinstance(beacon_id, str):
-        return False
-    s = beacon_id.strip()
-    if "@" not in s:
-        return False
-    suffix = s.split("@", 1)[1].strip()
-    return bool(suffix) and suffix.isdigit()
-
-
-# @beacon[
 #   id=auto-beacon@_split_csvish_tokens-x60r,
 #   role=_split_csvish_tokens,
 #   slice_labels=carto-fwd-source,
@@ -3696,36 +3679,240 @@ def _canonicalize_slice_labels_union(labels: list[str]) -> str:
     return ",".join(tokens)
 
 
+def _hygiene_member(snapshot: SourceSnapshot, block: dict) -> dict:
+    """Project scanner/attachment evidence without losing aliases or raw fields."""
+    record = block["record"]
+    fields = record["fields"]
+    return {**_beacon_candidate(block), **_beacon_physical_witness(snapshot, block),
+            "comment": fields.get("comment") or fields.get("comments"),
+            "fields": dict(fields), "field_ranges": list(record["field_ranges"]),
+            "opener_range": record["opener_range"], "read_range": (record["opener_range"][0], record["read_end"]),
+            "bracket_range": record["bracket_range"], "wrapper_range": record["wrapper_range"],
+            "wrapper_open_range": record["wrapper_open_range"], "wrapper_close_range": record["wrapper_close_range"],
+            "line_extent": record["line_extent"], "comment_form": record["comment_form"],
+            "literal_certainty": record["literal_certainty"],
+            "owned_range_hashes": [{"range": (a, b), "sha256": hashlib.sha256(snapshot.raw_bytes[a:b]).hexdigest()}
+                                   for a, b in record["write_ranges"] or ()],
+            "occurrences": record["occurrences"], "diagnostics": record["diagnostics"],
+            "repair_unambiguous": record["repair_unambiguous"]}
+
+
+def _hygiene_field_conflicts(group: list[dict]) -> list[dict]:
+    """Compare shared semantic fields and opaque evidence; never parse a line."""
+    conflicts = []
+    records = [b["record"] for b in group]
+    for key in ("role", "start_snippet", "end_snippet", "show_span"):
+        values = [r["fields"].get(key) for r in records]
+        if key == "show_span":
+            # The display parser intentionally defaults invalid values to true;
+            # that is not permission to discard distinct opaque source values.
+            values = [(_coerce_boolish(v) if _coerce_boolish(v) is not None else ("opaque", v))
+                      if v not in (None, "") else None for v in values]
+        nonempty = {v for v in values if v not in (None, "")}
+        # Only labels/comments are rewritten. A value present solely in a
+        # deleted member would be lost even if no second value contradicted it.
+        if len(nonempty) > 1 or (nonempty and values[-1] not in nonempty):
+            conflicts.append({"field": key, "values": values})
+    opaque = []
+    for record in records:
+        located = {loc["line"] for o in record["occurrences"] for loc in o["locations"]}
+        opaque.append([d["raw"] for d in record["diagnostics"]
+                       if d["code"] == "unknown_field" or
+                       d["code"] == "field_continuation" and d["line"] not in located])
+        ambiguous = [d for d in record["diagnostics"] if d["code"] == "inline_field_ambiguity" or
+                     d["code"] == "duplicate_field" and
+                     (d["conflicting"] or d["key"] in {"slice_labels", "comment", "comments"})]
+        comments = [o for o in record["occurrences"] if o["key"] in {"comment", "comments"}]
+        if ambiguous or len(comments) > 1:
+            conflicts.append({"field": "ambiguous_fields", "line": record["line"],
+                              "diagnostics": ambiguous, "comment_occurrences": comments})
+    if any(value != opaque[-1] for value in opaque):
+        conflicts.append({"field": "unknown_fields", "values": opaque})
+    return conflicts
+
+
+def _hygiene_edit_ranges(edits) -> list[dict]:
+    return [{"start_byte": e.start_byte, "end_byte": e.end_byte,
+             "replacement_bytes": len(e.replacement), "owner": e.owner} for e in edits]
+
+
+# @beacon[
+#   id=beacon-hygiene@plan_beacon_hygiene,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=Pure same-snapshot hygiene planner: groups explicit AST records by the shared physical attachment and coalesces only same-id compatible groups at their lowest member with field splices; local choices retain every witness and all publication uses U02.,
+# ]
+def plan_beacon_hygiene(snapshot: SourceSnapshot, structures: dict, attachment_index: dict) -> dict:
+    """Return bounded edits, planned/skipped groups and diagnostics, with no IO.
+
+    This consumes U01 geometry and U03 attachment, not tuple projections or a
+    private next-line scan. Incomplete records stay choices (including their
+    scanner-supplied delimiter candidates); no destructive extent is invented.
+    A survivor is never rebuilt. Every candidate is proved through U02 before
+    adding it to the file plan, so a wrong after-state costs only that group.
+    """
+    language = structures["language"]
+    groups = {}
+    diagnostics = [{"owner": r["opener_range"][0], **d} for r in structures["records"]
+                   for d in r["diagnostics"]]
+    for block in attachment_index["blocks"]:
+        record = block["record"]
+        if (record["fields"].get("kind") or "").strip().lower() != "ast":
+            continue  # explicit/implicit spans and implicit ASTs are not operands
+        anchor = block["anchor"]
+        section = record["section"]
+        key = (section.get("type"), section.get("start_byte", section["start_line"]),
+               anchor["line"] if anchor else ("unattached", block["owner"]))
+        groups.setdefault(key, []).append(block)
+    edits, witnesses, states, slots, applied, skipped = [], [], [], [], [], []
+    for members in groups.values():
+        group = sorted(members, key=lambda b: b["owner"])
+        records = [b["record"] for b in group]
+        invalid = [r for r in records if not r["complete"] or not r["write_ranges"] or
+                   not r["fields"].get("id") or r["literal_certainty"] != "comment" or r["id_conflicting"]]
+        if len(group) < 2 and not invalid:
+            continue
+        evidence = {"operation": "merge_duplicate_ast", "status": "skipped",
+                    "target": _beacon_anchor_descriptor(group[-1]["anchor"]),
+                    "members": [_hygiene_member(snapshot, b) for b in group],
+                    "before_sha256": snapshot.sha256, "retained_ids": [], "dropped_ids": [],
+                    "edited_ranges": []}
+
+        def skip(reason, **extra):
+            row = {**evidence, "reason": reason, "candidates": evidence["members"], **extra}
+            skipped.append(row)
+
+        if invalid:
+            skip("incomplete_or_uncertain_member", invalid_lines=[r["line"] for r in invalid])
+            continue
+        if group[-1]["anchor"] is None:
+            skip("no_physical_attachment")
+            continue
+        ids = [r["fields"]["id"] for r in records]  # already normalized by THE field parser
+        if len(set(ids)) != 1:
+            skip("distinct_ids")
+            continue
+        conflicts = _hygiene_field_conflicts(group)
+        if conflicts:
+            skip("conflicting_fields", conflicts=conflicts)
+            continue
+        labels = _canonicalize_slice_labels_union([r["fields"].get("slice_labels") or "" for r in records])
+        comment = _merge_unique_strings([r["fields"].get("comment") or r["fields"].get("comments") or ""
+                                         for r in records])
+        try:
+            # Validate existing parsed content without applying ingress/name
+            # decoration normalization to bytes this merge must preserve.
+            validate_beacon_comment_text(comment)
+        except ValueError as error:
+            skip("invalid_merged_comment", error=str(error))
+            continue
+        survivor = records[-1]
+        field_errors = []
+        updates = {"slice_labels": labels, "comment": comment or None}
+        candidate_edits = _build_beacon_block_for_language(
+            language, snapshot=snapshot, record=survivor, field_updates=updates, field_errors=field_errors)
+        if field_errors:
+            skip("ambiguous_fields", field_errors=field_errors)
+            continue
+        # Delete exactly the scanner's owned metadata, including a dedicated
+        # wrapper only when it owns it. Mixed comments keep their ordinary text.
+        for record in records[:-1]:
+            candidate_edits.extend(BeaconEdit(a, b, b"", record["opener_range"][0])
+                                   for a, b in record["write_ranges"])
+        owners = [b["owner"] for b in group]
+        expected = {"id": ids[-1], "kind": survivor["fields"]["kind"],
+                    "slice_labels": labels or survivor["fields"].get("slice_labels")}
+        comment_key = "comments" if "comments" in survivor["fields"] and "comment" not in survivor["fields"] else "comment"
+        if comment or comment_key in survivor["fields"]:
+            expected[comment_key] = comment
+        candidate_states = [{"owner": b["owner"], "operation": "absent"} for b in group[:-1]] + [
+            {"owner": owners[-1], "operation": "present", "complete": True, "fields": expected}]
+        candidate_slots = [e.start_byte for e in candidate_edits if e.start_byte == e.end_byte]
+        candidate_plan = BeaconEditPlan(snapshot, language, tuple(edits + candidate_edits),
+                                        tuple(witnesses + owners), tuple(states + candidate_states),
+                                        insertion_slots=tuple(slots + candidate_slots))
+        proof = verify_beacon_edit_plan(candidate_plan, scanner=_beacon_edit_records)
+        if not proof["success"]:
+            skip("plan_mismatch", proof={k: v for k, v in proof.items() if k != "success"})
+            continue
+        edits.extend(candidate_edits)
+        witnesses.extend(owners)
+        states.extend(candidate_states)
+        slots.extend(candidate_slots)
+        applied.append({**evidence, "status": "planned", "reason": "same_id_compatible",
+                        "retained_ids": [ids[-1]], "dropped_ids": ids[:-1],
+                        "survivor": _hygiene_member(snapshot, group[-1]),
+                        "edited_ranges": _hygiene_edit_ranges(candidate_edits),
+                        "labels": labels, "comment": comment or None})
+    plan = BeaconEditPlan(snapshot, language, tuple(edits), tuple(witnesses), tuple(states),
+                          insertion_slots=tuple(slots))
+    return {"edits": list(edits), "edit_plan": plan, "applied_groups": applied,
+            "skipped_groups": skipped, "diagnostics": diagnostics}
+
+
+# @beacon[
+#   id=beacon-hygiene@_normalize_duplicate_ast_beacons,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=One optional hygiene IO adapter builds shared section and attachment inputs from a snapshot and publishes the pure planner edits in one U02 commit; returns truthful committed or skipped group evidence without gating the map.,
+# ]
+def _normalize_duplicate_ast_beacons(file_path: str, language: str) -> dict:
+    """One IO adapter: observe, project shared inputs, plan, publish once."""
+    snapshot = read_source_snapshot(file_path)
+    if language == "vue":
+        pairs = _vue_section_records(snapshot)
+        records = [r for _section, rs in pairs for r in rs]
+        sections = [s for s, _records in pairs]
+    else:
+        records, sections = _beacon_edit_records(snapshot, language), None
+    structures = {"language": language, "records": records, "sections": sections}
+    index = beacon_attachment_index(snapshot, _beacon_attachment_outline(snapshot, language), structures)
+    planned = plan_beacon_hygiene(snapshot, structures, index)
+    result = {"success": True, "changed": False, "file_path": file_path,
+              "kind": "js_ts" if language == "vue" else language,
+              "merged_groups": 0, "removed_blocks": 0,
+              "before_sha256": snapshot.sha256, "after_sha256": snapshot.sha256,
+              "edited_ranges": [], "applied_groups": [],
+              "skipped_groups": list(planned["skipped_groups"]),
+              "diagnostics": planned["diagnostics"], "events": [],
+              "findings": list(planned["skipped_groups"])}
+    if not planned["edits"]:
+        return result
+    committed = commit_beacon_edit_plan(planned["edit_plan"], scanner=_beacon_edit_records)
+    result.update(committed)
+    if committed["success"]:
+        for group in planned["applied_groups"]:
+            event = {**group, "status": "committed", "after_sha256": committed["after_sha256"]}
+            result["applied_groups"].append(event)
+            result["events"].append(event)
+        result["merged_groups"] = len(result["applied_groups"])
+        result["removed_blocks"] = sum(len(g["dropped_ids"]) for g in result["applied_groups"])
+    else:
+        # The file's optional tidy-up missed CAS/IO/proof, not its independent
+        # map. Retain planned witnesses without claiming a committed repair.
+        result["after_sha256"] = None
+        for group in planned["applied_groups"]:
+            row = {**group, "status": "skipped", "reason": committed.get("error_kind", "hygiene_failed"),
+                   "candidates": group["members"], "commit_evidence": committed}
+            result["skipped_groups"].append(row)
+            result["findings"].append(row)
+    return result
+
+
 # @beacon[
 #   id=carto-hygiene@normalize_duplicate_ast_beacons_in_file,
 #   role=ƒ normalize_duplicate_ast_beacons_in_file(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=F12 hygiene dispatch: existing duplicate-AST merge policy with snapshot-local owned edits and one shared atomic publisher; a failed file write is returned without stopping refresh.,
+#   comment=Optional duplicate-AST hygiene uses the shared grammar and physical attachment; only same-id compatible groups merge at the nearest member while choices and file-local failures remain data.,
 # ]
 def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
-    """Normalize duplicate AST beacons that target the same AST header.
+    """Coalesce unambiguous explicit AST groups; never choose between ids.
 
-    Motivation:
-      Agents may add @beacon blocks via edit_file and accidentally create
-      multiple AST beacons for the same function/class header. This hygiene
-    pass merges duplicates so Cartographer/F12 refresh remains stable.
-
-    Variants retain their merge decisions and delegate owned byte publication
-    from one snapshot; a proof/hash/IO failure is confined to this file write.
-
-    Policy:
-      - Only AST beacons are considered (span beacons are ignored).
-      - Duplicates are detected by computing an 'anchor line' (the next
-        significant non-comment/non-whitespace line after the beacon block,
-        skipping decorators).
-      - When duplicates exist for an anchor:
-          * Keep one block (prefer numeric ids like prefix@000083 when trivial,
-            else keep the first encountered position).
-          * Union slice_labels.
-          * Merge role/comment as a de-duplicated join.
-
-    Returns: dict with changed flag and counts.
+    The language adapters observe once, consume U01/U03 and publish one U02
+    plan. Broken or conflicting groups are returned with every member while
+    independent groups proceed. Existing claimed-real invocation gates remain
+    the caller's responsibility; this function adds no refresh gate.
     """
     try:
         ext = os.path.splitext(file_path)[1].lower()
@@ -3735,9 +3922,15 @@ def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
             return _normalize_duplicate_ast_beacons_js_ts(file_path)
         if ext in {".md", ".markdown"}:
             return _normalize_duplicate_ast_beacons_markdown(file_path)
-        return {"success": True, "changed": False, "file_path": file_path, "reason": "unsupported_ext"}
+        return {"success": True, "changed": False, "file_path": file_path, "reason": "unsupported_ext",
+                "findings": [], "events": [], "applied_groups": [], "skipped_groups": []}
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "changed": False, "file_path": file_path, "error": str(e)}
+        kind = "not_utf8" if isinstance(e, UnicodeDecodeError) else "io_error" if isinstance(e, OSError) else "hygiene_failed"
+        finding = {"operation": "duplicate_ast_hygiene", "reason": kind, "file_path": file_path,
+                   "error": str(e), "candidates": []}
+        return {"success": False, "changed": False, "file_path": file_path, "error": str(e),
+                "error_kind": kind, "findings": [finding], "events": [],
+                "applied_groups": [], "skipped_groups": [finding]}
 
 
 # @beacon[
@@ -3745,215 +3938,11 @@ def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_markdown(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Markdown duplicate-AST hygiene keeps next-heading grouping and merge policy; observes one snapshot and publishes survivor/deletion byte edits through the shared proof and commit.,
+#   comment=Markdown adapter delegates grouping extents field splices and choices to the shared hygiene planner and publishes one verified byte plan; no private heading or wrapper scan.,
 # ]
 def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
-    """Markdown variant of normalize_duplicate_ast_beacons_in_file.
-
-    Mirrors the Python/JS-TS implementations but operates on HTML-comment
-    beacon blocks anchored to the next Markdown heading line.
-
-    One raw snapshot supplies geometry and hash. Final survivor rewrites and
-    duplicate deletions use the shared byte commit, not a whole-file rewrite.
-
-    Anchor policy:
-      - The anchor for each beacon block is the line number of the next
-        non-blank, non-HTML-comment line that begins with one or more '#'
-        characters followed by whitespace (a Markdown heading of any level
-        from H1 through H6).
-      - HTML comment lines (including any '@beacon[...]' duplicate blocks
-        sitting between this beacon and the heading) are skipped while
-        scanning for the anchor; this lets a stack of duplicates all
-        resolve to the same heading anchor.
-
-    Merge policy (when 2+ AST beacon blocks share an anchor):
-      - Keep one block in the position of the FIRST occurrence (top of
-        the stack) and drop the rest.
-      - Choose the canonical id by preferring numeric-suffix ids (e.g.
-        ``prefix@000123``) when present; otherwise keep the first
-        encountered id.
-      - Union slice_labels (deduplicated, canonicalized).
-      - Merge role and comment via deduplicated join.
-
-    SPAN beacons are intentionally ignored (they may legitimately stack
-    or overlap and are not subject to the same accidental-duplication
-    pattern as AST beacons).
-    """
-    snapshot = read_source_snapshot(file_path)
-    lines = list(snapshot.physical_lines)
-    n = len(lines)
-
-    parsed = parse_markdown_beacon_blocks([line.rstrip("\n\r") for line in lines])
-
-    def _block_extent(comment_line_1based: int) -> tuple[int, int]:
-        """Return (start_idx, end_idx) 0-based inclusive for the HTML comment
-        block containing the beacon at comment_line_1based."""
-        cl = comment_line_1based
-        if not isinstance(cl, int) or cl <= 0:
-            return (-1, -1)
-        start_idx = cl - 1
-        j = cl - 1
-        while j >= 1:
-            raw = lines[j - 1]
-            if "<!--" in raw:
-                start_idx = j - 1
-                break
-            if raw.strip():
-                break
-            j -= 1
-        j = cl
-        end_idx = cl - 1
-        while j <= n:
-            raw = lines[j - 1]
-            end_idx = j - 1
-            if "-->" in raw:
-                break
-            j += 1
-        return (start_idx, end_idx)
-
-    def _next_heading_anchor_after(end_idx: int) -> int | None:
-        """Return 1-based line number of the next Markdown heading after end_idx.
-
-        Skips blank lines and HTML comment blocks (so a stack of duplicate
-        beacons all anchor to the same heading).
-        """
-        i = end_idx + 1
-        in_html_comment = False
-        while i < n:
-            raw = lines[i].rstrip("\n\r")
-            stripped = raw.strip()
-            if not stripped:
-                i += 1
-                continue
-            if not in_html_comment and "<!--" in raw and "-->" not in raw:
-                in_html_comment = True
-                i += 1
-                continue
-            if in_html_comment:
-                if "-->" in raw:
-                    in_html_comment = False
-                i += 1
-                continue
-            if stripped.startswith("<!--") and stripped.endswith("-->"):
-                i += 1
-                continue
-            if re.match(r"^#{1,64}\s", stripped):
-                return i + 1  # 1-based
-            return None
-        return None
-
-    ast_blocks: list[dict[str, Any]] = []
-    for b in parsed:
-        kind = (b.get("kind") or "span").strip().lower() or "span"
-        if kind != "ast":
-            continue
-        cl = b.get("comment_line")
-        if not isinstance(cl, int) or cl <= 0:
-            continue
-        start_idx, end_idx = _block_extent(cl)
-        if start_idx < 0 or end_idx < 0:
-            continue
-        anchor = _next_heading_anchor_after(end_idx)
-        if anchor is None:
-            continue
-        ast_blocks.append(
-            {
-                "start_i": start_idx,
-                "end_i": end_idx,
-                "comment_line": cl,
-                "anchor_lineno": anchor,
-                "id": (b.get("id") or "").strip(),
-                "role": (b.get("role") or "").strip(),
-                "slice_labels": (b.get("slice_labels") or "").strip(),
-                "comment": (b.get("comment") or "").strip(),
-            }
-        )
-
-    by_anchor: dict[int, list[dict[str, Any]]] = {}
-    for b in ast_blocks:
-        by_anchor.setdefault(int(b["anchor_lineno"]), []).append(b)
-
-    changed = False
-    merged_groups = 0
-    removed_blocks = 0
-
-    deletions: list[tuple[int, int]] = []
-    replacements: dict[int, list[str]] = {}
-    replacement_fields: dict[int, dict] = {}
-
-    for _anchor, group in by_anchor.items():
-        if len(group) <= 1:
-            continue
-
-        group_sorted = sorted(group, key=lambda x: int(x["start_i"]))
-        position_block = group_sorted[0]
-
-        ids = [str(g.get("id") or "").strip() for g in group_sorted]
-        canonical_id = ""
-        for cand in ids:
-            if _is_numeric_suffix_beacon_id(cand):
-                canonical_id = cand
-                break
-        if not canonical_id:
-            canonical_id = ids[0] if ids else ""
-        if not canonical_id:
-            continue
-
-        roles = [str(g.get("role") or "").strip() for g in group_sorted]
-        comments = [str(g.get("comment") or "").strip() for g in group_sorted]
-        slices = [str(g.get("slice_labels") or "").strip() for g in group_sorted]
-
-        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
-        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
-        merged_slice = _canonicalize_slice_labels_union(slices)
-
-        first_line = lines[int(position_block["start_i"])]
-        indent = re.match(r"^\s*", first_line)
-        indent_str = indent.group(0) if indent else ""
-
-        new_block_text_lines: list[str] = [
-            f"{indent_str}<!--\n",
-            f"{indent_str}@beacon[\n",
-            f"{indent_str}  id={canonical_id},\n",
-        ]
-        if merged_role:
-            new_block_text_lines.append(f"{indent_str}  role={merged_role},\n")
-        if merged_slice:
-            new_block_text_lines.append(f"{indent_str}  slice_labels={merged_slice},\n")
-        new_block_text_lines.append(f"{indent_str}  kind=ast,\n")
-        if merged_comment:
-            new_block_text_lines.append(f"{indent_str}  comment={merged_comment},\n")
-        new_block_text_lines.append(f"{indent_str} ]\n")
-        new_block_text_lines.append(f"{indent_str}-->\n")
-
-        replacements[int(position_block["start_i"])] = new_block_text_lines
-        replacement_fields[int(position_block["start_i"])] = {
-            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
-        }
-        deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
-        for other in group_sorted[1:]:
-            deletions.append((int(other["start_i"]), int(other["end_i"])))
-            removed_blocks += 1
-
-        merged_groups += 1
-        changed = True
-
-    if not changed:
-        return {"success": True, "changed": False, "file_path": file_path, "kind": "markdown"}
-
-    result = {
-        "success": False,
-        "changed": False,
-        "file_path": file_path,
-        "kind": "markdown",
-        "merged_groups": merged_groups,
-        "removed_blocks": removed_blocks,
-    }
-    _commit_beacon_row_changes(snapshot, "markdown", [
-        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
-        for a, b in deletions
-    ], result, fields_by_start=replacement_fields)
-    return result
+    """Adapt Markdown to the one snapshot/attachment hygiene recipe."""
+    return _normalize_duplicate_ast_beacons(file_path, "markdown")
 
 
 # @beacon[
@@ -3961,190 +3950,11 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_python(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=Python duplicate-AST hygiene keeps its anchor and merge decisions; one snapshot feeds owned survivor/deletion edits and the shared proof and binary publisher.,
+#   comment=Python adapter delegates all duplicate grouping and field policy to the shared hygiene planner using the map attachment and one atomic byte commit.,
 # ]
 def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
-    """Keep Python merge policy; commit selected regions from one snapshot."""
-    snapshot = read_source_snapshot(file_path)
-    lines = list(snapshot.physical_lines)
-
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_python._parse_blocks-k4qi,
-    #   role=_normalize_duplicate_ast_beacons_python._parse_blocks,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _parse_blocks() -> list[dict[str, Any]]:
-        blocks: list[dict[str, Any]] = []
-        i = 0
-        while i < n:
-            raw = lines[i]
-            stripped = raw.lstrip()
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-                if body.startswith("@beacon["):
-                    start_i = i
-                    comment_line = i + 1
-                    block_bodies: list[str] = [body]
-                    i += 1
-                    end_i = start_i
-                    while i < n:
-                        nxt = lines[i].lstrip()
-                        if nxt.startswith("#"):
-                            nxt_body = nxt.lstrip("#").lstrip()
-                        else:
-                            nxt_body = nxt
-                        block_bodies.append(nxt_body)
-                        if nxt_body.strip().startswith("]"):
-                            end_i = i
-                            i += 1
-                            break
-                        i += 1
-
-                    # Parse fields
-                    field_texts: list[str] = []
-                    inner = block_bodies[1:-1] if len(block_bodies) >= 2 else []
-                    for row in inner:
-                        text = (row or "").strip()
-                        if not text or text.startswith("@beacon"):
-                            continue
-                        field_texts.append(text)
-                    # THE ONE shared field parser (beacon_mutation_contract): a line
-                    # starts a field only with a known key + '='; others continue it.
-                    fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-                    kind = (fields.get("kind") or "span").strip().lower() or "span"
-                    blocks.append(
-                        {
-                            "start_i": start_i,
-                            "end_i": end_i,
-                            "comment_line": comment_line,
-                            "fields": fields,
-                            "kind": kind,
-                        }
-                    )
-                    continue
-            i += 1
-        return blocks
-
-    blocks = _parse_blocks()
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_python._next_anchor_after-sqbh,
-    #   role=_normalize_duplicate_ast_beacons_python._next_anchor_after,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _next_anchor_after(end_i: int) -> int | None:
-        for j in range(end_i + 1, n):
-            s = lines[j].lstrip()
-            if not s.strip():
-                continue
-            if s.startswith("#"):
-                continue
-            if s.startswith("@"):
-                # decorator
-                continue
-            return j + 1  # 1-based
-        return None
-
-    ast_blocks = []
-    for b in blocks:
-        if b.get("kind") != "ast":
-            continue
-        anchor = _next_anchor_after(int(b["end_i"]))
-        if anchor is None:
-            continue
-        b2 = dict(b)
-        b2["anchor_lineno"] = anchor
-        ast_blocks.append(b2)
-
-    by_anchor: dict[int, list[dict[str, Any]]] = {}
-    for b in ast_blocks:
-        by_anchor.setdefault(int(b["anchor_lineno"]), []).append(b)
-
-    # Build edit plan
-    changed = False
-    merged_groups = 0
-    removed_blocks = 0
-
-    # We'll apply edits from bottom→top to preserve indices.
-    deletions: list[tuple[int, int]] = []
-    replacements: dict[int, list[str]] = {}  # start_i -> new block lines
-    replacement_fields: dict[int, dict] = {}
-
-    for anchor, group in by_anchor.items():
-        if len(group) <= 1:
-            continue
-
-        group_sorted = sorted(group, key=lambda x: int(x["start_i"]))
-        position_block = group_sorted[0]
-
-        # Choose canonical id (prefer numeric suffix when trivial)
-        ids = [str(g.get("fields", {}).get("id") or "").strip() for g in group_sorted]
-        canonical_id = ""
-        for cand in ids:
-            if _is_numeric_suffix_beacon_id(cand):
-                canonical_id = cand
-                break
-        if not canonical_id:
-            canonical_id = ids[0] if ids else ""
-
-        roles = [str(g.get("fields", {}).get("role") or "").strip() for g in group_sorted]
-        comments = [str(g.get("fields", {}).get("comment") or "").strip() for g in group_sorted]
-        slices = [str(g.get("fields", {}).get("slice_labels") or "").strip() for g in group_sorted]
-
-        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
-        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
-        merged_slice = _canonicalize_slice_labels_union(slices)
-
-        indent = re.match(r"^\s*", lines[int(position_block["start_i"])])
-        indent_str = indent.group(0) if indent else ""
-
-        new_block: list[str] = [
-            f"{indent_str}# @beacon[\n",
-            f"{indent_str}#   id={canonical_id},\n",
-        ]
-        if merged_role:
-            new_block.append(f"{indent_str}#   role={merged_role},\n")
-        if merged_slice:
-            new_block.append(f"{indent_str}#   slice_labels={merged_slice},\n")
-        new_block.append(f"{indent_str}#   kind=ast,\n")
-        if merged_comment:
-            new_block.append(f"{indent_str}#   comment={merged_comment},\n")
-        new_block.append(f"{indent_str}# ]\n")
-
-        # Replace the first-position block with merged block; delete the rest.
-        replacements[int(position_block["start_i"])] = new_block
-        replacement_fields[int(position_block["start_i"])] = {
-            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
-        }
-        deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
-        for other in group_sorted[1:]:
-            deletions.append((int(other["start_i"]), int(other["end_i"])))
-            removed_blocks += 1
-
-        merged_groups += 1
-        changed = True
-
-    if not changed:
-        return {"success": True, "changed": False, "file_path": file_path, "kind": "python"}
-
-    result = {
-        "success": False,
-        "changed": False,
-        "file_path": file_path,
-        "kind": "python",
-        "merged_groups": merged_groups,
-        "removed_blocks": removed_blocks,
-    }
-    _commit_beacon_row_changes(snapshot, "python", [
-        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
-        for a, b in deletions
-    ], result, fields_by_start=replacement_fields)
-    return result
+    """Adapt Python to the one snapshot/attachment hygiene recipe."""
+    return _normalize_duplicate_ast_beacons(file_path, "python")
 
 
 # @beacon[
@@ -4152,215 +3962,12 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_js_ts(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=JS/TS/Vue duplicate-AST hygiene keeps its anchor and merge decisions; one snapshot feeds section-aware owned edits and the shared proof and binary publisher.,
+#   comment=JS/TS/Vue adapter consumes real section records and shared physical attachments; compatible groups splice the lowest member without changing its comment form.,
 # ]
 def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
-    """Keep JS/TS/Vue merge policy; publish owned regions from one snapshot."""
-    snapshot = read_source_snapshot(file_path)
-    lines = list(snapshot.physical_lines)
-
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_js_ts._strip_js_comment_sugar-e970,
-    #   role=_normalize_duplicate_ast_beacons_js_ts._strip_js_comment_sugar,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _strip_js_comment_sugar(text: str) -> str:
-        t = (text or "").lstrip()
-        if t.startswith("//"):
-            t = t[2:].lstrip()
-        if t.startswith("/*"):
-            t = t[2:].lstrip()
-        if t.startswith("*/"):
-            t = t[2:].lstrip()
-        if t.startswith("*"):
-            t = t[1:].lstrip()
-        if t.endswith("*/"):
-            t = t[:-2].rstrip()
-        return t
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_js_ts._looks_like_js_beacon_opener-x11f,
-    #   role=_normalize_duplicate_ast_beacons_js_ts._looks_like_js_beacon_opener,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _looks_like_js_beacon_opener(raw: str) -> bool:
-        s = (raw or "").lstrip()
-        if "@beacon[" not in s:
-            return False
-        return s.startswith("//") or s.startswith("/*") or s.startswith("*")
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_js_ts._parse_blocks-yl2c,
-    #   role=_normalize_duplicate_ast_beacons_js_ts._parse_blocks,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _parse_blocks() -> list[dict[str, Any]]:
-        blocks: list[dict[str, Any]] = []
-        i = 0
-        while i < n:
-            raw = lines[i]
-            if not _looks_like_js_beacon_opener(raw):
-                i += 1
-                continue
-
-            start_i = i
-            comment_line = i + 1
-            block_lines = [lines[i]]
-            i += 1
-            end_i = start_i
-            while i < n:
-                block_lines.append(lines[i])
-                body = _strip_js_comment_sugar(lines[i])
-                if body.strip().startswith("]"):
-                    end_i = i
-                    i += 1
-                    break
-                i += 1
-
-            # Parse fields from inner lines (strip sugar)
-            field_texts: list[str] = []
-            inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-            for raw2 in inner:
-                text = _strip_js_comment_sugar(raw2).strip()
-                if not text or text.startswith("@beacon"):
-                    continue
-                field_texts.append(text)
-            # THE ONE shared field parser (beacon_mutation_contract): a line
-            # starts a field only with a known key + '='; others continue it.
-            fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-            kind = (fields.get("kind") or "span").strip().lower() or "span"
-            blocks.append(
-                {
-                    "start_i": start_i,
-                    "end_i": end_i,
-                    "comment_line": comment_line,
-                    "fields": fields,
-                    "kind": kind,
-                }
-            )
-
-        return blocks
-
-    blocks = _parse_blocks()
-
-    # @beacon[
-    #   id=auto-beacon@_normalize_duplicate_ast_beacons_js_ts._next_anchor_after-e6un,
-    #   role=_normalize_duplicate_ast_beacons_js_ts._next_anchor_after,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _next_anchor_after(end_i: int) -> int | None:
-        for j in range(end_i + 1, n):
-            s = (lines[j] or "").lstrip()
-            if not s.strip():
-                continue
-            if s.startswith("//"):
-                continue
-            if s.startswith("/*") or s.startswith("*") or s.startswith("*/"):
-                continue
-            if s.startswith("@"):
-                # decorator
-                continue
-            return j + 1
-        return None
-
-    ast_blocks = []
-    for b in blocks:
-        if b.get("kind") != "ast":
-            continue
-        anchor = _next_anchor_after(int(b["end_i"]))
-        if anchor is None:
-            continue
-        b2 = dict(b)
-        b2["anchor_lineno"] = anchor
-        ast_blocks.append(b2)
-
-    by_anchor: dict[int, list[dict[str, Any]]] = {}
-    for b in ast_blocks:
-        by_anchor.setdefault(int(b["anchor_lineno"]), []).append(b)
-
-    changed = False
-    merged_groups = 0
-    removed_blocks = 0
-    deletions: list[tuple[int, int]] = []
-    replacements: dict[int, list[str]] = {}
-    replacement_fields: dict[int, dict] = {}
-
-    for anchor, group in by_anchor.items():
-        if len(group) <= 1:
-            continue
-
-        group_sorted = sorted(group, key=lambda x: int(x["start_i"]))
-        position_block = group_sorted[0]
-
-        ids = [str(g.get("fields", {}).get("id") or "").strip() for g in group_sorted]
-        canonical_id = ""
-        for cand in ids:
-            if _is_numeric_suffix_beacon_id(cand):
-                canonical_id = cand
-                break
-        if not canonical_id:
-            canonical_id = ids[0] if ids else ""
-
-        roles = [str(g.get("fields", {}).get("role") or "").strip() for g in group_sorted]
-        comments = [str(g.get("fields", {}).get("comment") or "").strip() for g in group_sorted]
-        slices = [str(g.get("fields", {}).get("slice_labels") or "").strip() for g in group_sorted]
-
-        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
-        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
-        merged_slice = _canonicalize_slice_labels_union(slices)
-
-        indent = re.match(r"^\s*", lines[int(position_block["start_i"])])
-        indent_str = indent.group(0) if indent else ""
-
-        new_block: list[str] = [
-            f"{indent_str}// @beacon[\n",
-            f"{indent_str}//   id={canonical_id},\n",
-        ]
-        if merged_role:
-            new_block.append(f"{indent_str}//   role={merged_role},\n")
-        if merged_slice:
-            new_block.append(f"{indent_str}//   slice_labels={merged_slice},\n")
-        new_block.append(f"{indent_str}//   kind=ast,\n")
-        if merged_comment:
-            new_block.append(f"{indent_str}//   comment={merged_comment},\n")
-        new_block.append(f"{indent_str}// ]\n")
-
-        replacements[int(position_block["start_i"])] = new_block
-        replacement_fields[int(position_block["start_i"])] = {
-            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
-        }
-        deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
-        for other in group_sorted[1:]:
-            deletions.append((int(other["start_i"]), int(other["end_i"])))
-            removed_blocks += 1
-
-        merged_groups += 1
-        changed = True
-
-    if not changed:
-        return {"success": True, "changed": False, "file_path": file_path, "kind": "js_ts"}
-
-    result = {
-        "success": False,
-        "changed": False,
-        "file_path": file_path,
-        "kind": "js_ts",
-        "merged_groups": merged_groups,
-        "removed_blocks": removed_blocks,
-    }
+    """Adapt JS/TS or section-aware Vue without a private dialect parser."""
     language = "vue" if os.path.splitext(file_path)[1].lower() == ".vue" else "js_ts"
-    _commit_beacon_row_changes(snapshot, language, [
-        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
-        for a, b in deletions
-    ], result, fields_by_start=replacement_fields)
-    return result
+    return _normalize_duplicate_ast_beacons(file_path, language)
 
 
 # @beacon[
@@ -8944,54 +8551,6 @@ def _parse_snapshot_beacons_for_language(
             ))
         return lines, beacons
     return lines, _parse_structural_beacons(language, lines, diagnostics, snapshot=snapshot)
-
-
-# @beacon[
-#   id=beacon-writeback@_commit_beacon_row_changes,
-#   slice_labels=beacon-writeback,
-#   kind=ast,
-#   comment=Adapts existing legacy selections to snapshot-owned byte edits and intended states; delegates serialization proof and all publication to beacon_edits without changing selectors or normalizing unrelated source.,
-# ]
-def _commit_beacon_row_changes(
-    snapshot: SourceSnapshot, language: str,
-    changes: list[tuple[int, int, list[str]]], result: dict,
-    *, fields: dict | None = None, fields_by_start: dict[int, dict] | None = None,
-) -> bool:
-    """Commit selected half-open physical-row intervals, not a rebuilt file.
-
-    The caller retains its existing range/field policy. The record at its
-    selected opener (or dedicated wrapper start) supplies ownership only;
-    an old range crossing code is left for the ONE proof to refuse locally.
-    ``fields`` describes the caller's single replacement/insertion, while
-    deletions independently witness both open and close metadata records.
-    Hygiene's multiple survivors supply their unchanged merge decisions in
-    ``fields_by_start``; this adapter adds no merge or selection policy.
-    """
-    records = _beacon_edit_records(snapshot, language)
-    edits, witnesses, intents, slots = [], [], [], []
-    for start, stop, rows in changes:
-        record = next((r for r in records if
-                       (r.get("line_extent") and r["line_extent"][0] == start)
-                       or r["line"] == start + 1), None)
-        owner = "insertion" if start == stop else (
-            record["opener_range"][0] if record else "unowned"
-        )
-        if start == stop:
-            slots.append(snapshot.byte_offsets[start])
-        else:
-            witnesses.append(owner)
-        edits.append(source_line_edit(snapshot, start, stop, rows, owner))
-        intent = {"owner": owner, "operation": "present" if rows else "absent",
-                  "marker": record["marker"] if record and start != stop else "open"}
-        if rows:
-            intent.update(complete=True, fields=(fields_by_start or {}).get(start, fields or {}))
-        intents.append(intent)
-    committed = commit_beacon_edit_plan(BeaconEditPlan(
-        snapshot, language, tuple(edits), tuple(witnesses), tuple(intents),
-        insertion_slots=tuple(slots),
-    ), scanner=_beacon_edit_records)
-    result.update(committed)
-    return committed["success"]
 
 
 # @beacon[
