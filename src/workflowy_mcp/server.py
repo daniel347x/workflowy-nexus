@@ -3933,45 +3933,13 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 
 
 # @beacon[
-#   id=carto-rev-mat@_handle_materialize_markdown_file,
-#   role=⚡ _handle_materialize_markdown_file(data, websocket),
+#   id=carto-runtime@single-materialize-plan,
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Freezes materialization intent before admitting the original target; its daemon task holds that subtree before joined disk output then loop-side note and cache effects and refresh, with graph relevance latched only before graph work.,
+#   comment=Plans the existing single-node materialization on captured cache rows and plain gesture data off-loop; preserves ancestor overlay child refusal metadata stripping target resolution and collision naming without a client or graph effect.,
 # ]
-@_ws_cache_boundary("ws:materialize_markdown_file")
-async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
-    """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
-    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
-    if not node_id:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "error": "No node_id provided in materialize_markdown_file payload",
-                }
-            )
-        )
-        return
-    node_id = str(node_id)
-    keep_generated_file = bool(data.get("keep_generated_file"))
-    discard_generated_file = bool(data.get("discard_generated_file"))
-    if keep_generated_file and discard_generated_file:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "keep_generated_file and discard_generated_file cannot both be true.",
-                }
-            )
-        )
-        return
-
-    client = get_client()
-    all_nodes = client._get_nodes_export_cache_nodes() or []
+def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file, discard_generated_file):
+    """Owned intent only; the unchanged getter, proof and admissions stay on-loop."""
     cache_by_id = {
         str(node["id"]): dict(node)
         for node in all_nodes
@@ -3995,17 +3963,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     if any(
         str(node.get("parent_id") or node.get("parentId") or "") == node_id for node in all_nodes
     ):
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "Refusing to materialize a node that has children.",
-                }
-            )
-        )
-        return
+        return {"error": "Refusing to materialize a node that has children."}
 
     cached = cache_by_id.get(node_id)
     if "node_name" in data:
@@ -4019,30 +3977,10 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     elif cached is not None:
         frozen_note = str(cached.get("note") or cached.get("no") or "")
     else:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "node_note was omitted and could not be resolved once before digest.",
-                }
-            )
-        )
-        return
+        return {"error": "node_note was omitted and could not be resolved once before digest."}
     body = _strip_leading_cartographer_metadata_block(frozen_note)
     if not body.strip():
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "No Markdown body remains after stripping Cartographer metadata.",
-                }
-            )
-        )
-        return
+        return {"error": "No Markdown body remains after stripping Cartographer metadata."}
     note_to_write = _inject_leading_text_heading_if_needed(body)
 
     from .client.api_client_nexus import (
@@ -4058,30 +3996,10 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
             default_folder=(data.get("default_markdown_folder") or None),
         )
     except Exception as exc:  # noqa: BLE001
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": str(exc),
-                }
-            )
-        )
-        return
+        return {"error": str(exc)}
     target_dir = str(target.get("target_dir") or "")
     if not target_dir or not os.path.isdir(target_dir):
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": f"Resolved target directory does not exist: {target_dir!r}",
-                }
-            )
-        )
-        return
+        return {"error": f"Resolved target directory does not exist: {target_dir!r}"}
 
     node_stem = os.path.splitext(_sanitize_markdown_filename(frozen_name))[0]
     filebase = find_filebase_from_ancestors(node_id=node_id, nodes_by_id=cache_by_id)
@@ -4122,8 +4040,57 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         new_note = f"Path: {path_value}"
         extra = {}
 
+    return {"cache_by_id": cache_by_id, "frozen_note": frozen_note, "note_to_write": note_to_write,
+            "abs_path": abs_path, "new_note": new_note, "source_regime": source_regime,
+            "footprint_path": footprint_path, "extra": extra, "filebase": filebase,
+            "is_temporary": is_temporary}
+
+
+# @beacon[
+#   id=carto-rev-mat@_handle_materialize_markdown_file,
+#   role=⚡ _handle_materialize_markdown_file(data, websocket),
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
+#   kind=ast,
+#   comment=Captures cache rows on-loop then joins single-node materialization planning digest and reply data work; admission and graph effects stay in the owning task whose original-target grant covers joined disk output before note and cache updates.,
+# ]
+@_ws_cache_boundary("ws:materialize_markdown_file")
+async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
+    """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
+    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
+    if not node_id:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result", "success": False,
+            "error": "No node_id provided in materialize_markdown_file payload",
+        }))
+        return
+    node_id = str(node_id)
+    keep_generated_file = bool(data.get("keep_generated_file"))
+    discard_generated_file = bool(data.get("discard_generated_file"))
+    if keep_generated_file and discard_generated_file:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result", "success": False, "node_id": node_id,
+            "error": "keep_generated_file and discard_generated_file cannot both be true.",
+        }))
+        return
+
+    client = get_client()
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    plan = await run_carto_cpu("materialize:plan", _plan_carto_single_materialize,
+                               all_nodes, data, node_id, keep_generated_file, discard_generated_file)
+    if "error" in plan:
+        await websocket.send(await run_carto_cpu("materialize:reply", json.dumps, {
+            "action": "materialize_markdown_file_result", "success": False,
+            "node_id": node_id, "error": plan["error"],
+        }))
+        return
+    cache_by_id, frozen_note, note_to_write = plan["cache_by_id"], plan["frozen_note"], plan["note_to_write"]
+    abs_path, new_note, source_regime = plan["abs_path"], plan["new_note"], plan["source_regime"]
+    footprint_path, extra, filebase = plan["footprint_path"], plan["extra"], plan["filebase"]
+    is_temporary = plan["is_temporary"]
+    if discard_generated_file:
+        keep_generated_file = False
     initial_footprint = compute_footprint(footprint_path, node_id, cache_by_id, kind="file")
-    digest = derive_preparation_input_digest(
+    digest = await run_carto_cpu("materialize:digest", derive_preparation_input_digest,
         "materialize",
         node_id,
         frozen_note,
@@ -4197,7 +4164,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         "filebase": filebase,
         **(result if isinstance(result, dict) else {"success": False, "error": str(result)}),
     }
-    await websocket.send(json.dumps(response))
+    await websocket.send(await run_carto_cpu("materialize:reply", json.dumps, response))
 
 
 # @beacon[

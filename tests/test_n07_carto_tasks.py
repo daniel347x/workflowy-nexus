@@ -2092,7 +2092,7 @@ _C06_ENTRIES = (
     "export", "file-python", "file-markdown-dry", "source-claimed", "folder", "folder-dry",
     "beacon-python", "beacon-markdown", "markdown", "bulk-candidate", "bulk-artifacts",
     "bulk-visible", "reconcile", "reconcile-dry", "markdown-all", "markdown-visible",
-    "materialize-all", "materialize-visible",
+    "materialize-all", "materialize-visible", "materialize-single",
 )
 
 
@@ -2141,6 +2141,8 @@ async def test_all_proportional_phases_run_off_loop(claimed_task_environment, mo
             monkeypatch.setattr(module, name, data)
         await test_claimed_public_launch_owns_task_grant_and_real_exit(env, monkeypatch, "bulk")
         assert set(seen) == {"_build_bulk_visible_root_from_payload", "_collect_bulk_visible_apply_groups", "_freeze_job_payload"}
+    elif entry == "materialize-single":
+        await test_single_materialize_ingress_keeps_data_phases_and_real_preparation_order(env, monkeypatch, "persistent")
     elif entry.startswith("reconcile"):
         await test_reconcile_decisions_are_empty_context_data_work_even_when_unchanged(env.path, monkeypatch, entry.endswith("dry"))
     else:
@@ -2162,6 +2164,148 @@ async def test_c06_every_entry_rejects_inline_executor_neutralization(claimed_ta
     with pytest.raises(Exception):
         await test_all_proportional_phases_run_off_loop(claimed_task_environment, monkeypatch, entry)
     assert reached, "inline probe did not reach a data phase"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["persistent", "temporary", "keep-temporary", "discard", "children", "missing-note", "empty", "resolver-error", "missing-dir"])
+async def test_single_materialize_ingress_keeps_data_phases_and_real_preparation_order(task_core_environment, monkeypatch, case):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import server, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE, mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env, owner, loop_thread = task_core_environment, asyncio.current_task(), threading.get_ident()
+    root, leaf = node_uuid("single-root"), node_uuid("single-leaf")
+    rows = [{"id": root, "name": "Root", "note": f"Root: {env.path}"},
+            {"id": leaf, "parentId": root, "name": "Leaf", "note": "# Heading\n\nBody\n"}]
+    if case == "children":
+        rows.append({"id": node_uuid("child"), "parent_id": leaf})
+    if case == "missing-note":
+        rows.pop()
+    if case == "empty":
+        rows[1]["note"] = "MD_PATH:\nPath: old.md\n---\n"
+    client = make_boundary_capable(SimpleNamespace(), nodes=rows)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    events, replies = [], []
+    def on_loop():
+        assert threading.get_ident() == loop_thread and asyncio.current_task() is owner
+        assert current_operation_cache(required=False) is not None
+    def data():
+        assert threading.get_ident() != loop_thread, "single materialize data phase ran on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+    def getter():
+        on_loop()
+        events.append("get")
+        return rows
+    client._get_nodes_export_cache_nodes = getter
+    original_cpu = server.run_carto_cpu
+    async def trace_cpu(phase, function, *args, **kwargs):
+        def work(*values, **options):
+            data()
+            events.append(phase)
+            return function(*values, **options)
+        return await original_cpu(phase, work, *args, **kwargs)
+    monkeypatch.setattr(server, "run_carto_cpu", trace_cpu)
+    def resolve(**kwargs):
+        data()
+        assert kwargs["nodes_by_id"][leaf]["parentId"] == root
+        if case == "resolver-error":
+            raise ValueError("fixture resolver error")
+        return {"target_dir": str(env.path / "absent" if case == "missing-dir" else env.path),
+                "is_temporary": case in {"temporary", "keep-temporary"}, "path_value_is_relative": True}
+    monkeypatch.setattr(nexus, "resolve_new_markdown_dir_from_ancestors", resolve)
+    monkeypatch.setattr(nexus, "find_filebase_from_ancestors", lambda **kwargs: "Base")
+    # H's existing filesystem collision policy, not a new filename reservation.
+    (env.path / "Base_-_Leaf.md").write_text("existing", encoding="utf-8")
+    actual_file = env.path / "Base_-_Leaf_2.md"
+    expected_regime = "temp_override" if case in {"temporary", "keep-temporary", "discard"} else "persistent_new"
+    async def start(root_uuid, mode, extra=None, **kwargs):
+        on_loop()
+        events.append("launch")
+        assert root_uuid == leaf and mode == "file" and kwargs["source_regime"] == expected_regime
+        assert not actual_file.exists(), "pre-admission plan wrote the source"
+        payload = kwargs["frozen_payload"]
+        assert payload["note_to_write"] == "# Heading\n\nBody\n" and Path(payload["abs_path"]) == actual_file
+        if case == "persistent":
+            assert payload["new_note"] == "Path: Base_-_Leaf_2.md" and extra is None
+        elif case == "keep-temporary":
+            assert payload["new_note"] == f"MD_PATH:\nPath: {actual_file}\n{nexus._F12P4_DUMMY_BLOCK_COMMENT}\n---"
+            assert extra == {"source_path_override": str(actual_file), "delete_temp_file_after": False}
+        else:
+            assert payload["new_note"] == "" and extra == {"source_path_override": str(actual_file), "delete_temp_file_after": True}
+        control = runtime.CartoJobControl(task=owner)
+        with runtime.carto_job_scope(job_context(env.path / "single-job", control)):
+            async with mutation_region_locks(client=client, operation_label="single-prep",
+                region_factory=lambda proof: (build_region_subtree(leaf, cache_by_id=proof.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                result = await kwargs["preparation"](payload, {})
+                assert kwargs["preparation_gate"](result) == {"proceed": True}
+                assert control.may_have_workflowy_effects and control.cpu_future is None
+        return {"success": True, "job_id": "single-fixture", "detached": False}
+    async def update(node_id, request):
+        on_loop()
+        assert held_mutation_lock_regions() and node_id == leaf and actual_file.read_text() == "# Heading\n\nBody\n"
+        events.append("update")
+    async def patch(values):
+        on_loop()
+        assert held_mutation_lock_regions() and values[0]["id"] == leaf and values[0]["note"]
+        events.append("patch")
+        return {"success": True}
+    def dirty(ids):
+        on_loop()
+        assert held_mutation_lock_regions() and ids == [leaf]
+        events.append("dirty")
+    monkeypatch.setattr(server, "_start_carto_refresh_job", start)
+    client.update_node, client.patch_nodes_export_snapshot_on_disk, client._mark_nodes_export_dirty = update, patch, dirty
+    original_write = pipeline._write_generated_markdown
+    def write(*args, **kwargs):
+        data()
+        events.append("write")
+        return original_write(*args, **kwargs)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", write)
+    class Socket:
+        async def send(self, text):
+            on_loop()
+            events.append("reply")
+            replies.append(json.loads(text))
+    await server._handle_materialize_markdown_file({"node_id": leaf,
+        "keep_generated_file": case == "keep-temporary", "discard_generated_file": case == "discard"}, Socket())
+    assert len(replies) == 1 and replies[0]["node_id"] == leaf
+    errors = {"children": "Refusing to materialize a node that has children.",
+              "missing-note": "node_note was omitted and could not be resolved once before digest.",
+              "empty": "No Markdown body remains after stripping Cartographer metadata.",
+              "resolver-error": "fixture resolver error", "missing-dir": f"Resolved target directory does not exist: {str(env.path / 'absent')!r}"}
+    if case in errors:
+        assert replies[0] == {"action": "materialize_markdown_file_result", "success": False, "node_id": leaf, "error": errors[case]}
+        assert events == ["get", "materialize:plan", "materialize:reply", "reply"] and not actual_file.exists()
+    else:
+        assert replies[0] == {"action": "materialize_markdown_file_result", "node_id": leaf, "file_path": str(actual_file),
+                              "is_temporary": case != "persistent", "filebase": "Base", "success": True,
+                              "job_id": "single-fixture", "detached": False}
+        assert events == ["get", "materialize:plan", "materialize:digest", "launch", "materialize-write", "write", "update"] + (
+            ["patch"] if case in {"persistent", "keep-temporary"} else []) + ["dirty", "materialize:reply", "reply"]
+    assert rows[0]["name"] == "Root" and (env.path / "Base_-_Leaf.md").read_text() == "existing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["materialize:plan", "materialize:digest", "materialize:reply"])
+async def test_single_materialize_witness_rejects_each_inline_phase(task_core_environment, monkeypatch, phase):
+    from workflowy_mcp import server
+    original, reached = server.run_carto_cpu, []
+    async def inline(selected, function, *args, **kwargs):
+        if selected == phase:
+            reached.append(selected)
+            return function(*args, **kwargs)
+        return await original(selected, function, *args, **kwargs)
+    monkeypatch.setattr(server, "run_carto_cpu", inline)
+    with pytest.raises(AssertionError, match="single materialize data phase ran on loop"):
+        await test_single_materialize_ingress_keeps_data_phases_and_real_preparation_order(task_core_environment, monkeypatch, "persistent")
+    assert reached == [phase]
 
 
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
