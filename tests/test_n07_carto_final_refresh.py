@@ -18,11 +18,11 @@ def receipt(**changes):
             "base_snapshot_path": "fixture/snapshot.json", **changes}
 
 
-def terminal_notification(env, job_id, *, relevant=True, claim_id=None, job_file=None):
+def terminal_notification(env, job_id, *, relevant=True, claim_id=None, job_file=None, account_scope_id="a" * 32):
     """Explicit test task-exit lever, never a scanner-created obligation."""
     from workflowy_mcp.carto_job_runtime import CartoJobSpec, CartoJobControl, _freeze_job_data
     spec = CartoJobSpec(job_id, job_file or env.jobs / f"{job_id}.json", None, "CARTO_REFRESH", "file", "fixture-root",
-                        claim_id or "claim-" + job_id, "a" * 32)
+                        claim_id or "claim-" + job_id, account_scope_id)
     control = CartoJobControl(may_have_workflowy_effects=relevant)
     status = _freeze_job_data({"id": job_id, "type": "CARTO_REFRESH", "execution_model": "daemon_task",
                               "status": "completed", "path": str(spec.job_file), "claim_id": spec.claim_id,
@@ -418,10 +418,12 @@ async def test_scan_and_gc_receive_immutable_loop_projections(final_environment,
 
 @pytest.mark.asyncio
 async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_environment, monkeypatch):
+    import hashlib
     from pydantic import SecretStr
     from n07_job_harness import assert_endpoint, SUITE_ENDPOINT
     from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
-    from workflowy_mcp.models import APIConfiguration
+    from workflowy_mcp.models import APIConfiguration, WorkFlowyNode
+    from workflowy_mcp import carto_job_governance as gov
     from coherence_harness import s02_node
     env, srv = final_environment, final_environment.server
     snapshots = env.path / "snapshots"
@@ -433,28 +435,70 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
     monkeypatch.setattr(srv, "get_runtime_subdir", lambda *parts: env.path)
     assert_endpoint(SUITE_ENDPOINT)
     client = WorkFlowyClientCore(APIConfiguration(api_key=SecretStr("n07-fixture-only"), base_url=SUITE_ENDPOINT))
+    monkeypatch.setattr(srv, "get_client", lambda: client)
     monkeypatch.setattr(client, "_refresh_settle_seconds", lambda _: 0)
     monkeypatch.setattr(client, "_gc_nodes_export_snapshots", lambda: None)
     upstream, fetches = {"nodes": [s02_node("root")]}, []
     async def fetch(client, max_retries):
         assert_endpoint(str(client.config.base_url))
-        fetches.append(True)
+        fetches.append(client)
         return upstream
     monkeypatch.setattr("workflowy_mcp.client.api_client_etch.fetch_nodes_export_uncached", fetch)
     result = await client.refresh_nodes_export_cache(refresh_kind="system", require_new_fetch=True)
     assert result["success"], result
     upstream = {"nodes": [s02_node("root"), s02_node("acknowledged", parent_id="root", name="retained write")]}
-    terminal_notification(env, "old-terminal")
+    # An acknowledged fake-upstream write also changed the OLD in-memory view,
+    # but not its prior warm-start snapshot. Crash loses neither the upstream
+    # write nor the existing files; it loses only process-local responsibilities.
+    client._apply_create_to_nodes_export_cache(WorkFlowyNode(id="acknowledged", name="retained write", parent_id="root"), parent_id="root")
+    assert "acknowledged" in client._cache_view_publisher.capture().nodes_by_id
+    old_client, old_publisher = client, client._cache_view_publisher
+    spec, _, status = terminal_notification(env, "old-terminal", account_scope_id=client._safe_account_scope_id())
+    spec.job_file.write_text(json.dumps(dict(status)))
+    fixture_source = env.path / "abandoned.py"
+    fixture_source.write_text("value = 1\n")
+    identity = gov.current_process_identity()
+    claim = gov.build_claim(job_id="abandoned", job_type="CARTO_REFRESH", dedupe_key=hashlib.sha256(b"abandoned").hexdigest(),
+        account_scope_id=client._safe_account_scope_id(), footprint=gov.compute_footprint(fixture_source, "root", {"root": s02_node("root")}, kind="file"),
+        launcher="system", parent_job_id=None, launcher_pid=identity.pid, pid=identity.pid,
+        pid_create_time=identity.create_time, handoff_state="running", spawn_started_at=None, execution_owner="launcher")
+    claim_path = gov.write_claim(claim, env.jobs)
+    claim_before = claim_path.read_bytes()
+    marker = env.jobs / ".refresh_claims" / "old-terminal.claim.json"
+    marker.parent.mkdir()
+    marker.write_text("legacy pending marker is not restart authority")
     (env.jobs / "abandoned.json").write_text(json.dumps({"id": "abandoned", "type": "CARTO_REFRESH",
-        "execution_model": "daemon_task", "status": "running", "cache_refresh_required": True}))
-    # A fresh daemon has no memory responsibility even with old JSON/claims.
+        "execution_model": "daemon_task", "status": "running", "cache_refresh_required": True,
+        "claim_id": claim["claim_id"], "account_scope_id": claim["account_scope_id"]}))
+    await old_client.close()  # simulated daemon end, never a job closing its shared client
+    assert_endpoint(SUITE_ENDPOINT)
+    client = WorkFlowyClientCore(APIConfiguration(api_key=SecretStr("n07-fixture-only"), base_url=SUITE_ENDPOINT))
+    monkeypatch.setattr(client, "_refresh_settle_seconds", lambda _: 0)
+    monkeypatch.setattr(client, "_gc_nodes_export_snapshots", lambda: None)
+    assert client is not old_client and client._cache_view_publisher is not old_publisher
+    assert client._safe_account_scope_id() == claim["account_scope_id"]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    # A fresh incarnation has a fresh client/cache authority AND empty lifetime
+    # tables, with the actual old JSON/claim/marker bytes retained on disk.
     monkeypatch.setattr(srv, "_carto_final_obligations", {})
+    monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
+    monkeypatch.setattr(srv, "_carto_job_controls", {})
+    monkeypatch.setattr(srv, "_carto_operation_jobs", {})
+    monkeypatch.setattr(srv, "_carto_startup_failed_jobs", MappingProxyType({}))
+    def no_resume(*args, **kwargs):
+        raise AssertionError("fresh incarnation resumed an old job")
+    monkeypatch.setattr(srv, "_schedule_carto_job", no_resume)
     await srv._mark_abandoned_carto_tasks_at_startup()
     assert json.loads((env.jobs / "abandoned.json").read_text())["error_kind"] == "daemon_restarted"
     await srv._refresh_carto_job_tracker_once()
     assert not srv._carto_final_obligations and len(fetches) == 1
     assert "acknowledged" not in client._cache_view_publisher.capture().nodes_by_id
+    assert claim_path.read_bytes() == claim_before and marker.read_text() == "legacy pending marker is not restart authority"
+    assert json.loads(spec.job_file.read_text())["status"] == "completed"
     result = await client.refresh_nodes_export_cache(refresh_kind="system", require_new_fetch=True)
     assert result["success"], result
     assert client._cache_view_publisher.capture().nodes_by_id["acknowledged"]["name"] == "retained write"
     assert len(fetches) == 2 and not srv._carto_final_obligations
+    assert fetches == [old_client, client] and not srv._carto_inprocess_tasks
+    assert claim_path.read_bytes() == claim_before and marker.exists()
+    await client.close()
