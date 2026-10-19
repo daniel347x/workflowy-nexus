@@ -98,6 +98,39 @@ class CartoJobSpec:
 
 
 @dataclass(eq=False)
+class CartoFinalObligation:
+    """Loop-owned lifetime responsibility; never restored from job/marker files.
+
+    A terminal proof may carry an immutable status snapshot for presentation
+    after the actual control unregisters, including failed durable status I/O.
+    Losing this table on daemon exit loses refresh responsibility, not upstream
+    writes: a later ordinary full refresh heals the cache; no job is resumed.
+    """
+
+    job_id: str
+    path: str
+    incarnation: str
+    account_scope_id: str
+    relevant: bool = False
+    state: str = "observing"
+    terminal_proof: Mapping[str, Any] | None = None
+    attempt_token: str | None = None
+    receipt: Mapping[str, Any] | None = None
+    skip_reason: str | None = None
+    diagnostic: str | None = None
+
+    def snapshot(self):
+        result = {"schema_version": 2, "job_id": self.job_id, "path": self.path,
+            "incarnation": self.incarnation, "account_scope_id": self.account_scope_id,
+            "relevant": self.relevant, "state": self.state, "terminal_proof": self.terminal_proof}
+        for key in ("attempt_token", "receipt", "skip_reason", "diagnostic"):
+            value = getattr(self, key)
+            if value is not None:
+                result[key] = value
+        return MappingProxyType(result)
+
+
+@dataclass(eq=False)
 class CartoJobControl:
     """Loop-owned requests; only the owning task observes a safe checkpoint.
 
@@ -122,6 +155,7 @@ class CartoJobControl:
     # Fixed-size loop presentation, not ownership or a second cache. The runner
     # shares its own scalar progress mapping here; scans receive value copies.
     presentation: Mapping[str, Any] = field(default_factory=dict)
+    presentation_status: str = "preparing"
     progress: dict[str, Any] = field(default_factory=dict)
 
     def request_user_cancel(self) -> None:

@@ -142,6 +142,15 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
     monkeypatch.setattr(server, "_carto_inprocess_tasks", {})
     monkeypatch.setattr(server, "_carto_job_controls", {})
     monkeypatch.setattr(server, "_carto_operation_jobs", {})
+    monkeypatch.setattr(server, "_carto_final_obligations", {})
+    monkeypatch.setattr(server, "_carto_active_cache_jobs", set())
+    monkeypatch.setattr(server, "_carto_pending_terminal_cache_jobs", set())
+    monkeypatch.setattr(server, "_carto_job_states", {})
+    monkeypatch.setattr(server, "_carto_jobs_quiescent_event", asyncio.Event())
+    live_final_delivery = server._ensure_carto_final_delivery
+    # These core/phase fixtures explicitly do not run final-refresh transport.
+    # Final-refresh/D09 fixtures restore the saved real handoff separately.
+    monkeypatch.setattr(server, "_ensure_carto_final_delivery", lambda: None)
     from types import MappingProxyType
     monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
     monkeypatch.setattr(server, "_inprocess_restart_stops", {})
@@ -171,7 +180,9 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
     monkeypatch.setattr(server, "finalize_claim_async", finalize)
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancel_finalize)
     return SimpleNamespace(path=scrubbed_runtime, server=server, client=client,
-                           controller=controller, events=events, trace=trace)
+                           controller=controller, events=events, trace=trace,
+                           live_final_delivery=live_final_delivery,
+                           live_final_tracker=server._refresh_carto_job_tracker_once)
 
 
 @pytest.fixture
@@ -243,6 +254,12 @@ def install_legacy_task_fixture(monkeypatch, *, jobs, account, client=None):
     monkeypatch.setattr(server, "_carto_account_scope", lambda: account)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    monkeypatch.setattr(server, "_carto_final_obligations", {})
+    monkeypatch.setattr(server, "_carto_active_cache_jobs", set())
+    monkeypatch.setattr(server, "_carto_pending_terminal_cache_jobs", set())
+    monkeypatch.setattr(server, "_carto_job_states", {})
+    monkeypatch.setattr(server, "_carto_jobs_quiescent_event", asyncio.Event())
+    monkeypatch.setattr(server, "_ensure_carto_final_delivery", lambda: None)
     monkeypatch.setattr(server, "_carto_job_regions", lambda spec, proof: (build_region_ap_core("N07LEG"),))
     calls = []
     async def fake_work(**kwargs):

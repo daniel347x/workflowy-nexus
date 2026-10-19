@@ -11,19 +11,21 @@ import pytest
 import coherence_s03_fence_scanner as scanner
 
 
-def test_scheduler_spawn_has_exact_registered_fresh_context_disposition():
+@pytest.mark.parametrize("origin,prefix", [
+    ("_schedule_carto_job", "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0"),
+    ("_ensure_carto_final_delivery", "new_operation_fresh_context (cache_free: exact N07 final-delivery responsibility"),
+])
+def test_scheduler_spawn_has_exact_registered_fresh_context_disposition(origin, prefix):
     registry = scanner.load_registry()
-    key = "src/workflowy_mcp/server.py::_schedule_carto_job"
+    key = "src/workflowy_mcp/server.py::" + origin
     assert key in registry["task_spawns"], "required scheduler spawn is unregistered"
-    assert registry["task_spawns"][key].startswith(
-        "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0"
-    )
+    assert registry["task_spawns"][key].startswith(prefix)
     source = """
 from workflowy_mcp.coherence.operation_cache import create_isolated_context_task
 async def _schedule_carto_job(coro):
     return create_isolated_context_task(coro)
 """
-    assert not scanner.scan_source("src/workflowy_mcp/server.py", source, registry)
+    assert not scanner.scan_source("src/workflowy_mcp/server.py", source.replace("_schedule_carto_job", origin), registry)
 
 
 @pytest.mark.parametrize("source", [
@@ -36,7 +38,9 @@ async def _schedule_carto_job(coro):
     "class Alias:\n    async def _schedule_carto_job(coro):\n"
     "        return create_isolated_context_task(coro)\n",
 ])
-def test_scheduler_registration_cannot_clear_unregistered_near_name_or_alias(source):
+@pytest.mark.parametrize("origin", ["_schedule_carto_job", "_ensure_carto_final_delivery"])
+def test_scheduler_registration_cannot_clear_unregistered_near_name_or_alias(source, origin):
+    source = source.replace("_schedule_carto_job", origin)
     violations = scanner.scan_source("src/workflowy_mcp/server.py", source, scanner.load_registry())
     assert any(v.kind == "unclassified_spawn" for v in violations), (
         "scheduler registration admitted an unregistered, near-name or aliased spawn"

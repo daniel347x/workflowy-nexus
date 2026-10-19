@@ -125,7 +125,7 @@ from .config import (
 )
 from . import server_bootstrap, daemon_lifecycle
 from .carto_job_runtime import (
-    CartoJobContext, CartoJobControl, CartoJobSpec, carto_job_scope,
+    CartoJobContext, CartoJobControl, CartoJobSpec, CartoFinalObligation, carto_job_scope,
     current_carto_job_context, run_carto_cpu,
 )
 from .models import (
@@ -504,11 +504,12 @@ _nodes_export_refresh_pending_new_fetch: bool = False
 _nodes_export_refresh_pending_final_batches: dict[str, list[dict[str, Any]]] = {}
 _nodes_export_refresh_idle_event.set()
 
-# Detached CARTO job watcher / quiescence tracking.
-# IMPORTANT: this does NOT serialize detached CARTO jobs. Multiple async F12
-# folder/file jobs may run in parallel. The watcher only aggregates their
-# terminal completion so the server can request exactly one final async
-# /nodes-export cache refresh after the active detached set drains.
+# Current task terminal-refresh responsibility is loop memory, not history or
+# .refresh_claims. The existing watcher tick supplies retry notifications in
+# serving AND draining states. No job execution is serialized by this table.
+_carto_final_obligations: dict[str, CartoFinalObligation] = {}
+_carto_final_delivery_task: asyncio.Task | None = None
+_carto_final_retry_event: asyncio.Event = asyncio.Event()
 _carto_jobs_watch_task: asyncio.Task | None = None
 _carto_jobs_lock: asyncio.Lock = asyncio.Lock()
 _carto_jobs_tracker_initialized: bool = False
@@ -1405,9 +1406,12 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
         job_paths = []
 
     from .carto_job_runtime import _thaw_job_data
-    projected = {str(value["path"]): value for value in (live_projection or {}).values()}
+    projected = {str(value["path"]): value for value in (live_projection or {}).values()
+                 if Path(value["path"]).parent == base_dir}
     known_paths = {str(path) for path in job_paths}
-    job_paths.extend(Path(path) for path in projected if path not in known_paths)
+    job_paths.extend(Path(path) for path, value in projected.items() if path not in known_paths and (
+        not is_carto_job_terminal(value.get("status")) or value.get("status_write_error")
+        or value.get("terminal_projection_error")))
     for job_path in job_paths:
         overlay = projected.get(str(job_path))
         try:
@@ -1671,6 +1675,9 @@ async def _mark_abandoned_carto_tasks_at_startup():
 # ]
 def _carto_live_job_projection():
     projected = dict(_carto_startup_failed_jobs)
+    for job_id, obligation in _carto_final_obligations.items():
+        if obligation.terminal_proof is not None:
+            projected[job_id] = obligation.terminal_proof["job_status"]
     for job_id, task in _carto_inprocess_tasks.items():
         control = _carto_job_controls.get(job_id)
         if control is None or not control.presentation:
@@ -1679,7 +1686,8 @@ def _carto_live_job_projection():
         if task.done() and control.terminal_result is not None:
             value.update(control.terminal_result)
         else:
-            value["status"] = "cancelling" if control.user_requested or control.restart_state["observed"] else "running"
+            value["status"] = ("cancelling" if control.user_requested or control.restart_state["observed"]
+                               else control.presentation_status)
             value["cache_refresh_required"] = control.may_have_workflowy_effects
             value["progress"] = MappingProxyType({key: control.progress[key] for key in (
                 "nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted", "files_refreshed",
@@ -1729,9 +1737,13 @@ def _delete_carto_job_json_if_unclaimed_locked(
     job_path: Path,
     job: Mapping[str, Any],
     diagnostic,
+    protected_ids=frozenset(),
+    protected_paths=frozenset(),
 ) -> bool:
     """Delete one terminal job JSON while ``admission.mutex`` is held."""
 
+    if str(job.get("id") or job_path.stem) in protected_ids or str(job_path) in protected_paths:
+        return False
     sweep = sweep_region_governance_locked(
         paths.jobs_root,
         cooldown_seconds=config.admission.cooldown_seconds,
@@ -1751,8 +1763,6 @@ def _delete_carto_job_json_if_unclaimed_locked(
         current_job = gov._read_json(job_path)
         if not is_carto_job_terminal(current_job.get("status")):
             return False
-        if not _carto_final_cleanup_permitted_locked(paths.jobs_root, job_path, current_job):
-            return False
     except Exception:
         return False
     cleanup_carto_auxiliary_artifacts_locked(
@@ -1769,6 +1779,7 @@ def _delete_carto_job_json_if_unclaimed_locked(
 
 
 def _carto_final_cleanup_permitted_locked(base, job_path, job):
+    """Retained legacy marker predicate for CUT-2A, uncalled by current GC."""
     from . import carto_job_governance as gov
     jid = job.get("id") or job_path.stem
     record_path = _carto_final_record_path(base, jid)
@@ -1787,7 +1798,7 @@ def _carto_final_cleanup_permitted_locked(base, job_path, job):
 #   id=carto-jobs@final-marker-retention,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Admission-mutex cleanup of discharged orphan final-obligation records only; unfinished and retained-row receipts stay pinned for recovery/deduplication.,
+#   comment=Retained legacy marker deletion primitive for CUT-2A and direct tests; both production history-reaper branches are inert and memory task responsibility never calls this file predicate.,
 # ]
 def _delete_carto_final_marker_if_discharged(base, marker):
     """Conditional marker cleanup under the SAME admission mutex as receipts."""
@@ -1821,6 +1832,7 @@ def _delete_carto_job_json_if_unclaimed(
     base_path: Path,
     job_path: Path,
     job: Mapping[str, Any],
+    *, protected_ids=frozenset(), protected_paths=frozenset(),
 ) -> bool:
     """Synchronous terminal-job deletion for non-async maintenance callers."""
 
@@ -1840,6 +1852,8 @@ def _delete_carto_job_json_if_unclaimed(
             job_path=job_path,
             job=job,
             diagnostic=diagnostic,
+            protected_ids=protected_ids,
+            protected_paths=protected_paths,
         )
 
 
@@ -1935,9 +1949,43 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Manual known-terminal history cleanup, additionally pinned by unfinished final-publication responsibility and live region claims. Only valid published/skipped exact-incarnation records permit removal; marker deletion uses the same admission mutex.,
+#   comment=Joins history reads then captures immutable active and pending memory protection before joined cleanup; existing terminal and live-claim predicates remain while legacy refresh markers are never scanned read or reaped and lifetime identities survive history deletion.,
 # ]
 async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
+    base = base_dir_str or _get_carto_jobs_base_dir()
+    candidates = await run_carto_cpu("clear-history-inventory", _read_carto_history_candidates, base)
+    protected = _carto_gc_protection()
+    return await run_carto_cpu("clear-job-history", _clear_carto_job_history_data,
+                               base, protected_ids=protected, protected_paths=_carto_gc_paths(protected), candidates=candidates)
+
+
+def _carto_gc_protection():
+    """Loop capture AFTER candidate reads; no task or mutable table enters GC."""
+    return frozenset(_carto_inprocess_tasks) | frozenset(
+        job_id for job_id, record in _carto_final_obligations.items()
+        if record.state in {"observing", "pending", "reserved"})
+
+
+def _read_carto_history_candidates(base):
+    rows, errors = [], []
+    for path in Path(base).glob("*.json"):
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                job = json.load(handle)
+            rows.append((path, job))
+        except Exception as exc:
+            errors.append(f"{path}: unreadable/corrupt ({exc})")
+    return {"rows": rows, "errors": errors}
+
+
+def _carto_gc_paths(protected_ids):
+    # The admitted path is diagnostic identity, not a new ownership registry.
+    # A forged JSON id must not evade protection for its actual live task file.
+    return frozenset(record.path for job_id, record in _carto_final_obligations.items()
+                     if job_id in protected_ids)
+
+
+def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_paths, candidates):
     """Delete every TERMINAL CARTO job's artifacts, preserving all others.
 
     Deletion is DENY-BY-DEFAULT: a job is removed only when
@@ -1959,17 +2007,8 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     them on demand once dealt with. Both are terminal, so both are eligible
     here.)
 
-    Also sweeps orphaned per-job terminal-refresh claim files under
-    ``.refresh_claims/`` (``<job_id>.claim.json``). Historically this manual
-    path shared a blind spot with Phase 1 of ``_gc_carto_jobs``: both scan
-    ``base_path.glob("*.json")`` and filter on a ``CARTO_*`` ``type`` field,
-    which a claim file (in a subdirectory, with no ``type`` key) never
-    matches — so claim files accumulated without bound between the ~hourly GC
-    sweeps and were never touched by the widget's "Clear job history" button.
-    Final-obligation records now retain observing/pending/reserved work and
-    publication/skip receipts. Only a valid completed disposition can be
-    removed, under admission.mutex, after its history row is removed too.
-    Legacy, missing and malformed records never authorize deletion.
+    Legacy .refresh_claims reaping remains physically present but inert for
+    CUT-2A. Only the immutable loop projection supplies unfinished responsibility.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -1981,7 +2020,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
         "deleted_artifacts": 0,
         "skipped_active_jobs": 0,
         "deleted_claims": 0,
-        "errors": [],
+        "errors": list(candidates["errors"]),
     }
 
     if not base_path.exists():
@@ -1991,14 +2030,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     # files are not swept out from under an in-flight terminal refresh below.
     preserved_job_ids: set[str] = set()
 
-    for job_path in base_path.glob("*.json"):
-        try:
-            with job_path.open("r", encoding="utf-8") as jf:
-                job = json_module.load(jf)
-        except Exception as e:  # noqa: BLE001
-            result["errors"].append(f"{job_path}: unreadable/corrupt ({e})")
-            continue
-
+    for job_path, job in candidates["rows"]:
         if not str(job.get("type") or "").startswith("CARTO_"):
             continue
 
@@ -2011,7 +2043,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
                 preserved_job_ids.add(jid)
             continue
 
-        if not await _delete_carto_job_json_if_unclaimed_async(base_path, job_path, job):
+        if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
             result["skipped_active_jobs"] += 1
             continue
 
@@ -2028,7 +2060,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     # orphaned reservation remains recovery evidence, not garbage.
     try:
         claims_dir = base_path / ".refresh_claims"
-        if claims_dir.exists():
+        if False:  # N07: retained reaper body is inert until CUT-2A removes it.
             for claim_path in claims_dir.glob("*.claim.json"):
                 try:
                     if not claim_path.is_file():
@@ -2038,7 +2070,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
                     claim_job_id = claim_path.name[: -len(".claim.json")].strip()
                     if claim_job_id and claim_job_id in preserved_job_ids:
                         continue
-                    if not await asyncio.to_thread(_delete_carto_final_marker_if_discharged, base_path, claim_path):
+                    if not _delete_carto_final_marker_if_discharged(base_path, claim_path):
                         continue
                     result["deleted_claims"] += 1
                     result["deleted_artifacts"] += 1
@@ -2052,7 +2084,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     try:
         config = get_server_config()
         paths = governance_paths(base_path)
-        async with async_os_lock(
+        with os_lock(
             paths.admission_mutex,
             timeout_seconds=config.governance.mutex_wait_seconds,
         ):
@@ -2071,10 +2103,10 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
 #   id=cache-refresh@_carto_refresh_claims_dir,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs for config/portability. NOTE: claim files are NOT caught by Phase 1 of _gc_carto_jobs (a non-recursive *.json glob + CARTO_ type filter that a subdir claim file with no type key never matches); they are reaped two ways — age-based by _gc_carto_jobs Phase 3 (mtime sweep of .refresh_claims/*.claim.json), and on-demand by _clear_carto_job_history's manual 'Clear job history' sweep (which deletes every claim whose owning job is not currently active). Claims are tiny idempotency markers, not leases.,
+#   comment=Retained legacy refresh-marker directory helper for CUT-2A only; current tracker finishers and GC never call it and both old marker-reaper branches are inert. Job-lifetime memory now owns terminal publication dedupe rather than these files.,
 # ]
 def _carto_refresh_claims_dir() -> str:
-    """Return the directory for per-job terminal-refresh claim files.
+    """Legacy terminal-refresh marker directory, retained uncalled for CUT-2A.
 
     Lives as a `.refresh_claims` subdirectory of the CARTO jobs base dir so it
     travels with the rest of the CARTO job artifacts (same config/portable
@@ -2093,30 +2125,18 @@ def _carto_refresh_claims_dir() -> str:
 #   id=cache-refresh@_claim_carto_terminal_refresh_jobs,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Reserve positively terminal exact incarnations in versioned final-obligation records under admission.mutex. Reservation is recoverable responsibility, never publication success.,
+#   comment=Reserves exact pending task incarnations synchronously in loop memory with one attempt token; no disk marker mutex PID or historical row supplies publication authority.,
 # ]
 def _claim_carto_terminal_refresh_jobs(obligations, *, attempt_token):
-    """Reserve exact pending incarnations; an existing file is NOT success."""
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
+    """No await separates selection from installing the exact reservations."""
     reserved = []
-    identity = gov.current_process_identity()
-    owner = {"pid": identity.pid, "pid_create_time": identity.create_time,
-             "pid_start_ticks": identity.start_ticks, "pid_boot_id": identity.boot_id}
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        for obligation in obligations:
-            path = _carto_final_record_path(base, obligation["job_id"])
-            current = gov._read_json(path)
-            if (current.get("state") != "pending" or
-                    current.get("incarnation") != obligation["incarnation"] or
-                    not _carto_final_proof_valid(current)):
-                continue
-            current = {**current, "state": "reserved", "attempt_token": attempt_token,
-                       "owner": owner}
-            gov.atomic_write_json(path, current)
-            reserved.append(current)
+    for obligation in obligations:
+        current = _carto_final_obligations.get(obligation["job_id"])
+        if (current is None or current.state != "pending" or current.incarnation != obligation["incarnation"]
+                or not _carto_final_proof_valid(current.snapshot())):
+            continue
+        current.state, current.attempt_token = "reserved", attempt_token
+        reserved.append(current.snapshot())
     return reserved
 
 
@@ -2131,8 +2151,8 @@ def _carto_final_proof_valid(record):
     return (record.get("schema_version") == 2 and record.get("relevant") is True
             and isinstance(record.get("incarnation"), str) and bool(record["incarnation"])
             and isinstance(record.get("path"), str) and bool(record["path"])
-            and isinstance(proof, dict) and is_carto_job_terminal(proof.get("status"))
-            and proof.get("kind") in {"persisted_terminal", "governance_recovery"})
+            and isinstance(proof, Mapping) and is_carto_job_terminal(proof.get("status"))
+            and proof.get("kind") in {"persisted_terminal", "governance_recovery", "task_terminal"})
 
 
 def _carto_final_disposition_valid(record):
@@ -2141,13 +2161,13 @@ def _carto_final_disposition_valid(record):
     if record.get("state") == "skipped_policy":
         return record.get("skip_reason") == "cache_refresh_skip_toggle_active"
     receipt = record.get("receipt")
-    return (record.get("state") == "published" and isinstance(receipt, dict)
+    return (record.get("state") == "published" and isinstance(receipt, Mapping)
             and _carto_final_receipt_valid(receipt)
             and receipt["account_scope_id"] == record.get("account_scope_id"))
 
 
 def _carto_final_receipt_valid(receipt):
-    return (isinstance(receipt, dict) and receipt.get("publication_kind") == "full_refresh"
+    return (isinstance(receipt, Mapping) and receipt.get("publication_kind") == "full_refresh"
             and receipt.get("status") == "published" and receipt.get("new_fetch") is True
             and receipt.get("adopted") is True
             and all(isinstance(receipt.get(k), str) and receipt[k] for k in
@@ -2160,99 +2180,15 @@ def _carto_final_receipt_valid(receipt):
 #   id=cache-refresh@observe-final-obligations,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Persist latched relevance and positive terminal evidence; reconcile restart reservations via existing identity authority, never omission or age.,
+#   comment=Projects the loop lifetime table and recovers an interrupted nonlive reservation without file scans PID classification or historical debt; published skipped and irrelevant identities are never reset by observation.,
 # ]
-def _observe_carto_final_obligations(inventory):
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
-    uncertain = list(inventory["uncertain"])
-    observations = inventory["observations"]
-    # The same obligation view retains known identities if both directory
-    # inventories transiently omit their artifacts. Disk remains the durable
-    # record authority; a restart loads it, not this process-local view.
-    records = {jid: dict(record) for jid, record in _carto_final_observed_records.items()}
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        directory = base / ".refresh_claims"
-        record_paths = ([p for p in directory.iterdir() if p.name.endswith(".claim.json")]
-                        if directory.exists() else [])
-        for path in record_paths:
-            jid = path.name[:-len(".claim.json")]
-            try:
-                record = gov._read_json(path)
-                if record.get("schema_version") == 2 and record.get("job_id") == jid:
-                    records[jid] = record
-                elif not any(o["job_id"] == jid for o in observations):
-                    uncertain.append(f"{path}: unproven legacy/malformed obligation")
-            except Exception as exc:
-                if not any(o["job_id"] == jid for o in observations):
-                    uncertain.append(f"{path}: {exc}")
-        for observation in observations:
-            jid = observation["job_id"]
-            if sum(o["job_id"] == jid for o in observations) != 1:
-                continue
-            if any(r.get("path") == observation["path"] and r.get("job_id") != jid
-                   for r in records.values()):
-                # Identity drift in a known file is corrupt observation, not
-                # admission of a second job incarnation at that same path.
-                continue
-            if observation["relevant"] and jid not in records:
-                records[jid] = {"schema_version": 2, "job_id": jid,
-                                "incarnation": observation["incarnation"],
-                                "path": observation["path"], "relevant": True,
-                                "account_scope_id": observation["account_scope_id"],
-                                "state": "observing", "terminal_proof": None}
-        for jid, record in records.items():
-            before = dict(record)
-            matches = [o for o in observations if o["job_id"] == jid or o["path"] == record.get("path")]
-            if len(matches) == 1:
-                observation = matches[0]
-                if (observation["job_id"] != jid or not observation["relevant"] or
-                        observation["incarnation"] != record.get("incarnation")):
-                    record.update(state="uncertain", terminal_proof=None,
-                                  diagnostic="latched identity/relevance changed")
-                elif observation["terminal_proof"] is None:
-                    record.update(state="observing", terminal_proof=None)
-                    record.pop("receipt", None)
-                else:
-                    record["terminal_proof"] = observation["terminal_proof"]
-                    record.pop("diagnostic", None)
-                    if not _carto_final_disposition_valid(record) and record.get("state") != "reserved":
-                        record["state"] = "pending"
-            elif matches:
-                record.update(state="uncertain", terminal_proof=None,
-                              diagnostic="ambiguous job identity")
-            elif not _carto_final_proof_valid(record):
-                record.update(state="uncertain", diagnostic="job omitted without terminal proof")
-
-            if (_carto_final_proof_valid(record) and record.get("state") != "reserved"
-                    and not _carto_final_disposition_valid(record)):
-                record["state"] = "pending"
-
-            if record.get("state") == "reserved":
-                token = record.get("attempt_token")
-                owner = record.get("owner") or {}
-                own = gov.StoredOwnerIdentity.from_claim_dict(owner)
-                current = gov.current_process_identity()
-                same_owner = (own.pid == current.pid and own.start_ticks == current.start_ticks
-                              and own.boot_id == current.boot_id)
-                if (same_owner and token not in _carto_final_live_attempts) or gov.classify_owner_liveness(own) == "dead":
-                    record.update(state="pending", diagnostic="interrupted final attempt recovered")
-                elif token not in _carto_final_live_attempts:
-                    uncertain.append(f"{jid}: live/unknown foreign final reservation")
-            if record.get("state") in {"observing", "uncertain"}:
-                uncertain.append(f"{jid}: {record.get('diagnostic', 'mutation work not terminal')}")
-            path = _carto_final_record_path(base, jid)
-            # Discovery and meaningful changes only, not a full mirror per poll.
-            try:
-                stored = gov._read_json(path)
-            except Exception:
-                stored = None
-            if before != record or stored != record:
-                gov.atomic_write_json(path, record)
-    return {"records": list(records.values()), "uncertain": uncertain,
-            "complete": inventory["complete"]}
+def _observe_carto_final_obligations(inventory=None):
+    """The optional old inventory argument is inert, never a debt source."""
+    for record in _carto_final_obligations.values():
+        if record.state == "reserved" and record.attempt_token not in _carto_final_live_attempts:
+            record.state, record.diagnostic = "pending", "interrupted final attempt recovered"
+    return {"records": [record.snapshot() for record in _carto_final_obligations.values()],
+            "uncertain": [], "complete": True}
 
 
 # @beacon[
@@ -2260,15 +2196,10 @@ def _observe_carto_final_obligations(inventory):
 #   role=⚡ _refresh_carto_job_tracker_once(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Serialize before off-loop scan through conservative durable observation and exact final-batch extraction; only positive stop proofs reserve work, execution receipts discharge it.,
+#   comment=Recovers the actual completed coordinator then reserves pending exit-door responsibilities atomically on-loop; file history cannot create debt or block unrelated terminal healing and only exact qualifying coordinator receipts discharge the batch.,
 # ]
 async def _refresh_carto_job_tracker_once() -> None:
-    """Ordered conservative observation, fixed-batch reservation, then scheduling.
-
-    Neither omission nor a scheduling acknowledgment discharges responsibility.
-    The tracker lock starts BEFORE the off-loop scan and ends after extraction;
-    no publication/network wait holds it.
-    """
+    """Memory selection and reservation, then the existing coordinator handoff."""
     global _carto_jobs_tracker_initialized
     global _carto_job_states
     global _carto_active_cache_jobs
@@ -2283,24 +2214,17 @@ async def _refresh_carto_job_tracker_once() -> None:
         # Reconcile even if the task's done callback could not be scheduled.
         await _recover_nodes_export_refresh_task(task)
     async with _carto_jobs_lock:
-        try:
-            inventory = await _scan_carto_job_files_async(include_inventory=True)
-            observed = await asyncio.to_thread(_observe_carto_final_obligations, inventory)
-        except Exception as exc:
-            _carto_jobs_quiescent_event.clear()
-            log_event(f"CARTO final inventory uncertain: {exc}", "CARTO")
-            return
+        observed = _observe_carto_final_obligations()
         records = observed["records"]
-        _carto_final_observed_records = {r["job_id"]: dict(r) for r in records}
         _carto_jobs_tracker_initialized = True
         _carto_job_states = {r["job_id"]: r["state"] for r in records}
-        _carto_active_cache_jobs = {r["job_id"] for r in records if r["state"] in {"observing", "uncertain"}}
+        _carto_active_cache_jobs = ({r["job_id"] for r in records if r["state"] == "observing"}
+                                   | {job_id for job_id, task in _carto_inprocess_tasks.items() if not task.done()})
         _carto_pending_terminal_cache_jobs = {r["job_id"] for r in records if r["state"] in {"pending", "reserved"}}
-        if observed["uncertain"] or not observed["complete"]:
+        if _carto_active_cache_jobs or _carto_pending_terminal_cache_jobs:
             _carto_jobs_quiescent_event.clear()
-            log_event("CARTO final inventory uncertain: " + "; ".join(observed["uncertain"]), "CARTO")
-            return
-        _carto_jobs_quiescent_event.set()
+        else:
+            _carto_jobs_quiescent_event.set()
         if _carto_final_live_attempts or any(r["state"] == "reserved" for r in records):
             return
         pending = [r for r in records if r["state"] == "pending"]
@@ -2308,30 +2232,15 @@ async def _refresh_carto_job_tracker_once() -> None:
             return
         token = uuid.uuid4().hex
         _carto_final_live_attempts.add(token)
-        try:
-            # Shield the handoff: cancellation must not outlive an unobserved
-            # thread that is still writing reservations.
-            reserve_task = asyncio.create_task(asyncio.to_thread(
-                _claim_carto_terminal_refresh_jobs, pending, attempt_token=token))
-            try:
-                reserved = await asyncio.shield(reserve_task)
-            except asyncio.CancelledError:
-                reserved = await reserve_task
-                await _finish_carto_final_batch(reserved, token, error="reservation cancelled")
-                raise
-        except BaseException:
-            # A partial reservation write is recoverable on the next scan;
-            # no live work exists once this token leaves the set.
-            _carto_final_live_attempts.discard(token)
-            raise
+        reserved = _claim_carto_terminal_refresh_jobs(pending, attempt_token=token)
     if not reserved:
         _carto_final_live_attempts.discard(token)
         return
     handed_off = False
     try:
         request_task = asyncio.create_task(_request_nodes_export_cache_refresh_async(
-            reason="Detached CARTO jobs completed: " + ", ".join(r["job_id"] for r in reserved),
-            source="carto:detached-drain",
+            reason="Cartographer daemon jobs completed: " + ", ".join(r["job_id"] for r in reserved),
+            source="carto:inprocess-drain",
             refresh_kind="system", toggle_eligible=True, require_new_fetch=True,
             final_obligations=reserved, attempt_token=token,
         ))
@@ -2361,55 +2270,143 @@ async def _refresh_carto_job_tracker_once() -> None:
 #   id=cache-refresh@final-batch-receipt,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Exact token/incarnation final obligation transition under admission.mutex; unmatched callbacks release neither durable responsibility nor the live attempt; publication requires new-fetch receipt and adoption.,
+#   comment=Exact job incarnation and attempt-token transition in loop memory; stale or foreign completions cannot discharge responsibility or release another live token and publication requires the original full new-fetch adopted same-account receipt.,
 # ]
 def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skipped=None, error=None):
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
     release_attempt = False
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        for obligation in obligations:
-            try:
-                path = _carto_final_record_path(base, obligation["job_id"])
-                record = gov._read_json(path)
-                if (record.get("state") != "reserved" or record.get("attempt_token") != token
-                        or record.get("incarnation") != obligation["incarnation"]):
-                    continue
-                release_attempt = True
-                qualifies = (_carto_final_proof_valid(record) and _carto_final_receipt_valid(receipt)
-                             and record.get("account_scope_id") in (None, receipt["account_scope_id"]))
-                if qualifies and not error:
-                    record.update(state="published", receipt=receipt,
-                                  account_scope_id=receipt["account_scope_id"])
-                    record.pop("diagnostic", None)
-                elif skipped == "cache_refresh_skip_toggle_active" and _carto_final_proof_valid(record):
-                    record.update(state="skipped_policy", skip_reason=skipped)
-                else:
-                    record.update(state="pending", diagnostic=error or "nonqualifying final execution")
-                gov.atomic_write_json(path, record)
-            except Exception as exc:
-                release_attempt = True
-                # Durable reserved proof remains pending responsibility. A
-                # normal observation recovers the now non-live exact attempt.
-                log_event(f"Final CARTO receipt persistence failed: {exc}", "CARTO")
+    for obligation in obligations:
+        record = _carto_final_obligations.get(obligation["job_id"])
+        if (record is None or record.state != "reserved" or record.attempt_token != token
+                or record.incarnation != obligation["incarnation"]):
+            continue
+        release_attempt = True
+        qualifies = (_carto_final_proof_valid(record.snapshot()) and _carto_final_receipt_valid(receipt)
+                     and record.account_scope_id == receipt["account_scope_id"])
+        if qualifies and not error:
+            record.state, record.receipt, record.diagnostic = "published", MappingProxyType(dict(receipt)), None
+        elif skipped == "cache_refresh_skip_toggle_active" and _carto_final_proof_valid(record.snapshot()):
+            record.state, record.skip_reason, record.diagnostic = "skipped_policy", skipped, None
+        else:
+            record.state, record.diagnostic = "pending", error or "nonqualifying final execution"
+        _carto_job_states[record.job_id] = record.state
+        if record.state in {"published", "skipped_policy"}:
+            _carto_pending_terminal_cache_jobs.discard(record.job_id)
+        else:
+            _carto_pending_terminal_cache_jobs.add(record.job_id)
+    _sync_carto_quiescent_view()
     return release_attempt
 
 
 async def _finish_carto_final_batch(obligations, token, **outcome):
-    release_attempt = True  # storage failure must remain recoverable by normal observation
+    if _finish_carto_final_batch_locked(obligations, token, **outcome):
+        _carto_final_live_attempts.discard(token)
+
+
+def _register_carto_final_obligation(spec):
+    current = _carto_final_obligations.get(spec.job_id)
+    if current is None:
+        _carto_final_obligations[spec.job_id] = CartoFinalObligation(
+            spec.job_id, str(spec.job_file), "claim:" + spec.claim_id, spec.account_scope_id,
+        )
+        _carto_active_cache_jobs.add(spec.job_id)
+        _carto_job_states[spec.job_id] = "observing"
+        _carto_jobs_quiescent_event.clear()
+    elif (current.incarnation, current.path, current.account_scope_id) != (
+        "claim:" + spec.claim_id, str(spec.job_file), spec.account_scope_id,
+    ):
+        log_event(f"Duplicate Cartographer job identity ignored: {spec.job_id}", "CARTO")
+
+
+def _record_carto_task_terminal(spec, control, status_snapshot):
+    """The exit door alone latches proof/relevance, never a scanner or PID."""
+    _register_carto_final_obligation(spec)
+    registered = _carto_job_controls.get(spec.job_id)
+    if registered is not None and registered is not control:
+        log_event(f"Mismatched Cartographer terminal task ignored: {spec.job_id}", "CARTO")
+        return
+    record = _carto_final_obligations[spec.job_id]
+    if (record.incarnation, record.path, record.account_scope_id) != (
+        "claim:" + spec.claim_id, str(spec.job_file), spec.account_scope_id,
+    ) or record.state != "observing":
+        return
+    record.relevant = control.may_have_workflowy_effects
+    record.terminal_proof = MappingProxyType({"kind": "task_terminal", "status": status_snapshot["status"],
+                                              "job_status": status_snapshot})
+    record.state = "pending" if record.relevant else "irrelevant"
+    _carto_job_states[spec.job_id] = record.state
+    if spec.job_id not in _carto_inprocess_tasks:
+        _carto_active_cache_jobs.discard(spec.job_id)
+    if record.relevant:
+        _carto_pending_terminal_cache_jobs.add(spec.job_id)
+    _sync_carto_quiescent_view()
+
+
+def _sync_carto_quiescent_view():
+    # Diagnostic projection only: never an admission/lock/drain bypass.
+    if _carto_active_cache_jobs or _carto_pending_terminal_cache_jobs:
+        _carto_jobs_quiescent_event.clear()
+    else:
+        _carto_jobs_quiescent_event.set()
+
+
+def _carto_has_final_responsibility():
+    return any(record.state in {"pending", "reserved"} for record in _carto_final_obligations.values())
+
+
+# @beacon[
+#   id=carto-runtime@ensure-final-delivery,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Hands terminal memory responsibility to one actual admitted delivery child while the exiting job token is still live; spawn failure leaves pending debt for the serving watcher and never recreates a job or releases responsibility from status files.,
+# ]
+def _ensure_carto_final_delivery():
+    global _carto_final_delivery_task
+    if not _carto_has_final_responsibility():
+        return
+    if _carto_final_delivery_task is not None and not _carto_final_delivery_task.done():
+        return
+    from .coherence.operation_cache import create_isolated_context_task
+    controller = daemon_lifecycle.active_lifecycle()
+    coroutine = _deliver_carto_final_obligations()
     try:
-        task = asyncio.create_task(asyncio.to_thread(
-            _finish_carto_final_batch_locked, obligations, token, **outcome))
-        try:
-            release_attempt = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            release_attempt = await task
-            raise
+        task = (controller.spawn_admitted_child("carto-final-delivery", coroutine)
+                if controller is not None else create_isolated_context_task(coroutine))
+    except BaseException as exc:
+        coroutine.close()
+        log_event(f"Cartographer final delivery could not be scheduled: {exc}", "CARTO")
+        return
+    _carto_final_delivery_task = task
+    def done(finished):
+        if not finished.cancelled():
+            finished.exception()
+    task.add_done_callback(done)
+    if controller is not None:
+        controller.track_background_task(task, "carto-final-delivery")
+
+
+# @beacon[
+#   id=carto-runtime@deliver-final-obligations,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Retains an actual accounted task until terminal obligations are published skipped or irrelevant; attempts use the existing coordinator and failures wait for the existing watcher tick Event in serving or drain with no new timer backoff or graph grant.,
+# ]
+async def _deliver_carto_final_obligations():
+    global _carto_final_delivery_task
+    try:
+        while _carto_has_final_responsibility():
+            # A watcher tick DURING an attempt remains set for the next pass.
+            _carto_final_retry_event.clear()
+            try:
+                await _refresh_carto_job_tracker_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(f"Cartographer final delivery attempt failed: {exc}", "CARTO")
+            if _carto_has_final_responsibility():
+                await _carto_final_retry_event.wait()
     finally:
-        if release_attempt:
-            _carto_final_live_attempts.discard(token)
+        if _carto_final_delivery_task is asyncio.current_task():
+            _carto_final_delivery_task = None
 
 
 # @beacon[
@@ -2488,7 +2485,11 @@ def _maybe_start_carto_job_gc() -> bool:
 async def _run_carto_job_gc_pass() -> None:
     """One GC pass off the event loop; failures are logged, never raised."""
     try:
-        await asyncio.to_thread(_gc_carto_jobs, _get_carto_jobs_base_dir())
+        base = _get_carto_jobs_base_dir()
+        candidates = await run_carto_cpu("gc-history-inventory", _read_carto_history_candidates, base)
+        protected = _carto_gc_protection()
+        await run_carto_cpu("job-history-gc", _gc_carto_jobs, base, protected_ids=protected,
+                            protected_paths=_carto_gc_paths(protected), candidates=candidates)
     except Exception as e:  # noqa: BLE001
         log_event(f"CARTO job GC pass failed: {e}", "CARTO")
 
@@ -2498,14 +2499,15 @@ async def _run_carto_job_gc_pass() -> None:
 #   role=⚡ _carto_jobs_watcher_loop(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Accounts each already-started maintenance cycle through sweep/tracker/GC handoff; pauses new cycles during drain and starts none at EXITING; detached worker lifetimes remain outside daemon drain.,
+#   comment=The existing one-second tick notifies final delivery in serving and draining states; drain starts no sweep or GC while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps the retained governance sweep and history GC without using files as task completion authority.,
 # ]
 async def _carto_jobs_watcher_loop() -> None:
-    """Poll detached state; join a started maintenance cycle, never start one at EXITING."""
+    """Notify delivery on the existing cadence; never start maintenance at EXITING."""
     while True:
         controller = daemon_lifecycle.active_lifecycle()
         if controller is not None and controller.phase == "exiting":
             return
+        _carto_final_retry_event.set()
         if controller is not None and controller.phase == "draining":
             await asyncio.sleep(1.0)
             continue
@@ -2513,12 +2515,13 @@ async def _carto_jobs_watcher_loop() -> None:
             async with daemon_lifecycle.operation_accounting("carto-watcher-maintenance"):
                 await _sweep_carto_governance("watcher sweep")
                 await _refresh_carto_job_tracker_once()
+                _ensure_carto_final_delivery()
                 _maybe_start_carto_job_gc()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             log_event(
-                f"Detached CARTO job watcher loop error: {e}",
+                f"Cartographer job watcher loop error: {e}",
                 "CARTO",
             )
         await asyncio.sleep(1.0)
@@ -10102,7 +10105,7 @@ def _node_locks_drain_busy() -> bool:
 #   role=_daemon_drain_snapshot: callbacks over the existing in-process authorities,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Reads actual generic/prepared/bulk tasks refresh/finalization and maintenance work; detached PIDs and unstarted durable terminal obligations are not daemon lifetimes and no job or region registry is copied.,
+#   comment=Reads actual generic and all-family Cartographer tasks coordinator delivery and maintenance lifetimes plus pending memory responsibility; the terminal handoff has no zero-count drain gap and detached PIDs or old disk markers never supply current task completion.,
 # ]
 def _daemon_drain_snapshot() -> dict[str, bool]:
     """Observe existing task authorities; registered controller work covers handoffs."""
@@ -10113,16 +10116,17 @@ def _daemon_drain_snapshot() -> dict[str, bool]:
         "carto_inprocess": any(active(task) for task in _carto_inprocess_tasks.values()),
         "nodes_export_refresh": active(_nodes_export_refresh_task),
         "refresh_finalization": bool(_carto_final_live_attempts),
+        "carto_final_delivery": active(_carto_final_delivery_task) or _carto_has_final_responsibility(),
         "job_gc": active(_carto_job_gc_task),
     }
 
 
 # @beacon[
 #   id=daemon-lifecycle@inprocess-boundary-stop,
-#   role=_request_inprocess_restart_stop: request only the existing bulk task's safe group stop,
+#   role=_request_inprocess_restart_stop: request each registered job's safe phase or group stop,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Sets an in-memory restart-only request for an actual registered bulk task; abandonment clears only unobserved requests and never changes the user sentinel cancels a task releases a region or concludes an intent.,
+#   comment=Sets the shared restart-only request for actual registered FILE FOLDER Markdown or bulk tasks; abandonment clears only unobserved requests and never changes the user sentinel cancels a task releases a region or concludes an intent.,
 # ]
 def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Task | None = None) -> None:
     """Ask for the next safe group boundary; None abandons only unobserved requests."""
@@ -10782,8 +10786,9 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
+#   comment=Off-loop best-effort history GC keeps the original clean-exit age and live-claim rules with immutable loop-captured active and pending job protection; it never consults task tables in the worker and its legacy refresh-marker reaper is inert.,
 # ]
-def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
+def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
 
     Job GC:
@@ -10807,13 +10812,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         treated as global F12 artifacts and pruned purely by age.
 
     Refresh-claim GC:
-        Additionally removes orphaned per-job terminal-refresh claim files
-        under ``<carto_jobs_base>/.refresh_claims/`` (``<job_id>.claim.json``).
-        These are versioned final-obligation records, not attempt-only
-        idempotency markers. Age permits a cleanup check, never proves success.
-        Observing/pending/reserved/legacy/unclassifiable responsibility pins
-        evidence. A valid published/skipped receipt remains while its history
-        row survives (including warning/failed age exemptions).
+        The old .refresh_claims reaper is retained but inert until CUT-2A;
+        immutable loop protection pins active/pending/reserved current jobs.
 
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
@@ -10830,14 +10830,9 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         # 1) Job JSON + job-level log under carto_jobs_base
         base_path = Path(carto_jobs_base)
         if base_path.exists():
-            for job_path in base_path.glob("*.json"):
-                try:
-                    with job_path.open("r", encoding="utf-8") as jf:
-                        job = json_module.load(jf)
-                except Exception:  # noqa: BLE001
-                    # Leave unreadable/corrupt jobs for manual inspection.
-                    continue
-
+            if candidates is None:
+                candidates = _read_carto_history_candidates(base_path)
+            for job_path, job in candidates["rows"]:
                 # Only consider CARTO_* jobs; ignore any other JSON artifacts.
                 if not str(job.get("type") or "").startswith("CARTO_"):
                     continue
@@ -10873,7 +10868,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
 
                 # Claim-aware deletion is token/liveness swept and serialized.
                 # A terminal-looking JSON owned by a live claim remains pinned.
-                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job):
+                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
                     continue
 
                 # Determine associated log path, defaulting to <job_id>.log in the same dir.
@@ -10956,7 +10951,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         # creating it, so GC never makes the directory just to scan it.
         try:
             claims_dir = base_path / ".refresh_claims"
-            if claims_dir.exists():
+            if False:  # N07: retained legacy marker reaper is not authoritative.
                 for claim_path in claims_dir.glob("*.claim.json"):
                     try:
                         if not claim_path.is_file():
@@ -11338,6 +11333,7 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
     """Register the actual lifetime before ack; execution cannot run mid-setup."""
     from .coherence.operation_cache import create_isolated_context_task
 
+    _register_carto_final_obligation(spec)
     control = CartoJobControl(presentation=MappingProxyType({
         "id": spec.job_id, "type": spec.job_type, "mode": spec.mode, "root_uuid": spec.root_uuid,
         "claim_id": spec.claim_id, "account_scope_id": spec.account_scope_id,
@@ -11373,6 +11369,8 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
             done.exception()
         if _carto_inprocess_tasks.get(spec.job_id) is done:
             _carto_inprocess_tasks.pop(spec.job_id)
+            _carto_active_cache_jobs.discard(spec.job_id)
+            _sync_carto_quiescent_view()
         if _carto_job_controls.get(spec.job_id) is control:
             _carto_job_controls.pop(spec.job_id)
         if _inprocess_restart_stops.get(done) is control.restart_state:
@@ -11441,6 +11439,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                 if await run_carto_cpu("initial-cancel", carto_cancel_requested, spec.job_file):
                     control.request_user_cancel()
                 control.checkpoint("before-freshness", restart_boundary=True)
+                control.presentation_status = "waiting"
                 selection = spec.selection_metadata
                 if spec.freshness_callback is not None:
                     control.phase = "freshness"
@@ -11470,6 +11469,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                         hold_mode="long_lived", expected_duration_seconds=None,
                     )
                     async with grant_scope:
+                        control.presentation_status = "preparing" if spec.preparation is not None else "running"
                         try:
                             await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
                             control.checkpoint("preparation", restart_boundary=True)
@@ -11517,6 +11517,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
 async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> Any:
     """Dispatch existing work under the caller's complete hold, never repin."""
     client = get_client()
+    control.presentation_status = "running"
     if spec.job_type == "CARTO_REFRESH":
         control.phase = f"{spec.mode}-refresh"
         control.may_have_workflowy_effects = True
@@ -11648,7 +11649,7 @@ def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, o
 #   id=carto-runtime@finalize-task,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Normalizes real job outcomes and contains Python or durable-status failures inside the still-held grant; invokes exactly one existing token-safe claim finalizer and retains primary plus cleanup diagnostics without claiming a failed cleanup released the claim; exit I/O futures are joined without another user-stop checkpoint.,
+#   comment=Normalizes outcomes and contains durable-status or cleanup failures inside the same grant; after exactly one token-safe finalizer it latches immutable terminal proof and possible-effects responsibility and hands delivery to an accounted child before release. Exit data futures join without another user-stop checkpoint.,
 # ]
 async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
     """The one exit adapter; scheduling/acquisition failure needs no grant."""
@@ -11709,6 +11710,19 @@ async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, out
         except BaseException:
             pass
     control.terminal_result = payload
+    from .carto_job_runtime import _freeze_job_data
+    try:
+        frozen = await run_carto_cpu("terminal-projection", _freeze_job_data, {**control.presentation, **payload})
+    except BaseException as projection_error:
+        # Even malformed diagnostic data cannot strand an observing lifetime or
+        # undo the finalizer already attempted. This fixed-size fallback is data.
+        frozen = MappingProxyType({**control.presentation, "status": "failed",
+            "error_kind": payload.get("error_kind") or "carto_job_exception",
+            "error": str(payload.get("error") or projection_error),
+            "terminal_projection_error": str(projection_error),
+            "cache_refresh_required": control.may_have_workflowy_effects})
+    _record_carto_task_terminal(spec, control, frozen)
+    _ensure_carto_final_delivery()
 
 
 # @beacon[
@@ -13600,6 +13614,11 @@ async def _system_job_cancel_impl(
             diagnostic=lambda message: log_event(message, "CARTO"),
         )
         return {**result, "kind": carto_job["type"], "carto_job_file": str(job_path)}
+    terminal = _carto_final_obligations.get(job_id)
+    if terminal is not None and terminal.terminal_proof is not None:
+        status_record = terminal.terminal_proof.get("job_status") or {}
+        return {"success": True, "job_id": job_id, "outcome": "already_terminal",
+                "kind": str(status_record.get("type") or "CARTO_REFRESH"), "carto_job_file": terminal.path}
     startup = _carto_startup_failed_jobs.get(job_id)
     candidate = ((Path(startup["path"]), startup) if startup is not None else
                  await run_carto_cpu("cancel-job-lookup", _find_carto_job_on_disk, base_dir, job_id))

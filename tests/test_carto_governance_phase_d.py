@@ -721,6 +721,8 @@ def test_completed_with_warnings_transition_triggers_terminal_cache_refresh(fina
         assert not requested
         assert gov.merge_write_carto_job_status(path, {
             **payload, "status": "completed_with_warnings", "warnings": [{"message": "phase warning"}]})
+        from test_carto_final_cache_publication import notify_job_exit
+        notify_job_exit(path, {**payload, "status": "completed_with_warnings", "warnings": [{"message": "phase warning"}]})
         await server._refresh_carto_job_tracker_once()
         assert requested and "warned" in requested[0]["reason"]
         assert requested[0]["require_new_fetch"] is True
@@ -888,6 +890,11 @@ def test_refresh_claim_and_q3_lease_lifecycles_remain_separate(tmp_path):
     source = inspect.getsource(server._gc_carto_jobs)
     assert ".refresh_claims" in source
     assert "leases_dir" not in source
+    for adapter in (server._claim_carto_terminal_refresh_jobs, server._observe_carto_final_obligations,
+                    server._finish_carto_final_batch_locked):
+        authority = inspect.getsource(adapter)
+        assert "_carto_final_obligations" in authority
+        assert "_carto_final_record_path" not in authority and "os_lock(" not in authority
 
 
 def test_shared_sweep_wiring_and_no_kill_in_watcher_or_startup():

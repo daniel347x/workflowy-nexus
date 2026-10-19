@@ -292,7 +292,10 @@ def test_watcher_loop_wires_the_gc_trigger():
 
 @pytest.mark.parametrize("state", ["missing", "legacy", "observing", "uncertain", "pending", "reserved", "malformed", "published", "skipped_policy"])
 @pytest.mark.parametrize("manual", [False, True])
-def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_path, state, manual):
+def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_path, monkeypatch, state, manual):
+    from workflowy_mcp.carto_job_runtime import CartoFinalObligation
+    monkeypatch.setattr(srv, "_carto_final_obligations", {})
+    monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
     jobs = tmp_path / "jobs"
     artifacts = _write_real_shaped_job(jobs, job_id="pin", status="completed", age=OLD)
     marker = jobs / ".refresh_claims" / "pin.claim.json"
@@ -308,14 +311,19 @@ def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_pat
         if state == "malformed":
             marker.write_text("{bad")
         os.utime(marker, (1, 1))
+    protected = state in {"observing", "pending", "reserved"}
+    if state in {"observing", "pending", "reserved", "published", "skipped_policy"}:
+        srv._carto_final_obligations["pin"] = CartoFinalObligation(
+            "pin", str(artifacts["json"]), "claim:fixture", ACCOUNT, relevant=True, state=state,
+            terminal_proof=None if state == "observing" else {"kind": "task_terminal", "status": "completed"},
+        )
     if manual:
         asyncio.run(srv._clear_carto_job_history(str(jobs)))
     else:
-        srv._gc_carto_jobs(str(jobs))
-    complete = state in {"published", "skipped_policy"}
-    assert artifacts["json"].exists() is not complete
+        srv._gc_carto_jobs(str(jobs), protected_ids=srv._carto_gc_protection())
+    assert artifacts["json"].exists() is protected
     if state != "missing":
-        assert marker.exists() is not complete
+        assert marker.exists(), "N07 reaped a retained legacy marker"
 
 
 def test_orphaned_unfinished_marker_is_not_age_or_manual_cleaned(tmp_path):

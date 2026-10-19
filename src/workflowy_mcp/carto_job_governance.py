@@ -2586,7 +2586,8 @@ def _write_task_cancellation_request(path, root, job, requested_by):
         cancelling = _read_job_payload(path)
     except Exception:
         cancelling = {}
-    progress = {**(cancelling.get("progress") or {}), **(job.get("progress") or {})}
+    progress = {**(cancelling.get("progress") if isinstance(cancelling.get("progress"), Mapping) else {}),
+                **(job.get("progress") if isinstance(job.get("progress"), Mapping) else {})}
     cancelling.update(job)
     if progress:
         cancelling["progress"] = progress
@@ -2599,7 +2600,7 @@ def _write_task_cancellation_request(path, root, job, requested_by):
 #   id=carto-governance@cancellation-controller,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Sentinel-first cancellation uses actual task completion and an optional immutable loop identity before JSON or PID authority; task request artifacts are joined data I/O before cooperative loop delivery even when JSON is missing. The retained foreign-worker identity and process-control algorithm stays unchanged.,
+#   comment=Sentinel-first cancellation uses actual task completion and an immutable loop identity before JSON or PID authority; joined request artifacts preserve real task progress even when JSON is missing or malformed, then deliver the cooperative loop request. The retained foreign-worker identity and process-control algorithm stays unchanged.,
 # ]
 async def cancel_carto_job(
     job_file: str | os.PathLike[str],

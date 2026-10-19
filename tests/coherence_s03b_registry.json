@@ -70,6 +70,7 @@
     }
   },
   "task_spawns": {
+    "src/workflowy_mcp/server.py::_ensure_carto_final_delivery": "new_operation_fresh_context (cache_free: exact N07 final-delivery responsibility; admitted child while terminalizing job token is live; no-controller isolated seam only; N07 6LXJMA named-spawn pre-authorization)",
     "src/workflowy_mcp/server.py::_schedule_carto_job": "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0 (carto:<job_id>); lifecycle-active scheduling through N06's child seam; create_isolated_context_task only with no active lifecycle (N07, 6LXJMA)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.run_admitted": "same_operation_inherit (accepted handler pipeline retained independently of its transport waiter; same cache/region operation)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.spawn_admitted_child": "new_operation_fresh_context (pre-reserved independent continuation; existing handler owns its execution-site cache boundary)",

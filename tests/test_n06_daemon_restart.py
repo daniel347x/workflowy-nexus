@@ -560,6 +560,10 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
     monkeypatch.setattr(server, "_carto_inprocess_tasks", {})
     monkeypatch.setattr(server, "_inprocess_restart_stops", {})
     monkeypatch.setattr(server, "_carto_final_live_attempts", set())
+    # This retained group-boundary oracle fakes final refresh transport. D09
+    # separately proves the real final-delivery handoff through drain.
+    monkeypatch.setattr(server, "_carto_final_obligations", {})
+    monkeypatch.setattr(server, "_ensure_carto_final_delivery", lambda: None)
     file_groups = {f"file-{i}": {"file_node": {"id": f"file-{i}", "name": f"file-{i}"}, "nodes": [{"id": f"node-{i}"}]} for i in range(groups)}
     monkeypatch.setattr(server, "_collect_bulk_visible_apply_groups", lambda *args, **kwargs: (file_groups, [], 0))
 

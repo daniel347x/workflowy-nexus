@@ -282,7 +282,7 @@ async def test_startup_directory_read_failure_warns_and_lifespan_orders_mark_bef
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disk", ["missing", "malformed", "terminal", "forged-id"])
+@pytest.mark.parametrize("disk", ["missing", "malformed", "terminal", "forged-id", "malformed-progress"])
 async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_prove_it(claimed_task_environment, monkeypatch, disk):
     import json
     import os
@@ -301,6 +301,7 @@ async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_pro
     ack = await server._start_carto_refresh_job(node_uuid("file"), "file")
     assert ack.get("success") is True, repr(ack)
     task, control = server._carto_inprocess_tasks[ack["job_id"]], server._carto_job_controls[ack["job_id"]]
+    assert server._carto_live_job_projection()[ack["job_id"]]["status"] == "preparing"
     await asyncio.wait_for(entered.wait(), 10)
     from pathlib import Path
     path = Path(control.presentation["path"])
@@ -315,7 +316,8 @@ async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_pro
     else:
         path.write_text(json.dumps({"id": "spoof" if disk == "forged-id" else ack["job_id"],
                                    "type": "CARTO_REFRESH", "status": "completed", "pid": -1,
-                                   "detached": True, "cache_refresh_required": False}))
+                                   "detached": True, "cache_refresh_required": False,
+                                   "progress": "invalid" if disk == "malformed-progress" else {}}))
     scans, replies = [], []
     original_scan, original_cancel = server._scan_carto_job_inventory_locked, gov.cancel_carto_job
     def scan(*args, **kwargs):
@@ -372,3 +374,103 @@ async def test_unregistered_daemon_task_cancel_never_reaches_pid_escalation(scru
     monkeypatch.setattr(server, "cancel_carto_job", forbidden)
     result = await server._system_job_cancel_impl("stale")
     assert result["outcome"] == "already_terminal" and result["job_id"] == "stale"
+
+
+from test_n07_carto_final_refresh import final_environment
+
+
+@pytest.mark.asyncio
+async def test_final_refresh_handoff_remains_accounted_during_drain(final_environment, monkeypatch):
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import daemon_lifecycle as lifecycle
+    from workflowy_mcp.daemon_identity import InstalledIdentity
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    from test_n07_carto_final_refresh import receipt, settle
+    env, srv, exits, fetches = final_environment, final_environment.server, [], []
+    ctl = lifecycle.DaemonLifecycle(
+        identity=InstalledIdentity("1.0.1", "a" * 40, 10, "git", "linux", "test-host", "a" * 32),
+        exit_callback=lambda: exits.append("exit"))
+    ctl.start()  # Local controller only: no daemon, transport or server starts.
+    monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: ctl)
+    ctl.register_drain_probe("node_locks", srv._node_locks_drain_busy)
+    ctl.register_drain_probe("daemon_tasks", lambda: any(srv._daemon_drain_snapshot().values()))
+    entered, finish_work, second, publish = (asyncio.Event() for _ in range(4))
+    async def work(**kwargs):
+        assert held_mutation_lock_regions()
+        entered.set()
+        await finish_work.wait()
+        return {"success": True, "nodes_updated": 1}
+    async def refresh(**kwargs):
+        assert not held_mutation_lock_regions(), "delivery borrowed the job's graph grant"
+        fetches.append(kwargs)
+        if len(fetches) == 1:
+            return {"success": False, "error": "fixture first terminal fetch failed"}
+        second.set()
+        await publish.wait()
+        return {"success": True, "final_publication_receipt": receipt()}
+    monkeypatch.setattr(env.client, "refresh_file_node_beacons", work, raising=False)
+    monkeypatch.setattr(env.client, "refresh_nodes_export_cache", refresh, raising=False)
+    monkeypatch.setattr(srv, "_ensure_carto_final_delivery", env.live_final_delivery)
+    ack = await srv._start_carto_refresh_job(node_uuid("file"), "file")
+    assert ack["success"], ack
+    task = srv._carto_inprocess_tasks[ack["job_id"]]
+    await entered.wait()
+    record = srv._carto_final_obligations[ack["job_id"]]
+    busy_samples, actual_busy = [], ctl._busy
+    def busy(attempt=None):
+        result = actual_busy(attempt)
+        finished = record.state == "published" and task.done() and not srv._daemon_drain_snapshot()["carto_final_delivery"]
+        busy_samples.append((result, finished))
+        assert result or finished, "zero-count drain gap before terminal delivery finished"
+        return result
+    monkeypatch.setattr(ctl, "_busy", busy)
+    status, attempt = ctl.request_restart({"protocol": 1, "expected_instance_id": ctl.identity.instance_id,
+        "target_identity": {"package_version": "1.0.1", "commit": "b" * 40, "commit_time": 20},
+        "requester": {"platform": "linux", "hostname": "TEST-HOST", "is_wsl": False}, "drain_timeout_s": 3600})
+    assert status == 202 and attempt["accepted"]
+    async def watcher_tick():
+        class TickFinished(Exception):
+            pass
+        async def one_sleep(seconds):
+            assert seconds == 1.0
+            raise TickFinished
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.asyncio, "sleep", one_sleep)
+            with pytest.raises(TickFinished):
+                await srv._carto_jobs_watcher_loop()
+    try:
+        finish_work.set()
+        await task
+        await settle(lambda: record.state == "pending" and len(fetches) == 1)
+        delivery = srv._carto_final_delivery_task
+        assert delivery is not None and delivery in ctl._background and not exits
+        assert ctl.phase == "draining" and not srv._node_locks_drain_busy()
+        assert srv._daemon_drain_snapshot()["carto_final_delivery"]
+        await watcher_tick()  # Real existing tick in drain; no sweep or GC.
+        await asyncio.wait_for(second.wait(), 10)
+        assert not exits and ctl._busy() and record.state == "reserved"
+        publish.set()
+        await settle(lambda: record.state == "published")
+        assert not exits, "drain forgot the still-registered delivery task"
+        await watcher_tick()
+        await delivery
+        await asyncio.wait_for(ctl.wait_restart(attempt["restart_id"]), 10)
+        assert exits == ["exit"] and ctl.phase == "exiting"
+        assert len(fetches) == 2 and all(call == {"refresh_kind": "system", "require_new_fetch": True} for call in fetches)
+        assert busy_samples and all(result or done for result, done in busy_samples)
+    finally:
+        monkeypatch.setattr(ctl, "_busy", actual_busy)
+        finish_work.set()
+        publish.set()
+        await task
+        coordinator = srv._nodes_export_refresh_task
+        if coordinator is not None:
+            await asyncio.gather(coordinator, return_exceptions=True)
+        if record.state != "published":
+            # Fixture cleanup after a planted fault, not a production transition.
+            record.state = "irrelevant"
+            srv._carto_final_live_attempts.clear()
+        srv._carto_final_retry_event.set()
+        delivery = srv._carto_final_delivery_task
+        if delivery is not None:
+            await delivery
