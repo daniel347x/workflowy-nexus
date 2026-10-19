@@ -3367,7 +3367,7 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     # U5: the F12+1 popup's confirmed override row is the ONLY sender of
     # force:true; an absent/falsy key means a normal guarded run (older
     # extensions never send it).  Forwarded into the job JSON via
-    # extra_job_fields, read back by the detached worker.
+    # extra_job_fields, read back by the common daemon task.
     _force_fields = {"force": True} if data.get("force") else None
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes() or []
@@ -3544,12 +3544,13 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
 #   role=⚡ _handle_refresh_folder_node(data, websocket),
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
+#   comment=Normalizes every FOLDER action to the common claimed daemon task; legacy carto_async values never select inline request-body work or a worker process and the confirmed per-run force flag is retained.,
 # ]
 @_ws_cache_boundary("ws:refresh_folder_node")
 async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FOLDER subtree.
 
-    Every request launches a detached CARTO_REFRESH folder job. Legacy
+    Every request launches a CARTO_REFRESH daemon task. Legacy
     false/missing ``carto_async`` values are normalized rather than treated as
     permission to reconcile inline.
     """
@@ -3568,15 +3569,15 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
         return
 
     # Phase 0 compatibility normalization: every FOLDER action launches the
-    # detached worker, even for old clients that omit or clear carto_async.
+    # daemon task, even for old clients that omit or clear carto_async.
     if not data.get("carto_async"):
         log_event(
             f"_handle_refresh_folder_node: normalizing legacy carto_async={data.get('carto_async')!r} "
-            f"to detached FOLDER refresh for {node_id}",
+            f"to daemon-task FOLDER refresh for {node_id}",
             "WS_HANDLER",
         )
     # U5: forward the popup's confirmed override row only (absent = normal
-    # guarded run); the detached worker reads force from the job JSON.
+    # guarded run); the daemon task reads force from the job JSON.
     _force_fields = {"force": True} if data.get("force") else None
     async_result = await _start_carto_refresh_job(
         root_uuid=str(node_id),
@@ -3807,41 +3808,25 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
 #   role=⚡ _handle_generate_markdown_file(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Resolves the enclosing Markdown FILE and returns the common task acknowledgement after the existing PRE selection and admission; all Markdown phases and phase8 share the same daemon task client view claim and whole-FILE grant.,
 # ]
 @_ws_cache_boundary("ws:generate_markdown_file")
 async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to generate/regenerate Markdown on disk from a subtree.
 
-    THIN LAUNCHER (May 2026 redesign; governed 2026):
-        Launches a detached weave_worker.py subprocess in `markdown_generate`
-        mode through the governed MARKDOWN_GENERATE launch authority. Returns
-        immediately with a job_id; the actual 8-phase pipeline runs in
-        the worker process and reports progress via cartographer_jobs/
-        JSON files (which the GLIMPSE widget polls).
-
-        Why this design: see Workflowy doc node
-            "4 CARTO BACKGROUND WORKERS & CACHE QUIESCENCE"
-        Specifically the section " History: why F12+3 was originally broken".
-
-        The previous implementation ran the entire 8-phase pipeline inline
-        in the MCP server's WebSocket event loop, which blocked all other
-        MCP traffic (chat tool calls, F9, etc.) for 5-10 minutes per F12+3
-        invocation and triggered "MCP server returned no results" errors
-        in TypingMind after 60s.
-
-    Freshness + admission (2026 governance):
-        The governed launcher owns the required pre-admission /nodes-export
-        FRESHNESS read (PRE; the widget's skip toggle skips only that read)
-        and takes a whole-life region claim before spawn. Overlap safety is
-        owned by claim admission -- there is NO machine-wide CARTO quiescence
-        gate, and the detached worker never self-refreshes the snapshot.
+    The governed MARKDOWN_GENERATE launcher returns a job_id after PRE
+    freshness and claim admission. The daemon task holds the actual FILE
+    through regeneration, inline phase 8 and finalization; CPU/disk phases
+    run off-loop while progress remains in the same widget row. No worker
+    process or independently admitted phase-8 child is launched. The skip
+    toggle skips only the freshness read, never ownership or the usable view.
     """
     node_id = data.get("node_id")
     if not node_id:
         return
 
     try:
-        # PRE freshness, exact-intent gate, footprint, admission, and spawn are
+        # PRE freshness, exact-intent gate, footprint, admission, and scheduling are
         # transport-neutral inside the governed MARKDOWN_GENERATE launcher.
         # ZOOM-SAFE FILE RESOLUTION (generic, applies to EVERY single-F12+3
         # dispatch path). The client may send the UUID of a descendant heading
@@ -3873,7 +3858,7 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
                 "WS_HANDLER",
             )
 
-        # Launch detached worker subprocess. Returns immediately with job_id.
+        # Schedule the daemon task. Returns immediately with job_id.
         async_result = await _start_carto_markdown_generate_job(root_uuid=target_uuid)
 
         log_event(
@@ -41654,13 +41639,13 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 async def _beacon_map_refresh_impl(
     node_handle: str, mode: str, force: bool = False
 ) -> dict[str, Any]:
-    """Launch a validated detached Cartographer FILE/FOLDER refresh job.
+    """Launch a validated Cartographer FILE/FOLDER daemon task.
 
     ``force`` (U5, spec [ap:HFYAG2]): explicit per-run override of the
     fail-closed delete-threshold guards, ``False`` unless the caller
     deliberately set it for THIS run.  A true value rides in the job JSON
-    (``extra_job_fields={"force": True}``) and is read back by the detached
-    worker; an absent/false value leaves the guards fully armed.  It never
+    (``extra_job_fields={"force": True}``) and is read back by the daemon
+    task; an absent/false value leaves the guards fully armed.  It never
     bypasses the root-validity guard.
     """
 
@@ -45462,8 +45447,8 @@ async def update_beacon_from_node(
 @_legacy_tool(
     name="cartographer_refresh_async",
     description=(
-        "Start an async Cartographer F12 refresh job (file or folder) via "
-        "weave_worker.py and return a job_id for status polling."
+        "Start an async Cartographer F12 refresh daemon task (file or folder) "
+        "and return a job_id for status polling."
     ),
 )
 # @beacon[
@@ -45471,12 +45456,13 @@ async def update_beacon_from_node(
 #   role=⚡ cartographer_refresh_async(root_uuid: str, mode: str),
 #   slice_labels=ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,
 #   kind=ast,
+#   comment=Legacy-profile FILE or FOLDER front delegates to the same governed daemon-task scheduler as the consolidated and GUI fronts; no worker-process fallback or request-body reconciliation.,
 # ]
 async def cartographer_refresh_async(
     root_uuid: str,
     mode: str,
 ) -> dict:
-    """Start a detached CARTO_REFRESH job for a FILE or FOLDER node.
+    """Start a CARTO_REFRESH daemon task for a FILE or FOLDER node.
 
     Args:
         root_uuid: Workflowy UUID of the Cartographer FILE or FOLDER node to refresh.

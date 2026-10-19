@@ -660,16 +660,16 @@
     "carto:refresh_launch": {
       "class": "refuse_under_hard_dirt",
       "gate": "_require_carto_launch_admission",
-      "owner": "server._start_carto_refresh_job (all detached F12+1/3/4/5 + beacon.map.refresh)",
-      "first_side_effect": "credential/env build + job artifact creation + admission",
-      "recheck": "prepared CARTO tasks recheck at the execution site after operation-boundary adoption + freshness, immediately before preparation callback side effects (require_coherence_mutation_admission inside the S03B prepared wrapper — S04 Remediation Chain 2); detached workers recheck after exact claim adoption + lineage validation + pin, before any mutation dispatch (weave_worker.main — S04 Remediation Chain 1)"
+      "owner": "server._start_carto_refresh_job (all F12+1/4/5 and AST refresh fronts + beacon.map.refresh)",
+      "first_side_effect": "job artifact creation + claim admission + common task scheduling",
+      "recheck": "prepared and ordinary daemon tasks recheck in server._run_carto_job after freshness and operation-boundary adoption, before preparation side effects and mutation dispatch, and again after acquiring the whole-life typed grant"
     },
     "carto:markdown_generate_launch": {
       "class": "refuse_under_hard_dirt",
       "gate": "_require_carto_launch_admission",
       "owner": "server._start_carto_markdown_generate_job",
       "first_side_effect": "dedupe/gate evaluation + job artifact creation + admission",
-      "recheck": "detached worker rechecks after exact claim adoption + lineage validation + pin, before any mutation dispatch (weave_worker.main — S04 Remediation Chain 1)"
+      "recheck": "daemon task rechecks in server._run_carto_job after operation-boundary adoption and again under its typed FILE grant, before mutation dispatch"
     },
     "carto:bulk_apply_launch": {
       "class": "refuse_under_hard_dirt",
@@ -678,12 +678,19 @@
       "first_side_effect": "dedupe/gate evaluation + job artifact creation + admission",
       "recheck": "runner recheck inside the dispatched job (require_coherence_mutation_admission before _run_carto_bulk_visible_apply_job)"
     },
-    "carto:phase8_refresh_launch": {
+    "carto:phase8_inline": {
       "class": "refuse_under_hard_dirt",
       "gate": "require_coherence_mutation_admission",
-      "owner": "markdown_generate_pipeline._launch_phase8_refresh_via_authority",
-      "first_side_effect": "env build + phase-8 claim admission",
-      "recheck": "detached worker rechecks after exact claim adoption + lineage validation + pin, before any mutation dispatch (weave_worker.main — S04 Remediation Chain 1)"
+      "owner": "markdown_generate_pipeline._run_phase8_refresh_inline",
+      "first_side_effect": "FILE refresh under the parent's same task view claim and typed grant; no child admission",
+      "recheck": "require_coherence_mutation_admission inside _run_phase8_refresh_inline before mutation dispatch, after the parent's registered safe phase boundary"
+    },
+    "carto:task_dispatch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission",
+      "owner": "server._run_carto_job (refresh, Markdown and bulk apply)",
+      "first_side_effect": "preparation or family work under the actual whole-life typed grant",
+      "recheck": "after B0 and operation-boundary adoption, before preparation and mutation dispatch, repeated after a waiting grant before the first effect"
     },
     "job:background_task": {
       "class": "refuse_under_hard_dirt",
@@ -695,7 +702,7 @@
     "worker:weave_worker.main": {
       "class": "refuse_under_hard_dirt",
       "gate": "require_coherence_mutation_admission",
-      "owner": "weave_worker.main (detached CARTO workers)",
+      "owner": "weave_worker.main (retained legacy primitive only; no N07 production launch edge)",
       "first_side_effect": "claim adoption at bootstrap (post-launch)",
       "recheck": "internal execution-side recheck after exact claim adoption + lineage validation + pin_worker_operation_cache, before any mutation dispatch (S04 Remediation Chain 1, item 1)"
     },

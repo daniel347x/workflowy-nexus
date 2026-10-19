@@ -326,12 +326,18 @@ def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_pat
         assert marker.exists(), "N07 reaped a retained legacy marker"
 
 
-def test_orphaned_unfinished_marker_is_not_age_or_manual_cleaned(tmp_path):
+def test_orphaned_unfinished_marker_is_not_age_or_manual_cleaned(tmp_path, monkeypatch):
+    # N07 keeps this legacy artifact inert; only loop memory pins live debt.
+    monkeypatch.setattr(srv, "_carto_final_obligations", {})
+    monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
     jobs = tmp_path / "jobs"
     artifacts = _write_real_shaped_job(jobs, job_id="orphan", status="completed", age=OLD)
     marker = _mark_discharged(artifacts, state="pending")
     artifacts["json"].unlink()
     os.utime(marker, (1, 1))
+    unrelated = _write_real_shaped_job(jobs, job_id="unrelated", status="completed", age=OLD)
     srv._gc_carto_jobs(str(jobs))
     asyncio.run(srv._clear_carto_job_history(str(jobs)))
     assert marker.exists()
+    assert not unrelated["json"].exists()
+    assert srv._carto_final_obligations == {}, "orphaned marker reconstructed terminal debt"

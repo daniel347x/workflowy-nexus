@@ -667,6 +667,7 @@ def test_atomic_governance_writes_never_expose_torn_json(tmp_path):
 
 
 def test_a1_is_wired_into_phase_c_production_launchers():
+    import ast
     repo = Path(__file__).resolve().parents[1]
     server_source = (repo / "src/workflowy_mcp/server.py").read_text(encoding="utf-8")
     worker_source = (repo / "src/workflowy_mcp/weave_worker.py").read_text(encoding="utf-8")
@@ -675,4 +676,13 @@ def test_a1_is_wired_into_phase_c_production_launchers():
     )
     assert "from .carto_job_governance import" in server_source
     assert "adopt_carto_worker_claim" in worker_source
-    assert "launch_carto_refresh_job" in pipeline_source
+    definitions = {node.name: node for node in ast.parse(server_source).body
+                   if isinstance(node, ast.AsyncFunctionDef)}
+    for name in ("_start_carto_refresh_job", "_start_carto_markdown_generate_job",
+                 "_start_carto_bulk_visible_apply_job"):
+        assert "_schedule_carto_job" in ast.get_source_segment(server_source, definitions[name])
+    pipeline_definitions = {node.name: node for node in ast.parse(pipeline_source).body
+                            if isinstance(node, ast.AsyncFunctionDef)}
+    body = ast.get_source_segment(pipeline_source, pipeline_definitions["run_markdown_generate_pipeline"])
+    assert "_run_phase8_refresh_inline" in body
+    assert "_launch_phase8_refresh_via_authority" not in body

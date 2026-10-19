@@ -608,7 +608,7 @@ def _seed_lineage_with_mapped_file(tmp_path: Path, monkeypatch, source_file: Pat
 
 def test_start_carto_refresh_job_writes_force_into_the_job_json(tmp_path, monkeypatch):
     """The REAL server launch seam: extra_job_fields={"force": True} lands in
-    the job JSON the detached worker reads; a normal launch carries no force
+    the job JSON the daemon task reads; a normal launch carries no force
     key at all (old job files stay byte-compatible)."""
     from test_coherence_s03_prepared_boundary import (  # noqa: PLC0415
         _install_launch_mocks,
@@ -625,7 +625,7 @@ def test_start_carto_refresh_job_writes_force_into_the_job_json(tmp_path, monkey
         client, _paths, account, manifest, candidate, jobs_root = (
             _seed_lineage_with_mapped_file(forced_dir, monkeypatch, source_file)
         )
-        _install_launch_mocks(
+        calls = _install_launch_mocks(
             monkeypatch, client, account, manifest, candidate, jobs_root, forced_dir
         )
         # The PLAIN launch path derives its admission footprint from the
@@ -641,15 +641,18 @@ def test_start_carto_refresh_job_writes_force_into_the_job_json(tmp_path, monkey
         assert isinstance(forced, dict) and forced.get("success") is True, forced
         forced_payload = json.loads(Path(forced["job_file"]).read_text(encoding="utf-8"))
         assert forced_payload["force"] is True
+        task = server._carto_inprocess_tasks.get(forced["job_id"])
+        if task is not None:
+            await task
+        assert calls and calls[-1]["force"] is True
 
         # Re-seed an isolated twin environment: the forced job's claim is
-        # still live (the fake spawn never ran a worker), and an identical
-        # root/mode launch would correctly dedupe against it.
+        # completed under the real runner and left its ordinary cooldown.
         normal_dir = tmp_path / "normal"
         client2, _paths2, account2, manifest2, candidate2, jobs_root2 = (
             _seed_lineage_with_mapped_file(normal_dir, monkeypatch, source_file)
         )
-        _install_launch_mocks(
+        calls2 = _install_launch_mocks(
             monkeypatch, client2, account2, manifest2, candidate2, jobs_root2, normal_dir
         )
         async with cache_operation_boundary(client2, "u5-normal-launch"):
@@ -661,6 +664,10 @@ def test_start_carto_refresh_job_writes_force_into_the_job_json(tmp_path, monkey
         assert isinstance(normal, dict) and normal.get("success") is True, normal
         normal_payload = json.loads(Path(normal["job_file"]).read_text(encoding="utf-8"))
         assert "force" not in normal_payload
+        task2 = server._carto_inprocess_tasks.get(normal["job_id"])
+        if task2 is not None:
+            await task2
+        assert calls2 and calls2[-1]["force"] is False
 
     asyncio.run(scenario())
 
@@ -819,6 +826,8 @@ def test_negative_postconditions_grep_shape():
         "src/workflowy_mcp/server.py",
         "src/workflowy_mcp/carto_job_governance.py",
         "src/workflowy_mcp/client/workflowy_move_reconcile.py",
+        "src/workflowy_mcp/client/carto_reconcile_cpu.py",
+        "src/workflowy_mcp/carto_job_runtime.py",
     ):
         text = (repo / rel).read_text(encoding="utf-8")
         assert "force: bool = True" not in text, rel

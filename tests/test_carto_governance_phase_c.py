@@ -536,6 +536,13 @@ def _callers_of(symbol: str) -> set[str]:
 
 
 def test_phase_c_matrix_static_caller_closure():
+    # The old phase-8 authority remains a directly testable legacy primitive;
+    # its definition is not a production caller edge.
+    from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
+    _, reached, _ = _assert_no_job_process(_n07_runtime_sources())
+    assert "workflowy_mcp.server:_schedule_carto_job" in reached
+    assert "workflowy_mcp.markdown_generate_pipeline:_run_phase8_refresh_inline" in reached
+    assert "workflowy_mcp.markdown_generate_pipeline:_launch_phase8_refresh_via_authority" not in reached
     assert _callers_of("launch_carto_refresh_job") == {
         "_start_carto_refresh_job",
         "_launch_phase8_refresh_via_authority",
@@ -575,7 +582,10 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
     }
 
 
-def test_no_direct_carto_worker_spawn_outside_governance_authority():
+def test_no_production_carto_worker_spawn_and_retained_dead_authority():
+    from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
+    _assert_no_job_process(_n07_runtime_sources())
+    # Retention until CUT-2B is not a live single-spawner exception.
     offenders = []
     for path in _runtime_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

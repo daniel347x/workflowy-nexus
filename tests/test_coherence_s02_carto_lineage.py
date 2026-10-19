@@ -189,8 +189,11 @@ async def _publish_base_via_refresh(client, tmp_path: Path, nodes):
 
 @async_test
 async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monkeypatch):
-    """§13.1: selection comes from the manifest even when a newer
-    unreferenced timestamped file exists."""
+    """§13.1/N07: select the daemon's live view, never a newer disk file."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError("live-basis selection bootstrapped a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
     # A lexically NEWER unreferenced legacy file must never be selected.
@@ -224,12 +227,16 @@ async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monke
     assert ids == {"base-node"}
     assert selection["snapshot_lineage"]["epoch_number"] == 1
     assert selection["freshness_disposition"] == "performed"
+    assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
 
 
 @async_test
 async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
-    """§8/§13.1: toggle ON + usable manifest base → skipped freshness, but the
-    selection is still the manifest lineage."""
+    """§8/§13.1/N07: skip only freshness; borrow the live manifest-linked view."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError("skipped live basis loaded a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -245,6 +252,7 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
         assert selection["freshness_disposition"] == "skipped"
         assert set(selection["cache_by_id"]) == {"base-node"}
         assert selection["snapshot_lineage"]
+        assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
     finally:
         server._set_cache_refresh_skip(False, 0.0)
 
@@ -253,6 +261,10 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
 async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monkeypatch):
     """§8: toggle ON but NO usable manifest base → the preflight refresh is
     required anyway (the toggle never suppresses into emptiness)."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError("required live basis loaded a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     # No manifest base exists (bootstrap state).
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -296,6 +308,7 @@ async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monke
         assert calls == ["request"]
         assert selection["freshness_disposition"] == "performed"
         assert set(selection["cache_by_id"]) == {"after-refresh"}
+        assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
     finally:
         server._set_cache_refresh_skip(False, 0.0)
 
@@ -455,17 +468,32 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
             "snapshot_path": str(tmp_path / "gesture.json"),
             "payload": {"nodes_export": {"nodes": []}},
             "nodes": [],
-            "cache_by_id": {"root": {"id": "root"}},
+            "cache_by_id": {
+                "root": {"id": "root", "note": f"Root: {tmp_path}"},
+                "f1": {"id": "f1", "parent_id": "root", "note": "Path: a.md"},
+                "f2": {"id": "f2", "parent_id": "root", "note": "Path: b.md"},
+            },
             "freshness_disposition": "gesture_performed",
             "snapshot_lineage": {"epoch_id": "f" * 32},
         }
 
-    async def fake_launch(root_uuid, *, selected_snapshot=None):
-        launched.append({"root_uuid": root_uuid, "selected_snapshot": selected_snapshot})
-        return {"success": True}
+    async def capture_task(spec):
+        launched.append({"root_uuid": spec.root_uuid, "selected_snapshot": dict(spec.selection_metadata)})
+        return {"success": True, "pid": 12345}
+
+    async def no_launch_dirt(*args, **kwargs):
+        return None
+
+    async def admit(**kwargs):
+        return {"claim": {"claim_id": "fixture-claim"}, "claim_path": str(tmp_path / "claim.json")}
 
     monkeypatch.setattr(server, "_carto_select_snapshot", fake_select)
-    monkeypatch.setattr(server, "_start_carto_markdown_generate_job", fake_launch)
+    monkeypatch.setattr(server, "_schedule_carto_job", capture_task)
+    monkeypatch.setattr(server, "_require_carto_launch_admission", no_launch_dirt)
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: "a" * 32)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(server, "_carto_admission_coherence_kwargs", lambda **kwargs: {})
+    monkeypatch.setattr(server, "admit_carto_job", admit)
 
     # S03-B: the bulk F12+3 WS front wraps the handler in a
     # cache_operation_boundary; install a boundary-capable client double.
@@ -508,7 +536,7 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
         {"node_id": "root", "walk_mode": "visible", "visible_tree": visible_tree}, ws
     )
     assert len(selections) == 1  # exactly ONE gesture-level selection
-    assert len(launched) == 2
+    assert len(launched) == 2, json.dumps(ws.messages)
     for child in launched:
         assert child["selected_snapshot"] is not None
         assert child["selected_snapshot"].get("snapshot_lineage") == {"epoch_id": "f" * 32}

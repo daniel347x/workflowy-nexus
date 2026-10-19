@@ -41,7 +41,8 @@ NAMED_NON_MCP_BOUNDARIES = {
     "carto:refresh_launch",
     "carto:markdown_generate_launch",
     "carto:bulk_apply_launch",
-    "carto:phase8_refresh_launch",
+    "carto:phase8_inline",
+    "carto:task_dispatch",
     "job:background_task",
     "worker:weave_worker.main",
     "legacy:mutation_tools",
@@ -393,8 +394,8 @@ def test_malformed_ordinary_mapping_row_fails_loudly(monkeypatch):
 
 def test_carto_recheck_descriptions_are_current():
     """S04 Remediation Chain 2 (work-order item 4) — currency assertion:
-    the CARTO recheck descriptions record the PREPARED execution recheck
-    (before preparation side effects) and the DETACHED WORKER recheck
+    the CARTO recheck descriptions record the common TASK execution recheck
+    (before preparation side effects) and the INLINE phase-8 recheck
     (before mutation dispatch); the stale 'launch-gated / no mid-flight
     abort' wording must never return."""
 
@@ -405,9 +406,11 @@ def test_carto_recheck_descriptions_are_current():
     refresh = str(classes["carto:refresh_launch"]["recheck"]).lower()
     assert "prepared" in refresh, "prepared execution recheck not recorded"
     assert "before preparation" in refresh, "preparation-side-effect timing not recorded"
-    assert "mutation dispatch" in refresh, "detached worker recheck not recorded"
-    assert "weave_worker.main" in refresh
-    for name in ("carto:markdown_generate_launch", "carto:phase8_refresh_launch"):
+    assert "mutation dispatch" in refresh, "task recheck not recorded"
+    assert "server._run_carto_job" in refresh
+    for name in ("carto:markdown_generate_launch", "carto:task_dispatch", "carto:phase8_inline"):
         recheck = str(classes[name]["recheck"]).lower()
-        assert "mutation dispatch" in recheck, f"{name}: worker recheck not recorded"
-        assert "weave_worker.main" in recheck, f"{name}: worker gate not named"
+        assert "mutation dispatch" in recheck, f"{name}: execution recheck not recorded"
+        assert ("_run_phase8_refresh_inline" if name == "carto:phase8_inline" else
+                "_run_carto_job" if name == "carto:markdown_generate_launch" else
+                "waiting grant") in recheck, f"{name}: current execution gate not named"

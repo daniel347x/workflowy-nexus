@@ -78,13 +78,12 @@ def test_create_node_does_not_backoff_retry_permanent_403(monkeypatch):
     asyncio.run(run())
 
 
-def test_retry_sleep_observes_detached_worker_cancellation_immediately():
+def test_retry_sleep_observes_task_local_user_cancellation_immediately():
     async def run():
         client = WorkFlowyClientCore(APIConfiguration(api_key="test-dummy-key"))
-        client.set_operation_cancel_callback(lambda: True)
-
-        with pytest.raises(OperationCancelledError):
-            await client._sleep_with_operation_cancel(512.0, "CARTO refresh retry")
+        with api_client_core.operation_cancel_scope(lambda: True):
+            with pytest.raises(OperationCancelledError):
+                await client._sleep_with_operation_cancel(512.0, "CARTO refresh retry")
 
     asyncio.run(run())
 

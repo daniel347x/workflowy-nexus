@@ -148,9 +148,12 @@ def test_server_launch_env_has_no_nexus_runs_base_producer() -> None:
 
 
 def test_active_governed_lifecycle_preserved() -> None:
-    """The S02/S03-B Gate-(c) lifecycle survives the cleanup (adoption first,
-    the SINGLE current manifest-head adoption via the worker pin before
-    dispatch, claim finalization at exit)."""
+    """Current production uses C01's task closure; retained worker primitives
+    keep their original ordering until CUT-2B removes them."""
+    from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
+    _, reached, _ = _assert_no_job_process(_n07_runtime_sources())
+    assert "workflowy_mcp.server:_run_carto_job" in reached
+    assert "workflowy_mcp.server:_finalize_carto_task" in reached
     source = WORKER.read_text(encoding="utf-8")
     adoption = source.index("adopt_carto_worker_claim(args.carto_job_file)")
     startup_cancel = source.index("Startup cancellation finalized before client/bootstrap")
