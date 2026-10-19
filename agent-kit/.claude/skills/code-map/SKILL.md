@@ -86,7 +86,7 @@ python .claude/skills/code-map/scripts/code_map.py check
 | `read NAME` | One function, class or method (`Class.method`) with line numbers. `--file PATH` when the name is ambiguous; `--start`/`--end` for a window; `--size` for the size only. |
 | `tag NAME LABEL... [--comment TEXT]` | Adds labels to a symbol's block, creating the block if there is none. |
 | `untag NAME LABEL...` | Removes labels from a symbol's block; removing the last one deletes the block. |
-| `check` | Reports blocks attached to nothing, unmatched span ids, two blocks on one symbol, labels missing from the catalog or listed there but unused, empty catalog descriptions, stale counts and stale slice files. Exits non-zero when anything is wrong. |
+| `check` | Prints shared beacon findings as `path:line: severity code: message`, plus catalog and slice-file problems. Errors and warnings fail; info alone (including legal open-only spans and id resemblance) does not. Empty ids are not duplicates; repeated ids form one group row. |
 | `init` | First-time setup: creates `code-map/` with a catalog template and fills in any labels already in use. |
 
 Full reference: [references/commands.md](references/commands.md).

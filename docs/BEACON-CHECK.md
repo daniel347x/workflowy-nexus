@@ -59,9 +59,8 @@ canonical JSON of sorted per-file observations (`canonical_file` and
 marker-free files. Each file is observed once, but folder files can be observed
 at different moments; this is not a multi-file snapshot or a stored cursor/lease.
 
-A file returns in seconds; a whole repository in seconds to tens of seconds
-(NEXUS's 448 beacon-language files take about 7 seconds). The files are read
-in a worker thread, so the daemon keeps serving other clients meanwhile.
+The files are read in a worker thread, so the daemon keeps serving other
+clients during a whole-repository check.
 
 Verb errors use the family's existing codes: `invalid_parameter_combination`
 (both targets or neither), `node_handle_unresolved` (no unique node; an
@@ -144,8 +143,8 @@ The original 22 names, severities, views and authority strings are retained.
 | code | severity | view | authority | what the row means | how to fix it |
 |---|---|---|---|---|---|
 | `file_unreadable` | error | file | `_parse_disk_beacons_for_language / map_codebase (strict UTF-8 read)` | the file cannot be read or decoded; it carries an explicit unreadable identity when no whole-file snapshot exists | restore readable UTF-8 source and retry; `detail.exception` names the failure |
-| `file_missing` | warning | file | `resolve_cartographer_path_from_node` | the map lists this FILE node but nothing is on disk at its path (folder checks) | restore the file, or run one `beacon.map.refresh` over its folder so the map stops listing it |
-| `mapper_parse_error` | error | mapper | `_is_cartographer_parse_error_sentinel over map_codebase` | Cartographer's outline builder failed: no beacon in the file (or in that Vue section) reaches the map | fix the syntax error the row's `detail` names, then check again |
+| `file_missing` | warning | file | `resolve_cartographer_path_from_node` | the map lists a missing file, or a selected file disappeared before its read | restore the file; for a stale map entry, refresh its folder so the map stops listing it |
+| `mapper_parse_error` | error | mapper | `_is_cartographer_parse_error_sentinel over map_codebase` | the outline builder failed, so no beacon in the file or affected Vue section reaches the map; message and finding_id are stable across repeated checks of the same bytes, with the timestamped sentinel only in `detail.name` | fix the syntax error the row's `detail` names, then check again |
 | `unterminated_block` | error | parser | `parse_*_beacon_blocks` | no structural closing bracket: this record is bounded at the next marker, non-comment line, wrapper/section end or EOF; later independent blocks remain visible | insert at a recorded candidate; auto only under the scanner's exact unambiguous rule, otherwise choose the intended boundary |
 | `unknown_kind` | error | parser | `parse_*_beacon_blocks` | `kind=` is neither `ast` nor `span`: the block is skipped and does not exist for Cartographer or the writers | set `kind=ast` or `kind=span` |
 | `missing_id` | error | parser | `parse_*_beacon_blocks` | the block has no id: Markdown drops it; other languages map it under a fallback name the writer cannot address | add an `id=` line, unique in the file |
@@ -162,7 +161,7 @@ The original 22 names, severities, views and authority strings are retained.
 | `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language vs parse_*_beacon_blocks` | no complete whole-line extent; bounded field/subrange ownership remains distinct | inspect the shown metadata boundaries; field-local edits may still proceed without rewriting ordinary source |
 | `writer_anchor_mismatch` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons vs map_codebase` | a mapped block has no complete whole-line tuple at this target; field/subrange work can remain valid | inspect extent and current target; tuple absence is not permission to create another block |
 | `writer_anchor_ambiguous` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons` | several complete AST blocks physically attach to this target | inspect all physical members and the shared planner verdict; independently identifiable members remain writable |
-| `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions): `ambiguous_beacon_anchor` | tag a uniquely named symbol, or rename one of the twins |
+| `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions); a name alone cannot select a target | select an independent physical witness where available, or choose a uniquely named target; inspect candidates rather than assuming a blanket refusal |
 | `comment_rejected` | info | comment | `validate_beacon_comment_text` | the comment would be refused if sent as a new comment; on disk it maps and is kept as is; the validator's message says why | reword it before re-sending it through `tags.ensure`; otherwise optional |
 | `empty_comment` | info | comment | `beacon grammar (comment recommended)` | the block has no comment; label work remains valid | explicitly replace/append a description, or keep |
 | `check_failed` | error | file | `check_beacon_file` | an analyzer failed for this file | inspect the exception, recover the reader/source and retry; no structural repair without evidence |
@@ -198,9 +197,12 @@ one-line fields and comma/space terminators are accepted. Exact-id closes are
 scanned once, including orphan/adjacent closes, distinct nested/interleaved
 spans and empty spans. Ambiguous same-id relations do not authorize deletion.
 Complete mixed C/JSDoc/HTML comments expose metadata subranges, not ownership
-of surrounding ordinary text. A missing HTML wrapper cannot own later
-headings or a distant prose/mermaid arrow. Context slurps use these same
-recorded ranges; malformed metadata cannot consume following human context.
+of surrounding ordinary text. Missing wrappers followed by prose arrows,
+mermaid edges, HTML comments or a heading after a stray close are reported as
+`missing_wrapper`, with retained text and intervening headings; those later
+bytes are not owned metadata. Canonical, inline and blank-gap complete wrappers
+remain valid. Context slurps use these same recorded ranges; malformed metadata
+cannot consume following human context.
 
 Remaining limits are separate from that structural contract:
 
@@ -291,15 +293,15 @@ Handles resolve through the family's own resolver against the pinned
 operation cache, paths through the shared tool-path resolver, and the files
 are read, parsed and mapped in a worker thread. The tests prove the checked
 files byte-for-byte and mtime unchanged, and that the named write, lease, refresh,
-job and Workflowy entry point is never entered.
+job and Workflowy entry points are never entered.
 
 The single-file mapper uses one immutable binary source snapshot for its
 outline, beacon attachment and `LINE COUNT`. A leading UTF-8 BOM is absent
 only from the parse view; CRLF, CR and LF are physical line boundaries, while
 Unicode separators inside strings remain characters. Directory mapping
 contains an unreadable or failed source entry and continues its siblings,
-retaining a diagnostic node for that entry. This does not yet join the
-check's separate reads (T3.3) or change protected refresh reconciliation.
+retaining a diagnostic node for that entry. The check now uses this same snapshot
+seam for all of its views; protected refresh reconciliation is unchanged.
 Protected file/folder refresh, terminal-state aggregation, F12+2 warning
 propagation and F12+3 preparation/publication hooks remain deferred to U09's
 integration manifest and work package J at rebase. A pure mapper component
@@ -324,4 +326,21 @@ caller currently projects `_carto_identity_seed_report`, not the new
   a prerequisite check or blanket refusal. The shared selector can write an
   independently anchored duplicate or identifiable twin, and field-local edits
   can preserve damaged or opaque neighbours. Only unresolved physical targets
-  or unowned requested bytes are withheld for that item; safe items proceed.
+   or unowned requested bytes are withheld for that item; safe items proceed.
+
+## Standalone agent-kit check
+
+The kit vendors this same finding core, input projection, scanner, attachment
+rules and pure hygiene/alias planners. For its existing `.py`, `.js`, `.jsx`,
+`.ts`, `.tsx`, `.sql`, `.sh`, `.yml` and `.yaml` files, `code_map.py check`
+prints `relative/path:line: severity code: message`, then its own catalog/slice
+problems. Empty ids are not duplicate groups; a repeated nonempty id produces
+one group row with all physical members. A legal open-only span and id
+resemblance are info, not command failures. Errors, warnings, unreadable/map
+failures and catalog/slice problems exit 1; info alone exits 0. The existing
+parser gate and missing-catalog behavior stay unchanged.
+
+Writer-view authority explicitly names the kit's metadata capability rather
+than implying a daemon operation is available. The kit still edits only its
+supported Python/JS/TS targets, offers no fix command, and does not add Markdown,
+Vue or the daemon's `.bash` suffix merely for fixture parity.

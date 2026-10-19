@@ -41016,10 +41016,10 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Assembly point for the seven-operation public Beacon family; check projects the shared code authority and parameter policy with complete stateless paging and one-snapshot failure containment while unrelated operations retain their registry contracts.,
+#   comment=Assembly point for the seven-operation public Beacon family; check documents the shared findings authority stateless paging and one-snapshot containment with current grammar and repository references while unrelated operations retain their registry contracts.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Build seven operations; check's paged schema consumes the one code table."""
+    """Build seven operations; check documents the current one-table findings API."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
 
@@ -41431,6 +41431,7 @@ def build_beacon_registry() -> OperationRegistry:
                     + "; ".join(f"{code} ({spec['severity']}; {spec['view']}; {spec['authority']})" for code, spec in BEACON_CHECK_CODES.items()) + ". "
                     "Physical blocks are analyzed independently even behind duplicate ids. Same-id compatible stacks and safe aliases consume shared pure-planner verdicts; "
                     "other skips remain choices. Id resemblance (R3/R7/R8) is info only, never proof of attachment or automatic rename. "
+                    "Parse-error messages are stable across checks of unchanged bytes; timestamped sentinel names are retained only in detail.name. "
                     "PAGING / FILTERS: global order is severity rank (error, warning, info), file, line, code, finding_id. Filter by min_severity (default warning), "
                     "codes and finding_ids, then take eligible[offset:offset + max_rows] (defaults 0 and 300, no upper bounds). min_severity: 'info' lists the info rows, "
                     "empty comments (empty_comment) among them. Omitted lists select all; [] selects none. eligible_total is the full filtered count; rows_truncated is "
@@ -41478,7 +41479,7 @@ def build_beacon_registry() -> OperationRegistry:
                 "invalid_parameter_value",
             ),
             describe_suffix=(
-                " Reference: docs/BEACON-CHECK.md (every code with how to fix it, "
+                " Reference: workflowy-nexus-mcp-tools repository docs/BEACON-CHECK.md (every code with how to fix it, "
                 "and what a quiet result does not prove)."
             ),
         )

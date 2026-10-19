@@ -8,7 +8,7 @@ python .claude/skills/code-map/scripts/code_map.py <command> [options]
 
 The script needs only Python and git. It reads the files git sees (tracked files, plus untracked files that are not ignored), keeps no cache, and parses only what a command needs, so it is fast on large repositories. Python symbols use the standard library. JavaScript and TypeScript symbols need the tree-sitter parser; when it is missing, the script prints the one install command. Beacon blocks themselves are read in every supported language without it.
 
-Exit status: `0` success; `1` a problem was found (`check`), a name or label that did not resolve, or a refusal stated below; `2` a usage error.
+Exit status: `0` success (including info-only `check` findings); `1` an error/warning or catalog/slice problem (`check`), a name or label that did not resolve, or a refusal stated below; `2` a usage error.
 
 ## `labels`
 
@@ -79,12 +79,17 @@ guarantee.
 
 ## `check`
 
-Reports, and exits `1` if it finds any:
+Prints shared beacon findings as `relative/path:line: severity code: message`:
 
-- a `kind=ast` block that attaches to nothing (a block above a TypeScript `interface`, `type` or `enum` is one; `kind=ast` in a SQL, shell or YAML file is one too, since those files support spans only);
-- a `kind=span` block whose closing block is missing or whose `id` does not match;
-- two blocks with the same `id` in one file;
-- two blocks on one symbol;
+- structural, field, comment, mapping and attachment findings, with codes such as
+  `missing_id`, `block_not_mapped`, `writer_anchor_ambiguous` and `comment_rejected`;
+- one `duplicate_id` group per repeated nonempty id, not one row per extra copy;
+  two id-less blocks are separate `missing_id` findings, not a duplicate;
+- legal open-only spans (`span_without_close`) and id resemblance
+  (`id_unlike_symbol`) as info, never automatic edits or command failures.
+
+It also keeps the kit's own checks:
+
 - a label in use that the catalog does not list, a catalog row whose label is not in use, or a label listed in two rows;
 - a catalog count that differs from the real count;
 - a catalog row with an empty description;
@@ -93,6 +98,11 @@ Reports, and exits `1` if it finds any:
 - JavaScript or TypeScript files holding blocks while the parser is missing.
 
 Without `code-map/CATALOG.md`, `check` says to run `init` and exits `1`.
+Errors, warnings and the kit-only problems above exit `1`; info alone exits `0`.
+The language set is unchanged: Python, JS/TS, SQL, `.sh` shell and YAML; no
+Markdown, Vue or `.bash` suffix. Writer-view authority names this kit's metadata
+capability; it does not imply a fix command or expand `tag`/`untag` beyond
+Python/JS/TS. All findings are read-only and do not require a check before edits.
 
 ## `init`
 
