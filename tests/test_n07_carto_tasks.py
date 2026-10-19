@@ -1162,6 +1162,96 @@ async def test_folder_cancel_during_walk_start_joins_and_closes_before_release(t
                 await runtime.run_carto_cpu("fixture:walk-cleanup", original, "close", states[0])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "slow", "filter-error", "missing", "cache-error", "result-error", "non-dict", "cancel"])
+async def test_bulk_candidate_decisions_are_data_work_with_original_loop_order(task_core_environment, monkeypatch, mode):
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env, owner, loop_thread = task_core_environment, asyncio.current_task(), threading.get_ident()
+    note = ("BEACON (MD AST)\nid: md@heading\nrole: Old role\nslice_labels: fixture\nkind: ast\n---\n"
+            if mode == "sync" else "body without a beacon " * 100)
+    candidate = {"id": "  " if mode == "missing" else node_uuid("symbol"),
+                 "name": "Renamed role #fixture", "note": note}
+    summary = {"node_updates": 0, "nodes_skipped": 0, "nodes_skipped_in_sync": 0, "errors": []}
+    events, phases, messages = [], [], []
+    original, original_filter = server._prepare_bulk_candidate, server._node_name_tags_match_beacon_block_in_note
+    def data(operation, value):
+        assert threading.get_ident() != loop_thread, "bulk candidate data work ran on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+        assert value is candidate
+        phases.append(operation)
+        return original(operation, value)
+    def filtered(value):
+        assert threading.get_ident() != loop_thread
+        assert events and events[-1] in {"cache", "log"}, "semantic filter ran before the original cache patch"
+        events.append("filter")
+        if mode == "filter-error":
+            raise ValueError("fixture filter unavailable")
+        return original_filter(value)
+    monkeypatch.setattr(server, "_prepare_bulk_candidate", data)
+    monkeypatch.setattr(server, "_node_name_tags_match_beacon_block_in_note", filtered)
+    def loop():
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        assert held_mutation_lock_regions() and current_operation_cache().operation_id == operation_id
+    async def cached(**kwargs):
+        loop()
+        assert kwargs == {"node_id": node_uuid("symbol"), "new_name": candidate["name"]}
+        events.append("cache")
+        if mode == "cache-error":
+            raise ValueError("fixture cache patch unavailable")
+    async def disk(**kwargs):
+        loop()
+        assert kwargs == {"node_id": node_uuid("symbol"), "name": candidate["name"], "note": note}
+        events.append("disk")
+        if mode == "non-dict":
+            return "opaque"
+        return {"success": mode != "result-error", "operation": "update", "error": "fixture disk refused" if mode == "result-error" else None}
+    def log(message):
+        loop()
+        events.append("log")
+        messages.append(message)
+        if message.startswith("HELPER RESULT"):
+            assert summary["node_updates"] == 0, "log/progress counter order changed"
+    def progress():
+        loop()
+        events.append("progress")
+        assert summary["node_updates"] == 1
+    env.client.update_cached_node_name, env.client.update_beacon_from_node = cached, disk
+    control = runtime.CartoJobControl(task=owner)
+    with runtime.carto_job_scope(job_context(env.path, control)):
+        async with cache_operation_boundary(env.client, "n07-bulk-candidate") as snapshot:
+            operation_id = snapshot.operation_id
+            async with mutation_region_locks(client=env.client, operation_label="n07-bulk-candidate",
+                region_factory=lambda proof: (build_region_subtree(node_uuid("file"), cache_by_id=proof.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                result = await server._bulk_apply_per_file_inner_loop(env.client, [candidate], "source.md", summary,
+                                                                    lambda: mode == "cancel", log, progress)
+    if mode == "cancel":
+        assert result == (0, True) and phases == [] and events == []
+    elif mode == "missing":
+        assert result == (0, False) and phases == ["values"] and events == []
+        assert summary["nodes_skipped"] == 1 and summary["errors"] == ["Skipped visible node with missing id under file source.md."]
+    elif mode == "sync":
+        assert result == (0, False) and summary["nodes_skipped_in_sync"] == 1
+        assert phases == ["values", "filter"] and events == ["cache", "filter"]
+    else:
+        assert phases == ["values", "filter"] and events[0] == "cache"
+        assert events.index("cache") < events.index("filter") < events.index("disk")
+        assert any(message.startswith("HELPER RESULT") for message in messages)
+        if mode == "result-error":
+            assert result == (0, False) and summary["nodes_skipped"] == 1 and summary["node_updates"] == 0
+            assert "fixture disk refused" in summary["errors"][0] and "progress" not in events
+        else:
+            assert result == (1, False) and summary["node_updates"] == 1 and events[-1] == "progress"
+        if mode in {"filter-error", "cache-error"}:
+            assert messages[0].startswith("WARNING:")
+    assert control.cpu_failure is None and control.cpu_future is None
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

@@ -12505,11 +12505,28 @@ def _normalize_role_for_in_sync_compare(text: str) -> str:
 
 
 # @beacon[
+#   id=carto-runtime@prepare-bulk-candidate,
+#   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--tags,
+#   kind=ast,
+#   comment=Prepares bulk candidate text and preserves the existing semantic in-sync comparison off-loop on owned data; known filter errors return warning data and no client cache patch progress callback or job state enters this worker.,
+# ]
+def _prepare_bulk_candidate(operation: str, value: Any) -> Any:
+    if operation == "values":
+        return str(value.get("id") or "").strip(), str(value.get("name") or ""), str(value.get("note") or "")
+    if operation == "filter":
+        try:
+            return _node_name_tags_match_beacon_block_in_note(value), None
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+    raise ValueError(f"Unknown bulk candidate data phase: {operation}")
+
+
+# @beacon[
 #   id=bulk-visible-apply@_bulk_apply_per_file_inner_loop,
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Single-source-of-truth implementation of the F12+2/F12+3 bulk-apply per-candidate inner loop. Called from BOTH _run_carto_bulk_visible_apply_job (server.py) and run_bulk_apply_inline (markdown_generate_pipeline.py) to eliminate the duplicate-codepath gotcha that hid the original Bug #2 fix from F12+3 until a follow-up patch was needed.,
+#   comment=One shared F12+2/F12+3 candidate loop under its caller complete grant; joins text preparation and semantic in-sync decisions off-loop even for skipped candidates while cache-name patches disk updates and progress/log callbacks retain their original loop order.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -12529,8 +12546,8 @@ async def _bulk_apply_per_file_inner_loop(
     ``_run_carto_bulk_visible_apply_job`` (server.py, used directly when
     F12+2 is invoked via WebSocket), and a duplicate inside
     ``run_bulk_apply_inline`` (markdown_generate_pipeline.py, used when
-    F12+3 spawns a detached ``markdown_generate`` worker subprocess that
-    runs the 8-phase pipeline inline). The duplicate paths bit Dan on
+    F12+3 now runs that pipeline in its daemon task; the former detached
+    worker entry is retained only as legacy code). The duplicate paths bit Dan on
     May 1, 2026: the Bug #2 in-sync filter optimization (commit
     ``bd90026``) was applied only to the server.py copy, so F12+3 still
     ran at the old slow rate until commit ``e1a8d34`` patched the
@@ -12588,9 +12605,7 @@ async def _bulk_apply_per_file_inner_loop(
         if cancel_check():
             return file_successful_node_updates, True
 
-        node_id = str(candidate.get("id") or "").strip()
-        node_name = str(candidate.get("name") or "")
-        node_note = str(candidate.get("note") or "")
+        node_id, node_name, node_note = await run_carto_cpu("bulk:candidate-values", _prepare_bulk_candidate, "values", candidate)
         if not node_id:
             summary["nodes_skipped"] += 1
             summary["errors"].append(
@@ -12614,14 +12629,12 @@ async def _bulk_apply_per_file_inner_loop(
         # _node_name_tags_match_beacon_block_in_note above for the full
         # reasoning chain and why this is structurally different from
         # the broken cache-vs-DOM filter.
-        try:
-            if _node_name_tags_match_beacon_block_in_note(candidate):
-                summary["nodes_skipped_in_sync"] += 1
-                continue
-        except Exception as e:  # noqa: BLE001
-            # Filter is best-effort; on any failure fall through to the
-            # slow path so correctness is never reduced.
-            log(f"WARNING: in-sync filter raised for {node_id}: {e}; running slow path.")
+        in_sync, filter_error = await run_carto_cpu("bulk:candidate-filter", _prepare_bulk_candidate, "filter", candidate)
+        if in_sync:
+            summary["nodes_skipped_in_sync"] += 1
+            continue
+        if filter_error is not None:
+            log(f"WARNING: in-sync filter raised for {node_id}: {filter_error}; running slow path.")
 
         try:
             node_result = await client.update_beacon_from_node(
