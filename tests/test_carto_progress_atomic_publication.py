@@ -44,7 +44,7 @@ def test_actual_writer_keeps_complete_old_record_until_replace(final_env, monkey
     jobs, _ = final_env
     path, payload = write_job(jobs, progress={"nodes_created": 0}, warnings=[{"message": "old"}])
     from n07_job_harness import joined_file_progress_closure
-    closure, state = (joined_file_progress_closure if name == "_carto_flush_progress" else actual_closure)(path, name)
+    closure, state = joined_file_progress_closure(path, name)
     started, release = threading.Event(), threading.Event()
     original = config.os.replace
 
@@ -77,7 +77,7 @@ def test_failed_atomic_flush_retries_without_losing_or_double_counting(final_env
     jobs, _ = final_env
     path, _ = write_job(jobs, progress={"nodes_created": 0})
     from n07_job_harness import joined_file_progress_closure
-    closure, state = (joined_file_progress_closure if name == "_carto_flush_progress" else actual_closure)(path, name)
+    closure, state = joined_file_progress_closure(path, name)
     original = config.merge_write_carto_job_status
     def fail(path, payload):
         if failure == "exception":
@@ -100,7 +100,7 @@ def test_stale_actual_progress_preserves_status_and_warnings(final_env, monkeypa
     jobs, _ = final_env
     path, payload = write_job(jobs, progress={"nodes_created": 0}, warnings=[{"message": "phase1"}])
     from n07_job_harness import joined_file_progress_closure
-    closure, state = (joined_file_progress_closure if name == "_carto_flush_progress" else actual_closure)(path, name)
+    closure, state = joined_file_progress_closure(path, name)
     original = config.merge_write_carto_job_status
     def late(path, stale):
         # The real status authority receives a stale payload after another

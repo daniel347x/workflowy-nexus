@@ -866,6 +866,302 @@ async def test_folder_group_plan_keeps_loop_migrations_and_strict_file_decisions
     assert control.cpu_future is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_folder_disk_pipeline_rechecks_ignore_and_owns_all_data_phases(task_core_environment, monkeypatch, dry_run):
+    import json
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env = task_core_environment
+    root = env.path / "repository"
+    root.mkdir()
+    for name in ("first", "second", "ignored", "new"):
+        (root / f"{name}.py").write_text(f"def {name}():\n    return 1\n", encoding="utf-8")
+    (root / "nested").mkdir()
+    (root / "nested" / "inner.py").write_text("def inner():\n    return 2\n", encoding="utf-8")
+    (root / "skipdir").mkdir()
+    (root / "skipdir" / "hidden.py").write_text("pass\n", encoding="utf-8")
+    ignore = root / ".nexusignore"
+    ignore.write_text("ignored.py\nskipdir\n", encoding="utf-16")
+    folder_id = node_uuid("folder")
+    nodes = [{"id": folder_id, "name": "📂 repository", "note": f"Root: {root}"}]
+    for name in ("first", "second", "ignored", "missing"):
+        nodes.append({"id": node_uuid(name), "parent_id": folder_id, "name": f"🐍 {name}.py", "note": f"Path: {name}.py"})
+    client = make_boundary_capable(SimpleNamespace(), nodes=nodes)
+    owner, loop_thread = asyncio.current_task(), threading.get_ident()
+    marker = contextvars.ContextVar("n07-folder-disk-marker", default="empty")
+    token = marker.set("loop")
+    helpers, operations, events = [], [], []
+    names = ("_scan_carto_folder_disk", "_plan_carto_folder_creation", "_format_carto_folder_note",
+             "_carto_folder_child_exists", "_carto_creation_values", "_carto_folder_segment_values",
+             "_prepare_carto_source_file", "_write_carto_file_artifact", "_carto_folder_display_path",
+             "_merge_carto_folder_warnings")
+    for helper_name in names:
+        original = getattr(nexus, helper_name)
+        def traced(*args, _name=helper_name, _original=original, **kwargs):
+            assert threading.get_ident() != loop_thread, f"{_name} ran on event loop"
+            assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+            assert MUTATION_LOCK_STATE.get() is None and marker.get() == "empty"
+            helpers.append(_name)
+            if _name == "_scan_carto_folder_disk":
+                operations.append(args[0])
+                if len(args) > 1 and args[1] is not None:
+                    assert not any(value is client or callable(value) for value in vars(args[1]).values())
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(nexus, helper_name, traced)
+    def loop_check():
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        assert held_mutation_lock_regions() and current_operation_cache().operation_id == operation_id
+    async def refresh(**kwargs):
+        loop_check()
+        assert kwargs["cancel_callback"].__self__ is context.job_control and kwargs["cancel_callback"]() is False
+        events.append(("refresh", kwargs["file_node_id"]))
+        # A real disk edit between FILE groups must affect the NEXT group.
+        old_mtime = ignore.stat().st_mtime
+        ignore.write_text("second.py\nignored.py\nskipdir\n", encoding="utf-16")
+        import os
+        os.utime(ignore, (old_mtime + 2, old_mtime + 2))
+        return {"success": True, "warnings": [{"message": "fixture nonfatal warning"}]}
+    async def delete(node_id):
+        loop_check()
+        events.append(("delete", node_id))
+        return True
+    async def create(request, **kwargs):
+        loop_check()
+        events.append(("create", request.name, request.parent_id, request.note))
+        return SimpleNamespace(id=node_uuid("new-" + str(len(events))))
+    client.refresh_file_node_beacons, client.delete_node, client.create_node = refresh, delete, create
+    client._mark_nodes_export_dirty = lambda ids: None
+    control = runtime.CartoJobControl(task=owner)
+    context = job_context(env.path, control)
+    context.job_file.write_text(json.dumps({"id": "folder-fixture", "status": "running", "progress": {}}))
+    bogus = env.path / "bogus-job.json"
+    bogus.write_text("must stay unchanged")
+    monkeypatch.setenv("CARTO_JOB_FILE", str(bogus))
+    try:
+        with runtime.carto_job_scope(context):
+            async with cache_operation_boundary(client, "n07-folder-disk") as snapshot:
+                operation_id = snapshot.operation_id
+                async with mutation_region_locks(client=client, operation_label="n07-folder-disk",
+                    region_factory=lambda proof: (build_region_subtree(folder_id, cache_by_id=proof.nodes_by_id),),
+                    hold_mode="long_lived", expected_duration_seconds=None):
+                    result = await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, folder_id, dry_run=dry_run)
+                    assert held_mutation_lock_regions() and control.cpu_future is None
+    finally:
+        marker.reset(token)
+    assert result["refreshed_file_nodes"] == 1 and result["ignored_existing_files"] == 2
+    assert result["warnings"] == [{"message": "fixture nonfatal warning"}]
+    assert result["nexusignore_sources"] == [str(ignore)]
+    assert context.relpath_memo == {node_uuid(name): name + ".py" for name in ("first", "second", "ignored")}
+    assert bogus.read_text() == "must stay unchanged"
+    assert "_scan_carto_folder_disk" in helpers and "_carto_folder_display_path" in helpers
+    if dry_run:
+        assert events == [("refresh", node_uuid("first"))]
+        assert result["disk_scan_performed"] is False and result["new_files_created"] == 0 and result["files_deleted"] == 0
+        assert set(operations) == {"initialize", "existing", "summary"}
+    else:
+        assert events[:2] == [("refresh", node_uuid("first")), ("delete", node_uuid("missing"))]
+        creates = [event for event in events if event[0] == "create"]
+        assert [event[1] for event in creates] == ["📂 nested", "🐍 inner.py", "ƒ inner()", "🐍 new.py", "ƒ new()"]
+        assert result["new_files_created"] == 2 and result["new_folders_created"] == 1 and result["files_deleted"] == 1
+        assert result["disk_scan_performed"] and result["disk_files_considered"] == 3 and result["ignored_disk_files"] == 2
+        assert set(helpers) == set(names)
+        assert {"start", "next", "row", "close"} <= set(operations)
+        persisted = json.loads(context.job_file.read_text())
+        assert persisted["result_summary"]["files_refreshed"] == 1 and persisted["result_summary"]["new_folders_created"] == 1
+        # H's disk-create progress counter covers FILE subtrees, while the
+        # intermediate-folder count remains its own original summary field.
+        assert persisted["progress"]["nodes_created"] == 4
+    assert control.cpu_failure is None and control.cpu_future is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_folder_restart_observes_only_the_next_complete_group_with_real_counters(task_core_environment, monkeypatch, abandon):
+    import json
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env = task_core_environment
+    root = env.path / "restart-fixture"
+    root.mkdir()
+    nodes = [{"id": node_uuid("folder"), "name": "📂 restart", "note": f"Root: {root}"}]
+    for name in ("first", "second"):
+        (root / (name + ".py")).write_text("pass\n", encoding="utf-8")
+        nodes.append({"id": node_uuid(name), "name": name + ".py", "note": "Path: " + name + ".py", "parent_id": node_uuid("folder")})
+    client = make_boundary_capable(SimpleNamespace(), nodes=nodes)
+    context = job_context(env.path, runtime.CartoJobControl(task=asyncio.current_task()))
+    context.job_file.write_text(json.dumps({"id": "restart-fixture", "status": "running", "progress": {}}))
+    refreshed = []
+    async def refresh(**kwargs):
+        assert held_mutation_lock_regions()
+        refreshed.append(kwargs["file_node_id"])
+        if len(refreshed) == 1:
+            context.job_control.restart_state["restart_id"] = "fixture-restart"
+            assert context.job_control.user_cancel_requested() is False
+            if abandon:
+                context.job_control.restart_state["restart_id"] = None
+        return {"success": True}
+    client.refresh_file_node_beacons = refresh
+    client._mark_nodes_export_dirty = lambda ids: None
+    with runtime.carto_job_scope(context):
+        async with cache_operation_boundary(client, "n07-folder-restart"):
+            async with mutation_region_locks(client=client, operation_label="n07-folder-restart",
+                region_factory=lambda proof: (build_region_subtree(node_uuid("folder"), cache_by_id=proof.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                if abandon:
+                    result = await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, node_uuid("folder"))
+                    assert result["refreshed_file_nodes"] == 2 and len(refreshed) == 2
+                    assert context.job_control.restart_state["observed"] is False
+                else:
+                    with pytest.raises(asyncio.CancelledError, match="restart boundary"):
+                        await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, node_uuid("folder"))
+                    assert refreshed == [node_uuid("first")] and context.job_control.restart_state["observed"]
+                    persisted = json.loads(context.job_file.read_text())
+                    assert persisted["status"] == "cancelling" and persisted["result_summary"]["files_refreshed"] == 1
+                assert held_mutation_lock_regions() and context.job_control.cpu_future is None
+    assert context.job_control.user_requested is False and not list(env.path.glob("*.cancel*"))
+
+
+@pytest.mark.asyncio
+async def test_folder_disk_source_rediscovery_and_unconsumed_cancel_row(scrubbed_runtime):
+    import os
+    from workflowy_mcp.client import api_client_nexus as nexus
+    root = scrubbed_runtime / "discovery"
+    root.mkdir()
+    blocked = root / "blocked.py"
+    blocked.write_text("pass\n", encoding="utf-8")
+    (root / "nested").mkdir()
+    hidden = root / "nested" / "hidden.py"
+    hidden.write_text("pass\n", encoding="utf-8")
+    state = await runtime.run_carto_cpu("fixture:disk-init", nexus._scan_carto_folder_disk, "initialize",
+                                        root_path=str(root), repo_root_abs=None)
+    ignore = root / ".nexusignore"
+    ignore.write_text("blocked.py\n", encoding="utf-16")
+    for _ in range(24):
+        assert await runtime.run_carto_cpu("fixture:disk-recheck", nexus._scan_carto_folder_disk,
+                                           "existing", state, source_path=str(blocked)) == (False, "")
+    ignored, reason = await runtime.run_carto_cpu("fixture:disk-recheck", nexus._scan_carto_folder_disk,
+                                                 "existing", state, source_path=str(blocked))
+    assert ignored and reason == "segment:blocked.py base=folder_root rel=blocked.py"
+    previous_mtime = ignore.stat().st_mtime
+    ignore.write_text("/nested/*.py\n", encoding="utf-16")
+    os.utime(ignore, (previous_mtime + 2, previous_mtime + 2))
+    ignored, reason = await runtime.run_carto_cpu("fixture:disk-recheck", nexus._scan_carto_folder_disk,
+                                                 "existing", state, source_path=str(hidden))
+    assert ignored and reason == "path:/nested/*.py base=folder_root rel=nested/hidden.py"
+    await runtime.run_carto_cpu("fixture:disk-start", nexus._scan_carto_folder_disk, "start", state)
+    loop_thread = threading.get_ident()
+    class CloseSpy:
+        def __init__(self, iterator):
+            self.iterator, self.closed = iterator, False
+        def close(self):
+            assert threading.get_ident() != loop_thread, "folder walk closed on loop"
+            self.closed = True
+            self.iterator.close()
+    close_spy = None
+    try:
+        assert await runtime.run_carto_cpu("fixture:disk-next", nexus._scan_carto_folder_disk, "next", state)
+        # The real loop may now observe the legacy cancel callback: the fetched
+        # row must not have entered the disk index before that observation.
+        assert state.disk_files == {} and state.walk_row is not None
+        close_spy = CloseSpy(state.walk)
+        state.walk = close_spy
+    finally:
+        await runtime.run_carto_cpu("fixture:disk-close", nexus._scan_carto_folder_disk, "close", state)
+    try:
+        assert close_spy is not None and close_spy.closed, "folder discarded its unclosed walk"
+    finally:
+        if close_spy is not None and not close_spy.closed:
+            await runtime.run_carto_cpu("fixture:disk-cleanup", close_spy.close)
+    summary = await runtime.run_carto_cpu("fixture:disk-summary", nexus._scan_carto_folder_disk,
+                                        "summary", state, performed=True)
+    assert summary["disk_scan_performed"] and summary["disk_files"] == {}
+    assert state.walk is None and state.walk_row is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child,expected", [
+    ({"name": "ordinary", "note": "Path: new.py"}, True),
+    ({"name": "ordinary", "no": "Path: new.py\nLINE COUNT: 1"}, True),
+    ({"name": "User notes on new.py", "note": "not mapped"}, True),
+    ({"name": "📂 new.py", "note": "Path: new.py"}, False),
+    ({"name": "ordinary", "note": "prose\nPath: new.py"}, False),
+    ({"name": "ordinary", "note": "Path: other.py"}, False),
+])
+async def test_folder_duplicate_child_guard_keeps_exact_header_name_and_folder_rules(scrubbed_runtime, child, expected):
+    from workflowy_mcp.client import api_client_nexus as nexus
+    context = job_context(scrubbed_runtime, runtime.CartoJobControl(task=asyncio.current_task()))
+    with runtime.carto_job_scope(context):
+        actual = await runtime.run_carto_cpu("fixture:duplicate-child", nexus._carto_folder_child_exists,
+                                              [child], str(scrubbed_runtime / "new.py"))
+    assert actual is expected
+    assert context.job_control.cpu_future is None and context.job_control.cpu_failure is None
+
+
+@pytest.mark.asyncio
+async def test_folder_cancel_during_walk_start_joins_and_closes_before_release(task_core_environment, monkeypatch):
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env = task_core_environment
+    root = env.path / "cancel-start"
+    root.mkdir()
+    client = make_boundary_capable(SimpleNamespace(), nodes=[{
+        "id": node_uuid("folder"), "name": "📂 fixture", "note": f"Root: {root}",
+    }])
+    original = nexus._scan_carto_folder_disk
+    entered, release = threading.Event(), threading.Event()
+    states, controls = [], []
+    def disk(operation, state=None, **values):
+        result = original(operation, state, **values)
+        if operation == "start":
+            states.append(state)
+            entered.set()
+            assert release.wait(10), "test did not release folder start future"
+        return result
+    monkeypatch.setattr(nexus, "_scan_carto_folder_disk", disk)
+    async def run():
+        control = runtime.CartoJobControl(task=asyncio.current_task())
+        controls.append(control)
+        with runtime.carto_job_scope(job_context(env.path, control)):
+            async with cache_operation_boundary(client, "n07-cancel-walk-start"):
+                async with mutation_region_locks(client=client, operation_label="n07-cancel-walk-start",
+                    region_factory=lambda proof: (build_region_subtree(node_uuid("folder"), cache_by_id=proof.nodes_by_id),),
+                    hold_mode="long_lived", expected_duration_seconds=None):
+                    with pytest.raises(asyncio.CancelledError):
+                        await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, node_uuid("folder"))
+                    assert held_mutation_lock_regions() and control.cpu_future is None
+                    assert states[0].walk is None, "walk-start cancellation released a live owned iterator"
+                    assert control.user_observed
+    task = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 10), "folder start never became outstanding"
+        controls[0].request_user_cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "user request detached the outstanding disk future"
+    finally:
+        release.set()
+        try:
+            await task
+        finally:
+            if states and states[0].walk is not None:
+                await runtime.run_carto_cpu("fixture:walk-cleanup", original, "close", states[0])
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

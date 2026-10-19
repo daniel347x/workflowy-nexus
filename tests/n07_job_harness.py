@@ -76,11 +76,11 @@ def job_context(path, control):
 
 
 def joined_file_progress_closure(path, name):
-    """LE1PTI: extract the real now-async FILE closure, never a test reimplementation.
+    """LE1PTI: extract the real now-async progress closure, never a reimplementation.
 
     The three old progress tests keep their assertions and synchronous test
     coordination. Only the moved execution lever joins the actual disk future.
-    The retained folder closure continues through their unchanged extractor.
+    FILE and folder counters keep their original fixture-local state shapes.
     """
     import ast
     from pathlib import Path
@@ -88,7 +88,10 @@ def joined_file_progress_closure(path, name):
     from workflowy_mcp.carto_job_runtime import current_carto_job_context, run_carto_cpu
     tree = ast.parse(Path(nexus.__file__).read_text())
     definition = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
-    setup = ast.parse('_carto_ops = 0\n_carto_pending = {"nodes_created": 0, "nodes_updated": 0, "nodes_moved": 0, "nodes_deleted": 0}\n_carto_retry_counts = {}\n').body
+    prefix = ('_carto_ops = 0\n_carto_pending = {"nodes_created": 0, "nodes_updated": 0, "nodes_moved": 0, "nodes_deleted": 0}\n_carto_retry_counts = {}\n'
+              if name == "_carto_flush_progress" else
+              '_carto_pending_nodes_created = 0\n_carto_bump_counter = 0\n_carto_retry_created = None\nfolder_context = None\n')
+    setup = ast.parse(prefix).body
     tail = ast.parse(f'return {name}, locals()').body
     factory = ast.FunctionDef(name="factory", args=ast.arguments(
         posonlyargs=[], args=[ast.arg(arg="carto_job_file")], kwonlyargs=[], kw_defaults=[], defaults=[],
