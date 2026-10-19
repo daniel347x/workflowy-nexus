@@ -7,6 +7,7 @@ import logging
 import logging.handlers
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -257,11 +258,14 @@ def _select_carto_status(disk_status: str, incoming_status: str) -> str:
 # ]
 
 
+_CARTO_JOB_STATUS_WRITE_LOCK = threading.RLock()
+
+
 # @beacon[
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Sentinel-sealed guarded merge-write for CARTO job JSON status. Applies the exact terminal/cancelling precedence table, forces non-terminal writes to cancelling while the job-scoped sentinel exists, and performs one bounded post-replace corrective write. Shared by server and workers; best-effort and never raises.,
+#   comment=Sentinel-sealed guarded CARTO status merge-write serializes the entire read merge replace and corrective cleanup in-process; exact terminal cancelling warning and sentinel rules remain best-effort and the scanner overlay remains the guarantee across processes.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
     """Best-effort atomic CARTO status merge with sentinel sealing.
@@ -270,112 +274,114 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
     completed/non-terminal writes; completed beats non-terminal writes; and
     cancelling beats every non-terminal write.  Before any non-terminal write
     the job-scoped cancellation sentinel forces ``cancelling``; one bounded
-    post-replace recheck narrows the remaining race.  The scanner overlay is
-    still the correctness guarantee.  Returns False instead of raising.
+    post-replace recheck narrows the remaining race. Writes are serialized
+    in-process; the scanner overlay is still the guarantee across processes.
+    Returns False instead of raising.
     """
-    job_path = Path(job_file)
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
+        job_path = Path(job_file)
 
-    # Re-read current on-disk state (best-effort; absent/corrupt => no sticky).
-    on_disk: dict[str, Any] | None = None
-    try:
-        with job_path.open("r", encoding="utf-8") as jf:
-            loaded = json.load(jf)
-        if isinstance(loaded, dict):
-            on_disk = loaded
-    except Exception:
-        on_disk = None
-
-    # Seal non-terminal writes against the durable cancellation authority before
-    # applying persisted-status precedence.  Status is presentation only; the
-    # scanner overlay remains the correctness guarantee if another writer wins.
-    incoming_status = str(payload.get("status") or "").strip().lower()
-    if not is_carto_job_terminal(incoming_status) and _carto_cancel_sentinel_exists(
-        job_path, payload, on_disk
-    ):
-        payload = dict(payload)
-        payload["status"] = "cancelling"
-        incoming_status = "cancelling"
-
-    if on_disk is not None:
-        disk_status = str(on_disk.get("status") or "").strip().lower()
-        selected_status = _select_carto_status(disk_status, incoming_status)
-        if selected_status != incoming_status:
-            payload = dict(payload)
-            payload["status"] = on_disk.get("status")
-            incoming_status = selected_status
-
-        # WARNING ACCUMULATION (Dan, 2026): NEVER let a later write DROP
-        # warnings that already exist on disk. A caller that does not know
-        # about warnings (its payload has no 'warnings' key, or an empty one)
-        # must not erase the persisted list -- otherwise a fresh single warning
-        # from one phase could be overwritten by a warning-blind finalize from
-        # another. We MERGE the on-disk warnings with the incoming ones,
-        # de-duplicating structurally-identical entries and capping the total
-        # so a pathological run cannot bloat the JSON. This is what makes
-        # multiple warnings CONCATENATE (persist) rather than overwrite.
-        disk_warnings = on_disk.get("warnings")
-        if isinstance(disk_warnings, list) and disk_warnings:
-            incoming_warnings = payload.get("warnings")
-            if not isinstance(incoming_warnings, list):
-                incoming_warnings = []
-            merged: list[Any] = []
-            seen_keys: set[str] = set()
-            for w in list(disk_warnings) + list(incoming_warnings):
-                try:
-                    key = json.dumps(w, sort_keys=True, default=str)
-                except Exception:
-                    key = str(w)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                merged.append(w)
-                if len(merged) >= 200:
-                    break
-            payload = dict(payload)
-            payload["warnings"] = merged
-            payload["warning_count"] = len(merged)
-
-    # Atomic write: temp file in the same dir + os.replace so readers never
-    # observe a partially-written file.
-    try:
-        job_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.tmp")
-        with tmp_path.open("w", encoding="utf-8") as jf:
-            json.dump(payload, jf, indent=2)
-        os.replace(tmp_path, job_path)
-
-        # One bounded corrective pass narrows the race where the sentinel is
-        # created after the precheck but before our replace.  A true terminal
-        # write is never rewritten; terminal precedence remains authoritative.
-        written_status = str(payload.get("status") or "").strip().lower()
-        if not is_carto_job_terminal(written_status) and _carto_cancel_sentinel_exists(
-            job_path, payload, payload
-        ):
-            try:
-                with job_path.open("r", encoding="utf-8") as jf:
-                    latest = json.load(jf)
-            except Exception:
-                latest = dict(payload)
-            latest_status = str(latest.get("status") or "").strip().lower()
-            if not is_carto_job_terminal(latest_status):
-                corrected = dict(latest)
-                corrected["status"] = "cancelling"
-                corrective_tmp = job_path.with_name(
-                    f"{job_path.name}.{os.getpid()}.cancel-corrective.tmp"
-                )
-                with corrective_tmp.open("w", encoding="utf-8") as jf:
-                    json.dump(corrected, jf, indent=2)
-                os.replace(corrective_tmp, job_path)
-        return True
-    except Exception:
+        # Re-read current on-disk state (best-effort; absent/corrupt => no sticky).
+        on_disk: dict[str, Any] | None = None
         try:
-            if "tmp_path" in locals() and tmp_path.exists():
-                tmp_path.unlink()
-            if "corrective_tmp" in locals() and corrective_tmp.exists():
-                corrective_tmp.unlink()
+            with job_path.open("r", encoding="utf-8") as jf:
+                loaded = json.load(jf)
+            if isinstance(loaded, dict):
+                on_disk = loaded
         except Exception:
-            pass
-        return False
+            on_disk = None
+
+        # Seal non-terminal writes against the durable cancellation authority before
+        # applying persisted-status precedence.  Status is presentation only; the
+        # scanner overlay remains the correctness guarantee if another writer wins.
+        incoming_status = str(payload.get("status") or "").strip().lower()
+        if not is_carto_job_terminal(incoming_status) and _carto_cancel_sentinel_exists(
+            job_path, payload, on_disk
+        ):
+            payload = dict(payload)
+            payload["status"] = "cancelling"
+            incoming_status = "cancelling"
+
+        if on_disk is not None:
+            disk_status = str(on_disk.get("status") or "").strip().lower()
+            selected_status = _select_carto_status(disk_status, incoming_status)
+            if selected_status != incoming_status:
+                payload = dict(payload)
+                payload["status"] = on_disk.get("status")
+                incoming_status = selected_status
+
+            # WARNING ACCUMULATION (Dan, 2026): NEVER let a later write DROP
+            # warnings that already exist on disk. A caller that does not know
+            # about warnings (its payload has no 'warnings' key, or an empty one)
+            # must not erase the persisted list -- otherwise a fresh single warning
+            # from one phase could be overwritten by a warning-blind finalize from
+            # another. We MERGE the on-disk warnings with the incoming ones,
+            # de-duplicating structurally-identical entries and capping the total
+            # so a pathological run cannot bloat the JSON. This is what makes
+            # multiple warnings CONCATENATE (persist) rather than overwrite.
+            disk_warnings = on_disk.get("warnings")
+            if isinstance(disk_warnings, list) and disk_warnings:
+                incoming_warnings = payload.get("warnings")
+                if not isinstance(incoming_warnings, list):
+                    incoming_warnings = []
+                merged: list[Any] = []
+                seen_keys: set[str] = set()
+                for w in list(disk_warnings) + list(incoming_warnings):
+                    try:
+                        key = json.dumps(w, sort_keys=True, default=str)
+                    except Exception:
+                        key = str(w)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    merged.append(w)
+                    if len(merged) >= 200:
+                        break
+                payload = dict(payload)
+                payload["warnings"] = merged
+                payload["warning_count"] = len(merged)
+
+        # Atomic write: temp file in the same dir + os.replace so readers never
+        # observe a partially-written file.
+        try:
+            job_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.tmp")
+            with tmp_path.open("w", encoding="utf-8") as jf:
+                json.dump(payload, jf, indent=2)
+            os.replace(tmp_path, job_path)
+
+            # One bounded corrective pass narrows the race where the sentinel is
+            # created after the precheck but before our replace.  A true terminal
+            # write is never rewritten; terminal precedence remains authoritative.
+            written_status = str(payload.get("status") or "").strip().lower()
+            if not is_carto_job_terminal(written_status) and _carto_cancel_sentinel_exists(
+                job_path, payload, payload
+            ):
+                try:
+                    with job_path.open("r", encoding="utf-8") as jf:
+                        latest = json.load(jf)
+                except Exception:
+                    latest = dict(payload)
+                latest_status = str(latest.get("status") or "").strip().lower()
+                if not is_carto_job_terminal(latest_status):
+                    corrected = dict(latest)
+                    corrected["status"] = "cancelling"
+                    corrective_tmp = job_path.with_name(
+                        f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.cancel-corrective.tmp"
+                    )
+                    with corrective_tmp.open("w", encoding="utf-8") as jf:
+                        json.dump(corrected, jf, indent=2)
+                    os.replace(corrective_tmp, job_path)
+            return True
+        except Exception:
+            try:
+                if "tmp_path" in locals() and tmp_path.exists():
+                    tmp_path.unlink()
+                if "corrective_tmp" in locals() and corrective_tmp.exists():
+                    corrective_tmp.unlink()
+            except Exception:
+                pass
+            return False
 
 
 def get_windsurf_exe_candidates() -> list[str]:

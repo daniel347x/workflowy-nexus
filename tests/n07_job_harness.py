@@ -1,7 +1,8 @@
-"""N07 test-only isolation and deterministic gates; no production endpoint.
+"""N07 isolated phase fixtures and real-client, HTTP-only job witnesses.
 
-The runtime foundation does not construct a client. Later integration fixtures
-extend this module with the real-client fake transport and scheduler probes.
+No fixture can connect to production. The integrated fixture constructs exactly
+one client/governor/publisher and replaces only its HTTP transport, retaining
+the production CRUD, cache bridge, parser, reconcile and token finalizers.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import threading
 from urllib.parse import urlsplit
 
 import pytest
+import pytest_asyncio
 
 
 TEST_WAIT_SECONDS = 10.0
@@ -121,6 +123,300 @@ def job_region_geometry():
                         ("other-file", "Path: other.md")):
         rows[node_uuid(label)]["note"] = note
     return rows
+
+
+@pytest_asyncio.fixture
+async def real_job_environment(scrubbed_runtime, monkeypatch):
+    """One real daemon client with a RegionHTTPProbe, never a sleeping job body.
+
+    The local lifecycle object is not a server. Freshness transport and terminal
+    healing have separate witnesses; this fixture uses one real warm lineage
+    and borrows it for PRE/B0, suppressing only final-refresh delivery. All job
+    writes use the real governor with an explicit 1 ms TEST pacing setting.
+    """
+    import json
+    from types import MappingProxyType, SimpleNamespace
+    import httpx
+    from pydantic import SecretStr
+    from coherence_harness import NOW
+    from n05_region_harness import RegionHTTPProbe, node_uuid
+    from test_coherence_s03_closure_repairs import _seed_lineage
+    from workflowy_mcp import carto_job_governance as gov, daemon_lifecycle as lifecycle, mutation_locks as locks, server
+    from workflowy_mcp.client import api_client_core as core, api_client_etch as etch, api_client_nexus as nexus
+    from workflowy_mcp.carto_job_runtime import current_carto_job_context
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.models import APIConfiguration
+    from workflowy_mcp.models.config import WriteGovernorConfiguration
+    from workflowy_mcp.mutation_lease_governance import ReservedMutationParent
+
+    root = scrubbed_runtime
+    repo, jobs, snapshots, artifacts = (root / name for name in ("repo", "jobs", "snapshots", "artifacts"))
+    for path in (repo, jobs, snapshots, artifacts):
+        path.mkdir()
+    monkeypatch.setattr(gov, "get_cartographer_jobs_dir", lambda: jobs)
+    monkeypatch.setattr(core, "get_runtime_subdir", lambda *parts: snapshots if parts == ("nodes_export_cache",) else root.joinpath(*parts))
+    monkeypatch.setattr(nexus, "get_cartographer_file_refresh_dir", lambda: artifacts)
+    for module in (etch,):
+        monkeypatch.setattr(module, "get_runtime_subdir", lambda *parts: root.joinpath(*parts))
+    ids = {key: node_uuid("n07-http-" + key) for key in (
+        "vault", "folder", "file", "symbol", "obsolete", "markdown", "heading",
+        "persistent", "temporary", "missing", "outside", "outside-file", "other-file", "other-symbol", "broken",
+    )}
+    source = repo / "source.py"
+    source.write_text("def existing():\n    return 2\n\ndef added():\n    return 3\n", encoding="utf-8")
+    (repo / "other.py").write_text("def other():\n    return 9\n", encoding="utf-8")
+    (repo / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    markdown = repo / "doc.md"
+    markdown.write_text("# Heading\n\nold body\n", encoding="utf-8")
+    outside_file = root / "peer.py"
+    outside_file.write_text("def peer():\n    return 1\n", encoding="utf-8")
+    nodes = [
+        {"id": ids["vault"], "name": "Account", "parent_id": None},
+        {"id": ids["folder"], "name": "📂 repo", "note": f"Root: {repo}", "parent_id": ids["vault"]},
+        {"id": ids["file"], "name": "🐍 source.py", "note": "Path: source.py", "parent_id": ids["folder"]},
+        {"id": ids["symbol"], "name": "ƒ existing() #n07", "note": "AST_QUALNAME: existing", "parent_id": ids["file"]},
+        {"id": ids["obsolete"], "name": "ƒ obsolete()", "note": "AST_QUALNAME: obsolete", "parent_id": ids["file"]},
+        {"id": ids["other-file"], "name": "🐍 other.py", "note": "Path: other.py", "parent_id": ids["folder"]},
+        {"id": ids["other-symbol"], "name": "ƒ other() #n07", "note": "AST_QUALNAME: other", "parent_id": ids["other-file"]},
+        {"id": ids["broken"], "name": "🐍 broken.py", "note": "Path: broken.py", "parent_id": ids["folder"]},
+        {"id": ids["markdown"], "name": "📄 doc.md", "note": "Path: doc.md", "parent_id": ids["folder"]},
+        {"id": ids["heading"], "name": "Heading", "note": "MD_PATH: Heading\n\nbody from Workflowy", "parent_id": ids["markdown"]},
+        {"id": ids["persistent"], "name": "Capture", "note": "# Captured\n\nbody", "parent_id": ids["folder"]},
+        {"id": ids["temporary"], "name": "Split", "note": "MD_PATH: Split\n\n# Split heading\n\nbody", "parent_id": ids["markdown"]},
+        {"id": ids["missing"], "name": "🐍 missing.py", "note": "Path: missing.py", "parent_id": ids["folder"]},
+        {"id": ids["outside"], "name": "Outside", "note": "original", "parent_id": ids["vault"]},
+        {"id": ids["outside-file"], "name": "🐍 peer.py", "note": f"Path: {outside_file}", "parent_id": ids["vault"]},
+    ]
+    # Deliberately create a genuinely new FILE during folder discovery.
+    (repo / "new.py").write_text("def discovered():\n    return 1\n", encoding="utf-8")
+    assert_endpoint(SUITE_ENDPOINT)
+    client = nexus.WorkFlowyClientNexus(APIConfiguration(api_key=SecretStr("n07-fixture-only"), base_url=SUITE_ENDPOINT),
+        write_governor_config=WriteGovernorConfiguration(interval_seconds=0.001))
+    paths = _seed_lineage(client, snapshots, nodes)
+    await client._adopt_coherence_head()
+    publisher, governor = client._cache_view_publisher, client._write_governor
+    monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
+    for name in ("_carto_inprocess_tasks", "_carto_job_controls", "_carto_operation_jobs", "_carto_final_obligations", "_carto_job_states", "_inprocess_restart_stops"):
+        monkeypatch.setattr(server, name, {})
+    monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
+    for name in ("_carto_active_cache_jobs", "_carto_pending_terminal_cache_jobs"):
+        monkeypatch.setattr(server, name, set())
+    monkeypatch.setattr(server, "_carto_jobs_quiescent_event", asyncio.Event())
+    monkeypatch.setattr(server, "_ensure_carto_final_delivery", lambda: None)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller.start()
+    monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: controller)
+    events, tasks, controls = [], {}, {}
+    loop_thread = threading.get_ident()
+
+    def trace(kind, target=None):
+        assert threading.get_ident() == loop_thread, "graph effect left the loop"
+        context, snapshot = current_carto_job_context(), current_operation_cache(required=False)
+        held = tuple(locks.held_mutation_lock_regions())
+        if context is not None:
+            assert client._cache_view_publisher is publisher and client._write_governor is governor
+            if snapshot is not None:
+                assert snapshot.owner is publisher
+        event = {"kind": kind, "target": target, "job": context.job_control.presentation.get("id") if context else None,
+                 "operation": snapshot.operation_id if snapshot else None, "held": held,
+                 "task": asyncio.current_task(), "owner": context.job_control.task if context else None}
+        events.append(event)
+        return event
+
+    probe = RegionHTTPProbe(nodes, held_regions=locks.held_mutation_lock_regions, reserved_parents=ReservedMutationParent)
+    env = SimpleNamespace(path=root, repo=repo, jobs=jobs, paths=paths, client=client, probe=probe, ids=ids,
+                          server=server, controller=controller, events=events, tasks=tasks, controls=controls,
+                          trace=trace, send_gate=None, patch_gate=None, loop_thread=loop_thread)
+
+    from contextlib import asynccontextmanager
+    original_door = server.mutation_region_locks
+    @asynccontextmanager
+    async def observed_door(*args, **kwargs):
+        async with original_door(*args, **kwargs) as grant:
+            trace("grant-enter")
+            try:
+                yield grant
+            finally:
+                trace("grant-before-release")
+    monkeypatch.setattr(server, "mutation_region_locks", observed_door)
+    original_publish = publisher.publish_with_commit
+    def published(*args, **kwargs):
+        trace("publication-before")
+        value = original_publish(*args, **kwargs)
+        trace("publication-after")
+        return value
+    monkeypatch.setattr(publisher, "publish_with_commit", published)
+
+    async def transport(request):
+        assert_endpoint(str(request.url).split("/api/v1", 1)[0] + "/api/v1")
+        if request.method != "GET":
+            trace("send", request.url.path)
+            if env.send_gate is not None:
+                await env.send_gate(request)
+        result = await probe.request(request)
+        if request.method != "GET":
+            trace("response", request.url.path)
+        return result
+    client._client = httpx.AsyncClient(base_url=SUITE_ENDPOINT, transport=httpx.MockTransport(transport))
+    for name in ("_apply_create_to_nodes_export_cache", "_apply_update_to_nodes_export_cache", "_apply_delete_to_nodes_export_cache", "_apply_move_to_nodes_export_cache"):
+        original = getattr(client, name)
+        def patched(*args, _name=name, _original=original, **kwargs):
+            target = getattr(args[0], "id", args[0])
+            trace("cache-before", target)
+            value = _original(*args, **kwargs)
+            trace("cache-after", target)
+            if env.patch_gate is not None:
+                env.patch_gate(_name, target)
+            return value
+        monkeypatch.setattr(client, name, patched)
+    original_dirty = client._mark_nodes_export_dirty
+    def dirty(*args, **kwargs):
+        trace("dirty-patch")
+        return original_dirty(*args, **kwargs)
+    monkeypatch.setattr(client, "_mark_nodes_export_dirty", dirty)
+    async def selection(**kwargs):
+        trace("freshness")
+        return await server._carto_select_live_basis(client, "performed")
+    monkeypatch.setattr(server, "_carto_select_snapshot", selection)
+    async def noop(*args, **kwargs):
+        pass
+    monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", noop)
+    monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", noop)
+    schedule = server._schedule_carto_job
+    async def scheduled(spec):
+        result = await schedule(spec)
+        if result.get("success"):
+            tasks[spec.job_id], controls[spec.job_id] = server._carto_inprocess_tasks[spec.job_id], server._carto_job_controls[spec.job_id]
+            trace("ack", spec.job_id)
+        return result
+    monkeypatch.setattr(server, "_schedule_carto_job", scheduled)
+    for name in ("finalize_claim_async", "finalize_cancelled_job_claim_async"):
+        original = getattr(server, name)
+        async def finalized(*args, _original=original, **kwargs):
+            trace("finalizer-enter")
+            result = await _original(*args, **kwargs)
+            trace("finalizer-exit")
+            return result
+        monkeypatch.setattr(server, name, finalized)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("real N07 job reached a second client or legacy worker route")
+    monkeypatch.setattr(gov, "_spawn_governed_worker", forbidden)
+    monkeypatch.setattr(server, "_spawn_governed_worker", forbidden)
+    monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
+    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    monkeypatch.setattr(nexus.WorkFlowyClientNexus, "__init__", forbidden)
+    monkeypatch.setattr(core.WorkFlowyClientCore, "__init__", forbidden)
+    monkeypatch.setattr(client, "set_operation_cancel_callback", forbidden)
+    env.initial_nodes = nodes
+    try:
+        yield env
+    finally:
+        # Tests release deterministic gates in their own finally. Never raw
+        # cancel a job, and never let fixture teardown hide a runner exception.
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks.values()), TEST_WAIT_SECONDS)
+        await client._client.aclose()
+
+
+async def launch_real_job(env, family):
+    """Invoke actual public fronts (no fake body/selector/claim/lock factory)."""
+    import json
+    from types import SimpleNamespace
+    server, ids = env.server, env.ids
+    replies = []
+    async def send(text):
+        replies.append(json.loads(text))
+    websocket = SimpleNamespace(send=send)
+    if family in {"file", "ast"}:
+        key = "symbol" if family == "ast" else "file"
+        await server._handle_refresh_file_node({"node_id": ids[key], "force": True}, websocket)
+    elif family == "folder":
+        await server._handle_refresh_folder_node({"node_id": ids["folder"], "force": True}, websocket)
+    elif family in {"persistent_new", "temp_override"}:
+        await server._handle_materialize_markdown_file({"node_id": ids["persistent" if family == "persistent_new" else "temporary"],
+            "default_markdown_folder": str(env.repo)}, websocket)
+    elif family == "markdown":
+        await server._handle_generate_markdown_file({"node_id": ids["markdown"]}, websocket)
+    elif family == "bulk-markdown":
+        await server._handle_bulk_generate_markdown({"node_id": ids["markdown"], "walk_mode": "all"}, websocket)
+        assert replies[0]["launched"] == 1 and not replies[0]["errors"], replies
+        return {"success": True, **replies[0]["results"][0]}
+    elif family == "bulk-materialize":
+        await server._handle_bulk_materialize_markdown({"node_id": ids["persistent"], "walk_mode": "all",
+            "default_markdown_folder": str(env.repo)}, websocket)
+        assert replies[0]["launched"] == 1, replies
+        return replies[0]["results"][0]
+    elif family == "public-bulk":
+        await server._handle_bulk_apply_visible_nodes({"root_uuid": ids["file"], "root_mode": "file"}, websocket)
+    elif family in {"map", "legacy"}:
+        from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(env.client, "n07:mcp-refresh-front"):
+            if family == "map":
+                return await server._beacon_map_refresh_impl(node_handle=ids["file"], mode="file", force=True)
+            return await server.cartographer_refresh_async(root_uuid=ids["file"], mode="file")
+    elif family == "bulk":
+        from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(env.client, "n07:bulk-front"):
+            return await server._start_carto_bulk_visible_apply_job(root_uuid=ids["file"], mode="file", visible_tree_payload={
+                "root": {"id": ids["file"], "name": "source.py", "note": "Path: source.py"},
+                # Cached other-FILE parent intentionally disagrees with GUI nesting.
+                "children": [{"id": ids["symbol"], "name": "ƒ existing() #n07", "note": "AST_QUALNAME: existing"},
+                             {"id": ids["other-symbol"], "name": "ƒ other() #n07", "note": "AST_QUALNAME: other"}],
+            })
+    elif family == "peer":
+        from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(env.client, "n07:peer-front"):
+            return await server._start_carto_refresh_job(ids["outside-file"], "file")
+    else:
+        raise AssertionError(f"unknown real family {family}")
+    assert len(replies) == 1, replies
+    return replies[0]
+
+
+async def real_note_edit(env, key, text):
+    """Actual interactive exact-node read/write funnel, independently pinned."""
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    async with cache_operation_boundary(env.client, "n07:outside-edit"):
+        return await env.server._node_edit_impl(env.ids.get(key, key), note=text, return_diff=False)
+
+
+async def wait_job_gate(env, event, *, job_id=None):
+    """Do not hide a terminal failure behind a fixture's gate timeout."""
+    waiter = asyncio.create_task(event.wait())
+    jobs = [env.tasks[job_id]] if job_id else list(env.tasks.values())
+    try:
+        done, _ = await asyncio.wait([waiter, *jobs], timeout=TEST_WAIT_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        assert waiter in done, {key: value.terminal_result for key, value in env.controls.items()}
+    finally:
+        if not waiter.done():
+            waiter.cancel()  # Test-owned notification only, never a job.
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+def reject_raw_job_cancel(env):
+    """Trap the actual task method, not merely a launcher callback spy."""
+    from contextlib import contextmanager
+    @contextmanager
+    def trap():
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        assert previous is None, "fixture must not replace another task factory"
+        class CooperativeJobTask(asyncio.Task):
+            def cancel(self, *args, **kwargs):
+                assert self not in env.tasks.values(), "production called raw Task.cancel on a job"
+                return super().cancel(*args, **kwargs)
+        loop.set_task_factory(lambda loop, coroutine, **kwargs: CooperativeJobTask(coroutine, loop=loop, **kwargs))
+        try:
+            yield
+        finally:
+            loop.set_task_factory(previous)
+    return trap()
 
 
 @pytest.fixture

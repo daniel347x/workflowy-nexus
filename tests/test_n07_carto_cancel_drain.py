@@ -6,8 +6,330 @@ import asyncio
 
 import pytest
 
-from n07_job_harness import ThreadGate, job_context, scrubbed_runtime, task_core_environment, claimed_task_environment
+from n07_job_harness import ThreadGate, job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate, reject_raw_job_cancel
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_cpu_joins_before_releasing_grant(real_job_environment, monkeypatch):
+    """D02: stop the real parser future, not a simulated job body."""
+    import threading
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.mutation_locks import registry_held_regions
+    env = real_job_environment
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = nexus._prepare_carto_source_file
+    def gated_source(path, *args, **kwargs):
+        if str(path).endswith("/source.py"):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), "fixture did not release real parser"
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(nexus, "_prepare_carto_source_file", gated_source)
+    cancel = None
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, "file")
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        try:
+            await wait_job_gate(env, entered, job_id=job_id)
+            future = control.cpu_future
+            assert future is not None and not future.done()
+            cancel = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+            for _ in range(1000):
+                if control.user_requested:
+                    break
+                await asyncio.sleep(0.001)
+            assert control.user_requested and not task.done() and control.cpu_future is future
+            assert env.ids["file"] in {region.key for region in registry_held_regions().regions}
+            assert not any(event["kind"] == "finalizer-enter" for event in env.events)
+            await real_note_edit(env, "outside", "CPU remains outstanding")
+            peer = await launch_real_job(env, "peer")
+            assert peer["success"], peer
+            await env.tasks[peer["job_id"]]
+            assert not task.done() and control.cpu_future is future
+        finally:
+            release.set()
+            await task
+            if cancel:
+                result = await cancel
+        assert result["outcome"] == "cooperative" and task.done()
+        assert control.terminal_result["status"] == "cancelled" and control.cpu_future is None
+    assert not env.probe.violations
+    assert not registry_held_regions().regions
+    assert env.probe.nodes[env.ids["outside"]]["note"] == "CPU remains outstanding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distortion", ["terminal-json", "missing-claim", "past-window"])
+async def test_cancel_ack_uses_task_completion_not_status_or_pid(real_job_environment, monkeypatch, distortion):
+    """D07: public cancellation while an actual governed HTTP await is live."""
+    import json
+    from workflowy_mcp import carto_job_governance as gov
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def gated_send(request):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+    env.send_gate = gated_send
+    def forbidden(*args, **kwargs):
+        raise AssertionError("daemon task cancellation reached process authority")
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, "file")
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        try:
+            await wait_job_gate(env, entered, job_id=job_id)
+            path = next(env.jobs.glob("*.json"))
+            if distortion == "terminal-json":
+                row = json.loads(path.read_text())
+                row["status"] = "completed"
+                path.write_text(json.dumps(row))
+            elif distortion == "missing-claim":
+                for claim in gov.governance_paths(env.jobs).claims_dir.glob("*.json"):
+                    claim.unlink()
+            with monkeypatch.context() as traps:
+                traps.setattr("psutil.Process", forbidden)
+                traps.setattr("os.kill", forbidden)
+                pending = await env.server._system_job_cancel_impl(job_id)
+                assert pending["outcome"] == "kill_refused_in_process_job", pending
+                assert pending["status"] == "cancelling" and pending["cancellation_requested"] is True
+                assert pending["message"] == "Cancellation requested; the daemon task will stop at its next safe point. No process was killed. Poll system.job.status."
+                assert control.user_requested and not control.user_observed and not task.done()
+                assert not any(event["kind"] in {"cache-after", "finalizer-enter"} for event in env.events)
+                repeated = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+                release.set()
+                await task
+                cooperative = await repeated
+                assert cooperative["outcome"] in {"cooperative", "already_terminal"} and task.done()
+        finally:
+            release.set()
+            await task
+    assert control.terminal_result["status"] == "cancelled", json.dumps(control.terminal_result, default=str)
+    events = [event["kind"] for event in env.events if event["job"] == job_id]
+    assert events.index("response") < events.index("cache-after") < events.index("finalizer-enter")
+    assert events.count("send") == 1 and not env.probe.violations
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_does_not_race_terminal_artifact_replace(real_job_environment, monkeypatch):
+    """Deterministically order two real writes at their shared atomic temp path.
+
+    No failure is injected: the terminal writer has completed its JSON temp;
+    a repeated public cancel completes its ordinary status write; then the
+    first writer proceeds to its original replace. Both use the actual writer.
+    """
+    import json
+    import threading
+    from workflowy_mcp import carto_job_governance as gov, config
+    env = real_job_environment
+    send_entered, send_release = asyncio.Event(), asyncio.Event()
+    terminal_entered, repeat_entered, repeat_written = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    terminal_release = threading.Event()
+    loop = asyncio.get_running_loop()
+    local = threading.local()
+    original_replace = config.os.replace
+    original_writer = env.server.merge_write_carto_job_status
+    original_request = gov._write_task_cancellation_request
+    requests, replacements = [], []
+
+    async def held_send(request):
+        if not send_entered.is_set():
+            send_entered.set()
+            await send_release.wait()
+    env.send_gate = held_send
+    def terminal_writer(path, payload):
+        local.terminal = payload.get("status") == "cancelled"
+        try:
+            return original_writer(path, payload)
+        finally:
+            local.terminal = False
+    def replace(source, destination):
+        if getattr(local, "terminal", False) and not terminal_entered.is_set():
+            replacements.append((str(source), str(destination), "terminal"))
+            loop.call_soon_threadsafe(terminal_entered.set)
+            assert terminal_release.wait(10), "fixture did not release terminal replace"
+        elif getattr(local, "repeated", False) and str(destination).endswith(".json"):
+            replacements.append((str(source), str(destination), "request"))
+        return original_replace(source, destination)
+    def cancellation_request(*args, **kwargs):
+        requests.append(True)
+        local.repeated = len(requests) == 2
+        if local.repeated:
+            loop.call_soon_threadsafe(repeat_entered.set)
+        try:
+            value = original_request(*args, **kwargs)
+        finally:
+            local.repeated = False
+        if len(requests) == 2:
+            loop.call_soon_threadsafe(repeat_written.set)
+        return value
+    monkeypatch.setattr(env.server, "merge_write_carto_job_status", terminal_writer)
+    monkeypatch.setattr(config.os, "replace", replace)
+    monkeypatch.setattr(gov, "_write_task_cancellation_request", cancellation_request)
+    first = repeated = None
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, "file")
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        try:
+            await wait_job_gate(env, send_entered, job_id=job_id)
+            first = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+            for _ in range(1000):
+                if control.user_requested:
+                    break
+                await asyncio.sleep(0.001)
+            assert control.user_requested
+            send_release.set()
+            await wait_job_gate(env, terminal_entered, job_id=job_id)
+            repeated = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+            await wait_job_gate(env, repeat_entered, job_id=job_id)
+            assert not repeat_written.is_set(), "second write passed the held writer transaction"
+        finally:
+            send_release.set()
+            terminal_release.set()
+            await task
+            for request in (first, repeated):
+                if request is not None:
+                    result = await request
+                    assert result["outcome"] == "cooperative", result
+    assert len(requests) == 2
+    assert repeat_written.is_set() and len({source for source, _, _ in replacements}) == 2, replacements
+    assert control.terminal_result["status"] == "cancelled", json.dumps({
+        "terminal": control.terminal_result, "replacements": replacements}, default=str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["cancel-first", "terminal-first"])
+async def test_terminal_status_survives_both_cancel_replace_orders(real_job_environment, monkeypatch, order):
+    """28QK3G: second writer blocks BEFORE its merge read, in both orders.
+
+    Obtain a real task's terminal payload, then order the ONE actual writer's
+    two transactions over its pre-terminal fixture row. No live job remains to
+    heal a stale overwrite after either pair. Only explicit paths/value data
+    enter these workers; no error/return/status is injected into the writer.
+    """
+    import json
+    import threading
+    from workflowy_mcp import carto_job_governance as gov, config
+    env = real_job_environment
+    loop, local = asyncio.get_running_loop(), threading.local()
+    send_entered, send_release = asyncio.Event(), asyncio.Event()
+    async def held_send(request):
+        if not send_entered.is_set():
+            send_entered.set()
+            await send_release.wait()
+    env.send_gate = held_send
+    cancellation = None
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, "file")
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        try:
+            await wait_job_gate(env, send_entered, job_id=job_id)
+            cancellation = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+            for _ in range(1000):
+                if control.user_requested:
+                    break
+                await asyncio.sleep(0.001)
+            assert control.user_requested
+        finally:
+            send_release.set()
+            await task
+            if cancellation is not None:
+                assert (await cancellation)["outcome"] == "cooperative"
+    assert control.terminal_result["status"] == "cancelled", control.terminal_result
+    path = next(env.jobs.glob("*.json"))
+    terminal = json.loads(json.dumps(control.terminal_result))
+    request = {**terminal, "status": "cancelling"}
+    path.write_text(json.dumps(request))  # The row BOTH orders start from.
+    original_open, original_replace = config.Path.open, config.os.replace
+    entered = {label: asyncio.Event() for label in ("terminal", "request")}
+    released = {label: threading.Event() for label in entered}
+    second_started, second_read = asyncio.Event(), threading.Event()
+    first_label, second_label = (("terminal", "request") if order == "terminal-first" else ("request", "terminal"))
+    trace = []
+    def opened(target, mode="r", *args, **kwargs):
+        label = getattr(local, "label", None)
+        if target == path and mode == "r" and label is not None:
+            trace.append({"writer": label, "event": "read"})
+            if label == second_label:
+                second_read.set()
+        return original_open(target, mode, *args, **kwargs)
+    def replace(source, destination):
+        label = getattr(local, "label", None)
+        if label is None or destination != path:
+            return original_replace(source, destination)
+        trace.append({"writer": label, "event": "temp-ready", "source": str(source), "destination": str(destination)})
+        loop.call_soon_threadsafe(entered[label].set)
+        assert released[label].wait(10), f"fixture did not release {label} replace"
+        value = original_replace(source, destination)
+        trace.append({"writer": label, "event": "replaced"})
+        return value
+    def write(label, payload):
+        local.label = label
+        if label == second_label:
+            loop.call_soon_threadsafe(second_started.set)
+        try:
+            return config.merge_write_carto_job_status(path, payload)
+        finally:
+            local.label = None
+    monkeypatch.setattr(config.Path, "open", opened)
+    monkeypatch.setattr(config.os, "replace", replace)
+    payloads = {"terminal": terminal, "request": request}
+    first = asyncio.create_task(runtime.run_carto_cpu("fixture-first-status", write, first_label, payloads[first_label]))
+    second = None
+    try:
+        await asyncio.wait_for(entered[first_label].wait(), 10)
+        second = asyncio.create_task(runtime.run_carto_cpu("fixture-second-status", write, second_label, payloads[second_label]))
+        await asyncio.wait_for(second_started.wait(), 10)
+        await asyncio.sleep(0.050)  # Test-only contention observation, never a product bound.
+        blocked_before_read = not second_read.is_set()
+        released[first_label].set()
+        assert await first is True
+        await asyncio.wait_for(entered[second_label].wait(), 10)
+        released[second_label].set()
+        assert await second is True
+    finally:
+        for gate in released.values():
+            gate.set()
+        await asyncio.gather(*(future for future in (first, second) if future is not None))
+    persisted = json.loads(path.read_text())
+    assert control.terminal_result["status"] == persisted["status"] == "cancelled", json.dumps({
+        "order": order, "actual_terminal": control.terminal_result,
+        "disk": persisted, "trace": trace}, default=str)
+    assert blocked_before_read, f"second writer read before the first transaction released: {trace}"
+    ready = [event for event in trace if event["event"] == "temp-ready" and not event["source"].endswith(".cancel-corrective.tmp")]
+    assert len({event["source"] for event in ready}) == 2 and len({event["destination"] for event in ready}) == 1, trace
+
+
+def test_status_temp_paths_are_unique_for_each_guarded_invocation(scrubbed_runtime, monkeypatch):
+    """JFIE0S: check BOTH ordinary and corrective identities, even serialized."""
+    import json
+    from pathlib import Path
+    from workflowy_mcp import config, carto_job_governance as gov
+    path = scrubbed_runtime / "status-fixture.json"
+    gov.create_cancellation_sentinel("status-fixture", "fixture", scrubbed_runtime)
+    original_replace, paths = config.os.replace, []
+    def replace(source, destination):
+        if destination == path:
+            paths.append(Path(source))
+        return original_replace(source, destination)
+    monkeypatch.setattr(config.os, "replace", replace)
+    for count in (1, 2):
+        assert config.merge_write_carto_job_status(path, {
+            "id": "status-fixture", "status": "running", "progress": {"nodes_updated": count},
+        }) is True
+        assert json.loads(path.read_text())["status"] == "cancelling"
+    assert len(paths) == len(set(paths)) == 4, paths
+    assert sum(item.name.endswith(".cancel-corrective.tmp") for item in paths) == 2
+    assert all(item.parent == path.parent and item.name.endswith(".tmp") for item in paths)
+    assert not list(scrubbed_runtime.glob("*.tmp"))
 
 
 @pytest.mark.asyncio
@@ -255,6 +577,34 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     monkeypatch.setattr(server, "cancel_carto_job", forbidden)
     cancel = await server._system_job_cancel_impl("interrupted")
     assert cancel["outcome"] == "already_terminal" and cancel["job_id"] == "interrupted"
+    assert not server._carto_inprocess_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_write_failure", [False, True])
+async def test_startup_marks_abandoned_tasks_failed_without_resuming(scrubbed_runtime, monkeypatch, first_write_failure):
+    """D08: include a failed first mark, then a distinct startup-memory table."""
+    import json
+    from types import MappingProxyType
+    from workflowy_mcp import server
+    original_writer = server.merge_write_carto_job_status
+    await test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_serving(
+        scrubbed_runtime, monkeypatch, "false" if first_write_failure else None)
+    path = scrubbed_runtime / "interrupted.json"
+    before = json.loads(path.read_text())
+    assert before["status"] == ("running" if first_write_failure else "failed")
+    old_memory = server._carto_startup_failed_jobs
+    monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
+    monkeypatch.setattr(server, "merge_write_carto_job_status", original_writer)
+    await server._mark_abandoned_carto_tasks_at_startup()
+    persisted = json.loads(path.read_text())
+    assert persisted["status"] == "failed" and persisted["error_kind"] == "daemon_restarted"
+    assert persisted["progress"] == before["progress"] and persisted["claim_id"] == before["claim_id"]
+    assert server._carto_startup_failed_jobs is not old_memory
+    if first_write_failure:
+        assert server._carto_startup_failed_jobs["interrupted"]["error_kind"] == "daemon_restarted"
+    else:
+        assert persisted == before and not server._carto_startup_failed_jobs, "second start overwrote terminal history"
     assert not server._carto_inprocess_tasks
 
 

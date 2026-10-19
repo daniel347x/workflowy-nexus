@@ -10,7 +10,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment
+from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate
 from workflowy_mcp import carto_job_runtime as runtime
 
 
@@ -52,6 +52,304 @@ _C05_H_ORACLE = {
     'delete_exception': '25bad3f596bb23202ba145368d5031bae4708ae402f60704acf90839368938e8',
     'export_exception': '19a5df8910478bc6ea8f78b17ea467a106b675a99423484ba92fc695efad26de',
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["file", "ast", "folder", "persistent_new", "temp_override", "markdown", "bulk"])
+async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environment, monkeypatch, family):
+    """C03: real parse/reconcile/HTTP/cache bridges, not a fake work method."""
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.carto_job_governance import governance_paths
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    env = real_job_environment
+    sources = []
+    original_cpu = runtime.run_carto_cpu
+    async def observed_cpu(phase, function, *args, **kwargs):
+        context = runtime.current_carto_job_context()
+        if context is not None and str(phase).startswith(("file:", "folder:", "materialize-write", "beacon:", "markdown-write", "markdown-render")):
+            event = env.trace("data-entry", phase)
+            assert event["task"] is context.job_control.task
+            sources.append(event)
+        return await original_cpu(phase, function, *args, **kwargs)
+    for module in (env.server, nexus, pipeline):
+        monkeypatch.setattr(module, "run_carto_cpu", observed_cpu)
+    ack = await launch_real_job(env, family)
+    assert ack["success"], ack
+    job_id = ack["job_id"]
+    task, control = env.tasks[job_id], env.controls[job_id]
+    await asyncio.wait_for(task, 20)
+    await asyncio.sleep(0)
+    assert control.terminal_result["status"] in {"completed", "completed_with_warnings"}, json.dumps(control.terminal_result, default=str)
+    assert not env.probe.violations, env.probe.violations
+    assert env.probe.sends, "fixture did not reach a real write"
+    actual = [event for event in env.events if event["job"] == job_id]
+    protected = [event for event in actual if event["kind"] in {"send", "cache-before", "cache-after", "publication-before", "publication-after", "dirty-patch", "data-entry", "finalizer-enter", "finalizer-exit"}]
+    assert protected and all(event["held"] for event in protected), "job released ownership before an effect/finalizer"
+    operations = {event["operation"] for event in protected}
+    assert len(operations) == 1 and None not in operations, "job repinned during execution"
+    grants = [event for event in actual if event["kind"] == "grant-enter"]
+    assert len(grants) == 1 and grants[0]["operation"] in operations
+    expected = {env.ids["folder"] if family == "folder" else
+                env.ids["persistent"] if family == "persistent_new" else
+                env.ids["temporary"] if family == "temp_override" else
+                env.ids["markdown"] if family == "markdown" else env.ids["file"]}
+    if family == "bulk":
+        expected.add(env.ids["other-file"])
+    # The outer grant is an exact lifetime union, not an account-wide hold or
+    # requested-AST subtree. Nested CRUD regions may add covered child tokens.
+    for event in protected:
+        assert expected <= {region.key for region in event["held"] if region.kind == "subtree"}, (family, event)
+        assert env.ids["vault"] not in {region.key for region in event["held"]}
+        assert event["owner"] is task
+    assert any(event["kind"] == "cache-after" for event in protected), "real cache patch did not execute"
+    assert len([event for event in protected if event["kind"] == "finalizer-enter"]) == 1
+    assert actual[-1]["kind"] == "grant-before-release" and actual[-2]["kind"] == "finalizer-exit"
+    assert len(env.tasks) == 1, "Markdown phase8 scheduled a second job"
+    assert not tuple(governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+    assert not held_mutation_lock_regions() and control.cpu_future is None
+    if family == "folder":
+        assert env.ids["missing"] not in env.probe.nodes
+        assert any(row["name"] == "🐍 new.py" for row in env.probe.nodes.values())
+        assert any(row["name"] == "🚨 Parse error: broken.py" and row["parent_id"] == env.ids["folder"] for row in env.probe.nodes.values())
+    if family in {"persistent_new", "temp_override"}:
+        assert sources, "source preparation was not observed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_kind", ["cpu", "governor", "send", "short-first", "racing-short"])
+async def test_region_conflicts_both_directions_and_disjoint_progress(real_job_environment, monkeypatch, gate_kind):
+    """C04: actual edit/read/send/COW and actual competing scheduled jobs."""
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.mutation_locks import MutationSerializationConflictError
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    thread_release = threading.Event()
+    short = None
+    if gate_kind == "cpu":
+        original = nexus._prepare_carto_source_file
+        def gated_source(path, *args, **kwargs):
+            if str(path).endswith("/source.py"):
+                loop.call_soon_threadsafe(entered.set)
+                assert thread_release.wait(10), "fixture source worker not released"
+            return original(path, *args, **kwargs)
+        monkeypatch.setattr(nexus, "_prepare_carto_source_file", gated_source)
+    elif gate_kind == "governor":
+        original = env.client._write_governor.acquire_write_slot
+        async def gated_slot(*args, **kwargs):
+            context = runtime.current_carto_job_context()
+            if context and context.job_control.presentation["root_uuid"] == env.ids["file"] and not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await original(*args, **kwargs)
+        monkeypatch.setattr(env.client._write_governor, "acquire_write_slot", gated_slot)
+    else:
+        async def send_gate(request):
+            context = runtime.current_carto_job_context()
+            relevant = (context is None) if gate_kind in {"short-first", "racing-short"} else (context and context.job_control.presentation["root_uuid"] == env.ids["file"])
+            if relevant and not entered.is_set():
+                entered.set()
+                await release.wait()
+        env.send_gate = send_gate
+    try:
+        if gate_kind == "short-first":
+            short = asyncio.create_task(real_note_edit(env, "symbol", "AST_QUALNAME: existing\nshort edit"))
+            await asyncio.wait_for(entered.wait(), 10)
+            before = len(env.probe.sends)
+            ack = await launch_real_job(env, "file")
+            assert ack["success"] is False and ack["retry_after"] > 0, ack
+            assert not env.tasks and len(env.probe.sends) == before
+            return
+        if gate_kind == "racing-short":
+            original = env.server._schedule_carto_job
+            original_facts = nexus._prepare_carto_file_facts
+            symbol_id = env.ids["symbol"]
+            def fresh_facts(*args, **kwargs):
+                assert "short edit" in args[2][symbol_id]["note"], "waiter executed against stale pre-edit pin"
+                return original_facts(*args, **kwargs)
+            monkeypatch.setattr(nexus, "_prepare_carto_file_facts", fresh_facts)
+            async def race_after_admission(spec):
+                nonlocal short
+                short = asyncio.create_task(real_note_edit(env, "symbol", "AST_QUALNAME: existing\nshort edit"))
+                await asyncio.wait_for(entered.wait(), 10)
+                return await original(spec)
+            monkeypatch.setattr(env.server, "_schedule_carto_job", race_after_admission)
+        ack = await launch_real_job(env, "file")
+        assert ack["success"], ack
+        await wait_job_gate(env, entered, job_id=ack["job_id"])
+        job = env.tasks[ack["job_id"]]
+        if gate_kind == "racing-short":
+            # No job effect can pass the in-flight short edit; current proof
+            # after its bridge publication must be used before the grant.
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert not [event for event in env.events if event["job"] == ack["job_id"] and event["kind"] == "send"]
+            release.set()
+            await short
+            await job
+            assert env.controls[ack["job_id"]].terminal_result["status"] == "completed"
+            assert not env.probe.violations
+            return
+        before = len(env.probe.sends)
+        with pytest.raises(MutationSerializationConflictError) as refused:
+            await real_note_edit(env, "symbol", "must not write")
+        assert len(env.probe.sends) == before
+        extra = env.server._mutation_refusal_extra(refused.value)
+        assert extra["holder_job_id"] == ack["job_id"] and extra["retry_after"] == 60.0
+        assert extra["holder_id"] != ack["job_id"] and extra["holder_kind"] == "long_lived"
+        assert extra["holder_message"] == f"Held by Cartographer job {ack['job_id']}; check system.job.status before retrying."
+        await asyncio.wait_for(real_note_edit(env, "outside", "outside completed while job gated"), 10)
+        peer = await launch_real_job(env, "peer")
+        assert peer["success"], peer
+        await asyncio.wait_for(env.tasks[peer["job_id"]], 10)
+        assert env.controls[peer["job_id"]].terminal_result["status"] == "completed"
+        assert not job.done(), "outside calls only ran after unrelated job gate opened"
+        assert env.probe.nodes[env.ids["outside"]]["note"] == "outside completed while job gated"
+        assert env.client._cache_view_publisher.capture().nodes_by_id[env.ids["outside"]]["note"] == "outside completed while job gated"
+    finally:
+        release.set()
+        thread_release.set()
+        if short is not None:
+            await short
+        if env.tasks:
+            await asyncio.gather(*env.tasks.values())
+    assert not env.probe.violations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("front", ["file", "ast", "folder", "persistent_new", "temp_override", "bulk-materialize", "map", "legacy", "markdown", "bulk-markdown", "public-bulk"])
+async def test_every_launch_form_uses_one_daemon_task(real_job_environment, front):
+    """C01: all seven refresh ingress functions, both MD fronts and bulk."""
+    from workflowy_mcp import carto_job_governance as gov
+    env = real_job_environment
+    ack = await launch_real_job(env, front)
+    assert ack.get("success", ack.get("state") == "queued"), ack
+    assert len(env.tasks) == 1, "front/phase8 created zero or multiple execution tasks"
+    job_id, task = next(iter(env.tasks.items()))
+    control = env.controls[job_id]
+    # Real register call's lifetime reference, not a synthetic task roster.
+    assert env.controller._job_stops[job_id][1] is task
+    await asyncio.wait_for(task, 20)
+    assert control.terminal_result["status"] in {"completed", "completed_with_warnings"}, json.dumps(control.terminal_result, default=str)
+    assert control.terminal_result["detached"] is False
+    assert control.terminal_result["pid"] == __import__("os").getpid()
+    assert control.terminal_result["execution_model"] == "daemon_task"
+    assert env.probe.sends and not env.probe.violations
+    events = [event for event in env.events if event["job"] == job_id or event["target"] == job_id]
+    assert [event["kind"] for event in events].index("ack") < [event["kind"] for event in events].index("send")
+    assert all(event["owner"] is task for event in events if event["job"] == job_id)
+    rows = list(env.jobs.glob("*.json"))
+    assert len(rows) == 1 and json.loads(rows[0].read_text())["id"] == job_id
+    assert not list(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert not list(env.jobs.rglob("*.heartbeat*"))
+    if front in {"markdown", "bulk-markdown"}:
+        assert control.terminal_result["cache_refresh_required"] is True
+        assert "post_refresh_job_id" not in json.dumps(control.terminal_result)
+        assert "continuation_live" not in json.dumps(control.terminal_result)
+
+
+@pytest.mark.asyncio
+async def test_prepared_freshness_then_one_boundary_through_exit(real_job_environment, monkeypatch):
+    """C02: actual admitted B0, frozen empty fields, real prepare+reconcile."""
+    from workflowy_mcp import carto_job_governance as gov
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.models import NodeUpdateRequest
+    env = real_job_environment
+    b0, release = asyncio.Event(), asyncio.Event()
+    selection = env.server._carto_select_snapshot
+    async def freshness(**kwargs):
+        assert runtime.current_carto_job_context() is not None
+        assert current_operation_cache(required=False) is None, "execution pinned before B0"
+        b0.set()
+        await release.wait()
+        return await selection(**kwargs)
+    monkeypatch.setattr(env.server, "_carto_select_snapshot", freshness)
+    async def prepare(payload, selected):
+        assert payload["name"] == payload["note"] == "", "frozen empty intent changed"
+        env.trace("prepare")
+        await env.client.update_node(env.ids["symbol"], NodeUpdateRequest(note="AST_QUALNAME: existing\nprepared"))
+        return {"success": True}
+    try:
+        async with cache_operation_boundary(env.client, "launch-caller") as caller:
+            ack = await env.server._start_carto_refresh_job(env.ids["symbol"], "file", preparation=prepare,
+                frozen_payload={"name": "", "note": ""},
+                preparation_input_digest=gov.derive_preparation_input_digest("ast_beacon_write", env.ids["symbol"], "", ""),
+                initial_footprint=gov.compute_footprint(str(env.repo / "source.py"), env.ids["file"], caller.nodes_by_id, kind="file"))
+            assert ack["success"] and not b0.is_set(), ack
+            caller_id = caller.operation_id
+        await wait_job_gate(env, b0, job_id=ack["job_id"])
+        assert not [event for event in env.events if event["kind"] == "send"]
+    finally:
+        release.set()
+        if env.tasks:
+            await asyncio.gather(*env.tasks.values())
+    control = env.controls[ack["job_id"]]
+    assert control.terminal_result["status"] == "completed", json.dumps(control.terminal_result, default=str)
+    effects = [event for event in env.events if event["job"] == ack["job_id"] and event["kind"] in {"prepare", "send", "cache-after", "finalizer-enter", "finalizer-exit"}]
+    assert effects[0]["kind"] == "prepare" and effects[-1]["kind"] == "finalizer-exit"
+    assert len({event["operation"] for event in effects}) == 1
+    assert all(event["operation"] != caller_id and event["held"] for event in effects)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "failed"])
+async def test_phase8_is_parent_owned_and_retains_refresh_relevance(real_job_environment, monkeypatch, outcome):
+    """C10: actual full pipeline, governed sends and synchronous cache patches."""
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    inline = pipeline._run_phase8_refresh_inline
+    phase8 = []
+    async def observed_inline(client, **kwargs):
+        assert client is env.client
+        phase8.append((asyncio.current_task(), current_operation_cache().operation_id))
+        result = await inline(client, **kwargs)
+        if outcome == "failed":
+            assert env.probe.sends, "failure fixture did not first publish real work"
+            raise RuntimeError("injected phase8 failure after real writes")
+        return result
+    monkeypatch.setattr(pipeline, "_run_phase8_refresh_inline", observed_inline)
+    async def send_gate(request):
+        if phase8 and not entered.is_set():
+            entered.set()
+            await release.wait()
+    env.send_gate = send_gate
+    ack = await launch_real_job(env, "markdown")
+    assert ack["success"], ack
+    job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+    control = env.controls[job_id]
+    cancel = None
+    try:
+        await wait_job_gate(env, entered, job_id=job_id)
+        assert len(env.tasks) == len(phase8) == 1 and phase8[0][0] is task
+        assert control.may_have_workflowy_effects
+        assert len(list(env.jobs.glob("*.json"))) == 1
+        if outcome == "cancelled":
+            cancel = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+            for _ in range(1000):
+                if control.user_requested:
+                    break
+                await asyncio.sleep(0.001)
+            assert control.user_requested and not task.done()
+            assert not any(event["kind"] == "finalizer-enter" for event in env.events)
+        assert len([event for event in env.events if event["kind"] == "freshness"]) == 1
+    finally:
+        release.set()
+        await task
+        if cancel:
+            cancelled = await cancel
+            assert cancelled["outcome"] == "cooperative" and task.done()
+    assert control.terminal_result["status"] == outcome, json.dumps(control.terminal_result, default=str)
+    assert control.terminal_result["cache_refresh_required"] is True
+    assert not env.probe.violations
+    assert len(env.tasks) == 1 and "post_refresh_job_id" not in json.dumps(control.terminal_result)
+    protected = [event for event in env.events if event["job"] == job_id and event["kind"] in {"send", "cache-after", "finalizer-enter", "finalizer-exit"}]
+    assert all(event["held"] and event["operation"] == phase8[0][1] for event in protected)
+    assert protected[-1]["kind"] == "finalizer-exit"
 
 
 @pytest.mark.asyncio

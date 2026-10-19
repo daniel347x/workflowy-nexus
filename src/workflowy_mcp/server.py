@@ -8844,6 +8844,7 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
 #   role=websocket_handler,
 #   slice_labels=ra-carto-jobs,beacon-writeback,
 #   kind=ast,
+#   comment=Bulk popup ingress reads the daemon governor account identity then retains exact negative admission one freshness selection and cache-derived collection before the common task scheduler; no credential environment or worker bootstrap is constructed.,
 # ]
 @_ws_cache_boundary("ws:bulk_apply_visible_nodes")
 async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> None:
@@ -8865,7 +8866,7 @@ async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> N
 
         # L10 PRE: exact negative gate before one forced freshness;
         # no CARTO-global quiescence wait remains.
-        account_scope_id, _env = _carto_account_scope_and_env()
+        account_scope_id = _carto_account_scope()
         bulk_dedupe = derive_dedupe_key(
             account_scope_id=account_scope_id,
             job_type="CARTO_BULK_APPLY",
