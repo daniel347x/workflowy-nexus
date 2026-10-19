@@ -485,7 +485,7 @@ def write_catalog_for(repo: Path, rows) -> None:
     (repo / "code-map" / "CATALOG.md").write_text(catalog_text(rows), encoding="utf-8")
 
 
-def test_check_clean_f1_reports_only_the_shape_orphan(f1_repo: Path):
+def test_check_clean_f1_reports_shared_info_and_shape_orphan(f1_repo: Path):
     pytest.importorskip("tree_sitter_language_pack")
     write_catalog_for(f1_repo, [
         ("demo", 11, "The demo family."),
@@ -498,7 +498,10 @@ def test_check_clean_f1_reports_only_the_shape_orphan(f1_repo: Path):
     kit = run_kit(f1_repo, "check")
     assert kit.returncode == 1
     assert kit.stdout.decode().splitlines() == [
-        "web/app.ts:32: kind=ast block web@Shape attaches to nothing"
+        f"{loc}: info legacy_field: Legacy fields remain readable: comments aliases comment; deprecated role is preserved unless explicitly changed."
+        for loc in ("config.yaml:2", "db/schema.sql:2", "ops/build.sh:3", "pkg/core.py:89", "pkg/core.py:105")
+    ] + [
+        "web/app.ts:32: error block_not_mapped: This physical block reaches no mapped node, even if another copy of its id maps; relocate or convert metadata, never add FILE capability implicitly."
     ]
 
 
@@ -515,12 +518,13 @@ F2_CASES = {
     "ast_orphan": (
         {"x.py": block("Orphan.", bid="o@1", labels="o") + "\nx = compute()\n"},
         [],
-        "x.py:1: kind=ast block o@1 attaches to nothing",
+        ["x.py:1: error block_not_mapped: This physical block reaches no mapped node, even if another copy of its id maps; relocate or convert metadata, never add FILE capability implicitly."],
     ),
     "span_unclosed": (
         {"x.py": block("Open.", bid="s@1", labels="s", kind="span", role="s") + "\nMAX = 1\n"},
         [("s", 1, "The region.")],
-        "x.py:1: span block s@1 has no matching @beacon-close block",
+        ["x.py:1: info legacy_field: Legacy fields remain readable: comments aliases comment; deprecated role is preserved unless explicitly changed.",
+         "x.py:1: info span_without_close: This legal open-only span runs to its file/section end; keep it or explicitly choose an exact close."],
     ),
     "dup_ids": (
         {
@@ -530,7 +534,9 @@ F2_CASES = {
             )
         },
         [("d", 2, "Duplicated.")],
-        "x.py:11: duplicate block id d@1",
+        ["x.py:7: error writer_target_ambiguous: This qualified name has several current targets; an independent physical witness can still select a member.",
+         "x.py:11: error duplicate_id: Id d@1 has 2 physical copies; independently anchored copies remain writable, and an id-only request needs a member choice.",
+         "x.py:17: error writer_target_ambiguous: This qualified name has several current targets; an independent physical witness can still select a member."],
     ),
     "two_on_one": (
         {
@@ -540,7 +546,8 @@ F2_CASES = {
             )
         },
         [("p", 1, "Stacked.")],
-        "x.py:7: two beacon blocks attach to one symbol (p@2, p@1)",
+        ["x.py:13: error two_blocks_one_symbol: Several physical blocks map to this target; only a shared-planner compatible same-id merge is automatic, otherwise choose the survivor/fields.",
+         "x.py:13: error writer_anchor_ambiguous: Several complete blocks attach to this target; physical members remain selectable and incompatible merges need explicit choices."],
     ),
     "label_not_listed": (
         {"x.py": block("Solo.", bid="solo@1", labels="solo") + "\n" + F2_PY_BODY},
@@ -576,16 +583,15 @@ F2_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(F2_CASES))
-def test_check_f2_one_report_each(tmp_path: Path, case: str):
+def test_check_f2_shared_rows_and_kit_checks(tmp_path: Path, case: str):
     files, rows, expected = F2_CASES[case]
     raw = {"bad.py": b"# @beacon[\n#   id=bad@1,\n# ]\n\xff\xfe\n"} if case == "unreadable" else None
     repo = make_repo(tmp_path, files, catalog=catalog_text(rows), raw_files=raw)
-    # fresh slice files for every label in use, so report 8 stays quiet and
-    # the fixture holds exactly the one problem under test
+    # Fresh slices leave only this case's shared findings or kit-only check.
     assert run_kit(repo, "slice", "--write").returncode == 0
     kit = run_kit(repo, "check")
-    assert kit.returncode == 1
-    assert kit.stdout.decode().splitlines() == [expected]
+    assert kit.returncode == (0 if case == "span_unclosed" else 1)
+    assert kit.stdout.decode().splitlines() == (expected if isinstance(expected, list) else [expected])
 
 
 def test_check_stale_slice(tmp_path: Path):
@@ -730,7 +736,7 @@ def test_check_orphan_reported_despite_decoy_id_line(decoy_repo: Path):
     proc = run_kit(decoy_repo, "check")
     problems = proc.stdout.decode("utf-8").splitlines()
     assert proc.returncode == 1, problems
-    assert problems == ["z.py:1: kind=ast block o@1 attaches to nothing"], problems
+    assert problems == ["z.py:1: error block_not_mapped: This physical block reaches no mapped node, even if another copy of its id maps; relocate or convert metadata, never add FILE capability implicitly."], problems
 
 
 def test_read_by_orphan_id_refused_despite_decoy_id_line(decoy_repo: Path):

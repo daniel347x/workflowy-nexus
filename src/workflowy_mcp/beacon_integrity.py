@@ -24,7 +24,7 @@ from .f8_slice_policy import collect_subtree_ids
 from beacon_source import read_source_snapshot
 from beacon_findings import (
     BEACON_CHECK_CODES, SEVERITY_ORDER, analyze_beacon_snapshot, canonical_beacon_file,
-    make_beacon_finding,
+    make_beacon_finding, beacon_snapshot_analysis_inputs,
 )
 
 
@@ -45,97 +45,28 @@ def _walk(node: Mapping[str, Any]):
         yield from _walk(child)
 
 
-def _node_line(node: Mapping[str, Any]) -> int:
-    for key in ("orig_lineno_start_unused", "_md_heading_line"):
-        value = node.get(key)
-        if isinstance(value, int) and value > 0:
-            return value
-    return 0
-
-
-def _records(node: Mapping[str, Any]) -> list[dict]:
-    return [
-        payload
-        for kind, payload in parse_cartographer_note_for_preview(str(node.get("note") or ""))
-        if kind == "beacon"
-    ]
-
-
 # @beacon[
 #   id=beacon-check@_snapshot_analysis_inputs,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Projects the shared snapshot mapper scanner attachment witnesses pure hygiene verdicts and advisory id evidence into immutable core inputs; canonical path and one observation supply every member without a source reread or private grouping policy.,
+#   comment=Supplies the daemon snapshot map and sentinel diagnostics to the portable input projection shared with the kit; no scanner attachment witness duplicate or planner projection is duplicated here.,
 # ]
 def _snapshot_analysis_inputs(snapshot, language, source, repo_root=None):
-    """Project shared authorities, without classification or a second disk read."""
+    """Build the daemon map view, then delegate all shared input projection."""
     mapper_errors = []
     try:
         tree = source.map_source_snapshot(snapshot, repo_root=repo_root)
     except Exception as error:
         mapper_errors.append({"exception": f"{type(error).__name__}: {error}"})
         tree = {"children": []}
-    outline = tree.get("children") or []
-    if language == "vue":
-        try:
-            sections = [s for s, _r in source._vue_section_records(snapshot)]
-        except Exception as error:
-            return {"section_error": f"{type(error).__name__}: {error}"}
-    else:
-        sections = None
-    _lines, beacons = source._parse_snapshot_beacons_for_language(snapshot, language)
-    records = source._beacon_edit_records(snapshot, language)
-    structures = {"language": language, "records": records, "beacons": beacons, "sections": sections}
-    index = source.beacon_attachment_index(snapshot, outline, structures)
-    for block in index["blocks"]:
-        beacon = block.get("beacon")
-        if beacon:
-            bid = (beacon.get("id") or "").strip()
-            role = (beacon.get("role") or "").strip() or (bid.split("@", 1)[0] if "@" in bid else "")
-            block["mapper_labels"] = source._canonicalize_slice_labels(beacon.get("slice_labels") or "", role)
-            block["mapper_comment"] = source.strip_leading_decoration_symbols(beacon.get("comment"))
-    for anchor in index["anchors"]:
-        anchor["descriptor"] = source._beacon_anchor_descriptor(anchor)
-    members = {b["owner"]: source._hygiene_member(snapshot, b) for b in index["blocks"]}
-    for record in records:
-        owner = record["opener_range"][0]
-        if owner not in members:
-            members[owner] = source._hygiene_member(snapshot, {
-                "record": record, "owner": owner, "effective_kind": "close",
-                "anchor": None, "gap": {},
-            })
-    mapped_nodes = []
     for node in _walk(tree):
         name = str(node.get("name") or "")
         if _is_cartographer_parse_error_sentinel(name):
             mapper_errors.append({"name": name, "note": str(node.get("note") or ""),
                                   "section": "VUE" in name})
-        recs = _records(node)
-        if recs:
-            note = str(node.get("note") or "")
-            section = ("template_element" if "BEACON (VUE TEMPLATE" in note else
-                       "style_element" if "BEACON (VUE STYLE" in note else "script_element") if language == "vue" else None
-            mapped_nodes.append({"line": _node_line(node), "symbol": node.get("ast_qualname"),
-                                 "records": recs, "section_type": section})
-    resemblance = [e for block in index["blocks"] for e in source.beacon_id_resemblance(
-        snapshot, block, block["anchor"], index["anchors"], index["blocks"])]
-    duplicate_ids = source._duplicate_beacon_ids([
-        {"id": r["fields"].get("id")} for r in records if r["marker"] == "open"])
-    taken = {r["fields"].get("id") for r in records if r["fields"].get("id")}
-    id_suggestions = {}
-    for bid in duplicate_ids:
-        suggestions = []
-        for block in index["blocks"]:
-            if (block["record"]["fields"].get("id") or "").strip() == bid:
-                new_id = source.allocate_beacon_id(taken, base_id=bid)
-                taken.add(new_id)
-                suggestions.append({"opener_start_byte": block["owner"], "new_id": new_id})
-        id_suggestions[bid] = suggestions
-    return {"structures": structures, "outline": outline, "attachment_index": index, "members": members,
-            "duplicate_ids": duplicate_ids, "id_suggestions": id_suggestions,
-            "mapped_nodes": mapped_nodes, "mapper_errors": mapper_errors,
-            "hygiene": source.plan_beacon_hygiene(snapshot, structures, index),
-            "aliases": source.plan_beacon_comment_aliases(snapshot, language), "resemblance": resemblance}
+    return beacon_snapshot_analysis_inputs(
+        snapshot, language, source, outline=tree.get("children") or [], mapped_roots=[tree],
+        parse_note=parse_cartographer_note_for_preview, mapper_errors=mapper_errors)
 
 
 # @beacon[

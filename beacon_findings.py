@@ -1,7 +1,8 @@
 """Portable, read-only beacon findings over an already observed source version.
 
-There is no parser, source reader or repair executor here. Callers supply the
-shared scanner/attachment records, mapper projections and pure hygiene verdicts.
+There is no parser, source reader or repair executor here. Callers supply their
+outline and diagnostics; one projection consumes shared scanner/attachment and
+pure hygiene authorities for both the daemon adapter and standalone kit.
 Byte/line ranges locate evidence; only owned bytes and semantic anchors identify
 it. This module and its dependency use the standard library only.
 """
@@ -374,18 +375,105 @@ def _mapped_blocks(blocks, mapped_nodes, language):
     return result
 
 
+def _finding_outline_nodes(roots):
+    for node in roots:
+        yield node
+        yield from _finding_outline_nodes(node.get("children") or [])
+
+
+def _finding_node_line(node):
+    for key in ("orig_lineno_start_unused", "_md_heading_line"):
+        value = node.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return 0
+
+
+# @beacon[
+#   id=beacon-findings@beacon_snapshot_analysis_inputs,
+#   slice_labels=carto-fwd-source,beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects one supplied snapshot and caller-owned outline into shared scanner attachments physical witnesses duplicate and resemblance verdicts and pure planner records for both check adapters; never reads source or invents grouping policy.,
+# ]
+def beacon_snapshot_analysis_inputs(snapshot, language, source, *, outline, parse_note,
+                                   mapped_roots=None, mapper_errors=()):
+    """Project shared authorities once for either caller's supplied map view.
+
+    The caller owns outline building and its diagnostics. ``source`` supplies
+    the existing pure scanner, attachment, duplicate and planner functions;
+    ``parse_note`` supplies that caller's generated-note reader. Neither map
+    construction nor source observation happens in this portable projection.
+    """
+    if language == "vue":
+        try:
+            sections = [s for s, _r in source._vue_section_records(snapshot)]
+        except Exception as error:
+            return {"section_error": f"{type(error).__name__}: {error}"}
+    else:
+        sections = None
+    _lines, beacons = source._parse_snapshot_beacons_for_language(snapshot, language)
+    records = source._beacon_edit_records(snapshot, language)
+    structures = {"language": language, "records": records, "beacons": beacons, "sections": sections}
+    index = source.beacon_attachment_index(snapshot, outline, structures)
+    for block in index["blocks"]:
+        beacon = block.get("beacon")
+        if beacon:
+            bid = (beacon.get("id") or "").strip()
+            role = (beacon.get("role") or "").strip() or (bid.split("@", 1)[0] if "@" in bid else "")
+            block["mapper_labels"] = source._canonicalize_slice_labels(beacon.get("slice_labels") or "", role)
+            block["mapper_comment"] = source.strip_leading_decoration_symbols(beacon.get("comment"))
+    for anchor in index["anchors"]:
+        anchor["descriptor"] = source._beacon_anchor_descriptor(anchor)
+    members = {b["owner"]: source._hygiene_member(snapshot, b) for b in index["blocks"]}
+    for record in records:
+        owner = record["opener_range"][0]
+        if owner not in members:
+            members[owner] = source._hygiene_member(snapshot, {
+                "record": record, "owner": owner, "effective_kind": "close",
+                "anchor": None, "gap": {},
+            })
+    mapped_nodes = []
+    for node in _finding_outline_nodes(outline if mapped_roots is None else mapped_roots):
+        recs = [payload for kind, payload in parse_note(str(node.get("note") or "")) if kind == "beacon"]
+        if recs:
+            note = str(node.get("note") or "")
+            section = ("template_element" if "BEACON (VUE TEMPLATE" in note else
+                       "style_element" if "BEACON (VUE STYLE" in note else "script_element") if language == "vue" else None
+            mapped_nodes.append({"line": _finding_node_line(node), "symbol": node.get("ast_qualname"),
+                                 "records": recs, "section_type": section})
+    resemblance = [e for block in index["blocks"] for e in source.beacon_id_resemblance(
+        snapshot, block, block["anchor"], index["anchors"], index["blocks"])]
+    duplicate_ids = source._duplicate_beacon_ids([
+        {"id": r["fields"].get("id")} for r in records if r["marker"] == "open"])
+    taken = {r["fields"].get("id") for r in records if r["fields"].get("id")}
+    id_suggestions = {}
+    for bid in duplicate_ids:
+        suggestions = []
+        for block in index["blocks"]:
+            if (block["record"]["fields"].get("id") or "").strip() == bid:
+                new_id = source.allocate_beacon_id(taken, base_id=bid)
+                taken.add(new_id)
+                suggestions.append({"opener_start_byte": block["owner"], "new_id": new_id})
+        id_suggestions[bid] = suggestions
+    return {"structures": structures, "outline": outline, "attachment_index": index, "members": members,
+            "duplicate_ids": duplicate_ids, "id_suggestions": id_suggestions,
+            "mapped_nodes": mapped_nodes, "mapper_errors": list(mapper_errors),
+            "hygiene": source.plan_beacon_hygiene(snapshot, structures, index),
+            "aliases": source.plan_beacon_comment_aliases(snapshot, language), "resemblance": resemblance}
+
+
 # @beacon[
 #   id=beacon-findings@analyze_beacon_snapshot,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Pure physical-block findings from one snapshot scanner records all attachment targets mapper projections and shared planner verdicts; duplicate copies retain local rows and writer capability remains separate from parser integrity.,
+#   comment=Shared daemon and kit physical-block findings from one snapshot scanner records all attachment targets mapper projections and planner verdicts; duplicate copies retain local rows and caller-named writer capability stays separate from parser integrity.,
 # ]
 def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
                             members, duplicate_ids, mapped_nodes=(), mapper_errors=(),
                             hygiene=None, aliases=None, resemblance=(),
                             id_suggestions=None,
                             display_path=None, producer="beacon.check", writer_authority=None):
-    """Analyze supplied immutable evidence; no IO, parser, writer or lease.
+    """Analyze either caller's immutable evidence; no IO, parser, writer or lease.
 
     ``members`` is keyed by opener byte and uses the U03/U04 witness vocabulary.
     ``duplicate_ids`` is THE shared duplicate rule's verdict over all physical

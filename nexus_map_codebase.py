@@ -3768,12 +3768,12 @@ def _hygiene_edit_ranges(edits) -> list[dict]:
 
 # @beacon[
 #   id=beacon-hygiene@plan_beacon_hygiene,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Pure same-snapshot hygiene planner: groups explicit AST records by the shared physical attachment and coalesces only same-id compatible groups at their lowest member with field splices; local choices retain every witness and all publication uses U02.,
+#   comment=Pure same-snapshot hygiene verdicts shared by check and kit: groups explicit AST records by physical attachment and coalesces only same-id compatible groups at their lowest member with field splices; local choices retain every witness and no publication occurs here.,
 # ]
 def plan_beacon_hygiene(snapshot: SourceSnapshot, structures: dict, attachment_index: dict) -> dict:
-    """Return bounded edits, planned/skipped groups and diagnostics, with no IO.
+    """Return shared check/kit edits and group verdicts, with no IO or execution.
 
     This consumes U01 geometry and U03 attachment, not tuple projections or a
     private next-line scan. Incomplete records stay choices (including their
@@ -8155,12 +8155,12 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 
 # @beacon[
 #   id=beacon-hygiene@plan_beacon_comment_aliases,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Pure alias planner consumes shared scanner occurrences from one snapshot and deletes only each unambiguous comments key's s; incomplete or uncertain records and canonical/alias collisions retain candidates while independent records proceed.,
+#   comment=Pure alias verdicts shared by check and kit consume scanner occurrences from one snapshot and plan only each unambiguous comments key's s; incomplete or uncertain records and canonical/alias collisions retain candidates while independent records proceed.,
 # ]
 def plan_beacon_comment_aliases(snapshot: SourceSnapshot, language: str) -> dict:
-    """Select field tokens only, without IO or a private block/prefix scanner.
+    """Share alias verdicts and field-token plans, without IO or execution.
 
     Literal examples are invisible to U01. An empty scanner selection records
     an informational no_recognized_alias skip, not an integrity finding or a
@@ -8409,15 +8409,15 @@ def _beacon_edit_records(snapshot: SourceSnapshot, language: str) -> list[dict]:
 
 # @beacon[
 #   id=beacon-writeback@_parse_snapshot_beacons_for_language,
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=Pure writer parse from the very snapshot that supplies its hash: physical BOM-free rows with no sanitizer and no source reread; projects shared original-byte records once per actual Vue section.,
+#   comment=Pure writer and shared check-input parse from the snapshot supplying its hash: physical BOM-free rows with no sanitizer or source reread; projects shared original-byte records once per actual section and is vendored for kit parity.,
 # ]
 def _parse_snapshot_beacons_for_language(
     snapshot: SourceSnapshot, language: str, *, diagnostics: list | None = None,
     line_view: list[str] | None = None,
 ) -> tuple[list[str], list[dict]]:
-    """Parse supplied bytes without IO or global Markdown serialization policy.
+    """Parse supplied bytes for writers and both checks without IO or cleanup.
 
     Only the legacy disk adapter supplies ``line_view`` for its existing
     BOM/sanitized snippet projection. Byte-edit callers use the raw physical

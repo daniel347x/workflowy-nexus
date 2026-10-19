@@ -2,6 +2,13 @@
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
+    {"test":"test_check_clean_f1_reports_shared_info_and_shape_orphan","case":"U05-K/F1-shape","old_result":"uncoded kind=ast attaches-to-nothing line only","new_result":"five legacy_field info rows and one error block_not_mapped row with kit rel:line code severity","clause":"U05 §6.6 / CF-13"},
+    {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/ast_orphan","old_result":"uncoded kind=ast attaches-to-nothing line","new_result":"error block_not_mapped at physical opener","clause":"U05 §6.6"},
+    {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/span_unclosed-rows","old_result":"span without matching close reported as problem","new_result":"legacy_field and legal span_without_close are coded info rows","clause":"U05 §6.6"},
+    {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/span_unclosed-exit","old_result":"exit 1 for legal open-only span","new_result":"exit 0 with info-only rows when catalog/slices are clean","clause":"U05 §6.6 / Dan's rule"},
+    {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/dup_ids","old_result":"one uncoded duplicate-id copy line only","new_result":"one error duplicate group plus two actual twin-target errors","clause":"U05 §6.6 / §6.3"},
+    {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/two_on_one","old_result":"uncoded two-blocks line at second opener","new_result":"two_blocks_one_symbol and writer_anchor_ambiguous errors at target with planner verdict","clause":"U05 §6.6 / §6.2"},
+    {"test":"test_check_orphan_reported_despite_decoy_id_line","case":"U05-K/decoy-orphan","old_result":"uncoded attaches-to-nothing line","new_result":"error block_not_mapped; prose id still ignored","clause":"U05 §6.6"},
     {"test":"test_pages_concatenate_without_loss_at_curation_scale","case":"U05-P/250-200","old_result":"only capped prefix reachable; no offset or eligible_total","new_result":"250 eligible rows concatenate as 200+50 with exact totals, suffix counts and stateless offsets","clause":"U05 §6.4 / §9 / A9-D8"},
     {"test":"test_pages_concatenate_without_loss_at_curation_scale","case":"U05-P/1928-300","old_result":"1628 info rows beyond the cap are unreachable","new_result":"1928 synthetic rows concatenate as six 300-row pages plus 128, no duplicate or loss","clause":"U05 §6.4 / §9"},
     {"test":"test_pages_concatenate_without_loss_at_curation_scale","case":"U05-P/past-end-and-unbounded-integers","old_result":"offset unsupported","new_result":"past-end pages empty with no next offset; arbitrarily large offset/page size allowed","clause":"U05 §6.4 / Dan's rule"},

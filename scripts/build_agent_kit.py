@@ -34,6 +34,7 @@ SOURCE_FILES = [
     "beacon_mutation_contract.py",
     "beacon_source.py",
     "beacon_edits.py",
+    "beacon_findings.py",
     "nexus_map_codebase.py",
     "src/workflowy_mcp/snippet_view.py",
     "src/workflowy_mcp/f8_slice_policy.py",
@@ -64,6 +65,18 @@ RENAMES = [
 ]
 
 STRING_REWRITES = [
+    {
+        "id": "K-file-missing-authority",
+        "symbol": "BEACON_CHECK_CODES",
+        "old": '"resolve_cartographer_path_from_node"',
+        "new": '"code-map repository file inventory"',
+    },
+    {
+        "id": "K-mapper-error-authority",
+        "symbol": "BEACON_CHECK_CODES",
+        "old": '"_is_cartographer_parse_error_sentinel over map_codebase"',
+        "new": '"code-map outline parser diagnostics"',
+    },
     {
         "id": "W1",
         "symbol": "_context_directive_lines",
@@ -786,6 +799,7 @@ SOURCE_MODULE_BY_NAME = {
     "beacon_mutation_contract": "beacon_mutation_contract.py",
     "beacon_source": "beacon_source.py",
     "beacon_edits": "beacon_edits.py",
+    "beacon_findings": "beacon_findings.py",
     "nexus_map_codebase": "nexus_map_codebase.py",
     "workflowy_mcp.snippet_view": "src/workflowy_mcp/snippet_view.py",
     "workflowy_mcp.f8_slice_policy": "src/workflowy_mcp/f8_slice_policy.py",

@@ -46,6 +46,21 @@ def test_byte_edit_core_comes_from_the_canonical_vendor_module():
         assert roots[name] == "beacon_edits.py"
         assert callable(getattr(_engine, name))
 
+
+def test_findings_core_comes_from_the_canonical_vendor_module():
+    """P lacks the shared findings module and its pure projection/planner roots."""
+    assert "beacon_findings.py" in bak.SOURCE_FILES
+    assert bak.SOURCE_MODULE_BY_NAME["beacon_findings"] == "beacon_findings.py"
+    roots = bak.discover_roots(REPO_ROOT, [])
+    for name in ("beacon_snapshot_analysis_inputs", "analyze_beacon_snapshot"):
+        assert roots[name] == "beacon_findings.py"
+        assert callable(getattr(_engine, name))
+    for name in ("plan_beacon_hygiene", "plan_beacon_comment_aliases", "_parse_snapshot_beacons_for_language"):
+        assert roots[name] == "nexus_map_codebase.py"
+        assert callable(getattr(_engine, name))
+    for forbidden_root in ("map_source_snapshot", "_beacon_selection_structures"):
+        assert not hasattr(_engine, forbidden_root)
+
 # ---------------------------------------------------------------------------
 # Fixture F1 (spec 14): five files, each exactly this text, LF, one final \n.
 # ---------------------------------------------------------------------------

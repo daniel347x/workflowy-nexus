@@ -183,6 +183,7 @@ class Repository:
         self._texts: dict[str, str | None] = {}
         self._snapshots: dict[str, _engine.SourceSnapshot] = {}
         self._children: dict[str, list | None] = {}
+        self._map_errors: dict[str, list[dict]] = {}
         self.unreadable: list[tuple[str, str]] = []
 
     def text(self, rel: str) -> str | None:
@@ -204,7 +205,7 @@ class Repository:
         return text is not None and BEACON_MARKER in text
 
     def children(self, rel: str) -> list | None:
-        """Map the retained observation, or None when it cannot be read or mapped."""
+        """Map retained bytes; keep parse exceptions for shared check diagnostics."""
         if rel in self._children:
             return self._children[rel]
         nodes: list | None = None
@@ -225,6 +226,7 @@ class Repository:
                     getattr(_engine, "apply_" + language + "_beacons")(lines, nodes, beacons)
             except Exception as exc:
                 self.unreadable.append((rel, str(exc)))
+                self._map_errors[rel] = [{"exception": f"{type(exc).__name__}: {exc}"}]
                 nodes = None
         self._children[rel] = nodes
         return nodes
@@ -237,6 +239,20 @@ class Repository:
         ext = os.path.splitext(rel)[1].lower()
         parser = getattr(_engine, BLOCK_PARSER_BY_EXT[ext])
         return parser(list(self._snapshots[rel].physical_lines))
+
+    def findings(self, rel: str) -> list[dict]:
+        """Delegate the retained map and snapshot to the shared findings core."""
+        children = self.children(rel)
+        snapshot = self._snapshots[rel]
+        inputs = _engine.beacon_snapshot_analysis_inputs(
+            snapshot, LANGUAGE_BY_EXT[os.path.splitext(rel)[1].lower()], _engine,
+            outline=children or [], parse_note=_engine.parse_mapped_note,
+            mapper_errors=self._map_errors.get(rel, ()))
+        rows = _engine.analyze_beacon_snapshot(
+            snapshot, **inputs, display_path=rel, producer="code-map.check",
+            writer_authority="code-map metadata capability (tag/untag: Python and JS/TS)")
+        return sorted(rows, key=lambda row: (
+            ("error", "warning", "info").index(row["severity"]), row["line"], row["code"], row["finding_id"]))
 
 
 def report_unreadable(repo: Repository) -> None:
@@ -1389,11 +1405,18 @@ def cmd_untag(args) -> int:
 
 
 def cmd_check(args) -> int:
+    """Print shared coded findings plus catalog/slice checks; info is nonfailing.
+
+    Source and mapping failures retain their existing lines and parser gate.
+    All beacon classifications, witnesses and suggested actions come from the
+    generated common core; this command owns only the kit's catalog checks.
+    """
     opened = _open_repository()
     if isinstance(opened, int):
         return opened
     root, repo = opened
     problems: list[str] = []
+    findings: list[dict] = []
 
     unparsed = unparsed_js_ts_count(repo)
     if unparsed:
@@ -1408,7 +1431,6 @@ def cmd_check(args) -> int:
         )
         return 1
 
-    counts: dict[str, int] = {}
     for rel in repo.files:
         text = repo.text(rel)
         if text is None:
@@ -1419,58 +1441,7 @@ def cmd_check(args) -> int:
         children = repo.children(rel)
         if children is None:
             problems.append(f"{rel}:0: file cannot be read or mapped")
-            continue
-        blocks = repo.blocks(rel)
-        by_id: dict[str, list[dict]] = {}
-        for block in blocks:
-            by_id.setdefault(str(block.get("id") or ""), []).append(block)
-        entries = iter_entries(children)
-        # The ids the engine attached, from the notes' generated beacon
-        # records.  A raw ``id:`` line in prose is never an identity.
-        attached_ids: set[str] = set()
-        for node in entries:
-            for record in _note_beacon_records(node):
-                attached_ids.add(str(record.get("id") or ""))
-        for block_id, group in by_id.items():
-            if len(group) > 1:
-                for extra in group[1:]:
-                    problems.append(
-                        f"{rel}:{extra.get('comment_line') or 0}: duplicate block id {block_id}"
-                    )
-        for block in blocks:
-            block_id = str(block.get("id") or "")
-            line_no = block.get("comment_line") or 0
-            if str(block.get("kind") or "") == "ast":
-                if block_id not in attached_ids:
-                    problems.append(
-                        f"{rel}:{line_no}: kind=ast block {block_id} attaches to nothing"
-                    )
-            elif str(block.get("kind") or "") == "span":
-                if block.get("span_lineno_start") is None:
-                    problems.append(
-                        f"{rel}:{line_no}: span block {block_id} has no matching "
-                        f"@beacon-close block"
-                    )
-        for node in entries:
-            note = str(node.get("note") or "")
-            records = [
-                payload
-                for kind, payload in _engine.parse_mapped_note(note)
-                if kind == "beacon"
-            ]
-            if len(records) < 2:
-                continue
-            record_ids = [str(r.get("id") or "") for r in records]
-            attach_lines = [
-                b.get("comment_line") or 0
-                for bid in record_ids
-                for b in by_id.get(bid, [])
-            ]
-            line_no = max(attach_lines) if attach_lines else 0
-            problems.append(
-                f"{rel}:{line_no}: two beacon blocks attach to one symbol "
-                f"({', '.join(record_ids)})"
-            )
+        findings.extend(repo.findings(rel))
 
     entries = collect_entries(repo)
     counts = label_counts(entries)
@@ -1522,10 +1493,13 @@ def cmd_check(args) -> int:
             problems.append(f"slices: {path.name} is stale; run slice --write")
 
     out = sys.stdout.buffer
+    for row in findings:
+        out.write((f"{row['file']}:{row['line']}: {row['severity']} {row['code']}: "
+                   f"{row['message']}\n").encode("utf-8"))
     for problem in problems:
         out.write((problem + "\n").encode("utf-8"))
     out.flush()
-    return 1 if problems else 0
+    return 1 if problems or any(row["severity"] in {"error", "warning"} for row in findings) else 0
 
 
 def cmd_init(args) -> int:
