@@ -27,7 +27,7 @@ Node = Dict
 #   role=reconcile_tree,
 #   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,ra-carto-jobs,
 #   kind=ast,
-#   comment=Keeps the public reconcile signature and original ordered I/O in the owning loop task while sequential empty-Context executor advances perform every data decision; callback results and exceptions return to H phase handlers and no cache or ownership authority enters a worker.,
+#   comment=Keeps the public reconcile signature and original ordered I/O in the owning loop task while sequential empty-Context executor advances perform every data decision; task-path debug failures retain FILE best-effort behavior and journal or arbitrary callback failures return to H phase handlers without a cache or ownership authority in the worker.,
 # ]
 async def reconcile_tree(
     source_json: Union[List[Node], Dict],
@@ -92,7 +92,9 @@ async def reconcile_tree(
                         failure = await run_carto_cpu(
                             "reconcile:diagnostics", sink.append_batch, step.diagnostics,
                         )
-                        if failure is not None:
+                        # The FILE log callback swallowed debug I/O failures;
+                        # journal failures still re-enter H's journal handler.
+                        if failure is not None and step.diagnostics[0][0] != "log":
                             raise failure
                     else:
                         for kind, value, timestamp in step.diagnostics:

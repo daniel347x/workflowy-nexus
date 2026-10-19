@@ -498,7 +498,7 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
     phases, sends = [], []
     originals = {name: getattr(nexus, name) for name in (
         "_prepare_carto_file_facts", "_prepare_carto_file_tree", "_prepare_carto_source_file",
-        "_advance_carto_file_plan", "_log_carto_source_messages",
+        "_advance_carto_file_plan", "_log_carto_source_messages", "_write_carto_file_artifact",
     )}
     map_seen = []
     for name, original in originals.items():
@@ -624,6 +624,155 @@ async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed
             assert result["success"] and result["warning_count"] == 1
             assert events == (["seed", "reconcile"] if case == "dry" else ["diagnostic", "seed", "header", "reconcile"])
             assert context.job_control.cpu_failure is None, "nonfatal diagnostic write promoted to planner failure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_file_artifacts_and_progress_are_joined_task_local_data(task_core_environment, monkeypatch, fail_first):
+    """Real FILE/driver/sink over two disjoint holds and one shared fake client."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus, api_client_etch as etch
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    from workflowy_mcp.client.carto_reconcile_cpu import CartoDiagnosticSink
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, MUTATION_LOCK_STATE, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    from workflowy_mcp.models import NetworkError
+    env, loop_thread = task_core_environment, threading.get_ident()
+    names = ("first", "second")
+    paths = {name: env.path / f"{name}.py" for name in names}
+    rows = {}
+    contexts, owners, results, operations = {}, {}, {}, {}
+    for name, path in paths.items():
+        path.write_text(f"def {name}():\n    return 1\n", encoding="utf-8")
+        rows[node_uuid(name)] = {"id": node_uuid(name), "name": path.name,
+                                 "note": f"Path: {path}\nLINE COUNT: 999\n"}
+        directory = env.path / name
+        directory.mkdir()
+        (directory / "job.json").write_text(json.dumps({"job_id": name, "job_type": "CARTO_REFRESH",
+            "status": "running", "progress": {"nodes_created": 0, "nodes_updated": 0}}))
+    client = make_boundary_capable(SimpleNamespace(), nodes=rows.values())
+    original_artifact, original_sink, original_driver = nexus._write_carto_file_artifact, CartoDiagnosticSink._append_batch, driver.reconcile_tree
+    entered = {name: threading.Event() for name in names}
+    released = threading.Event()
+    artifact_kinds, sink_threads = [], []
+    marker = contextvars.ContextVar("file-artifact-marker", default="empty")
+    def data_context():
+        assert threading.get_ident() != loop_thread, "FILE artifact serialized on event loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None and marker.get() == "empty"
+    def artifact(kind, values):
+        data_context()
+        assert not any(callable(value) for value in values.values())
+        artifact_kinds.append(kind)
+        if kind == "source":
+            name = Path(values["source_path"]).stem
+            entered[name].set()
+            assert released.wait(10), "test failed to release joined source writer"
+        return original_artifact(kind, values)
+    def sink(self, events):
+        data_context()
+        sink_threads.append(str(self.journal_path))
+        return original_sink(self, events)
+    monkeypatch.setattr(nexus, "_write_carto_file_artifact", artifact)
+    monkeypatch.setattr(CartoDiagnosticSink, "_append_batch", sink)
+    wrong = env.path / "wrong-environment-job.json"
+    wrong.write_text("unchanged sentinel")
+    monkeypatch.setenv("CARTO_JOB_FILE", str(wrong))
+    monkeypatch.setenv("CARTO_JOB_DIR", str(env.path / "wrong-environment-dir"))
+    def loop_context():
+        context = runtime.current_carto_job_context()
+        name = context.job_dir.name
+        assert threading.get_ident() == loop_thread and asyncio.current_task() is owners[name]
+        assert current_operation_cache().operation_id == operations[name] and held_mutation_lock_regions()
+        return name
+    async def update(node_id, request):
+        loop_context()
+    async def create(request, **kwargs):
+        name = loop_context()
+        return SimpleNamespace(id=node_uuid("created-" + name))
+    async def listed(request):
+        loop_context()
+        return [], None
+    async def move(*args, **kwargs):
+        loop_context()
+    client.update_node, client.create_node, client.list_nodes, client.move_node = update, create, listed, move
+    client._mark_nodes_export_dirty = lambda ids: None
+    async def reconcile(**kwargs):
+        name = loop_context()
+        await original_driver(**kwargs)
+        if fail_first and name == "first":
+            raise ValueError("fixture post-reconcile failure")
+    monkeypatch.setattr(driver, "reconcile_tree", reconcile)
+    async def run(name):
+        owners[name] = asyncio.current_task()
+        control = runtime.CartoJobControl(task=owners[name])
+        context = contexts[name] = job_context(env.path / name, control)
+        previous_sink = object()
+        context.diagnostic_sink = previous_sink
+        marker_token = marker.set(name)
+        try:
+            with runtime.carto_job_scope(context), etch.weave_log_scope(str(env.path / (name + "-outer.json"))):
+                async with cache_operation_boundary(client, "n07-file-artifacts-" + name) as snapshot:
+                    operations[name] = snapshot.operation_id
+                    async with mutation_region_locks(client=client, operation_label="n07-artifacts-" + name,
+                        region_factory=lambda proof: (build_region_subtree(node_uuid(name), cache_by_id=proof.nodes_by_id),),
+                        hold_mode="long_lived", expected_duration_seconds=None):
+                        try:
+                            results[name] = await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(client, node_uuid(name))
+                        except NetworkError as exc:
+                            assert fail_first and name == "first" and "fixture post-reconcile failure" in str(exc.details)
+                            results[name] = exc
+                        assert held_mutation_lock_regions() and control.cpu_future is None
+                        assert context.diagnostic_sink is previous_sink, "FILE leaked its diagnostic sink on success/failure"
+                        assert etch._current_weave_context.get() == str(env.path / (name + "-outer.json"))
+            assert runtime.current_carto_job_context() is None and etch._current_weave_context.get() is None
+        finally:
+            marker.reset(marker_token)
+    tasks = [asyncio.create_task(run(name)) for name in names]
+    try:
+        for event in entered.values():
+            assert await asyncio.to_thread(event.wait, 10), "file artifact worker never became outstanding"
+        assert all(not task.done() for task in tasks), "file released ownership before joined artifact completion"
+    finally:
+        released.set()
+        await asyncio.gather(*tasks)
+    assert not held_mutation_lock_regions() and runtime.current_carto_job_context() is None
+    assert {"source", "log", "progress", "journal-open", "journal-finish"} <= set(artifact_kinds)
+    assert "journal-entry" not in artifact_kinds, "job used the loop-side legacy journal callback"
+    for name in names:
+        artifacts = env.path / name / "file_refresh"
+        sources = list(artifacts.glob("*file_refresh*.json"))
+        sources = [path for path in sources if not path.name.endswith(".weave_journal.json")]
+        assert len(sources) == 1
+        source = json.loads(sources[0].read_text())
+        assert source["export_root_id"] == node_uuid(name)
+        journal_path = sources[0].with_suffix(".weave_journal.json")
+        journal = json.loads(journal_path.read_text())
+        assert journal["entries"], "joined diagnostic sink lost the real reconcile journal"
+        assert journal["last_run_completed"] is (not fail_first or name != "first")
+        assert journal["phase"] == ("error" if fail_first and name == "first" else "completed")
+        assert str(journal_path) in sink_threads
+        progress = json.loads(contexts[name].job_file.read_text())["progress"]
+        assert progress["nodes_created"] == 1 and progress["nodes_updated"] == 1
+        assert contexts[name].progress["nodes_created"] == 1 and contexts[name].progress["nodes_updated"] == 1
+    assert wrong.read_text() == "unchanged sentinel" and not (env.path / "wrong-environment-dir").exists()
+
+
+@pytest.mark.asyncio
+async def test_job_debug_path_failure_keeps_original_best_effort_semantics(scrubbed_runtime, monkeypatch):
+    from workflowy_mcp.client.carto_reconcile_cpu import CartoDiagnosticSink
+    from n07_job_harness import run_reconcile_oracle, reconcile_oracle_cases
+    context = job_context(scrubbed_runtime, runtime.CartoJobControl(task=asyncio.current_task()))
+    context.diagnostic_sink = CartoDiagnosticSink(debug_path=scrubbed_runtime / "missing" / "debug.log")
+    with runtime.carto_job_scope(context):
+        result = await run_reconcile_oracle(reconcile_oracle_cases()["normalized_noop"], monkeypatch)
+    assert result["error"] is None
+    assert context.job_control.cpu_failure is None, "best-effort debug failure latched as operational failure"
 
 
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):

@@ -75,6 +75,34 @@ def job_context(path, control):
     return CartoJobContext(path / "job.json", path, path / "job.log", job_control=control)
 
 
+def joined_file_progress_closure(path, name):
+    """LE1PTI: extract the real now-async FILE closure, never a test reimplementation.
+
+    The three old progress tests keep their assertions and synchronous test
+    coordination. Only the moved execution lever joins the actual disk future.
+    The retained folder closure continues through their unchanged extractor.
+    """
+    import ast
+    from pathlib import Path
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.carto_job_runtime import current_carto_job_context, run_carto_cpu
+    tree = ast.parse(Path(nexus.__file__).read_text())
+    definition = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
+    setup = ast.parse('_carto_ops = 0\n_carto_pending = {"nodes_created": 0, "nodes_updated": 0, "nodes_moved": 0, "nodes_deleted": 0}\n_carto_retry_counts = {}\n').body
+    tail = ast.parse(f'return {name}, locals()').body
+    factory = ast.FunctionDef(name="factory", args=ast.arguments(
+        posonlyargs=[], args=[ast.arg(arg="carto_job_file")], kwonlyargs=[], kw_defaults=[], defaults=[],
+    ), body=setup + [definition] + tail, decorator_list=[])
+    module = ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[]))
+    namespace = {"run_carto_cpu": run_carto_cpu, "current_carto_job_context": current_carto_job_context,
+                 "_write_carto_file_artifact": nexus._write_carto_file_artifact}
+    exec(compile(module, str(nexus.__file__), "exec"), namespace)
+    closure, state = namespace["factory"](str(path))
+    def joined(**kwargs):
+        return asyncio.run(closure(**kwargs))
+    return joined, state
+
+
 def job_region_geometry():
     """Literal real/GUI disagreement; no production selector builds the oracle."""
     from n05_region_harness import graph_cache, node_uuid
