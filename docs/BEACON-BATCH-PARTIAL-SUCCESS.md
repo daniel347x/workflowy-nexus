@@ -88,7 +88,11 @@ seven no-plan helpers consume the same physical selector,
 planner and byte publisher. Vue uses section-owned records: legacy template/style
 absolute updates and deletes remain supported; tags deltas stay script-only.
 Markdown uses MD_PATH plus the caller's occurrence among all current headings;
-creates retain a supplied note id, minting only when none is carried. Ordinary
+creates retain a supplied note id, including a duplicate, minting only when none
+is carried. Minted ids check every current record id (all sections, complete or
+not); explicit plan sets also include already allocated creates. Repeated random
+collisions fall back to deterministic numeric allocation, never a refused create.
+Ordinary
 synchronization still prefers an independently attached note id over
 an unbacked cache ordinal. The opt-in
 `intent="rehydrate"` restores the chosen heading's scoped id/kind/show_span/comment

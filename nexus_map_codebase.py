@@ -8803,13 +8803,48 @@ def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert
 #   role=_generate_auto_beacon_hash,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
+#   comment=Samples one four-character suffix; the shared explicit-taken-set allocator owns collision checks and finite fallback.,
 # ]
 def _generate_auto_beacon_hash() -> str:
-    """Generate a short random hash for auto-beacon collision resistance.
+    """Sample a suffix; allocate_beacon_id owns collision checks and termination.
     
     Returns a 4-character lowercase alphanumeric string.
     """
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
+
+
+# @beacon[
+#   id=beacon-writeback@allocate_beacon_id,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=Allocates against an explicit file+planned id set without IO or mutating it; preserves random four/eight-character and plain kit conventions, then uses a deterministic finite numeric fallback even if every random draw repeats.,
+# ]
+def allocate_beacon_id(taken_ids, *, base_id: str, random_parts: int = 0) -> str:
+    """Allocate a new id, never validate or replace a caller-supplied id.
+
+    ``taken_ids`` includes every current record (complete or not, all sections)
+    and already planned creates. Callers retain returned ids in their own plan
+    set. ``base_id`` includes the random separator, if any: code uses
+    ``auto-beacon@qualname-`` with one part, Markdown ``auto-beacon@`` with two,
+    and the kit ``label@qualname`` with none. No file/repository read occurs.
+    Four random attempts retain today's convention; zero-token fallback and
+    then numeric suffixes depend only on the inputs, not the exhausted draws.
+    """
+    taken = set(taken_ids)
+    if random_parts:
+        for _attempt in range(4):
+            candidate = base_id + "".join(_generate_auto_beacon_hash() for _ in range(random_parts))
+            if candidate not in taken:
+                return candidate
+    fallback = base_id + "0000" * random_parts
+    if fallback not in taken:
+        return fallback
+    # At most len(taken) candidates can be occupied. This finite range always
+    # contains a free suffix, including when a patched random source repeats.
+    for suffix in range(2, len(taken) + 3):
+        candidate = f"{fallback}-{suffix}"
+        if candidate not in taken:
+            return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -9339,6 +9374,76 @@ def _beacon_header_identity(name: str) -> str:
     return strip_leading_decoration_symbols(split_name_and_tags(name)[0]).strip()
 
 
+# @beacon[
+#   id=beacon-writeback@beacon_id_resemblance,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=Returns file-local R3 enclosing-path R7 near-spelling and R8 other-symbol suggestions from an already observed attachment index; folds CamelCase case edge underscores and hyphens; evidence never selects refuses or renames a target and performs no IO.,
+# ]
+def beacon_id_resemblance(snapshot: SourceSnapshot, block: dict | None, anchor: dict | None,
+                          anchors: list[dict], blocks: list[dict]) -> list[dict]:
+    """Advisory resemblance evidence, not an attachment or mutation policy.
+
+    Uses only the same snapshot's existing outline and structures. Compatible
+    exact/folded/variant/word-slug ids and unrelated concept ids are quiet.
+    Cross-file history/dependants require a preview, not a mutation-loop scan.
+    """
+    if block is None or anchor is None:
+        return []
+    fields = block["record"]["fields"]
+    bid = fields.get("id") or ""
+    symbol = anchor.get("ast_qualname")
+    if not symbol:
+        return []  # no inferred AST identity for a span or a heading slug
+    import difflib
+
+    def fold(value):
+        value = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", value)
+        value = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
+        return ".".join(part.replace("-", "_").casefold().strip("_") for part in value.split("."))
+
+    tail = bid.split("@", 1)[-1]
+    core = re.sub(r"-[a-z0-9]{4}$", "", tail)
+    leaf = symbol.rsplit(".", 1)[-1]
+    full, short = fold(symbol), fold(leaf)
+    # Keep the unsuffixed interpretation too: a real four-letter variant word
+    # is not necessarily a random token.
+    if any(value in {symbol, leaf} or fold(value) in {full, short} for value in (tail, core)):
+        return []
+    folded = fold(core)
+    core_leaf = folded.rsplit(".", 1)[-1]
+    others = [a for a in anchors if a.get("ast_qualname") and a["ast_qualname"] != symbol
+              and (fold(a["ast_qualname"]) == folded or
+                   ("." not in folded and fold(a["ast_qualname"].rsplit(".", 1)[-1]) == folded))]
+    relation = None
+    if others:
+        relation = "R8"
+    elif "." in core and core_leaf == short:
+        relation = "R3"
+    elif len(short) >= 3 and (core_leaf.startswith(short) or core_leaf.endswith(short)):
+        return []
+    else:
+        words, symbol_words = set(core_leaf.split("_")), set(short.split("_"))
+        if words <= symbol_words or len(words & symbol_words) / max(1, len(words | symbol_words)) >= 0.34:
+            return []
+        if difflib.SequenceMatcher(None, core_leaf, short).ratio() >= 0.8:
+            relation = "R7"
+    if relation is None:
+        return []
+    named = []
+    for other in others:
+        attached = [b for b in blocks if b.get("anchor") is other]
+        named.append({**_beacon_anchor_descriptor(other), "has_beacon": bool(attached),
+                      "beacon_ids": [b["record"]["fields"].get("id") for b in attached]})
+    return [{"type": "id_symbol_resemblance", "relation": relation, "advisory": True,
+             "file": snapshot.canonical_path, "beacon_id": bid, "line": block["record"]["line"],
+             "id_symbol": core, "attached_symbol": _beacon_anchor_descriptor(anchor),
+             "named_symbols": named, "role": fields.get("role"),
+             "enclosing_path": {"id": core.rpartition(".")[0], "current": symbol.rpartition(".")[0]}
+             if relation == "R3" else None,
+             "suggestions": ["rename_id", "relocate", "edit_descriptive_field", "keep"]}]
+
+
 def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
     """Project ordered cached AST signatures; an ordinal alone proves nothing.
 
@@ -9366,7 +9471,7 @@ def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
 #   id=beacon-writeback@select_beacon_block_for_node,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=Pure anchor-first physical selector over the shared attachment index; current AST witnesses or Markdown path+occurrence identify twins; rehydrate restores only the chosen heading even when its supplied id exists elsewhere; ordinary stale identities conflict and incomplete claimed records never become absence.,
+#   comment=Pure anchor-first physical selector over the shared attachment index; current AST witnesses or Markdown path+occurrence identify twins and rehydrate names its heading first; stale identities conflict and incomplete records never become absence; file-local resemblance is advisory data only.,
 # ]
 def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, target: dict) -> dict:
     """Return selected/adopt/create/satisfied_noop/conflict/candidates.
@@ -9378,6 +9483,7 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     Markdown's caller-supplied occurrence resolves against every current disk
     heading, using the same path matcher as the plan path. ``rehydrate`` is
     heading-authoritative: a supplied id elsewhere never redirects that write.
+    File-local id resemblance is returned after selection, never used to choose.
     """
     language = structures["language"]
     index = beacon_attachment_index(snapshot, structures.get("outline", []), structures)
@@ -9427,6 +9533,7 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
                                                        "end_line": len(snapshot.physical_lines)}
         if error_kind:
             answer.update(error_kind=error_kind, error=error)
+        answer["resemblance_evidence"] = beacon_id_resemblance(snapshot, block, anchor, index["anchors"], index["blocks"])
         return answer
 
     def choose(block, anchor=None, adopted=False):
@@ -9549,7 +9656,7 @@ def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=
 #   id=beacon-writeback@plan_beacon_node_mutation,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=One pure delta/absolute/rehydrate planner resolves scoped fields and label removals/adoption; heading rehydration restores supplied id kind show_span and comment while ordinary updates preserve them; emits bounded field splices or selected-owned deletion and U02 plans without IO or reselection.,
+#   comment=One pure delta/absolute/rehydrate field planner preserves unrequested fields and supplied ids, returns advisory resemblance without affecting edits, and emits bounded field splices selected-owned deletion or create and U02 plans without IO or reselection.,
 # ]
 def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent: dict) -> dict:
     """Plan exact-token deltas, absolute/adoption or rehydrate fields without IO.
@@ -9563,6 +9670,7 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
     scoped header supplies id/kind/show_span/comment; labels come from name
     tags, and no role is minted. Ordinary updates preserve id/kind/show_span;
     explicit scoped note comments retain their established authority.
+    Resemblance suggestions are carried as data and never affect these decisions.
     """
     target = selection["target"]
     language = target["language"]
@@ -9573,6 +9681,8 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
               "candidates": selection["candidates"], "diagnostics": list(selection["diagnostics"]),
               "physical_witness": selection.get("physical_witness"), "beacon_id": beacon.get("id"),
               "disk_comment": beacon.get("comment"), "noop_reason": None}
+    result["resemblance_evidence"] = list(selection.get("resemblance_evidence", ()))
+    result["diagnostics"].extend(result["resemblance_evidence"])
 
     def fail(kind, error):
         result.update(success=False, error_kind=kind, error=error, planned_operation=None)
@@ -10081,7 +10191,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Shared executor revalidates the pinned physical witness and consumes the one planner's U02 field edits; retains plan-side field diagnostics in the commit result and delegates all proof and publication to beacon_edits without id-cardinality selection.,
+#   comment=Shared executor revalidates the physical witness, collision-checks minted creates against every snapshot id, and consumes the one planner's U02 edits; projects field and advisory resemblance data without changing selection and delegates proof and publication to beacon_edits.,
 # ]
 def _execute_beacon_write_plan(
     *,
@@ -10093,12 +10203,14 @@ def _execute_beacon_write_plan(
     write_plan,
     occurrence: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Revalidate a physical operand, publish field edits and retain field errors.
+    """Revalidate a physical operand, allocate creates and publish field edits.
 
     Mismatch semantics (contract): a raw-bytes SHA divergence is
     ``source_changed_since_plan``; EVERY OTHER divergence (source path,
     planned operation, selected physical target) is ``plan_mismatch``.
     Either way ``{success: False, ...}`` with ZERO bytes written.
+    Minting checks all snapshot record ids; supplied ids are never reallocated.
+    Resemblance evidence is projected without changing the executable operand.
     """
     result: Dict[str, Any] = {
         "language": language,
@@ -10160,11 +10272,10 @@ def _execute_beacon_write_plan(
             result.update(error="existing_comment_present", existing_comment=live_comment, error_kind="plan_mismatch")
             return result
     if planned_op == "create" and not bid:
-        # Existing minting policy; collision-checked allocation is U03 leg 5.
-        if language == "markdown":
-            bid = f"auto-beacon@{_generate_auto_beacon_hash()}{_generate_auto_beacon_hash()}"
-        else:
-            bid = f"auto-beacon@{target.get('ast_qualname')}-{_generate_auto_beacon_hash()}"
+        taken = {o["value"] for r in structures["records"] for o in r.get("occurrences", ()) if o["key"] == "id"}
+        bid = allocate_beacon_id(taken, base_id=("auto-beacon@" if language == "markdown" else
+                                 f"auto-beacon@{target.get('ast_qualname')}-"),
+                                 random_parts=2 if language == "markdown" else 1)
     mutation = plan_beacon_node_mutation(snapshot, selection, {
         "kind": target["operation"], "planned_operation": planned_op,
         "intended_labels": intended_labels, "resolved_comment": resolved_comment,
@@ -10195,6 +10306,7 @@ def _execute_beacon_write_plan(
             "diagnostics": list(getattr(write_plan, "diagnostics", ())) + [
                 d for d in mutation["diagnostics"] if d not in getattr(write_plan, "diagnostics", ())],
             "candidates": mutation["candidates"],
+            "resemblance_evidence": mutation["resemblance_evidence"],
         }
     )
     return result
@@ -10204,7 +10316,7 @@ def _execute_beacon_write_plan(
 #   id=beacon-writeback@_update_beacon_from_node_absolute,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=One shared recipe for all seven legacy writers: one snapshot and selection over AST or Markdown path+occurrence and Vue section records, one absolute/rehydrate field plan (creates materialize a note-carried Markdown id or the language convention) and one U02 commit; projects evidence with no private field policy.,
+#   comment=One shared recipe for all seven legacy writers: one snapshot selection and absolute/rehydrate field plan, supplied Markdown ids or collision-checked language-convention creates, and one U02 commit; projects field and advisory resemblance evidence with no private policy.,
 # ]
 def _update_beacon_from_node_absolute(
     language: str,
@@ -10224,7 +10336,8 @@ def _update_beacon_from_node_absolute(
          qualname or Markdown path+occurrence, using Vue's section records;
       3. ``plan_beacon_node_mutation`` with absolute or opt-in rehydrate intent;
          creates retain Markdown's supplied note id, otherwise mint the current
-         language convention and re-plan on the SAME snapshot and selection;
+          language convention collision-free against all snapshot record ids,
+          then re-plan on the SAME snapshot and selection;
       4. project the plan's evidence (never its edit plan or selection
          objects), then ``commit_beacon_edit_plan`` the non-noop plan.
 
@@ -10275,9 +10388,10 @@ def _update_beacon_from_node_absolute(
     if mutation.get("success") and mutation.get("planned_operation") == "create":
         create_id = note_beacon_id if language == 'markdown' else None
         if not create_id:
-            suffix = _generate_auto_beacon_hash()
-            create_id = (f'auto-beacon@{suffix}{_generate_auto_beacon_hash()}' if language == 'markdown'
-                         else f'auto-beacon@{ast_qualname}-{suffix}')
+            taken = {o["value"] for r in structures["records"] for o in r.get("occurrences", ()) if o["key"] == "id"}
+            create_id = allocate_beacon_id(taken, base_id=('auto-beacon@' if language == 'markdown' else
+                                          f'auto-beacon@{ast_qualname}-'),
+                                          random_parts=2 if language == 'markdown' else 1)
         mutation = plan_beacon_node_mutation(snapshot, selection, {**intent, "create_id": create_id})
 
     selected_block = selection.get("block")
@@ -10293,7 +10407,7 @@ def _update_beacon_from_node_absolute(
     else:
         result["slice_labels"] = ",".join(mutation.get("intended_slice_labels") or ())
     result["comment"] = mutation.get("resolved_comment", selected_fields.get("comment"))
-    for key in ("candidates", "diagnostics", "physical_witness", "field_errors",
+    for key in ("candidates", "diagnostics", "physical_witness", "field_errors", "resemblance_evidence",
                 "removed_labels", "adoption_additive", "comment_outcome",
                 "comment_conflict", "comment_warning", "noop_reason",
                 "error_kind", "error"):

@@ -149,6 +149,11 @@ Remaining limits are separate from that structural contract:
   policy: the selector resolves each anchor before considering id multiplicity.
   Vue's legacy lost-bracket path uses section-owned records; an incomplete
   template delete does not hide a complete script neighbour.
+- The planner and writers return file-local R3 enclosing-path, R7 near-spelling
+  and R8 other-symbol resemblance suggestions, using only the retained snapshot.
+  They are information, never selection, refusal or automatic rename authority;
+  unrelated concept ids stay valid. Public finding codes/projection remain the
+  findings/integration work.
 - A second Markdown block on a heading can show as `block_not_mapped`, not
   `two_blocks_one_symbol`. Markdown writer targets remain heading lines.
 - The check's writer view tests updates on mapped symbols, not every possible

@@ -372,9 +372,10 @@ def test_seven_legacy_adapters_have_exact_delegation_and_one_publication_recipe(
     calls = Counter(ast.unparse(n.func) for n in ast.walk(recipe) if isinstance(n, ast.Call))
     assert {name: calls[name] for name in ('read_source_snapshot', '_beacon_selection_structures',
         'select_beacon_block_for_node', 'plan_beacon_node_mutation', 'commit_beacon_edit_plan',
-        '_generate_auto_beacon_hash')} == {'read_source_snapshot': 1, '_beacon_selection_structures': 1,
+        'allocate_beacon_id')} == {'read_source_snapshot': 1, '_beacon_selection_structures': 1,
             'select_beacon_block_for_node': 1, 'plan_beacon_node_mutation': 2,
-            'commit_beacon_edit_plan': 1, '_generate_auto_beacon_hash': 2}
+            'commit_beacon_edit_plan': 1, 'allocate_beacon_id': 1}
+    assert calls['_generate_auto_beacon_hash'] == 0
     assert not any(calls[n] for n in ('_commit_beacon_row_changes', '_find_anchor_matched_beacons',
         '_find_beacon_close_block_extent', '_build_beacon_block_for_language', '_extract_show_span_from_note'))
     assert '_find_vue_beacon_block_by_exact_id' not in functions
