@@ -499,6 +499,7 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
     originals = {name: getattr(nexus, name) for name in (
         "_prepare_carto_file_facts", "_prepare_carto_file_tree", "_prepare_carto_source_file",
         "_advance_carto_file_plan", "_log_carto_source_messages", "_write_carto_file_artifact",
+        "_carto_list_node_values",
     )}
     map_seen = []
     for name, original in originals.items():
@@ -528,8 +529,21 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
         assert kwargs["source_json"]["export_root_children_status"] == "complete"
         assert "carto_identity_seed_report" in kwargs["source_json"]
         assert kwargs["dry_run"] is dry_run
+        values = await kwargs["list_nodes"](file_id)
+        assert values == [{"id": "literal-child", "name": "value", "data": {"nested": [1, 2]}}]
         sends.append(("reconcile", kwargs["source_json"]))
         return {"fixture": "reconcile"}
+    class ListedValue:
+        def model_dump(self):
+            assert threading.get_ident() != loop_thread, "FILE list values serialized on loop"
+            assert current_operation_cache(required=False) is None and runtime.current_carto_job_context() is None
+            assert marker.get() == "empty"
+            return {"id": "literal-child", "name": "value", "data": {"nested": [1, 2]}}
+    async def listing(request):
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        assert held_mutation_lock_regions() and current_operation_cache().operation_id == operation_id
+        return [ListedValue()], None
+    client.list_nodes = listing
     client.update_node = update
     client._mark_nodes_export_dirty = lambda ids: None
     monkeypatch.setattr(driver, "reconcile_tree", reconcile)

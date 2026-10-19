@@ -6655,6 +6655,11 @@ def _prepare_carto_file_tree(flat_nodes):
     return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
 
 
+def _carto_list_node_values(nodes):
+    """Serialize exclusively returned list-node values, never a client or cache."""
+    return [node.model_dump() for node in nodes]
+
+
 # @beacon[
 #   id=carto-runtime@prepare-source-file,
 #   slice_labels=ra-carto-jobs,ra-reconcile,
@@ -17048,7 +17053,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Shared per-file F12+1 primitive joins data-only facts hierarchy source planning and ordered task-local artifact progress and diagnostic phases on its same-authority immutable view; sends stay on-loop in original order and paths-only sink plus weave scope reset in finally. U5 missing-source folder rerouting delete threshold and explicit force remain. Eligible FILE headers receive exactly one preserved-suffix count merge before reconcile; special targets keep their exemptions and bad fresh counts fail loudly.,
+    #   comment=Shared per-file F12+1 primitive joins facts hierarchy source planning list-model serialization and ordered task-local artifacts on its same-authority immutable view; original list sends remain on-loop then their exclusively returned values serialize off-loop. Paths-only sink and weave scope reset in finally. U5 root validity rerouting threshold force and eligible preserved-suffix header-count rules stay unchanged.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -17326,7 +17331,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 request = NodeListRequest(parentId=parent_uuid)
                 nodes, _ = await self.list_nodes(request)
                 stats["api_calls"] += 1
-                return [n.model_dump() for n in nodes]
+                return await run_carto_cpu("file:list-values", _carto_list_node_values, nodes)
 
             async def create_wrapper(parent_uuid: str, data: dict) -> str:
                 # Respect _position_hint if present (used by warning nodes to force top placement)
