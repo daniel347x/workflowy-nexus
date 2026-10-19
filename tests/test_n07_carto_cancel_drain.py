@@ -1339,3 +1339,104 @@ async def test_final_refresh_handoff_remains_accounted_during_drain(final_enviro
         delivery = srv._carto_final_delivery_task
         if delivery is not None:
             await delivery
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disturbance", ["user-cancel", "hard-barrier"])
+async def test_region_wait_preserves_ticket_deadline_and_rechecks_before_effect(real_job_environment, monkeypatch, disturbance):
+    """§7.2 rows3/5: a real short write races after claim admission.
+
+    Observe the actual N05 waiter, not a sleeping replacement job or a new
+    cancellation waiter. A request cannot shorten/reset its original bound;
+    after the short write publishes, user stop or the fresh barrier gate wins
+    before the Cartographer task's first effect.
+    """
+    from workflowy_mcp import carto_job_governance as gov, mutation_locks as locks
+    from workflowy_mcp.coherence.barrier import raise_global_dirty_barrier_async
+    env = real_job_environment
+    short_entered, release_short, waiting, requested = (asyncio.Event() for _ in range(4))
+    original_schedule, original_wait = env.server._schedule_carto_job, locks._wait_for_region_change
+    short = cancel_call = None
+    observations = []
+
+    async def send_gate(request):
+        if runtime.current_carto_job_context() is None and not short_entered.is_set():
+            short_entered.set()
+            await release_short.wait()
+    env.send_gate = send_gate
+
+    async def race_after_admission(spec):
+        nonlocal short
+        short = asyncio.create_task(real_note_edit(env, "symbol", "AST_QUALNAME: existing\nshort-before-job"))
+        await asyncio.wait_for(short_entered.wait(), 10)
+        return await original_schedule(spec)
+
+    async def observed_wait(waiter, *, deadline, timeout_seconds):
+        if runtime.current_carto_job_context() is not None:
+            observations.append((waiter, waiter.ticket, waiter.event, deadline, timeout_seconds))
+            waiting.set()
+        return await original_wait(waiter, deadline=deadline, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(env.server, "_schedule_carto_job", race_after_admission)
+    monkeypatch.setattr(locks, "_wait_for_region_change", observed_wait)
+    with reject_raw_job_cancel(env):
+        try:
+            ack = await launch_real_job(env, "file")
+            assert ack["success"], ack
+            job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+            await asyncio.wait_for(waiting.wait(), 10)
+            control = env.controls[job_id]
+            raw_attempts, raw_cancel = [], task.cancel
+            def counted_raw_cancel(*args, **kwargs):
+                raw_attempts.append((args, kwargs))
+                return raw_cancel(*args, **kwargs)
+            monkeypatch.setattr(task, "cancel", counted_raw_cancel)
+            waiter, ticket, event, deadline, timeout_seconds = observations[0]
+            assert waiter in locks._LOCKS.waiters and len(locks._LOCKS.waiters) == 1
+            assert not task.done() and not control.user_requested and not control.user_observed
+            await real_note_edit(env, "outside", "outside edit while actual job waiter is blocked")
+            assert env.probe.nodes[env.ids["outside"]]["note"] == "outside edit while actual job waiter is blocked"
+            if disturbance == "user-cancel":
+                request = runtime.CartoJobControl.request_user_cancel
+                def requested_stop(owner):
+                    request(owner)
+                    if owner is control:
+                        requested.set()
+                monkeypatch.setattr(runtime.CartoJobControl, "request_user_cancel", requested_stop)
+                cancel_call = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
+                await asyncio.wait_for(requested.wait(), 10)
+                assert control.user_requested and not control.user_observed
+                assert gov.carto_cancel_requested(ack["job_file"])
+            else:
+                await raise_global_dirty_barrier_async(env.paths, reason_code="verified_effect_unpublishable",
+                    transaction_id="fixture-wait-barrier", detail="suite-local barrier after admission")
+            # Neither front is allowed to raw-cancel the waiter, replace its
+            # event/ticket/deadline, or run a finalizer while it still waits.
+            assert not task.done() and not short.done()
+            assert waiter in locks._LOCKS.waiters and len(locks._LOCKS.waiters) == 1
+            assert (waiter.ticket, waiter.event, waiter.deadline) == (ticket, event, deadline)
+            assert all(row == (waiter, ticket, event, deadline, timeout_seconds) for row in observations)
+            assert not [e for e in env.events if e["job"] == job_id and e["kind"] in {"send", "cache-after", "finalizer-enter"}]
+            release_short.set()
+            await short
+            await task
+            assert not raw_attempts, "raw job cancellation was attempted even if the controller contained its error"
+            result = control.terminal_result
+            if disturbance == "user-cancel":
+                assert control.user_observed and result["status"] == "cancelled", result
+                assert (await cancel_call)["outcome"] == "cooperative"
+            else:
+                assert result["status"] == "failed" and result["error_kind"] == "coherence_barrier_active", result
+            own = [e for e in env.events if e["job"] == job_id]
+            assert not [e for e in own if e["kind"] in {"send", "cache-after"}], "waiting job made a first effect after stop/refusal"
+            assert [e["kind"] for e in own if e["kind"].startswith("finalizer-")] == ["finalizer-enter", "finalizer-exit"]
+            assert not locks._LOCKS.waiters and not locks.registry_held_regions().regions
+            assert not env.probe.violations
+        finally:
+            release_short.set()
+            if short is not None:
+                await short
+            if env.tasks:
+                await asyncio.gather(*env.tasks.values())
+            if cancel_call is not None:
+                await asyncio.gather(cancel_call, return_exceptions=True)
