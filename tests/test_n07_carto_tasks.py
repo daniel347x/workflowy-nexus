@@ -1338,6 +1338,7 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
         assert asyncio.current_task() is owner and held_mutation_lock_regions()
         assert current_operation_cache().operation_id == operation_id and output.read_text().endswith("\n")
         assert json.loads(path.read_text())["progress"]["current_phase"] == "phase8-refresh"
+        kwargs["job_context"].progress.update({"nodes_created": 1, "nodes_updated": 2, "nodes_moved": 3, "nodes_deleted": 4})
         events.append("inline")
         return {"status": "failed" if outcome == "phase8-error" else "completed", "result": {"success": outcome != "phase8-error"}}
     monkeypatch.setattr(pipeline, "_markdown_job_artifact", artifact)
@@ -1363,6 +1364,9 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
     assert result["success"] is (outcome not in {"render-error", "phase8-error"})
     assert stored["status"] == ("failed" if not result["success"] else "completed_with_warnings" if outcome in {"warnings", "dedup-error"} else "completed")
     if outcome != "render-error":
+        assert {key: stored["progress"][key] for key in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted")} == {
+            "nodes_created": 1, "nodes_updated": 2, "nodes_moved": 3, "nodes_deleted": 4,
+        }, "Markdown terminal artifact overwrote its inline FILE progress"
         assert events == ["phase-2-resolve-path", "phase-5-re-export", "phase-6-write-markdown", "write",
                           "phase-7-reapply-beacons", "reapply", "deduplicate", "eof", "phase8-refresh", "inline"]
         assert output.read_text() == "# Heading\n\nBody\n"
@@ -1638,6 +1642,203 @@ async def test_bulk_artifact_witness_rejects_inline_serialization(task_core_envi
     with pytest.raises(AssertionError, match="bulk artifact serialized on loop"):
         await test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(
             task_core_environment, monkeypatch, outcome,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_kind", ["file", "markdown"])
+async def test_disjoint_jobs_keep_cancel_progress_and_artifacts_task_local(task_core_environment, monkeypatch, cancel_kind):
+    """C07: real FILE and full Markdown/inline FILE over one fake client, no sockets."""
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus, api_client_etch as etch
+    from workflowy_mcp.client.api_client_core import operation_cancel_scope
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env, loop_thread = task_core_environment, threading.get_ident()
+    paths = {"file": env.path / "source.py", "markdown": env.path / "generated.md"}
+    paths["file"].write_text("def fixture_function():\n    return 1\n")
+    paths["markdown"].write_text("old disk content\n")
+    rows = [{"id": node_uuid(kind), "name": path.name, "note": f"Path: {path}\nLINE COUNT: 999\n"}
+            for kind, path in paths.items()]
+    rows.append({"id": node_uuid("heading"), "parent_id": node_uuid("markdown"),
+                 "name": "Sample", "note": "Body", "priority": 0})
+    client = make_boundary_capable(SimpleNamespace(_coherence_paths=lambda: None), nodes=rows)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    peer_entered, peer_release = threading.Event(), threading.Event()
+    original_file, original_markdown = nexus._write_carto_file_artifact, pipeline._write_generated_markdown
+    contexts, controls, operations, effects, results = {}, {}, {}, [], {}
+    wrong = env.path / "wrong-job.json"
+    wrong.write_text("wrong environment path must stay untouched")
+    monkeypatch.setenv("CARTO_JOB_FILE", str(wrong))
+    monkeypatch.setenv("CARTO_JOB_DIR", str(env.path / "wrong-directory"))
+    def wait_data():
+        assert threading.get_ident() != loop_thread and runtime.current_carto_job_context() is None
+        assert current_operation_cache(required=False) is None
+        entered.set()
+        assert release.wait(10), "fixture did not release the cancelled job data phase"
+    def file_artifact(kind, data):
+        if cancel_kind == "file" and kind == "source" and Path(data["source_path"]) == paths["file"]:
+            wait_data()
+            try:
+                return original_file(kind, data)
+            finally:
+                finished.set()
+        if kind == "journal-finish" and str(env.path / other_kind) in str(data["path"]):
+            peer_entered.set()
+            assert peer_release.wait(10), "fixture did not release peer journal writer"
+        return original_file(kind, data)
+    def markdown_disk(path, text=None, **kwargs):
+        if cancel_kind == "markdown" and kwargs.get("operation", "write") == "write":
+            wait_data()
+            try:
+                return original_markdown(path, text, **kwargs)
+            finally:
+                finished.set()
+        return original_markdown(path, text, **kwargs)
+    monkeypatch.setattr(nexus, "_write_carto_file_artifact", file_artifact)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", markdown_disk)
+    def loop(*, write=True):
+        context = runtime.current_carto_job_context()
+        kind = context.job_dir.name
+        assert asyncio.current_task() is controls[kind].task and threading.get_ident() == loop_thread
+        assert current_operation_cache().operation_id == operations[kind] and held_mutation_lock_regions()
+        assert not controls[kind].user_cancel_requested(), "peer or stopped job reached another send"
+        if write:
+            effects.append(kind)
+        return kind
+    async def export(node_id=None):
+        loop(write=False)
+        return await etch.export_nodes_impl(client, node_id=node_id)
+    async def update(node_id, request):
+        loop()
+    async def create(request, **kwargs):
+        kind = loop()
+        return SimpleNamespace(id=node_uuid("created-" + kind))
+    async def listed(request):
+        loop(write=False)
+        return [], None
+    async def moved(*args, **kwargs):
+        loop()
+    async def removed(*args, **kwargs):
+        loop()
+    async def refresh(**kwargs):
+        return await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(client, **kwargs)
+    def forbidden_setter(*args):
+        raise AssertionError("daemon job installed shared client cancellation state")
+    client.export_nodes, client.update_node, client.create_node = export, update, create
+    client.list_nodes, client.move_node, client.delete_node = listed, moved, removed
+    client.refresh_file_node_beacons = refresh
+    client._mark_nodes_export_dirty = lambda ids: None
+    client.set_operation_cancel_callback = forbidden_setter
+    async def run(kind):
+        directory = env.path / kind
+        directory.mkdir()
+        control = controls[kind] = runtime.CartoJobControl(task=asyncio.current_task())
+        context = contexts[kind] = job_context(directory, control)
+        context.job_file.write_text(json.dumps({"id": kind, "status": "running", "logs_path": str(context.log_file),
+                                                "progress": {}, "result_summary": {}}))
+        previous_sink = object()
+        context.diagnostic_sink = previous_sink
+        try:
+            with runtime.carto_job_scope(context), operation_cancel_scope(control.user_cancel_requested), etch.weave_log_scope(str(directory / "outer.json")):
+                async with cache_operation_boundary(client, "c07-" + kind) as proof:
+                    operations[kind] = proof.operation_id
+                    async with mutation_region_locks(client=client, operation_label="c07-" + kind,
+                        region_factory=lambda view: (build_region_subtree(node_uuid(kind), cache_by_id=view.nodes_by_id),),
+                        hold_mode="long_lived", expected_duration_seconds=None):
+                        try:
+                            if kind == "file":
+                                results[kind] = await refresh(file_node_id=node_uuid(kind), cancel_callback=control.user_cancel_requested)
+                            else:
+                                results[kind] = await pipeline.run_markdown_generate_pipeline(client=client, root_uuid=node_uuid(kind), job_file=str(context.job_file))
+                        finally:
+                            assert context.diagnostic_sink is previous_sink
+                            assert etch._current_weave_context.get() == str(directory / "outer.json"), "C07 task-local weave path was overwritten"
+                            assert control.cpu_future is None
+                            if kind == cancel_kind and entered.is_set():
+                                assert finished.is_set(), "C07 released ownership before its exact disk worker joined"
+        finally:
+            assert runtime.current_carto_job_context() is None and etch._current_weave_context.get() is None, "C07 task scopes did not reset"
+    stopped = asyncio.create_task(run(cancel_kind))
+    other_kind = "markdown" if cancel_kind == "file" else "file"
+    async def gate_or_task(event, task):
+        waiter = asyncio.create_task(asyncio.to_thread(event.wait, 10))
+        try:
+            await asyncio.wait((waiter, task), return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                await task
+                raise AssertionError("C07 job ended before its deterministic data gate")
+            assert await waiter, "C07 data gate never entered"
+        finally:
+            event.set()
+            await waiter
+    other = None
+    try:
+        await gate_or_task(entered, stopped)
+        controls[cancel_kind].request_user_cancel()
+        other = asyncio.create_task(run(other_kind))
+        await gate_or_task(peer_entered, other)
+        assert not other.done() and not stopped.done() and not finished.is_set()
+        before = contexts[other_kind].job_file.read_bytes()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+        assert not other.done() and controls[other_kind].cpu_future is not None
+        assert contexts[other_kind].job_file.read_bytes() == before, "cancelled job rewrote its peer progress"
+        peer_release.set()
+        await other
+        assert results[other_kind]["success"]
+        assert controls[cancel_kind].user_observed and not controls[other_kind].user_requested
+        assert effects and set(effects) == {other_kind}
+        peer_progress = json.loads(contexts[other_kind].job_file.read_text())["progress"]
+        assert peer_progress["nodes_created"] + peer_progress["nodes_updated"] >= 1
+        assert wrong.read_text() == "wrong environment path must stay untouched"
+        assert not (env.path / "wrong-directory").exists()
+        assert os.environ["CARTO_JOB_FILE"] == str(wrong) and os.environ["CARTO_JOB_DIR"] == str(env.path / "wrong-directory")
+        for kind in ("file", "markdown"):
+            artifacts = contexts[kind].job_dir / "file_refresh"
+            if artifacts.exists():
+                for source in artifacts.glob("*file_refresh*.json"):
+                    if not source.name.endswith(".weave_journal.json"):
+                        assert json.loads(source.read_text())["export_root_id"] == node_uuid(kind)
+    finally:
+        release.set()
+        peer_release.set()
+        await asyncio.gather(*(task for task in (stopped, other) if task is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mechanism", ["weave-global", "client-setter"])
+async def test_c07_witness_rejects_legacy_process_state(task_core_environment, monkeypatch, mechanism):
+    """Run C07 with one test-local restoration of the retired process assumption."""
+    from workflowy_mcp.client import api_client_etch as etch, api_client_nexus as nexus
+    if mechanism == "weave-global":
+        class ProcessGlobalPath:
+            value = None
+            def get(self):
+                return self.value
+            def set(self, value):
+                previous, self.value = self.value, value
+                return previous
+            def reset(self, previous):
+                self.value = previous
+        monkeypatch.setattr(etch, "_current_weave_context", ProcessGlobalPath())
+    else:
+        original = nexus.WorkFlowyClientNexus.refresh_file_node_beacons
+        async def shared_setter(client, *args, **kwargs):
+            client.set_operation_cancel_callback(kwargs.get("cancel_callback"))
+            return await original(client, *args, **kwargs)
+        monkeypatch.setattr(nexus.WorkFlowyClientNexus, "refresh_file_node_beacons", shared_setter)
+    message = "C07 task-local weave path|C07 task scopes" if mechanism == "weave-global" else "shared client cancellation state"
+    with pytest.raises(AssertionError, match=message):
+        await test_disjoint_jobs_keep_cancel_progress_and_artifacts_task_local(
+            task_core_environment, monkeypatch, "file",
         )
 
 
@@ -2271,6 +2472,162 @@ async def test_admission_adapters_borrow_pinned_override_and_adopted_maps(scrubb
                 assert (await forwarding["adopt_fn"]())["view"] is fresh_map
     finally:
         operation_cache._OPERATION_CACHE_SNAPSHOT.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["PRE", "B0", "GESTURE", "INHERIT"])
+async def test_live_basis_uses_one_publisher_without_worker_bootstrap(claimed_task_environment, monkeypatch, form):
+    """C08: actual launch/selection/pin/bridge; phase8 inherits its Markdown parent."""
+    from types import SimpleNamespace
+    from pathlib import Path
+    from coherence_harness import make_coherence_root
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client.api_client_etch import export_nodes_impl
+    from workflowy_mcp.coherence.cache_view import CacheView
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache, publish_local_cache_view
+    from workflowy_mcp.coherence.schema import read_manifest, write_manifest, manifest_with_updates
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    env, server, client = claimed_task_environment, claimed_task_environment.server, claimed_task_environment.client
+    paths = make_coherence_root(env.path / "coherence", "a" * 32)
+    old_manifest = read_manifest(paths, required=True)
+    base_path = str(env.path / "diagnostic-base-never-loaded.json")
+    manifest = manifest_with_updates(old_manifest, base_snapshot_path=base_path, journal_head_seq=7, coherence_mode="transition")
+    write_manifest(paths, manifest, expected_epoch_id=old_manifest.epoch_id, expected_head_seq=0)
+    publisher = client._cache_view_publisher
+    initial = CacheView.build(epoch_number=manifest.epoch_number, epoch_id=manifest.epoch_id,
+        adopted_sequence=7, account_scope_id=manifest.account_scope_id,
+        nodes_export=publisher.capture().nodes_export)
+    publisher.publish(initial)
+    client._coherence_paths = lambda: paths
+    fresh_calls, selections, bodies, inherited = [], [], [], []
+    fresh_entered, fresh_release = asyncio.Event(), asyncio.Event()
+    # The fixture installs a fake selector for older tests. Here restore the
+    # actual public selection function and its actual borrowed-map helper.
+    monkeypatch.setattr(server, "_carto_select_snapshot", env.live_server_selection)
+    original_basis = server._carto_select_live_basis
+    async def basis(authority, freshness_disposition):
+        assert authority is client and authority._cache_view_publisher is publisher
+        value = await original_basis(authority, freshness_disposition)
+        selections.append(value)
+        assert value["cache_by_id"] is publisher.capture().nodes_by_id
+        return value
+    async def fresh(**kwargs):
+        assert current_operation_cache(required=False) is None and not held_mutation_lock_regions()
+        fresh_calls.append(kwargs)
+        if form == "B0":
+            assert runtime.current_carto_job_context() is not None
+            fresh_entered.set()
+            await fresh_release.wait()
+        return {"success": True}
+    monkeypatch.setattr(server, "_carto_select_live_basis", basis)
+    monkeypatch.setattr(server, "_cache_refresh_should_skip", lambda: False)
+    monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", fresh)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("C08 reached a client constructor or independent worker snapshot bootstrap")
+    monkeypatch.setattr(server, "WorkFlowyClient", forbidden)
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    async def work(**kwargs):
+        context = runtime.current_carto_job_context()
+        pin = current_operation_cache()
+        assert context.job_control.task is asyncio.current_task() and held_mutation_lock_regions()
+        assert client._cache_view_publisher is publisher and client._write_governor is governor
+        assert (pin.view.epoch_id, pin.view.adopted_sequence) == (manifest.epoch_id, 7)
+        bodies.append(pin.operation_id)
+        file_id = node_uuid("file")
+        def own_write(payload):
+            payload["nodes"] = [{**row, "name": "own visible write"} if str(row.get("id")) == file_id else row
+                                for row in payload["nodes"]]
+        publish_local_cache_view(publisher, own_write, reason="C08-own-write")
+        assert current_operation_cache().nodes_by_id[file_id]["name"] == "own visible write", "C08 own cache write was not visible in its operation"
+        latest = publisher.capture()
+        newer = CacheView.build(epoch_number=latest.epoch_number + 1, epoch_id="f" * 32,
+            adopted_sequence=0, account_scope_id=latest.account_scope_id,
+            nodes_export={"nodes": [*latest.nodes_export["nodes"], {"id": node_uuid("new-epoch-only"), "name": "unrelated"}]})
+        publisher.publish(newer)
+        await asyncio.sleep(0)
+        exported = await export_nodes_impl(client, node_id=file_id)
+        assert exported["nodes"][0]["name"] == "own visible write"
+        assert node_uuid("new-epoch-only") not in current_operation_cache().nodes_by_id, "C08 imported an unrelated newer generation mid-job"
+        assert current_operation_cache().view.epoch_id == manifest.epoch_id
+        return {"success": True, "nodes_updated": 1}
+    client.refresh_file_node_beacons = work
+    governor = client._write_governor
+    async def markdown(**kwargs):
+        before = len(fresh_calls), len(selections), current_operation_cache().operation_id, asyncio.current_task()
+        phase8 = await pipeline._run_phase8_refresh_inline(client, job_context=runtime.current_carto_job_context(), root_uuid=kwargs["root_uuid"])
+        after = len(fresh_calls), len(selections), current_operation_cache().operation_id, asyncio.current_task()
+        assert after == before, "inline INHERIT performed another selection or pin"
+        inherited.append(True)
+        return {"success": phase8["status"] == "completed", "phase8": phase8}
+    monkeypatch.setattr(pipeline, "run_markdown_generate_pipeline", markdown)
+    async def preparation(payload, selection):
+        assert payload["name"] == payload["note"] == ""
+        assert selection["cache_by_id"] is initial.nodes_by_id and held_mutation_lock_regions()
+        return {"success": True}
+    if form in {"GESTURE", "INHERIT"}:
+        selection = await server._carto_select_snapshot(reason="C08 gesture", source="C08", disposition_when_performed="gesture_performed") if form == "GESTURE" else None
+        ack = await server._start_carto_markdown_generate_job(node_uuid("file"), selected_snapshot=selection)
+    elif form == "B0":
+        ack = await server._start_carto_refresh_job(node_uuid("symbol"), "file", preparation=preparation,
+            frozen_payload={"name": "", "note": ""},
+            initial_footprint=gov.compute_footprint(str(env.path / "fixture.py"), node_uuid("file"), initial.nodes_by_id, kind="file"),
+            preparation_input_digest=gov.derive_preparation_input_digest("ast_beacon_write", node_uuid("symbol"), "", ""))
+        assert fresh_calls == [], "B0 did freshness before the ack"
+    else:
+        ack = await server._start_carto_refresh_job(node_uuid("file"), "file")
+    assert ack["success"], ack
+    task, control = server._carto_inprocess_tasks[ack["job_id"]], server._carto_job_controls[ack["job_id"]]
+    try:
+        if form == "B0":
+            await asyncio.wait_for(fresh_entered.wait(), 10)
+            assert not bodies and not task.done()
+            fresh_release.set()
+        await task
+    finally:
+        fresh_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert len(fresh_calls) == len(selections) == len(bodies) == 1
+    assert selections[0]["snapshot_path"] == base_path and not Path(base_path).exists()
+    assert selections[0]["snapshot_lineage"]["incorporated_through_seq"] == 0
+    assert selections[0]["live_basis_lineage"]["adopted_sequence"] == 7
+    assert selections[0]["freshness_disposition"] == ("gesture_performed" if form == "GESTURE" else "performed")
+    assert bool(inherited) is (form in {"GESTURE", "INHERIT"})
+    assert control.terminal_result["status"] == "completed", control.terminal_result.get("error") or control.terminal_result
+    assert not server._carto_inprocess_tasks and not tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mechanism", ["worker-bootstrap", "no-own-overlay", "import-new-epoch"])
+async def test_c08_witness_rejects_bootstrap_and_pin_neutralizations(claimed_task_environment, monkeypatch, mechanism):
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence import operation_cache
+    if mechanism == "worker-bootstrap":
+        async def legacy_basis(authority, freshness_disposition):
+            return server._select_manifest_linked_snapshot(authority, freshness_disposition=freshness_disposition)
+        monkeypatch.setattr(server, "_carto_select_live_basis", legacy_basis)
+        message = "independent worker snapshot bootstrap"
+    elif mechanism == "no-own-overlay":
+        monkeypatch.setattr(operation_cache, "_advance_task_snapshot", lambda *args, **kwargs: None)
+        message = "C08 own cache write was not visible"
+    else:
+        from dataclasses import replace
+        from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+        original = CacheViewPublisher.publish
+        def repin(publisher, view, *args, **kwargs):
+            result = original(publisher, view, *args, **kwargs)
+            pin = operation_cache.current_operation_cache(required=False)
+            if pin is not None and pin.owner is publisher:
+                operation_cache._OPERATION_CACHE_SNAPSHOT.set(replace(
+                    pin, view=view, nodes_export=view.nodes_export, nodes_by_id=view.nodes_by_id,
+                ))
+            return result
+        monkeypatch.setattr(CacheViewPublisher, "publish", repin)
+        message = "C08 imported an unrelated newer generation"
+    with pytest.raises(AssertionError, match=message):
+        await test_live_basis_uses_one_publisher_without_worker_bootstrap(claimed_task_environment, monkeypatch, "PRE")
 
 
 @pytest.mark.asyncio

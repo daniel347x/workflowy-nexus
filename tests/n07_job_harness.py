@@ -193,7 +193,8 @@ def claimed_task_environment(task_core_environment, monkeypatch):
         return {"snapshot_path": str(jobs / "diagnostic-only-base.json"),
                 "freshness_disposition": "performed",
                 "cache_by_id": env.client._cache_view_publisher.capture().nodes_by_id,
-                "snapshot_lineage": {"account_scope_id": "a" * 32}}
+                 "snapshot_lineage": {"account_scope_id": "a" * 32}}
+    env.live_server_selection = server._carto_select_snapshot
     monkeypatch.setattr(server, "_carto_select_snapshot", selection)
     async def noop(*args, **kwargs):
         pass

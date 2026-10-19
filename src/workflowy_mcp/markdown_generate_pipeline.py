@@ -122,7 +122,19 @@ async def _set_phase(
 
 
 def _markdown_job_snapshot(job):
-    """Detach fixed-shape loop state; owned result lists cannot change while joined."""
+    """Merge this task's acknowledged FILE counts, then detach fixed-shape values.
+
+    Inline phase8 flushes progress through the same job file. The pipeline's
+    earlier in-memory phase record must not overwrite those real counts with
+    its starting zeros when it next persists success or failure.
+    """
+    from .carto_job_runtime import current_carto_job_context
+    context = current_carto_job_context()
+    if context is not None:
+        progress = job.setdefault("progress", {})
+        for key in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted"):
+            if key in context.progress:
+                progress[key] = context.progress[key]
     return {**job, "progress": dict(job.get("progress") or {}),
             "result_summary": dict(job.get("result_summary") or {})}
 
@@ -621,7 +633,7 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str) -> 
 #   role=run_markdown_generate_pipeline,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Runs Markdown phases with joined explicit-path artifacts and task-local phase state; pure rendering warning formatting and disk work stay off-loop while phase8 awaits in the parent FILE grant and phase8 failure fails the parent without a child lifetime.,
+#   comment=Runs Markdown phases with joined explicit-path artifacts and task-local phase state; snapshots retain the same task phase8 FILE counters on success or failure instead of restoring starting zeros. Pure work stays off-loop and phase8 awaits in the parent grant without a child lifetime.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
