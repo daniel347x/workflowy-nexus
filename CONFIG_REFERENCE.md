@@ -29,7 +29,7 @@ Resolution order (first match wins):
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
 | `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
-| `mutationLockLongLivedRetryAfterSeconds` | float | no | Default 60.0, positive; retry advice when a long-lived holder or CARTO claim has no usable completion estimate. It never expires, releases or kills a holder. |
+| `mutationLockLongLivedRetryAfterSeconds` | float | no | Default 60.0, positive; retry advice for long-lived holders and Cartographer launch conflicts when no usable completion estimate exists. It never expires, releases or kills a holder, and it is not an acquisition wait bound. |
 
 ### `paths`
 
@@ -38,7 +38,7 @@ All optional. If a field is omitted, the server falls back to portable per-user 
 | Field | Type | Notes |
 |---|---|---|
 | `nexusRunsBase` | string | Base directory for NEXUS run artifacts (terrain JSON, gem JSON, journals). |
-| `cartographerJobsDir` | string | Directory for detached CARTO_REFRESH job JSON files and the whole account coherence artifact set, including `.coherence/<account>/writer.lock`. All full entries for that account use the same configured root; relocation is an offline move of the whole set, not a second writer domain. |
+| `cartographerJobsDir` | string | Directory for Cartographer job JSON files and the whole account coherence artifact set, including `.coherence/<account>/writer.lock`. All full entries for that account use the same configured root; relocation is an offline move of the whole set, not a second writer domain. |
 | `cartographerFileRefreshDir` | string | Directory for per-file Cartographer F12 refresh artifacts. |
 | `windsurfExeCandidates` | list of strings | Ordered list of candidate paths to `Windsurf.exe` for F9 "open node in editor". The server tries each in order, then falls back to standard install locations. Omit if you don't use F9. |
 

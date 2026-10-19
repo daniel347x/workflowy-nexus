@@ -653,5 +653,6 @@ may be removed by F12+1. Keep durable commentary/captures outside mapped
 source regions (or in supported disk-backed workflows). The developer vault
 was verified to contain no salvageable subtrees, so no migration was
 required. The detached WEAVE `enchanted`/`direct` worker modes and the JEWEL
-UUID write-back machinery were removed in the same pass; the governed CARTO
-worker supports exactly `carto_refresh` and `markdown_generate`.
+UUID write-back machinery were removed in that earlier pass. Cartographer
+refresh, Markdown generation (with inline phase 8), and bulk apply now run as
+daemon tasks; the unused `weave_worker` process entry remains only until CUT-2B.

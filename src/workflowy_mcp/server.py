@@ -17412,10 +17412,14 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public system family. Six thin async handlers unpack registry-validated params into existing internal implementations; the registry is the sole source for dispatch, aliases, schemas, describe output, effects, async metadata, and examples.,
+#   comment=Assembly point for the consolidated public system family and its sole dispatch schema and describe metadata; job.cancel documents cooperative Cartographer tasks and parent-owned inline phase8 separately from retained legacy PID outcomes. Thin handlers retain their existing internal implementations.,
 # ]
 def build_system_registry() -> OperationRegistry:
-    """Build the six-operation public ``system`` family registry."""
+    """Build the six-operation public ``system`` family registry.
+
+    Cartographer cancellation documentation describes the actual task lifetime
+    and parent-owned inline phase8; retained legacy PID outcomes stay separate.
+    """
 
     registry = OperationRegistry(
         "system",
@@ -17593,14 +17597,11 @@ def build_system_registry() -> OperationRegistry:
             returns={
                 "type": "object",
                 "description": (
-                    "Cancellation acknowledgement with a closed outcome for claimed CARTO jobs: "
-                    "cooperative | forced | already_terminal | kill_refused_unverified_pid | "
-                    "kill_refused_in_process_job. Files a durable cancellation request; an "
-                    "acknowledged cancel does not mean the job has already stopped -- poll "
-                    "job.status until terminal. Cooperative stop first; a verified detached "
-                    "worker may be terminated then killed; in-process jobs are never "
-                    "force-killed. Cancelling a MARKDOWN_GENERATE parent does not cancel its "
-                    "independently owned phase-8 refresh child."
+                    "Request cooperative cancellation of one asynchronous job. Current Cartographer jobs run as daemon tasks: "
+                    "cooperative and already_terminal mean the task has ended; kill_refused_in_process_job means cancellation "
+                    "is still pending at a safe point, never a kill attempt. An acknowledgement is not proof of stop; poll "
+                    "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Retained legacy "
+                    "PID outcomes do not describe new task execution."
                 ),
             },
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),

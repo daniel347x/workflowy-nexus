@@ -635,6 +635,34 @@ def test_job_diagnostic_and_existing_domain_error_contracts(scrubbed_runtime, mo
     assert server._mcp_exception_mapper(registries["node"].resolve("edit"), RuntimeError("carto_job_exception")) is None
 
 
+@pytest.mark.parametrize("target", ["registry", "readme", "config-retry", "config-jobs"])
+def test_repository_documentation_matches_n07_task_contract(scrubbed_runtime, target):
+    """The three repository targets in §14.3, preserving their exact text."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    if target == "registry":
+        from workflowy_mcp import server
+        assert server.build_system_registry().resolve("job.cancel").returns["description"] == (
+            "Request cooperative cancellation of one asynchronous job. Current Cartographer jobs run as daemon tasks: "
+            "cooperative and already_terminal mean the task has ended; kill_refused_in_process_job means cancellation "
+            "is still pending at a safe point, never a kill attempt. An acknowledgement is not proof of stop; poll "
+            "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Retained legacy "
+            "PID outcomes do not describe new task execution.")
+    elif target == "readme":
+        text = " ".join((root / "README.md").read_text().replace("`", "").split())
+        assert ("The detached WEAVE enchanted/direct worker modes and the JEWEL UUID write-back machinery were removed "
+                "in that earlier pass. Cartographer refresh, Markdown generation (with inline phase 8), and bulk apply "
+                "now run as daemon tasks; the unused weave_worker process entry remains only until CUT-2B.") in text
+    else:
+        field = "mutationLockLongLivedRetryAfterSeconds" if target == "config-retry" else "cartographerJobsDir"
+        row = next(line for line in (root / "CONFIG_REFERENCE.md").read_text().splitlines() if line.startswith(f"| `{field}` |"))
+        expected = ("Default 60.0, positive; retry advice for long-lived holders and Cartographer launch conflicts when no usable completion estimate exists. "
+                    "It never expires, releases or kills a holder, and it is not an acquisition wait bound." if target == "config-retry" else
+                    "Directory for Cartographer job JSON files and the whole account coherence artifact set, including `.coherence/<account>/writer.lock`. "
+                    "All full entries for that account use the same configured root; relocation is an offline move of the whole set, not a second writer domain.")
+        assert row.split(" | ")[-1] == expected + " |"
+
+
 @pytest.mark.parametrize("origin,prefix", [
     ("_schedule_carto_job", "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0"),
     ("_ensure_carto_final_delivery", "new_operation_fresh_context (cache_free: exact N07 final-delivery responsibility"),
