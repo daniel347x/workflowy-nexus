@@ -172,7 +172,8 @@ def _engine_report(nodes, node_id, **kw):
 
 
 def _report_part(result):
-    return {k: result[k] for k in ("summary_line", "counts", "rows", "rows_truncated", "min_severity")}
+    return {k: result[k] for k in ("summary_line", "counts", "rows", "rows_truncated", "min_severity",
+                                  "eligible_total", "has_more", "next_offset", "scope_fingerprint", "missing_finding_ids")}
 
 
 def _triples(result):
@@ -195,7 +196,7 @@ def test_file_path_returns_the_engines_exact_report(env):
     assert _triples(result) == [(path, 11, "duplicate_id")]
     assert result["target"] == {
         "kind": "file",
-        "node_uuid": None,
+        "resolved_uuid": None,
         "header": None,
         "root_abs": None,
         "path_record": tpr.resolve_tool_path(
@@ -204,6 +205,7 @@ def test_file_path_returns_the_engines_exact_report(env):
     }
     assert list(result) == [
         "success", "operation", "summary_line", "target", "counts", "rows", "rows_truncated", "min_severity",
+        "eligible_total", "has_more", "next_offset", "scope_fingerprint", "missing_finding_ids",
     ]
     assert env["calls"] == []
 
@@ -221,14 +223,14 @@ def test_node_handle_root_folder_and_file(env):
     root_abs, expected = _engine_report(nodes, ROOT)
     assert _report_part(root) == expected
     assert root["target"] == {
-        "kind": "folder", "node_uuid": ROOT, "header": ["Root", str(repo)],
+        "kind": "folder", "resolved_uuid": ROOT, "header": ["Root", str(repo)],
         "root_abs": str(repo), "path_record": None,
     }
     assert root_abs == str(repo)
     assert _triples(root) == [
         ("pkg/duplicate.py", 11, "duplicate_id"),
-        ("pkg/gone.py", 0, "file_missing"),
         ("pkg/unreadable.py", 0, "file_unreadable"),
+        ("pkg/gone.py", 0, "file_missing"),
     ]
     counts = root["counts"]
     assert (counts["files_checked"], counts["files_missing"], counts["files_skipped"], counts["files_unreadable"]) == (4, 1, 1, 1)
@@ -250,7 +252,7 @@ def test_node_handle_root_folder_and_file(env):
     assert single["success"] is True, single
     assert _report_part(single) == _engine_report(nodes, DUP)[1]
     assert single["target"] == {
-        "kind": "file", "node_uuid": DUP, "header": ["Path", "duplicate.py"],
+        "kind": "file", "resolved_uuid": DUP, "header": ["Path", "duplicate.py"],
         "root_abs": str(repo), "path_record": None,
     }
     assert _triples(single) == [("pkg/duplicate.py", 11, "duplicate_id")]
@@ -332,6 +334,13 @@ def test_parameter_errors(env):
     rows = _error(_check({"file_path": path, "max_rows": 0}), "invalid_parameter_value")
     assert "max_rows" in rows["message"]
     _error(_check({"file_path": path, "min_severity": "fatal"}), "invalid_enum_value")
+    for value in (-1,):
+        error = _error(_check({"file_path": path, "offset": value}), "invalid_parameter_value")
+        assert "offset" in error["message"]
+    _error(_check({"file_path": path, "codes": ["misspelt_code"]}), "invalid_enum_value")
+    for key, value in (("offset", True), ("offset", "1"), ("codes", "unknown_kind"),
+                       ("codes", [1]), ("finding_ids", "bf1:x"), ("finding_ids", [1])):
+        _error(_check({"file_path": path, key: value}), "invalid_parameter_type")
     _error(_check({"file_path": path, "folder": "pkg"}), "forbidden_parameter")
 
 
@@ -463,6 +472,29 @@ def test_min_severity_and_max_rows_pass_through(env):
     assert _report_part(errors) == _engine_report(nodes, ROOT, min_severity="error")[1]
     assert {r["severity"] for r in errors["rows"]} == {"error"} and errors["min_severity"] == "error"
 
+    missing_id = "bf1:" + "0" * 64
+    requested = [r["finding_id"] for r in info["rows"]] + [missing_id]
+    filters = {"min_severity": "info", "max_rows": 1, "offset": 1,
+               "codes": ["duplicate_id", "file_unreadable"], "finding_ids": requested}
+    page = _check({"node_handle": ROOT, **filters})
+    assert _report_part(page) == _engine_report(nodes, ROOT, **filters)[1]
+    assert page["eligible_total"] == 2 and page["has_more"] is False and page["next_offset"] is None
+    assert page["rows"][0]["code"] == "file_unreadable" and page["missing_finding_ids"] == [missing_id]
+    assert page["counts"] == info["counts"] and page["summary_line"] == info["summary_line"]
+    path = str(env["repo"] / "pkg" / "duplicate.py")
+    path_filters = {"min_severity": "info", "offset": 1, "codes": ["duplicate_id"], "finding_ids": requested}
+    direct = _check({"file_path": path, **path_filters})
+    assert _report_part(direct) == bi.run_beacon_check([{"abs_path": path, "display_path": path}], **path_filters)
+    assert direct["rows"] == [] and direct["eligible_total"] == 1
+    assert env["calls"] == []
+
+
+@pytest.mark.parametrize("kwargs", [{"offset": -1}, {"codes": ["typo"]}, {"finding_ids": [1]}])
+def test_direct_check_front_maps_bad_values_to_parameter_error(env, kwargs):
+    with pytest.raises(server._BeaconOperationError) as caught:
+        asyncio.run(server._beacon_check_impl(None, str(env["repo"] / "pkg" / "duplicate.py"), **kwargs))
+    assert caught.value.code == "invalid_parameter_value"
+
 
 # ---------------------------------------------------------------------------
 # §9.2 item 10: an engine exception is a failed envelope, never a success.
@@ -506,6 +538,15 @@ def test_describe_teaches_every_code_and_names_the_doc():
         assert bi.BEACON_CHECK_CODES[code]["authority"] in description
     for field in ("finding_id", "observed", "members", "params_schema"):
         assert field in description
+    for field in ("resolved_uuid", "eligible_total", "has_more", "next_offset", "by_file", "scope_fingerprint", "missing_finding_ids"):
+        assert field in description
+    props = full["params_schema"]["properties"]
+    assert set(props) == {"node_handle", "file_path", "min_severity", "max_rows", "offset", "codes", "finding_ids"}
+    assert props["codes"]["items"] == {"type": "string", "enum": list(bi.BEACON_CHECK_CODES)}
+    assert props["finding_ids"]["items"] == {"type": "string"}
+    assert props["offset"]["minimum"] == 0 and "maximum" not in props["offset"]
+    assert props["max_rows"]["minimum"] == 1 and "maximum" not in props["max_rows"]
+    assert "node_uuid" not in str(full)
     assert "docs/BEACON-CHECK.md" in full["summary"]
     assert "\n" not in registry.resolve("check").summary and len(registry.resolve("check").summary) <= 300
     assert "ADVISORY FRAMING" in description and "min_severity: 'info'" in description
@@ -526,3 +567,6 @@ def test_reference_doc_lists_every_code():
         assert f"| {bi.BEACON_CHECK_CODES[code]['severity']} | {bi.BEACON_CHECK_CODES[code]['view']} |" in line, code
         assert f"`{bi.BEACON_CHECK_CODES[code]['authority']}`" in line, code
     assert "docs/BEACON-CHECK.md" in server.BEACON_REGISTRY.resolve("check").describe_suffix
+    for field in ("resolved_uuid", "eligible_total", "next_offset", "scope_fingerprint", "missing_finding_ids", "counts.by_file"):
+        assert field in text
+    assert "node_uuid" not in text

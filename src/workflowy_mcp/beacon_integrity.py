@@ -7,6 +7,7 @@ from that immutable snapshot; classification, identity and action data live in
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from typing import Any, Mapping, Sequence
 
@@ -22,7 +23,8 @@ from .client.api_client_nexus import (
 from .f8_slice_policy import collect_subtree_ids
 from beacon_source import read_source_snapshot
 from beacon_findings import (
-    BEACON_CHECK_CODES, SEVERITY_ORDER, analyze_beacon_snapshot, make_beacon_finding,
+    BEACON_CHECK_CODES, SEVERITY_ORDER, analyze_beacon_snapshot, canonical_beacon_file,
+    make_beacon_finding,
 )
 
 
@@ -33,7 +35,7 @@ def _row(file: str, line: int, code: str, beacon_id: Any, message: str, detail: 
 
 
 def _sort_key(row: Mapping[str, Any]) -> tuple:
-    return (row["file"], row["line"], SEVERITY_ORDER.index(row["severity"]),
+    return (SEVERITY_ORDER.index(row["severity"]), row["file"], row["line"],
             row["code"], row["finding_id"])
 
 
@@ -140,7 +142,7 @@ def _snapshot_analysis_inputs(snapshot, language, source, repo_root=None):
 #   id=beacon-check@check_beacon_file,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Observes one file once in binary mode then supplies shared snapshot mapper structural attachment and planner evidence to the portable findings core; every row pins that observation and no read invokes repairs or source rereads.,
+#   comment=Delegates to the single observation envelope and returns its physical findings as a list for existing callers; clean files retain their snapshot witness internally and unexpected analyzer exceptions reach the per-file report boundary.,
 # ]
 def check_beacon_file(
     abs_path: str,
@@ -148,39 +150,77 @@ def check_beacon_file(
     display_path: str | None = None,
     repo_root: str | None = None,
 ) -> list[dict]:
-    """Return physical findings from one immutable source observation.
+    """List-return compatibility adapter over the single observation mechanism.
 
     Unsupported extensions return no rows. IO/decode errors have explicit
-    unreadable identities. Other analyzer exceptions propagate to the report
-    adapter (per-file containment is the next U05 concern), never an empty map.
+    missing/unreadable identities. Other analyzer exceptions propagate to
+    ``run_beacon_check`` for per-file containment, never an empty map.
     ``repo_root`` affects display at the inventory adapter, never identity.
     """
+    return _observe_beacon_file(abs_path, display_path=display_path, repo_root=repo_root)["rows"]
+
+
+def _unobserved_file(abs_path: str) -> dict:
+    return {"canonical_file": canonical_beacon_file(os.path.abspath(abs_path)),
+            "file_sha256": None, "unreadable_identity": {"state": "unobserved"}, "rows": []}
+
+
+# @beacon[
+#   id=beacon-check@_observe_beacon_file,
+#   slice_labels=carto-fwd-source,beacon-writeback,
+#   kind=ast,
+#   comment=Reads and analyzes exactly one snapshot into a rows and observation envelope including clean files; records the witness before analysis so a contained exception retains the observed version without reopening source.,
+# ]
+def _observe_beacon_file(abs_path: str, *, display_path: str | None = None,
+                         repo_root: str | None = None, observation: dict | None = None) -> dict:
+    """Return rows plus canonical identity and hash (or explicit unreadability).
+
+    The optional caller-owned envelope is filled before analysis, so the report
+    boundary can retain an observation even when an analyzer raises. This is
+    the only read/analysis policy; the public list adapter delegates here too.
+    """
+    result = observation if observation is not None else _unobserved_file(abs_path)
     file = display_path or abs_path
     language = _BEACON_LANGUAGE_BY_EXT.get(os.path.splitext(abs_path)[1].lower())
     if language is None:
-        return []
+        result["unreadable_identity"] = {"state": "unsupported"}
+        return result
     try:
         snapshot = read_source_snapshot(abs_path)
     except (OSError, UnicodeDecodeError) as error:
         exc = f"{type(error).__name__}: {error}"
-        identity = {"exception_type": type(error).__name__}
+        vanished = isinstance(error, FileNotFoundError)
+        identity = {"state": "missing" if vanished else "unreadable", "exception_type": type(error).__name__}
         if isinstance(error, UnicodeDecodeError):
             identity.update(undecodable_bytes_sha256=hashlib.sha256(error.object).hexdigest(),
                             start=error.start, end=error.end, reason=error.reason)
         else:
             identity["errno"] = error.errno
-        return [_row(file, 0, "file_unreadable", None,
-                     f"The file cannot be read as UTF-8 ({exc}); restore/read UTF-8 source and retry.",
-                     {"exception": exc}, canonical_file=os.path.realpath(abs_path), unreadable_identity=identity)]
+        result.update(canonical_file=canonical_beacon_file(os.path.realpath(abs_path)),
+                      unreadable_identity=identity)
+        message = (f"The file disappeared before it could be read ({exc}); restore the file or check the current map."
+                   if vanished else f"The file cannot be read as UTF-8 ({exc}); restore/read UTF-8 source and retry.")
+        result["rows"] = [_row(file, 0, "file_missing" if vanished else "file_unreadable", None,
+                               message, {"exception": exc}, **_observation_witness(result))]
+        return result
+    result.update(canonical_file=canonical_beacon_file(snapshot.canonical_path), file_sha256=snapshot.sha256)
+    result.pop("unreadable_identity", None)
     if "@beacon" not in snapshot.parse_text:
-        return []
+        return result
     source = _import_cartographer_module()
     inputs = _snapshot_analysis_inputs(snapshot, language, source, repo_root=repo_root)
     if "section_error" in inputs:
-        return [_row(file, 0, "mapper_parse_error", None,
-                     "The Vue section analysis failed; inspect the exception and retry without changing source.",
-                     {"exception": inputs["section_error"]}, snapshot=snapshot)]
-    return _finish(analyze_beacon_snapshot(snapshot, **inputs, display_path=file), file)
+        result["rows"] = [_row(file, 0, "mapper_parse_error", None,
+                                "The Vue section analysis failed; inspect the exception and retry without changing source.",
+                                {"exception": inputs["section_error"]}, snapshot=snapshot)]
+    else:
+        result["rows"] = _finish(analyze_beacon_snapshot(snapshot, **inputs, display_path=file), file)
+    return result
+
+
+def _observation_witness(observation: Mapping[str, Any]) -> dict:
+    return {key: observation[key] for key in ("canonical_file", "file_sha256", "unreadable_identity")
+            if key in observation}
 
 
 def _finish(rows: list[dict], file: str) -> list[dict]:
@@ -265,7 +305,7 @@ def collect_mapped_beacon_files(nodes_by_id: Mapping[str, Mapping], node_id: str
 #   id=beacon-check@run_beacon_check,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Assembles one-snapshot file findings with complete aggregate counts and the legacy severity-first cap; paging and per-file exception containment are the next U05 concern.,
+#   comment=Contains each file failure as one finding and globally orders filters and pages all findings with exact aggregate and per-file counts; hashes every observation including clean files for stateless scope-change detection without rereads writes leases or stored cursors.,
 # ]
 def run_beacon_check(
     files: Sequence[Mapping[str, Any]],
@@ -275,44 +315,90 @@ def run_beacon_check(
     skipped: int = 0,
     min_severity: str = "warning",
     max_rows: int = 300,
+    offset: int = 0,
+    codes: list[str] | None = None,
+    finding_ids: list[str] | None = None,
 ) -> dict:
-    """Aggregate complete findings; this compatibility surface retains the
-    existing cap until the paging concern replaces it. Counts cover all rows."""
-    if min_severity not in SEVERITY_ORDER:
-        raise ValueError(f"min_severity must be one of {SEVERITY_ORDER}, not {min_severity!r}")
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
-        raise ValueError(f"max_rows must be an integer >= 1, not {max_rows!r}")
+    """Order, filter, then page; counts and summary always cover ALL findings.
+
+    One file's analyzer exception costs one check_failed row, not its neighbours.
+    The stateless scope fingerprint covers the actual observations, even files
+    with no findings. Callers compare it across pages and restart on change.
+    Missing requested identities are data, never a claim of repair.
+    """
+    _validate_beacon_check_parameters(min_severity, max_rows, offset, codes, finding_ids)
     all_rows: list[dict] = []
+    observations: list[dict] = []
+    by_file: dict[str, dict] = {}
     for m in missing:
         where = m.get("abs_path") or m.get("display_path")
-        all_rows.append(_row(str(m.get("display_path") or m.get("abs_path") or ""), 0, "file_missing", None,
-                             f"The map lists this file but nothing usable is on disk at {where} ({m.get('reason')}); refresh the map or restore the file.",
-                             {"node_id": m.get("node_id"), "reason": m.get("reason")}, canonical_file=where,
-                             unreadable_identity={"state": "missing", "node_id": m.get("node_id")}))
+        row = _row(str(m.get("display_path") or m.get("abs_path") or ""), 0, "file_missing", None,
+                   f"The map lists this file but nothing usable is on disk at {where} ({m.get('reason')}); refresh the map or restore the file.",
+                   {"node_id": m.get("node_id"), "reason": m.get("reason")}, canonical_file=where,
+                   unreadable_identity={"state": "missing", "node_id": m.get("node_id")})
+        all_rows.append(row)
+        observations.append(_observation_witness(row["observed"]))
+        by_file.setdefault(row["file"], {"total": 0, "by_severity": {s: 0 for s in SEVERITY_ORDER}})
     for f in files:
-        all_rows.extend(check_beacon_file(f["abs_path"], display_path=f.get("display_path"), repo_root=repo_root))
+        file = f.get("display_path") or f["abs_path"]
+        observation = _unobserved_file(f["abs_path"])
+        try:
+            _observe_beacon_file(f["abs_path"], display_path=file, repo_root=repo_root, observation=observation)
+        except Exception as error:  # noqa: BLE001 -- file-local analyzer failure is data
+            exc = f"{type(error).__name__}: {error}"
+            observation["rows"] = [_row(file, 0, "check_failed", None,
+                                         f"The file check failed ({exc}); inspect the exception and retry; other files are still checked.",
+                                         {"exception": exc}, **_observation_witness(observation))]
+        all_rows.extend(observation["rows"])
+        observations.append(_observation_witness(observation))
+        by_file.setdefault(file, {"total": 0, "by_severity": {s: 0 for s in SEVERITY_ORDER}})
     all_rows.sort(key=_sort_key)
     by_severity = {s: 0 for s in SEVERITY_ORDER}
     by_code: dict[str, int] = {}
     for row in all_rows:
         by_severity[row["severity"]] += 1
         by_code[row["code"]] = by_code.get(row["code"], 0) + 1
+        by_file[row["file"]]["total"] += 1
+        by_file[row["file"]]["by_severity"][row["severity"]] += 1
     counts = {
-        "files_checked": len(files), "files_skipped": int(skipped), "files_missing": len(missing),
+        "files_checked": len(files), "files_skipped": int(skipped), "files_missing": by_code.get("file_missing", 0),
         "files_unreadable": by_code.get("file_unreadable", 0),
         "files_with_problems": len({r["file"] for r in all_rows if r["severity"] != "info"}),
         "by_severity": by_severity, "by_code": dict(sorted(by_code.items())),
+        "by_file": dict(sorted(by_file.items())),
     }
     shown = SEVERITY_ORDER[:SEVERITY_ORDER.index(min_severity) + 1]
-    kept: list[dict] = []
-    eligible = 0
-    for severity in shown:
-        same = [r for r in all_rows if r["severity"] == severity]
-        eligible += len(same)
-        kept.extend(same[:max(0, max_rows - len(kept))])
-    kept.sort(key=_sort_key)
+    code_filter = None if codes is None else set(codes)
+    id_filter = None if finding_ids is None else set(finding_ids)
+    eligible = [r for r in all_rows if r["severity"] in shown
+                and (code_filter is None or r["code"] in code_filter)
+                and (id_filter is None or r["finding_id"] in id_filter)]
+    kept = eligible[offset:offset + max_rows]
+    truncated = max(0, len(eligible) - offset - len(kept))
+    present_ids = {r["finding_id"] for r in all_rows}
+    canonical_json = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    fingerprint = hashlib.sha256(canonical_json(sorted(observations, key=canonical_json)).encode("utf-8")).hexdigest()
     return {"summary_line": beacon_check_summary_line(all_rows, len(files)), "counts": counts,
-            "rows": kept, "rows_truncated": eligible - len(kept), "min_severity": min_severity}
+            "rows": kept, "rows_truncated": truncated, "min_severity": min_severity,
+            "eligible_total": len(eligible), "has_more": truncated > 0,
+            "next_offset": offset + len(kept) if truncated else None,
+            "scope_fingerprint": fingerprint, "missing_finding_ids": sorted((id_filter or set()) - present_ids)}
+
+
+def _validate_beacon_check_parameters(min_severity, max_rows, offset, codes, finding_ids):
+    """One parameter policy for direct engine callers and the thin verb front."""
+    if min_severity not in SEVERITY_ORDER:
+        raise ValueError(f"min_severity must be one of {SEVERITY_ORDER}, not {min_severity!r}")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError(f"max_rows must be an integer >= 1, not {max_rows!r}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"offset must be an integer >= 0, not {offset!r}")
+    if codes is not None and (not isinstance(codes, list) or
+                              any(not isinstance(code, str) or code not in BEACON_CHECK_CODES for code in codes)):
+        raise ValueError(f"codes must be a list of BEACON_CHECK_CODES names, not {codes!r}")
+    if finding_ids is not None and (not isinstance(finding_ids, list) or
+                                    any(not isinstance(fid, str) for fid in finding_ids)):
+        raise ValueError(f"finding_ids must be a list of strings, not {finding_ids!r}")
 
 
 def _count(n: int, word: str) -> str:

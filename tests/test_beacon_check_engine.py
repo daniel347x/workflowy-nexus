@@ -504,7 +504,7 @@ def test_missing_mapped_file_is_a_file_missing_row(tmp_path):
     report = bi.run_beacon_check(collected["files"], repo_root=root, missing=collected["missing"],
                                  skipped=collected["skipped"], min_severity="info")
     assert [(r["file"], r["line"], r["code"]) for r in report["rows"]] == [
-        ("pkg/a.py", 1, "empty_comment"), ("pkg/gone.py", 0, "file_missing"),
+        ("pkg/gone.py", 0, "file_missing"), ("pkg/a.py", 1, "empty_comment"),
     ]
     assert report["counts"]["files_missing"] == 1 and report["counts"]["files_skipped"] == 1
 
@@ -558,12 +558,18 @@ def test_summary_line_forms(tmp_path, monkeypatch):
     )
 
 
-def test_min_severity_filters_rows_not_counts(tmp_path):
+def test_min_severity_filters_rows_not_counts(tmp_path, monkeypatch):
     entries = _entries(tmp_path, ("unknown_field_key", "f.py"), ("unknown_kind", "k.py"))
-    by = {s: bi.run_beacon_check(entries, min_severity=s) for s in bi.SEVERITY_ORDER}
+    with monkeypatch.context() as m:
+        _install_write_guard(m)
+        by = {s: bi.run_beacon_check(entries, min_severity=s) for s in bi.SEVERITY_ORDER}
+        selected = bi.run_beacon_check(entries, min_severity="info", codes=["unknown_kind"],
+                                       finding_ids=[by["error"]["rows"][0]["finding_id"]])
     assert [r["code"] for r in by["error"]["rows"]] == ["unknown_kind"]
-    assert [r["code"] for r in by["warning"]["rows"]] == ["unknown_field_key", "unknown_kind"]
-    assert [r["code"] for r in by["info"]["rows"]] == ["unknown_field_key", "slice_labels_derived", "unknown_kind"]
+    assert [r["code"] for r in by["warning"]["rows"]] == ["unknown_kind", "unknown_field_key"]
+    assert [r["code"] for r in by["info"]["rows"]] == ["unknown_kind", "unknown_field_key", "slice_labels_derived"]
+    assert selected["rows"] == by["error"]["rows"] and selected["eligible_total"] == 1
+    assert selected["counts"] == by["info"]["counts"] and selected["summary_line"] == by["info"]["summary_line"]
     counts = [by[s]["counts"] for s in bi.SEVERITY_ORDER]
     assert counts[0] == counts[1] == counts[2]
     assert counts[0]["by_severity"] == {"error": 1, "warning": 1, "info": 1}
@@ -572,20 +578,31 @@ def test_min_severity_filters_rows_not_counts(tmp_path):
     assert all(by[s]["min_severity"] == s for s in bi.SEVERITY_ORDER)
 
 
-def test_max_rows_keeps_errors_first_and_file_order(tmp_path):
+def test_max_rows_keeps_errors_first_and_file_order(tmp_path, monkeypatch):
     entries = _entries(tmp_path, ("info_rows", "a_info.py"), ("unknown_kind", "z_error.py"))
-    report = bi.run_beacon_check(entries, min_severity="info", max_rows=2)
+    with monkeypatch.context() as m:
+        _install_write_guard(m)
+        report = bi.run_beacon_check(entries, min_severity="info", max_rows=2)
+        next_page = bi.run_beacon_check(entries, min_severity="info", max_rows=2, offset=report["next_offset"])
+        first = bi.run_beacon_check(entries, min_severity="info", max_rows=1)
     assert [(r["file"], r["line"], r["code"]) for r in report["rows"]] == [
-        ("a_info.py", 1, "empty_comment"), ("z_error.py", 1, "unknown_kind"),
+        ("z_error.py", 1, "unknown_kind"), ("a_info.py", 1, "empty_comment"),
     ]
     assert report["rows_truncated"] == 2
     assert report["counts"]["by_severity"] == {"error": 1, "warning": 0, "info": 3}
-    assert bi.run_beacon_check(entries, min_severity="info", max_rows=1)["rows"][0]["code"] == "unknown_kind"
+    assert report["eligible_total"] == 4 and report["has_more"] is True and report["next_offset"] == 2
+    assert [(r["line"], r["code"]) for r in next_page["rows"]] == [(10, "empty_comment"), (19, "empty_comment")]
+    assert next_page["has_more"] is False and next_page["next_offset"] is None
+    assert next_page["counts"] == report["counts"] and next_page["summary_line"] == report["summary_line"]
+    assert first["rows"][0]["code"] == "unknown_kind"
 
 
 @pytest.mark.parametrize("kwargs", [
     {"min_severity": "fatal"}, {"min_severity": None}, {"max_rows": 0}, {"max_rows": -1},
     {"max_rows": True}, {"max_rows": "3"},
+    {"offset": -1}, {"offset": True}, {"offset": "1"}, {"offset": None},
+    {"codes": "unknown_kind"}, {"codes": ["typo"]}, {"codes": [3]}, {"codes": [[]]},
+    {"finding_ids": "bf1:x"}, {"finding_ids": [1]}, {"finding_ids": [None]},
 ])
 def test_run_beacon_check_rejects_bad_parameters(kwargs):
     with pytest.raises(ValueError):

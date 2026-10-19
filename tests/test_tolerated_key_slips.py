@@ -261,6 +261,28 @@ def test_a_node_uuid_reaches_the_node_edit_handler_as_node_handle(monkeypatch):
     assert received[0]["handle"] == "N"
 
 
+def test_check_paging_keeps_path_slip_shared_and_renamed_output_unaliased(monkeypatch):
+    """U05: new paging contract does not publish any tolerated input slip."""
+    received = []
+
+    async def check(node_handle, file_path, min_severity, max_rows, offset, codes, finding_ids):
+        received.append((node_handle, file_path, min_severity, max_rows, offset, codes, finding_ids))
+        return {"success": True, "target": {"resolved_uuid": node_handle}}
+
+    monkeypatch.setattr(server, "_beacon_check_impl", check)
+    registry = server.build_beacon_registry()
+    spec = registry.resolve("check")
+    assert dict(spec.param_aliases) == {"node_id": "node_handle", "root_uuid": "node_handle"}
+    assert not (set(spec.param_aliases) & set(SLIPS))
+    description = registry.describe_full("check")
+    assert "resolved_uuid" in str(description) and "node_uuid" not in str(description)
+    filters = {"offset": 2, "max_rows": 3, "codes": ["empty_comment"], "finding_ids": ["bf1:x"]}
+    correct = _run(dispatch_operation(registry, "check", {"file_path": "/repo/file.py", **filters}))
+    slipped = _run(dispatch_operation(registry, "check", {"path": "/repo/file.py", **filters}))
+    assert correct == slipped and correct["success"] is True
+    assert received == [(None, "/repo/file.py", "warning", 3, 2, ["empty_comment"], ["bf1:x"])] * 2
+
+
 def test_a_slip_survives_the_json_string_grace(monkeypatch):
     registry, received = _node_registry(monkeypatch)
     payload = json.dumps({"node_handle": "N", "node_search": "s", "node_replace": "r"})

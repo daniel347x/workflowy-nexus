@@ -30,14 +30,34 @@ absolute; it is resolved on the daemon's host like every other tool path
 (`/mnt/<drive>/…` ⇄ `<DRIVE>:\…`), and the result echoes the resolution as
 `target.path_record`.
 
-Two optional parameters:
+Optional filters and paging parameters:
 
 - `min_severity` (`error` | `warning` | `info`, default `warning`): rows below
   it are counted, not listed. `min_severity: "info"` lists the info rows,
   empty comments (`empty_comment`) among them.
-- `max_rows` (integer ≥ 1, default 300): when more rows qualify, every error is
-  kept first, then warnings, then info; the kept rows are returned sorted by
-  file and line, and `rows_truncated` counts the cut.
+- `max_rows` (integer ≥ 1, default 300): page size, with no upper bound.
+- `offset` (integer ≥ 0, default 0): eligible rows to skip, with no upper bound.
+- `codes` (array of code names): list only these codes; misspellings are parameter
+  errors, not an empty result. Omitted selects all codes; `[]` selects none.
+- `finding_ids` (array of strings): list only these findings. Omitted selects
+  all identities; `[]` selects none. Requested identities absent from **all**
+  current findings are returned in `missing_finding_ids`, never assumed fixed.
+
+Findings are globally ordered by severity (`error`, `warning`, `info`), file,
+line, code and finding_id, then filtered by all supplied filters, then paged.
+`eligible_total` counts the entire filtered listing; the page is
+`eligible[offset:offset + max_rows]`. `rows_truncated` counts eligible rows
+**after** this page; `has_more` is true exactly when some remain. `next_offset`
+is `offset + len(rows)` then, otherwise null (also for an empty/past-end page).
+Counts and the summary always cover **all** findings, not just eligible rows.
+
+Repeat with `offset: next_offset` and the same target/filters. Compare
+`scope_fingerprint` on every page: unchanged pages concatenate to the full
+eligible listing; if the fingerprint changes, restart. It is a SHA-256 of
+canonical JSON of sorted per-file observations (`canonical_file` and
+`file_sha256`, or explicit missing/unreadable identity), including clean and
+marker-free files. Each file is observed once, but folder files can be observed
+at different moments; this is not a multi-file snapshot or a stored cursor/lease.
 
 A file returns in seconds; a whole repository in seconds to tens of seconds
 (NEXUS's 448 beacon-language files take about 7 seconds). The files are read
@@ -49,8 +69,13 @@ ambiguous prefix carries the candidates), `map_target_invalid` (the node is
 not a FILE, FOLDER or `Root:` node), `beacon_target_unsupported` (a single
 file whose extension no beacon parser or writer reads), and
 `invalid_parameter_value` (a relative, missing or directory `file_path`, a
-path the daemon's host cannot open, or `max_rows` below 1). A file that cannot
-be read is a row (`file_unreadable`), never a verb error.
+path the daemon's host cannot open, `max_rows` below 1 or `offset` below 0).
+Invalid types and enum values use the shared parameter errors. Once selected,
+a file that disappears before its read is `file_missing`; undecodable or
+otherwise unreadable source is `file_unreadable` with an explicit identity.
+An unexpected per-file analyzer exception becomes one `check_failed` row at
+line 0 with `detail.exception` as `Type: message`; other files continue unchanged.
+Only a whole-engine infrastructure failure is `operation_failed`.
 
 ## The result
 
@@ -58,18 +83,24 @@ be read is a row (`file_unreadable`), never a verb error.
 {"success": true,
  "operation": "beacon.check",
  "summary_line": "...",
- "target": {"kind": "file" | "folder", "node_uuid": ..., "header": [kind, value],
+ "target": {"kind": "file" | "folder", "resolved_uuid": ..., "header": [kind, value],
             "root_abs": ..., "path_record": ...},
  "counts": {"files_checked", "files_skipped", "files_missing", "files_unreadable",
-            "files_with_problems", "by_severity": {"error", "warning", "info"}, "by_code"},
- "rows": [...], "rows_truncated": 0, "min_severity": "warning"}
+             "files_with_problems", "by_severity": {"error", "warning", "info"}, "by_code",
+             "by_file": {file: {"total": N, "by_severity": {"error", "warning", "info"}}}},
+ "rows": [...], "rows_truncated": 0, "min_severity": "warning",
+ "eligible_total": N, "has_more": false, "next_offset": null,
+ "scope_fingerprint": "...", "missing_finding_ids": []}
 ```
 
 A report with problems is still `success: true`: the check succeeded. A
-`node_handle` call fills `node_uuid`, `header` (the node's `Path:` or `Root:`
+`node_handle` call fills `resolved_uuid`, `header` (the node's `Path:` or `Root:`
 line) and `root_abs` (the source-map root); a `file_path` call fills
-`path_record`. `counts` and `summary_line` always cover every row, whatever
-`min_severity` hides.
+`path_record` and leaves the others null. `counts` and `summary_line` always
+cover every finding, regardless of filtering or paging. `counts.by_file` gives
+each file's total and severity counts, including zeros for clean files.
+`files_missing` includes both missing map entries and files that vanish before
+read; `files_checked` retains the selected readable-at-collection inventory size.
 
 **The summary line** follows the batch writers' style
 (`BEACON-BATCH-PARTIAL-SUCCESS.md`, "The one-line summary"):

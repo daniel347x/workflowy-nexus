@@ -40827,21 +40827,25 @@ async def _beacon_map_refresh_impl(
 #   id=mcp-api@beacon-check-impl,
 #   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
-#   comment=The read-only integrity check behind beacon.check. Takes exactly one target: a node_handle, resolved through _resolve_beacon_graph_handle against the pinned cache and classified FILE / FOLDER / Root: as map.refresh classifies it, or one file_path, resolved through resolve_tool_path(direction=read). Runs the beacon_integrity engine (collect_mapped_beacon_files + run_beacon_check) in a worker thread via _await_thread_to_completion and returns its summary_line, counts and rows with a target record. Fails only with the family's existing codes (node_handle_unresolved, map_target_invalid, beacon_target_unsupported, invalid_parameter_value). No write, lease, refresh, job, Workflowy call or tab (it never reads the suppress list); computes no row, count or summary of its own.,
+#   comment=Thin read-only check front resolves exactly one mapped node or file path and projects the engine report including stateless paging filters complete counts scope fingerprint and missing identities; target uses resolved_uuid and per-file failures remain rows while whole-engine failures remain operation errors. No write lease refresh job tab or independent finding policy.,
 # ]
 async def _beacon_check_impl(
     node_handle: str | None,
     file_path: str | None,
     min_severity: str = "warning",
     max_rows: int = 300,
+    offset: int = 0,
+    codes: list[str] | None = None,
+    finding_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the read-only beacon integrity check on one mapped node or one file.
+    """Resolve one target and project the read-only engine's complete report.
 
     The handler guarantees exactly one non-blank target. Validation, handle
     resolution against the pinned operation cache and path resolution run on
     the event loop; reading, parsing and mapping the files run in a worker
-    thread. Every row, count and the summary line come from
-    ``beacon_integrity``; this front only chooses the files.
+    thread. Paging, all counts, scope identity and per-file containment belong
+    to ``beacon_integrity``; this front only selects files and echoes the target
+    as ``resolved_uuid`` (null for a direct path).
     """
 
     from .client.api_client_nexus import (
@@ -40849,12 +40853,14 @@ async def _beacon_check_impl(
         _await_thread_to_completion,
     )
     from .tool_path_resolution import _display_path as _tool_path_display
+    from .beacon_integrity import _validate_beacon_check_parameters
 
-    if max_rows < 1:
+    try:
+        _validate_beacon_check_parameters(min_severity, max_rows, offset, codes, finding_ids)
+    except ValueError as exc:
         raise _BeaconOperationError(
-            "invalid_parameter_value",
-            f"beacon.check max_rows must be an integer >= 1 (got {max_rows!r}).",
-        )
+            "invalid_parameter_value", f"beacon.check {exc}.",
+        ) from exc
     supported = " ".join(sorted(_BEACON_LANGUAGE_BY_EXT))
 
     if str(node_handle or "").strip():
@@ -40897,11 +40903,11 @@ async def _beacon_check_impl(
                 extra,
             )
         root_abs, report = await _await_thread_to_completion(
-            _beacon_check_run, cache_by_id, resolved, None, min_severity, max_rows
+            _beacon_check_run, cache_by_id, resolved, None, min_severity, max_rows, offset, codes, finding_ids
         )
         target_record = {
             "kind": kind,
-            "node_uuid": resolved,
+            "resolved_uuid": resolved,
             "header": list(header),
             "root_abs": root_abs,
             "path_record": None,
@@ -40940,11 +40946,11 @@ async def _beacon_check_impl(
             "node_id": None,
         }
         _root_abs, report = await _await_thread_to_completion(
-            _beacon_check_run, None, None, entry, min_severity, max_rows
+            _beacon_check_run, None, None, entry, min_severity, max_rows, offset, codes, finding_ids
         )
         target_record = {
             "kind": "file",
-            "node_uuid": None,
+            "resolved_uuid": None,
             "header": None,
             "root_abs": None,
             "path_record": resolution.as_dict(),
@@ -40959,6 +40965,11 @@ async def _beacon_check_impl(
         "rows": report["rows"],
         "rows_truncated": report["rows_truncated"],
         "min_severity": report["min_severity"],
+        "eligible_total": report["eligible_total"],
+        "has_more": report["has_more"],
+        "next_offset": report["next_offset"],
+        "scope_fingerprint": report["scope_fingerprint"],
+        "missing_finding_ids": report["missing_finding_ids"],
     }
 
 
@@ -40968,18 +40979,23 @@ def _beacon_check_run(
     file_entry: dict[str, Any] | None,
     min_severity: str,
     max_rows: int,
+    offset: int = 0,
+    codes: list[str] | None = None,
+    finding_ids: list[str] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
-    """Worker-thread body of ``beacon.check``: returns ``(root_abs, report)``.
+    """Worker-thread inventory adapter, returning ``(root_abs, paged_report)``.
 
     Node form: the engine collects the FILE nodes the pinned cache lists under
-    ``node_id`` and checks them. Path form: the one ``file_entry``.
+    ``node_id``. Path form: the one ``file_entry``. All filters, paging, complete
+    counts and per-file failure containment delegate to the same engine call.
     """
 
     from .beacon_integrity import collect_mapped_beacon_files, run_beacon_check
 
     if file_entry is not None:
         return None, run_beacon_check(
-            [file_entry], repo_root=None, min_severity=min_severity, max_rows=max_rows
+            [file_entry], repo_root=None, min_severity=min_severity, max_rows=max_rows,
+            offset=offset, codes=codes, finding_ids=finding_ids,
         )
     entry = collect_mapped_beacon_files(cache_by_id, node_id)
     return entry["root_abs"], run_beacon_check(
@@ -40989,6 +41005,9 @@ def _beacon_check_run(
         skipped=entry["skipped"],
         min_severity=min_severity,
         max_rows=max_rows,
+        offset=offset,
+        codes=codes,
+        finding_ids=finding_ids,
     )
 
 
@@ -40997,10 +41016,10 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Assembly point for the seven-operation public Beacon family; the check description projects the shared finding code authority and one-snapshot read contract while existing source reads mutations and refresh retain their registry contracts.,
+#   comment=Assembly point for the seven-operation public Beacon family; check projects the shared code authority and parameter policy with complete stateless paging and one-snapshot failure containment while unrelated operations retain their registry contracts.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Build seven operations; check documentation consumes the one code table."""
+    """Build seven operations; check's paged schema consumes the one code table."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
 
@@ -41084,12 +41103,23 @@ def build_beacon_registry() -> OperationRegistry:
                 ),
                 operation_spec=spec,
             )
+        # The shared schema validator checks array item types, not item enums.
+        # Project this operation's declared enum from the one code table too.
+        if any(code not in BEACON_CHECK_CODES for code in params.get("codes", [])):
+            return make_error(
+                family="beacon", operation="beacon.check", code="invalid_enum_value",
+                message=f"parameter 'codes' items must be one of {list(BEACON_CHECK_CODES)!r}",
+                operation_spec=registry.resolve("check"),
+            )
         try:
             return await _beacon_check_impl(
                 params.get("node_handle"),
                 params.get("file_path"),
-                str(params.get("min_severity") or "warning"),
-                int(params.get("max_rows", 300)),
+                params.get("min_severity", "warning"),
+                params.get("max_rows", 300),
+                params.get("offset", 0),
+                params.get("codes"),
+                params.get("finding_ids"),
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "check", exc)
@@ -41359,7 +41389,22 @@ def build_beacon_registry() -> OperationRegistry:
                     "max_rows": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Most rows listed (default 300): errors are kept first, then warnings, then info; rows_truncated counts the cut.",
+                        "description": "Page size (default 300, no upper bound); applied after global severity/file/line/code/finding_id order and filters.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Eligible rows to skip (default 0, no upper bound); use next_offset and compare scope_fingerprint across pages.",
+                    },
+                    "codes": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": list(BEACON_CHECK_CODES)},
+                        "description": "Only list these codes; omitted means all codes, [] selects none. Counts and summary still cover every finding.",
+                    },
+                    "finding_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Only list these finding identities; omitted means all, [] selects none. Absent ids are missing_finding_ids, never assumed fixed.",
                     },
                 },
                 "additionalProperties": False,
@@ -41367,14 +41412,14 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "A report dict: {success: true, operation: 'beacon.check', summary_line, "
-                    "target: {kind: 'file'|'folder', the resolved node's UUID, header: [kind, value] (the node's Path:/Root: header), root_abs, path_record}, "
-                    "counts: {files_checked, files_skipped, files_missing, files_unreadable, files_with_problems, by_severity: {error, warning, info}, by_code}, "
-                    "rows, rows_truncated, min_severity}. A node_handle call fills the target's UUID, header and root_abs (the source-map root); "
+                    "target: {kind: 'file'|'folder', resolved_uuid, header: [kind, value] (the node's Path:/Root: header), root_abs, path_record}, "
+                    "counts: {files_checked, files_skipped, files_missing, files_unreadable, files_with_problems, by_severity: {error, warning, info}, by_code, by_file: {file: {total, by_severity}}}, "
+                    "rows, rows_truncated, min_severity, eligible_total, has_more, next_offset, scope_fingerprint, missing_finding_ids}. A node_handle call fills resolved_uuid, header and root_abs (the source-map root); "
                     "a file_path call fills path_record (requested/resolved/translated/host) and leaves the others null. "
-                    "A report with problems is still success: true (the check succeeded); success: false is only a verb error (a bad target or parameter). "
+                    "A report with problems is still success: true (the check succeeded); success: false is only a verb error (a bad target, parameter or whole-engine infrastructure failure). "
                     "SUMMARY LINE: 'N files · E errors · W warnings · I info', then in parentheses either the one error/warning row as 'file:line code — message' "
                     "(message cut to 110 characters) or, with several, the distinct error codes then warning codes with counts ('code ×n', at most four, then ', ...'); "
-                    "with none, the base alone. counts and summary_line always cover every row, whatever min_severity hides. "
+                    "with none, the base alone. counts and summary_line always cover every finding, regardless of any filter or page. by_file includes clean files with zero totals. "
                     "ROWS: {file (relative to the source-map root on a node call; the resolved path on a file_path call), line (1-based; 0 = the whole file), code, severity, "
                     "view (file | parser | mapper | writer | comment | attachment), authority (the shared function whose rule the row reports), "
                     "beacon_id, message, detail, finding_id, kind, producer, observed, members, fix}. "
@@ -41386,9 +41431,13 @@ def build_beacon_registry() -> OperationRegistry:
                     + "; ".join(f"{code} ({spec['severity']}; {spec['view']}; {spec['authority']})" for code, spec in BEACON_CHECK_CODES.items()) + ". "
                     "Physical blocks are analyzed independently even behind duplicate ids. Same-id compatible stacks and safe aliases consume shared pure-planner verdicts; "
                     "other skips remain choices. Id resemblance (R3/R7/R8) is info only, never proof of attachment or automatic rename. "
-                    "MIN_SEVERITY / MAX_ROWS: rows below min_severity (default warning) are counted, not listed; min_severity: 'info' lists the info rows, "
-                    "empty comments (empty_comment) among them. When more rows qualify than max_rows (default 300), every error is kept first, then warnings, then info, "
-                    "the kept rows are returned sorted by file and line, and rows_truncated counts the cut. "
+                    "PAGING / FILTERS: global order is severity rank (error, warning, info), file, line, code, finding_id. Filter by min_severity (default warning), "
+                    "codes and finding_ids, then take eligible[offset:offset + max_rows] (defaults 0 and 300, no upper bounds). min_severity: 'info' lists the info rows, "
+                    "empty comments (empty_comment) among them. Omitted lists select all; [] selects none. eligible_total is the full filtered count; rows_truncated is "
+                    "the eligible rows AFTER this page, has_more says whether any remain, and next_offset is offset + returned rows when has_more, otherwise null. "
+                    "Missing requested ids are missing_finding_ids against ALL findings, independent of filters; absence does not mean fixed. "
+                    "scope_fingerprint is SHA-256 of canonical JSON of sorted file observations (canonical_file plus file_sha256 or explicit unreadable/missing identity), "
+                    "including clean and marker-free files. Pages are stateless: compare fingerprints and restart if changed; there is no stored cursor or lease. "
                     "A CLOSE-ID TYPO shows as two rows together, span_without_close on the opener and orphan_close on the close (MasterSpec R3): both rows are info; "
                     "list them with min_severity: 'info'. Every structural close, including incomplete, adjacent and orphan candidates, is examined; mentions in code/prose are not closes. "
                     "FOLDER COVERAGE: a FOLDER or Root: check covers exactly the FILE nodes the current map lists beneath the node (T3.1/T3.2): "
@@ -41405,6 +41454,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "STRINGS, DOCSTRINGS AND FIXTURES: definite literal/fenced examples are excluded by the shared lexical scanner; uncertain actual records retain local evidence, "
                     "not a whole-file gate. Module-level unmapped blocks offer span conversion/relocation/metadata deletion/keep, never implicit FILE-node capability. "
                     "ONE OBSERVATION: a binary snapshot supplies hash, scanner, mapper, attachment and planners; no source reread or ignore-discovery log per mapped file. "
+                    "Each unexpected file analyzer exception becomes one check_failed row (Type: message); a file vanishing before read is file_missing, undecodable bytes are file_unreadable. "
+                    "Other files continue; only whole-engine infrastructure failure is operation_failed. Files may be observed at different moments; no read takes a lease. "
                     "The rest of the tiers, and how to fix each code: workflowy-nexus-mcp-tools repository docs/BEACON-CHECK.md. "
                     "ADVISORY FRAMING (system-state conditions): the standard read finalizer may add ONE coherence_advisory entry to this dict per active "
                     "system-state warning/error condition (e.g. a coherence failure notice); it is framing, NOT part of the report — take it seriously and "
