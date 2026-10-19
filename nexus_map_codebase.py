@@ -30,6 +30,9 @@ from beacon_mutation_contract import (  # noqa: F401
     parse_beacon_field_lines,
     beacon_field_unknown_keys,
     normalize_beacon_id,
+    parse_beacon_note_metadata,
+    resolve_beacon_comment,
+    BeaconCommentIntent,
 )
 from beacon_source import (SourceSnapshot, physical_source_lines, read_source_snapshot, source_snapshot_from_bytes,
                            _source_line_view, scan_beacon_structure, source_lexical_evidence,
@@ -1887,21 +1890,14 @@ def whiten_note_for_compare(text: str | None) -> str:
 #   role=_extract_beacon_id_from_note,
 #   slice_labels=ra-reconcile,
 #   kind=ast,
+#   comment=Compatibility projection of the leading mapped header id through the shared record reader; the complete list remains available to intent consumers and no span/context text supplies an id.,
 # ]
 def _extract_beacon_id_from_note(note: str | None) -> str | None:
-    """Extract beacon `id:` field from a node's note, if present.
-
-    We deliberately do not try to distinguish AST vs SPAN kinds here; the
-    id is expected to be unique within a single file's Cartographer subtree.
-    """
-    if not isinstance(note, str) or "BEACON (" not in note:
-        return None
-    for line in note.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("id:"):
-            val = stripped.split(":", 1)[1].strip()
-            return val or None
-    return None
+    """Project the leading mapped header id; never read span/context text."""
+    records = parse_beacon_note_metadata(note)
+    ids = {v["value"] for r in records[:1]
+           for v in r["occurrences"] if v["key"] == "id" and v["value"]}
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 # @beacon[
@@ -1909,30 +1905,13 @@ def _extract_beacon_id_from_note(note: str | None) -> str | None:
 #   role=ƒ _extract_slice_labels_from_beacon_block(note),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,nexus--tags,
 #   kind=ast,
-#   comment=Sibling of _extract_beacon_id_from_note. Reads the slice_labels: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose name #tags already match the on-disk beacon block (skipping the ~480ms MarkdownIt parse for those nodes).,
+#   comment=Project one unambiguous slice_labels value from the shared scoped note-header reader for the bulk-apply pre-filter; span/context text is never metadata.,
 # ]
 def _extract_slice_labels_from_beacon_block(note: str | None) -> str | None:
-    """Extract `slice_labels:` field from a node's BEACON (...) block, if any.
-
-    Returns None if the note has no BEACON block or no slice_labels line
-    inside it. Returns the raw value otherwise (caller may canonicalize).
-    """
-    if not isinstance(note, str) or "BEACON (" not in note:
-        return None
-    in_block = False
-    for line in note.splitlines():
-        stripped = line.strip()
-        if not in_block:
-            if stripped.startswith("BEACON ("):
-                in_block = True
-            continue
-        # Inside the block. Empty line OR a separator '---' ends the block.
-        if not stripped or stripped == "---":
-            return None
-        if stripped.startswith("slice_labels:"):
-            val = stripped.split(":", 1)[1].strip()
-            return val
-    return None
+    """Project a unique header value, retaining empty labels versus absence."""
+    values = {v["value"] for r in parse_beacon_note_metadata(note)
+              for v in r["occurrences"] if v["key"] == "slice_labels"}
+    return next(iter(values)) if len(values) == 1 else None
 
 
 # @beacon[
@@ -3280,6 +3259,7 @@ def _sanitize_slice_label_token(part: str) -> str:
 #   role=ƒ _canonicalize_slice_labels(slice_labels, role),
 #   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,agent-kit-vendor,
 #   kind=ast,
+#   comment=Canonicalize Unicode label tokens and deduplicate after sanitization in first-occurrence order; exact-token delta semantics remain separate from rendering families.,
 # ]
 def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> str:
     """Canonicalize slice_labels for tags and display.
@@ -3290,7 +3270,8 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
       model-mert-production, Class.method → Class-method).
     - PRESERVES Unicode letters and emoji (Workflowy tags support emoji, e.g.
       #nexus--curation-🏷️). See _sanitize_slice_label_token.
-    - Accepts comma/whitespace separated labels and normalizes each token.
+    - Accepts comma/whitespace separated labels, normalizes and deduplicates
+      canonical tokens, keeping their first occurrence.
     """
     raw = (slice_labels or "").strip()
     base_role = (role or "").strip()
@@ -3302,7 +3283,7 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
             if not part:
                 continue
             sanitized = _sanitize_slice_label_token(part)
-            if sanitized:
+            if sanitized and sanitized not in tokens:
                 tokens.append(sanitized)
     elif base_role:
         # Apply same sanitization to role-derived labels.
@@ -3386,22 +3367,13 @@ def _beacon_show_span(beacon: dict[str, Any]) -> tuple[bool, bool]:
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   show_span=false,
+#   comment=Project an unambiguous show_span value through the shared scoped header reader; span/context/docstring lines never override metadata.,
 # ]
 def _extract_show_span_from_note(note: str | None) -> Optional[bool]:
-    """Extract show_span from a Workflowy note (BEACON node note).
-
-    Expected line form (case-insensitive key):
-        show_span: false
-        show_span: true
-    """
-    if not isinstance(note, str) or not note:
-        return None
-    for line in note.splitlines():
-        stripped = line.strip()
-        if stripped.lower().startswith("show_span:"):
-            _, val = stripped.split(":", 1)
-            return _coerce_boolish(val)
-    return None
+    """Project an unambiguous scoped header boolean, never span/docstring text."""
+    values = {v["value"] for r in parse_beacon_note_metadata(note)
+              for v in r["occurrences"] if v["key"] == "show_span"}
+    return _coerce_boolish(next(iter(values))) if len(values) == 1 else None
 
 
 # @beacon[
@@ -9464,12 +9436,13 @@ def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=
 #   id=beacon-writeback@plan_beacon_node_mutation,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=One pure delta intent planner consumes a physical selection and produces U02 byte edit plans plus item-local evidence; capability and requested end-state decisions live here while the existing renderer/comment policy remains shared and publication stays in beacon_edits.,
+#   comment=One pure delta/absolute planner resolves scoped comments and label removals/adoption then requests field-local splices or selected-block deletion; preserves unrequested metadata and returns U02 plans plus field evidence without IO or reselection.,
 # ]
 def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent: dict) -> dict:
-    """Plan deltas without IO, a second splice engine, or id reselection.
+    """Plan exact-token deltas or legacy absolute/adoption fields without IO.
 
-    Comment resolution is supplied by the caller. A create can be classified
+    API comment resolution may be supplied by the caller; absolute intent
+    derives it from scoped note records here. A create can be classified
     before its commit-time id is supplied; materialization with ``create_id``
     returns the same U02 plan shape as updates/deletes. ``intended_labels`` and
     ``planned_operation`` consume an already classified executable operand.
@@ -9492,20 +9465,79 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
         return fail(selection["error_kind"], selection["error"])
     create_capable = language in {"python", "js_ts", "markdown"} or (
         language == "vue" and str(target.get("ast_qualname") or "").startswith("vue:script"))
-    if block and language == "vue" and (record.get("section") or {}).get("type") != "script_element":
+    if block and language == "vue" and intent["kind"] != "absolute_labels" and (record.get("section") or {}).get("type") != "script_element":
         return fail("operation_not_supported_for_target", "Vue tags delta supports script targets only; template/style legacy capability is unchanged.")
-    requested = [t for t in _canonicalize_slice_labels(",".join(intent.get("tags", ())), None).split(",") if t]
+    absolute = intent["kind"] == "absolute_labels"
+    tags = intent.get("tags")
+    if tags is None:
+        tags = split_name_and_tags(intent.get("name") or "")[1] if absolute else ()
+    requested = [t for t in _canonicalize_slice_labels(",".join(tags), None).split(",") if t]
     disk_labels = [t for t in _canonicalize_slice_labels(beacon.get("slice_labels") or "", None).split(",") if t]
+    note_records = intent.get("note_metadata")
+    if note_records is None:
+        note_records = parse_beacon_note_metadata(intent.get("note"))
+    label_occurrences = [o for o in (record or {}).get("occurrences", ()) if o["key"] == "slice_labels"]
+    label_ambiguous = len(label_occurrences) > 1 and not (absolute and not requested)
+    field_errors = []
+    if label_ambiguous:
+        field_errors.append({"field": "slice_labels", "error_kind": "ambiguous_beacon_field",
+                             "candidates": label_occurrences})
     if "intended_labels" in intent:
         labels = list(intent["intended_labels"])
+    elif absolute:
+        labels = (requested if note_records or not requested else
+                  disk_labels + [t for t in requested if t not in disk_labels])
     elif intent["kind"] == "delta_ensure":
         labels = disk_labels + [t for t in requested if t not in disk_labels]
     else:
         labels = [t for t in disk_labels if t not in set(requested)]
-    comment = intent.get("resolved_comment", beacon.get("comment"))
+    if label_ambiguous:
+        labels = disk_labels
+    resolution = intent.get("comment_resolution")
+    if "resolved_comment" in intent:
+        comment = intent["resolved_comment"]
+    else:
+        headers = [r for r in note_records if r.get("id") == beacon.get("id")] if block else note_records
+        headers = headers or note_records
+        note_comments = [v for r in headers for v in r["occurrences"] if v["key"] == "comment"]
+        if len(note_comments) > 1:
+            field_errors.append({"field": "comment", "error_kind": "ambiguous_beacon_field",
+                                 "candidates": note_comments})
+        resolved = resolve_beacon_comment(
+            intent=intent.get("comment_intent") or BeaconCommentIntent.preserve(),
+            note_comment=note_comments[0]["value"] if len(note_comments) == 1 else None,
+            note_comment_present=len(note_comments) == 1,
+            disk_comment=beacon.get("comment"), beacon_exists_on_disk=bool(block),
+            note_authoritative=absolute)
+        comment, resolution = resolved.resolved, resolved.to_dict()
+    if resolution:
+        if resolution.get("field_error"):
+            field_errors.append(resolution["field_error"])
+        result.update(comment_outcome=resolution["outcome"], comment_conflict=resolution.get("conflict"),
+                      comment_warning=resolution.get("warning"))
+    result.update(removed_labels=[t for t in disk_labels if t not in labels] if absolute else [],
+                  adoption_additive=bool(absolute and not note_records and block), field_errors=field_errors)
+    updates = {}
+    if not label_ambiguous:
+        updates["slice_labels"] = ",".join(labels)
+    explicit_comment = getattr(intent.get("comment_intent"), "mode", "preserve") != "preserve"
+    if comment != beacon.get("comment") or explicit_comment:
+        updates["comment"] = comment
+    field_edits = (_build_beacon_block_for_language(language, snapshot=snapshot, record=record,
+                                                  field_updates=updates, field_errors=field_errors) if record else [])
+    if any(e["field"] == "comment" for e in field_errors):
+        comment = beacon.get("comment")
+    if any(e["field"] == "slice_labels" for e in field_errors):
+        labels = disk_labels
+        result["removed_labels"] = []
+    result["diagnostics"].extend(field_errors)
     operation = intent.get("planned_operation")
     if operation is None:
         if selection["status"] == "create":
+            if absolute and not requested:
+                result.update(planned_operation="noop", intended_slice_labels=(), resolved_comment=comment,
+                              noop_reason="no_beacon_at_target", target_key=None)
+                return result
             if not create_capable:
                 return fail("operation_not_supported_for_target", f"Beacon creation is not supported for {language} targets.")
             if selection.get("anchor") is None:
@@ -9514,18 +9546,19 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
         elif selection["status"] == "satisfied_noop":
             operation = "noop"
             result["noop_reason"] = "no_beacon_at_target"
-        elif intent["kind"] == "delta_remove" and not labels:
+        elif (intent["kind"] == "delta_remove" and not labels and not label_ambiguous) or (absolute and not requested):
             operation = "delete"
-        elif labels == disk_labels and comment == beacon.get("comment"):
+        elif not field_edits:
             operation = "noop"
-            result["noop_reason"] = "already_satisfied" if intent["kind"] == "delta_ensure" else "labels_already_absent"
+            result["noop_reason"] = ("field_error" if field_errors else
+                                     "already_satisfied" if intent["kind"] == "delta_ensure" else "labels_already_absent")
         else:
             operation = "update"
     result.update(planned_operation=operation, intended_slice_labels=tuple(labels), resolved_comment=comment,
                   target_key=_beacon_selection_target_key(snapshot, selection, beacon.get("id")))
     if operation == "noop":
         return result
-    if record and record.get("line_extent") is None:
+    if operation == "delete" and record and record.get("line_extent") is None:
         return fail("beacon_extent_unreadable", "Selected physical block has incomplete owned extent; candidates retain its repair and byte-range evidence.")
     lines = list(snapshot.physical_lines)
     edits, witnesses, states, slots = [], [], [], []
@@ -9547,30 +9580,23 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
             witnesses.append(owner)
             states.append({"owner": owner, "operation": "absent", "marker": member["marker"]})
     elif operation == "update":
-        a, b = record["line_extent"]
         owner = record["opener_range"][0]
-        rows = _build_beacon_block_for_language(
-            language, bid=bid, role=beacon.get("role"), slice_labels=",".join(labels),
-            kind=(beacon.get("kind") or "ast"),
-            show_span=bool(beacon.get("show_span")) if beacon.get("show_span_explicit") else None,
-            comment_text=comment, start_snippet=beacon.get("start_snippet"),
-            end_snippet=beacon.get("end_snippet"), section=section)
-        if language != "markdown":
-            rows = _indent_beacon_block(rows, lines, a)
-        edits.append(source_line_edit(snapshot, a, b + 1, rows, owner))
+        edits.extend(field_edits)
         witnesses.append(owner)
-        states.append({"owner": owner, "operation": "present", "complete": True,
-                       "fields": {"id": bid, "slice_labels": ",".join(labels), "comment": comment}})
+        blocked = {e["field"] for e in field_errors}
+        expected_fields = {k: v if v is not None else "" for k, v in updates.items() if k not in blocked}
+        if "comment" in expected_fields and "comments" in record["fields"] and "comment" not in record["fields"]:
+            expected_fields["comments"] = expected_fields.pop("comment")
+        states.append({"owner": owner, "operation": "present", "complete": record["complete"],
+                       "fields": expected_fields})
+        slots.extend(e.start_byte for e in field_edits if e.start_byte == e.end_byte)
     else:
         bid = intent.get("create_id")
         if not bid:
             return result  # commit-time minting remains at the existing seam
         anchor = selection["anchor"]
         a = anchor["line"] - 1
-        role = target.get("ast_qualname")
-        if language == "markdown":
-            role = _beacon_header_identity(intent.get("name") or "") or (target.get("md_path") or ["md"])[-1]
-        rows = _build_beacon_block_for_language(language, bid=bid, role=role,
+        rows = _build_beacon_block_for_language(language, bid=bid, role=None,
                     slice_labels=",".join(labels), kind="ast", show_span=None,
                     comment_text=comment, section=section)
         rows = _indent_beacon_block(rows, lines, a)
@@ -9691,26 +9717,112 @@ def _assert_write_intent_plan_pair(write_intent, write_plan) -> None:
 #   role=_build_beacon_block_for_language(language, bid, role, slice_labels, kind, show_span, comment_text, start_snippet, end_snippet, section),
 #   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=Module-level beacon block renderer for the commit-seam plan branch (§6). Covers every language grammar: python/shell/yaml (#), js_ts/vue-script (//), sql (--), markdown/vue-template (<!-- -->), vue-style (/* */). Unlike the legacy per-writer closures it ALSO preserves start_snippet/end_snippet (a labels-only mutation can never drop a span beacon's anchors, §5 step 10) and it SKIPS the note-derived decoration strip / transport-entity decode (explicit plan-resolved values only, §3 fixpoint rules).,
+#   comment=One renderer: ordinary edits return scanner-located field splices preserving every other byte and field-local ambiguity; creates/explicit whole-block repairs render the language wrapper and quote semantic comment punctuation for exact parse-back fidelity.,
 # ]
 def _build_beacon_block_for_language(
     language: str,
     *,
-    bid: str,
-    role: Optional[str],
-    slice_labels: Optional[str],
-    kind: Optional[str],
-    show_span: Optional[bool],
-    comment_text: Optional[str],
+    bid: str = "",
+    role: Optional[str] = None,
+    slice_labels: Optional[str] = None,
+    kind: Optional[str] = None,
+    show_span: Optional[bool] = None,
+    comment_text: Optional[str] = None,
     start_snippet: Optional[str] = None,
     end_snippet: Optional[str] = None,
     section: Optional[str] = None,
-) -> list[str]:
-    """Render one beacon block for the language's comment grammar (plan branch).
+    snapshot=None,
+    record: Optional[dict] = None,
+    field_updates: Optional[dict] = None,
+    field_errors: Optional[list] = None,
+) -> list:
+    """Render creates, or return one bounded byte edit per changed field.
 
-    ``section`` disambiguates Vue SFC blocks ('script' | 'template' |
-    'style'); it is ignored for every other language.
+    With a scanner record, only requested values are spliced. Continuation
+    content belongs to that field; all intervening prefixes/blank rows stay.
+    Missing fields use the block's own line prefix before its terminator.
+    Duplicate/ambiguous fields return candidates independently of safe fields.
+    Full rendering remains for creates and explicitly authorized repairs.
     """
+    def value_text(key, value):
+        text = str(value) if value is not None else ""
+        if key in {"comment", "comments"} and text and (
+                text.endswith((",", "]")) or (len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0])):
+            return '"' + text + '"'
+        return text
+
+    if record is not None:
+        errors = field_errors if field_errors is not None else []
+        edits, missing = [], []
+        raw = snapshot.raw_bytes
+        owner = record["opener_range"][0]
+        for key, value in (field_updates or {}).items():
+            keys = {"comment", "comments"} if key == "comment" else {key}
+            found = [o for o in record["occurrences"] if o["key"] in keys]
+            ambiguous = [d for d in record["diagnostics"] if d["code"] == "inline_field_ambiguity"
+                         and re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=", d["raw"]).group(1) in keys]
+            if len(found) > 1 or ambiguous:
+                errors.append({"field": key, "error_kind": "ambiguous_beacon_field",
+                               "candidates": found, "diagnostics": ambiguous})
+                continue
+            if not found:
+                if value not in (None, ""):
+                    missing.append((key, value_text(key, value)))
+                continue
+            occurrence = found[0]
+            if occurrence["value"] == (value if value is not None else ""):
+                continue
+            locations = occurrence["locations"]
+            first, last = locations[0], locations[-1]
+            a, first_end = first["byte_range"]
+            text = raw[a:first_end].decode("utf-8")
+            head = re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*", text).group()
+            start = a + len(head.encode("utf-8"))
+            end = last["byte_range"][1]
+            # Preserve existing delimiter spelling. Historical unquoted loss
+            # cannot be reconstructed; only the explicitly requested value is new.
+            suffix = re.search(r",*\s*$", text[len(head):]).group()
+            pieces = [value_text(key, value).encode("utf-8") + suffix.encode("utf-8")]
+            cursor = first_end
+            for location in locations[1:]:
+                left, right = location["byte_range"]
+                pieces.append(raw[cursor:left])
+                cursor = right
+            pieces.append(raw[cursor:end])
+            edits.append(BeaconEdit(start, end, b"".join(pieces), owner))
+        if missing:
+            bracket = record.get("bracket_range")
+            if bracket is None:
+                errors.extend({"field": k, "error_kind": "beacon_extent_unreadable",
+                               "candidates": record["repair_candidates"]} for k, _ in missing)
+            else:
+                line = next(i for i in range(len(snapshot.physical_lines))
+                            if snapshot.byte_offsets[i] <= bracket[0] < snapshot.byte_offsets[i + 1])
+                line_start = snapshot.byte_offsets[line]
+                before = raw[line_start:bracket[0]].decode("utf-8")
+                # Prefer an existing field's exact indentation/comment prefix.
+                locations = [o["locations"][0] for o in record["occurrences"]
+                             if o["line"] != record["line"]]
+                if locations:
+                    loc = locations[0]
+                    prefix = raw[snapshot.byte_offsets[loc["line"] - 1]:loc["byte_range"][0]].decode("utf-8")
+                else:
+                    opener_line = snapshot.physical_lines[record["line"] - 1]
+                    lead = opener_line[:len(opener_line) - len(opener_line.lstrip())]
+                    form = record["comment_form"]
+                    prefix = lead + ({"python": "#   ", "shell": "#   ", "yaml": "#   ",
+                                      "sql": "--   "}.get(language, "//   ") if form == "line"
+                                     else " *   " if form == "block" else "  ")
+                ending = snapshot.line_endings[line] or next((v for v in snapshot.line_endings if v), "\n")
+                rows = ending.join(prefix + k + "=" + v + "," for k, v in missing) + ending
+                # Standalone terminator: insert a whole prefixed metadata line.
+                standalone = not before.strip().strip("#*/- ")
+                position = line_start if standalone else bracket[0]
+                replacement = rows if standalone else ending + rows + before[:len(before) - len(before.lstrip())] + (
+                    {"python": "# ", "shell": "# ", "yaml": "# ", "sql": "-- "}.get(language, "// ")
+                    if record["comment_form"] == "line" else "")
+                edits.append(BeaconEdit(position, position, replacement.encode("utf-8"), owner))
+        return edits
     style = language
     if language == "vue":
         style = {"template": "html", "style": "css", "script": "js_line"}.get(
@@ -9735,7 +9847,7 @@ def _build_beacon_block_for_language(
     if show_span is not None:
         fields.append(("show_span", "true" if show_span else "false"))
     if comment_text:
-        fields.append(("comment", str(comment_text)))
+        fields.append(("comment", value_text("comment", comment_text)))
 
     if style == "html":
         lines = ["<!--", "@beacon[", f"  id={bid},"]
@@ -9829,7 +9941,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Shared executor revalidates the planned physical section/opener/hash/anchor under its pinned snapshot then consumes the one intent planner's U02 edit plan; never reselects by id cardinality and delegates all proof and publication to beacon_edits with item-local failures.,
+#   comment=Shared executor revalidates the pinned physical witness and consumes the one planner's U02 field edits; retains plan-side field diagnostics in the commit result and delegates all proof and publication to beacon_edits without id-cardinality selection.,
 # ]
 def _execute_beacon_write_plan(
     *,
@@ -9841,7 +9953,7 @@ def _execute_beacon_write_plan(
     write_plan,
     occurrence: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Revalidate a physical operand and publish the shared planner's byte edits.
+    """Revalidate a physical operand, publish field edits and retain field errors.
 
     Mismatch semantics (contract): a raw-bytes SHA divergence is
     ``source_changed_since_plan``; EVERY OTHER divergence (source path,
@@ -9940,7 +10052,8 @@ def _execute_beacon_write_plan(
             "beacon_id": bid,
             "slice_labels": ",".join(intended_labels),
             "comment": resolved_comment,
-            "diagnostics": mutation["diagnostics"],
+            "diagnostics": list(getattr(write_plan, "diagnostics", ())) + [
+                d for d in mutation["diagnostics"] if d not in getattr(write_plan, "diagnostics", ())],
             "candidates": mutation["candidates"],
         }
     )

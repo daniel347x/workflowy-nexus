@@ -480,7 +480,7 @@ def test_delimiter_repair_does_not_require_unchanged_diagnostic_count():
     assert proof["candidate_bytes"] == damaged + b"\r\n# ]" + neighbour
 
 
-@pytest.mark.parametrize("broken", ["code", "missing_bracket"])
+@pytest.mark.parametrize("broken", ["code", "missing_field_edit"])
 def test_metadata_replacement_cannot_smuggle_code_and_safe_neighbour_commits(tmp_path, monkeypatch, broken):
     path = tmp_path / "after-state.py"
     path.write_bytes(("\n".join(block("python", kind="ast")) + "\nreal_code()\n" +
@@ -488,8 +488,9 @@ def test_metadata_replacement_cannot_smuggle_code_and_safe_neighbour_commits(tmp
     before = path.read_bytes(), path.stat().st_mtime_ns
     original = nmc._build_beacon_block_for_language
     def wrong(*args, **kwargs):
-        rows = original(*args, **kwargs)
-        return rows + ["unrequested_code()"] if broken == "code" else rows[:-1]
+        from dataclasses import replace
+        edits = original(*args, **kwargs)
+        return [replace(edits[0], replacement=edits[0].replacement + b"\nunrequested_code()")] if broken == "code" else edits[:-1]
     with monkeypatch.context() as patch:
         patch.setattr(nmc, "_build_beacon_block_for_language", wrong)
         result = execute(path, "update")

@@ -231,7 +231,8 @@ def test_conflicting_ids_pair_ambiguity_and_independent_neighbour(language):
 def test_fields_occurrences_quotes_unknowns_and_inline_ambiguity():
     occurrences, diagnostics = [], []
     result = fields.parse_beacon_field_lines(["id=x,", "id=x,", "comment=first,", "", "paragraph two,", "unknown=value", "kind=ast,"], occurrences=occurrences, diagnostics=diagnostics)
-    assert result == {"id": "x", "comment": "first, paragraph two, unknown=value", "kind": "ast"}
+    assert result == {"id": "x", "comment": "first, paragraph two", "kind": "ast"}
+    assert any(d["code"] == "unknown_field" and d["key"] == "unknown" for d in diagnostics)
     duplicate = next(d for d in diagnostics if d["code"] == "duplicate_field")
     assert duplicate["key"] == "id" and not duplicate["conflicting"]
     assert [o["line"] for o in occurrences if o["key"] == "id"] == [1, 2]

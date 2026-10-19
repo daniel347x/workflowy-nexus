@@ -44,8 +44,13 @@ def golden() -> dict:
     for entry in changes:
         if entry["test"] == "test_parsers_default_call_equals_base":
             key, parser = entry["case"].rsplit("|", 1)
-            assert data["parsers"][key][parser] == entry["old_result"]
-            data["parsers"][key][parser] = entry["new_result"]
+            if "field" in entry:
+                row = data["parsers"][key][parser][entry["row"]]
+                assert row[entry["field"]] == entry["old_result"]
+                row[entry["field"]] = entry["new_result"]
+            else:
+                assert data["parsers"][key][parser] == entry["old_result"]
+                data["parsers"][key][parser] = entry["new_result"]
         elif entry["test"] in sections:
             section = data[sections[entry["test"]]]
             assert section[entry["case"]] == entry["old_result"]

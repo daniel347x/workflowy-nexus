@@ -1239,7 +1239,7 @@ def _python_insert_row(text: str, lines: list[str], node: dict) -> int | None:
 
 
 def cmd_tag(args) -> int:
-    """Add labels with existing selection; verify and publish one snapshot plan."""
+    """Add deduplicated labels with existing selection and one snapshot plan."""
     problem = _label_grammar_problem(args.labels)
     if problem:
         print(
@@ -1248,6 +1248,7 @@ def cmd_tag(args) -> int:
             file=sys.stderr,
         )
         return 2
+    requested_labels = list(dict.fromkeys(args.labels))
     if args.replace_comment and args.comment is None:
         print("error: --replace-comment needs --comment", file=sys.stderr)
         return 2
@@ -1283,7 +1284,7 @@ def cmd_tag(args) -> int:
         block, extent, _records = state
         existing_labels = _canonical_label_list(block.get("slice_labels"))
         new_labels = existing_labels + [
-            label for label in args.labels if label not in existing_labels
+            label for label in requested_labels if label not in existing_labels
         ]
         resolution = _engine.resolve_beacon_comment(
             intent=intent,
@@ -1312,7 +1313,7 @@ def cmd_tag(args) -> int:
         expected = (bid, new_labels)
         plan = _source_edit_plan(snapshot, language, extent[0], extent[1] + 1, indented, block, expected)
     else:
-        new_labels = list(args.labels)
+        new_labels = requested_labels
         taken = {str(b.get("id") or "") for b in repo.blocks(rel)}
         first_label = new_labels[0]
         bid = f"{first_label}@{qualname}"

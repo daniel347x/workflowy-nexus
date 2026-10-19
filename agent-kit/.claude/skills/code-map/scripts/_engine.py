@@ -103,10 +103,7 @@ def validate_beacon_comment_text(value: Any) -> Optional[str]:
 
 
 def _parser_normalize_comment_value(value: Optional[str]) -> str:
-    text = (value or "").strip()
-    while text and text[-1] in ",]":
-        text = text[:-1].rstrip()
-    return text
+    return value or ""
 
 
 BEACON_FIELD_KEYS = frozenset({
@@ -149,6 +146,8 @@ def parse_beacon_field_lines(
             if not text:
                 continue
             m = _BEACON_FIELD_START_RE.match(text)
+            if m and m.group(1) not in BEACON_FIELD_KEYS and text[m.end():].lstrip().startswith("="):
+                m = None
             if m and m.group(1) in BEACON_FIELD_KEYS:
                 flush()
                 located = dict(item, text=text, column=item.get("column", 0) + column)
@@ -173,7 +172,10 @@ def parse_beacon_field_lines(
                     diagnostics.append({"code": "unknown_field" if m else "field_continuation",
                                         "line": item.get("line"), "raw": text,
                                         "key": m.group(1) if m else None})
-                if current is not None:
+                if m:
+                    flush()
+                    current = None
+                elif current is not None:
                     current["parts"].append(text)
                     current["raw"].append(text)
                     current["locations"].append(dict(item, text=text))
@@ -309,6 +311,8 @@ class CommentResolution:
     conflict_detail: Optional[str] = None
     existing_comment: Optional[str] = None
     warning: Optional[str] = None
+    conflict: Optional[dict] = None
+    field_error: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -317,6 +321,8 @@ class CommentResolution:
             "conflict_detail": self.conflict_detail,
             "existing_comment": self.existing_comment,
             "warning": self.warning,
+            "conflict": self.conflict,
+            "field_error": self.field_error,
         }
 
 
@@ -326,6 +332,8 @@ def resolve_beacon_comment(
     note_comment: Optional[str],
     disk_comment: Optional[str],
     beacon_exists_on_disk: bool,
+    note_authoritative: bool = False,
+    note_comment_present: Optional[bool] = None,
 ) -> CommentResolution:
     norm_requested = (
         _parser_normalize_comment_value(intent.value)
@@ -337,20 +345,24 @@ def resolve_beacon_comment(
         _parser_normalize_comment_value(disk_comment) if beacon_exists_on_disk else ""
     )
 
+    present = note_comment is not None if note_comment_present is None else note_comment_present
+    if (note_authoritative and present) or (not beacon_exists_on_disk and intent.mode == "preserve" and present):
+        try:
+            value = validate_beacon_comment_text(norm_note)
+        except ValueError as error:
+            return CommentResolution(outcome="invalid_note_comment", resolved=norm_disk or None,
+                                     field_error={"field": "comment", "error_kind": "invalid_comment",
+                                                  "error": str(error), "requested": note_comment})
+        conflict = ({"field": "comment", "old": norm_disk or None, "new": value}
+                    if beacon_exists_on_disk and (norm_disk or None) != value else None)
+        return CommentResolution(outcome="note_authoritative" if conflict else "preserve",
+                                 resolved=value, conflict=conflict)
+
     if intent.mode == "preserve":
-        resolved = norm_disk or norm_note or None
+        resolved = norm_disk or None
         return CommentResolution(outcome="preserve", resolved=resolved)
 
     if intent.mode == "fill_if_empty":
-        if norm_note and norm_disk and norm_note != norm_disk:
-            warning = _kept_conflict_warning(norm_disk, norm_requested, "on-disk")
-            return CommentResolution(
-                outcome="kept_existing_conflict",
-                resolved=norm_disk,
-                conflict_detail=warning,
-                existing_comment=norm_disk,
-                warning=warning,
-            )
         if norm_disk and norm_disk == norm_requested:
             return CommentResolution(outcome="idempotent", resolved=norm_disk)
         if norm_disk and norm_disk != norm_requested:
@@ -360,17 +372,6 @@ def resolve_beacon_comment(
                 resolved=norm_disk,
                 conflict_detail=warning,
                 existing_comment=norm_disk,
-                warning=warning,
-            )
-        if not norm_disk and norm_note and norm_note != norm_requested:
-            warning = _kept_conflict_warning(
-                norm_note, norm_requested, "cached-note"
-            )
-            return CommentResolution(
-                outcome="kept_existing_conflict",
-                resolved=norm_note,
-                conflict_detail=warning,
-                existing_comment=norm_note,
                 warning=warning,
             )
         return CommentResolution(outcome="fill", resolved=norm_requested or None)
@@ -2001,7 +2002,7 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
             if not part:
                 continue
             sanitized = _sanitize_slice_label_token(part)
-            if sanitized:
+            if sanitized and sanitized not in tokens:
                 tokens.append(sanitized)
     elif base_role:
         sanitized = _sanitize_slice_label_token(base_role)
@@ -4543,16 +4544,95 @@ def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], struc
 def _build_beacon_block_for_language(
     language: str,
     *,
-    bid: str,
-    role: Optional[str],
-    slice_labels: Optional[str],
-    kind: Optional[str],
-    show_span: Optional[bool],
-    comment_text: Optional[str],
+    bid: str = "",
+    role: Optional[str] = None,
+    slice_labels: Optional[str] = None,
+    kind: Optional[str] = None,
+    show_span: Optional[bool] = None,
+    comment_text: Optional[str] = None,
     start_snippet: Optional[str] = None,
     end_snippet: Optional[str] = None,
     section: Optional[str] = None,
-) -> list[str]:
+    snapshot=None,
+    record: Optional[dict] = None,
+    field_updates: Optional[dict] = None,
+    field_errors: Optional[list] = None,
+) -> list:
+    def value_text(key, value):
+        text = str(value) if value is not None else ""
+        if key in {"comment", "comments"} and text and (
+                text.endswith((",", "]")) or (len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0])):
+            return '"' + text + '"'
+        return text
+
+    if record is not None:
+        errors = field_errors if field_errors is not None else []
+        edits, missing = [], []
+        raw = snapshot.raw_bytes
+        owner = record["opener_range"][0]
+        for key, value in (field_updates or {}).items():
+            keys = {"comment", "comments"} if key == "comment" else {key}
+            found = [o for o in record["occurrences"] if o["key"] in keys]
+            ambiguous = [d for d in record["diagnostics"] if d["code"] == "inline_field_ambiguity"
+                         and re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=", d["raw"]).group(1) in keys]
+            if len(found) > 1 or ambiguous:
+                errors.append({"field": key, "error_kind": "ambiguous_beacon_field",
+                               "candidates": found, "diagnostics": ambiguous})
+                continue
+            if not found:
+                if value not in (None, ""):
+                    missing.append((key, value_text(key, value)))
+                continue
+            occurrence = found[0]
+            if occurrence["value"] == (value if value is not None else ""):
+                continue
+            locations = occurrence["locations"]
+            first, last = locations[0], locations[-1]
+            a, first_end = first["byte_range"]
+            text = raw[a:first_end].decode("utf-8")
+            head = re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*", text).group()
+            start = a + len(head.encode("utf-8"))
+            end = last["byte_range"][1]
+            suffix = re.search(r",*\s*$", text[len(head):]).group()
+            pieces = [value_text(key, value).encode("utf-8") + suffix.encode("utf-8")]
+            cursor = first_end
+            for location in locations[1:]:
+                left, right = location["byte_range"]
+                pieces.append(raw[cursor:left])
+                cursor = right
+            pieces.append(raw[cursor:end])
+            edits.append(BeaconEdit(start, end, b"".join(pieces), owner))
+        if missing:
+            bracket = record.get("bracket_range")
+            if bracket is None:
+                errors.extend({"field": k, "error_kind": "beacon_extent_unreadable",
+                               "candidates": record["repair_candidates"]} for k, _ in missing)
+            else:
+                line = next(i for i in range(len(snapshot.physical_lines))
+                            if snapshot.byte_offsets[i] <= bracket[0] < snapshot.byte_offsets[i + 1])
+                line_start = snapshot.byte_offsets[line]
+                before = raw[line_start:bracket[0]].decode("utf-8")
+                locations = [o["locations"][0] for o in record["occurrences"]
+                             if o["line"] != record["line"]]
+                if locations:
+                    loc = locations[0]
+                    prefix = raw[snapshot.byte_offsets[loc["line"] - 1]:loc["byte_range"][0]].decode("utf-8")
+                else:
+                    opener_line = snapshot.physical_lines[record["line"] - 1]
+                    lead = opener_line[:len(opener_line) - len(opener_line.lstrip())]
+                    form = record["comment_form"]
+                    prefix = lead + ({"python": "#   ", "shell": "#   ", "yaml": "#   ",
+                                      "sql": "--   "}.get(language, "//   ") if form == "line"
+                                     else " *   " if form == "block" else "  ")
+                ending = snapshot.line_endings[line] or next((v for v in snapshot.line_endings if v), "\n")
+                rows = ending.join(prefix + k + "=" + v + "," for k, v in missing) + ending
+                standalone = not before.strip().strip("#*/- ")
+                position = line_start if standalone else bracket[0]
+                replacement = rows if standalone else ending + rows + before[:len(before) - len(before.lstrip())] + (
+                    {"python": "# ", "shell": "# ", "yaml": "# ", "sql": "-- "}.get(language, "// ")
+                    if record["comment_form"] == "line" else "")
+                edits.append(BeaconEdit(position, position, replacement.encode("utf-8"), owner))
+        return edits
     style = language
     if language == "vue":
         style = {"template": "html", "style": "css", "script": "js_line"}.get(
@@ -4577,7 +4657,7 @@ def _build_beacon_block_for_language(
     if show_span is not None:
         fields.append(("show_span", "true" if show_span else "false"))
     if comment_text:
-        fields.append(("comment", str(comment_text)))
+        fields.append(("comment", value_text("comment", comment_text)))
 
     if style == "html":
         lines = ["<!--", "@beacon[", f"  id={bid},"]

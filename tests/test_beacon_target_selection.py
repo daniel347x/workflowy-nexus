@@ -486,13 +486,16 @@ def test_incomplete_claim_is_selected_not_absent_and_neighbour_is_writable(tmp_p
     if terminator is None:
         assert not selection["block"]["record"]["complete"]
         assert selection["block"]["record"]["write_ranges"] is None
-        assert not plan.success and plan.error_kind == "beacon_extent_unreadable"
+        # A known field range is owned even when the destructive tail is not.
+        assert plan.success and plan.planned_operation == "update"
     else:
         # U01 already accepts canonical ],; x_no_later_bracket must update
         # that physical block, not create beside the old tuple adapter's miss.
         assert selection["block"]["record"]["complete"]
         assert plan.success and plan.planned_operation == "update"
     assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+    assert commit_plan(path, plan, cache["0"]["note"]).get("success")
+    before = before.replace(b"slice_labels=old,", b"slice_labels=old,new,", 1)
     good = delta_plan(cache, "1")
     assert commit_plan(path, good, cache["1"]["note"]).get("success")
     split = before.index(b"# @beacon[", 1)

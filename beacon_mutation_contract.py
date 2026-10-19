@@ -30,12 +30,12 @@ Contents (all pure; no I/O):
     types passed AS COMMIT OPERANDS through the commit seam.
   * ``CommentResolution`` + ``resolve_beacon_comment`` -- the ONE comment
     resolver (SPEC v5 §5 step 7 ordered contract; all comparisons in
-    parser-normalized form).
+    decoded semantic form without punctuation loss).
   * ``BEACON_FIELD_KEYS`` + ``parse_beacon_field_lines`` -- THE ONE beacon
     field parser (key/value logic) shared by every per-language block parser
     in nexus_map_codebase and beacon_obtain_code_snippet; supports multi-line
-    (wrapped) field values. ``beacon_field_unknown_keys`` reports the
-    unknown-key lines it continues or ignores.
+    (wrapped) field values. Opaque key-led assignments bound preceding fields;
+    ``beacon_field_unknown_keys`` reports their raw spelling.
 """
 
 from __future__ import annotations
@@ -147,7 +147,7 @@ _TRANSPORT_ENTITY_RE = re.compile(
 #   id=auto-beacon@validate_beacon_comment_text-val1,
 #   slice_labels=nexus--tags,beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=THE ONE beacon-comment validator (SPEC v5 §3), shared by every mutation ingress. Rejects LF/CR/NUL, all other C0 controls, DEL, C1 controls, U+2028/U+2029, block delimiters (/* */ <!-- -->), beacon delimiters (@beacon[ / BEACON (), and Workflowy transport-entity patterns (named lt/gt/amp/quot + decimal/hex numeric refs -- fixpoint rule B). Applies the single-home leading-decoration strip so the accepted value is a fixpoint of the F12 round-trip (fixpoint rule A). Empty/whitespace normalizes to None. Commas, = and ] are SAFE and never rejected (Dan's ruling) -- internal AND trailing.,
+#   comment=One ingress comment validator with unchanged control/delimiter/entity limits and decoration normalization; decoded note comments use it before writing. Accepted commas/brackets and whole quote pairs are preserved by renderer encoding rather than destructively normalized for comparison.,
 # ]
 def validate_beacon_comment_text(value: Any) -> Optional[str]:
     """Validate and normalize a caller-supplied beacon comment (THE ONE validator).
@@ -174,11 +174,9 @@ def validate_beacon_comment_text(value: Any) -> Optional[str]:
     the transport-entity decode at write time (those remain for note-derived
     comments only).
 
-    COMMAS / '=' / ']' are SAFE AND NEVER REJECTED (Dan's ruling), internal
-    AND trailing. (The legacy field parser may drop a trailing run of ',' /
-    ']' on a later rebuild -- accepted loss, documented in §3; it can never
-    surface as a false conflict because the resolver compares all values in
-    parser-normalized form.)
+    COMMAS / '=' / ']' are SAFE AND NEVER REJECTED, internal AND trailing.
+    The shared renderer protects punctuation and whole quote pairs with one
+    enclosing quote pair; parsed semantic text is compared without loss.
 
     Empty/whitespace normalizes to ``None``. Raises ``ValueError`` on any
     rejection.
@@ -222,21 +220,11 @@ def validate_beacon_comment_text(value: Any) -> Optional[str]:
 #   role=_parser_normalize_comment_value,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Compare already decoded semantic comments without stripping punctuation or whole quote pairs; historical unquoted parser loss is not reconstructible.,
 # ]
 def _parser_normalize_comment_value(value: Optional[str]) -> str:
-    """Replicate the legacy beacon field parser's rebuild-time normalization.
-
-    The legacy parsers strip a trailing run of ',' / ']' when re-reading a
-    rebuilt beacon block. All comment equality/conflict comparisons happen in
-    this PARSER-NORMALIZED form (SPEC v5 §5 step 7, NORMALIZATION FIRST) so a
-    trailing-comma comment converges in ONE cycle instead of producing a
-    false conflict on re-run. Nothing is ever REJECTED here for a trailing
-    delimiter (§3) -- normalization exists purely for comparison/writing.
-    """
-    text = (value or "").strip()
-    while text and text[-1] in ",]":
-        text = text[:-1].rstrip()
-    return text
+    """Normalize semantic input, not source syntax; never guess old lost text."""
+    return value or ""
 
 
 # ---------------------------------------------------------------------------
@@ -266,14 +254,15 @@ _BEACON_FIELD_START_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 #   role=parse_beacon_field_lines,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=THE field authority: known keys start fields and other text continues them; optional located occurrences retain raw evidence and duplicate/inline ambiguities. Reads remain last-wins; ids share exact quote-aware normalization with structural pairing.,
+#   comment=One field authority: known assignments start fields and opaque unknown assignments end the preceding value; other text continues it. Located occurrences retain raw evidence and duplicate/inline ambiguity; reads remain last-wins with exact quote-aware syntax normalization.,
 # ]
 def parse_beacon_field_lines(
     texts: Any, *, occurrences: list | None = None, diagnostics: list | None = None,
 ) -> dict[str, str]:
     """Read fields, optionally retaining every located occurrence and raw line.
 
-    String inputs keep the historical known-key/continuation/last-wins rules.
+    Key-led lines bound fields, including opaque unknown keys; other lines
+    retain the historical continuation/last-wins rules.
     The structural scanner supplies dictionaries with text, line, byte_range
     and inline: only opener-line fields opt into comma-separated key splitting.
     Ambiguous unquoted inline comments remain whole, with canonical alternatives
@@ -300,6 +289,8 @@ def parse_beacon_field_lines(
             if not text:
                 continue
             m = _BEACON_FIELD_START_RE.match(text)
+            if m and m.group(1) not in BEACON_FIELD_KEYS and text[m.end():].lstrip().startswith("="):
+                m = None  # prose describing equality is still continuation
             if m and m.group(1) in BEACON_FIELD_KEYS:
                 flush()
                 located = dict(item, text=text, column=item.get("column", 0) + column)
@@ -324,7 +315,12 @@ def parse_beacon_field_lines(
                     diagnostics.append({"code": "unknown_field" if m else "field_continuation",
                                         "line": item.get("line"), "raw": text,
                                         "key": m.group(1) if m else None})
-                if current is not None:
+                if m:
+                    # Unknown assignments are opaque fields, not continuation
+                    # text belonging to the previous id/comment/label value.
+                    flush()
+                    current = None
+                elif current is not None:
                     current["parts"].append(text)
                     current["raw"].append(text)
                     current["locations"].append(dict(item, text=text))
@@ -358,6 +354,41 @@ def normalize_beacon_id(value: Any) -> str:
     if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
         return text[1:-1]
     return text
+
+
+# @beacon[
+#   id=beacon-fields@parse_beacon_note_metadata,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=Read every actual BEACON header up to its blank/separator boundary and decode transport values; span text and context/docstring lookalikes never supply mutation metadata.,
+# ]
+def parse_beacon_note_metadata(note: Any) -> list[dict]:
+    """Return separate header records with decoded, explicitly present fields.
+
+    Notes contain semantic values, not source field syntax: quotes, trailing
+    commas and brackets are content here. Decode transport entities once only.
+    ``occurrences`` retains repeated fields for field-local ambiguity answers.
+    """
+    records, current = [], None
+    decode = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"',
+              "&#34;": '"', "&#x22;": '"', "&#X22;": '"'}
+    for number, line in enumerate(str(note or "").splitlines(), 1):
+        text = line.strip()
+        if text.startswith("BEACON ("):
+            current = {"header": text, "line": number, "occurrences": []}
+            records.append(current)
+        elif not text or text == "---":
+            current = None
+        elif current is not None and ":" in text:
+            key, value = text.split(":", 1)
+            key = key.strip().lower()
+            if key not in {"id", "kind", "role", "show_span", "comment", "comments", "slice_labels"}:
+                continue
+            key = "comment" if key == "comments" else key
+            value = re.sub(r"&(?:lt|gt|amp|quot|#34|#[xX]22);", lambda m: decode[m.group()], value.strip())
+            current["occurrences"].append({"key": key, "value": value, "line": number})
+            current[key] = value
+    return records
 
 
 def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[tuple[int, str]]:
@@ -458,14 +489,14 @@ def _kept_conflict_warning(existing: Optional[str], requested: str, source: str)
 #   role=BeaconCommentIntent,
 #   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=The typed comment intent carried by a mutation operation (2R4E1P). preserve: no comment requested -- keep the pre-existing comment (disk-parsed authoritative, note fallback), never rejects. fill_if_empty: the DEFAULT fill semantics -- fill ONLY an empty comment; a conflicting existing comment is now KEPT with a warning (kept_existing_conflict), labels still ensured, never an error. replace: explicit opt-in overwrite. append: keep the existing comment and extend it with the requested text.,
+#   comment=Typed API comment intent: preserve existing disk text (note fallback only for creates); fill empty disk with requested text and keep conflicts as warnings; replace and append are explicit changes independent of label work.,
 # ]
 class BeaconCommentIntent:
     """The typed comment intent carried by a mutation operation.
 
     ``mode='preserve'``       -- no comment requested: keep the pre-existing
-                                 comment (disk-parsed authoritative, note
-                                 fallback); never rejects; a label-only
+                                 comment (disk authoritative, note fallback
+                                 only for creates); never rejects; a label-only
                                  mutation never erases a comment.
     ``mode='fill_if_empty'``  -- a comment was requested: fill ONLY when the
                                  disk field is empty; a DIFFERENT existing
@@ -542,13 +573,14 @@ class BeaconWriteIntent:
 #   role=CommentResolution,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Semantic resolved text with API kept-conflict warning or note-authoritative old/new record and field-local validation error; independent labels remain applicable.,
 # ]
 class CommentResolution:
-    """The resolve result: outcome + resolved value + conflict detail.
+    """Semantic comment result with field-local errors and old/new conflicts.
 
     ``outcome`` is one of 'preserve' | 'fill' | 'idempotent' |
     'replace' | 'append' | 'kept_existing_conflict'. ``resolved`` is the
-    value to write (the parser-normalized form; ``None`` when there is
+    value to write (decoded semantic text; ``None`` when there is
     nothing to write). ``existing_comment`` carries the pre-existing
     comment a resolution kept. ``warning`` is the agent-facing message for
     a 'kept_existing_conflict' outcome (both texts: existing vs requested)
@@ -561,6 +593,8 @@ class CommentResolution:
     conflict_detail: Optional[str] = None
     existing_comment: Optional[str] = None
     warning: Optional[str] = None
+    conflict: Optional[dict] = None
+    field_error: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -569,6 +603,8 @@ class CommentResolution:
             "conflict_detail": self.conflict_detail,
             "existing_comment": self.existing_comment,
             "warning": self.warning,
+            "conflict": self.conflict,
+            "field_error": self.field_error,
         }
 
 
@@ -576,7 +612,7 @@ class CommentResolution:
 #   id=auto-beacon@resolve_beacon_comment-res1,
 #   slice_labels=nexus--tags,beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=THE ONE comment resolver (SPEC v5 §5 step 7 ordered contract; 2R4E1P). NORMALIZATION FIRST: requested / note_comment / disk_comment are all compared in parser-normalized form (trailing run of , and ] stripped, replicating the legacy field parser) and the value WRITTEN is the normalized form. preserve never rejects (disk value wins, note fallback, divergence is NOT an error). fill_if_empty NEVER errors: divergent note+disk -> kept_existing_conflict (disk wins); disk == requested -> idempotent; disk != requested -> kept_existing_conflict (existing comment kept, WARNING carries both texts); disk empty + note != requested -> kept_existing_conflict (the note's claim is kept); disk empty (note empty or == requested) -> fill (materialize; a re-run then noops via the idempotent rule -- invariant 10). A kept conflict means LABELS STILL ENSURED, comment kept, comment_outcome='kept_existing_conflict' + warning; re-run with replace/append to change it. replace writes the requested text (equal text -> idempotent). append keeps the existing comment and extends it: empty disk -> fill, already-appended text -> idempotent, else existing + ' ' + requested.,
+#   comment=One semantic comment policy: API existing-block preserve is disk-only and fill uses requested text; creates may seed scoped note text; explicit note-authoritative intent reports old/new conflicts and invalid note comments leave disk text while independent labels proceed.,
 # ]
 def resolve_beacon_comment(
     *,
@@ -584,52 +620,15 @@ def resolve_beacon_comment(
     note_comment: Optional[str],
     disk_comment: Optional[str],
     beacon_exists_on_disk: bool,
+    note_authoritative: bool = False,
+    note_comment_present: Optional[bool] = None,
 ) -> CommentResolution:
-    """Resolve the comment to write for a beacon mutation (THE ONE resolver).
+    """Resolve decoded semantic text, without source-syntax normalization.
 
-    PURE. Evaluate in EXACTLY this order (SPEC v5 §5 step 7, 2R4E1P):
-
-    * NORMALIZATION FIRST: before ANY equality/conflict comparison,
-      requested, note_comment and disk_comment are compared in
-      PARSER-NORMALIZED form (the same trailing ','/']' strip the legacy
-      field parser applies on rebuild). The value WRITTEN to disk is the
-      normalized form.
-
-    * intent = preserve (no comment requested): NEVER rejects. resolved =
-      disk_comment when non-empty, else note_comment (fallback), else None.
-      Note/disk divergence is NOT an error under preserve; a label-only
-      mutation never erases a comment.
-
-    * intent = fill_if_empty (requested) -- 'empty' describes the DISK field.
-      A fill-mode conflict is a WARNING, never an error: the labels are
-      still ensured and the existing comment is kept
-      (outcome='kept_existing_conflict', warning carries BOTH texts):
-      1. note and disk BOTH non-empty and DIFFERENT -> kept_existing_conflict,
-         resolved = disk (disk wins), warning names both texts.
-      2. disk non-empty and == requested -> idempotent (keeps existing).
-      3. disk non-empty and != requested -> kept_existing_conflict,
-         resolved = disk, warning names both texts and points at
-         comment_mode 'replace' / 'append'.
-      4. disk empty and note non-empty and != requested ->
-         kept_existing_conflict, resolved = note (never silently fill over
-         the note's claim), warning names both texts.
-      5. disk empty (note empty or == requested) -> fill with requested. A
-         note-side match does NOT make this idempotent: the disk field is
-         empty and gets materialized; after the commit, a re-run hits rule 2
-         and is a noop (invariant 10).
-
-    * intent = replace (explicit opt-in overwrite):
-      1. disk non-empty and == requested -> idempotent.
-      2. otherwise -> outcome='replace', resolved = requested (note/disk
-         divergence is irrelevant: the caller explicitly overwrites).
-
-    * intent = append (keep the existing comment, extend it):
-      1. disk empty -> fill with requested.
-      2. disk == requested, or disk already ends with ' ' + requested ->
-         idempotent (re-runs stay noops, invariant 10).
-      3. otherwise -> outcome='append', resolved = existing + ' ' +
-         requested (comments are single-line; the caller's text supplies
-         any date it wants).
+    Existing API edits never consult stale note text. Note-authoritative
+    absolute/rehydration intents distinguish absence from explicit emptiness.
+    Validate note-derived input only when used, after the header reader's
+    transport decode. Errors concern the comment, not independent labels.
     """
     norm_requested = (
         _parser_normalize_comment_value(intent.value)
@@ -641,21 +640,25 @@ def resolve_beacon_comment(
         _parser_normalize_comment_value(disk_comment) if beacon_exists_on_disk else ""
     )
 
+    present = note_comment is not None if note_comment_present is None else note_comment_present
+    if (note_authoritative and present) or (not beacon_exists_on_disk and intent.mode == "preserve" and present):
+        try:
+            value = validate_beacon_comment_text(norm_note)
+        except ValueError as error:
+            return CommentResolution(outcome="invalid_note_comment", resolved=norm_disk or None,
+                                     field_error={"field": "comment", "error_kind": "invalid_comment",
+                                                  "error": str(error), "requested": note_comment})
+        conflict = ({"field": "comment", "old": norm_disk or None, "new": value}
+                    if beacon_exists_on_disk and (norm_disk or None) != value else None)
+        return CommentResolution(outcome="note_authoritative" if conflict else "preserve",
+                                 resolved=value, conflict=conflict)
+
     if intent.mode == "preserve":
-        resolved = norm_disk or norm_note or None
+        resolved = norm_disk or None
         return CommentResolution(outcome="preserve", resolved=resolved)
 
     # fill_if_empty: conflicts are KEPT with a warning, never errors (2R4E1P).
     if intent.mode == "fill_if_empty":
-        if norm_note and norm_disk and norm_note != norm_disk:
-            warning = _kept_conflict_warning(norm_disk, norm_requested, "on-disk")
-            return CommentResolution(
-                outcome="kept_existing_conflict",
-                resolved=norm_disk,
-                conflict_detail=warning,
-                existing_comment=norm_disk,
-                warning=warning,
-            )
         if norm_disk and norm_disk == norm_requested:
             return CommentResolution(outcome="idempotent", resolved=norm_disk)
         if norm_disk and norm_disk != norm_requested:
@@ -667,18 +670,7 @@ def resolve_beacon_comment(
                 existing_comment=norm_disk,
                 warning=warning,
             )
-        if not norm_disk and norm_note and norm_note != norm_requested:
-            warning = _kept_conflict_warning(
-                norm_note, norm_requested, "cached-note"
-            )
-            return CommentResolution(
-                outcome="kept_existing_conflict",
-                resolved=norm_note,
-                conflict_detail=warning,
-                existing_comment=norm_note,
-                warning=warning,
-            )
-        # disk empty (note empty or == requested) -> fill with requested.
+        # Empty disk -> requested text, never stale cached note text.
         return CommentResolution(outcome="fill", resolved=norm_requested or None)
 
     # replace: explicit opt-in overwrite.

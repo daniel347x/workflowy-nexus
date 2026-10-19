@@ -188,11 +188,14 @@ def test_markdown_parser_wrapped_comment():
 
 
 def test_continuation_line_with_known_key_shape_is_the_one_accepted_collision():
-    # Documented limit: a continuation line that itself begins with a known
-    # key and '=' starts a new field (the agreed rule). Pinned so a future
+    # Documented limit: a continuation line that itself begins with a field
+    # key and '=' bounds a field (opaque unknown assignments also end the
+    # preceding value; equality prose 'mode == ...' still continues). A future
     # change is deliberate.
     fields = bmc.parse_beacon_field_lines(["comment=wrapped", "kind=span"])
     assert fields == {"comment": "wrapped", "kind": "span"}
+    assert bmc.parse_beacon_field_lines(['comment=wrapped', 'mode == "object"', 'owner=dan,']) == {
+        'comment': 'wrapped mode == "object"'}
 
 
 # ---------------------------------------------------------------------------

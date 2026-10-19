@@ -1,0 +1,378 @@
+"""U03 §6.4–6.6: scoped semantic fields, owned value splices and exact intents.
+
+Old failures distinguished: p1 punctuation/quote loss and false conflicts;
+p2 opaque-key glue/rebuilding; p3 phantom/erased/adopted comments; p5 duplicates;
+A4 implicit kind materialization. All mutation checks compare original bytes.
+"""
+import pytest
+
+import beacon_mutation_contract as bmc
+import nexus_map_codebase as nmc
+from beacon_source import source_snapshot_from_bytes
+from beacon_edits import commit_beacon_edit_plan, verify_beacon_edit_plan
+from beacon_field_layouts import COMMENTS, STYLES, RICH, SPAN, DOCSTRING, ADOPT_PY, ADOPT_MD, SNIPPETS, VUE
+
+
+def raw(rows):
+    return ('\n'.join(rows) + '\n').encode()
+
+
+def mutation(path, language='python', bid='b@f', kind='delta_ensure', **intent):
+    snapshot = nmc.read_source_snapshot(path)
+    target = {'language': language, 'note_beacon_id': bid, 'operation': kind}
+    selected = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, language), target)
+    return nmc.plan_beacon_node_mutation(snapshot, selected, {'kind': kind, 'tags': ['new'], **intent})
+
+
+def publish(result):
+    assert result['success'], result
+    assert result['edit_plan'] is not None, result
+    written = commit_beacon_edit_plan(result['edit_plan'], scanner=nmc._beacon_edit_records)
+    assert written['success'], written
+    return written
+
+
+@pytest.mark.parametrize('style', STYLES)
+@pytest.mark.parametrize('comment', COMMENTS, ids=lambda c: c[:45])
+def test_comment_matrix_roundtrip_and_semantic_idempotence(style, comment):
+    language, section = style
+    try:
+        accepted = bmc.validate_beacon_comment_text(comment)
+    except ValueError:
+        assert any(t in comment for t in ['-->', '*/', '/*', '&amp;', '\t', '\u2028', '\x85'])
+        return
+    rows = nmc._build_beacon_block_for_language(language, bid='t@1', role=None, slice_labels='a,b',
+        kind='span', show_span=None, comment_text=accepted, section=section)
+    # A section's wrapper grammar is scanned directly; whole SFC routing is
+    # separately covered by the plan matrix below.
+    grammar = {'template': 'markdown', 'style': 'js_ts', 'script': 'js_ts'}.get(section, language)
+    snapshot = source_snapshot_from_bytes(raw(rows))
+    parsed = nmc._beacon_edit_records(snapshot, grammar)[0]['fields']['comment']
+    assert parsed == accepted
+    for intent in [bmc.BeaconCommentIntent.fill_if_empty(accepted), bmc.BeaconCommentIntent.replace(accepted)]:
+        resolved = bmc.resolve_beacon_comment(intent=intent, note_comment='stale',
+            disk_comment=parsed, beacon_exists_on_disk=True)
+        assert resolved.outcome == 'idempotent' and resolved.resolved == accepted
+        assert resolved.warning is None
+
+
+@pytest.mark.parametrize('filename', RICH)
+def test_rich_fields_are_raw_identical_except_requested_label_value(tmp_path, filename):
+    language, bid, rows = RICH[filename]
+    path = tmp_path / filename
+    before = raw(rows)
+    path.write_bytes(before)
+    result = mutation(path, language, bid)
+    assert result['planned_operation'] == 'update'
+    assert len(result['edit_plan'].edits) == 1
+    publish(result)
+    assert path.read_bytes() == before.replace(b'slice_labels=zeta,alpha,', b'slice_labels=zeta,alpha,new,')
+    assert mutation(path, language, bid)['planned_operation'] == 'noop'
+
+
+def test_scoped_note_records_preserve_all_headers_and_decode_only_once():
+    note = '\n'.join(['id: phantom', 'comment: phantom', 'BEACON (AST)', 'id: b@f',
+        'kind: ast', 'role: mine', 'show_span: false', 'comment: x &gt; y,',
+        'slice_labels: one,two', '', 'SPAN TEXT', 'id: evil', 'kind: span',
+        'show_span: true', 'comment: Optional[str] = None', '---',
+        'BEACON (SPAN)', 'id: second', 'comments: &amp;lt; remains encoded', '---',
+        'CONTEXT COMMENTS', 'comment: not metadata'])
+    records = bmc.parse_beacon_note_metadata(note)
+    assert len(records) == 2
+    assert records[0]['id'] == 'b@f' and records[0]['kind'] == 'ast'
+    assert records[0]['role'] == 'mine' and records[0]['show_span'] == 'false'
+    assert records[0]['slice_labels'] == 'one,two' and records[0]['comment'] == 'x > y,'
+    assert records[1]['id'] == 'second' and records[1]['comment'] == '&lt; remains encoded'
+    assert nmc._extract_beacon_id_from_note(note) == 'b@f'
+    assert nmc._extract_show_span_from_note(note) is False
+    from workflowy_mcp.client.api_client_nexus import _extract_note_beacon_comment
+    assert _extract_note_beacon_comment('\n'.join(['BEACON (SPAN)', 'id: b@f', '',
+        'SPAN TEXT', 'comment: Optional[str] = None'])) is None
+
+
+@pytest.mark.parametrize('mode', ['preserve', 'fill_if_empty'])
+def test_existing_api_never_resurrects_stale_note_text(tmp_path, mode):
+    path = tmp_path / 'span.py'
+    path.write_bytes(raw(SPAN))
+    before = path.read_bytes()
+    intent = bmc.BeaconCommentIntent.preserve() if mode == 'preserve' else bmc.BeaconCommentIntent.fill_if_empty('the real comment')
+    result = mutation(path, bid='rec@fields', comment_intent=intent,
+        note='BEACON (SPAN)\nid: rec@fields\ncomment: stale\n\nSPAN TEXT\ncomment: Optional[str] = None')
+    publish(result)
+    assert b'stale' not in path.read_bytes()
+    if mode == 'preserve':
+        assert path.read_bytes() == before.replace(b'slice_labels=keep,', b'slice_labels=keep,new,')
+    else:
+        assert result['comment_outcome'] == 'fill'
+        assert b'comment=the real comment,' in path.read_bytes()
+        assert mutation(path, bid='rec@fields', comment_intent=intent)['planned_operation'] == 'noop'
+
+
+@pytest.mark.parametrize('note_comment', [None, 'new,', '', 'arrows --&gt; are fun'])
+def test_absolute_comment_authority_absence_conflicts_and_field_errors(tmp_path, note_comment):
+    path = tmp_path / 'absolute.py'
+    before = raw(ADOPT_PY)
+    path.write_bytes(before)
+    note = 'BEACON (AST)\nid: keep@f\nkind: ast\n'
+    if note_comment is not None:
+        note += 'comment: ' + note_comment + '\n'
+    result = mutation(path, bid='keep@f', kind='absolute_labels', tags=['new'], note=note)
+    assert result['removed_labels'] == ['old1', 'old2']
+    publish(result)
+    parsed = nmc._beacon_edit_records(nmc.read_source_snapshot(path), 'python')[0]['fields']
+    assert parsed['slice_labels'] == 'new'
+    if note_comment is None or '&gt;' in note_comment:
+        assert parsed['comment'] == 'an existing careful comment'
+        assert result.get('comment_conflict') is None
+    else:
+        assert parsed['comment'] == note_comment
+        assert result['comment_conflict'] == {'field': 'comment', 'old': 'an existing careful comment', 'new': note_comment or None}
+    if note_comment and '&gt;' in note_comment:
+        assert result['field_errors'][0]['error_kind'] == 'invalid_comment'
+        assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=new,')
+
+
+@pytest.mark.parametrize('kind,note,expected,removed', [
+    ('delta_ensure', '', 'old1,old2,new', []),
+    ('delta_remove', '', 'old2', []),
+    ('absolute_labels', 'BEACON (AST)\nid: keep@f\n', 'new', ['old1', 'old2']),
+    ('absolute_labels', 'AST_QUALNAME: f\n', 'old1,old2,new', []),
+])
+def test_delta_absolute_and_headerless_adoption_are_distinct(tmp_path, kind, note, expected, removed):
+    path = tmp_path / 'labels.py'
+    path.write_bytes(raw(ADOPT_PY))
+    tags = ['old1'] if kind == 'delta_remove' else ['new', 'new']
+    result = mutation(path, bid='keep@f', kind=kind, tags=tags, note=note)
+    assert result['removed_labels'] == removed
+    publish(result)
+    assert path.read_bytes() == raw(ADOPT_PY).replace(b'slice_labels=old1,old2,', ('slice_labels=' + expected + ',').encode())
+
+
+def test_canonical_dedupe_and_delta_tokens_never_cascade(tmp_path):
+    assert nmc._canonicalize_slice_labels('t1,more,more,a.b,a-b,漢,漢', None) == 't1,more,a-b,漢'
+    path = tmp_path / 'tokens.py'
+    rows = [r.replace('old1,old2', 'mci,mci-lease,mci-lease') for r in ADOPT_PY]
+    path.write_bytes(raw(rows))
+    result = mutation(path, bid='keep@f', kind='delta_remove', tags=['mci'])
+    publish(result)
+    assert path.read_bytes() == raw(rows).replace(b'slice_labels=mci,mci-lease,mci-lease,', b'slice_labels=mci-lease,')
+
+
+@pytest.mark.parametrize('ambiguous_field', ['comment', 'slice_labels'])
+def test_duplicate_field_is_local_and_independent_field_commits(tmp_path, ambiguous_field):
+    path = tmp_path / 'duplicates.py'
+    rows = ADOPT_PY.copy()
+    rows.insert(2, '#   ' + ambiguous_field + '=another,')
+    before = raw(rows)
+    path.write_bytes(before)
+    result = mutation(path, bid='keep@f', comment_intent=bmc.BeaconCommentIntent.replace('requested'))
+    assert result['field_errors'][0]['field'] == ambiguous_field
+    publish(result)
+    if ambiguous_field == 'comment':
+        assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=old1,old2,new,')
+    else:
+        assert path.read_bytes() == before.replace(b'comment=an existing careful comment,', b'comment=requested,')
+
+
+@pytest.mark.parametrize('prefix,opener,closer,language,tail', [
+    ('# ', '# @beacon[', '# ]', 'python', 'def f(): pass'),
+    (' * ', '/** @beacon[', ' */', 'js_ts', 'function f() {}'),
+    (' ', '/* @beacon[', ' */', 'js_ts', 'function f() {}'),
+    ('', '<!-- @beacon[', '-->', 'markdown', '# Heading'),
+])
+def test_multiline_values_wrapper_prefixes_and_missing_fields(tmp_path, prefix, opener, closer, language, tail):
+    rows = [opener, prefix + 'id=b@f,', prefix + 'slice_labels=old,', prefix + 'more,',
+            prefix.rstrip(), prefix + 'kind=ast,']
+    if closer.strip() in {'*/', '-->'}:
+        rows += [prefix + ']', closer]
+    else:
+        rows += [closer]
+    rows += [tail]
+    path = tmp_path / ('rich.md' if language == 'markdown' else 'rich.js' if language == 'js_ts' else 'rich.py')
+    before = raw(rows)
+    path.write_bytes(before)
+    result = mutation(path, language, comment_intent=bmc.BeaconCommentIntent.replace('tail ],'))
+    publish(result)
+    expected = before.replace((prefix + 'slice_labels=old,').encode(), (prefix + 'slice_labels=old,more,new,').encode())
+    expected = expected.replace(('\n' + prefix + 'more,\n').encode(), ('\n' + prefix + '\n').encode())
+    bracket_line = (prefix + ']' if closer.strip() in {'*/', '-->'} else closer).encode()
+    expected = expected.replace(bracket_line, (prefix + 'comment="tail ],",\n').encode() + bracket_line)
+    assert path.read_bytes() == expected
+
+
+def test_implicit_kind_and_unrequested_snippets_stay_exact(tmp_path):
+    for language, rows, bid in [('python', [r for r in ADOPT_PY if 'kind=' not in r], 'keep@f'),
+                               ('python', SNIPPETS, 's@snip'),
+                               ('markdown', [r for r in ADOPT_MD if 'kind=' not in r], 'md@sec')]:
+        path = tmp_path / ('fields.md' if language == 'markdown' else 'fields.py')
+        before = raw(rows)
+        path.write_bytes(before)
+        publish(mutation(path, language, bid))
+        old = b'slice_labels=old1,old2,' if bid == 'keep@f' else b'slice_labels=keep,' if bid == 's@snip' else b'slice_labels=old1,'
+        assert path.read_bytes() == before.replace(old, old[:-1] + b',new,')
+
+
+def test_create_scoped_fallback_validates_and_mints_no_role(tmp_path):
+    path = tmp_path / 'create.py'
+    path.write_bytes(raw(DOCSTRING))
+    snapshot = nmc.read_source_snapshot(path)
+    selected = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, 'python'),
+        {'language': 'python', 'ast_qualname': 'f', 'operation': 'delta_ensure'})
+    result = nmc.plan_beacon_node_mutation(snapshot, selected, {'kind': 'delta_ensure', 'tags': ['new'],
+        'create_id': 'new@f', 'note': 'BEACON (AST)\nid: gone\ncomment: note fallback,\n\ncomment: phantom'})
+    publish(result)
+    assert b'role=' not in path.read_bytes()
+    assert b'comment="note fallback,",' in path.read_bytes()
+    assert b'comment=phantom' not in path.read_bytes()
+
+
+def test_vue_script_fields_preserve_other_sections_and_comment(tmp_path):
+    path = tmp_path / 'fields.vue'
+    before = raw(VUE)
+    path.write_bytes(before)
+    publish(mutation(path, 'vue', 's0@a'))
+    assert path.read_bytes() == before.replace(b'slice_labels=a0,', b'slice_labels=a0,new,')
+    refused = mutation(path, 'vue', 'tpl@1')
+    assert not refused['success'] and refused['error_kind'] == 'operation_not_supported_for_target'
+    # Capability refusal leaves a writable script neighbour in this same file.
+    publish(mutation(path, 'vue', 's1@b'))
+
+
+def test_unquoted_historical_loss_is_not_guessed():
+    assert bmc.parse_beacon_field_lines(['comment=old ],'])['comment'] == 'old'
+    assert bmc.resolve_beacon_comment(intent=bmc.BeaconCommentIntent.preserve(),
+        disk_comment='old', note_comment='old ]', beacon_exists_on_disk=True).resolved == 'old'
+
+
+@pytest.mark.parametrize('case', ['rich', 'phantom', 'deleted_preserve', 'deleted_fill', 'implicit', 'punctuation'])
+def test_existing_plan_and_executor_interfaces_field_witnesses(tmp_path, case):
+    """These pre-existing interfaces fail behaviorally at the unit base, not
+    merely because a new selector/parser/planner surface is absent there."""
+    from workflowy_mcp.client import api_client_nexus as acn
+    from workflowy_mcp.lightning_rod_mutation_spec import BeaconMutationOperation
+    rows = ADOPT_PY.copy()
+    note_extra = ''
+    intent = bmc.BeaconCommentIntent.preserve()
+    expected_comment = 'an existing careful comment'
+    if case == 'rich':
+        rows.insert(2, '#   owner=dan,')
+    elif case in {'phantom', 'deleted_preserve', 'deleted_fill'}:
+        rows = [r for r in rows if 'comment=' not in r]
+        note_extra = ('\nSPAN TEXT\ncomment: Optional[str] = None' if case == 'phantom'
+                      else 'comment: stale human-deleted comment\n')
+        expected_comment = None
+        if case == 'deleted_fill':
+            intent = bmc.BeaconCommentIntent.fill_if_empty('the real comment')
+            expected_comment = 'the real comment'
+    elif case == 'implicit':
+        rows = [r for r in rows if 'kind=' not in r]
+    else:
+        intent = bmc.BeaconCommentIntent.replace('returns list[int]')
+        expected_comment = 'returns list[int]'
+    path = tmp_path / 'public.py'
+    before = raw(rows)
+    path.write_bytes(before)
+    note = 'AST_QUALNAME: f\n---\nBEACON (AST)\nid: keep@f\nkind: ast\n' + note_extra
+    cache = {'file': {'id': 'file', 'name': path.name, 'note': 'Path: ' + str(path), 'parent_id': None},
+             'node': {'id': 'node', 'name': 'f #old1 #old2', 'note': note, 'parent_id': 'file'}}
+    operation = BeaconMutationOperation(input_index=0, handle='node', tags=('new',), comment=intent)
+    plan = acn._compute_beacon_write_plan(cache, 'node', operation, 'ensure_beacons', include_fingerprint=True)
+    assert plan.success and plan.planned_operation == 'update', plan
+    assert plan.resolved_comment == expected_comment
+    committed = nmc._execute_beacon_write_plan(language='python', file_path=str(path), name=plan.intended_name,
+        note=note, write_intent=plan.write_intent, write_plan=plan)
+    assert committed.get('success'), committed
+    if case in {'rich', 'phantom', 'deleted_preserve', 'implicit'}:
+        assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=old1,old2,new,')
+    else:
+        parsed = nmc._beacon_edit_records(nmc.read_source_snapshot(path), 'python')[0]['fields']
+        assert parsed['comment'] == expected_comment
+    # A rerun is a real noop at the public plan seam, not a needless rewrite.
+    again = acn._compute_beacon_write_plan(cache, 'node', operation, 'ensure_beacons', include_fingerprint=True)
+    assert again.success and again.planned_operation == 'noop', again
+
+
+def test_tagless_absolute_deletes_only_selected_block(tmp_path):
+    rows = ADOPT_PY + ['', *[r.replace('keep@f', 'safe@g').replace('def f', 'def g') for r in ADOPT_PY]]
+    path = tmp_path / 'delete.py'
+    before = raw(rows)
+    path.write_bytes(before)
+    result = mutation(path, bid='keep@f', kind='absolute_labels', tags=[], note='BEACON (AST)\nid: keep@f')
+    assert result['planned_operation'] == 'delete'
+    assert result['removed_labels'] == ['old1', 'old2']
+    publish(result)
+    assert path.read_bytes() == raw(['def f():', '    return 1', '', *rows[len(ADOPT_PY) + 1:]])
+    publish(mutation(path, bid='safe@g'))
+
+
+def test_invalid_create_note_comment_does_not_block_labels(tmp_path):
+    path = tmp_path / 'new.py'
+    path.write_bytes(raw(['def f():', '    pass']))
+    snapshot = nmc.read_source_snapshot(path)
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, 'python'),
+        {'language': 'python', 'ast_qualname': 'f', 'operation': 'delta_ensure'})
+    result = nmc.plan_beacon_node_mutation(snapshot, selection, {'kind': 'delta_ensure', 'tags': ['new'],
+        'create_id': 'b@f', 'note': 'BEACON (AST)\nid: old\ncomment: --&gt;\n'})
+    assert result['field_errors'][0]['error_kind'] == 'invalid_comment'
+    publish(result)
+    assert b'slice_labels=new,' in path.read_bytes() and b'comment=' not in path.read_bytes()
+
+
+def test_comment_alias_splice_keeps_its_key_and_other_bytes(tmp_path):
+    path = tmp_path / 'alias.py'
+    before = raw([r.replace('comment=', 'comments=') for r in ADOPT_PY])
+    path.write_bytes(before)
+    publish(mutation(path, bid='keep@f', comment_intent=bmc.BeaconCommentIntent.replace('new ],')))
+    assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=old1,old2,new,').replace(
+        b'comments=an existing careful comment,', b'comments="new ],",')
+
+
+def test_inline_comment_ambiguity_does_not_block_owned_label_value(tmp_path):
+    path = tmp_path / 'inline.py'
+    before = raw(['# @beacon[ id=b@f, slice_labels=old, kind=ast, comment=describes kind=span, id=other, ]',
+                  'def f():', '    pass'])
+    path.write_bytes(before)
+    result = mutation(path)
+    assert not result['field_errors'], result
+    publish(result)
+    assert path.read_bytes() == before.replace(b'slice_labels=old,', b'slice_labels=old,new,')
+
+
+@pytest.mark.parametrize('language,rows', [
+    ('python', ['# @beacon[ id=b@f, kind=ast, ]', 'def f(): pass']),
+    ('js_ts', ['/** @beacon[ id=b@f, kind=ast, ] */', 'function f() {}']),
+    ('markdown', ['<!-- @beacon[ id=b@f, kind=ast, ] -->', '# Heading']),
+])
+def test_missing_fields_in_inline_blocks_use_prefixed_metadata_lines(tmp_path, language, rows):
+    path = tmp_path / 'inline.txt'
+    before = raw(rows)
+    path.write_bytes(before)
+    planned = mutation(path, language, comment_intent=bmc.BeaconCommentIntent.replace('new ],'))
+    publish(planned)
+    after = nmc.read_source_snapshot(path)
+    fields = nmc._beacon_edit_records(after, language)[0]['fields']
+    assert fields == {'id': 'b@f', 'kind': 'ast', 'slice_labels': 'new', 'comment': 'new ],'}
+    assert path.read_bytes().endswith(raw(rows[1:]))
+    assert mutation(path, language, comment_intent=bmc.BeaconCommentIntent.replace('new ],'))['planned_operation'] == 'noop'
+
+
+def test_missing_comment_extent_is_field_local_to_known_label_splice(tmp_path):
+    path = tmp_path / 'incomplete.py'
+    before = raw(['# @beacon[', '# id=b@f,', '# slice_labels=old,', '# kind=ast,', 'def f(): pass'])
+    path.write_bytes(before)
+    planned = mutation(path, comment_intent=bmc.BeaconCommentIntent.replace('new comment'))
+    assert planned['field_errors'][0]['field'] == 'comment'
+    assert planned['field_errors'][0]['error_kind'] == 'beacon_extent_unreadable'
+    publish(planned)
+    assert path.read_bytes() == before.replace(b'slice_labels=old,', b'slice_labels=old,new,')
+
+
+def test_preserve_does_not_strip_quoted_disk_interior_whitespace(tmp_path):
+    path = tmp_path / 'space.py'
+    before = raw([r.replace('comment=an existing careful comment,', 'comment="  disk text  ",') for r in ADOPT_PY])
+    path.write_bytes(before)
+    resolved = bmc.resolve_beacon_comment(intent=bmc.BeaconCommentIntent.preserve(),
+        disk_comment='  disk text  ', note_comment='stale', beacon_exists_on_disk=True)
+    assert resolved.resolved == '  disk text  '
+    publish(mutation(path, bid='keep@f', resolved_comment=resolved.resolved))
+    assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=old1,old2,new,')

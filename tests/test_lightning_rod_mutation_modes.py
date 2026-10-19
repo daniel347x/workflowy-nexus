@@ -526,7 +526,9 @@ def test_resolve_preserve_keeps_disk_then_note_and_never_conflicts():
     r = _resolve("preserve", None, note="n", disk="d")
     assert r.outcome == "preserve" and r.resolved == "d"
     r = _resolve("preserve", None, note="n", disk="")
-    assert r.outcome == "preserve" and r.resolved == "n"
+    assert r.outcome == "preserve" and r.resolved is None
+    r = _resolve("preserve", None, note="n", disk="", exists=False)
+    assert r.resolved == "n"  # scoped note fallback applies only to creates
     r = _resolve("preserve", None, note="", disk="")
     assert r.outcome == "preserve" and r.resolved is None
     # divergent note/disk preserved WITHOUT error, disk value wins
@@ -556,10 +558,10 @@ def test_resolve_fill_idempotent_and_conflicts():
     # both sources agree on a DIFFERENT comment -> kept (existing wins)
     r = _resolve("fill", "req", note="other", disk="other")
     assert r.outcome == "kept_existing_conflict" and r.resolved == "other"
-    # disk empty but the note disagrees -> kept (the note's claim wins)
+    # Empty existing disk fills the request, never stale note text.
     r = _resolve("fill", "req", note="other", disk="")
-    assert r.outcome == "kept_existing_conflict" and r.resolved == "other"
-    assert r.existing_comment == "other"
+    assert r.outcome == "fill" and r.resolved == "req"
+    assert r.existing_comment is None and r.warning is None
     # note and disk disagree with each other -> kept, DISK WINS
     r = _resolve("fill", "req", note="n1", disk="d1")
     assert r.outcome == "kept_existing_conflict" and r.resolved == "d1"
@@ -591,10 +593,13 @@ def test_resolve_replace_and_append_modes():
 
 
 def test_resolve_compares_in_parser_normalized_form():
-    # NORMALIZATION LOCK (Finding A): a trailing-comma request vs a stripped
-    # disk parse converges (idempotent), never a false kept-conflict.
+    # Semantic comparison never guesses punctuation lost by old unquoted
+    # source. New quote-protected serialization parses back exactly.
     r = _resolve("fill", "req,", note="", disk="req")
-    assert r.outcome == "idempotent"
+    assert r.outcome == "kept_existing_conflict" and r.resolved == "req"
+    assert 'req,' in r.warning
+    r = _resolve("fill", "req,", note="", disk="req,")
+    assert r.outcome == "idempotent" and r.resolved == "req,"
     # a comma-carrying cached note vs a stripped disk parse does NOT produce
     # kept_existing_conflict.
     r = _resolve("fill", "req", note="req,", disk="req")

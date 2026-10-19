@@ -26,6 +26,32 @@ if _REPO_ROOT not in sys.path:
 import nexus_map_codebase as nmc  # noqa: E402
 
 
+@pytest.mark.parametrize('header,expected,removed', [
+    ('BEACON (AST)\nid: disk@f\n', 'more', ['old']),
+    ('AST_QUALNAME: f\n', 'old,more', []),
+])
+def test_absolute_intent_name_tags_and_header_adoption_contract(tmp_path, header, expected, removed):
+    """The planner contract legacy adapters consume next; not a claim that
+    their still-unmigrated public bodies already delegate absolute intent."""
+    from beacon_edits import commit_beacon_edit_plan
+    path = tmp_path / 'absolute.py'
+    rows = ['# @beacon[', '# id=disk@f,', '# slice_labels=old,', '# role=legacy,',
+            '# comment=keep me,', '# kind=ast,', '# ]', 'def f():', '    pass']
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    snapshot = nmc.read_source_snapshot(path)
+    selected = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, 'python'),
+        {'language': 'python', 'ast_qualname': 'f', 'note_beacon_id': nmc._extract_beacon_id_from_note(header),
+         'operation': 'absolute_labels'})
+    planned = nmc.plan_beacon_node_mutation(snapshot, selected,
+        {'kind': 'absolute_labels', 'name': 'f #more #more', 'note': header})
+    assert planned['removed_labels'] == removed
+    assert planned['adoption_additive'] is not bool(nmc.parse_beacon_note_metadata(header))
+    written = commit_beacon_edit_plan(planned['edit_plan'], scanner=nmc._beacon_edit_records)
+    assert written['success'], written
+    assert path.read_bytes() == before.replace(b'slice_labels=old,', ('slice_labels=' + expected + ',').encode())
+
+
 def test_sql_tag_vanish_delete_removes_close_block(tmp_path):
     p = tmp_path / "q.sql"
     p.write_text(

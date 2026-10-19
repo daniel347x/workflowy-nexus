@@ -353,17 +353,14 @@ def _resolve_beacon_target_from_cache(nodes_by_id: dict, node_id: str) -> dict:
 #   role=_extract_note_beacon_comment,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Thin projection of decoded comment values from scoped header records; span/context/docstring text is never a fallback field.,
 # ]
 def _extract_note_beacon_comment(note: str) -> "str | None":
-    """The note-side beacon comment (first ``comment:`` / ``comments:``
-    line), decoration-stripped. Mirrors the legacy writers' note scan; on
-    the plan path it feeds ONLY create-path seeding and the resolver
-    fallback (§5 step 10)."""
-    for line in str(note or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("comment:") or stripped.startswith("comments:"):
-            return strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
-    return None
+    """Project unambiguous decoded header comment text for the one resolver."""
+    from beacon_mutation_contract import parse_beacon_note_metadata
+    values = {v["value"] for r in parse_beacon_note_metadata(note)
+              for v in r["occurrences"] if v["key"] == "comment"}
+    return next(iter(values)) if len(values) == 1 else None
 
 
 # @beacon[
@@ -399,7 +396,7 @@ def _is_carto_virtual_group_note(note: Any) -> bool:
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Thin shared preflight/JIT cache and snapshot adapter delegates physical anchor-first selection and delta planning to nmc; retains comment resolution and public acknowledgement projection with physical witnesses and candidates and never fingerprints a later read.,
+#   comment=Thin preflight/JIT cache and snapshot adapter delegates physical selection and field-local planning to nmc and scoped semantic comments to the shared resolver; projects physical witnesses and field diagnostics and never fingerprints a later read.,
 # ]
 def _compute_beacon_write_plan(
     nodes_by_id: dict,
@@ -414,7 +411,7 @@ def _compute_beacon_write_plan(
     Performs ZERO disk writes. The cache and one binary source observation
     supply the plan; parsing and executable fingerprint share those bytes.
     Target and label decisions belong exclusively to the pure nmc planner;
-    this seam retains comment resolution and the public acknowledgement shape.
+    this seam retains shared semantic comment resolution and result projection.
     """
 
     def _fail(error: str, error_kind: str, **fields: Any) -> "BeaconWritePlan":
@@ -562,7 +559,8 @@ def _compute_beacon_write_plan(
 
     mutation = carto.plan_beacon_node_mutation(snapshot, selection, {
         "kind": selection_target["operation"], "tags": requested_canon,
-        "resolved_comment": resolution.resolved, "name": cached_name})
+        "resolved_comment": resolution.resolved, "comment_resolution": resolution.to_dict(),
+        "comment_intent": intent, "name": cached_name})
     if not mutation["success"]:
         return _fail(mutation["error"], mutation["error_kind"], cached_name=cached_name,
                      file_node_id=file_node_id, source_path=source_path, language=language,
@@ -591,7 +589,7 @@ def _compute_beacon_write_plan(
             note_comment=note_comment,
             disk_comment=disk_comment,
             comment_outcome=resolution.outcome,
-            resolved_comment=resolution.resolved,
+            resolved_comment=mutation["resolved_comment"],
             intended_slice_labels=tuple(intended),
             source_sha256=None,
             noop_reason=noop_reason,
@@ -642,7 +640,7 @@ def _compute_beacon_write_plan(
         note_comment=note_comment,
         disk_comment=disk_comment,
         comment_outcome=resolution.outcome,
-        resolved_comment=resolution.resolved,
+        resolved_comment=mutation["resolved_comment"],
         intended_slice_labels=tuple(intended),
         source_sha256=source_sha256,
         comment_warning=resolution.warning,
