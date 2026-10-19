@@ -533,3 +533,209 @@ def test_planner_returns_the_single_u02_edit_plan_without_io(tmp_path):
     proof = verify_beacon_edit_plan(mutation["edit_plan"], scanner=nmc._beacon_edit_records)
     assert proof["success"], proof
     assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+
+
+LEGACY_LAYOUTS = [c for c in RECON_LAYOUTS if c[1] in {'python', 'js_ts'}]
+LEGACY_BARE_TWINS = {
+    ('py_p17_property.py', 'C.x'), ('py_p18_overload.py', 'f'),
+    ('js_j07_getset.js', 'C.x'),
+    ('tw_py_getter_block_setter_tag.py', 'C.x#2'),
+    ('tw_js_get_block_set_tag.js', 'C.x#2'),
+}
+
+
+@pytest.mark.parametrize('fixture,language,specs,rows', LEGACY_LAYOUTS, ids=[c[0] for c in LEGACY_LAYOUTS])
+@pytest.mark.parametrize('delete', [False, True], ids=['absolute', 'tagless'])
+def test_recon_layouts_legacy_and_plan_select_the_same_physical_target(tmp_path, monkeypatch, fixture, language, specs, rows, delete):
+    """Same quoted source and carried evidence agree across both front ends.
+
+    The three-argument legacy API has no cache sibling witness: a bare twin
+    without its own note id returns candidates, not a guessed first qualname.
+    The comparison plan deliberately receives that same evidence, not a richer
+    sibling-cache witness. Independently id-attached twins do write.
+    """
+    path = tmp_path / fixture
+    prefix = '#' if language == 'python' else '//'
+    safe_rows = block(prefix, bid='safe@legacy') + (['def u03_safe():', '    pass'] if language == 'python' else ['function u03_safe() {}'])
+    pristine = ('\n'.join(rows + [''] + safe_rows) + '\n').encode()
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    monkeypatch.setattr(nmc, '_generate_auto_beacon_hash', lambda: 'leg4')
+    for spec in specs:
+        if isinstance(spec, dict) and 'remove_targets' in spec:
+            continue
+        path.write_bytes(pristine)
+        cache = cache_for_nodes(path, language)
+        target_spec = spec['t'] if isinstance(spec, dict) else spec
+        match = re.match(r'^(.*?)(?:#(\d+))?$', target_spec)
+        lookup, ordinal = match[1].removeprefix('ƒ ').removesuffix('()'), int(match[2] or 1)
+        keys = [k for k, n in cache.items() if k != 'file' and nmc._extract_ast_qualname_from_note(n['note']) == lookup]
+        key = keys[ordinal - 1]
+        note = spec['note'] if isinstance(spec, dict) else cache[key]['note']
+        if fixture == 'case2_adopt.py':
+            note = 'AST_QUALNAME: f\n---\n'
+        # Remove siblings only from the comparison cache: the physical file
+        # and both operations' note remain identical.
+        equal_evidence = {'file': cache['file'], key: {**cache[key], 'note': note}}
+        plan = delta_plan(equal_evidence, key, 'remove_beacon_tags' if delete else 'ensure_beacons',
+                          ('lab', 'glab', 'other') if delete else ('new',))
+        expected = RECON_OUTCOMES.get(fixture, {}).get(target_spec, 'update')
+        if (fixture, target_spec) in LEGACY_BARE_TWINS:
+            expected = 'ambiguous_beacon_anchor'
+        if delete:
+            expected = {'update': 'delete', 'create': 'noop'}.get(expected, expected)
+        before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+        result = writer(str(path), lookup if delete else lookup + ' #new #new', note)
+        if expected not in {'update', 'delete', 'create', 'noop'}:
+            assert not plan.success and plan.error_kind == expected, (fixture, target_spec, plan)
+            assert result['error_kind'] == expected and result['candidates'], (fixture, target_spec, result)
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+            good = writer(str(path), 'u03_safe #new', 'AST_QUALNAME: u03_safe\nBEACON (AST)\nid: safe@legacy\n')
+            assert good['operation'] == 'updated_beacon', good
+            boundary = len(('\n'.join(rows) + '\n\n').encode())
+            assert path.read_bytes()[:boundary] == before[:boundary]
+            continue
+        assert plan.success and plan.planned_operation == expected, (fixture, target_spec, plan)
+        assert result['operation'] == {'update': 'updated_beacon', 'delete': 'deleted_beacon', 'create': 'created_beacon', 'noop': 'noop'}[expected], result
+        assert result['physical_witness'] == plan.physical_witness
+        if expected == 'noop':
+            assert result['noop_reason'] == 'no_beacon_at_target'
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+        else:
+            from test_beacon_byte_edits import assert_outside_edits_identical
+            assert_outside_edits_identical(before, path.read_bytes(), result)
+            if expected == 'create':
+                assert result['beacon_id'] == 'auto-beacon@' + lookup + '-leg4'
+                assert result['role'] == ''
+            if expected == 'update':
+                assert result['slice_labels'] == ('lab,new' if fixture == 'case2_adopt.py' else 'new')
+
+
+@pytest.mark.parametrize('language,prefix,suffix,code', [
+    ('python', '#', '.py', ['def safe():', '    pass']),
+    ('js_ts', '//', '.ts', ['function safe() {}']),
+    ('sql', '--', '.sql', ['SELECT 1;']),
+    ('shell', '#', '.sh', ['echo safe']),
+    ('yaml', '#', '.yaml', ['safe: true']),
+])
+@pytest.mark.parametrize('delete', [False, True])
+def test_legacy_exact_id_duplicate_spans_refuse_locally_and_safe_neighbour_writes(tmp_path, language, prefix, suffix, code, delete):
+    rows = block(prefix, bid='copy', kind='span') + code + block(prefix, bid='copy', kind='span') + code + block(prefix, bid='safe', kind='span') + code
+    path = tmp_path / ('spans' + suffix)
+    before = ('\r\n'.join(rows) + '\r\n').encode()
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'span' if delete else 'span #new', 'BEACON (SPAN)\nid: copy\n')
+    assert result['error_kind'] == 'ambiguous_beacon_id', result
+    assert [c['id'] for c in result['candidates']].count('copy') == 2
+    assert all({'line', 'kind', 'labels', 'comment', 'section'} <= c.keys() for c in result['candidates'])
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+    good = writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')
+    assert good['operation'] == 'updated_beacon', good
+    boundary = before.index((prefix + ' @beacon[').encode(), before.index((prefix + ' @beacon[').encode(), 1) + 1)
+    assert path.read_bytes() == before[:boundary] + before[boundary:].replace(b'slice_labels=old,', b'slice_labels=new,')
+
+
+@pytest.mark.parametrize('language,prefix,suffix,alpha,beta', [
+    ('python', '#', '.py', ['def alpha():', '    pass'], ['def beta():', '    pass']),
+    ('js_ts', '//', '.ts', ['function alpha() {}'], ['function beta() {}']),
+])
+@pytest.mark.parametrize('case', ['duplicate_update', 'duplicate_delete', 'swap', 'rename', 'gone_create', 'tagless_adopt'])
+def test_legacy_duplicate_stale_rename_and_missing_id_contract(tmp_path, language, prefix, suffix, alpha, beta, case):
+    rows = block(prefix, bid='copy') + alpha + block(prefix, bid='copy' if case.startswith('duplicate') else 'new@beta') + beta
+    if case == 'gone_create':
+        rows = block(prefix, bid='copy') + alpha + beta
+    path = tmp_path / ('identity' + suffix)
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+    note = 'AST_QUALNAME: beta\nBEACON (AST)\nid: ' + ('copy' if case.startswith('duplicate') or case == 'swap' else 'old@beta') + '\n'
+    if case == 'tagless_adopt':
+        note = 'AST_QUALNAME: beta\n'
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'beta' if case in {'duplicate_delete', 'tagless_adopt'} else 'beta #new', note)
+    if case == 'swap':
+        assert result['error_kind'] == 'beacon_identity_conflict' and result['noop_reason'] == 'beacon_identity_conflict'
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+        assert writer(str(path), 'alpha #new', 'AST_QUALNAME: alpha\nBEACON (AST)\nid: copy\n')['operation'] == 'updated_beacon'
+        return
+    assert result['operation'] == ('created_beacon' if case == 'gone_create' else 'deleted_beacon' if case in {'duplicate_delete', 'tagless_adopt'} else 'updated_beacon'), result
+    if case == 'rename':
+        assert result['beacon_id'] == 'new@beta'
+    split = before.index((prefix + ' @beacon[').encode(), 1) if case != 'gone_create' else before.index(beta[0].encode())
+    assert path.read_bytes().startswith(before[:split])
+    if case == 'duplicate_update':
+        assert path.read_bytes() == before[:split] + before[split:].replace(b'slice_labels=old,', b'slice_labels=new,')
+    if case in {'duplicate_delete', 'tagless_adopt'}:
+        assert path.read_bytes() == before[:split] + ('\n'.join(beta) + '\n').encode()
+
+
+@pytest.mark.parametrize('language', ['python', 'js_ts', 'sql'])
+@pytest.mark.parametrize('delete', [False, True])
+def test_original_p4a_legacy_and_p4b_plan_duplicate_witnesses(tmp_path, language, delete):
+    from beacon_legacy_layouts import P4_PY, P4_JS, P4_SQL
+    rows = {'python': P4_PY, 'js_ts': P4_JS, 'sql': P4_SQL}[language]
+    prefix = {'python': '#', 'js_ts': '//', 'sql': '--'}[language]
+    bid = {'python': 'p@alpha', 'js_ts': 'j@alpha', 'sql': 'q@s'}[language]
+    path = tmp_path / {'python': 'p4.py', 'js_ts': 'p4.js', 'sql': 'p4.sql'}[language]
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+    note = ('AST_QUALNAME: beta\n' if language != 'sql' else '') + 'BEACON (AST)\nid: ' + bid + '\n'
+    if language != 'sql':
+        note += 'comment: Beta copy-paste.\n'
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'beta' if delete else 'beta #lab-b #lab-new', note)
+    if language == 'sql':
+        assert result['error_kind'] == 'ambiguous_beacon_id' and len(result['candidates']) == 2, result
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+        # Same-file positive control: a uniquely named span remains writable.
+        safe_rows = block('--', bid='safe', kind='span') + ['SELECT 3;']
+        path.write_bytes(before + ('\n'.join(safe_rows) + '\n').encode())
+        assert writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')['operation'] == 'updated_beacon'
+        assert path.read_bytes().startswith(before)
+        return
+    split = before.index((prefix + ' @beacon[').encode(), before.index((prefix + ' @beacon[').encode()) + 1)
+    assert result['operation'] == ('deleted_beacon' if delete else 'updated_beacon'), result
+    assert path.read_bytes().startswith(before[:split])
+    if not delete:
+        assert path.read_bytes() == before[:split] + before[split:].replace(b'slice_labels=lab-b,', b'slice_labels=lab-b,lab-new,')
+    # The plan front end receives exactly the same source/node evidence.
+    path.write_bytes(before)
+    cache = {'file': {'id': 'file', 'note': 'Path: ' + str(path)},
+             'beta': {'id': 'beta', 'name': 'beta #lab-b', 'note': note, 'parent_id': 'file'}}
+    plan = delta_plan(cache, 'beta', 'remove_beacon_tags' if delete else 'ensure_beacons', ('lab-b',) if delete else ('lab-new',))
+    assert plan.success and plan.physical_witness == result['physical_witness'], plan
+    assert commit_plan(path, plan, note)['operation'] == result['operation']
+
+
+@pytest.mark.parametrize('case', ['rename', 'swap', 'reuse', 'span_rename'])
+def test_original_p4c_p4d_stale_identity_witnesses(tmp_path, case):
+    from beacon_legacy_layouts import P4_PY, P4_SPANS
+    path = tmp_path / 'p4.py'
+    base = ('\n'.join(P4_SPANS if case == 'span_rename' else P4_PY) + '\n').encode()
+    if case != 'span_rename':
+        base = base.replace(b'id=p@alpha,\n#   slice_labels=lab-b', b'id=p@beta,\n#   slice_labels=lab-b')
+    if case == 'rename':
+        before = base.replace(b'id=p@alpha,', b'id=p@alpha2,')
+    elif case == 'swap':
+        before = base.replace(b'id=p@alpha,', b'id=TMP,').replace(b'id=p@beta,', b'id=p@alpha,').replace(b'id=TMP,', b'id=p@beta,')
+    elif case == 'reuse':
+        before = base.replace(b'id=p@alpha,', b'id=p@alpha2,').replace(b'id=p@beta,', b'id=p@alpha,')
+    else:
+        before = base.replace(b'id=p@s1,', b'id=p@s1b,')
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+    note = ('BEACON (SPAN)\nid: p@s1\n' if case == 'span_rename' else
+            'AST_QUALNAME: alpha\nBEACON (AST)\nid: p@alpha\ncomment: Alpha.\n')
+    result = nmc.update_beacon_from_node_python(str(path), 'alpha #lab-a #lab-new', note)
+    if case == 'rename':
+        assert result['operation'] == 'updated_beacon' and result['beacon_id'] == 'p@alpha2', result
+        assert path.read_bytes() == before.replace(b'slice_labels=lab-a,', b'slice_labels=lab-a,lab-new,')
+    else:
+        assert result['error_kind'] == 'beacon_identity_conflict' and result['candidates'], result
+        assert result['noop_reason'] == ('missing_beacon_id' if case == 'span_rename' else 'beacon_identity_conflict')
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+        safe_note = 'BEACON (SPAN)\nid: p@s2\n' if case == 'span_rename' else 'AST_QUALNAME: beta\nBEACON (AST)\nid: p@alpha\n'
+        good = nmc.update_beacon_from_node_python(str(path), 'safe #new', safe_note)
+        assert good['operation'] == 'updated_beacon', good

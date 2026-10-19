@@ -3,6 +3,223 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-L/python-update-all-eight-byte-regimes",
+      "old_result": "legacy update inserts role=Target while rebuilding the block",
+      "new_result": "only slice_labels changes; absent role stays absent",
+      "clause": "U03 §6.5 / A3-D16: disk-owned role, no minted role."
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-L/js_ts-update-all-eight-byte-regimes",
+      "old_result": "legacy update inserts role=Target while rebuilding the block",
+      "new_result": "only slice_labels changes; absent role stays absent",
+      "clause": "U03 §6.5 / A3-D16: disk-owned role, no minted role."
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-L/sql-update-all-eight-byte-regimes",
+      "old_result": "legacy update inserts role=Target while rebuilding the block",
+      "new_result": "only slice_labels changes; absent role stays absent",
+      "clause": "U03 §6.5 / A3-D16: disk-owned role, no minted role."
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-L/shell-update-all-eight-byte-regimes",
+      "old_result": "legacy update inserts role=Target while rebuilding the block",
+      "new_result": "only slice_labels changes; absent role stays absent",
+      "clause": "U03 §6.5 / A3-D16: disk-owned role, no minted role."
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-L/yaml-update-all-eight-byte-regimes",
+      "old_result": "legacy update inserts role=Target while rebuilding the block",
+      "new_result": "only slice_labels changes; absent role stays absent",
+      "clause": "U03 §6.5 / A3-D16: disk-owned role, no minted role."
+    },
+    {
+      "test": "test_py_case2_idempotency_guard_updates_instead_of_duplicating",
+      "case": "U03-L/python-headerless-adoption",
+      "old_result": "old labels are replaced by new",
+      "new_result": "old,new; adoption_additive=true, removed_labels=[]",
+      "clause": "U03 §6.5 / A3-D3 / A4-D12: additive headerless adoption."
+    },
+    {
+      "test": "test_js_case2_idempotency_guard_updates_instead_of_duplicating",
+      "case": "U03-L/js-headerless-adoption",
+      "old_result": "old labels are replaced by new",
+      "new_result": "old,new; adoption_additive=true, removed_labels=[]",
+      "clause": "U03 §6.5 / A3-D3 / A4-D12: additive headerless adoption."
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-L/python-incomplete-delete-selection",
+      "old_result": "private selector overshoots; U02 rejects its proposed damage with plan_mismatch",
+      "new_result": "shared planner returns beacon_extent_unreadable before proposing destructive edits; safe neighbour commits",
+      "clause": "U03 §6.2–6.3: selected incomplete record is not absence or borrowed geometry."
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-L/js_ts-incomplete-delete-selection",
+      "old_result": "private selector overshoots; U02 rejects its proposed damage with plan_mismatch",
+      "new_result": "shared planner returns beacon_extent_unreadable before proposing destructive edits; safe neighbour commits",
+      "clause": "U03 §6.2–6.3: selected incomplete record is not absence or borrowed geometry."
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-L/sql-incomplete-delete-selection",
+      "old_result": "private selector overshoots; U02 rejects its proposed damage with plan_mismatch",
+      "new_result": "shared planner returns beacon_extent_unreadable before proposing destructive edits; safe neighbour commits",
+      "clause": "U03 §6.2–6.3: selected incomplete record is not absence or borrowed geometry."
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-L/shell-incomplete-delete-selection",
+      "old_result": "private selector overshoots; U02 rejects its proposed damage with plan_mismatch",
+      "new_result": "shared planner returns beacon_extent_unreadable before proposing destructive edits; safe neighbour commits",
+      "clause": "U03 §6.2–6.3: selected incomplete record is not absence or borrowed geometry."
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-L/yaml-incomplete-delete-selection",
+      "old_result": "private selector overshoots; U02 rejects its proposed damage with plan_mismatch",
+      "new_result": "shared planner returns beacon_extent_unreadable before proposing destructive edits; safe neighbour commits",
+      "clause": "U03 §6.2–6.3: selected incomplete record is not absence or borrowed geometry."
+    },
+    {
+      "test": "test_python_case2_unresolved_ast_anchor_fails_closed",
+      "case": "U03-L/python-unresolved-anchor-answer",
+      "old_result": "legacy ast_qualname_unresolved prose, no typed selector answer",
+      "new_result": "no_beacon_anchor_for_node error_kind/noop_reason; bytes and mtime unchanged; same-file foo creates",
+      "clause": "U03 §6.2 / §10 / §14: shared selector owns unresolved-anchor answers."
+    },
+    {
+      "test": "test_js_case2_unresolved_ast_anchor_fails_closed",
+      "case": "U03-L/js-unresolved-anchor-answer",
+      "old_result": "legacy ast_qualname_unresolved prose, no typed selector answer",
+      "new_result": "no_beacon_anchor_for_node error_kind/noop_reason; bytes and mtime unchanged; same-file foo creates",
+      "clause": "U03 §6.2 / §10 / §14: shared selector owns unresolved-anchor answers."
+    },
+    {
+      "test": "test_original_p4a_legacy_and_p4b_plan_duplicate_witnesses; test_legacy_duplicate_stale_rename_and_missing_id_contract",
+      "case": "U03-L/anchored-duplicate-update",
+      "old_result": "beta's request writes alpha's first same-id block",
+      "new_result": "beta's independently anchored physical block alone changes; duplicate evidence returned",
+      "clause": "U03 §6.2–6.3 / A5-D1: anchor before id cardinality or first match."
+    },
+    {
+      "test": "test_original_p4a_legacy_and_p4b_plan_duplicate_witnesses; test_legacy_duplicate_stale_rename_and_missing_id_contract",
+      "case": "U03-L/anchored-duplicate-delete",
+      "old_result": "tagless beta deletes alpha's first same-id block",
+      "new_result": "only beta's selected metadata is deleted; both bodies survive",
+      "clause": "U03 §6.3 / §6.5 / A5-D1: physical tagless deletion."
+    },
+    {
+      "test": "test_legacy_exact_id_duplicate_spans_refuse_locally_and_safe_neighbour_writes; test_original_p4a_legacy_and_p4b_plan_duplicate_witnesses",
+      "case": "U03-L/exact-id-duplicate-span-five-languages",
+      "old_result": "first equal-id span is updated or deleted",
+      "new_result": "ambiguous_beacon_id with all candidates; bytes/mtime unchanged; unique span in same file writes",
+      "clause": "U03 §6.3 / A5-D1: exact-id-only ambiguity stays item-local."
+    },
+    {
+      "test": "test_original_p4c_p4d_stale_identity_witnesses; test_recon_layouts_legacy_and_plan_select_the_same_physical_target",
+      "case": "U03-L/stale-swap-reuse-and-p12",
+      "old_result": "stale id writes another symbol's block",
+      "new_result": "beacon_identity_conflict with candidates; no write; safe neighbour commits",
+      "clause": "U03 §6.2 / A4-D13 / A5-D2: never retarget by a stale id."
+    },
+    {
+      "test": "test_original_p4c_p4d_stale_identity_witnesses; test_legacy_duplicate_stale_rename_and_missing_id_contract",
+      "case": "U03-L/mere-rename-adopts-current-id",
+      "old_result": "note id absent on disk unconditionally returns unexplained noop",
+      "new_result": "unique current attached block updates with its new id preserved",
+      "clause": "U03 §6.2 / A5-D2: physical adoption on mere id rename."
+    },
+    {
+      "test": "test_legacy_duplicate_stale_rename_and_missing_id_contract",
+      "case": "U03-L/missing-id-with-bare-unique-anchor-creates",
+      "old_result": "note id with no disk match always noops",
+      "new_result": "unique bare anchor creates using unchanged auto-beacon@qualname-hash convention and no role",
+      "clause": "U03 §6.2 / §6.5: selector-authorized create, not legacy note-id early return."
+    },
+    {
+      "test": "test_recon_layouts_legacy_and_plan_select_the_same_physical_target",
+      "case": "U03-L/headerless-bare-twins-without-cache-witness",
+      "old_result": "first qualname wins and can rewrite the sibling's block (tw getter/setter)",
+      "new_result": "ambiguous_beacon_anchor with candidates when public three-argument input lacks independent twin evidence; id-attached twins still write",
+      "clause": "U03 §6.2 / A4-D4: no first-qualname guess; same evidence agrees with plan."
+    },
+    {
+      "test": "test_recon_layouts_legacy_and_plan_select_the_same_physical_target",
+      "case": "U03-L/explicit-span-not-adopted-and-orphan-create-reported",
+      "old_result": "Case2 may rebuild an explicit span as target metadata; detached orphan creates carry no evidence",
+      "new_result": "genuine AST create preserves span/orphan bytes; detached_candidates retained",
+      "clause": "U03 §6.1–6.2 / A4-D2 / A4-D9: shared attachment owns AST adoption."
+    },
+    {
+      "test": "test_original_p3_legacy_absent_and_phantom_comment_witnesses; test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/absent-note-comment-preserves-disk",
+      "old_result": "absent note comment erases an independently added disk comment",
+      "new_result": "labels change while disk comment and its bytes remain exact",
+      "clause": "U03 §6.4 / A3-D2: absence is preserve, not erase."
+    },
+    {
+      "test": "test_original_p3_legacy_absent_and_phantom_comment_witnesses; test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/span-docstring-phantom-fields",
+      "old_result": "whole-note comment loops copy span/docstring comment-looking text",
+      "new_result": "only actual scoped BEACON header metadata supplies a requested comment; phantom id/show_span also ignored",
+      "clause": "U03 §6.4 / A3-D1: scoped note reader consumed by all five adapters."
+    },
+    {
+      "test": "test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/explicit-note-comment-conflict",
+      "old_result": "note overwrites disk comment silently while rebuilding metadata",
+      "new_result": "note-authoritative field splice plus structured old/new comment_conflict; labels still absolute",
+      "clause": "U03 §6.4 / Master A08: explicit legacy note-comment authority retained and reported."
+    },
+    {
+      "test": "test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/invalid-decoded-note-comment",
+      "old_result": "unvalidated note text reaches the builder/proof",
+      "new_result": "invalid_comment field error preserves disk comment while valid label work lands",
+      "clause": "U03 §6.4 / A3-D11 / Master §4: field-local validation after transport decode."
+    },
+    {
+      "test": "test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/accepted-comment-punctuation-and-unicode",
+      "old_result": "private builders lose trailing comma/bracket or whole matching quote pairs",
+      "new_result": "semantic punctuation and long Unicode round-trip; repeated identical request is a no-write noop",
+      "clause": "U03 §6.6 / A3-D6: one fidelity renderer, no extra validator restriction."
+    },
+    {
+      "test": "test_legacy_rich_fields_are_raw_identical_and_removals_are_reported; test_legacy_headerless_adoption_keeps_comment_labels_and_implicit_kind",
+      "case": "U03-L/opaque-fields-snippets-role-show-span-and-implicit-kind",
+      "old_result": "rebuild glues owner=dan into id, drops snippets, changes role/show_span or materializes implicit kind",
+      "new_result": "one owned label-value splice; all unrequested raw fields/order/wrappers survive",
+      "clause": "U03 §6.5 / A3-D4,D7,D16 / A4-D3: own only requested fields."
+    },
+    {
+      "test": "test_legacy_duplicate_comment_does_not_block_labels_or_neighbour",
+      "case": "U03-L/duplicate-comment-local-evidence",
+      "old_result": "whole-block rewrite/proof can withhold valid labels or collapse duplicate metadata",
+      "new_result": "comment field error carries occurrences; independent label splice and same-file safe neighbour commit",
+      "clause": "U03 §6.5 / Master §4: ambiguous field is not a global rewrite veto."
+    },
+    {
+      "test": "test_legacy_rich_fields_are_raw_identical_and_removals_are_reported; test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality",
+      "case": "U03-L/absolute-deduped-labels-and-reported-removals",
+      "old_result": "duplicate name tags are emitted and removed disk-only labels are not reported",
+      "new_result": "first-occurrence dedupe; absolute name tags retained; removed_labels exposes each removal without refusing it",
+      "clause": "U03 §6.5 / §10 / A3-D5: no three-way label merge."
+    },
+    {
+      "test": "test_legacy_pair_branch_is_unchanged_and_noop_reasons_are_distinct; test_legacy_rich_fields_are_raw_identical_and_removals_are_reported",
+      "case": "U03-L/satisfied-absent-missing-id-conflict-noops",
+      "old_result": "unconditional rewrites or unexplained operation=noop",
+      "new_result": "satisfied noop has already_satisfied; absent tagless target no_beacon_at_target; exact missing id missing_beacon_id; conflicts retain typed reason; protected dispatcher still fail-closed",
+      "clause": "U03 §10: additive outcome data, dispatcher success mapping deferred to J."
+    },
+    {
       "test": "test_w2_exotic_separators_above_decorated_target_use_physical_rows",
       "case": "U02/kit-private-insertion-coordinate-assertion",
       "old_result": "private _python_insert_row takes Unicode splitlines rows and returns their synthetic row index",

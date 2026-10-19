@@ -31,8 +31,7 @@ import nexus_map_codebase as nmc  # noqa: E402
     ('AST_QUALNAME: f\n', 'old,more', []),
 ])
 def test_absolute_intent_name_tags_and_header_adoption_contract(tmp_path, header, expected, removed):
-    """The planner contract legacy adapters consume next; not a claim that
-    their still-unmigrated public bodies already delegate absolute intent."""
+    """The absolute/adoption contract consumed by the shared legacy adapter."""
     from beacon_edits import commit_beacon_edit_plan
     path = tmp_path / 'absolute.py'
     rows = ['# @beacon[', '# id=disk@f,', '# slice_labels=old,', '# role=legacy,',
@@ -163,7 +162,8 @@ def test_py_case2_idempotency_guard_updates_instead_of_duplicating(tmp_path):
     assert res.get("beacon_id") == "existing-1"
     content = p.read_text(encoding="utf-8")
     assert content.count("@beacon[") == 1
-    assert "slice_labels=new," in content
+    assert "slice_labels=old,new," in content
+    assert res['adoption_additive'] and res['removed_labels'] == []
 
 
 @pytest.mark.skipif(not nmc._HAVE_TREE_SITTER, reason="tree-sitter not available")
@@ -180,7 +180,8 @@ def test_js_case2_idempotency_guard_updates_instead_of_duplicating(tmp_path):
     assert res.get("beacon_id") == "existing-1"
     content = p.read_text(encoding="utf-8")
     assert content.count("@beacon[") == 1
-    assert "slice_labels=new," in content
+    assert "slice_labels=old,new," in content
+    assert res['adoption_additive'] and res['removed_labels'] == []
 
 
 @pytest.fixture(params=["nexus", "agent-kit"])

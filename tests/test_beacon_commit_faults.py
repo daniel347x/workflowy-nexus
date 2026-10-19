@@ -319,7 +319,7 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
     }.items() if reason}
     assert _source_write_inventory(sources) == expected
 
-    owned = {"_execute_beacon_write_plan", "_commit_beacon_row_changes",
+    owned = {"_execute_beacon_write_plan", "_commit_beacon_row_changes", "_update_beacon_from_node_absolute",
              "normalize_duplicate_ast_beacons_in_file", "_normalize_duplicate_ast_beacons_markdown",
              "_normalize_duplicate_ast_beacons_python", "_normalize_duplicate_ast_beacons_js_ts",
              "normalize_beacon_comment_field_aliases_in_file", "repair_markdown_c0_controls_on_disk",
@@ -351,3 +351,91 @@ def test_source_write_inventory_detects_a_planted_extra_writer(call):
     source = "def extra_writer():\n    " + call + "\n"
     assert _source_write_inventory({"nexus_map_codebase.py": source}) == {("nexus_map_codebase.py", "extra_writer"): 1}
     assert ("nexus_map_codebase.py", "extra_writer") not in OWNED_PATH_WRITE_INVENTORY
+
+
+def test_five_legacy_adapters_have_exact_delegation_and_one_publication_recipe():
+    """Pin exact call inventory, not a file-wide allowance for extra writers.
+
+    The former private id finders, builders, qualname deletes and row-bridge
+    commits must be gone from these public bodies, not shadowed by a new path.
+    """
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / 'nexus_map_codebase.py').read_text(encoding='utf-8'))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    for language in ('python', 'js_ts', 'sql', 'shell', 'yaml'):
+        fn = functions['update_beacon_from_node_' + language]
+        calls = Counter(ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call))
+        assert calls == {'_assert_write_intent_plan_pair': 1, '_execute_beacon_write_plan': 1,
+                         '_update_beacon_from_node_absolute': 1}, (fn.name, calls)
+        assert not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not fn for n in ast.walk(fn))
+    recipe = functions['_update_beacon_from_node_absolute']
+    calls = Counter(ast.unparse(n.func) for n in ast.walk(recipe) if isinstance(n, ast.Call))
+    assert {name: calls[name] for name in ('read_source_snapshot', '_beacon_selection_structures',
+        'select_beacon_block_for_node', 'plan_beacon_node_mutation', 'commit_beacon_edit_plan',
+        '_generate_auto_beacon_hash')} == {'read_source_snapshot': 1, '_beacon_selection_structures': 1,
+            'select_beacon_block_for_node': 1, 'plan_beacon_node_mutation': 2,
+            'commit_beacon_edit_plan': 1, '_generate_auto_beacon_hash': 1}
+    assert not any(calls[n] for n in ('_commit_beacon_row_changes', '_find_anchor_matched_beacons',
+        '_find_beacon_close_block_extent', '_build_beacon_block_for_language', '_extract_show_span_from_note'))
+
+
+@pytest.mark.parametrize('language,prefix,suffix', [('python', '#', '.py'), ('js_ts', '//', '.ts'),
+    ('sql', '--', '.sql'), ('shell', '#', '.sh'), ('yaml', '#', '.yaml')])
+def test_legacy_recipe_observes_once_and_cas_failure_is_local(tmp_path, monkeypatch, language, prefix, suffix):
+    path = tmp_path / ('cas' + suffix)
+    rows = [prefix + ' @beacon[', prefix + ' id=target,', prefix + ' slice_labels=old,', prefix + ' kind=span,', prefix + ' ]']
+    safe = [s.replace('id=target,', 'id=safe,') for s in rows]
+    raw = ('\n'.join(rows + ['body()'] + safe + ['safe_body()']) + '\n').encode()
+    path.write_bytes(raw)
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    read, commit = nmc.read_source_snapshot, nmc.commit_beacon_edit_plan
+    seen = []
+    state = {}
+    def observe(*args, **kwargs):
+        snapshot = read(*args, **kwargs)
+        seen.append(snapshot)
+        return snapshot
+    def save_after_plan(plan, **kwargs):
+        assert plan.snapshot is seen[0]
+        path.write_bytes(raw + b'editor save\n')
+        state['mtime'] = path.stat().st_mtime_ns
+        return commit(plan, **kwargs)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('legacy private row path remained reachable')
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, 'read_source_snapshot', observe)
+        patch.setattr(nmc, 'commit_beacon_edit_plan', save_after_plan)
+        patch.setattr(nmc, '_commit_beacon_row_changes', forbidden)
+        result = writer(str(path), 'target #new', 'BEACON (SPAN)\nid: target\n')
+    assert len(seen) == 1
+    assert result['operation'] == 'noop' and result['error_kind'] == 'source_changed_since_plan', result
+    assert result['physical_witness'] and result['removed_labels'] == ['old']
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (raw + b'editor save\n', state['mtime'])
+    good = writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')
+    assert good['operation'] == 'updated_beacon', good
+    boundary = raw.index((prefix + ' @beacon[').encode(), 1)
+    assert path.read_bytes() == raw[:boundary] + raw[boundary:].replace(b'slice_labels=old,', b'slice_labels=new,') + b'editor save\n'
+
+
+@pytest.mark.parametrize('language', ['python', 'js_ts', 'sql', 'shell', 'yaml'])
+def test_legacy_pair_branch_is_unchanged_and_noop_reasons_are_distinct(tmp_path, monkeypatch, language):
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    for kwargs in ({'write_intent': object()}, {'write_plan': object()}):
+        with pytest.raises(AssertionError):
+            writer('not opened', 'name', 'note', **kwargs)
+    sentinel = {'delegated': True}
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, '_execute_beacon_write_plan', lambda **kw: sentinel)
+        assert writer('not opened', 'name', 'note', write_intent=object(), write_plan=object()) is sentinel
+    path = tmp_path / 'empty.txt'
+    path.write_bytes(b'ordinary code\n')
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    absent = writer(str(path), 'name', '')
+    assert absent['operation'] == 'noop' and absent['noop_reason'] == 'no_beacon_at_target', absent
+    missing = writer(str(path), 'name #new', 'BEACON (SPAN)\nid: gone\n')
+    assert missing['operation'] == 'noop' and missing['noop_reason'] == 'missing_beacon_id', missing
+    assert missing['error_kind'] == 'beacon_identity_conflict'
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    prefix = '//' if language == 'js_ts' else '--' if language == 'sql' else '#'
+    path.write_bytes(('\n'.join([prefix + ' @beacon[', prefix + ' id=safe,', prefix + ' slice_labels=old,', prefix + ' kind=span,', prefix + ' ]']) + '\nbody()\n').encode())
+    assert writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')['operation'] == 'updated_beacon'

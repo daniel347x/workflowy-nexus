@@ -376,3 +376,116 @@ def test_preserve_does_not_strip_quoted_disk_interior_whitespace(tmp_path):
     assert resolved.resolved == '  disk text  '
     publish(mutation(path, bid='keep@f', resolved_comment=resolved.resolved))
     assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=old1,old2,new,')
+
+
+LEGACY_FIELDS = [('python', '#', '.py', ['def f():', '    pass']),
+                 ('js_ts', '//', '.ts', ['function f() {}']),
+                 ('sql', '--', '.sql', ['SELECT 1;']),
+                 ('shell', '#', '.sh', ['echo safe']),
+                 ('yaml', '#', '.yaml', ['safe: true'])]
+
+
+@pytest.mark.parametrize('filename', [f for f, (language, _bid, _rows) in RICH.items() if language != 'markdown'])
+def test_legacy_rich_fields_are_raw_identical_and_removals_are_reported(tmp_path, filename):
+    language, bid, rows = RICH[filename]
+    path = tmp_path / filename
+    before = raw(rows)
+    path.write_bytes(before)
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    note = 'BEACON (SPAN)\nid: ' + bid + '\nshow_span: false\nrole: stale\n'
+    result = writer(str(path), 'Renamed #alpha #new #new', note)
+    assert result['operation'] == 'updated_beacon', result
+    assert result['removed_labels'] == ['zeta'] and result['slice_labels'] == 'alpha,new'
+    assert path.read_bytes() == before.replace(b'slice_labels=zeta,alpha,', b'slice_labels=alpha,new,')
+    unchanged, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    again = writer(str(path), 'Renamed #alpha #new #new', note)
+    assert again['operation'] == 'noop' and again['noop_reason'] == 'already_satisfied', again
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (unchanged, mtime)
+
+
+@pytest.mark.parametrize('language,prefix,suffix,code', LEGACY_FIELDS)
+@pytest.mark.parametrize('comment', [None, 'new,', 'returns list[int]', '"whole quotes"', 'x=y', '漢🙂' * 2500, 'arrows --&gt; are fun'])
+def test_legacy_scoped_comment_authority_conflicts_and_invalid_field_locality(tmp_path, language, prefix, suffix, code, comment):
+    rows = [prefix + ' @beacon[', prefix + ' id=b@f,', prefix + ' slice_labels=old,',
+            prefix + ' role=custom,', prefix + ' kind=span,', prefix + ' show_span=true,',
+            prefix + ' start_snippet=begin,', prefix + ' end_snippet=end,',
+            prefix + ' comment=disk text,', prefix + ' owner=dan,', prefix + ' ]', *code]
+    path = tmp_path / ('fields' + suffix)
+    before = ('\r\n'.join(rows) + '\r\n').encode()
+    path.write_bytes(before)
+    note = 'BEACON (SPAN)\nid: b@f\nshow_span: false\n'
+    if comment is not None:
+        note += 'comment: ' + comment + '\n'
+    note += '\nSPAN TEXT\ncomment: phantom\nshow_span: false\nid: evil\n'
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'A rename #new #new', note)
+    assert result['operation'] == 'updated_beacon', result
+    assert result['role'] == 'custom' and result['removed_labels'] == ['old']
+    expected = before.replace(b'slice_labels=old,', b'slice_labels=new,')
+    if comment is None or '&gt;' in comment:
+        assert result['comment'] == 'disk text' and result.get('comment_conflict') is None
+        if comment:
+            assert result['field_errors'][0]['error_kind'] == 'invalid_comment'
+    else:
+        assert result['comment'] == comment
+        assert result['comment_conflict'] == {'field': 'comment', 'old': 'disk text', 'new': comment}
+        protected = '"' + comment + '"' if comment[-1] in ',]' or comment[0] == comment[-1] == '"' else comment
+        expected = expected.replace(b'comment=disk text,', ('comment=' + protected + ',').encode())
+    assert path.read_bytes() == expected
+    mtime = path.stat().st_mtime_ns
+    again = writer(str(path), 'A rename #new #new', note)
+    assert again['operation'] == 'noop', again
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (expected, mtime)
+
+
+@pytest.mark.parametrize('language,prefix,suffix,code', LEGACY_FIELDS)
+def test_legacy_duplicate_comment_does_not_block_labels_or_neighbour(tmp_path, language, prefix, suffix, code):
+    rows = [prefix + ' @beacon[', prefix + ' id=b@f,', prefix + ' slice_labels=old,',
+            prefix + ' kind=span,', prefix + ' comment=first,', prefix + ' comment=second,', prefix + ' ]', *code]
+    safe = [r.replace('b@f', 'safe').replace('comment=second,', 'owner=dan,') for r in rows]
+    path = tmp_path / ('duplicate' + suffix)
+    before = raw(rows + safe)
+    path.write_bytes(before)
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'target #new', 'BEACON (SPAN)\nid: b@f\ncomment: requested\n')
+    assert result['operation'] == 'updated_beacon', result
+    assert result['field_errors'][0]['field'] == 'comment'
+    assert result['field_errors'][0]['error_kind'] == 'ambiguous_beacon_field'
+    assert path.read_bytes() == before.replace(b'slice_labels=old,', b'slice_labels=new,', 1)
+    expected = path.read_bytes()
+    good = writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')
+    assert good['operation'] == 'updated_beacon', good
+    assert path.read_bytes() == expected.replace(b'slice_labels=old,', b'slice_labels=new,')
+
+
+@pytest.mark.parametrize('language,prefix,suffix,code', LEGACY_FIELDS[:2])
+def test_legacy_headerless_adoption_keeps_comment_labels_and_implicit_kind(tmp_path, language, prefix, suffix, code):
+    rows = [prefix + ' @beacon[', prefix + ' id=b@f,', prefix + ' slice_labels=old,',
+            prefix + ' role=custom,', prefix + ' comment=disk text,', prefix + ' ]', *code]
+    path = tmp_path / ('adopt' + suffix)
+    before = raw(rows)
+    path.write_bytes(before)
+    result = getattr(nmc, 'update_beacon_from_node_' + language)(str(path), 'f #new #new', 'AST_QUALNAME: f\n\ncomment: phantom\n')
+    assert result['operation'] == 'updated_beacon' and result['adoption_additive'], result
+    assert result['removed_labels'] == [] and result['beacon_id'] == 'b@f'
+    assert path.read_bytes() == before.replace(b'slice_labels=old,', b'slice_labels=old,new,')
+
+
+@pytest.mark.parametrize('case,rows,note', [
+    ('stale-absent-comment', ADOPT_PY, 'AST_QUALNAME: f\nBEACON (AST)\nid: keep@f\n'),
+    ('span-phantom', SPAN, 'BEACON (SPAN)\nid: rec@fields\n\nSPAN TEXT\ncomment: Optional[str] = None\n'),
+    ('docstring-phantom', DOCSTRING, 'AST_QUALNAME: f\nBEACON (AST)\nid: absent\n\nDocstring\ncomment: phantom\n'),
+])
+def test_original_p3_legacy_absent_and_phantom_comment_witnesses(tmp_path, case, rows, note):
+    path = tmp_path / 'p3.py'
+    before = raw(rows)
+    path.write_bytes(before)
+    result = nmc.update_beacon_from_node_python(str(path), 'f #new', note)
+    assert result['operation'] == ('created_beacon' if case == 'docstring-phantom' else 'updated_beacon'), result
+    assert b'comment=phantom' not in path.read_bytes() and b'comment=Optional' not in path.read_bytes()
+    if case == 'stale-absent-comment':
+        assert path.read_bytes() == before.replace(b'slice_labels=old1,old2,', b'slice_labels=new,')
+    elif case == 'span-phantom':
+        assert path.read_bytes() == before.replace(b'slice_labels=keep,', b'slice_labels=new,')
+    else:
+        assert path.read_bytes().endswith(before) and result['comment'] is None

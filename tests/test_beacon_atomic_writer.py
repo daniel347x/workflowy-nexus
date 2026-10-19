@@ -197,14 +197,16 @@ def test_atomic_writer_preserves_posix_mode_bits(tmp_path):
 def test_python_case2_unresolved_ast_anchor_fails_closed(tmp_path):
     p = tmp_path / "m.py"
     p.write_text("# header comment\n\ndef foo():\n    return 1\n", encoding="utf-8")
-    before = p.read_bytes()
+    before, mtime = p.read_bytes(), p.stat().st_mtime_ns
     res = nmc.update_beacon_from_node_python(
         str(p), "Foo #newtag", "AST_QUALNAME: missing_fn\n---\n"
     )
     assert res.get("error")
-    assert "ast_qualname_unresolved" in res["error"]
+    assert res['error_kind'] == 'no_beacon_anchor_for_node'
+    assert res['noop_reason'] == 'no_beacon_anchor_for_node'
     assert res.get("operation") == "noop"
-    assert p.read_bytes() == before
+    assert (p.read_bytes(), p.stat().st_mtime_ns) == (before, mtime)
+    assert nmc.update_beacon_from_node_python(str(p), 'foo #new', 'AST_QUALNAME: foo\n')['operation'] == 'created_beacon'
 
 
 def test_python_case2_creates_above_target_not_top_of_file(tmp_path):
@@ -225,14 +227,16 @@ def test_python_case2_creates_above_target_not_top_of_file(tmp_path):
 def test_js_case2_unresolved_ast_anchor_fails_closed(tmp_path):
     p = tmp_path / "m.js"
     p.write_text("// header\nfunction foo() { return 1; }\n", encoding="utf-8")
-    before = p.read_bytes()
+    before, mtime = p.read_bytes(), p.stat().st_mtime_ns
     res = nmc.update_beacon_from_node_js_ts(
         str(p), "Foo #newtag", "AST_QUALNAME: missing_fn\n---\n"
     )
     assert res.get("error")
-    assert "ast_qualname_unresolved" in res["error"]
+    assert res['error_kind'] == 'no_beacon_anchor_for_node'
+    assert res['noop_reason'] == 'no_beacon_anchor_for_node'
     assert res.get("operation") == "noop"
-    assert p.read_bytes() == before
+    assert (p.read_bytes(), p.stat().st_mtime_ns) == (before, mtime)
+    assert nmc.update_beacon_from_node_js_ts(str(p), 'foo #new', 'AST_QUALNAME: foo\n')['operation'] == 'created_beacon'
 
 
 # ---------------------------------------------------------------------------

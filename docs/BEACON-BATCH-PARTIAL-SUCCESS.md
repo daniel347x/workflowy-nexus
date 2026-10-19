@@ -49,7 +49,8 @@ Incomplete claimed blocks are retained as extent evidence, never treated as
 permission to create beside them. Detached orphans are reported and preserved
 without blocking a genuine create.
 
-Ordinary plan-path updates splice only requested field values. Field order,
+Ordinary plan-path and migrated Python/JS/TS/SQL/shell/YAML legacy updates splice
+only requested field values. Field order,
 prefixes/wrappers, blank lines, implicit kind, role, snippets, show_span and
 opaque unknown assignments remain byte-identical. A duplicated field returns
 its occurrences as field-local candidates; independent fields can still land.
@@ -80,11 +81,13 @@ error preserves disk text while valid labels land. Accepted trailing commas,
 brackets and whole quote pairs are quote-protected on serialization and compared
 as parsed semantic text. Historical unquoted loss cannot be reconstructed.
 
-The pure planner also exposes legacy `absolute_labels`: name-order canonical
+The shared planner owns legacy `absolute_labels`: name-order canonical
 dedupe, reported disk-only removals, additive headerless adoption, and explicit
-note-comment authority with old/new conflicts (absence preserves disk). Legacy
-front-end migration is separate; this does not claim their old bodies already
-consume that intent.
+note-comment authority with old/new conflicts (absence preserves disk). The
+Python/JS/TS/SQL/shell/YAML no-plan helpers consume the same physical selector,
+planner and byte publisher. Vue/Markdown migration remains separate. Satisfied
+legacy noops return a reason without writing; the protected F12 dispatcher still
+maps every noop to unsuccessful until its separate integration change.
 
 ## Batch-global refusals remain
 
