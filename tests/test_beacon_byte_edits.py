@@ -589,9 +589,6 @@ def test_legacy_writers_preserve_every_outside_byte(tmp_path, language, operatio
         assert written == prefix + body + suffix
     else:
         updated = block(language)
-        comment_prefix = {"js_ts": "//   ", "vue": "//   ", "sql": "--   ", "markdown": "  "}.get(language, "#   ")
-        if language in {"vue", "markdown"}:  # Their migration is U03's next concern.
-            updated.insert(3 if language == "markdown" else 2, f"{comment_prefix}role=Target,")
         replacement = (ending.join(updated) + ending).encode().replace(b"slice_labels=old,", b"slice_labels=new,")
         assert written == prefix + replacement + body + closing + suffix
     assert result.get("success"), result
@@ -650,8 +647,8 @@ def test_legacy_first_row_delete_keeps_bom(tmp_path, language):
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits(tmp_path, language):
-    """Migrated selectors withhold unowned deletion before producing an edit;
-    pending Vue/Markdown selectors still rely on U02 to refuse overshoot."""
+    """All seven selectors withhold unowned deletion before producing an edit;
+    incomplete records never authorize a private code-crossing range."""
     path = tmp_path / "crossing.txt"
     prefix = "<script>\n" if language == "vue" else ""
     # The first metadata block is incomplete. Old private selectors consume the
@@ -665,12 +662,8 @@ def test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits(tmp_p
     path.write_bytes(raw)
     before = raw, path.stat().st_mtime_ns
     result = legacy(path, language, labels=False)
-    if language in {"vue", "markdown"}:
-        assert result.get("error_kind") == "plan_mismatch", result
-        assert result["evidence"]["expected"] != result["evidence"]["actual"]
-    else:
-        assert result.get("error_kind") == "beacon_extent_unreadable", result
-        assert result['candidates'][0]['complete'] is False
+    assert result.get("error_kind") == "beacon_extent_unreadable", result
+    assert result['candidates'][0]['complete'] is False
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     good = legacy(path, language, bid="safe")
     assert good.get("success"), good

@@ -353,7 +353,7 @@ def test_source_write_inventory_detects_a_planted_extra_writer(call):
     assert ("nexus_map_codebase.py", "extra_writer") not in OWNED_PATH_WRITE_INVENTORY
 
 
-def test_five_legacy_adapters_have_exact_delegation_and_one_publication_recipe():
+def test_seven_legacy_adapters_have_exact_delegation_and_one_publication_recipe():
     """Pin exact call inventory, not a file-wide allowance for extra writers.
 
     The former private id finders, builders, qualname deletes and row-bridge
@@ -362,7 +362,7 @@ def test_five_legacy_adapters_have_exact_delegation_and_one_publication_recipe()
     root = Path(__file__).resolve().parents[1]
     tree = ast.parse((root / 'nexus_map_codebase.py').read_text(encoding='utf-8'))
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    for language in ('python', 'js_ts', 'sql', 'shell', 'yaml'):
+    for language in ('python', 'js_ts', 'vue', 'markdown', 'sql', 'shell', 'yaml'):
         fn = functions['update_beacon_from_node_' + language]
         calls = Counter(ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call))
         assert calls == {'_assert_write_intent_plan_pair': 1, '_execute_beacon_write_plan': 1,
@@ -374,9 +374,73 @@ def test_five_legacy_adapters_have_exact_delegation_and_one_publication_recipe()
         'select_beacon_block_for_node', 'plan_beacon_node_mutation', 'commit_beacon_edit_plan',
         '_generate_auto_beacon_hash')} == {'read_source_snapshot': 1, '_beacon_selection_structures': 1,
             'select_beacon_block_for_node': 1, 'plan_beacon_node_mutation': 2,
-            'commit_beacon_edit_plan': 1, '_generate_auto_beacon_hash': 1}
+            'commit_beacon_edit_plan': 1, '_generate_auto_beacon_hash': 2}
     assert not any(calls[n] for n in ('_commit_beacon_row_changes', '_find_anchor_matched_beacons',
         '_find_beacon_close_block_extent', '_build_beacon_block_for_language', '_extract_show_span_from_note'))
+    assert '_find_vue_beacon_block_by_exact_id' not in functions
+    bridge_callers = {fn.name for fn in functions.values() if any(isinstance(n, ast.Call) and
+        ast.unparse(n.func) == '_commit_beacon_row_changes' for n in ast.walk(fn))}
+    assert bridge_callers == {'_normalize_duplicate_ast_beacons_markdown', '_normalize_duplicate_ast_beacons_python',
+                             '_normalize_duplicate_ast_beacons_js_ts'}
+
+
+@pytest.mark.parametrize('language', ['vue', 'markdown'])
+def test_vue_markdown_pair_branch_and_markdown_keyword_occurrence_are_retained(monkeypatch, language):
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    for kwargs in ({'write_intent': object()}, {'write_plan': object()}):
+        with pytest.raises(AssertionError):
+            writer('not opened', 'name', 'note', **kwargs)
+    seen = []
+    sentinel = {'delegated': True}
+    def executor(**kwargs):
+        seen.append(kwargs)
+        return sentinel
+    monkeypatch.setattr(nmc, '_execute_beacon_write_plan', executor)
+    kwargs = {'occurrence': 3} if language == 'markdown' else {}
+    assert writer('not opened', 'name', 'note', write_intent=object(), write_plan=object(), **kwargs) is sentinel
+    assert len(seen) == 1 and seen[0]['language'] == language
+    if language == 'markdown':
+        assert seen[0]['occurrence'] == 3
+
+
+@pytest.mark.parametrize('language', ['vue', 'markdown'])
+def test_vue_markdown_recipe_uses_one_observation_and_one_commit_with_local_cas(tmp_path, monkeypatch, language):
+    from beacon_field_layouts import VUE, ADOPT_MD
+    rows = VUE if language == 'vue' else ADOPT_MD
+    if language == 'markdown':
+        rows = rows + [s.replace('md@sec', 'safe').replace('## Section', '## Safe') for s in ADOPT_MD[2:]]
+    path = tmp_path / ('cas.vue' if language == 'vue' else 'cas.md')
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    observe, commit = nmc.read_source_snapshot, nmc.commit_beacon_edit_plan
+    seen, proposed, state = [], [], {}
+    external = before + b'\nexternal save\n'
+    def read(*args, **kwargs):
+        snapshot = observe(*args, **kwargs)
+        seen.append(snapshot)
+        return snapshot
+    def save(plan, **kwargs):
+        proposed.append(plan)
+        assert len(seen) == 1 and plan.snapshot is seen[0]
+        path.write_bytes(external)
+        state['mtime'] = path.stat().st_mtime_ns
+        return commit(plan, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, 'read_source_snapshot', read)
+        patch.setattr(nmc, 'commit_beacon_edit_plan', save)
+        result = writer(str(path), 'target #new', 'BEACON (AST)\nid: ' + ('s0@a' if language == 'vue' else 'md@sec') + '\n')
+    assert len(seen) == len(proposed) == 1
+    assert result['error_kind'] == 'source_changed_since_plan' and result['physical_witness'], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (external, state['mtime'])
+    good = writer(str(path), 'safe #new', 'BEACON (AST)\nid: ' + ('s1@b' if language == 'vue' else 'safe') + '\n')
+    assert good['operation'] == 'updated_beacon', good
+    if language == 'vue':
+        expected = external.replace(b'slice_labels=b1,', b'slice_labels=new,')
+    else:
+        boundary = external.rindex(b'<!--')
+        expected = external[:boundary] + external[boundary:].replace(b'slice_labels=old1,', b'slice_labels=new,')
+    assert path.read_bytes() == expected
 
 
 @pytest.mark.parametrize('language,prefix,suffix', [('python', '#', '.py'), ('js_ts', '//', '.ts'),

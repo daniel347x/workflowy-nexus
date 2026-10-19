@@ -173,6 +173,8 @@ def test_recon_selection_matrix_on_plan_path(tmp_path, fixture, language, specs,
             cache[key]["note"] = "AST_QUALNAME: f\n---\n"
         plan = delta_plan(cache, key, mode, ("new",) if mode == "ensure_beacons" else ("lab", "glab", "other"))
         expected = RECON_OUTCOMES.get(fixture, {}).get(target_spec, "update")
+        if fixture == 'md_m08_dup_headings.md' and target_spec == 'Notes':
+            expected = 'create'  # plan caller carries the heading occurrence
         if mode == "remove_beacon_tags":
             expected = {"update": "delete", "create": "noop"}.get(expected, expected)
         before, mtime = path.read_bytes(), path.stat().st_mtime_ns
@@ -739,3 +741,248 @@ def test_original_p4c_p4d_stale_identity_witnesses(tmp_path, case):
         safe_note = 'BEACON (SPAN)\nid: p@s2\n' if case == 'span_rename' else 'AST_QUALNAME: beta\nBEACON (AST)\nid: p@alpha\n'
         good = nmc.update_beacon_from_node_python(str(path), 'safe #new', safe_note)
         assert good['operation'] == 'updated_beacon', good
+
+
+@pytest.mark.parametrize('fixture,language,specs,rows', [r for r in RECON_LAYOUTS if r[1] == 'markdown'], ids=lambda r: str(r)[:70])
+@pytest.mark.parametrize('delete', [False, True])
+def test_markdown_recon_legacy_uses_the_shared_heading_selection(tmp_path, fixture, language, specs, rows, delete):
+    """004d1ba's first-id/recreate/case2 walks disagree with m02/m07/m11.
+    No occurrence is invented for ambiguous headings; safe same-file rows run.
+    """
+    path = tmp_path / fixture
+    safe_rows = [r.replace('b@target', 'safe@md') for r in MD] + ['# U03 Safe']
+    pristine = ('\n'.join(rows + [''] + safe_rows) + '\n').encode()
+    for spec in specs:
+        if isinstance(spec, dict) and 'remove_targets' in spec:
+            continue
+        path.write_bytes(pristine)
+        cache = cache_for_nodes(path, language)
+        target = spec['t'] if isinstance(spec, dict) else spec
+        match = re.match(r'^(.*?)(?:#(\d+))?$', target)
+        lookup, ordinal = match[1], int(match[2] or 1)
+        keys = [k for k, n in cache.items() if k != 'file' and
+                (nmc._extract_md_path_from_note(n['note']) or [''])[-1].lstrip('# ') == lookup]
+        key = keys[ordinal - 1]
+        note = spec['note'] if isinstance(spec, dict) else cache[key]['note']
+        expected = RECON_OUTCOMES.get(fixture, {}).get(target, 'update')
+        if delete:
+            expected = {'update': 'delete', 'create': 'noop'}.get(expected, expected)
+        stamp = path.stat().st_mtime_ns
+        result = nmc.update_beacon_from_node_markdown(str(path), lookup if delete else lookup + ' #new', note)
+        if expected not in {'update', 'create', 'delete', 'noop'}:
+            assert result['error_kind'] == expected and result['candidates'], (fixture, result)
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == (pristine, stamp)
+            good = nmc.update_beacon_from_node_markdown(str(path), 'safe #new',
+                'MD_PATH:\n# U03 Safe\n---\nBEACON (MD AST)\nid: safe@md\n')
+            assert good['operation'] == 'updated_beacon', good
+            boundary = len(('\n'.join(rows) + '\n\n').encode())
+            assert path.read_bytes()[:boundary] == pristine[:boundary]
+        else:
+            assert result['operation'] == {'update': 'updated_beacon', 'create': 'created_beacon',
+                'delete': 'deleted_beacon', 'noop': 'noop'}[expected], (fixture, result)
+            if expected == 'noop':
+                assert (path.read_bytes(), path.stat().st_mtime_ns) == (pristine, stamp)
+            else:
+                from test_beacon_byte_edits import assert_outside_edits_identical
+                assert_outside_edits_identical(pristine, path.read_bytes(), result)
+
+
+@pytest.mark.parametrize('language', ['vue', 'markdown'])
+@pytest.mark.parametrize('case', ['duplicate_update', 'duplicate_delete', 'swap', 'rename', 'gone_create', 'tagless_adopt'])
+def test_vue_markdown_legacy_physical_identity_contract(tmp_path, language, case):
+    md = language == 'markdown'
+    first = [r.replace('b@target', 'copy') for r in MD] if md else block('//', bid='copy')
+    second_id = 'copy' if case.startswith('duplicate') else 'new@beta'
+    second = [r.replace('b@target', second_id) for r in MD] if md else block('//', bid=second_id)
+    alpha, beta = ['# Alpha'] if md else ['function alpha() {}'], ['# Beta'] if md else ['function beta() {}']
+    rows = first + alpha + ([] if case == 'gone_create' else second) + beta
+    rows = rows if md else ['<script>'] + rows + ['</script>']
+    path = tmp_path / ('identity.md' if md else 'identity.vue')
+    before = ('\r\n'.join(rows) + '\r\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    anchor = 'MD_PATH:\n# Beta\n---\n' if md else 'AST_QUALNAME: vue:script0:beta\n'
+    note = anchor + 'BEACON (AST)\nid: ' + ('copy' if case.startswith('duplicate') or case == 'swap' else 'old@beta') + '\n'
+    if case == 'tagless_adopt':
+        note = anchor
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'beta' if case in {'duplicate_delete', 'tagless_adopt'} else 'beta #new', note)
+    if case == 'swap':
+        assert result['error_kind'] == 'beacon_identity_conflict' and result['candidates'], result
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+        safe_anchor = 'MD_PATH:\n# Alpha\n---\n' if md else 'AST_QUALNAME: vue:script0:alpha\n'
+        assert writer(str(path), 'alpha #new', safe_anchor + 'BEACON (AST)\nid: copy\n')['operation'] == 'updated_beacon'
+        return
+    assert result['operation'] == ('created_beacon' if case == 'gone_create' else
+        'deleted_beacon' if case in {'duplicate_delete', 'tagless_adopt'} else 'updated_beacon'), result
+    if case == 'rename':
+        assert result['beacon_id'] == 'new@beta'
+    if case == 'gone_create' and md:
+        assert result['beacon_id'] == 'old@beta'  # phase 7 compatibility, not remint
+    from test_beacon_byte_edits import assert_outside_edits_identical
+    assert_outside_edits_identical(before, path.read_bytes(), result)
+    if case.startswith('duplicate'):
+        boundary = before.index(('<!--' if md else '// @beacon[').encode(), before.index(('<!--' if md else '// @beacon[').encode()) + 1)
+        assert path.read_bytes()[:boundary] == before[:boundary]
+
+
+@pytest.mark.parametrize('intent', ['absolute_labels', 'rehydrate'])
+def test_markdown_phase7_shape_recreates_note_ids_at_occurrence_over_all_headings(tmp_path, intent):
+    """Phase-7 caller contract, without modifying mdr's phase orchestration.
+    004d1ba reuses ids but a second equal id redirects to the first block.
+    """
+    path = tmp_path / 'phase7.md'
+    pristine = b'# Doc\n\n## Notes\n\nuntagged\n\n## Notes\n\nsecond\n\n## Notes\n\nthird\n'
+    path.write_bytes(pristine)
+    for occurrence, bid in [(2, 'shared@notes'), (3, 'shared@notes' if intent == 'rehydrate' else 'third@notes')]:
+        note = 'MD_PATH:\n# Doc\n## Notes\n---\nBEACON (MD AST)\nid: ' + bid + '\nkind: ast\nshow_span: false\ncomment: heading ' + str(occurrence) + '\n'
+        result = nmc.update_beacon_from_node_markdown(str(path), 'Notes #tag-' + str(occurrence), note,
+            occurrence=occurrence, intent=intent)
+        assert result['operation'] == 'created_beacon' and result['beacon_id'] == bid, result
+    snapshot = nmc.read_source_snapshot(path)
+    index = nmc.beacon_attachment_index(snapshot, outline(snapshot, 'markdown'),
+        nmc._beacon_selection_structures(snapshot, 'markdown'))
+    assert [(b['record']['fields']['id'], b['record']['fields']['slice_labels'],
+             b['record']['fields']['comment'], b['record']['fields']['show_span']) for b in index['blocks']] == [
+        ('shared@notes', 'tag-2', 'heading 2', 'false'),
+        ('shared@notes' if intent == 'rehydrate' else 'third@notes', 'tag-3', 'heading 3', 'false')]
+    assert [b['anchor']['line'] for b in index['blocks']] == [a['line'] for a in index['anchors'] if a['header'] == '## Notes'][1:]
+    assert b'role=' not in path.read_bytes()
+    # Removing only scanner-owned block bytes exactly recovers the beacon-free file.
+    raw = path.read_bytes()
+    for b in reversed(index['blocks']):
+        a, z = b['record']['write_ranges'][0]
+        raw = raw[:a] + raw[z:]
+    assert raw == pristine
+
+
+@pytest.mark.parametrize('section', ['template', 'style'])
+@pytest.mark.parametrize('delete', [False, True])
+def test_vue_legacy_template_style_capability_and_wrapper_idempotence(tmp_path, section, delete):
+    from beacon_field_layouts import VUE
+    path = tmp_path / 'capability.vue'
+    before = ('\n'.join(VUE) + '\n').encode()
+    path.write_bytes(before)
+    bid, old = ('tpl@1', 't1') if section == 'template' else ('sty@1', 'st')
+    note = 'BEACON (SPAN)\nid: ' + bid + '\n'
+    result = nmc.update_beacon_from_node_vue(str(path), 'renamed' if delete else 'renamed #new', note)
+    assert result['operation'] == ('deleted_beacon' if delete else 'updated_beacon'), result
+    from test_beacon_byte_edits import assert_outside_edits_identical
+    assert_outside_edits_identical(before, path.read_bytes(), result)
+    if not delete:
+        assert path.read_bytes() == before.replace(('slice_labels=' + old + ',').encode(), b'slice_labels=new,')
+        current, stamp = path.read_bytes(), path.stat().st_mtime_ns
+        for _ in range(3):
+            again = nmc.update_beacon_from_node_vue(str(path), 'renamed #new', note)
+            assert again['operation'] == 'noop' and again['noop_reason'] == 'already_satisfied', again
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == (current, stamp)
+
+
+@pytest.mark.parametrize('delete', [False, True])
+def test_original_p4_markdown_duplicate_legacy_and_plan_write_only_section_b(tmp_path, delete):
+    from beacon_legacy_layouts import P4_MD
+    path = tmp_path / 'p4.md'
+    before = ('\n'.join(P4_MD) + '\n').encode()
+    path.write_bytes(before)
+    note = 'MD_PATH:\n# Title\n## Section B\n---\nBEACON (MD AST)\nid: m@sec\ncomment: Second.\n'
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Section B' if delete else 'Section B #lab-b #lab-new', note)
+    assert result['operation'] == ('deleted_beacon' if delete else 'updated_beacon'), result
+    split = before.index(b'<!--', before.index(b'<!--') + 1)
+    expected = (before[:split] + b'## Section B\n\nText B.\n' if delete else
+                before[:split] + before[split:].replace(b'slice_labels=lab-b,', b'slice_labels=lab-b,lab-new,'))
+    assert path.read_bytes() == expected
+    path.write_bytes(before)
+    cache = {'file': {'id': 'file', 'note': 'Path: ' + str(path)},
+             'beta': {'id': 'beta', 'name': 'Section B #lab-b', 'note': note, 'parent_id': 'file'}}
+    plan = delta_plan(cache, 'beta', 'remove_beacon_tags' if delete else 'ensure_beacons', ('lab-b',) if delete else ('lab-new',))
+    assert plan.success and plan.physical_witness == result['physical_witness'], plan
+    assert commit_plan(path, plan, note)['operation'] == result['operation']
+    assert path.read_bytes() == expected
+
+
+def test_markdown_headerless_mint_keeps_convention_and_supplied_id_never_mints(tmp_path, monkeypatch):
+    path = tmp_path / 'mint.md'
+    path.write_bytes(b'# Fresh\n\n# Supplied\n')
+    values = iter(['aaaa', 'bbbb'])
+    monkeypatch.setattr(nmc, '_generate_auto_beacon_hash', lambda: next(values))
+    fresh = nmc.update_beacon_from_node_markdown(str(path), 'Fresh #new', 'MD_PATH:\n# Fresh\n---\n')
+    assert fresh['operation'] == 'created_beacon' and fresh['beacon_id'] == 'auto-beacon@aaaabbbb', fresh
+    # The exhausted iterator makes an accidental mint fail loudly.
+    supplied = nmc.update_beacon_from_node_markdown(str(path), 'Supplied #new',
+        'MD_PATH:\n# Supplied\n---\nBEACON (MD AST)\nid: supplied@heading\n')
+    assert supplied['operation'] == 'created_beacon' and supplied['beacon_id'] == 'supplied@heading', supplied
+
+
+@pytest.mark.parametrize('intent', ['absolute_labels', 'rehydrate'])
+def test_markdown_no_heading_identity_never_uses_a_duplicate_id_to_guess_and_neighbour_runs(tmp_path, intent):
+    path = tmp_path / 'ambiguous.md'
+    rows = ['# Doc', '', '## Notes', ''] + [r.replace('b@target', 'copy') for r in MD] + [
+        '## Notes', ''] + [r.replace('b@target', 'safe') for r in MD] + ['# Safe']
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    # No id in the note can identify either identical bare heading.
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Notes #new',
+        'MD_PATH:\n# Doc\n## Notes\n---\n', intent=intent)
+    assert result['error_kind'] == 'ambiguous_beacon_anchor' and result['candidates'], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    good = nmc.update_beacon_from_node_markdown(str(path), 'Safe #new',
+        'MD_PATH:\n# Safe\n---\nBEACON (MD AST)\nid: safe\n', intent=intent)
+    assert good['operation'] == 'updated_beacon', good
+    split = before.rindex(b'<!--')
+    assert path.read_bytes() == before[:split] + before[split:].replace(b'slice_labels=old,', b'slice_labels=new,')
+
+
+def test_rehydrate_ambiguous_heading_cannot_redirect_through_unique_note_id(tmp_path):
+    path = tmp_path / 'rehydrate-ambiguous.md'
+    rows = ['# Doc', '', '## Notes', ''] + [r.replace('b@target', 'copy') for r in MD] + [
+        '## Notes', ''] + [r.replace('b@target', 'safe') for r in MD] + ['# Safe']
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Notes #new',
+        'MD_PATH:\n# Doc\n## Notes\n---\nBEACON (MD AST)\nid: copy\n', intent='rehydrate')
+    assert result['error_kind'] == 'ambiguous_beacon_anchor' and result['candidates'], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    assert nmc.update_beacon_from_node_markdown(str(path), 'Safe #new',
+        'MD_PATH:\n# Safe\n---\nBEACON (MD AST)\nid: safe\n', intent='rehydrate')['operation'] == 'updated_beacon'
+
+
+@pytest.mark.parametrize('language', ['vue', 'markdown'])
+@pytest.mark.parametrize('delete', [False, True])
+def test_vue_markdown_exact_id_span_ambiguity_is_local(tmp_path, language, delete):
+    if language == 'markdown':
+        span = [r.replace('kind=ast', 'kind=span').replace('b@target', 'copy') for r in MD]
+        rows = span + ['body one'] + span + ['body two'] + [r.replace('copy', 'safe') for r in span] + ['safe body']
+    else:
+        span = block('//', bid='copy', kind='span')
+        rows = ['<script>'] + span + ['const one=1;'] + span + ['const two=2;'] + [r.replace('copy', 'safe') for r in span] + ['const safe=3;', '</script>']
+    path = tmp_path / ('spans.md' if language == 'markdown' else 'spans.vue')
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'span' if delete else 'span #new', 'BEACON (SPAN)\nid: copy\n')
+    assert result['error_kind'] == 'ambiguous_beacon_id' and [c['id'] for c in result['candidates']].count('copy') == 2, result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    good = writer(str(path), 'safe #new', 'BEACON (SPAN)\nid: safe\n')
+    assert good['operation'] == 'updated_beacon', good
+    split = before.rindex(('<!--' if language == 'markdown' else '// @beacon[').encode())
+    assert path.read_bytes() == before[:split] + before[split:].replace(b'slice_labels=old,', b'slice_labels=new,')
+
+
+def test_rehydrate_incomplete_claim_at_heading_is_not_absence_and_neighbour_runs(tmp_path):
+    path = tmp_path / 'claimed.md'
+    rows = ['<!--', '@beacon[', ' id=damaged,', ' slice_labels=old,', ' kind=span,', '-->',
+            '# Target', ''] + [r.replace('b@target', 'safe') for r in MD] + ['# Safe']
+    before = ('\n'.join(rows) + '\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Target #new',
+        'MD_PATH:\n# Target\n---\nBEACON (MD AST)\nid: damaged\nkind: ast\n', intent='rehydrate')
+    assert result['error_kind'] == 'beacon_extent_unreadable' and result['candidates'], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    assert nmc.update_beacon_from_node_markdown(str(path), 'Safe #new',
+        'MD_PATH:\n# Safe\n---\nBEACON (MD AST)\nid: safe\nkind: ast\n', intent='rehydrate')['operation'] == 'updated_beacon'
+    split = before.rindex(b'<!--')
+    assert path.read_bytes() == before[:split] + before[split:].replace(b'slice_labels=old,', b'slice_labels=new,')

@@ -385,7 +385,7 @@ LEGACY_FIELDS = [('python', '#', '.py', ['def f():', '    pass']),
                  ('yaml', '#', '.yaml', ['safe: true'])]
 
 
-@pytest.mark.parametrize('filename', [f for f, (language, _bid, _rows) in RICH.items() if language != 'markdown'])
+@pytest.mark.parametrize('filename', list(RICH))
 def test_legacy_rich_fields_are_raw_identical_and_removals_are_reported(tmp_path, filename):
     language, bid, rows = RICH[filename]
     path = tmp_path / filename
@@ -489,3 +489,174 @@ def test_original_p3_legacy_absent_and_phantom_comment_witnesses(tmp_path, case,
         assert path.read_bytes() == before.replace(b'slice_labels=keep,', b'slice_labels=new,')
     else:
         assert path.read_bytes().endswith(before) and result['comment'] is None
+
+
+@pytest.mark.parametrize('style', ['vue-script', 'vue-template', 'vue-style', 'markdown'])
+@pytest.mark.parametrize('comment', [None, 'new,', 'returns list[int]', '"whole quotes"', 'x=y', '漢🙂' * 2500, 'arrows --&gt; are fun'])
+def test_vue_markdown_legacy_scoped_fields_and_comment_fidelity(tmp_path, style, comment):
+    """004d1ba rebuilds wrappers/metadata; MD decodes an unsafe --> into source.
+    Safe labels proceed on a rejected comment with every other byte unchanged.
+    """
+    html = style in {'markdown', 'vue-template'}
+    prefix = '  ' if html else '   ' if style == 'vue-style' else '// '
+    rows = (['<!--', '@beacon['] if html else ['/* @beacon['] if style == 'vue-style' else ['// @beacon[']) + [
+        prefix + 'id=b@f,', prefix + 'slice_labels=old,', prefix + 'role=custom,',
+        prefix + ('kind=ast,' if style in {'markdown', 'vue-script'} else 'kind=span,'),
+        prefix + 'show_span=true,', prefix + 'start_snippet=begin,', prefix + 'end_snippet=end,',
+        prefix + 'comment=disk text,', prefix + 'owner=dan,'] + (
+        [']', '-->'] if html else ['] */'] if style == 'vue-style' else ['// ]'])
+    language = 'markdown' if style == 'markdown' else 'vue'
+    if style == 'markdown':
+        rows += ['# Heading']
+    else:
+        section = style.removeprefix('vue-')
+        rows = ['<' + section + '>'] + rows + [
+            '<p>body</p>' if section == 'template' else '.body { color: red; }' if section == 'style' else 'function f() {}',
+            '</' + section + '>']
+    path = tmp_path / ('fields.md' if language == 'markdown' else 'fields.vue')
+    before = ('\r\n'.join(rows) + '\r\n').encode()
+    path.write_bytes(before)
+    note = 'BEACON (AST)\nid: b@f\nkind: span\nshow_span: false\nrole: stale\n'
+    if comment is not None:
+        note += 'comment: ' + comment + '\n'
+    note += '\nSPAN TEXT\nid: phantom\ncomment: phantom\n'
+    writer = getattr(nmc, 'update_beacon_from_node_' + language)
+    result = writer(str(path), 'Renamed #new #new', note)
+    assert result['operation'] == 'updated_beacon' and result['removed_labels'] == ['old'], result
+    assert result['role'] == 'custom'
+    expected = before.replace(b'slice_labels=old,', b'slice_labels=new,')
+    if comment is None or '&gt;' in comment:
+        assert result['comment'] == 'disk text'
+        if comment:
+            assert result['field_errors'][0]['error_kind'] == 'invalid_comment'
+    else:
+        assert result['comment'] == comment
+        protected = '"' + comment + '"' if comment.endswith((',', ']')) or comment[0] == comment[-1] == '"' else comment
+        expected = expected.replace(b'comment=disk text,', ('comment=' + protected + ',').encode())
+    assert path.read_bytes() == expected
+    stamp = path.stat().st_mtime_ns
+    assert writer(str(path), 'Renamed #new #new', note)['operation'] == 'noop'
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (expected, stamp)
+
+
+@pytest.mark.parametrize('case', ['headerless', 'stale-id', 'unsafe-comment'])
+def test_original_markdown_p3_adoption_resurrection_comment_and_owned_wrapper(tmp_path, case):
+    from beacon_field_layouts import NOTES
+    rows = ADOPT_MD.copy()
+    before = raw(rows)
+    path = tmp_path / 'p3.md'
+    path.write_bytes(before)
+    note = '\n'.join(NOTES['md_stale'] if case == 'stale-id' else NOTES['md_adopt']) + '\n'
+    if case not in {'headerless', 'stale-id'}:
+        note += 'BEACON (MD AST)\nid: md@sec\n'
+    if case == 'unsafe-comment':
+        note += 'comment: --&gt;\n'
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Section #new', note)
+    assert result['operation'] == 'updated_beacon' and result['beacon_id'] == 'md@sec', result
+    labels = b'old1,new' if case == 'headerless' else b'new'
+    assert path.read_bytes() == before.replace(b'slice_labels=old1,', b'slice_labels=' + labels + b',')
+    assert path.read_bytes().count(b'@beacon[') == 1
+    if case == 'unsafe-comment':
+        assert result['field_errors'][0]['error_kind'] == 'invalid_comment'
+    if case == 'stale-id':
+        assert any(d['type'] == 'beacon_id_adopted' and d['note_beacon_id'] == 'md@other' and
+                   d['disk_beacon_id'] == 'md@sec' for d in result['diagnostics'])
+
+
+@pytest.mark.parametrize('front', ['legacy', 'plan'])
+def test_original_p7_author_note_above_inline_markdown_opener_is_not_owned(tmp_path, front):
+    from beacon_field_layouts import AUTHOR_MD
+    path = tmp_path / 'author.md'
+    before = raw(AUTHOR_MD)
+    path.write_bytes(before)
+    note = 'MD_PATH:\n# Doc\n## Section\n---\nBEACON (MD AST)\nid: one@1\n'
+    if front == 'legacy':
+        result = nmc.update_beacon_from_node_markdown(str(path), 'Section #keep #new', note)
+    else:
+        from test_beacon_target_selection import delta_plan, commit_plan
+        cache = {'file': {'id': 'file', 'note': 'Path: ' + str(path)},
+                 'target': {'id': 'target', 'parent_id': 'file', 'name': 'Section #keep', 'note': note}}
+        plan = delta_plan(cache, 'target')
+        assert plan.success, plan
+        result = commit_plan(path, plan, note)
+    assert result['operation'] == 'updated_beacon', result
+    assert path.read_bytes() == before.replace(b'slice_labels=keep,', b'slice_labels=keep,new,')
+    assert path.read_bytes().startswith(b'# Doc\n\n<!-- an unrelated author note -->\n\n<!-- @beacon[')
+
+
+def test_rehydrate_is_note_authoritative_at_heading_not_duplicate_id_elsewhere(tmp_path):
+    """004d1ba edits the first duplicate; the opt-in did not exist.
+    Rehydrate may deliberately restore a supplied id over the attached id,
+    while absolute-label synchronization still returns its identity conflict.
+    """
+    rows = ['<!--', '@beacon[', '  id=shared,', '  slice_labels=first,', '  kind=ast,',
+            '  comment=first comment,', ']', '-->', '# Alpha', '',
+            '<!--', '@beacon[', '  id=local,', '  slice_labels=old,', '  kind=ast,',
+            '  show_span=true,', '  comment=disk text,', '  role=custom,',
+            '  start_snippet=begin,', '  owner=dan,', ']', '-->', '# Beta']
+    path = tmp_path / 'rehydrate.md'
+    before = ('\r\n'.join(rows) + '\r\n').encode()
+    path.write_bytes(before)
+    stamp = path.stat().st_mtime_ns
+    note = 'MD_PATH:\n# Beta\n---\nBEACON (MD AST)\nid: shared\nkind: ast\nshow_span: false\ncomment: restored,\nrole: stale\n\nSPAN TEXT\ncomment: phantom\n'
+    refused = nmc.update_beacon_from_node_markdown(str(path), 'Beta #new', note)
+    assert refused['error_kind'] == 'beacon_identity_conflict' and refused['candidates'], refused
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Beta #new', note, intent='rehydrate')
+    assert result['operation'] == 'updated_beacon' and result['beacon_id'] == 'shared', result
+    assert result['removed_labels'] == ['old'] and not result['adoption_additive']
+    expected = before.replace(b'id=local,', b'id=shared,').replace(b'slice_labels=old,', b'slice_labels=new,').replace(
+        b'show_span=true,', b'show_span=false,').replace(b'comment=disk text,', b'comment="restored,",')
+    assert path.read_bytes() == expected and b'role=stale' not in path.read_bytes()
+    current_stamp = path.stat().st_mtime_ns
+    again = nmc.update_beacon_from_node_markdown(str(path), 'Beta #new', note, intent='rehydrate')
+    assert again['operation'] == 'noop' and again['noop_reason'] == 'already_satisfied', again
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (expected, current_stamp)
+
+
+def test_rehydrate_pure_planner_creates_from_scoped_header_and_updates_kind_by_splice(tmp_path):
+    path = tmp_path / 'pure.md'
+    pristine = b'# Heading\n'
+    path.write_bytes(pristine)
+    note = 'MD_PATH:\n# Heading\n---\nBEACON (MD AST)\nid: note@heading\nkind: ast\nshow_span: false\ncomment: &amp;lt; once\n'
+    snapshot = nmc.read_source_snapshot(path)
+    selected = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, 'markdown'),
+        {'language': 'markdown', 'md_path': ['# Heading'], 'note_beacon_id': 'note@heading', 'operation': 'rehydrate'})
+    result = nmc.plan_beacon_node_mutation(snapshot, selected, {'kind': 'rehydrate', 'name': 'Heading #new', 'note': note})
+    publish(result)
+    assert path.read_bytes().endswith(pristine) and b'role=' not in path.read_bytes()
+    fields = nmc._beacon_edit_records(nmc.read_source_snapshot(path), 'markdown')[0]['fields']
+    assert fields['id'] == 'note@heading' and fields['show_span'] == 'false'
+    # The one transport decode leaves &lt;, rather than recursively becoming <.
+    assert bmc.parse_beacon_note_metadata(note)[0]['comment'] == '&lt; once'
+    assert not fields.get('comment') and result['field_errors'][0]['error_kind'] == 'invalid_comment'
+    before = path.read_bytes()
+    # Missing kind on disk is implicit AST at this adjacent heading. The
+    # explicit note kind is requested metadata, not a default on ordinary edits.
+    path.write_bytes(before.replace(b'  kind=ast,\n', b''))
+    current = path.read_bytes()
+    result = nmc.update_beacon_from_node_markdown(str(path), 'Heading #new', note, intent='rehydrate')
+    assert result['operation'] == 'updated_beacon', result
+    assert path.read_bytes().replace(b'  kind=ast,\n', b'') == current
+
+
+def test_original_vue_p5_legacy_bracket_comment_and_stale_beta_never_rebuild(tmp_path):
+    path = tmp_path / 'p5.vue'
+    before = raw(VUE)
+    path.write_bytes(before)
+    alpha_note = 'AST_QUALNAME: vue:script0:alpha\nBEACON (JS/TS AST)\nid: s0@a\n'
+    alpha = nmc.update_beacon_from_node_vue(str(path), 'alpha #a0 #new', alpha_note)
+    assert alpha['operation'] == 'updated_beacon', alpha
+    expected = before.replace(b'slice_labels=a0,', b'slice_labels=a0,new,')
+    assert path.read_bytes() == expected
+    beta_note = 'AST_QUALNAME: vue:script1:beta\n'
+    beta = nmc.update_beacon_from_node_vue(str(path), 'beta #new', beta_note)
+    assert beta['operation'] == 'updated_beacon' and beta['beacon_id'] == 's1@b', beta
+    assert beta['adoption_additive']
+    expected = expected.replace(b'slice_labels=b1,', b'slice_labels=b1,new,')
+    assert path.read_bytes() == expected
+    stamp = path.stat().st_mtime_ns
+    for _ in range(3):
+        assert nmc.update_beacon_from_node_vue(str(path), 'alpha #a0 #new', alpha_note)['operation'] == 'noop'
+        assert nmc.update_beacon_from_node_vue(str(path), 'beta #new', beta_note)['operation'] == 'noop'
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (expected, stamp)

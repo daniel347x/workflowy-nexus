@@ -27,3 +27,9 @@ P4_SPANS = [
     '#   slice_labels=lab-t,', '#   kind=span,', '#   comment=Span two.,', '# ]',
     'OTHER = 2', '# @beacon-close[', '#   id=p@s2,', '# ]',
 ]
+P4_MD = [
+    '# Title', '', '<!--', '@beacon[', '  id=m@sec,', '  slice_labels=lab-a,',
+    '  kind=ast,', '  comment=First.,', ']', '-->', '## Section A', '', 'Text A.', '',
+    '<!--', '@beacon[', '  id=m@sec,', '  slice_labels=lab-b,', '  kind=ast,',
+    '  comment=Second.,', ']', '-->', '## Section B', '', 'Text B.',
+]

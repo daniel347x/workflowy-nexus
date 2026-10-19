@@ -9287,7 +9287,7 @@ def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
 #   id=beacon-writeback@select_beacon_block_for_node,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=Pure anchor-first physical selector over the shared attachment index; independently attached ids or current source-backed twin witnesses disambiguate duplicates while stale identities return candidates and incomplete claimed records never become absence.,
+#   comment=Pure anchor-first physical selector over the shared attachment index; current AST witnesses or Markdown path+occurrence identify twins; rehydrate restores only the chosen heading even when its supplied id exists elsewhere; ordinary stale identities conflict and incomplete claimed records never become absence.,
 # ]
 def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, target: dict) -> dict:
     """Return selected/adopt/create/satisfied_noop/conflict/candidates.
@@ -9296,6 +9296,9 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     occurrence, note_beacon_id, operation and optional twin_witness. This pure
     decision retains the original scanner record even when it has no writable
     extent. Consumers must not turn that record into a create authorization.
+    Markdown's caller-supplied occurrence resolves against every current disk
+    heading, using the same path matcher as the plan path. ``rehydrate`` is
+    heading-authoritative: a supplied id elsewhere never redirects that write.
     """
     language = structures["language"]
     index = beacon_attachment_index(snapshot, structures.get("outline", []), structures)
@@ -9311,8 +9314,9 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     if qualname:
         anchors = [a for a in anchors if a.get("ast_qualname") == qualname]
     elif md_path:
-        # Use the existing Markdown path matcher only to enumerate parsed
-        # heading members. Occurrence alone is not a stale-cache witness.
+        # Enumerate all current members first: ordinary synchronization keeps
+        # independent id attachment ahead of an old cache ordinal. Rehydrate
+        # instead resolves its generated heading before consulting that id.
         lines = list(snapshot.physical_lines)
         positions = set()
         for ordinal in range(1, len(anchors) + 1):
@@ -9350,8 +9354,15 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
         same_ids = [b for b in index["blocks"] if b["record"]["fields"].get("id") == block["record"]["fields"].get("id")]
         if len(same_ids) > 1:
             answer["diagnostics"].append({"type": "duplicate_id", "candidates": [_beacon_candidate(b) for b in same_ids]})
+        if adopted:
+            answer['diagnostics'].append({'type': 'beacon_id_adopted', 'note_beacon_id': bid or None,
+                                          'disk_beacon_id': block['record']['fields'].get('id'),
+                                          'candidate': _beacon_candidate(block)})
         return finish("adopt" if adopted else "selected", block, anchor)
 
+    if target.get('operation') == 'rehydrate' and not (language == 'markdown' and md_path):
+        return finish('candidates', error_kind='no_beacon_anchor_for_node',
+                      error='Rehydration needs the generated heading MD_PATH and occurrence, never an id-only target.')
     if not carried:
         if len(ids) == 1:
             return choose(ids[0])
@@ -9368,9 +9379,13 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     anchor = anchors[0] if len(anchors) == 1 else None
     if anchor is None:
         attached_ids = [b for b in ids if b.get("anchor") in anchors]
-        if len(attached_ids) == 1:
+        if len(attached_ids) == 1 and target.get('operation') != 'rehydrate':
             anchor = attached_ids[0]["anchor"]
-        else:
+        elif language == 'markdown' and isinstance(target.get('occurrence'), int):
+            position = _find_markdown_heading_insert_idx(list(snapshot.physical_lines), md_path,
+                                                        occurrence=target['occurrence'])
+            anchor = next((a for a in anchors if position is not None and a['line'] == position + 1), None)
+        if anchor is None:
             witness = target.get("twin_witness") or {}
             ordinal = witness.get("ordinal")
             current = [_beacon_header_identity(a["node"].get("name") or "") for a in anchors]
@@ -9400,6 +9415,25 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
         return choose(physical[0], anchor)
     if len(physical) > 1:
         return finish("candidates", anchor=anchor, error_kind="ambiguous_beacon_id", error="Several equal-id blocks attach to this same anchor.")
+    if target.get('operation') == 'rehydrate':
+        # U08 supplies this generated heading's own metadata. Equal ids at
+        # other headings are findings, not identity conflicts or keeper choices.
+        if ids:
+            answer['diagnostics'].append({'type': 'duplicate_id', 'candidates': [_beacon_candidate(b) for b in ids]})
+        if len(attached) > 1:
+            return finish('candidates', anchor=anchor, error_kind='ambiguous_beacon_anchor',
+                          error='Several blocks attach to the generated heading; choose its metadata member.')
+        if attached:
+            return choose(attached[0], anchor, adopted=True)
+        # A malformed id-claim immediately at this heading is not absence.
+        # Use the index's current gap evidence, never borrow a damaged record
+        # belonging to another heading merely because its id is equal.
+        claimed = [b for b in ids if not b['record']['complete'] and
+                   b.get('next_code_line') == anchor['line']]
+        if claimed:
+            return finish('candidates', anchor=anchor, error_kind='beacon_extent_unreadable',
+                          error='Incomplete claimed metadata at the generated heading needs its extent resolved; candidates retain its owned ranges.')
+        return finish('create', anchor=anchor)
     # Incomplete id evidence must survive even if damage prevents attachment.
     damaged = [b for b in ids if not b["record"]["complete"]
                and (b.get("anchor") is None or b.get("anchor") is anchor)]
@@ -9436,16 +9470,20 @@ def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=
 #   id=beacon-writeback@plan_beacon_node_mutation,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=One pure delta/absolute planner resolves scoped comments and label removals/adoption then requests field-local splices or selected-block deletion; preserves unrequested metadata and returns U02 plans plus field evidence without IO or reselection.,
+#   comment=One pure delta/absolute/rehydrate planner resolves scoped fields and label removals/adoption; heading rehydration restores supplied id kind show_span and comment while ordinary updates preserve them; emits bounded field splices or selected-owned deletion and U02 plans without IO or reselection.,
 # ]
 def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent: dict) -> dict:
-    """Plan exact-token deltas or legacy absolute/adoption fields without IO.
+    """Plan exact-token deltas, absolute/adoption or rehydrate fields without IO.
 
     API comment resolution may be supplied by the caller; absolute intent
     derives it from scoped note records here. A create can be classified
     before its commit-time id is supplied; materialization with ``create_id``
     returns the same U02 plan shape as updates/deletes. ``intended_labels`` and
     ``planned_operation`` consume an already classified executable operand.
+    A rehydrate selection names the generated Markdown heading first. Its
+    scoped header supplies id/kind/show_span/comment; labels come from name
+    tags, and no role is minted. Ordinary updates preserve id/kind/show_span;
+    explicit scoped note comments retain their established authority.
     """
     target = selection["target"]
     language = target["language"]
@@ -9467,7 +9505,8 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
         language == "vue" and str(target.get("ast_qualname") or "").startswith("vue:script"))
     if block and language == "vue" and intent["kind"] != "absolute_labels" and (record.get("section") or {}).get("type") != "script_element":
         return fail("operation_not_supported_for_target", "Vue tags delta supports script targets only; template/style legacy capability is unchanged.")
-    absolute = intent["kind"] == "absolute_labels"
+    rehydrate = intent['kind'] == 'rehydrate'
+    absolute = intent["kind"] in {'absolute_labels', 'rehydrate'}
     tags = intent.get("tags")
     if tags is None:
         tags = split_name_and_tags(intent.get("name") or "")[1] if absolute else ()
@@ -9485,7 +9524,7 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
     if "intended_labels" in intent:
         labels = list(intent["intended_labels"])
     elif absolute:
-        labels = (requested if note_records or not requested else
+        labels = (requested if rehydrate or note_records or not requested else
                   disk_labels + [t for t in requested if t not in disk_labels])
     elif intent["kind"] == "delta_ensure":
         labels = disk_labels + [t for t in requested if t not in disk_labels]
@@ -9493,12 +9532,29 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
         labels = [t for t in disk_labels if t not in set(requested)]
     if label_ambiguous:
         labels = disk_labels
+    # A rehydrate header is selected by the supplied note identity, not the
+    # old disk id it is explicitly restoring. Retain located occurrences so
+    # ambiguity withholds only the requested field, never independent labels.
+    header_id = target.get('note_beacon_id') if rehydrate else beacon.get('id')
+    headers = [r for r in note_records if r.get('id') == header_id] if header_id else []
+    headers = headers or note_records
+    note_fields = {}
+    if language == 'markdown' and (rehydrate or selection['status'] == 'create'):
+        for key in ('id', 'kind', 'show_span'):
+            occurrences = [v for r in headers for v in r['occurrences'] if v['key'] == key]
+            if len(occurrences) > 1:
+                field_errors.append({'field': key, 'error_kind': 'ambiguous_beacon_field', 'candidates': occurrences})
+            elif occurrences:
+                value = occurrences[0]['value']
+                if (key == 'kind' and value.lower() not in {'ast', 'span'} or
+                        key == 'show_span' and value.lower() not in {'true', 'false'}):
+                    field_errors.append({'field': key, 'error_kind': 'invalid_beacon_field', 'candidates': occurrences})
+                else:
+                    note_fields[key] = value.lower() if key in {'kind', 'show_span'} else value
     resolution = intent.get("comment_resolution")
     if "resolved_comment" in intent:
         comment = intent["resolved_comment"]
     else:
-        headers = [r for r in note_records if r.get("id") == beacon.get("id")] if block else note_records
-        headers = headers or note_records
         note_comments = [v for r in headers for v in r["occurrences"] if v["key"] == "comment"]
         if len(note_comments) > 1:
             field_errors.append({"field": "comment", "error_kind": "ambiguous_beacon_field",
@@ -9516,8 +9572,8 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
         result.update(comment_outcome=resolution["outcome"], comment_conflict=resolution.get("conflict"),
                       comment_warning=resolution.get("warning"))
     result.update(removed_labels=[t for t in disk_labels if t not in labels] if absolute else [],
-                  adoption_additive=bool(absolute and not note_records and block), field_errors=field_errors)
-    updates = {}
+                  adoption_additive=bool(absolute and not rehydrate and not note_records and block), field_errors=field_errors)
+    updates = dict(note_fields) if rehydrate else {}
     if not label_ambiguous:
         updates["slice_labels"] = ",".join(labels)
     explicit_comment = getattr(intent.get("comment_intent"), "mode", "preserve") != "preserve"
@@ -9591,19 +9647,24 @@ def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent:
                        "fields": expected_fields})
         slots.extend(e.start_byte for e in field_edits if e.start_byte == e.end_byte)
     else:
-        bid = intent.get("create_id")
+        if any(e['field'] == 'id' for e in field_errors):
+            return fail('ambiguous_beacon_field', 'The create header has no unambiguous supplied id; inspect its field candidates.')
+        bid = intent.get("create_id") or note_fields.get('id')
         if not bid:
             return result  # commit-time minting remains at the existing seam
         anchor = selection["anchor"]
         a = anchor["line"] - 1
         rows = _build_beacon_block_for_language(language, bid=bid, role=None,
-                    slice_labels=",".join(labels), kind="ast", show_span=None,
+                    slice_labels=",".join(labels), kind=note_fields.get('kind', 'ast'),
+                    show_span=(note_fields['show_span'] == 'true') if 'show_span' in note_fields else None,
                     comment_text=comment, section=section)
         rows = _indent_beacon_block(rows, lines, a)
         edits.append(source_line_edit(snapshot, a, a, rows, "insertion"))
         slots.append(snapshot.byte_offsets[a])
         states.append({"owner": "insertion", "operation": "present", "complete": True,
-                       "fields": {"id": bid, "slice_labels": ",".join(labels), "comment": comment}})
+                       "fields": {**note_fields, "id": bid, "slice_labels": ",".join(labels), "comment": comment}})
+    if operation == 'update' and 'id' in updates and not any(e['field'] == 'id' for e in field_errors):
+        bid = updates['id']
     result.update(beacon_id=bid, edit_plan=BeaconEditPlan(snapshot, language, tuple(edits), tuple(witnesses),
                                                       tuple(states), insertion_slots=tuple(slots)))
     return result
@@ -10064,26 +10125,27 @@ def _execute_beacon_write_plan(
 #   id=beacon-writeback@_update_beacon_from_node_absolute,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=One shared writeback recipe for the five legacy language writers: one snapshot plus selection structures, one physical selection from the note id and AST qualname, one absolute name/note field plan (a create re-plans with the conventional auto-beacon id) and one commit; it projects the planner's evidence and owns no field policy.,
+#   comment=One shared recipe for all seven legacy writers: one snapshot and selection over AST or Markdown path+occurrence and Vue section records, one absolute/rehydrate field plan (creates materialize a note-carried Markdown id or the language convention) and one U02 commit; projects evidence with no private field policy.,
 # ]
 def _update_beacon_from_node_absolute(
     language: str,
     file_path: str,
     name: str,
     note: str,
+    *,
+    occurrence: Optional[int] = None,
+    intent: str = 'absolute_labels',
 ) -> Dict[str, Any]:
     """Run the shared snapshot -> selection -> plan -> commit writeback.
 
-    The five language adapters delegate here after their both-or-neither plan
+    All seven language adapters delegate here after their both-or-neither plan
     branch. Sequence:
       1. one ``read_source_snapshot`` plus ``_beacon_selection_structures``;
       2. ``select_beacon_block_for_node`` for the note's beacon id and AST
-         qualname (a tags-less name is a delta-remove target, tags are an
-         absolute-labels target);
-      3. ``plan_beacon_node_mutation`` with the note as the absolute field
-         intent; a planned create mints the conventional
-         ``auto-beacon@<ast_qualname>-<hash>`` id and re-plans on the SAME
-         snapshot and selection;
+         qualname or Markdown path+occurrence, using Vue's section records;
+      3. ``plan_beacon_node_mutation`` with absolute or opt-in rehydrate intent;
+         creates retain Markdown's supplied note id, otherwise mint the current
+         language convention and re-plan on the SAME snapshot and selection;
       4. project the plan's evidence (never its edit plan or selection
          objects), then ``commit_beacon_edit_plan`` the non-noop plan.
 
@@ -10091,11 +10153,15 @@ def _update_beacon_from_node_absolute(
     and is never minted from the name, and a note comment applies only when
     the scoped BEACON header explicitly states it. Errors are reported locally
     (``disk_read_failed`` / ``disk_write_failed`` / planner ``error_kind``)
-    with ``operation`` left at ``noop``.
+    with ``operation`` left at ``noop``. Vue script create/update successes
+    retain the legacy ``language=js_ts`` result spelling; their witness still
+    carries the actual Vue section.
     """
     base_name, tags = split_name_and_tags(name)
     note_beacon_id = _extract_beacon_id_from_note(note)
     ast_qualname = _extract_ast_qualname_from_note(note)
+    md_path = _extract_md_path_from_note(note) if language == 'markdown' else None
+    intent_kind = intent
 
     result: Dict[str, Any] = {
         "language": language,
@@ -10106,6 +10172,8 @@ def _update_beacon_from_node_absolute(
         "ast_qualname": ast_qualname,
         "operation": "noop",
     }
+    if language == 'markdown':
+        result.update(md_path=md_path, occurrence=occurrence)
 
     try:
         snapshot = read_source_snapshot(file_path)
@@ -10117,14 +10185,20 @@ def _update_beacon_from_node_absolute(
     target = {
         "language": language,
         "ast_qualname": ast_qualname,
+        'md_path': md_path,
+        'occurrence': occurrence,
         "note_beacon_id": note_beacon_id,
-        "operation": "absolute_labels" if tags else "delta_remove",
+        "operation": 'rehydrate' if intent_kind == 'rehydrate' else "absolute_labels" if tags else "delta_remove",
     }
-    intent = {"kind": "absolute_labels", "name": name, "note": note}
+    intent = {"kind": intent_kind, "name": name, "note": note}
     selection = select_beacon_block_for_node(snapshot, structures, target)
     mutation = plan_beacon_node_mutation(snapshot, selection, intent)
     if mutation.get("success") and mutation.get("planned_operation") == "create":
-        create_id = f"auto-beacon@{ast_qualname}-{_generate_auto_beacon_hash()}"
+        create_id = note_beacon_id if language == 'markdown' else None
+        if not create_id:
+            suffix = _generate_auto_beacon_hash()
+            create_id = (f'auto-beacon@{suffix}{_generate_auto_beacon_hash()}' if language == 'markdown'
+                         else f'auto-beacon@{ast_qualname}-{suffix}')
         mutation = plan_beacon_node_mutation(snapshot, selection, {**intent, "create_id": create_id})
 
     selected_block = selection.get("block")
@@ -10148,7 +10222,7 @@ def _update_beacon_from_node_absolute(
             result[key] = mutation[key]
 
     if not mutation.get("success"):
-        if not ast_qualname and (not note_beacon_id
+        if not (ast_qualname or md_path) and (not note_beacon_id
                                  or mutation.get("error_kind") == "beacon_identity_conflict"):
             result["noop_reason"] = "missing_beacon_id"
         else:
@@ -10156,7 +10230,7 @@ def _update_beacon_from_node_absolute(
         return result
 
     if mutation.get("planned_operation") == "noop":
-        if intent["kind"] == "absolute_labels" and result.get("noop_reason") == "labels_already_absent":
+        if intent["kind"] in {'absolute_labels', 'rehydrate'} and result.get("noop_reason") == "labels_already_absent":
             result["noop_reason"] = "already_satisfied"
         return result
 
@@ -10171,7 +10245,10 @@ def _update_beacon_from_node_absolute(
         return result
     result["success"] = True
     result["operation"] = {"create": "created_beacon", "update": "updated_beacon",
-                           "delete": "deleted_beacon"}[mutation["planned_operation"]]
+                            "delete": "deleted_beacon"}[mutation["planned_operation"]]
+    if (language == 'vue' and mutation['planned_operation'] in {'create', 'update'} and
+            (mutation.get('physical_witness') or {}).get('section', {}).get('type') == 'script_element'):
+        result['language'] = 'js_ts'
     return result
 
 
@@ -10289,52 +10366,11 @@ def update_beacon_from_node_js_ts(
 
 
 # @beacon[
-#   id=auto-beacon@_find_vue_beacon_block_by_exact_id-vue1,
-#   role=_find_vue_beacon_block_by_exact_id(lines, bid),
-#   slice_labels=beacon-writeback,
-#   kind=ast,
-#   comment=Locate a @beacon[ block in a .vue file whose PARSED id EQUALS bid (never a prefix/substring test -- the id=foo vs id=foo2 collision fix, SPEC v5 §6). Skips @beacon-close[ blocks. Returns (start_idx, end_idx) or None.,
-# ]
-def _find_vue_beacon_block_by_exact_id(lines: list[str], bid: str) -> Optional[tuple[int, int]]:
-    """Return the 0-based ``(start_idx, end_idx)`` extent of the ``@beacon[``
-    block whose PARSED id equals ``bid``, or ``None``. EXACT-id matching
-    (never substring/prefix)."""
-    wanted = (bid or "").strip()
-    if not wanted:
-        return None
-    i = 0
-    while i < len(lines):
-        if "@beacon-close[" in lines[i]:
-            i += 1
-            continue
-        if "@beacon[" not in lines[i]:
-            i += 1
-            continue
-        j = i
-        end_idx = None
-        block_lines = [lines[i]]
-        while j + 1 < len(lines) and end_idx is None:
-            j += 1
-            block_lines.append(lines[j])
-            if "]" in lines[j]:
-                end_idx = j
-        if end_idx is None:
-            i += 1
-            continue
-        m = re.search(r"id\s*=\s*([^,\]\s]+)", "\n".join(block_lines))
-        found = m.group(1).strip().strip('"').strip("'") if m else None
-        if found == wanted:
-            return (i, end_idx)
-        i = end_idx + 1
-    return None
-
-
-# @beacon[
 #   id=auto-beacon@update_beacon_from_node_vue,
 #   role=ƒ update_beacon_from_node_vue(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Keeps legacy Vue window selection and section capabilities; one snapshot feeds section parsing and outlines and every final write delegates owned byte edits to the shared publisher.,
+#   comment=Vue writer as a thin public adapter: the both-or-neither plan branch still executes, everything else delegates one snapshot, the section-aware selection, absolute name/note intent and the commit to _update_beacon_from_node_absolute; template/style absolute update/delete stay, creates are script AST only, and role is disk-owned, never minted from the name.,
 # ]
 def update_beacon_from_node_vue(
     file_path: str,
@@ -10346,16 +10382,19 @@ def update_beacon_from_node_vue(
 ) -> Dict[str, Any]:
     """Update/create/delete Vue (.vue) @beacon[...] blocks for a single node.
 
-    MVP behavior:
-    - Script blocks: supports AST + SPAN beacons (JS/TS syntax inside <script>).\
-      AST anchoring uses AST_QUALNAME with a vue:script{N}: prefix.
-    - Template blocks: SPAN beacons only (HTML comment syntax).
-    - Style blocks: SPAN beacons only (/* ... */ syntax).
+    A thin public adapter. The both-or-neither ``write_intent`` + ``write_plan``
+    branch still executes through ``_execute_beacon_write_plan``; otherwise it
+    delegates one snapshot, the shared section-aware selection, the absolute
+    name/note field intent and the commit to
+    ``_update_beacon_from_node_absolute``.
 
-    This helper performs on-disk edits ONLY, from one snapshot through the
-    shared byte-edit proof/publisher; existing section selection is unchanged.
+    Delegated policy: script blocks attach through the section records with the
+    ``vue:script{N}:`` AST_QUALNAME; template (``<!-- -->``) and style
+    (``/* */``) spans keep their legacy absolute update and delete, while
+    creates are script AST only; existing beacon metadata fields are preserved
+    and role is disk-owned, never minted from the node name.
 
-    See update_beacon_from_node_python for the source-of-truth policy.
+    On-disk edits ONLY: it does not touch Workflowy or patch its cache.
     """
     _assert_write_intent_plan_pair(write_intent, write_plan)
     if write_plan is not None:
@@ -10368,522 +10407,7 @@ def update_beacon_from_node_vue(
             write_plan=write_plan,
         )
 
-    base_name, tags = split_name_and_tags(name)
-    beacon_id = _extract_beacon_id_from_note(note)
-    ast_qualname = _extract_ast_qualname_from_note(note)
-
-    # Role-from-name: strip Workflowy trident decoration from base_name.
-    role_from_name = base_name
-    if role_from_name:
-        while role_from_name.endswith("\U0001F531"):
-            role_from_name = role_from_name[:-1].rstrip()
-        role_from_name = role_from_name.strip()
-        # Also strip any LEADING decoration symbols (trident / AST-type
-        # emoji) an agent may have pasted into the node name, so the
-        # on-disk role: never carries decoration that would compound on
-        # the next deterministic F12 refresh.
-        role_from_name = strip_leading_decoration_symbols(role_from_name)
-
-    result: Dict[str, Any] = {
-        "language": "vue",
-        "file_path": file_path,
-        "base_name": base_name,
-        "tags": tags,
-        "beacon_id": beacon_id,
-        "ast_qualname": ast_qualname,
-        "operation": "noop",
-    }
-
-    if not _HAVE_TREE_SITTER:
-        result["error"] = "tree_sitter_not_available"
-        return result
-
-    try:
-        snapshot = read_source_snapshot(file_path)
-        source_text = snapshot.normalized_text
-        lines = list(snapshot.physical_lines)
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"failed_to_read_file: {e}"
-        return result
-
-    # Extract blocks with basic range metadata.
-    source_bytes = source_text.encode("utf-8")
-    try:
-        parser = Parser(); parser.language = get_language("vue")  # type: ignore[operator]
-        tree = parser.parse(source_bytes)
-        root = tree.root_node
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"failed_to_parse_vue: {e}"
-        return result
-
-    blocks: list[dict[str, Any]] = []
-    for ch in root.children:
-        if ch.type not in {"template_element", "script_element", "style_element"}:
-            continue
-        start_tag = None
-        raw_text = None
-        end_tag = None
-        for c2 in ch.children:
-            if c2.type == "start_tag":
-                start_tag = c2
-            elif c2.type == "raw_text":
-                raw_text = c2
-            elif c2.type == "end_tag":
-                end_tag = c2
-        if start_tag is None:
-            continue
-
-        start_tag_text = source_bytes[start_tag.start_byte:start_tag.end_byte].decode("utf-8", errors="ignore")
-        start_tag_compact = _vue_compact_start_tag_text(start_tag_text)
-
-        if raw_text is not None:
-            content_row0 = int(raw_text.start_point[0])
-            content_text = source_bytes[raw_text.start_byte:raw_text.end_byte].decode("utf-8", errors="ignore")
-            block_row1 = int(end_tag.end_point[0]) if end_tag is not None else int(raw_text.end_point[0])
-        else:
-            if end_tag is None:
-                continue
-            content_row0 = int(start_tag.end_point[0])
-            content_text = source_bytes[start_tag.end_byte:end_tag.start_byte].decode("utf-8", errors="ignore")
-            block_row1 = int(end_tag.end_point[0])
-
-        blocks.append({
-            "type": ch.type,
-            "start_tag": start_tag_compact,
-            "content_row0": content_row0,
-            "raw_text": content_text,
-            "block_row0": int(start_tag.start_point[0]),
-            "block_row1": block_row1,
-        })
-
-    # Determine which block we're targeting.
-    # Prefer explicit AST_QUALNAME prefix for scripts.
-    target_script_ix: int | None = None
-    if isinstance(ast_qualname, str) and ast_qualname.startswith("vue:script"):
-        try:
-            rest = ast_qualname[len("vue:script") :]
-            ix_str = rest.split(":", 1)[0]
-            target_script_ix = int(ix_str)
-        except Exception:
-            target_script_ix = None
-
-    # If we have a note beacon id but no AST_QUALNAME, we don't know which section;
-    # we fall back to searching the whole file for the id.
-
-    def _write_lines(changes: list[tuple[int, int, list[str]]], *, fields: dict | None = None) -> bool:
-        """Delegate selected Vue rows to the shared section-aware byte commit."""
-        try:
-            return _commit_beacon_row_changes(snapshot, "vue", changes, result, fields=fields)
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"failed_to_write_file: {e}"
-            return False
-
-    # ------------------------------
-    # Helper: update an existing beacon block by id within a window.
-    # ------------------------------
-    def _update_block_in_window(
-        *,
-        window_lo: int,
-        window_hi: int,
-        comment_style: str,
-        bid: str,
-        role: str,
-        slice_labels: str,
-        kind: str,
-        show_span: Optional[bool],
-        comment_text: Optional[str],
-    ) -> bool:
-        """Select the first matching window block as before; publish owned bytes."""
-
-        # Find start line containing '@beacon['
-        start_idx: int | None = None
-        end_idx: int | None = None
-        for i in range(max(1, window_lo), min(len(lines), window_hi) + 1):
-            if "@beacon[" not in lines[i - 1]:
-                continue
-            # scan forward to the ']' terminator line
-            j = i
-            while j <= min(len(lines), window_hi):
-                if "]" in lines[j - 1]:
-                    break
-                j += 1
-            if j > min(len(lines), window_hi):
-                continue
-
-            block_text = "\n".join(lines[i - 1 : j])
-            # EXACT parsed-id equality (SPEC v5 §6): a substring test like
-            # f"id={bid}" matches id=foo2 when bid=foo (prefix collision).
-            _m = re.search(r"id\s*=\s*([^,\]\s]+)", block_text)
-            _found_id = _m.group(1).strip().strip('"').strip("'") if _m else None
-            if _found_id != (bid or "").strip():
-                continue
-            start_idx = i - 1
-            end_idx = j - 1
-            break
-
-        if start_idx is None or end_idx is None:
-            return False
-
-        if comment_style == "js_line":
-            new_block = [
-                "// @beacon[",
-                f"//   id={bid},",
-            ]
-            if role:
-                new_block.append(f"//   role={role},")
-            if slice_labels:
-                new_block.append(f"//   slice_labels={slice_labels},")
-            if kind:
-                new_block.append(f"//   kind={kind},")
-            if show_span is not None:
-                new_block.append(f"//   show_span={'true' if show_span else 'false'},")
-            if comment_text:
-                new_block.append(f"//   comment={comment_text},")
-            new_block.append("// ]")
-        elif comment_style == "html":
-            new_block = [
-                "<!--",
-                "@beacon[",
-                f"  id={bid},",
-            ]
-            if role:
-                new_block.append(f"  role={role},")
-            if slice_labels:
-                new_block.append(f"  slice_labels={slice_labels},")
-            if kind:
-                new_block.append(f"  kind={kind},")
-            if show_span is not None:
-                new_block.append(f"  show_span={'true' if show_span else 'false'},")
-            if comment_text:
-                new_block.append(f"  comment={comment_text},")
-            new_block.append("]")
-            new_block.append("-->")
-        else:  # css_block
-            new_block = [
-                "/* @beacon[",
-                f"   id={bid},",
-            ]
-            if role:
-                new_block.append(f"   role={role},")
-            if slice_labels:
-                new_block.append(f"   slice_labels={slice_labels},")
-            if kind:
-                new_block.append(f"   kind={kind},")
-            if show_span is not None:
-                new_block.append(f"   show_span={'true' if show_span else 'false'},")
-            if comment_text:
-                new_block.append(f"   comment={comment_text},")
-            new_block.append("] */")
-
-        new_block = _indent_beacon_block(new_block, lines, start_idx)
-        return _write_lines([(start_idx, end_idx + 1, new_block)], fields={
-            "id": bid, "slice_labels": slice_labels, "comment": comment_text or None,
-        })
-
-    # ------------------------------
-    # Case 1: Update/create based on explicit beacon_id in note
-    # ------------------------------
-    if beacon_id:
-        # See helper docstring re source-of-truth policy. role: from note is
-        # NOT consulted; only comment / kind metadata still come from the note.
-        comment_val: str | None = None
-        kind_val: str = "ast"
-        for ln in (note or "").splitlines():
-            s = ln.strip()
-            if s.startswith("comment:") or s.startswith("comments:"):
-                comment_val = strip_leading_decoration_symbols(s.split(":", 1)[1].strip())
-            elif s.startswith("kind:"):
-                kv = s.split(":", 1)[1].strip().lower()
-                if kv in {"ast", "span"}:
-                    kind_val = kv
-
-        show_span_note = _extract_show_span_from_note(note)
-
-        extra_label_tokens = [t.lstrip("#") for t in tags]
-        slice_labels_canon = (
-            _canonicalize_slice_labels(",".join(extra_label_tokens), None)
-            if extra_label_tokens
-            else ""
-        )
-
-        # Role comes from the live Workflowy node name (decoration-stripped),
-        # NOT from the cached note's stale BEACON metadata.
-        role_display = role_from_name or (beacon_id.split("@", 1)[0] if "@" in beacon_id else "")
-
-        # Tag-vanish DELETE path (SPEC v5 §6): the Workflowy name has NO
-        # trailing #tags -> delete the block with the EXACT id (plus a
-        # matching @beacon-close[ block), whatever section it lives in.
-        if not tags:
-            _del_span = _find_vue_beacon_block_by_exact_id(lines, beacon_id)
-            if _del_span is None:
-                result.update({"operation": "noop", "error": "beacon_id_not_found_on_disk"})
-                return result
-            ranges = [_del_span]
-            close_extent = _find_beacon_close_block_extent(
-                "vue", lines, beacon_id, search_from_idx=_del_span[1] + 1
-            )
-            if close_extent:
-                ranges.append(close_extent)
-            if not _write_lines([(a, b + 1, []) for a, b in ranges]):
-                return result
-            result.update({
-                "operation": "deleted_beacon",
-                "beacon_id": beacon_id,
-                "role": role_display or "",
-                "slice_labels": "",
-            })
-            return result
-
-        # Try script blocks first (JS line comment). If target_script_ix is known,
-        # restrict to that script block; else try all scripts.
-        script_blocks = [b for b in blocks if b.get("type") == "script_element"]
-        if target_script_ix is not None and 0 <= target_script_ix < len(script_blocks):
-            script_blocks = [script_blocks[target_script_ix]]
-
-        for sb in script_blocks:
-            lo = int(sb.get("block_row0") or 0) + 1
-            hi = int(sb.get("block_row1") or 0) + 1
-            if _update_block_in_window(
-                window_lo=lo,
-                window_hi=hi,
-                comment_style="js_line",
-                bid=beacon_id,
-                role=role_display,
-                slice_labels=slice_labels_canon,
-                kind=kind_val,
-                show_span=show_span_note,
-                comment_text=comment_val,
-            ):
-                # For script blocks, reuse JS/TS cache note semantics.
-                result["language"] = "js_ts"
-                result.update({
-                    "operation": "updated_beacon",
-                    "role": role_display,
-                    "slice_labels": slice_labels_canon,
-                    "comment": comment_val,
-                })
-                return result
-            if result.get("error"):
-                return result
-
-        # Template blocks (HTML comments)
-        for tb in [b for b in blocks if b.get("type") == "template_element"]:
-            lo = int(tb.get("block_row0") or 0) + 1
-            hi = int(tb.get("block_row1") or 0) + 1
-            if _update_block_in_window(
-                window_lo=lo,
-                window_hi=hi,
-                comment_style="html",
-                bid=beacon_id,
-                role=role_display,
-                slice_labels=slice_labels_canon,
-                kind="span",
-                show_span=show_span_note,
-                comment_text=comment_val,
-            ):
-                result.update({
-                    "operation": "updated_beacon",
-                    "role": role_display,
-                    "slice_labels": slice_labels_canon,
-                    "comment": comment_val,
-                })
-                return result
-            if result.get("error"):
-                return result
-
-        # Style blocks (CSS block comments)
-        for sb in [b for b in blocks if b.get("type") == "style_element"]:
-            lo = int(sb.get("block_row0") or 0) + 1
-            hi = int(sb.get("block_row1") or 0) + 1
-            if _update_block_in_window(
-                window_lo=lo,
-                window_hi=hi,
-                comment_style="css_block",
-                bid=beacon_id,
-                role=role_display,
-                slice_labels=slice_labels_canon,
-                kind="span",
-                show_span=show_span_note,
-                comment_text=comment_val,
-            ):
-                result.update({
-                    "operation": "updated_beacon",
-                    "role": role_display,
-                    "slice_labels": slice_labels_canon,
-                    "comment": comment_val,
-                })
-                return result
-            if result.get("error"):
-                return result
-
-        # If not found, fall back to "create" for scripts when AST_QUALNAME is present.
-        if ast_qualname and target_script_ix is not None and target_script_ix < len([b for b in blocks if b.get("type") == "script_element"]):
-            # handled by create-from-ast path below
-            pass
-        else:
-            result.update({"operation": "noop", "error": "beacon_id_not_found_on_disk"})
-            return result
-
-    # ------------------------------
-    # Case 2: Create from AST_QUALNAME + tags (script AST only)
-    # ------------------------------
-    if ast_qualname and tags:
-        if target_script_ix is None:
-            # best-effort: default to first script
-            target_script_ix = 0
-
-        script_blocks_all = [b for b in blocks if b.get("type") == "script_element"]
-        if not script_blocks_all or target_script_ix < 0 or target_script_ix >= len(script_blocks_all):
-            result["error"] = "no_script_block_found"
-            return result
-
-        sb = script_blocks_all[target_script_ix]
-        start_tag_compact = str(sb.get("start_tag") or "").strip().lower()
-        lang = "javascript"
-        if "lang=\"ts\"" in start_tag_compact or "lang='ts'" in start_tag_compact or "lang=ts" in start_tag_compact:
-            lang = "typescript"
-        if "lang=\"tsx\"" in start_tag_compact or "lang='tsx'" in start_tag_compact or "lang=tsx" in start_tag_compact:
-            lang = "tsx"
-
-        content_row0 = int(sb.get("content_row0") or 0)
-        raw_text_str = str(sb.get("raw_text") or "")
-
-        # Ensure our vue prefix exists for matching.
-        vue_prefix = f"vue:script{target_script_ix}"
-
-        outline_nodes = _parse_js_ts_outline_from_source(
-            source_text=raw_text_str,
-            file_path=file_path,
-            language_name=lang,
-            line_offset0=content_row0,
-            vue_qual_prefix=vue_prefix,
-        )
-
-        # Find target AST node line
-        target_line: Optional[int] = None
-        for n in _iter_ast_outline_nodes(outline_nodes):
-            if n.get("ast_qualname") == ast_qualname:
-                ln = n.get("orig_lineno_start_unused")
-                if isinstance(ln, int) and ln > 0:
-                    target_line = ln
-                    break
-
-        if not isinstance(target_line, int):
-            result["error"] = "ast_qualname_not_found_in_script"
-            return result
-
-        # Build synthetic id
-        hash_suffix = _generate_auto_beacon_hash()
-        simple_id = f"auto-beacon@{ast_qualname}-{hash_suffix}"
-        role_display = ast_qualname
-
-        extra_label_tokens = [t.lstrip("#") for t in tags]
-        slice_labels_canon = (
-            _canonicalize_slice_labels(",".join(extra_label_tokens), None)
-            if extra_label_tokens
-            else ""
-        )
-
-        _comment_val: str | None = None  # marker deleted (SPEC v5 commit 4)
-
-        insert_idx = target_line - 1
-        new_block = [
-            "// @beacon[",
-            f"//   id={simple_id},",
-        ]
-        if role_display:
-            new_block.append(f"//   role={role_display},")
-        if slice_labels_canon:
-            new_block.append(f"//   slice_labels={slice_labels_canon},")
-        new_block.append("//   kind=ast,")
-        if _comment_val:
-            new_block.append(f"//   comment={_comment_val},")
-        new_block.append("// ]")
-        new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        if not _write_lines([(insert_idx, insert_idx, new_block)], fields={
-            "id": simple_id, "slice_labels": slice_labels_canon, "comment": None,
-        }):
-            return result
-
-        # For script blocks, reuse JS/TS cache note semantics.
-        result["language"] = "js_ts"
-        result.update({
-            "operation": "created_beacon",
-            "beacon_id": simple_id,
-            "role": role_display,
-            "slice_labels": slice_labels_canon,
-            "comment": _comment_val,
-        })
-        return result
-
-    # ------------------------------
-    # Case 3: Delete existing beacon when AST_QUALNAME present but note has no BEACON metadata and no tags.
-    # ------------------------------
-    if ast_qualname and not tags and not beacon_id:
-        # Use the current Cartographer mapping to find the beacon id, then delete it.
-        try:
-            outline = parse_vue_outline(file_path, snapshot=snapshot)
-        except Exception:
-            outline = []
-
-        # Find matching script node
-        found_id: str | None = None
-        def _iter(nodes):
-            for n in nodes or []:
-                if isinstance(n, dict):
-                    yield n
-                    for ch in n.get("children") or []:
-                        yield from _iter([ch])
-
-        for n in _iter(outline):
-            if n.get("ast_qualname") != ast_qualname:
-                continue
-            nn = str(n.get("note") or "")
-            if "BEACON (JS/TS AST)" not in nn:
-                continue
-            for line in nn.splitlines():
-                s = line.strip()
-                if s.startswith("id:"):
-                    found_id = s.split(":", 1)[1].strip()
-                    break
-            if found_id:
-                break
-
-        if not found_id:
-            return result
-
-        # Delete by removing the first matching block containing id=found_id.
-        # Best-effort: scan entire file.
-        for i in range(1, len(lines) + 1):
-            if "@beacon[" not in lines[i - 1]:
-                continue
-            j = i
-            while j <= len(lines):
-                if "]" in lines[j - 1]:
-                    break
-                j += 1
-            if j > len(lines):
-                continue
-            block_text = "\n".join(lines[i - 1 : j])
-            _m = re.search(r"id\s*=\s*([^,\]\s]+)", block_text)
-            _found = _m.group(1).strip().strip('"').strip("'") if _m else None
-            if _found != (found_id or "").strip():
-                continue
-            ranges = [(i - 1, j - 1)]
-            _close = _find_beacon_close_block_extent("vue", lines, found_id, search_from_idx=j)
-            if _close:
-                ranges.append(_close)
-            if not _write_lines([(a, b + 1, []) for a, b in ranges]):
-                return result
-            result.update({
-                "operation": "deleted_beacon",
-                "beacon_id": found_id,
-                "role": ast_qualname,
-                "slice_labels": "",
-            })
-            return result
-
-    return result
+    return _update_beacon_from_node_absolute("vue", file_path, name, note)
 
 
 # @beacon[
@@ -10900,7 +10424,7 @@ def update_beacon_from_node_vue(
 #   role=ƒ update_beacon_from_node_markdown(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-fwd-markdown,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Per-node Markdown update/recreate/delete and tag-driven creation with existing selection and field policy; one raw snapshot feeds outline ranges and hash and only bounded metadata bytes are published; ordinary edits never pre-sanitize the file.,
+#   comment=Markdown writer as a thin public adapter: the both-or-neither plan branch still executes, everything else delegates one snapshot, the shared MD_PATH+occurrence physical selection, the name/note intent (absolute labels by default, rehydrate opt-in) and the commit to _update_beacon_from_node_absolute; creates reuse the note-carried id, and role is disk-owned, never minted from the name.,
 # ]
 def update_beacon_from_node_markdown(
     file_path: str,
@@ -10910,27 +10434,26 @@ def update_beacon_from_node_markdown(
     *,
     write_intent=None,
     write_plan=None,
+    intent: str = "absolute_labels",
 ) -> Dict[str, Any]:
     """Update/create/delete Markdown beacons for a single heading/beacon node.
 
-    Uses MD_PATH to locate the heading and follows the same name-tag-only
-    slice_labels semantics as the Python/JS/TS helpers.
+    A thin public adapter. The both-or-neither ``write_intent`` + ``write_plan``
+    branch still executes through ``_execute_beacon_write_plan``; otherwise it
+    delegates one snapshot, the shared MD_PATH + ``occurrence`` physical
+    selector, the planner and the commit to
+    ``_update_beacon_from_node_absolute``.
 
-    One raw snapshot supplies all file/outline reads and the commit fingerprint.
-    Only selected metadata changes; whole-document C0 cleanup belongs to the
-    separate explicit claimed repair, never to an ordinary label edit.
+    Delegated policy: ``intent`` defaults to ``"absolute_labels"``; the opt-in
+    ``"rehydrate"`` runs note-authoritative, heading-anchored writes. Creates
+    retain the beacon id carried by the note (F12+3 phase 7 depends on it) and
+    mint a fresh id only when the note has none; role is disk-owned and never
+    minted from the node name.
 
-    DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
-    ---------------------------------------------------------
-    ``occurrence`` (1-based, document order) disambiguates when this heading's
-    MD_PATH chain is shared by N>1 sibling headings under the same parent
-    (e.g. two ``## Dump Bay`` under one Curation Capsule). It is threaded into
-    every ``_find_markdown_heading_insert_idx`` call so the create/recreate
-    paths anchor the beacon to the correct duplicate rather than fail-closing.
-    The caller supplies it: F12+2 (``update_beacon_from_node``) computes it
-    from the cache sibling ordinal; F12+3 Phase 7
-    (``reapply_markdown_ast_beacons``) derives it from the live tree walk.
-    When ``None`` (the unique-heading common case) behaviour is unchanged.
+    Both caller shapes are retained: ``occurrence`` (1-based, document order)
+    disambiguates a heading chain shared by N>1 sibling headings and stays a
+    keyword for the protected dispatcher and mdr phase 7. Name and note reach
+    the shared scoped field policy unchanged; no per-writer sanitising happens here.
     """
     _assert_write_intent_plan_pair(write_intent, write_plan)
     if write_plan is not None:
@@ -10944,664 +10467,7 @@ def update_beacon_from_node_markdown(
             occurrence=occurrence,
         )
 
-    name = _strip_disallowed_markdown_control_chars(name)
-    note = _strip_disallowed_markdown_control_chars(note)
-    base_name, tags = split_name_and_tags(name)
-    beacon_id = _extract_beacon_id_from_note(note)
-    md_path = _extract_md_path_from_note(note)
-
-    # Strip Workflowy decoration from base_name to get the canonical role text.
-    # apply_markdown_beacons appends ' 🔱' (trident) to beaconed heading node
-    # names; that decoration must NOT leak into the on-disk beacon's role field.
-    role_from_name = base_name
-    if role_from_name:
-        # Strip trailing '🔱' (with or without leading whitespace).
-        while role_from_name.endswith("🔱"):
-            role_from_name = role_from_name[:-1].rstrip()
-        role_from_name = role_from_name.strip()
-        # Also strip any LEADING decoration symbols (trident / AST-type
-        # emoji) an agent may have pasted into the node name, so the
-        # on-disk role: never carries decoration that would compound on
-        # the next deterministic F12 refresh.
-        role_from_name = strip_leading_decoration_symbols(role_from_name)
-
-    result: Dict[str, Any] = {
-        "language": "markdown",
-        "file_path": file_path,
-        "base_name": base_name,
-        "role_from_name": role_from_name,
-        "tags": tags,
-        "beacon_id": beacon_id,
-        "md_path": md_path,
-        "operation": "noop",
-    }
-
-    try:
-        snapshot = read_source_snapshot(file_path)
-        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "markdown")
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"failed_to_read_file: {e}"
-        return result
-
-    def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
-        bid = (bid or "").strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if not isinstance(cl, int) or cl <= 0:
-                continue
-            # For Markdown, comment_line refers to the line containing '@beacon['.
-            # We treat the block as everything from the first '<!--' before it
-            # through the matching '-->' after it.
-            start_idx = cl - 1
-            # Walk backward to include the opening '<!--' if present.
-            j = cl - 1
-            while j >= 1:
-                raw = lines[j - 1]
-                if "<!--" in raw:
-                    start_idx = j - 1
-                    break
-                if raw.strip():
-                    break
-                j -= 1
-            # Walk forward to include the closing '-->'.
-            j = cl
-            end_idx = cl - 1
-            while j <= len(lines):
-                raw = lines[j - 1]
-                end_idx = j - 1
-                if "-->" in raw:
-                    break
-                j += 1
-            return start_idx, end_idx, cl
-        return None
-
-    def _build_beacon_block(
-        bid: str,
-        role: str,
-        slice_labels: str,
-        kind: str,
-        show_span: Optional[bool],
-        comment_text: Optional[str],
-    ) -> list[str]:
-        role_clean = decode_workflowy_transport_entities_for_markdown_source(role)
-        comment_clean = decode_workflowy_transport_entities_for_markdown_source(comment_text)
-
-        meta_lines = [
-            "<!--",
-            "@beacon[",
-            f"  id={bid},",
-        ]
-        if role_clean:
-            meta_lines.append(f"  role={role_clean},")
-        if slice_labels:
-            meta_lines.append(f"  slice_labels={slice_labels},")
-        if kind:
-            meta_lines.append(f"  kind={kind},")
-        if show_span is not None:
-            meta_lines.append(f"  show_span={'true' if show_span else 'false'},")
-        if comment_clean:
-            meta_lines.append(f"  comment={comment_clean},")
-        meta_lines.append("]")
-        meta_lines.append("-->")
-        return meta_lines
-
-    # Case 1: beacon_id present in note (update existing or create from metadata).
-    if beacon_id:
-        # Preserve stable metadata from the cached BEACON note block when it
-        # exists. The live Workflowy name remains the source of truth for
-        # slice_labels/tags, but role is treated as stable descriptive beacon
-        # metadata: if the user had a custom role in the existing beacon block,
-        # keep it rather than overwriting it with the heading text.
-        role_val: str | None = None
-        comment_val: str | None = None
-        for line in (note or "").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("role:"):
-                role_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
-            elif stripped.startswith("comment:") or stripped.startswith("comments:"):
-                comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
-
-        show_span_note = _extract_show_span_from_note(note)
-
-        role_display = role_val or role_from_name or (beacon_id.split("@", 1)[0] if "@" in beacon_id else "")
-
-        # Slice labels come **only** from Workflowy tags in the node name.
-        extra_label_tokens = [t.lstrip("#") for t in tags]
-        slice_labels_canon = (
-            _canonicalize_slice_labels(",".join(extra_label_tokens), None)
-            if extra_label_tokens
-            else ""
-        )
-
-        block_span = _find_beacon_block_by_id(beacon_id)
-
-        if block_span is not None:
-            start_idx, end_idx, _cl = block_span
-
-            # Tag-vanish DELETE path: if Workflowy name has NO trailing #tags,
-            # delete the on-disk beacon block (regardless of kind=ast or kind=span).
-            # Span beacons with no slice_labels are useless (cannot appear in
-            # any context slice filter), so removing them when tags vanish is
-            # the correct UX -- it lets users delete beacons by simply removing
-            # the tag from the Workflowy node name.
-            if not tags:
-                # §6 ALL writers: a kind=span delete also removes the
-                # matching @beacon-close[ block (no orphaned closers).
-                ranges = [(start_idx, end_idx)]
-                _del_kind = ""
-                for _b in beacons:
-                    if (_b.get("id") or "").strip() == (beacon_id or "").strip():
-                        _del_kind = (_b.get("kind") or "").strip().lower()
-                        break
-                if _del_kind == "span":
-                    _close = _find_beacon_close_block_extent(
-                        result["language"], lines, beacon_id, search_from_idx=end_idx + 1
-                    )
-                    if _close:
-                        ranges.append(_close)
-                try:
-                    if not _commit_beacon_row_changes(snapshot, "markdown", [(a, b + 1, []) for a, b in ranges], result):
-                        return result
-                except Exception as e:  # noqa: BLE001
-                    result["error"] = f"failed_to_write_file: {e}"
-                    return result
-
-                result.update(
-                    {
-                        "operation": "deleted_beacon",
-                        "beacon_id": beacon_id,
-                        "role": role_display or "",
-                        "slice_labels": "",
-                    }
-                )
-                return result
-
-            # Case 1a: UPDATE existing beacon on disk.
-
-            # Preserve existing kind (span vs ast) when updating an on-disk beacon.
-            existing_kind = "ast"
-            existing_show_span: Optional[bool] = None
-            for b in beacons:
-                if (b.get("id") or "").strip() != (beacon_id or "").strip():
-                    continue
-                k_val = (b.get("kind") or "").strip().lower()
-                if k_val in {"ast", "span"}:
-                    existing_kind = k_val
-                if b.get("show_span_explicit"):
-                    existing_show_span = bool(b.get("show_span"))
-                break
-
-            show_span_to_write: Optional[bool] = (
-                show_span_note if show_span_note is not None else existing_show_span
-            )
-
-            new_block = _build_beacon_block(
-                bid=beacon_id,
-                role=role_display or "",
-                slice_labels=slice_labels_canon,
-                kind=existing_kind,
-                show_span=show_span_to_write,
-                comment_text=comment_val,
-            )
-            try:
-                if not _commit_beacon_row_changes(snapshot, "markdown", [(start_idx, end_idx + 1, new_block)], result,
-                        fields={"id": beacon_id, "slice_labels": slice_labels_canon,
-                                "comment": decode_workflowy_transport_entities_for_markdown_source(comment_val) or None}):
-                    return result
-            except Exception as e:  # noqa: BLE001
-                result["error"] = f"failed_to_write_file: {e}"
-                return result
-
-            result.update(
-                {
-                    "operation": "updated_beacon",
-                    "role": role_display,
-                    "slice_labels": slice_labels_canon,
-                    "comment": comment_val,
-                }
-            )
-            return result
-        else:
-            # Case 1b RESURRECTED (Dan, 2026-04-30):
-            # Beacon id present in Workflowy note but no matching block on disk.
-            # This is the EXPECTED state during F12+3 reapply: Phase 1 of
-            # _handle_generate_markdown_file writes a beacon-free file (via
-            # nexus_to_tokens, which strips BEACON (MD AST) blocks) and Phase 2
-            # (reapply_markdown_ast_beacons) calls this helper for every
-            # beacon-bearing Workflowy node so the on-disk HTML-comment
-            # blocks get rehydrated.
-            #
-            # Previously (commit 1ad49a7) this branch was a noop on the
-            # rationale that Markdown heading beacons should only be created
-            # via the tags-only Case 2 path. That broke F12+3 entirely:
-            # Workflowy beacon-bearing nodes always have beacon_id in their
-            # note (since apply_markdown_beacons writes it during F12 ingest),
-            # so Case 1 always fired, found no on-disk match (file was
-            # beacon-free post-Phase-1), and silently no-op'd, causing all
-            # beacons to vanish from the regenerated file.
-            #
-            # Resurrected behavior: CREATE the on-disk HTML-comment block,
-            # preserving the existing beacon_id from the Workflowy note.
-            # Reuses the same fail-closed insertion logic as Case 2 to refuse
-            # to write at top-of-file when MD_PATH cannot be uniquely resolved.
-            if not md_path:
-                # Without MD_PATH we have nowhere to anchor the beacon.
-                # This shouldn't happen for properly ingested Markdown
-                # heading beacons, but guard anyway.
-                result["error"] = (
-                    f"recreate_beacon_no_md_path: beacon_id={beacon_id!r} "
-                    f"in note but neither on-disk block nor MD_PATH found."
-                )
-                return result
-
-            resolved_idx = _find_markdown_heading_insert_idx(lines, md_path, occurrence=occurrence)
-            if not isinstance(resolved_idx, int) or resolved_idx < 0:
-                print(
-                    "[CARTOGRAPHER] update_beacon_from_node_markdown recreate-abort "
-                    f"(file_path={file_path!r}, beacon_id={beacon_id!r}, "
-                    f"md_path={md_path!r}, resolved_idx={resolved_idx!r}): "
-                    "MD_PATH did not resolve to exactly one heading in the "
-                    "current file; refusing to write beacon at top of file.",
-                    file=sys.stderr,
-                )
-                result["error"] = (
-                    f"md_path_unresolved: MD_PATH {md_path!r} did not match "
-                    f"exactly one heading in {file_path!r} during recreate of "
-                    f"beacon_id={beacon_id!r}; refusing to fall back to "
-                    f"top-of-file insertion."
-                )
-                return result
-
-            # Determine kind from the Workflowy note (defaults to "ast" since
-            # the recreate path is exercised primarily for Markdown heading
-            # AST beacons; SPAN beacons are handled separately upstream).
-            recreate_kind = "ast"
-            for line in (note or "").splitlines():
-                stripped = line.strip()
-                if stripped.startswith("kind:"):
-                    val = stripped.split(":", 1)[1].strip().lower()
-                    if val in {"ast", "span"}:
-                        recreate_kind = val
-                    break
-
-            insert_idx = resolved_idx
-            new_block = _build_beacon_block(
-                bid=beacon_id,
-                role=role_display or "",
-                slice_labels=slice_labels_canon,
-                kind=recreate_kind,
-                show_span=show_span_note,
-                comment_text=comment_val,
-            )
-            new_block = _indent_beacon_block(new_block, lines, insert_idx)
-            try:
-                if not _commit_beacon_row_changes(snapshot, "markdown", [(insert_idx, insert_idx, new_block)], result,
-                        fields={"id": beacon_id, "slice_labels": slice_labels_canon or None,
-                                "comment": decode_workflowy_transport_entities_for_markdown_source(comment_val) or None}):
-                    return result
-            except Exception as e:  # noqa: BLE001
-                result["error"] = f"failed_to_write_file: {e}"
-                return result
-
-            result.update(
-                {
-                    "operation": "created_beacon",
-                    "beacon_id": beacon_id,
-                    "role": role_display or "",
-                    "slice_labels": slice_labels_canon,
-                }
-            )
-            return result
-
-    # Helper: delete beacon(s) for this MD_PATH using Cartographer Markdown outline.
-    #
-    # We intentionally fail closed: if we cannot unambiguously map the MD_PATH
-    # to exactly one heading node (with a BEACON block in its note), we do not
-    # delete anything.
-    def _delete_beacon_for_md_path(md_path_lines: list[str]) -> Optional[str]:
-        if not md_path_lines:
-            return None
-
-        try:
-            outline_nodes = parse_markdown_structure(file_path, snapshot=snapshot)
-        except Exception as e:  # noqa: BLE001
-            print(
-                "[CARTOGRAPHER] update_beacon_from_node_markdown delete-abort "
-                f"(file_path={file_path!r}, md_path={md_path_lines!r}, error={e!r})",
-                file=sys.stderr,
-            )
-            return None
-
-        if not outline_nodes:
-            return None
-
-        def _iter_nodes(nodes_list: list[dict[str, Any]]):
-            for n in nodes_list:
-                if isinstance(n, dict):
-                    yield n
-                    for ch in n.get("children") or []:
-                        if isinstance(ch, dict):
-                            yield from _iter_nodes([ch])
-
-        # Normalize target MD_PATH with header whitener to ignore decoration.
-        target = [
-            whiten_text_for_header_compare(line)
-            for line in md_path_lines
-            if isinstance(line, str) and line.strip()
-        ]
-        if not target:
-            return None
-
-        matches: list[dict[str, Any]] = []
-        for n in _iter_nodes(outline_nodes):
-            node_note = n.get("note") or ""
-            node_md_path = _extract_md_path_from_note(node_note)
-            if not node_md_path:
-                continue
-            node_norm = [
-                whiten_text_for_header_compare(line)
-                for line in node_md_path
-                if isinstance(line, str) and line.strip()
-            ]
-            if node_norm == target:
-                matches.append(n)
-
-        if len(matches) != 1:
-            print(
-                "[CARTOGRAPHER] update_beacon_from_node_markdown delete-abort "
-                f"(file_path={file_path!r}, md_path={md_path_lines!r}, matches={len(matches)})",
-                file=sys.stderr,
-            )
-            return None
-
-        node = matches[0]
-        node_note = node.get("note") or ""
-        if "BEACON (" not in node_note:
-            return None
-
-        bid = _extract_beacon_id_from_note(node_note)
-        if not bid:
-            return None
-
-        # Outline selection and deletion geometry use the same observation.
-        current_lines, current_beacons = lines, beacons
-
-        def _find_block_by_id(local_bid: str) -> Optional[tuple[int, int, int]]:
-            local_bid = (local_bid or "").strip()
-            if not local_bid:
-                return None
-            for b in current_beacons:
-                if (b.get("id") or "").strip() != local_bid:
-                    continue
-                cl = b.get("comment_line")
-                if not isinstance(cl, int) or cl <= 0:
-                    continue
-                # For Markdown, comment_line refers to the line containing '@beacon['.
-                # We treat the block as everything from the first '<!--' before it
-                # through the matching '-->' after it.
-                start_idx = cl - 1
-                # Walk backward to include the opening '<!--' if present.
-                j = cl - 1
-                while j >= 1:
-                    raw = current_lines[j - 1]
-                    if "<!--" in raw:
-                        start_idx = j - 1
-                        break
-                    if raw.strip():
-                        break
-                    j -= 1
-                # Walk forward to include the closing '-->'.
-                j = cl
-                end_idx = cl - 1
-                while j <= len(current_lines):
-                    raw = current_lines[j - 1]
-                    end_idx = j - 1
-                    if "-->" in raw:
-                        break
-                    j += 1
-                return start_idx, end_idx, cl
-            return None
-
-        span = _find_block_by_id(bid)
-        if span is None:
-            return None
-
-        start_idx, end_idx, _cl = span
-        ranges = [(start_idx, end_idx)]
-        _del_kind = ""
-        for _b in current_beacons:
-            if (_b.get("id") or "").strip() == (bid or "").strip():
-                _del_kind = (_b.get("kind") or "").strip().lower()
-                break
-        if _del_kind == "span":
-            _close = _find_beacon_close_block_extent(
-                "markdown", current_lines, bid, search_from_idx=end_idx + 1
-            )
-            if _close:
-                ranges.append(_close)
-        try:
-            if not _commit_beacon_row_changes(snapshot, "markdown", [(a, b + 1, []) for a, b in ranges], result):
-                return None
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"failed_to_write_file: {e}"
-            return None
-
-        return bid
-
-    # Case 1c: DELETE beacon when note has no BEACON metadata and no tags.
-    # Fallback safety net: if the user manually deleted the BEACON block from
-    # the Workflowy note (so beacon_id is empty) AND removed the tags from the
-    # name, we still walk the on-disk source and remove the orphaned beacon
-    # for this MD_PATH. The primary tag-vanish DELETE path now lives in
-    # Case 1a above (when beacon_id is still in the note).
-    if md_path and not tags and not beacon_id:
-        deleted_id = _delete_beacon_for_md_path(md_path)
-        if deleted_id:
-            result.update(
-                {
-                    "operation": "deleted_beacon",
-                    "beacon_id": deleted_id,
-                    "role": (md_path[0] if md_path else "md"),
-                    "slice_labels": "",
-                }
-            )
-            return result
-
-    # Case 2: create from MD_PATH + tags.
-    if md_path and tags:
-        _case2_comment: str | None = None  # marker deleted (SPEC v5 commit 4)
-
-        # Role comes from the Workflowy node name (decoration-stripped) so a
-        # rename in Workflowy is reflected in the on-disk beacon's role.
-        # Falls back to the MD_PATH heading text when the node name is empty.
-        role_display = role_from_name or (md_path[-1] if md_path else "md")
-
-        # Slice labels come **only** from Workflowy tags; we do not auto-derive
-        # additional labels from heading text/MD_PATH.
-        extra_label_tokens = [t.lstrip("#") for t in tags]
-        slice_labels_canon = (
-            _canonicalize_slice_labels(",".join(extra_label_tokens), None)
-            if extra_label_tokens
-            else ""
-        )
-
-        # FAIL-CLOSED (Dan, 2026-04-30):
-        # Insert the beacon block directly above the target heading. If MD_PATH
-        # cannot be resolved to exactly one heading in the current file (zero
-        # or multiple matches), DO NOT WRITE the beacon. Previously this fell
-        # back to insert_idx=0 (top of file), which is catastrophic during
-        # F12+3 reapply: every beacon whose ancestor chain failed to match
-        # got stacked at the top of the file, separated from its target
-        # heading. The caller (reapply_markdown_ast_beacons) inspects the
-        # 'error' field on the result and aborts the whole roundtrip, which
-        # is the right behaviour: better to surface a loud failure than
-        # silently corrupt a Markdown file with 50+ misplaced beacons.
-        resolved_idx = _find_markdown_heading_insert_idx(lines, md_path, occurrence=occurrence)
-        if not isinstance(resolved_idx, int) or resolved_idx < 0:
-            print(
-                "[CARTOGRAPHER] update_beacon_from_node_markdown create-abort "
-                f"(file_path={file_path!r}, md_path={md_path!r}, "
-                f"resolved_idx={resolved_idx!r}): MD_PATH did not resolve to "
-                "exactly one heading in the current file; refusing to write "
-                "beacon at top of file. This typically indicates the "
-                "on-disk heading hierarchy was disturbed during F12+3 "
-                "emit (e.g. malformed YAML frontmatter promoted to a "
-                "heading), or that two headings have the same ancestor "
-                "chain.",
-                file=sys.stderr,
-            )
-            result["error"] = (
-                f"md_path_unresolved: MD_PATH {md_path!r} did not match exactly "
-                f"one heading in {file_path!r}; refusing to fall back to "
-                f"top-of-file insertion to avoid mass-corruption."
-            )
-            return result
-        insert_idx = resolved_idx
-
-        # IDEMPOTENCY GUARD (Dan, post-2026-04-30):
-        # Before generating a fresh ID and inserting a new beacon block,
-        # check whether a beacon block already anchors to the same heading
-        # (i.e., the parsed beacon's `comment_line` falls inside a comment
-        # block whose closing '-->' is at or above `insert_idx`, with
-        # nothing but blank lines or other beacon comments between it and
-        # `insert_idx`). If found, treat this as an UPDATE in place using
-        # the existing ID instead of CREATE. This prevents accumulating
-        # duplicate beacon blocks when:
-        #   - F12+2 is invoked multiple times in quick succession before
-        #     the cache reflects the BEACON metadata written by an earlier
-        #     invocation (cache-timing race);
-        #   - update_beacon_from_node_markdown is called with a stale note
-        #     that lacks the beacon_id even though disk has one.
-        existing_anchored: Optional[tuple[str, int, int, int]] = None
-        for b in beacons:
-            cl = b.get("comment_line")
-            if not isinstance(cl, int) or cl <= 0:
-                continue
-            # Compute this beacon's block extent (same logic as
-            # _find_beacon_block_by_id) so we can check whether it
-            # immediately precedes the target heading at insert_idx.
-            blk_start = cl - 1
-            j = cl - 1
-            while j >= 1:
-                raw = lines[j - 1]
-                if "<!--" in raw:
-                    blk_start = j - 1
-                    break
-                if raw.strip():
-                    break
-                j -= 1
-            j = cl
-            blk_end = cl - 1
-            while j <= len(lines):
-                raw = lines[j - 1]
-                blk_end = j - 1
-                if "-->" in raw:
-                    break
-                j += 1
-            # The block anchors the heading at insert_idx if its end is
-            # just before insert_idx, allowing for blank lines or other
-            # (yet-to-be-deduped) beacon comment blocks in between.
-            if blk_end >= insert_idx:
-                continue
-            anchors_target = True
-            for k in range(blk_end + 1, insert_idx):
-                line_text = lines[k] if k < len(lines) else ""
-                if not line_text.strip():
-                    continue
-                # Allow other beacon HTML comment blocks between this
-                # block and the heading (they will be cleaned up by the
-                # duplicate-beacon hygiene pass on the next F12 cycle).
-                if line_text.lstrip().startswith("<!--") or "@beacon" in line_text or line_text.strip() == "-->":
-                    continue
-                anchors_target = False
-                break
-            if anchors_target:
-                existing_id = (b.get("id") or "").strip()
-                if existing_id:
-                    existing_anchored = (existing_id, blk_start, blk_end, cl)
-                    break
-
-        if existing_anchored is not None:
-            # UPDATE in place using the existing beacon's ID.
-            existing_id, start_idx, end_idx, _cl = existing_anchored
-            # Preserve existing kind (default 'ast') and show_span when
-            # rewriting; this mirrors Case 1a's update behavior.
-            existing_kind = "ast"
-            existing_show_span: Optional[bool] = None
-            for b in beacons:
-                if (b.get("id") or "").strip() != existing_id:
-                    continue
-                k_val = (b.get("kind") or "").strip().lower()
-                if k_val in {"ast", "span"}:
-                    existing_kind = k_val
-                if b.get("show_span_explicit"):
-                    existing_show_span = bool(b.get("show_span"))
-                break
-
-            new_block = _build_beacon_block(
-                bid=existing_id,
-                role=role_display,
-                slice_labels=slice_labels_canon,
-                kind=existing_kind,
-                show_span=existing_show_span,
-                comment_text=_case2_comment,
-            )
-            try:
-                if not _commit_beacon_row_changes(snapshot, "markdown", [(start_idx, end_idx + 1, new_block)], result,
-                        fields={"id": existing_id, "slice_labels": slice_labels_canon, "comment": None}):
-                    return result
-            except Exception as e:  # noqa: BLE001
-                result["error"] = f"failed_to_write_file: {e}"
-                return result
-
-            result.update(
-                {
-                    "operation": "updated_beacon",
-                    "beacon_id": existing_id,
-                    "role": role_display,
-                    "slice_labels": slice_labels_canon,
-                }
-            )
-            return result
-
-        # No existing beacon block anchors this heading: build a fresh ID
-        # and insert a new beacon block above the heading.
-        hash_suffix = _generate_auto_beacon_hash() + _generate_auto_beacon_hash()
-        simple_id = f"auto-beacon@{hash_suffix}"
-
-        new_block = _build_beacon_block(
-            bid=simple_id,
-            role=role_display,
-            slice_labels=slice_labels_canon,
-            kind="ast",
-            show_span=None,
-            comment_text=_case2_comment,
-        )
-        new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        try:
-            if not _commit_beacon_row_changes(snapshot, "markdown", [(insert_idx, insert_idx, new_block)], result,
-                    fields={"id": simple_id, "slice_labels": slice_labels_canon, "comment": None}):
-                return result
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"failed_to_write_file: {e}"
-            return result
-
-        result.update(
-            {
-                "operation": "created_beacon",
-                "beacon_id": simple_id,
-                "role": role_display,
-                "slice_labels": slice_labels_canon,
-                "comment": _case2_comment,
-            }
-        )
-        return result
-
-    return result
+    return _update_beacon_from_node_absolute("markdown", file_path, name, note, occurrence=occurrence, intent=intent)
 
 
 # @beacon[

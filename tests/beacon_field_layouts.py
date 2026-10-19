@@ -60,8 +60,11 @@ ADOPT_PY = ['# @beacon[', '#   id=keep@f,', '#   slice_labels=old1,old2,',
             '#   kind=ast,', '#   comment=an existing careful comment,', '# ]',
             'def f():', '    return 1']
 ADOPT_MD = ['# Doc', '', '<!--', '@beacon[', '  id=md@sec,', '  slice_labels=old1,',
-            '  kind=ast,', '  comment=an existing careful comment,', ']', '-->',
-            '## Section', '', 'Body.']
+             '  kind=ast,', '  comment=an existing careful comment,', ']', '-->',
+             '## Section', '', 'Body.']
+AUTHOR_MD = ['# Doc', '', '<!-- an unrelated author note -->', '', '<!-- @beacon[',
+             '  id=one@1,', '  slice_labels=keep,', '  kind=ast,', '] -->',
+             '## Section', '', 'Body.']
 SNIPPETS = ['x = 0', '# @beacon[', '#   id=s@snip,', '#   slice_labels=keep,',
             '#   kind=span,', '#   start_snippet="def g(",', '#   end_snippet="return 2",',
             '# ]', 'def g():', '    return 2', '# @beacon-close[', '#   id=s@snip,', '# ]']

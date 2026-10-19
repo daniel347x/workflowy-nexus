@@ -3,6 +3,265 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_rehydrate_incomplete_claim_at_heading_is_not_absence_and_neighbour_runs",
+      "case": "U03-V/rehydrate-incomplete-local-claim",
+      "old_result": "no rehydrate surface; incomplete id scans have no heading-local extent answer",
+      "new_result": "the index's local incomplete claim prevents create-beside-damage at that heading only; safe heading proceeds",
+      "clause": "U03 §6.2 incomplete claimed records / §7 local failure"
+    },
+    {
+      "test": "test_vue_markdown_exact_id_span_ambiguity_is_local",
+      "case": "U03-V/vue-exact-id-only-span-duplicates",
+      "old_result": "private finder selects first same-id span for update or delete",
+      "new_result": "local ambiguous_beacon_id with all members; safe same-file span commits",
+      "clause": "U03 §6.3 / §7"
+    },
+    {
+      "test": "test_vue_markdown_exact_id_span_ambiguity_is_local",
+      "case": "U03-V/markdown-exact-id-only-span-duplicates",
+      "old_result": "private finder selects first same-id span for update or delete",
+      "new_result": "local ambiguous_beacon_id with all members; safe same-file span commits",
+      "clause": "U03 §6.3 / §7"
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-V/vue-update-all-eight-byte-regimes",
+      "old_result": "Vue rebuild inserts role=Target",
+      "new_result": "only the label value changes; no role is minted",
+      "clause": "U03 §6.5 / A3-D16"
+    },
+    {
+      "test": "test_legacy_writers_preserve_every_outside_byte",
+      "case": "U03-V/markdown-update-all-eight-byte-regimes",
+      "old_result": "Markdown rebuild inserts role=Target",
+      "new_result": "only the label value changes; no role is minted",
+      "clause": "U03 §6.5 / A3-D16"
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-V/vue-incomplete-delete",
+      "old_result": "private range overshoots and U02 returns plan_mismatch",
+      "new_result": "selector retains incomplete record; planner returns beacon_extent_unreadable with candidates and no edit",
+      "clause": "U03 §6.2–6.3; U02 refusal is not U03 selection repair"
+    },
+    {
+      "test": "test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits",
+      "case": "U03-V/markdown-incomplete-delete",
+      "old_result": "private range overshoots and U02 returns plan_mismatch",
+      "new_result": "selector retains incomplete record; planner returns beacon_extent_unreadable with candidates and no edit",
+      "clause": "U03 §6.2–6.3"
+    },
+    {
+      "test": "test_legacy_lost_bracket_selection_is_local_and_good_script_commits",
+      "case": "U03-V/lost-template-bracket-local-answer",
+      "old_result": "template delete proposes a range into script code; U02 proof refuses",
+      "new_result": "item-local incomplete extent, repair candidates and no commit attempted",
+      "clause": "U03 §14 Vue finder retirement; conductor acceptance case"
+    },
+    {
+      "test": "test_legacy_lost_bracket_selection_is_local_and_good_script_commits",
+      "case": "U03-V/lost-bracket-script-delete",
+      "old_result": "noop beacon_id_not_found_on_disk despite a complete script record",
+      "new_result": "exactly the complete script metadata is deleted; all outside bytes survive",
+      "clause": "U03 §6.2–6.3 / §14"
+    },
+    {
+      "test": "test_legacy_lost_bracket_selection_is_local_and_good_script_commits",
+      "case": "U03-V/lost-bracket-script-update",
+      "old_result": "script labels update erases Good script neighbour comment and adds role=source",
+      "new_result": "lab-s,lab-new only; disk comment preserved and no role added",
+      "clause": "U03 §6.4–6.5 / conductor acceptance case"
+    },
+    {
+      "test": "test_seven_legacy_adapters_have_exact_delegation_and_one_publication_recipe",
+      "case": "U03-V/retire-last-two-private-authorities",
+      "old_result": "Vue and Markdown retain nested finders/renderers and row-bridge calls",
+      "new_result": "all seven bodies have exactly pair assertion, executor and shared recipe calls; row bridge callers are hygiene only",
+      "clause": "U03 §14 negative postcondition"
+    },
+    {
+      "test": "test_recon_selection_matrix_on_plan_path",
+      "case": "U03-V/md-m08-first-heading-with-explicit-occurrence-ensure",
+      "old_result": "ambiguous_beacon_anchor because occurrence was not consumed",
+      "new_result": "create at first Notes, using caller occurrence among all disk headings",
+      "clause": "U03 §5 MD_PATH+occurrence; legacy twin model compatibility"
+    },
+    {
+      "test": "test_recon_selection_matrix_on_plan_path",
+      "case": "U03-V/md-m08-first-heading-with-explicit-occurrence-remove",
+      "old_result": "ambiguous_beacon_anchor because occurrence was not consumed",
+      "new_result": "satisfied no_beacon_at_target at first Notes; second block untouched",
+      "clause": "U03 §5 MD_PATH+occurrence"
+    },
+    {
+      "test": "test_markdown_recon_legacy_uses_the_shared_heading_selection",
+      "case": "U03-V/md-prose-stale-span-layouts",
+      "old_result": "first-id and copied Case2 attachment disagree with mapper on m02/m07/m11 and span layouts",
+      "new_result": "shared current heading selection agrees; prose is evidence, stale identity conflicts locally, explicit spans are not AST",
+      "clause": "U03 §6.1–6.3 / A4-D14"
+    },
+    {
+      "test": "test_vue_markdown_legacy_physical_identity_contract",
+      "case": "U03-V/vue-anchored-duplicate-update-delete",
+      "old_result": "equal-id copies select first window/block",
+      "new_result": "beta is independently writable for update and delete",
+      "clause": "U03 §6.2–6.3"
+    },
+    {
+      "test": "test_vue_markdown_legacy_physical_identity_contract",
+      "case": "U03-V/markdown-anchored-duplicate-update-delete",
+      "old_result": "equal-id copies update or delete the first heading's block",
+      "new_result": "only beta's physically attached block changes",
+      "clause": "U03 §6.2–6.3 / A5-D1"
+    },
+    {
+      "test": "test_vue_markdown_legacy_physical_identity_contract",
+      "case": "U03-V/vue-stale-swap-rename-headerless-delete",
+      "old_result": "stale note can write elsewhere or create a second block; private headerless delete scan",
+      "new_result": "swap conflicts locally; rename adopts disk id; headerless delete uses current attachment",
+      "clause": "U03 §6.2 / A3-D9"
+    },
+    {
+      "test": "test_vue_markdown_legacy_physical_identity_contract",
+      "case": "U03-V/markdown-stale-swap-rename-headerless-delete",
+      "old_result": "first-id target overrides current heading and resurrects extra blocks",
+      "new_result": "swap conflicts locally; rename adopts; unique heading headerless delete uses shared selector",
+      "clause": "U03 §6.2 / A3-D10"
+    },
+    {
+      "test": "test_markdown_phase7_shape_recreates_note_ids_at_occurrence_over_all_headings",
+      "case": "U03-V/rehydrate-duplicate-note-ids",
+      "old_result": "second heading with same note id updates first block, leaving second heading beacon-free",
+      "new_result": "rehydrate creates each block at its actual heading and retains both supplied ids",
+      "clause": "U03 §5–6.4 / U08 §6.1–6.2"
+    },
+    {
+      "test": "test_vue_legacy_template_style_capability_and_wrapper_idempotence",
+      "case": "U03-V/template-repeated-absolute-update",
+      "old_result": "each update nests another HTML wrapper",
+      "new_result": "one label splice then no-write satisfied noops; template update/delete capability retained",
+      "clause": "U03 §10 / §14 / A3-D8 discharged"
+    },
+    {
+      "test": "test_vue_legacy_template_style_capability_and_wrapper_idempotence",
+      "case": "U03-V/style-absolute-fields",
+      "old_result": "style rebuild adds a role and rewrites block formatting",
+      "new_result": "style absolute update/delete retained through owned selection and field splices",
+      "clause": "U03 §6.5 / §10"
+    },
+    {
+      "test": "test_legacy_rich_fields_are_raw_identical_and_removals_are_reported",
+      "case": "U03-V/markdown-rich-fields",
+      "old_result": "Markdown rebuild drops opaque fields and changes custom metadata",
+      "new_result": "only labels change, removals reported, role/comment/unknown fields byte-identical",
+      "clause": "U03 §6.4–6.5"
+    },
+    {
+      "test": "test_vue_markdown_legacy_scoped_fields_and_comment_fidelity",
+      "case": "U03-V/vue-script-scoped-comment-fields",
+      "old_result": "whole-note field scans and whole-block rebuild replace unrequested script metadata",
+      "new_result": "scoped explicit comments apply losslessly, absence preserves disk; invalid comment withheld while labels land",
+      "clause": "U03 §6.4–6.6"
+    },
+    {
+      "test": "test_vue_markdown_legacy_scoped_fields_and_comment_fidelity",
+      "case": "U03-V/vue-template-scoped-comment-fields",
+      "old_result": "whole-note fields rebuild and nest template wrappers",
+      "new_result": "field-local scoped values preserve wrappers and metadata; safe labels survive invalid comment",
+      "clause": "U03 §6.4–6.6 / A3-D8"
+    },
+    {
+      "test": "test_vue_markdown_legacy_scoped_fields_and_comment_fidelity",
+      "case": "U03-V/vue-style-scoped-comment-fields",
+      "old_result": "whole-note fields and role-from-name overwrite style metadata",
+      "new_result": "only requested label/comment fields change; role/snippets/show_span survive",
+      "clause": "U03 §6.4–6.6"
+    },
+    {
+      "test": "test_vue_markdown_legacy_scoped_fields_and_comment_fidelity",
+      "case": "U03-V/markdown-scoped-comment-fields",
+      "old_result": "private builder decodes comments again, drops fields and may propose HTML-breaking text",
+      "new_result": "one scoped transport decode followed by validation and field-local splices",
+      "clause": "U03 §6.4–6.6 / A3-D11"
+    },
+    {
+      "test": "test_original_markdown_p3_adoption_resurrection_comment_and_owned_wrapper",
+      "case": "U03-V/p3g-headerless-adoption",
+      "old_result": "replaces old1 labels and erases existing comment",
+      "new_result": "old1,new additive labels with disk comment preserved",
+      "clause": "U03 §6.4–6.5 / A3-D10"
+    },
+    {
+      "test": "test_original_markdown_p3_adoption_resurrection_comment_and_owned_wrapper",
+      "case": "U03-V/p3h-stale-id-adoption-report",
+      "old_result": "creates md@other beside the attached md@sec block",
+      "new_result": "adopts md@sec without a second block and reports both ids",
+      "clause": "U03 §6.2 / A3-D10"
+    },
+    {
+      "test": "test_original_markdown_p3_adoption_resurrection_comment_and_owned_wrapper",
+      "case": "U03-V/p3j-decoded-unsafe-comment",
+      "old_result": "builder introduces --> and U02 refuses the whole attempted edit",
+      "new_result": "invalid_comment field error preserves disk comment while safe name labels land",
+      "clause": "U03 §6.4 / A3-D11"
+    },
+    {
+      "test": "test_original_p7_author_note_above_inline_markdown_opener_is_not_owned",
+      "case": "U03-V/author-note-above-inline-opener",
+      "old_result": "backward extent walk proposes an unrelated author HTML comment as owned; U02 can refuse the borrowed range",
+      "new_result": "only scanner-owned wrapper metadata can change",
+      "clause": "U03 §6.3 / A3-D17 legacy consequence"
+    },
+    {
+      "test": "test_rehydrate_is_note_authoritative_at_heading_not_duplicate_id_elsewhere",
+      "case": "U03-V/rehydrate-existing-heading-fields",
+      "old_result": "no rehydrate intent; ordinary first-id write redirects to another heading",
+      "new_result": "chosen heading's attached block receives supplied id/show_span/comment/name labels by splice; role and unknown fields preserved",
+      "clause": "U03 §5 / §6.4–6.5 / U08 §6.2"
+    },
+    {
+      "test": "test_rehydrate_pure_planner_creates_from_scoped_header_and_updates_kind_by_splice",
+      "case": "U03-V/rehydrate-pure-surface",
+      "old_result": "rehydrate planner entry absent",
+      "new_result": "note-id create plus scoped kind/show_span and validated comment; explicit kind update is a bounded splice",
+      "clause": "U03 §5 / §6.4"
+    },
+    {
+      "test": "test_original_vue_p5_legacy_bracket_comment_and_stale_beta_never_rebuild",
+      "case": "U03-V/p5-script-bracket-comment",
+      "old_result": "comment containing ] makes the private writer leave an extra // ] each pass",
+      "new_result": "label splice preserves the comment and exact single terminator; reruns write nothing",
+      "clause": "U03 §14 / A3-D8 discharged"
+    },
+    {
+      "test": "test_original_vue_p5_legacy_bracket_comment_and_stale_beta_never_rebuild",
+      "case": "U03-V/p5-stale-beta-adoption",
+      "old_result": "a note without id creates a second beta block",
+      "new_result": "adopts s1@b additively; no role and no extra block",
+      "clause": "U03 §6.2 / A3-D9"
+    },
+    {
+      "test": "test_original_p4_markdown_duplicate_legacy_and_plan_write_only_section_b",
+      "case": "U03-V/p4-markdown-update-delete",
+      "old_result": "legacy writes/deletes Section A for a Section B request; plan refuses both ids",
+      "new_result": "both front ends select Section B and leave Section A exact",
+      "clause": "U03 §6.2–6.3 / A5-D1"
+    },
+    {
+      "test": "test_markdown_no_heading_identity_never_uses_a_duplicate_id_to_guess_and_neighbour_runs",
+      "case": "U03-V/markdown-ambiguous-heading-local-candidates",
+      "old_result": "copied Case2 rules lack shared physical candidate evidence",
+      "new_result": "ambiguous heading returns candidates and zero bytes while same-file safe heading commits",
+      "clause": "U03 §6.2 / §7"
+    },
+    {
+      "test": "test_rehydrate_ambiguous_heading_cannot_redirect_through_unique_note_id",
+      "case": "U03-V/rehydrate-anchor-before-id",
+      "old_result": "first-id rehydration chooses a block despite unresolved generated heading identity",
+      "new_result": "requires the generated heading path+occurrence to choose a member, with candidates otherwise; neighbour still commits",
+      "clause": "U03 §5 / U08 §6.1–6.2"
+    },
+    {
       "test": "test_legacy_writers_preserve_every_outside_byte",
       "case": "U03-L/python-update-all-eight-byte-regimes",
       "old_result": "legacy update inserts role=Target while rebuilding the block",

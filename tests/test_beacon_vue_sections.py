@@ -495,3 +495,43 @@ def test_plan_seam_answers_the_template_capability_truthfully(tmp_path):
     text = open(script_path, encoding="utf-8").read()
     assert "script@ok" not in text and "// @beacon" not in text
     assert "function alpha" in text and "<template>" in text and "tpl@one" in text
+
+
+@pytest.mark.parametrize("script_operation", ["delete", "update"])
+def test_legacy_lost_bracket_selection_is_local_and_good_script_commits(tmp_path, monkeypatch, script_operation):
+    """004d1ba: template overshoots (U02 refuses); script delete misses;
+    script update erases its comment and mints role. This is the exact U01
+    legacy_lost_bracket_fixture.vue quoted in-repository, not a scratch read.
+    """
+    damaged = _TEMPLATE_LOST_BRACKET.copy()
+    damaged.insert(7, "      comment=Template span with a lost bracket.,")
+    path = Path(_write(tmp_path, "legacy-lost.vue", damaged + [""] + _SCRIPT_AST))
+    before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+    proposed = []
+    commit = nmc.commit_beacon_edit_plan
+    def record_plan(plan, **kwargs):
+        proposed.append(plan)
+        return commit(plan, **kwargs)
+    monkeypatch.setattr(nmc, 'commit_beacon_edit_plan', record_plan)
+    refused = nmc.update_beacon_from_node_vue(str(path), "source",
+        "BEACON (SPAN)\nid: tpl@lost\nkind: span\n---\n")
+    assert refused['operation'] == 'noop' and refused['error_kind'] == 'beacon_extent_unreadable', refused
+    assert proposed == []  # selector/planner answer, NOT U02 vetoing a bad range
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, stamp)
+    candidate = next(c for c in refused['candidates'] if c['id'] == 'tpl@lost')
+    assert not candidate['complete'] and candidate['write_ranges'] is None
+    assert candidate['section']['type'] == 'template_element' and candidate['repair_candidates']
+    good = nmc.update_beacon_from_node_vue(str(path),
+        "source" if script_operation == 'delete' else "source #lab-s #lab-new",
+        "BEACON (AST)\nid: script@ok\nkind: ast\n---\n")
+    assert good['operation'] == ('deleted_beacon' if script_operation == 'delete' else 'updated_beacon'), good
+    assert good['language'] == ('vue' if script_operation == 'delete' else 'js_ts')
+    assert good['physical_witness']['section']['type'] == 'script_element'
+    snapshot = source.source_snapshot_from_bytes(before, str(path))
+    record = next(r for r in nmc._beacon_edit_records(snapshot, 'vue') if r['fields'].get('id') == 'script@ok')
+    a, b = record['write_ranges'][0]
+    expected = before[:a] + before[b:] if script_operation == 'delete' else before.replace(
+        b'slice_labels=lab-s,', b'slice_labels=lab-s,lab-new,')
+    assert path.read_bytes() == expected
+    from test_beacon_byte_edits import assert_outside_edits_identical
+    assert_outside_edits_identical(before, path.read_bytes(), good)

@@ -97,7 +97,7 @@ file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 | `missing_id` | error | parser | `parse_*_beacon_blocks` | the block has no id: Markdown drops it; other languages map it under a fallback name the writer cannot address | add an `id=` line, unique in the file |
 | `unknown_field_key` | warning | parser | `parse_beacon_field_lines` / `beacon_field_unknown_keys` | a line starting with a `key=` outside the beacon field keys is glued onto the previous field (or ignored before the first) | correct the misspelled key; if the line is a deliberately wrapped value, leave it |
 | `legacy_field` | info | parser | `parse_beacon_field_lines` | `role=` (deprecated) or `comments=` (read as `comment=`) | write `comment=` instead of `comments=`; drop `role=` (or move its text into the comment) |
-| `duplicate_id` | error | mapper | `_duplicate_beacon_ids` | two or more blocks share this id: the refresh adds a 🚨 warning node and the writer refuses with `ambiguous_beacon_id` | give each block its own id |
+| `duplicate_id` | error | mapper | `_duplicate_beacon_ids` | two or more blocks share this id: the refresh adds a 🚨 warning node; independently anchored copies remain writable, while exact-id-only ambiguity returns candidates | inspect the physical members before choosing which ids to change |
 | `block_not_mapped` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | no mapped node carries this block's id: Cartographer drops it silently | put a `kind=ast` block directly above the symbol it tags; in SQL, shell and YAML use `kind=span`; a `.markdown` or `.bash` file is mapped as a plain file |
 | `two_blocks_one_symbol` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | one mapped node carries two or more beacon records | merge the blocks into one (labels comma-separated) |
 | `kind_changed_by_mapper` | warning | mapper | `map_codebase` (`apply_markdown_beacons` demotion) | an explicit `kind=` maps as the other kind: a Markdown `ast` block with no later heading becomes a span | put the block above its intended heading, or say `kind=span`; missing-wrapper ownership is a separate structural finding, not permission to consume later headings |
@@ -143,20 +143,21 @@ Remaining limits are separate from that structural contract:
   syntax-owned decorators, never executable code, bare strings or generator
   methods. Explicit spans and paired implicit spans are not AST candidates.
   Markdown explicit AST still attaches to the strictly-next parsed heading;
-  the index retains intervening prose as gap evidence. Physical selection and
-  legacy field/intent migration are separate, not implied complete by this step.
+  the index retains intervening prose as gap evidence. Plan and all seven
+  legacy writers consume the same physical selector and field planner.
 - `duplicate_id` still counts mapped copies, not the full physical-selection
-  policy being delivered by the later writer-selection unit. Legacy private
-  writer selectors (notably Vue's lost-bracket path) are not all migrated yet.
+  policy: the selector resolves each anchor before considering id multiplicity.
+  Vue's legacy lost-bracket path uses section-owned records; an incomplete
+  template delete does not hide a complete script neighbour.
 - A second Markdown block on a heading can show as `block_not_mapped`, not
   `two_blocks_one_symbol`. Markdown writer targets remain heading lines.
 - The check's writer view tests updates on mapped symbols, not every possible
   create operation. A structural record's field/subrange ownership is not a
   claim that every legacy writer already uses byte-local splices.
-- Planned and no-plan legacy tag mutations now splice snapshot-owned bytes and use the shared
-  binary atomic commit, preserving the BOM, physical endings, literal controls
-  and EOF outside the edit. Legacy first-id selection remains pending migration;
-  AST-only adoption paths that delegate the anchor helper now share attachment.
+- Planned and no-plan legacy tag mutations splice snapshot-owned bytes and use
+  the shared binary atomic commit, preserving the BOM, physical endings,
+  literal controls and EOF outside the edit. Kit target/ordinary-field migration
+  and duplicate-id reconcile identity repair remain separate concerns.
   A range crossing unowned code is refused for that node with `plan_mismatch` evidence,
   not repaired by the commit guard. Ordinary Markdown label edits never run a
   whole-document C0 cleanup; that remains an explicit claimed repair.

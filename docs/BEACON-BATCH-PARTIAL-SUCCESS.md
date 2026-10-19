@@ -49,7 +49,7 @@ Incomplete claimed blocks are retained as extent evidence, never treated as
 permission to create beside them. Detached orphans are reported and preserved
 without blocking a genuine create.
 
-Ordinary plan-path and migrated Python/JS/TS/SQL/shell/YAML legacy updates splice
+Ordinary plan-path and all seven legacy language updates splice
 only requested field values. Field order,
 prefixes/wrappers, blank lines, implicit kind, role, snippets, show_span and
 opaque unknown assignments remain byte-identical. A duplicated field returns
@@ -84,8 +84,17 @@ as parsed semantic text. Historical unquoted loss cannot be reconstructed.
 The shared planner owns legacy `absolute_labels`: name-order canonical
 dedupe, reported disk-only removals, additive headerless adoption, and explicit
 note-comment authority with old/new conflicts (absence preserves disk). The
-Python/JS/TS/SQL/shell/YAML no-plan helpers consume the same physical selector,
-planner and byte publisher. Vue/Markdown migration remains separate. Satisfied
+seven no-plan helpers consume the same physical selector,
+planner and byte publisher. Vue uses section-owned records: legacy template/style
+absolute updates and deletes remain supported; tags deltas stay script-only.
+Markdown uses MD_PATH plus the caller's occurrence among all current headings;
+creates retain a supplied note id, minting only when none is carried. Ordinary
+synchronization still prefers an independently attached note id over
+an unbacked cache ordinal. The opt-in
+`intent="rehydrate"` restores the chosen heading's scoped id/kind/show_span/comment
+and name labels even when another heading carries the same id. The roundtrip's
+phase-7 caller still uses the absolute default until its separate migration.
+Satisfied
 legacy noops return a reason without writing; the protected F12 dispatcher still
 maps every noop to unsuccessful until its separate integration change.
 
