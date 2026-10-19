@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
+  "changes": [],
+  "planned_stop_rule_delta": "beacon_robustness_corpus/area1/area1_c1c2_delta.json",
+  "note": "No parser changes implemented at G1. Add individually attributed old/new results as repairs land; never regenerate a blanket baseline."
+}
