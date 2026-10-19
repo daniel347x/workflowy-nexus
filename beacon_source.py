@@ -15,7 +15,7 @@ import re
 
 # @beacon[
 #   id=beacon-source@SourceSnapshot,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=One immutable observation: original UTF-8 bytes and hash with a BOM-free parse view plus exact physical lines/endings and original-byte offsets; no IO or mutation in the record.,
 # ]
@@ -58,9 +58,9 @@ class SourceSnapshot:
 
 # @beacon[
 #   id=beacon-source@source_snapshot_from_bytes,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Builds a source observation entirely in memory from one immutable byte string: strict UTF-8, one leading BOM removed only from the parse view, physical CRLF/CR/LF lines and original-byte offsets. Decode errors stay typed.,
+#   comment=Builds a source observation entirely in memory from one immutable byte string: strict UTF-8, one leading BOM removed only from the parse view, the same physical CRLF/CR/LF rule used by extracted text views, and original-byte offsets. Decode errors stay typed.,
 # ]
 def source_snapshot_from_bytes(raw_bytes: bytes, canonical_path: str = "") -> SourceSnapshot:
     """Hash and decode the same bytes; retain their exact line endings and EOF.
@@ -68,26 +68,16 @@ def source_snapshot_from_bytes(raw_bytes: bytes, canonical_path: str = "") -> So
     ``canonical_path`` is an already-resolved identity supplied by the caller;
     the pure constructor performs no filesystem lookup. Invalid UTF-8 raises
     ``UnicodeDecodeError`` rather than manufacturing an empty observation.
+    Extracted text views share its physical-line splitter, not a second rule.
     """
     raw = bytes(raw_bytes)
     had_bom = raw.startswith(b"\xef\xbb\xbf")
     bom_size = 3 if had_bom else 0
     text = raw[bom_size:].decode("utf-8")
-    lines: list[str] = []
-    endings: list[str] = []
+    lines, endings = _physical_source_parts(text)
     offsets = [bom_size]
-    cursor = 0
-    for match in re.finditer(r"\r\n|\r|\n", text):
-        line = text[cursor:match.start()]
-        ending = match.group()
-        lines.append(line)
-        endings.append(ending)
+    for line, ending in zip(lines, endings):
         offsets.append(offsets[-1] + len((line + ending).encode("utf-8")))
-        cursor = match.end()
-    if cursor < len(text):
-        lines.append(text[cursor:])
-        endings.append("")
-        offsets.append(len(raw))
     return SourceSnapshot(
         canonical_path=str(canonical_path), raw_bytes=raw,
         sha256=hashlib.sha256(raw).hexdigest(), had_bom=had_bom,
@@ -98,7 +88,7 @@ def source_snapshot_from_bytes(raw_bytes: bytes, canonical_path: str = "") -> So
 
 # @beacon[
 #   id=beacon-source@read_source_snapshot,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=Reads a canonical file once in binary mode and delegates all hashing/decoding/coordinates to the pure snapshot constructor; read/decode errors remain typed and no file bytes or mtime are changed.,
 # ]
@@ -108,3 +98,27 @@ def read_source_snapshot(path: str | os.PathLike[str]) -> SourceSnapshot:
     with open(canonical_path, "rb") as stream:
         raw = stream.read()
     return source_snapshot_from_bytes(raw, canonical_path=canonical_path)
+
+
+def _physical_source_parts(text: str) -> tuple[list[str], list[str]]:
+    """The physical-line rule, also used for extracted in-memory source views."""
+    lines: list[str] = []
+    endings: list[str] = []
+    cursor = 0
+    for match in re.finditer(r"\r\n|\r|\n", text):
+        lines.append(text[cursor:match.start()])
+        endings.append(match.group())
+        cursor = match.end()
+    if cursor < len(text):
+        lines.append(text[cursor:])
+        endings.append("")
+    return lines, endings
+
+
+def physical_source_lines(text: str) -> list[str]:
+    """Physical lines of a text view; an interior BOM remains ordinary data.
+
+    Whole-file callers use SourceSnapshot to strip the file's leading BOM.
+    Extracted sections and Markdown parse buffers must not strip another one.
+    """
+    return _physical_source_parts(text)[0]

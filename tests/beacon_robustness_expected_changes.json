@@ -1,7 +1,22 @@
 {
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
-  "changes": [],
+  "changes": [
+    {
+      "test": "test_w2_exotic_separators_above_decorated_target_use_physical_rows",
+      "case": "WO_EXOTIC_FILES/pkg/exotic.py/Holder.meth",
+      "old_result": {"tag_exit": 1, "file_unchanged": true, "reason": "verification re-map used Unicode splitlines coordinates"},
+      "new_result": {"tag_exit": 0, "insertion": "above the multiline decorator", "unrelated_bytes_unchanged": true, "untag_restores_all_bytes": true},
+      "clause": "U01 §6.1: outline parsers and source observations use physical CRLF/CR/LF lines, not Unicode splitlines"
+    },
+    {
+      "test": "test_directory_and_file_mapping_use_the_same_dispatch",
+      "case": "directory YAML/.yaml and .yml",
+      "old_result": {"directory_children": [], "single_file": "YAML span beacons mapped"},
+      "new_result": {"directory": "same YAML span mapping as single-file snapshot dispatch", "single_file": "unchanged"},
+      "clause": "U01 §5/§6.9: path mapping delegates the single-file operation to map_source_snapshot, with per-entry containment"
+    }
+  ],
   "planned_stop_rule_delta": "beacon_robustness_corpus/area1/area1_c1c2_delta.json",
-  "note": "No parser changes implemented at G1. Add individually attributed old/new results as repairs land; never regenerate a blanket baseline."
+  "note": "G1 freezes and all original parser/map goldens are unchanged. Leg 2 adds only named snapshot-consumer consequences; structural grammar, pairing and literal exclusion remain pending. Never regenerate a blanket baseline."
 }

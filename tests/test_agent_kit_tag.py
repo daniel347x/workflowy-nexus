@@ -687,23 +687,29 @@ MULTILINE_DECORATOR_FILES = {
 }
 
 
-def test_w2_exotic_separators_above_decorated_target_refuse_instead_of_misplacing(tmp_path: Path):
-    """The WorkOrder's exact fixture: a form feed and U+2028 inside an
-    earlier docstring, then a multiline-decorated method.  The translated
-    coordinates aim the insertion at the decorator's opener -- and since the
-    generated engine's re-map cannot attach a block there, the command
-    refuses loudly and writes nothing, instead of the r1 behaviour of
-    writing the block between the decorator opener and its argument."""
+def test_w2_exotic_separators_above_decorated_target_use_physical_rows(tmp_path: Path):
+    """U01 §6.1: the outline and writer now agree on physical source rows.
+
+    FF/U+2028 inside an earlier string no longer trigger the old verification
+    refusal. The block lands above the decorator, changes no unrelated bytes,
+    maps to the requested method, and can be removed to restore every byte.
+    """
     import code_map  # noqa: F401  (KIT_SCRIPTS is on sys.path)
 
     repo = make_repo(tmp_path, WO_EXOTIC_FILES)
     before = read_bytes(repo, "pkg/exotic.py")
     proc = run_kit(repo, "tag", "Holder.meth", "demo")
-    assert proc.returncode == 1, (
-        f"expected a loud refusal, got rc {proc.returncode}: {proc.stdout!r}"
-    )
-    assert read_bytes(repo, "pkg/exotic.py") == before, "a refused tag must write nothing"
-    assert "restored" in proc.stderr.decode("utf-8")
+    assert proc.returncode == 0, proc.stderr
+    after = read_bytes(repo, "pkg/exotic.py")
+    _assert_insertion_byte_exact(after, before)
+    cut = before.index(b"    @decorator(")
+    assert after[:cut] == before[:cut]
+    assert after.endswith(before[cut:])
+    shown = slice_text(repo, "demo")
+    assert "## class `Holder`" in shown and "### method `meth(self)`" in shown
+    removed = run_kit(repo, "untag", "Holder.meth", "demo")
+    assert removed.returncode == 0, removed.stderr
+    assert read_bytes(repo, "pkg/exotic.py") == before
     # the translation itself aims exactly at the opener row the WorkOrder
     # names: one contiguous insertion before `    @decorator(`.
     text = before.decode("utf-8")

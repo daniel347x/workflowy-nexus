@@ -272,6 +272,9 @@ _FORBIDDEN = (
 
 
 def test_forbidden_callables_are_never_entered(tmp_path, monkeypatch):
+    # The witness compares behavior with/without forbidden writers, not the
+    # wall clock. Crossing a second between two runs must not change its oracle.
+    monkeypatch.setattr(nmc, "_warn_name", lambda base: f"{base} [TS]")
     files = _all_fixture_files(tmp_path)
     expected = {
         name: bi.check_beacon_file(path, display_path=os.path.basename(path), repo_root=root)

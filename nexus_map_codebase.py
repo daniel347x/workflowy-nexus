@@ -30,6 +30,7 @@ from beacon_mutation_contract import (  # noqa: F401
     parse_beacon_field_lines,
     beacon_field_unknown_keys,
 )
+from beacon_source import SourceSnapshot, physical_source_lines, read_source_snapshot
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -1696,6 +1697,7 @@ def apply_markdown_beacons(
 #   role=ƒ _split_frontmatter_if_any(text),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Splits frontmatter and body on the shared physical-line model; Unicode separators within values never move subsequent heading coordinates.,
 # ]
 def _split_frontmatter_if_any(text: str | None) -> tuple[str | None, str]:
     """If text starts with valid YAML frontmatter, return (frontmatter, body).
@@ -1704,12 +1706,12 @@ def _split_frontmatter_if_any(text: str | None) -> tuple[str | None, str]:
     - First line exactly '---' (no leading/trailing spaces)
     - A matching closing '---' on a later line
 
-    If not present, returns (None, original_text).
+    If not present, returns (None, original_text). Only CRLF/CR/LF split rows.
     """
     if not isinstance(text, str):
         return None, ""
 
-    lines = text.splitlines()
+    lines = physical_source_lines(text)
     if not lines or lines[0].strip() != "---":
         return None, text
 
@@ -1738,18 +1740,19 @@ def _split_frontmatter_if_any(text: str | None) -> tuple[str | None, str]:
 #   role=ƒ _frontmatter_has_ignore_mdformat(frontmatter),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Reads the compatibility-only IGNORE_MDFORMAT frontmatter flag without splitting Unicode characters into source rows.,
 # ]
 def _frontmatter_has_ignore_mdformat(frontmatter: str | None) -> bool:
     """Return True if frontmatter contains IGNORE_MDFORMAT set to a truthy value.
 
     - Field name is matched case-insensitively: IGNORE_MDFORMAT
     - Values treated as true (case-insensitive): true, yes, on, 1
-    - Stops on first occurrence of the key.
+    - Stops on first occurrence of the key; only physical newlines split rows.
     """
     if not isinstance(frontmatter, str):
         return False
 
-    for raw in frontmatter.splitlines():
+    for raw in physical_source_lines(frontmatter):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -2036,16 +2039,20 @@ def _write_markdown_lines_sanitized(
 
 
 def _markdown_source_lines(text: str | None) -> list[str]:
-    """Split Markdown source into LF-oriented lines matching markdown-it maps.
+    """Legacy Markdown parse buffer over the shared physical-line rule.
 
-    Do NOT use ``str.splitlines()`` here: it treats vertical tab, form feed,
-    and other Unicode line separators as line breaks. Markdown source maps are
-    based on newline structure. A mismatch here corrupts body-range extraction.
+    Retains the existing terminal empty sentinel for callers that still use
+    the old block parser's ``[1:-1]`` collection. It is not a physical line:
+    FILE line counts come from the snapshot. Scanner migration removes this
+    sentinel with that parser, rather than silently losing an EOF field here.
+    Extracted views never strip an interior BOM a second time.
     """
     if not isinstance(text, str):
         return []
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    return normalized.split("\n")
+    lines = physical_source_lines(text)
+    if not text or text.endswith(("\r", "\n")):
+        lines.append("")
+    return lines
 
 
 # @beacon[
@@ -2053,21 +2060,23 @@ def _markdown_source_lines(text: str | None) -> list[str]:
 #   role=parse_markdown_structure(file_path: str),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
-#   comment=Parses Markdown into NEXUS node tree (AST). Phase 8 of F12+3 (post-write reconcile reads back from disk via this) — emits MD_PATH metadata for every heading. Suspect for spurious-UPDATE generation if MD_PATH ordering or whitespace round-trips differ from cache.,
+#   comment=Parses Markdown from one source snapshot or a single binary read; physical-line coordinates and a BOM-free parse view feed headings and beacons without changing disk bytes. Parse failures remain diagnostic nodes.,
 # ]
-def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
+def parse_markdown_structure(
+    file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
+) -> List[Dict[str, Any]]:
     """Parse Markdown into a NEXUS node tree using markdown-it-py.
 
     Parsing is a pure read: illegal C0 controls are sanitized only in the
     in-memory parse buffer, and mdformat is globally disabled. The preserved
     ``IGNORE_MDFORMAT`` frontmatter flag is currently a compatibility no-op.
-    Document order supplies priorities and the markdown-it token stream is
+    A supplied snapshot is never reopened. Document order supplies priorities and the markdown-it token stream is
     converted into the hierarchical NEXUS tree.
     """
     try:
-        # STEP 1: Load the Markdown source.
-        with open(file_path, 'r', encoding='utf-8') as f:
-            original_content_raw = f.read()
+        # STEP 1: All source views belong to the same binary observation.
+        snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+        original_content_raw = snapshot.normalized_text
         original_content = _strip_disallowed_markdown_control_chars(original_content_raw)
         # Parsing is a pure read. Illegal C0 controls are repaired only in the
         # in-memory parse buffer; a claimed CARTO owner will gain an explicit
@@ -2150,7 +2159,7 @@ def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
         body_line_offset = 0
         if frontmatter is not None:
             # Opening '---' + frontmatter lines + closing '---'.
-            body_line_offset = len(frontmatter.splitlines()) + 2
+            body_line_offset = len(physical_source_lines(frontmatter)) + 2
         root_children = tokens_to_nexus_tree(
             tokens,
             source_lines=_markdown_source_lines(body_for_parse),
@@ -2194,6 +2203,8 @@ def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
         return root_children
         
     except Exception as e:
+        if diagnostics is not None:
+            diagnostics.append({"record": "outline_error", "file": file_path, "language": "markdown", "exception": str(e)})
         return [{"name": _warn_name("⚠️ MD Parse Error"), "note": str(e), "children": []}]
 
 # @beacon[
@@ -5683,21 +5694,19 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
 #   id=agent-kit@parse_file_outline_core,
 #   slice_labels=agent-kit-vendor,
 #   kind=ast,
-#   comment=Ungrouped core of parse_file_outline (R1): reads the file, walks the AST into the outline tree and applies Python beacons, returning the outline and the source lines; no virtual grouping and no parse-error handling -- errors propagate to the wrapper,
+#   comment=Ungrouped Python outline from a supplied snapshot or one binary read: BOM-free normalized AST input and shared physical lines drive beacon attachment; errors propagate to the public wrapper.,
 # ]
-def parse_file_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
-    """Ungrouped core of parse_file_outline (R1): the file read, the AST
-    walk and Python beacon attachment, moved verbatim out of the wrapper's
-    try block with their nested helpers. Returns ``(outline_nodes,
-    lines)``; no virtual grouping and no parse-error handling -- errors
-    propagate to the caller (the wrapper adds grouping and the Parse
-    Error node).
-    """
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
+def parse_file_outline_core(
+    file_path: str, *, snapshot: SourceSnapshot | None = None,
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Ungrouped AST walk and beacon attachment from one immutable observation.
 
-    tree = ast.parse(content, filename=file_path)
-    lines = content.splitlines()
+    A supplied snapshot performs no IO; the path-only call reads once. Returns
+    ``(outline_nodes, physical_lines)``. Errors propagate to the wrapper.
+    """
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    tree = ast.parse(snapshot.normalized_text, filename=file_path)
+    lines = list(snapshot.physical_lines)
     decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
 
     # @beacon[
@@ -5998,12 +6007,16 @@ def parse_file_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[
 #   role=parse_file_outline,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Public wrapper (R1): runs the ungrouped core parse_file_outline_core and applies virtual-group grouping; a parse failure returns the same Parse Error warning node as before,
+#   comment=Public Python snapshot/path wrapper: one ungrouped parse plus virtual grouping; preserves a distinguishable Parse Error sentinel and optional outline-error data instead of an authoritative empty outline.,
 # ]
-def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
+def parse_file_outline(
+    file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
+) -> List[Dict[str, Any]]:
     """Parse a single Python file into a NEXUS outline tree + beacon decorations.
 
     Steps (V1 Beacon-aware):
+    A supplied snapshot is never reopened. Parse failures retain a sentinel.
+
     1. Parse the file with `ast.parse` and build an AST-backed outline tree that
        records `ast_type`, `ast_name`, `ast_qualname`, `file_path`, and
        `orig_lineno_start_unused` / `orig_lineno_end_unused` for each node.
@@ -6017,7 +6030,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
     Span beacon nodes do not currently participate in the priority sequence.
     """
     try:
-        outline_nodes, lines = parse_file_outline_core(file_path)
+        outline_nodes, lines = parse_file_outline_core(file_path, snapshot=snapshot)
         return group_outline_by_carto_markers(
             lines=lines,
             outline_nodes=outline_nodes,
@@ -6025,6 +6038,8 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
             comment_style="python",
         )
     except Exception as e:
+        if diagnostics is not None:
+            diagnostics.append({"record": "outline_error", "file": file_path, "language": "python", "exception": str(e)})
         return [{
             "name": _warn_name("⚠️ Parse Error"),
             "note": str(e),
@@ -6604,13 +6619,14 @@ def _js_body_node(fn_node: Any) -> Any:
 #   role=JsTsOutlineContext,
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Per-parse JS/TS outline context. Encapsulates file/source data, the Vue line_offset0 + qual_prefix configuration, and the shared priority counter so both outline builders can invoke a single shared _js_walk function.,
+#   comment=Per-parse JS/TS context from one physical-line source view: path construction delegates through a snapshot and text construction normalizes only CRLF/CR; one walker shares Vue offsets and priorities.,
 # ]
 @dataclass
 class JsTsOutlineContext:
     """Per-parse JS/TS outline context shared by both outline builders.
 
-    Constructed once per outline-builder invocation. The same context
+    Constructed once per outline-builder invocation from the snapshot parse
+    view (or an extracted section of it). The same context
     object is threaded unchanged through every recursive call into
     ``_js_walk``; only ``qual_prefix`` (the recursive ancestry) and
     ``scope_state`` (per-scope mutable parser state) vary by recursion.
@@ -6650,34 +6666,11 @@ class JsTsOutlineContext:
 
     @classmethod
     def from_file(cls, file_path: str, language_name: str) -> "JsTsOutlineContext":
-        """Build a context for whole-file JS/TS parsing.
-
-        Reads ``file_path`` from disk, parses with Tree-sitter, and
-        precomputes the comment mask. ``line_offset0=0`` and
-        ``qual_prefix=None`` (defaults) so abs/local and ast/inner are
-        identical -- the whole-file case is the no-op Vue configuration.
-        """
-        with open(file_path, "r", encoding="utf-8") as f:
-            source_text = f.read()
-        source_bytes = source_text.encode("utf-8")
-        parser = Parser()
-        language = get_language(language_name)  # type: ignore[operator]
-        parser.language = language
-        tree = parser.parse(source_bytes)
-        root = tree.root_node
-        lines = source_text.splitlines()
-        n = len(lines)
-        comment_mask, cleaned_comments = _build_js_comment_mask(lines)
-        return cls(
-            file_path=file_path,
-            source_text=source_text,
-            source_bytes=source_bytes,
-            language_name=language_name,
-            root=root,
-            lines=lines,
-            n=n,
-            comment_mask=comment_mask,
-            cleaned_comments=cleaned_comments,
+        """Read once in binary mode and delegate to the text-input constructor."""
+        snapshot = read_source_snapshot(file_path)
+        return cls.from_source(
+            source_text=snapshot.parse_text, file_path=file_path,
+            language_name=language_name, line_offset0=0, qual_prefix=None,
         )
 
     @classmethod
@@ -6688,9 +6681,13 @@ class JsTsOutlineContext:
         file_path: str,
         language_name: str,
         line_offset0: int,
-        qual_prefix: str,
+        qual_prefix: str | None,
     ) -> "JsTsOutlineContext":
-        """Build a context for parsing a JS/TS source string (Vue case).
+        """Build a context from a whole-file parse view or extracted Vue text.
+
+        CRLF/CR become LF for tree-sitter row coordinates, and only physical
+        newlines split ``lines``. BOM removal belongs to the file snapshot;
+        an interior BOM in an extracted section remains ordinary source data.
 
         ``source_text`` is the extracted ``<script>`` block content,
         ``line_offset0`` is the 0-based file row where source_text line 1
@@ -6698,13 +6695,14 @@ class JsTsOutlineContext:
         ``qualify(...)`` so script-block qualnames don't collide between
         multiple ``<script>`` blocks in the same .vue file.
         """
+        source_text = source_text.replace("\r\n", "\n").replace("\r", "\n")
         source_bytes = source_text.encode("utf-8")
         parser = Parser()
         language = get_language(language_name)  # type: ignore[operator]
         parser.language = language
         tree = parser.parse(source_bytes)
         root = tree.root_node
-        lines = source_text.splitlines()
+        lines = physical_source_lines(source_text)
         n = len(lines)
         comment_mask, cleaned_comments = _build_js_comment_mask(lines)
         return cls(
@@ -7346,13 +7344,15 @@ def _js_walk(
 #   id=agent-kit@parse_js_ts_outline_core,
 #   slice_labels=agent-kit-vendor,
 #   kind=ast,
-#   comment=Ungrouped core of parse_js_ts_outline (R1): maps the extension to a tree-sitter language name, parses the file and walks the outline, then parses and applies JS/TS beacons; assumes tree-sitter is importable and does no grouping and no parse-error handling -- errors propagate to the wrapper,
+#   comment=Ungrouped JS/TS outline from a supplied snapshot or one binary read: one normalized physical-line parse view feeds tree-sitter and beacon attachment; errors propagate to the wrapper.,
 # ]
-def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
+def parse_js_ts_outline_core(
+    file_path: str, *, snapshot: SourceSnapshot | None = None,
+) -> tuple[List[Dict[str, Any]], List[str]]:
     """Ungrouped core of parse_js_ts_outline (R1): the extension-to-language
     mapping, the tree-sitter parse via ``JsTsOutlineContext``, the outline
-    walk and JS/TS beacon attachment, moved verbatim out of the wrapper's
-    try block. Returns ``(outline_nodes, ctx.lines)``; assumes tree-sitter
+    walk and JS/TS beacon attachment, all from the same snapshot (a supplied
+    observation is never reopened). Returns ``(outline_nodes, ctx.lines)``; assumes tree-sitter
     is importable; no virtual grouping and no parse-error handling.
     """
     ext = os.path.splitext(file_path)[1].lower()
@@ -7361,7 +7361,11 @@ def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List
         language_name = "typescript"
     elif ext == ".tsx":
         language_name = "tsx"
-    ctx = JsTsOutlineContext.from_file(file_path, language_name)
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    ctx = JsTsOutlineContext.from_source(
+        source_text=snapshot.parse_text, file_path=file_path,
+        language_name=language_name, line_offset0=0, qual_prefix=None,
+    )
 
     outline_nodes = _js_walk(ctx.root, ctx)
 
@@ -7379,12 +7383,14 @@ def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List
 #   role=parse_js_ts_outline,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Public wrapper (R1): checks the extension and tree-sitter availability, runs the ungrouped core parse_js_ts_outline_core and applies virtual-group grouping; a parse failure returns the same Parse Error (JS/TS) warning node,
+#   comment=Public JS/TS snapshot/path wrapper: checks parser availability then groups one ungrouped snapshot parse; failures retain the Parse Error node and optional outline-error data.,
 # ]
-def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
+def parse_js_ts_outline(
+    file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
+) -> List[Dict[str, Any]]:
     """Parse a single JavaScript / TypeScript file into a NEXUS outline tree.
 
-    This mirrors parse_file_outline for Python but uses Tree-sitter to
+    A supplied snapshot performs no source read. This mirrors parse_file_outline for Python but uses Tree-sitter to
     discover classes, functions, and methods and produces nodes with the
     same schema (ast_type, ast_name, ast_qualname, file_path,
     orig_lineno_start_unused, orig_lineno_end_unused, children, priority).
@@ -7416,7 +7422,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         language_name = "tsx"
 
     try:
-        outline_nodes, lines = parse_js_ts_outline_core(file_path)
+        outline_nodes, lines = parse_js_ts_outline_core(file_path, snapshot=snapshot)
         return group_outline_by_carto_markers(
             lines=lines,
             outline_nodes=outline_nodes,
@@ -7424,6 +7430,8 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
             comment_style="js_ts",
         )
     except Exception as e:  # pragma: no cover - safety net
+        if diagnostics is not None:
+            diagnostics.append({"record": "outline_error", "file": file_path, "language": "js_ts", "exception": str(e)})
         return [{
             "name": _warn_name("⚠️ Parse Error (JS/TS)"),
             "note": str(e),
@@ -7482,6 +7490,7 @@ def _vue_rebase_beacons(
 #   role=ƒ _parse_js_ts_outline_from_source(),
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
+#   comment=Builds a Vue script outline entirely from the section's physical-line parse view; one JS/TS context rebases coordinates and returns local failure data without reopening the file.,
 # ]
 def _parse_js_ts_outline_from_source(
     *,
@@ -7490,8 +7499,12 @@ def _parse_js_ts_outline_from_source(
     language_name: str,
     line_offset0: int,
     vue_qual_prefix: str,
+    diagnostics: list | None = None,
 ) -> List[Dict[str, Any]]:
-    """Parse JS/TS AST from a source string and rebase node line numbers.
+    """Parse JS/TS AST from a physical-line text view and rebase node lines.
+
+    The file path is identity only; this adapter never reopens it. A local
+    parser failure remains a diagnostic node and optionally structured data.
 
     Used by ``parse_vue_outline`` to outline each ``<script>`` block in a
     Vue Single-File Component. The two arguments that make this distinct
@@ -7545,6 +7558,8 @@ def _parse_js_ts_outline_from_source(
         return _js_walk(ctx.root, ctx)
 
     except Exception as e:  # pragma: no cover
+        if diagnostics is not None:
+            diagnostics.append({"record": "outline_error", "file": file_path, "language": "vue_script", "exception": str(e), "line_offset0": line_offset0})
         return [{
             "name": _warn_name("⚠️ Parse Error (VUE script JS/TS)"),
             "note": str(e),
@@ -7622,19 +7637,18 @@ def _vue_sfc_sections(source_bytes: bytes, root: Any) -> list[dict[str, Any]]:
 #   id=auto-beacon@_vue_section_beacons-sfcb,
 #   slice_labels=carto-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=THE per-section beacon parse of a Vue SFC: template sections through the Markdown parser, script and style through the JS parser, rebased to file lines. Extracted from parse_vue_outline's three branches; an optional diagnostics= list receives the section parser's records, rebased the same way.,
+#   comment=THE per-section Vue beacon parse: shared physical source lines, template via Markdown and script/style via JS, with beacon and optional diagnostic lines rebased to the file. Section-bounded structural records are still supplied by those parsers.,
 # ]
 def _vue_section_beacons(
     section: dict[str, Any], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    """Parse one ``_vue_sfc_sections`` section's beacon blocks with the parser
-    that section type uses and rebase them to file lines.
+    """Parse one section's physical source rows and rebase them to file lines.
 
     ``diagnostics``, when a list, receives the section parser's diagnostics
     records with ``line`` / ``end_line`` / ``opener_line`` rebased to file
     lines.
     """
-    local_lines = str(section.get("raw_text") or "").splitlines()
+    local_lines = physical_source_lines(str(section.get("raw_text") or ""))
     content_row0 = int(section.get("content_row0") or 0)
     section_type = section.get("type")
     local_diagnostics: list | None = [] if diagnostics is not None else None
@@ -7658,9 +7672,11 @@ def _vue_section_beacons(
 #   role=ƒ parse_vue_outline(file_path: str),
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Builds a .vue file's section nodes (template / script / style). The section split is _vue_sfc_sections over _parse_vue_sfc_tree (only the tree-sitter parse becomes the Parse Error (VUE) node) and each section's beacons come from _vue_section_beacons: both extracted, shared with the beacon check.,
+#   comment=Builds Vue section nodes from one supplied snapshot or binary read; normalized physical rows feed the shared SFC split and per-section outline/beacon adapters. Source and script failures remain local diagnostic nodes/data.,
 # ]
-def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
+def parse_vue_outline(
+    file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
+) -> List[Dict[str, Any]]:
     """Parse a Vue SFC (.vue) file into deterministic section subnodes.
 
     Structure:
@@ -7668,7 +7684,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
       - ⦿ <script ...> / <script setup ...> (AST + span beacons)
       - ⦿ <style ...> (span beacons only, MVP)
 
-    Script AST nodes are built by running the existing JS/TS outline builder
+    A supplied snapshot is never reopened. Script AST nodes are built by running the existing JS/TS outline builder
     against the extracted script raw_text, then rebasing line numbers back
     into the .vue file.
     """
@@ -7684,21 +7700,24 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
         }]
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            source_text = f.read()
+        snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
     except Exception as e:  # noqa: BLE001
+        if diagnostics is not None:
+            diagnostics.append({"record": "source_error", "file": file_path, "language": "vue", "exception": str(e)})
         return [{
             "name": _warn_name("⚠️ Parse Error (VUE)"),
             "note": f"failed_to_read_file: {e}",
             "children": [],
         }]
 
-    source_bytes = source_text.encode("utf-8")
-    file_lines = source_text.splitlines()
+    source_bytes = snapshot.normalized_text.encode("utf-8")
+    file_lines = list(snapshot.physical_lines)
 
     try:
         root = _parse_vue_sfc_tree(source_bytes)
     except Exception as e:  # pragma: no cover
+        if diagnostics is not None:
+            diagnostics.append({"record": "outline_error", "file": file_path, "language": "vue", "exception": str(e)})
         return [{
             "name": _warn_name("⚠️ Parse Error (VUE)"),
             "note": str(e),
@@ -7789,11 +7808,12 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
                 language_name=lang,
                 line_offset0=content_row0,
                 vue_qual_prefix=vue_prefix,
+                diagnostics=diagnostics,
             )
 
             # Attach JS/TS beacons inside this script block.
             try:
-                local_lines = raw_text_str.splitlines()
+                local_lines = physical_source_lines(raw_text_str)
                 beacons_abs = _vue_section_beacons(blk)
                 apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs)
                 outline_nodes = group_outline_by_carto_markers(
@@ -7880,11 +7900,84 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
 # Phase 1 JS/TS: directory + single-file dispatcher. This will be extended
 # to call the JS/TS outline builder (parse_js_ts_outline) for .js/.ts/.tsx
 # files alongside parse_file_outline for Python.
+_SOURCE_FILE_KINDS = {
+    ".py": ("python", EMOJI_PYTHON),
+    ".md": ("markdown", EMOJI_MARKDOWN),
+    ".js": ("js_ts", EMOJI_JS), ".jsx": ("js_ts", EMOJI_JS),
+    ".ts": ("js_ts", EMOJI_TS), ".tsx": ("js_ts", EMOJI_TS),
+    ".vue": ("vue", EMOJI_VUE), ".sql": ("sql", EMOJI_SQL),
+    ".sh": ("shell", EMOJI_SHELL),
+    ".yml": ("yaml", EMOJI_FILE), ".yaml": ("yaml", EMOJI_FILE),
+}
+
+
+def _source_file_error(
+    path: str, error: Exception, *, repo_root: str | None, diagnostics: list | None,
+    line_count: int | None = None, record: str = "source_error",
+) -> dict[str, Any]:
+    """Keep one failed source visible without inventing an empty parse result."""
+    language, icon = _SOURCE_FILE_KINDS.get(os.path.splitext(path)[1].lower(), (None, EMOJI_FILE))
+    if diagnostics is not None:
+        diagnostics.append({"record": record, "file": path, "language": language, "exception": str(error)})
+    # Generic binary files were and remain leaves, not failed semantic outlines.
+    children = [] if language is None else [{
+        "name": _warn_name("⚠️ Parse Error"), "note": str(error), "children": [],
+    }]
+    return {"name": f"{icon} {os.path.basename(path)}",
+            "note": format_file_note(path, line_count=line_count, repo_root=repo_root),
+            "children": children}
+
+
+# @beacon[
+#   id=beacon-source@map_source_snapshot,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+#   comment=Maps one immutable source observation entirely in memory: outline, beacon attachment and FILE line count share its BOM-free physical-line view; a failed outline stays a diagnostic node and never an authoritative empty tree.,
+# ]
+def map_source_snapshot(
+    snapshot: SourceSnapshot, repo_root: str | None = None, diagnostics: list | None = None,
+) -> Dict[str, Any]:
+    """Single-file mapping from supplied bytes, without reopening the source.
+
+    Path identity is supplied by the snapshot. Ignore discovery belongs to the
+    path/directory adapter, not this pure mapping seam. Generic files remain
+    leaves; supported language failures remain visible diagnostic nodes/data.
+    """
+    path = snapshot.canonical_path
+    language, icon = _SOURCE_FILE_KINDS.get(os.path.splitext(path)[1].lower(), (None, EMOJI_FILE))
+    lines = list(snapshot.physical_lines)
+    try:
+        if language == "python":
+            children = parse_file_outline(path, snapshot=snapshot, diagnostics=diagnostics)
+        elif language == "markdown":
+            children = parse_markdown_structure(path, snapshot=snapshot, diagnostics=diagnostics)
+        elif language == "js_ts":
+            children = parse_js_ts_outline(path, snapshot=snapshot, diagnostics=diagnostics)
+        elif language == "vue":
+            children = parse_vue_outline(path, snapshot=snapshot, diagnostics=diagnostics)
+        elif language in {"sql", "shell", "yaml"}:
+            parser, apply = {"sql": (parse_sql_beacon_blocks, apply_sql_beacons),
+                             "shell": (parse_sh_beacon_blocks, apply_sh_beacons),
+                             "yaml": (parse_yaml_beacon_blocks, apply_yaml_beacons)}[language]
+            beacons = parser(lines, diagnostics=diagnostics)
+            children = []
+            apply(lines, children, beacons)
+        else:
+            children = []
+    except Exception as error:
+        return _source_file_error(path, error, repo_root=repo_root, diagnostics=diagnostics,
+                                  line_count=len(lines), record="outline_error")
+    return {"name": f"{icon} {os.path.basename(path)}",
+            "note": format_file_note(path, line_count=len(lines), repo_root=repo_root),
+            "children": children}
+
+
 # @beacon[
 #   id=auto-beacon@map_codebase,
 #   role=ƒ map_codebase(root_path: str, include_exts: List[str], exclude_patterns: List[str]),
 #   slice_labels=carto-js-ts,nexus-path-resolution-logic,carto-fwd-source,agent-kit,
 #   kind=ast,
+#   comment=Path adapter for snapshot mapping: reads each file once in binary mode, retains ignore/filter policy, and contains decode/outline failures per directory entry so later siblings still map.,
 # ]
 def map_codebase(
     root_path: str,
@@ -7892,9 +7985,11 @@ def map_codebase(
     exclude_patterns: List[str] = None,
     *,
     repo_root: str | None = None,
+    diagnostics: list | None = None,
 ) -> Dict[str, Any]:
     """
-    Wraps the inner file parsing into a directory walker.
+    Read each source once and delegate to map_source_snapshot. Directory errors
+    are entry-local and optionally recorded; a bad file never drops siblings.
     Returns a single root NEXUS node representing the codebase tree.
 
     NOTE: This function is used to initialize a Cartographer codebase map
@@ -8024,40 +8119,33 @@ def map_codebase(
     elif os.path.isdir(root_path):
         repo_root_for_notes = root_path
 
-    # @beacon[
-    #   id=auto-beacon@map_codebase.should_include-td2v,
-    #   role=ƒ should_include(name: str),
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def should_include(name: str) -> bool:
-        if exclude_patterns:
-            for pat in exclude_patterns:
-                if pat in name:
-                    return False
-
-        if _is_ignored_name(name):
-            return False
-
-        # If include list is provided, must match extension (files only)
-        if include_exts:
-            _, ext = os.path.splitext(name)
-            if ext.lower() not in include_exts:
-                return False
-        return True
+    def map_path(path: str) -> Dict[str, Any]:
+        try:
+            return map_source_snapshot(read_source_snapshot(path), repo_root=repo_root_for_notes,
+                                       diagnostics=diagnostics)
+        except Exception as error:
+            return _source_file_error(path, error, repo_root=repo_root_for_notes, diagnostics=diagnostics)
 
     # @beacon[
     #   id=auto-beacon@map_codebase.scan_dir-k123,
     #   role=ƒ scan_dir(current_path: str),
     #   slice_labels=carto-fwd-source,
     #   kind=ast,
+    #   comment=Walks one directory with independent item containment: a read/decode/parse failure adds its own diagnostic node and never skips later files or subdirectories.,
     # ]
     def scan_dir(current_path: str) -> List[Dict[str, Any]]:
+        """Contain each directory entry independently, not the entire loop."""
         nodes = []
         try:
             items = sorted(os.listdir(current_path))
-            for item in items:
-                full_path = os.path.join(current_path, item)
+        except Exception as error:
+            if diagnostics is not None:
+                diagnostics.append({"record": "source_error", "file": current_path,
+                                    "language": None, "exception": str(error)})
+            return [{"name": _warn_name("⚠️ Parse Error"), "note": str(error), "children": []}]
+        for item in items:
+            full_path = os.path.join(current_path, item)
+            try:
 
                 # Ignore hidden/system dirs
                 if item.startswith('.') or item == "__pycache__":
@@ -8090,156 +8178,16 @@ def map_codebase(
                     if include_exts and ext not in include_exts:
                         continue
 
-                    # Dispatch
-                    line_count: Optional[int] = None
-                    if ext == '.py':
-                        icon = EMOJI_PYTHON
-                        children = parse_file_outline(full_path)
-                        line_count = _get_line_count(full_path)
-                    elif ext == '.md':
-                        icon = EMOJI_MARKDOWN
-                        children = parse_markdown_structure(full_path)
-                        line_count = _get_line_count(full_path)
-                    elif ext in {'.js', '.jsx'}:
-                        icon = EMOJI_JS
-                        children = parse_js_ts_outline(full_path)
-                        line_count = _get_line_count(full_path)
-                    elif ext in {'.ts', '.tsx'}:
-                        icon = EMOJI_TS
-                        children = parse_js_ts_outline(full_path)
-                        line_count = _get_line_count(full_path)
-                    elif ext == '.vue':
-                        icon = EMOJI_VUE
-                        children = parse_vue_outline(full_path)
-                        line_count = _get_line_count(full_path)
-                    elif ext == '.sql':
-                        icon = EMOJI_SQL
-                        with open(full_path, 'r', encoding='utf-8') as f:
-                            sql_lines = f.read().splitlines()
-                        line_count = len(sql_lines)
-                        children: List[Dict[str, Any]] = []
-                        sql_beacons = parse_sql_beacon_blocks(sql_lines)
-                        apply_sql_beacons(sql_lines, children, sql_beacons)
-                    elif ext == '.sh':
-                        icon = EMOJI_SHELL
-                        with open(full_path, 'r', encoding='utf-8') as f:
-                            sh_lines = f.read().splitlines()
-                        line_count = len(sh_lines)
-                        children = []
-                        sh_beacons = parse_sh_beacon_blocks(sh_lines)
-                        apply_sh_beacons(sh_lines, children, sh_beacons)
-                    else:
-                        icon = EMOJI_FILE
-                        children = []  # Generic file = Leaf node
-                        line_count = _get_line_count(full_path)
-
-                    note = format_file_note(full_path, line_count=line_count, repo_root=repo_root_for_notes)
-
-                    nodes.append({
-                        "name": f"{icon} {item}",
-                        "note": note,
-                        "children": children,
-                    })
-
-        except Exception as e:
-            print(f"Error scanning {current_path}: {e}")
+                    nodes.append(map_path(full_path))
+            except Exception as error:
+                nodes.append(_source_file_error(full_path, error, repo_root=repo_root_for_notes,
+                                                diagnostics=diagnostics))
 
         return nodes
 
     root_name = os.path.basename(root_path) or "Source Code"
     if os.path.isfile(root_path):
-        # Single file mode dispatch
-        _, ext = os.path.splitext(root_path)
-        ext = ext.lower()
-        if ext == '.py':
-            children = parse_file_outline(root_path)
-            lc = _get_line_count(root_path)
-            note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_PYTHON} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children
-            }
-        elif ext == '.md':
-            children = parse_markdown_structure(root_path)
-            lc = _get_line_count(root_path)
-            note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_MARKDOWN} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children
-            }
-        elif ext in ('.js', '.jsx'):
-            children = parse_js_ts_outline(root_path)
-            lc = _get_line_count(root_path)
-            note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_JS} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        elif ext in ('.ts', '.tsx'):
-            children = parse_js_ts_outline(root_path)
-            lc = _get_line_count(root_path)
-            note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_TS} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        elif ext == '.vue':
-            children = parse_vue_outline(root_path)
-            lc = _get_line_count(root_path)
-            note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_VUE} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        elif ext == '.sql':
-            with open(root_path, 'r', encoding='utf-8') as f:
-                sql_lines = f.read().splitlines()
-            children: List[Dict[str, Any]] = []
-            sql_beacons = parse_sql_beacon_blocks(sql_lines)
-            apply_sql_beacons(sql_lines, children, sql_beacons)
-            note = format_file_note(root_path, line_count=len(sql_lines), repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_SQL} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        elif ext == '.sh':
-            with open(root_path, 'r', encoding='utf-8') as f:
-                sh_lines = f.read().splitlines()
-            children: List[Dict[str, Any]] = []
-            sh_beacons = parse_sh_beacon_blocks(sh_lines)
-            apply_sh_beacons(sh_lines, children, sh_beacons)
-            note = format_file_note(root_path, line_count=len(sh_lines), repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_SHELL} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        elif ext in ('.yml', '.yaml'):
-            with open(root_path, 'r', encoding='utf-8') as f:
-                yml_lines = f.read().splitlines()
-            children: List[Dict[str, Any]] = []
-            yml_beacons = parse_yaml_beacon_blocks(yml_lines)
-            apply_yaml_beacons(yml_lines, children, yml_beacons)
-            note = format_file_note(root_path, line_count=len(yml_lines), repo_root=repo_root_for_notes)
-            return {
-                "name": f"{EMOJI_FILE} {os.path.basename(root_path)}",
-                "note": note,
-                "children": children,
-            }
-        else:
-             lc = _get_line_count(root_path)
-             note = format_file_note(root_path, line_count=lc, repo_root=repo_root_for_notes)
-             return {
-                "name": f"{EMOJI_FILE} {os.path.basename(root_path)}",
-                "note": note,
-                "children": []
-            }
+        return map_path(root_path)
     
     # Directory mode
     return {

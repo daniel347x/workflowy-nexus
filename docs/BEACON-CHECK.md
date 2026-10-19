@@ -209,6 +209,15 @@ are read, parsed and mapped in a worker thread. The tests prove the checked
 files byte-for-byte and mtime unchanged, and that every write, lease, refresh,
 job and Workflowy entry point is never entered.
 
+The single-file mapper uses one immutable binary source snapshot for its
+outline, beacon attachment and `LINE COUNT`. A leading UTF-8 BOM is absent
+only from the parse view; CRLF, CR and LF are physical line boundaries, while
+Unicode separators inside strings remain characters. Directory mapping
+contains an unreadable or failed source entry and continues its siblings,
+retaining a diagnostic node for that entry. This does not yet join the
+check's separate reads (T3.3), change protected refresh reconciliation, or
+replace the block grammar described in the gaps above.
+
 ## Relation to map.refresh and tags.ensure
 
 - **`beacon.map.refresh`** writes Workflowy and, on claimed runs, rewrites

@@ -1,6 +1,7 @@
 # Generated file: do not edit by hand. Regenerate it with the build script from the upstream source.
 
 import ast
+import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -296,6 +297,68 @@ def resolve_beacon_comment(
         )
 
     raise ValueError(f"unknown comment intent mode {intent.mode!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSnapshot:
+
+    canonical_path: str
+    raw_bytes: bytes
+    sha256: str
+    had_bom: bool
+    parse_text: str
+    physical_lines: tuple[str, ...]
+    line_endings: tuple[str, ...]
+    byte_offsets: tuple[int, ...]
+
+    @property
+    def normalized_text(self) -> str:
+        return self.parse_text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def byte_offset(self, line: int, column: int = 0) -> int:
+        return self.byte_offsets[line - 1] + len(self.physical_lines[line - 1][:column].encode("utf-8"))
+
+
+def source_snapshot_from_bytes(raw_bytes: bytes, canonical_path: str = "") -> SourceSnapshot:
+    raw = bytes(raw_bytes)
+    had_bom = raw.startswith(b"\xef\xbb\xbf")
+    bom_size = 3 if had_bom else 0
+    text = raw[bom_size:].decode("utf-8")
+    lines, endings = _physical_source_parts(text)
+    offsets = [bom_size]
+    for line, ending in zip(lines, endings):
+        offsets.append(offsets[-1] + len((line + ending).encode("utf-8")))
+    return SourceSnapshot(
+        canonical_path=str(canonical_path), raw_bytes=raw,
+        sha256=hashlib.sha256(raw).hexdigest(), had_bom=had_bom,
+        parse_text=text, physical_lines=tuple(lines),
+        line_endings=tuple(endings), byte_offsets=tuple(offsets),
+    )
+
+
+def read_source_snapshot(path: str | os.PathLike[str]) -> SourceSnapshot:
+    canonical_path = os.path.realpath(os.fspath(path))
+    with open(canonical_path, "rb") as stream:
+        raw = stream.read()
+    return source_snapshot_from_bytes(raw, canonical_path=canonical_path)
+
+
+def _physical_source_parts(text: str) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    endings: list[str] = []
+    cursor = 0
+    for match in re.finditer(r"\r\n|\r|\n", text):
+        lines.append(text[cursor:match.start()])
+        endings.append(match.group())
+        cursor = match.end()
+    if cursor < len(text):
+        lines.append(text[cursor:])
+        endings.append("")
+    return lines, endings
+
+
+def physical_source_lines(text: str) -> list[str]:
+    return _physical_source_parts(text)[0]
 
 
 EMOJI_CLASS = "📦"
@@ -1244,12 +1307,12 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
                         break
 
 
-def parse_file_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    tree = ast.parse(content, filename=file_path)
-    lines = content.splitlines()
+def parse_file_outline_core(
+    file_path: str, *, snapshot: SourceSnapshot | None = None,
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    tree = ast.parse(snapshot.normalized_text, filename=file_path)
+    lines = list(snapshot.physical_lines)
     decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
 
     def _extract_ast_comment_context(start_lineno: int, decor_start: Optional[int]) -> list[str]:
@@ -1687,27 +1750,10 @@ class JsTsOutlineContext:
 
     @classmethod
     def from_file(cls, file_path: str, language_name: str) -> "JsTsOutlineContext":
-        with open(file_path, "r", encoding="utf-8") as f:
-            source_text = f.read()
-        source_bytes = source_text.encode("utf-8")
-        parser = Parser()
-        language = get_language(language_name)
-        parser.language = language
-        tree = parser.parse(source_bytes)
-        root = tree.root_node
-        lines = source_text.splitlines()
-        n = len(lines)
-        comment_mask, cleaned_comments = _build_js_comment_mask(lines)
-        return cls(
-            file_path=file_path,
-            source_text=source_text,
-            source_bytes=source_bytes,
-            language_name=language_name,
-            root=root,
-            lines=lines,
-            n=n,
-            comment_mask=comment_mask,
-            cleaned_comments=cleaned_comments,
+        snapshot = read_source_snapshot(file_path)
+        return cls.from_source(
+            source_text=snapshot.parse_text, file_path=file_path,
+            language_name=language_name, line_offset0=0, qual_prefix=None,
         )
 
     @classmethod
@@ -1718,15 +1764,16 @@ class JsTsOutlineContext:
         file_path: str,
         language_name: str,
         line_offset0: int,
-        qual_prefix: str,
+        qual_prefix: str | None,
     ) -> "JsTsOutlineContext":
+        source_text = source_text.replace("\r\n", "\n").replace("\r", "\n")
         source_bytes = source_text.encode("utf-8")
         parser = Parser()
         language = get_language(language_name)
         parser.language = language
         tree = parser.parse(source_bytes)
         root = tree.root_node
-        lines = source_text.splitlines()
+        lines = physical_source_lines(source_text)
         n = len(lines)
         comment_mask, cleaned_comments = _build_js_comment_mask(lines)
         return cls(
@@ -2172,14 +2219,20 @@ def _js_walk(
     return results
 
 
-def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
+def parse_js_ts_outline_core(
+    file_path: str, *, snapshot: SourceSnapshot | None = None,
+) -> tuple[List[Dict[str, Any]], List[str]]:
     ext = os.path.splitext(file_path)[1].lower()
     language_name = "javascript"
     if ext == ".ts":
         language_name = "typescript"
     elif ext == ".tsx":
         language_name = "tsx"
-    ctx = JsTsOutlineContext.from_file(file_path, language_name)
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    ctx = JsTsOutlineContext.from_source(
+        source_text=snapshot.parse_text, file_path=file_path,
+        language_name=language_name, line_offset0=0, qual_prefix=None,
+    )
 
     outline_nodes = _js_walk(ctx.root, ctx)
 
