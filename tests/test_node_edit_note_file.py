@@ -98,7 +98,7 @@ def test_replace_note_existing_identity_title_children_and_file_unchanged(monkey
     client.move_node.assert_not_awaited()
     client.delete_node.assert_not_awaited()
     client.get_node.assert_not_awaited()  # no new live read beyond ordinary note=
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     reader.assert_called_once_with(str(path), context="node.edit")
     assert current_operation_cache(required=False) is None
 

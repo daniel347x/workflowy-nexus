@@ -120,7 +120,7 @@ def test_global_single_replace_all_one_live_read_one_update(monkeypatch, tmp_pat
     assert client.update_node.await_args.args[1].note == "new &lt;\nnew &lt;"
     assert current.note == html.escape("old &lt;\nold &lt;")
     client.create_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     assert view.nodes_export == before and client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None
 

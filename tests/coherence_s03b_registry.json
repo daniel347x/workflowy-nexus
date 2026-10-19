@@ -31,7 +31,7 @@
       "slice_group.update": "config mutation; root_handle stored verbatim, never resolved against the cache",
       "slice_group.delete": "config mutation only"
     },
-    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the default 'consolidated' profile (identity decorator). Under the selectable 'legacy' profile, every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (S03-CR-03): the legacy surface is a first-class migrated cache surface — never a boundaryless loud failure, never a fail-soft render without cache context (_modal_cache_nodes_by_id re-raises CacheViewError). Cache-free legacy tools (the system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep their zero-coherence-work contracts and are never wrapped. Supersedes the CF-S03CR-01 fail-closed disposition (which treated the still-selectable legacy profile as unsupported)."
+    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the default 'consolidated' profile (identity decorator). Under the selectable 'legacy' profile, every cache-backed legacy tool is wrapped in ONE local-capture cache_operation_boundary at FastMCP registration (S03-CR-03): the legacy surface is a first-class migrated cache surface — never a boundaryless loud failure, never a fail-soft render without cache context (_modal_cache_nodes_by_id re-raises CacheViewError). Cache-free legacy tools (the system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep their zero-coherence-work contracts and are never wrapped. Supersedes the CF-S03CR-01 fail-closed disposition (which treated the still-selectable legacy profile as unsupported)."
   },
   "ws_actions": {
     "owns_boundary": {
@@ -211,8 +211,8 @@
       "file": "src/workflowy_mcp/client/api_client_core.py",
       "function": "WorkFlowyClientCore._adopt_coherence_head",
       "access_kind": "adoption_adapter",
-      "reason": "H2-a: the §7.1 operation-boundary adoption adapter",
-      "retirement_session": "never (permanent coherence seam)"
+      "reason": "Retained adoption adapter for dead worker paths until CUT-2B",
+      "retirement_session": "CUT-2B"
     },
     {
       "file": "src/workflowy_mcp/client/api_client_core.py",
@@ -662,14 +662,14 @@
       "gate": "_require_carto_launch_admission",
       "owner": "server._start_carto_refresh_job (all F12+1/4/5 and AST refresh fronts + beacon.map.refresh)",
       "first_side_effect": "job artifact creation + claim admission + common task scheduling",
-      "recheck": "prepared and ordinary daemon tasks recheck in server._run_carto_job after freshness and operation-boundary adoption, before preparation side effects and mutation dispatch, and again after acquiring the whole-life typed grant"
+      "recheck": "prepared and ordinary daemon tasks recheck in server._run_carto_job after freshness and operation-boundary capture, before preparation side effects and mutation dispatch, and again after acquiring the whole-life typed grant"
     },
     "carto:markdown_generate_launch": {
       "class": "refuse_under_hard_dirt",
       "gate": "_require_carto_launch_admission",
       "owner": "server._start_carto_markdown_generate_job",
       "first_side_effect": "dedupe/gate evaluation + job artifact creation + admission",
-      "recheck": "daemon task rechecks in server._run_carto_job after operation-boundary adoption and again under its typed FILE grant, before mutation dispatch"
+      "recheck": "daemon task rechecks in server._run_carto_job after operation-boundary capture and again under its typed FILE grant, before mutation dispatch"
     },
     "carto:bulk_apply_launch": {
       "class": "refuse_under_hard_dirt",
@@ -690,7 +690,7 @@
       "gate": "require_coherence_mutation_admission",
       "owner": "server._run_carto_job (refresh, Markdown and bulk apply)",
       "first_side_effect": "preparation or family work under the actual whole-life typed grant",
-      "recheck": "after B0 and operation-boundary adoption, before preparation and mutation dispatch, repeated after a waiting grant before the first effect"
+      "recheck": "after B0 and operation-boundary capture, before preparation and mutation dispatch, repeated after a waiting grant before the first effect"
     },
     "job:background_task": {
       "class": "refuse_under_hard_dirt",

@@ -280,6 +280,6 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
     client.get_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     assert client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None

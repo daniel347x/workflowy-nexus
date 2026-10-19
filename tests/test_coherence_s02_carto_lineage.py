@@ -190,12 +190,15 @@ async def _publish_base_via_refresh(client, tmp_path: Path, nodes):
 @async_test
 async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monkeypatch):
     """§13.1/N07: select the daemon's live view, never a newer disk file."""
+    from coherence_harness import publish_fixture_head
+
     def forbidden(*args, **kwargs):
         raise AssertionError("live-basis selection bootstrapped a worker snapshot")
     monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
+    publish_fixture_head(client, client._coherence_paths())
     # A lexically NEWER unreferenced legacy file must never be selected.
     newer = snapshot_dir / "99999999-999999-999999_pid1_nodes_export_snapshot.json"
     newer.write_text(
@@ -233,12 +236,15 @@ async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monke
 @async_test
 async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
     """§8/§13.1/N07: skip only freshness; borrow the live manifest-linked view."""
+    from coherence_harness import publish_fixture_head
+
     def forbidden(*args, **kwargs):
         raise AssertionError("skipped live basis loaded a worker snapshot")
     monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
+    publish_fixture_head(client, client._coherence_paths())
     monkeypatch.setattr(server, "get_client", lambda: client)
     server._set_cache_refresh_skip(True, 60.0)
     try:
@@ -261,6 +267,8 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
 async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monkeypatch):
     """§8: toggle ON but NO usable manifest base → the preflight refresh is
     required anyway (the toggle never suppresses into emptiness)."""
+    from coherence_harness import publish_fixture_head
+
     def forbidden(*args, **kwargs):
         raise AssertionError("required live basis loaded a worker snapshot")
     monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
@@ -299,6 +307,7 @@ async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monke
             expected_epoch_id=manifest.epoch_id,
             expected_head_seq=manifest.journal_head_seq,
         )
+        publish_fixture_head(client, paths)
 
     monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", fake_request)
     monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", fake_quiescent)

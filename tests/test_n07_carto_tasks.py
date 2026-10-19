@@ -3239,7 +3239,7 @@ async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(sc
     paths = make_coherence_root(scrubbed_runtime)
     bootstrap = read_manifest(paths, required=True)
     # A real schema-valid fixture manifest but deliberately NO basis file:
-    # current adoption supplies the live map, never a selected-file bootstrap.
+    # Current welded capture supplies the live map, never a selected-file bootstrap.
     base_path = str((scrubbed_runtime / "not-loaded-base.json").resolve())
     manifest = manifest_with_updates(bootstrap, base_snapshot_path=base_path,
                                     coherence_mode="transition", journal_head_seq=7)
@@ -3253,14 +3253,15 @@ async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(sc
         adopted.append(threading.get_ident())
         return SimpleNamespace(view=publisher.capture())
     client = SimpleNamespace(_adopt_coherence_head=adopt, _coherence_paths=lambda: paths,
-                             _cache_view_publisher=publisher)
+                             _cache_view_publisher=publisher,
+                             _capture_view_and_dirty=lambda: (publisher.capture(), frozenset()))
     def forbidden(*args, **kwargs):
         raise AssertionError("live basis loaded or wrote an independent execution snapshot")
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
     monkeypatch.setattr(snapshot_store, "write_snapshot_candidate", forbidden)
     selected = await server._carto_select_live_basis(client, "skipped")
-    assert adopted == [threading.get_ident()]
+    assert adopted == []  # CUT-2A ruling [ap:N7TRBR]: zero daemon-seam adoption.
     assert selected["cache_by_id"] is view.nodes_by_id, "live basis copied the account ID map"
     assert selected["snapshot_path"] == base_path
     assert selected["snapshot_lineage"] == {
@@ -3292,9 +3293,9 @@ async def test_admission_adapters_borrow_pinned_override_and_adopted_maps(scrubb
     override_map = LookupOnlyMap({"override": {"id": "override"}})
     selection_map = LookupOnlyMap({"selected": {"id": "selected"}})
     fresh_map = LookupOnlyMap({"fresh": {"id": "fresh"}})
-    async def adopt():
-        return SimpleNamespace(view=SimpleNamespace(nodes_by_id=fresh_map, adopted_sequence=8, epoch_id="fixture"))
-    monkeypatch.setattr(server, "get_client", lambda: SimpleNamespace(_adopt_coherence_head=adopt))
+    def capture():
+        return SimpleNamespace(nodes_by_id=fresh_map, adopted_sequence=8, epoch_id="fixture"), frozenset()
+    monkeypatch.setattr(server, "get_client", lambda: SimpleNamespace(_capture_view_and_dirty=capture))
     pinned = SimpleNamespace(nodes_by_id=pinned_map, view=SimpleNamespace(adopted_sequence=7, epoch_id="fixture"))
     token = operation_cache._OPERATION_CACHE_SNAPSHOT.set(None if case == "fallback" else pinned)
     seen = []

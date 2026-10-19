@@ -180,7 +180,7 @@ async def test_nested_boundary_same_authority_reuses_snapshot(tmp_path, monkeypa
     async with cache_operation_boundary(client, "outer") as outer:
         async with cache_operation_boundary(client, "inner") as inner:
             assert inner is outer
-    assert adoption_calls["count"] == 1
+    assert adoption_calls["count"] == 0  # CUT-2A L174; ruling [ap:4QQ9IS].
 
 
 @async_test
@@ -325,10 +325,15 @@ async def test_boundary_does_not_yield_on_sentinel(tmp_path, monkeypatch):
 @async_test
 async def test_capture_succeeds_once_base_published(tmp_path, monkeypatch):
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+
+    async def forbidden_adoption(**kwargs):
+        raise AssertionError("daemon boundary performed adoption")
+
+    monkeypatch.setattr(client, "_adopt_coherence_head", forbidden_adoption)
     async with cache_operation_boundary(client, "op") as snapshot:
         assert snapshot.nodes_by_id["A"]["name"] == "alpha"
         assert snapshot.nodes_export is snapshot.view.nodes_export
-        # Nested boundary reuses the SAME snapshot (no second adoption).
+        # Nested boundary reuses the SAME snapshot (zero adoption).
         async with cache_operation_boundary(client, "nested") as nested:
             assert nested is snapshot
     # Context resets after the boundary.
@@ -468,7 +473,7 @@ async def test_boundary_context_resets_on_cancellation(tmp_path, monkeypatch):
 @async_test
 async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monkeypatch):
     """§11.1: an inline-awaited ``@_ws_cache_boundary`` handler runs its
-    whole body inside exactly ONE operation boundary (one adoption, snapshot
+    whole body inside exactly ONE operation boundary (zero adoption, snapshot
     active inside), then resets its context."""
     from workflowy_mcp import server
 
@@ -494,7 +499,7 @@ async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monke
 
     assert await handler() == {"ok": True}
     assert seen == {"active": True, "label": "ws:test-inline"}
-    assert adoptions["count"] == 1
+    assert adoptions["count"] == 0
     assert current_operation_cache(required=False) is None
 
 
@@ -502,7 +507,7 @@ async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monke
 async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatch):
     """§11.2: a task-dispatched ``@_ws_cache_boundary`` handler spawned
     through ``create_isolated_context_task`` does NOT inherit the caller's
-    snapshot — it adopts its own generation (exactly one new adoption),
+    snapshot — it captures its own generation without adoption,
     runs with its snapshot active, and resets; the caller's snapshot is
     untouched."""
     from workflowy_mcp import server
@@ -534,7 +539,7 @@ async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatc
         assert current_operation_cache() is outer
         # The dispatched handler did NOT inherit the caller's snapshot: it
         # captured its OWN OperationCacheSnapshot (distinct operation
-        # identity) via its own adoption.  (The immutable view object may
+        # identity) via its own capture.  (The immutable view object may
         # legitimately be SHARED when the head has not advanced — the
         # already_current fast path returns the publisher's current view;
         # non-inheritance is a snapshot-level property, not a view-object
@@ -544,5 +549,5 @@ async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatc
         assert seen["snapshot"] is not outer
         assert seen["snapshot"].operation_id != outer.operation_id
         assert seen["snapshot"].view.adopted_sequence == outer.view.adopted_sequence
-    assert adoptions["count"] == 2  # outer + the handler's own (exactly one)
+    assert adoptions["count"] == 0  # both outer and isolated handler capture locally
     assert current_operation_cache(required=False) is None

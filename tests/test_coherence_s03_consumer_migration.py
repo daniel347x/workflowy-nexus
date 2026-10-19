@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 
 import pytest
-from coherence_harness import NOW, s02_node
+from coherence_harness import NOW, publish_fixture_head, s02_node
 
 from workflowy_mcp.coherence import (
     initialize_manifest_if_absent,
@@ -135,7 +135,7 @@ def _rename_transform(node_id: str, new_name: str):
 @async_test
 async def test_one_adoption_per_operation_despite_nested_helpers(tmp_path, monkeypatch):
     """§7.1: handle resolution, map building, and export all ride the ONE
-    adoption captured at the operation boundary — zero re-adoptions."""
+    local capture at the operation boundary — zero adoptions."""
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
     adoption_calls = {"count": 0}
     original = client._adopt_coherence_head
@@ -167,7 +167,7 @@ async def test_one_adoption_per_operation_despite_nested_helpers(tmp_path, monke
         assert resolved2["success"]
         assert resolved2["nodes_by_id"]["B"] is snapshot.nodes_by_id["B"]
 
-    assert adoption_calls["count"] == 1
+    assert adoption_calls["count"] == 0
 
 
 @async_test
@@ -262,7 +262,7 @@ CANONICAL_LEGACY_PROFILE_NOTE = (
     "the 37 @_legacy_tool surfaces are profile-gated off under the default "
     "'consolidated' profile (identity decorator). Under the selectable "
     "'legacy' profile, every cache-backed legacy tool is wrapped in ONE "
-    "journal-adoption cache_operation_boundary at FastMCP registration "
+    "local-capture cache_operation_boundary at FastMCP registration "
     "(S03-CR-03): the legacy surface is a first-class migrated cache surface "
     "— never a boundaryless loud failure, never a fail-soft render without "
     "cache context (_modal_cache_nodes_by_id re-raises CacheViewError). "
@@ -430,7 +430,7 @@ async def test_post_mutation_verifier_observes_own_writes(tmp_path, monkeypatch)
 
 @async_test
 async def test_two_operations_may_hold_different_heads(tmp_path, monkeypatch):
-    """§12.1: T1 keeps its pinned generation while T2 adopts a newer one;
+    """§12.1: T1 keeps its pinned generation while T2 captures a newer one;
     neither disturbs the other's objects."""
     from workflowy_mcp.coherence.effects import SemanticEffect
     from workflowy_mcp.coherence.journal_store import append_journal_transaction
@@ -445,8 +445,8 @@ async def test_two_operations_may_hold_different_heads(tmp_path, monkeypatch):
 
     async with cache_operation_boundary(client, "t1") as t1:
         head_before = t1.view.adopted_sequence
-        # Another writer appends a journal record; a SECOND, independently
-        # dispatched operation adopts the tail (T1 stays pinned).
+        # Publish the fixture writer's head locally before the independently
+        # dispatched operation captures it (T1 stays pinned).
         import os as _os
 
         from workflowy_mcp.coherence.schema import JournalProducer
@@ -466,6 +466,8 @@ async def test_two_operations_may_hold_different_heads(tmp_path, monkeypatch):
                 ownership_kind="none",
             ),
         )
+
+        publish_fixture_head(client, paths)
 
         async def second_operation():
             async with boundary(client, "t2") as t2:
@@ -580,7 +582,7 @@ async def test_a6_resolution_then_planning_stays_pinned(tmp_path, monkeypatch):
         # And a fresh resolution of the NEW node cannot see it either.
         resolved_new = resolve_uuid_like_node_handle("D", client=client)
         assert resolved_new["success"] is False
-    assert adoption_calls["count"] == 1
+    assert adoption_calls["count"] == 0
 
 
 @async_test
@@ -662,7 +664,7 @@ async def test_a6_mutation_plan_then_eager_patch_verification(tmp_path, monkeypa
         # The external head advance was never adopted mid-operation.
         assert "D" not in verifier.nodes_by_id
         assert verifier.operation_id == snapshot.operation_id
-    assert adoption_calls["count"] == 1
+    assert adoption_calls["count"] == 0
 
 
 @async_test

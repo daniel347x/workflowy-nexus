@@ -159,41 +159,29 @@ def _snapshot_for_view(
 #   role=capture_operation_cache,
 #   slice_labels=mci-cache-boundary,
 #   kind=ast,
+#   comment=Pins the publisher-current welded view and dirty set without journal adoption; an unpopulated view retains the existing refresh-required refusal.,
 # ]
 async def capture_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
-    """Adopt the manifest head once and pin one immutable snapshot (§7.1).
+    """Capture one immutable publisher-current snapshot without journal adoption.
 
     Seal item 8: an operation boundary is a CACHE-BACKED contract — the
-    unpopulated sentinel (no adopted cache) is never converted into an
+    unpopulated sentinel (no populated cache) is never converted into an
     empty-vault snapshot, which downstream consumers would misread as an
     authoritative zero-node vault.  The refusal uses the actionable
     refresh-required dialect, creates no snapshot, and sets no ContextVar.
     """
 
-    result = await client._adopt_coherence_head(cancel_check=cancel_check)
-    view = result.view
+    view, dirty = client._capture_view_and_dirty()
+    dirty_ids = frozenset(dirty)
     if is_unpopulated_view(view):
         raise CoherenceStateMissingError(
             "nodes-export cache lineage is not populated (bootstrap state); "
             "run an explicit cache refresh (system.cache.refresh) before "
             "cache-backed operations",
         )
-    # B1.1: weld the pinned view to the legacy dirty-ID bookkeeping under
-    # ONE publisher-synchronized read when the client provides the hook.
-    # The welded view is the publisher's CURRENT at capture time — never
-    # older than the adoption result (the publisher is monotonic), possibly
-    # a newer same-generation local COW successor, which is the correct
-    # cumulative local state for this operation to pin.
-    dirty_ids: frozenset = frozenset()
-    welded = getattr(client, "_capture_view_and_dirty", None)
-    if callable(welded):
-        welded_view, welded_dirty = welded()
-        if not is_unpopulated_view(welded_view):
-            view = welded_view
-            dirty_ids = frozenset(welded_dirty)
-    # S04 §7.6: capture the coherence boundary status AT this adoption
+    # S04 §7.6: capture the coherence boundary status AT this local capture
     # boundary (lock-free, complete-or-old) through the client's optional
     # hook.  Clients without the hook (coherence-internal test doubles,
     # harness fixtures) capture None — the read advisory then no-ops.
@@ -310,13 +298,13 @@ async def rebase_during_admission(
 #   id=coherence@operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=One adoption per cache-backed boundary with nested reuse and cancellation-safe reset; the typed-region orchestrator may finalize the first execution admission then uses proof-only snapshots for nested and later per-item admissions; isolated new operations clear both ContextVars and the existing COW bridge retains read-your-writes.,
+#   comment=One welded local capture per cache-backed boundary with nested reuse and cancellation-safe reset; the typed-region orchestrator may finalize the first execution admission then uses proof-only snapshots for nested and later per-item admissions; isolated new operations clear both ContextVars and the existing COW bridge retains read-your-writes.,
 # ]
 @asynccontextmanager
 async def cache_operation_boundary(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> AsyncIterator[OperationCacheSnapshot]:
-    """The ONE adoption boundary per cache-backed operation (§7.3).
+    """The ONE capture boundary per cache-backed operation.
 
     A nested boundary reuses the current task-local snapshot unchanged (no
     second manifest check).  Cancellation before capture leaves no
@@ -425,7 +413,7 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 #   id=coherence@pin-worker-operation-cache,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=Retained legacy S03-B Gate c process-lifetime worker pin for CUT-2B; no current daemon Cartographer task calls it. Daemon jobs and other async operations use cache_operation_boundary with automatic reset; the legacy worker capture and no-reset algorithm below stays unchanged.,
+#   comment=Retained dead-worker lifetime pin for CUT-2B: adopts once in its own body, then captures without adoption and never resets; daemon jobs use cache_operation_boundary.,
 # ]
 async def pin_worker_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
@@ -438,6 +426,7 @@ async def pin_worker_operation_cache(
     and async operations must use :func:`cache_operation_boundary` instead.
     """
 
+    await client._adopt_coherence_head()
     snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
     _OPERATION_CACHE_SNAPSHOT.set(snapshot)
     return snapshot

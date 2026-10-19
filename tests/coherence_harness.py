@@ -75,6 +75,29 @@ def make_base_snapshot(directory: Path, nodes: list[dict[str, Any]], *, name: st
     return target
 
 
+def publish_fixture_head(client: Any, paths: CoherencePaths) -> Any:
+    """Publish an isolated fixture's base/tail without changing its operation pin.
+
+    CUT-2A daemon boundaries capture the local publisher, not another actor's
+    manifest.  A non-clearing checkpoint offer keeps dirty/effect evidence.
+    """
+    from workflowy_mcp.coherence.schema import read_manifest
+    from workflowy_mcp.coherence.snapshot_store import materialize_current_payload
+
+    manifest = read_manifest(paths, required=True)
+    materialized = materialize_current_payload(paths, manifest)
+    return client._publish_lineage_view(
+        materialized.payload,
+        epoch_number=materialized.epoch_number,
+        epoch_id=materialized.epoch_id,
+        adopted_sequence=materialized.adopted_sequence,
+        snapshot_timestamp=materialized.snapshot_timestamp,
+        account_scope_id=manifest.account_scope_id,
+        publication_kind="checkpoint",
+        ownership="transferred",
+    )
+
+
 # ---------------------------------------------------------------------------
 # S03-B operation-boundary client-double surface
 # ---------------------------------------------------------------------------

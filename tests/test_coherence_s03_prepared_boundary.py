@@ -21,7 +21,7 @@ import os
 from functools import wraps
 from pathlib import Path
 
-from coherence_harness import NOW, s02_node
+from coherence_harness import NOW, publish_fixture_head, s02_node
 
 from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import server
@@ -225,7 +225,7 @@ def _count_adoptions(monkeypatch, client):
 async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monkeypatch):
     """W1.1: an originating operation pinned to T1 launches a prepared job;
     the prepared callback (running in the real isolated task) does NOT
-    inherit T1 — it pins its own freshly adopted T2 view."""
+    inherit T1 — it pins the freshly published local T2 view."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     _install_launch_mocks(monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path)
     counter = _count_adoptions(monkeypatch, client)
@@ -247,6 +247,7 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
             effects=[SemanticEffect.node_create(s02_node("T2", name="t-two"))],
             producer=_producer(),
         )
+        publish_fixture_head(client, paths)
         await _launch_and_drain(prepare, tmp_path)
         assert probes["snap"] is not None  # a boundary exists inside the callback
         assert probes["view"] is not t1_view  # NOT the inherited T1 view object
@@ -255,13 +256,8 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
         # The originating operation is still pinned to T1 afterwards.
         assert current_operation_cache().view is t1_view
     assert current_operation_cache(required=False) is None
-    # S05 (W2/A1c): the journal append between the origin boundary and the
-    # prepared launch trips the CARTO head-currency gate, whose ONE
-    # admission-phase revalidation adoption (adopt -> re-derive -> retry) is
-    # a sanctioned S05 seam DISTINCT from the callback's fresh capture —
-    # updating this count to recognize it is the W2-authorized S05 amendment,
-    # not a plan deviation.
-    assert counter["count"] == 3  # origin boundary + A1c admission revalidation + the prepared boundary (fresh capture)
+    # Origin, admission retry and prepared execution all capture locally.
+    assert counter["count"] == 0
 
 
 @async_test
@@ -271,14 +267,22 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
     journal record, advancing the manifest head while leaving the selected
     base lineage unchanged.  prepared_runner enters the preparation
     boundary only AFTER obtain_freshness(), so the callback can observe T2
-    exclusively when boundary adoption follows freshness; a boundary
+    exclusively when boundary capture follows freshness; a boundary
     entered before freshness would pin the T1 head (seq 0) and could never
     see T2 (the data dependency is the ordering proof).  The boundary must
-    adopt EXACTLY ONCE, pin T2 (seq 1) for the complete callback, and a T3
+    perform zero adoptions, pin T2 (seq 1) for the complete callback, and a T3
     record appended after boundary entry must stay invisible."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     counter = _count_adoptions(monkeypatch, client)
     probes: dict = {}
+    order: list[str] = []
+    real_capture = client._capture_view_and_dirty
+
+    def observed_capture():
+        order.append("capture")
+        return real_capture()
+
+    monkeypatch.setattr(client, "_capture_view_and_dirty", observed_capture)
 
     def _append(node_id: str, name: str) -> None:
         append_journal_transaction(
@@ -291,7 +295,10 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
     async def _freshness_establishes_t2(*, reason: str, source: str):
         # T2 does not exist before this callback runs: freshness is what
         # brings T2 into existence (manifest head T1 -> T2).
+        order.append("freshness-start")
         _append("T2", "t-two")
+        publish_fixture_head(client, paths)
+        order.append("freshness-complete")
         return {
             "snapshot_path": str(candidate),
             "freshness_disposition": "performed",
@@ -330,7 +337,10 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
 
     before = counter["count"]
     await _launch_and_drain(prepare, tmp_path)
-    assert counter["count"] - before == 1  # exactly one adoption inside the prepared task
+    # [ap:9V5V3G]: N05 can heal an early T1 pin; observe capture order directly.
+    assert "capture" in order
+    assert order.index("freshness-complete") < order.index("capture"), order
+    assert counter["count"] - before == 0  # adoption-free prepared task
     assert probes["seq"] == 1  # T2 — observable only because freshness ran first
     assert probes["has_t2"] is True
     assert probes["nested_same"] is True  # W1.7: no duplicate adoption in nested helpers
@@ -357,6 +367,7 @@ async def test_prepared_boundary_pins_t2_against_later_appends(tmp_path, monkeyp
         effects=[SemanticEffect.node_create(s02_node("T2", name="t-two"))],
         producer=_producer(),
     )
+    publish_fixture_head(client, paths)
 
     async def prepare(payload, selection):
         first = current_operation_cache()
@@ -367,6 +378,7 @@ async def test_prepared_boundary_pins_t2_against_later_appends(tmp_path, monkeyp
             effects=[SemanticEffect.node_create(s02_node("T3", name="t-three"))],
             producer=_producer(),
         )
+        publish_fixture_head(client, paths)
         later = current_operation_cache()
         probes["same_view"] = later.view is first.view
         probes["seq"] = later.view.adopted_sequence

@@ -11065,20 +11065,19 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
 #   id=carto-runtime@select-live-basis,
 #   slice_labels=ra-carto-jobs,mci-epoch-seams,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Adopts through the daemon existing authority and borrows its immutable ID map without a snapshot reload copy or job-basis write; manifest base lineage and actual adopted-view markers are separate truthful diagnostics rather than an execution bootstrap.,
+#   comment=Captures the daemon publisher-current welded view and borrows its immutable ID map without snapshot reload or job-basis write; manifest-base lineage and current-view markers remain separate diagnostics.,
 # ]
 async def _carto_select_live_basis(client, freshness_disposition: str) -> dict[str, Any]:
     """Select one live basis; the eventual job pins only after its own B0.
 
-    The manifest base diagnostic can precede the adopted journal head. Do not
+    The manifest base diagnostic can precede the current view's journal head. Do not
     invent envelope-only publication_kind/schema fields or describe a live
     view's later sequence as the incorporated watermark of that base file.
     No source snapshot is loaded or serialized into another execution cache.
     """
     from .coherence.schema import read_manifest
 
-    adoption = await client._adopt_coherence_head()
-    view = adoption.view
+    view, _dirty = client._capture_view_and_dirty()
     manifest = read_manifest(client._coherence_paths(), required=True)
     if manifest.base_snapshot_path is None:
         raise RuntimeError("No manifest base snapshot exists; run a cache refresh first.")
@@ -11108,7 +11107,7 @@ async def _carto_select_live_basis(client, freshness_disposition: str) -> dict[s
 #   role=_carto_select_snapshot,
 #   slice_labels=mci-epoch-seams,
 #   kind=ast,
-#   comment=Preserves the existing skip or preflight refresh policy then adopts and borrows the daemon live basis; manifest path and lineage are diagnostics and no job snapshot is written or loaded.,
+#   comment=Preserves the existing skip or preflight refresh policy then captures and borrows the daemon live basis; manifest path and lineage are diagnostics and no job snapshot is written or loaded.,
 # ]
 async def _carto_select_snapshot(
     *,
@@ -11225,8 +11224,8 @@ def _carto_admission_coherence_kwargs(
     Retry advice is always the existing configured long-lived value, including
     defensive callers without an operation boundary (whose held keys still
     refuse without a proof view). The
-    ``adopt_fn`` hook adopts the manifest head and re-derives the
-    footprint from the freshly adopted view so the admission retry never
+    ``adopt_fn`` hook captures the publisher-current welded view and re-derives
+    the footprint from that current local view so the admission retry never
     proceeds on stale topology.
     """
 
@@ -11242,13 +11241,12 @@ def _carto_admission_coherence_kwargs(
     view = pinned.nodes_by_id
 
     async def adopt_fn() -> dict[str, Any]:
-        # S05 (A1c): adopt the manifest head and hand the fresh view/markers
+        # S05 (A1c): recapture the current local view and hand its fresh markers
         # to the admission wrapper, which re-derives the candidate footprint
         # itself from the stored canonical path/root/kind (compute_footprint
         # remains the ONE derivation authority; the disk path does not move).
         client = get_client()
-        adoption = await client._adopt_coherence_head()
-        fresh_view = adoption.view
+        fresh_view, _dirty = client._capture_view_and_dirty()
         return {
             "view": fresh_view.nodes_by_id,
             "basis_sequence": fresh_view.adopted_sequence,

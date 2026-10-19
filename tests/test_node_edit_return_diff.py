@@ -133,7 +133,7 @@ def test_whole_note_report_uses_live_snapshot_and_existing_formatters(monkeypatc
     client.create_node.assert_not_awaited()
     client.move_node.assert_not_awaited()
     client.delete_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     assert current_operation_cache(required=False) is None
     if source == "note_file":
         assert (tmp_path / "ignored title.md").read_bytes() == after.encode("utf-8")
