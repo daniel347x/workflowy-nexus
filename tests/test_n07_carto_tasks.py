@@ -3608,3 +3608,103 @@ async def test_task_helper_cancel_signal_is_observed_only_for_own_user_request(t
     assert control.terminal_result["status"] == ("cancelled" if requested else "failed")
     assert env.events[-1][0] == ("cancel-finalize" if requested else "finalize")
     assert env.events[-1][2], "helper stop finalized after releasing its grant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("front", ["widget", "widget-error", "compact", "detail", "missing-detail"])
+async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_runtime, monkeypatch, front):
+    """Residual §6.7/C06: exact old presentation, joined empty-Context work.
+
+    The scanner already returns owned rows. Presentation must not bring their
+    filtering/sort/byte-budget/JSON work back onto the loop, or transfer generic
+    job task/payload/progress objects merely because the view ignores them.
+    """
+    import contextvars
+    import json
+    import threading
+    from types import SimpleNamespace
+    from workflowy_mcp import server, mutation_locks
+    from workflowy_mcp.coherence import operation_cache
+    from workflowy_mcp.job_status_view import summarize_job_inventory
+    marker = contextvars.ContextVar("n07-presentation-witness", default=None)
+    loop, loop_thread = asyncio.get_running_loop(), threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    private = object()
+    memory = {"memory-active": {"kind": "TEST", "status": "running", "started_at": "2026-10-01T00:00:00",
+                                "_task": private, "payload": private, "result": private, "progress": private},
+              "memory-done": {"kind": "TEST", "status": "completed", "_task": private}}
+    rows = [{"job_id": f"history-{index:04d}", "kind": "CARTO_REFRESH", "status": (
+        "completed" if index % 3 == 0 else "cancelled" if index % 3 == 1 else "completed_with_warnings"),
+        "created_at": "2026-10-01T00:00:00", "error_kind": "carto_job_exception",
+        "error_extra": {"phase": "fixture", "detail": ["λ\n" * 1024]}, "detached": False}
+        for index in range(600)]
+    rows += [{"job_id": "duplicate", "status": "running", "error": "first"},
+             {"job_id": "duplicate", "status": "unknown future value", "error": "last wins"}]
+    monkeypatch.setattr(server, "_jobs", memory)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(scrubbed_runtime))
+    monkeypatch.setattr(server, "_carto_list_jobs_in_flight", True)
+    scans, workers, sent = [], [], []
+    async def scan(*args, **kwargs):
+        assert threading.get_ident() == loop_thread and marker.get() == "caller"
+        scans.append(True)
+        if front == "widget-error":
+            raise RuntimeError("fixture inventory error")
+        return rows
+    monkeypatch.setattr(server, "_scan_carto_job_files_async", scan)
+    for name in ("_project_carto_job_status", "_project_carto_widget_reply"):
+        original = getattr(server, name)
+        def data(*args, _name=name, _original=original, **kwargs):
+            assert threading.get_ident() != loop_thread, "presentation phase ran inline"
+            assert marker.get() is None and runtime.current_carto_job_context() is None
+            assert operation_cache.current_operation_cache(required=False) is None and mutation_locks.MUTATION_LOCK_STATE.get() is None
+            if _name == "_project_carto_job_status":
+                assert all(not {"_task", "payload", "result", "progress"}.intersection(row) for row in args[0]), "private job execution state crossed into presentation worker"
+            workers.append(_name)
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), "fixture did not release presentation worker"
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(server, name, data)
+    async def send(text):
+        assert threading.get_ident() == loop_thread and marker.get() == "caller"
+        sent.append(text)
+    if front == "widget":
+        expected = json.dumps({"action": "carto_list_jobs_result", "success": True,
+            "jobs": [row for row in rows if str(row.get("status") or "unknown").lower() not in {"completed", "cancelled"}]})
+    elif front == "widget-error":
+        expected = json.dumps({"action": "carto_list_jobs_result", "success": False, "error": "fixture inventory error"})
+    elif front == "compact":
+        expected = summarize_job_inventory([{**row, "job_id": row.get("job_id") or key, "detached": False} for key, row in memory.items()], rows)
+    elif front == "detail":
+        expected = {**rows[-1], "success": True}
+    else:
+        expected = {"success": False, "error": "Unknown job_id: not-present"}
+    async def invoke():
+        if front.startswith("widget"):
+            await server._handle_carto_list_jobs(SimpleNamespace(send=send))
+            return sent[-1] if sent else None
+        return await server._system_job_status_impl(None if front == "compact" else "duplicate" if front == "detail" else "not-present")
+    marker_token = marker.set("caller")
+    cache_token = operation_cache._OPERATION_CACHE_SNAPSHOT.set(object())
+    lock_token = mutation_locks.MUTATION_LOCK_STATE.set(object())
+    task = asyncio.create_task(invoke())
+    waiter = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait([waiter, task], timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        assert waiter in done, "presentation worker never entered its real off-loop seam"
+        # Mutating the live table while its worker is outstanding must not
+        # rewrite the earlier scalar snapshot, or expose private objects.
+        memory["memory-active"]["status"] = "completed"
+        assert not task.done()
+    finally:
+        release.set()
+        if not waiter.done():
+            waiter.cancel()  # fixture notification, never a Cartographer task
+        await asyncio.gather(waiter, return_exceptions=True)
+        result = (await asyncio.gather(task, return_exceptions=True))[0]
+        mutation_locks.MUTATION_LOCK_STATE.reset(lock_token)
+        operation_cache._OPERATION_CACHE_SNAPSHOT.reset(cache_token)
+        marker.reset(marker_token)
+    assert result == expected, result
+    assert len(scans) == len(workers) == 1
+    if front.startswith("widget"):
+        assert server._carto_list_jobs_in_flight is False and sent == [expected]

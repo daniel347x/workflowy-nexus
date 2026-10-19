@@ -1706,6 +1706,33 @@ async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=Fa
                                *((base_dir_str,) if base_dir_str is not None else ()), **kwargs)
 
 
+# @beacon[
+#   id=carto-runtime@project-job-status,
+#   slice_labels=ra-carto-jobs,ra-logging,
+#   kind=ast,
+#   comment=Projects exclusively returned scanner rows and fixed-scalar generic snapshots off-loop through the unchanged bounded status view or last-id-wins detail lookup; no task handle control table client or publisher enters presentation work.,
+# ]
+def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status="active", kind=None, limit=50):
+    """Data-only list sorting/counting/byte-budget work and full-detail indexing."""
+    if job_id is None:
+        from .job_status_view import summarize_job_inventory
+        return summarize_job_inventory(in_memory_jobs, carto_jobs, status=status, kind=kind, limit=limit)
+    carto_map = {job["job_id"]: job for job in carto_jobs}
+    if job_id in carto_map:
+        merged = dict(carto_map[job_id])
+        merged["success"] = True
+        return merged
+    return {"success": False, "error": f"Unknown job_id: {job_id}"}
+
+
+def _project_carto_widget_reply(jobs, hidden_statuses, *, error=None):
+    """Preserve widget filtering, field order and JSON defaults on owned data."""
+    if error is not None:
+        return json.dumps({"action": "carto_list_jobs_result", "success": False, "error": error})
+    visible = [job for job in jobs if str(job.get("status") or "unknown").lower() not in hidden_statuses]
+    return json.dumps({"action": "carto_list_jobs_result", "success": True, "jobs": visible})
+
+
 def _carto_job_incarnation(job, job_path):
     """Stable launch identity, never progress/update timestamps."""
     claim_id = job.get("claim_id")
@@ -9043,7 +9070,7 @@ def _carto_list_jobs_poll(websocket) -> bool:
 #   role=⚡ _handle_carto_list_jobs(websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Answers the coalesced widget poll by capturing loop task truth then joining the immutable history scan off-loop; legacy rows retain diagnostics while daemon tasks have no heartbeat or PID liveness authority. Existing visible-status filter reply shapes and single-flight admission stay unchanged.,
+#   comment=Answers the coalesced widget poll by capturing loop task truth then joining history scan visible filtering and JSON serialization off-loop on owned data; the actual send and single-flight reset remain loop-side with unchanged reply shapes and legacy diagnostics, never PID liveness authority for daemon tasks.,
 # ]
 async def _handle_carto_list_jobs(websocket) -> None:
     """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
@@ -9052,36 +9079,18 @@ async def _handle_carto_list_jobs(websocket) -> None:
     try:
         try:
             jobs = await _scan_carto_job_files_async()
-            visible = [
-                job
-                for job in jobs
-                if str(job.get("status") or "unknown").lower()
-                not in _CARTO_LIST_JOBS_HIDDEN_STATUSES
-            ]
-            await websocket.send(
-                json.dumps(
-                    {
-                        "action": "carto_list_jobs_result",
-                        "success": True,
-                        "jobs": visible,
-                    }
-                )
-            )
+            reply = await run_carto_cpu("job-widget-reply", _project_carto_widget_reply,
+                                        jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES)
+            await websocket.send(reply)
         except Exception as e:
             log_event(
                 f"carto_list_jobs handler error: {e}",
                 "WS_HANDLER",
             )
             try:
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "action": "carto_list_jobs_result",
-                            "success": False,
-                            "error": str(e),
-                        }
-                    )
-                )
+                reply = await run_carto_cpu("job-widget-error", _project_carto_widget_reply,
+                                            (), _CARTO_LIST_JOBS_HIDDEN_STATUSES, error=str(e))
+                await websocket.send(reply)
             except Exception:
                 # Best-effort only; do not crash the task on error reporting
                 pass
@@ -13564,7 +13573,7 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=Captures loop task and startup-failure truth before joining the history scan off-loop; bounded active inventories and single-job typed diagnostics retain their shapes while daemon tasks bypass PID and heartbeat classification. Legacy history still uses its original classifier and no status read mutates cache claims or history.,
+#   comment=Captures loop task truth and only the fixed scalar generic-list fields before joining history scan bounded summary formatting and CARTO detail indexing off-loop; ignored payloads progress trees and task handles never enter presentation workers. Generic full detail and all existing status shapes remain unchanged, with no PID authority for daemon tasks.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
@@ -13578,7 +13587,7 @@ async def _system_job_status_impl(
     These are MCP presentation choices, NOT scanner/widget/lifecycle changes.
     Unknown statuses remain active via the shared classification authority.
     """
-    from .job_status_view import normalize_job_status_options, summarize_job_inventory
+    from .job_status_view import normalize_job_status_options
 
     status, kind, limit = normalize_job_status_options(job_id, status=status, kind=kind, limit=limit)
     # Validation precedes directory acquisition/scanning.
@@ -13588,10 +13597,12 @@ async def _system_job_status_impl(
     # authoritative records used by detail/widget paths. Never rewrite history.
     if job_id is None:
         in_memory_jobs = [
-            {**job, "job_id": job.get("job_id") or key, "detached": False}
+            MappingProxyType({**{field: job[field] for field in (
+                "kind", "status", "mode", "root_uuid", "created_at", "started_at", "finished_at", "error_kind",
+            ) if field in job}, "job_id": job.get("job_id") or key, "detached": False})
             for key, job in _jobs.items()
         ]
-        return summarize_job_inventory(
+        return await run_carto_cpu("job-status-list", _project_carto_job_status,
             in_memory_jobs, await _scan_carto_job_files_async(carto_jobs_base),
             status=status, kind=kind, limit=limit,
         )
@@ -13604,14 +13615,8 @@ async def _system_job_status_impl(
         return {"success": True, **view}
 
     # Check CARTO_REFRESH jobs (JSON-based)
-    carto_map = {j["job_id"]: j for j in await _scan_carto_job_files_async(carto_jobs_base)}
-    if job_id in carto_map:
-        merged = dict(carto_map[job_id])
-        merged["success"] = True
-        return merged
-
-    # Unknown job_id
-    return {"success": False, "error": f"Unknown job_id: {job_id}"}
+    return await run_carto_cpu("job-status-detail", _project_carto_job_status,
+        (), await _scan_carto_job_files_async(carto_jobs_base), job_id=job_id)
 
 
 # @beacon[
