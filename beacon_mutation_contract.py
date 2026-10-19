@@ -266,61 +266,135 @@ _BEACON_FIELD_START_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 #   role=parse_beacon_field_lines,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=THE ONE beacon field parser shared by every per-language block parser (nexus_map_codebase + beacon_obtain_code_snippet): a line starts a field only if it begins with a KNOWN key and '='; any other line continues the previous field (multi-line values, joined with one space); the trailing ',' / ']' run is stripped from the value's last line only, then surrounding quotes. Single-line blocks parse exactly as the legacy per-site loops did.,
+#   comment=THE field authority: known keys start fields and other text continues them; optional located occurrences retain raw evidence and duplicate/inline ambiguities. Reads remain last-wins; ids share exact quote-aware normalization with structural pairing.,
 # ]
-def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
-    """Parse a beacon block's inner lines into ``{key: value}``.
+def parse_beacon_field_lines(
+    texts: Any, *, occurrences: list | None = None, diagnostics: list | None = None,
+) -> dict[str, str]:
+    """Read fields, optionally retaining every located occurrence and raw line.
 
-    ``texts`` are the block's inner lines with the language's comment prefix
-    ALREADY stripped by the caller, and the caller's structural lines (the
-    ``@beacon[`` opener, ``<!--`` / ``-->`` wrappers, the closing ``]``)
-    already excluded. Each caller keeps its own prefix stripping and block
-    collection; only this key/value logic is shared.
-
-    Rules:
-      * a line whose text begins with a key in ``BEACON_FIELD_KEYS`` followed
-        by ``=`` starts a new field (value = the text after the first ``=``);
-      * any other non-empty line continues the current field (a wrapped
-        value); text before the first field is ignored;
-      * parts are joined with ONE space;
-      * the trailing run of ``,`` / ``]`` is stripped from the joined value
-        (i.e. from its LAST line only -- a wrapped inner line may end in a
-        comma), then one pair of surrounding quotes;
-      * a repeated key: the last occurrence wins.
-
-    For a block whose fields are all single-line this returns exactly what
-    the historical per-site loops returned.
+    String inputs keep the historical known-key/continuation/last-wins rules.
+    The structural scanner supplies dictionaries with text, line, byte_range
+    and inline: only opener-line fields opt into comma-separated key splitting.
+    Ambiguous unquoted inline comments remain whole, with canonical alternatives
+    in diagnostics, rather than silently inventing subsequent fields.
     """
     fields: dict[str, str] = {}
-    cur_key: Optional[str] = None
-    parts: list[str] = []
+    found: list[dict] = []
+    current = None
 
-    def _flush() -> None:
-        if cur_key is None:
+    def flush():
+        if current is None:
             return
-        val = " ".join(p for p in parts if p).strip()
-        while val and val[-1] in ",]":
-            val = val[:-1].rstrip()
-        # Same quote rule as the historical loops (byte-identical results).
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
-            val = val[1:-1]
-        fields[cur_key] = val
+        val = " ".join(current["parts"]).strip()
+        val = normalize_beacon_id(val)
+        current["value"] = val
+        fields[current["key"]] = val
+        found.append(current.copy())
 
-    for raw in texts or ():
-        text = (raw or "").strip()
-        if not text:
-            continue
-        m = _BEACON_FIELD_START_RE.match(text)
-        if m and m.group(1) in BEACON_FIELD_KEYS:
-            _flush()
-            cur_key = m.group(1)
-            parts = [text[m.end():].strip()]
-        elif cur_key is not None:
-            parts.append(text)
-    _flush()
+    for index, raw in enumerate(texts or ()):
+        item = raw if isinstance(raw, dict) else {"text": raw, "line": index + 1}
+        text = (item.get("text") or "").strip()
+        chunks = _beacon_inline_field_chunks(text) if item.get("inline") else [(0, text)]
+        for column, text in chunks:
+            if not text:
+                continue
+            m = _BEACON_FIELD_START_RE.match(text)
+            if m and m.group(1) in BEACON_FIELD_KEYS:
+                flush()
+                located = dict(item, text=text, column=item.get("column", 0) + column)
+                if item.get("byte_range") is not None:
+                    origin = item["byte_range"][0]
+                    prefix_size = len((item.get("text") or "")[:column].encode("utf-8", errors="surrogatepass"))
+                    located["byte_range"] = (origin + prefix_size, origin + prefix_size + len(text.encode("utf-8", errors="surrogatepass")))
+                current = {
+                    "key": m.group(1), "line": item.get("line", index + 1),
+                    "column": item.get("column", 0) + column,
+                    "byte_range": located.get("byte_range"), "parts": [text[m.end():].strip()],
+                    "raw": [text], "locations": [located],
+                }
+                if item.get("inline") and current["key"] in {"comment", "comments"}:
+                    alternatives = _beacon_inline_field_chunks(text, split_comment=True)
+                    if len(alternatives) > 1 and diagnostics is not None:
+                        diagnostics.append({"code": "inline_field_ambiguity", "line": item.get("line"),
+                                            "raw": text, "alternatives": [v for _, v in alternatives],
+                                            "canonical_multiline": [[text], [v for _, v in alternatives]]})
+            else:
+                if diagnostics is not None:
+                    diagnostics.append({"code": "unknown_field" if m else "field_continuation",
+                                        "line": item.get("line"), "raw": text,
+                                        "key": m.group(1) if m else None})
+                if current is not None:
+                    current["parts"].append(text)
+                    current["raw"].append(text)
+                    current["locations"].append(dict(item, text=text))
+    flush()
+    by_key: dict[str, list] = {}
+    for occurrence in found:
+        by_key.setdefault(occurrence["key"], []).append(occurrence)
+    if diagnostics is not None:
+        for key, values in by_key.items():
+            if len(values) > 1:
+                diagnostics.append({"code": "duplicate_field", "key": key,
+                                    "conflicting": len({v["value"] for v in values}) > 1,
+                                    "occurrences": values})
+    if occurrences is not None:
+        occurrences.extend(found)
     return fields
+
+
+# @beacon[
+#   id=beacon-fields@normalize_beacon_id,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=One exact id/value normalization: remove trailing syntax separators outside a matching quote pair then unwrap that pair; case and quoted interior bytes stay intact.,
+# ]
+def normalize_beacon_id(value: Any) -> str:
+    """Trim syntax, not identity; quoted trailing commas/brackets remain data."""
+    text = str(value or "").strip()
+    while text and text[-1] in ",]":
+        # A closing matching quote protects all of its interior separators.
+        text = text[:-1].rstrip()
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
+def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[tuple[int, str]]:
+    """Split only unquoted commas followed by a known key, never label commas."""
+    starts = [0]
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote:
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == ",":
+            m = _BEACON_FIELD_START_RE.match(text[i + 1:].lstrip())
+            if m and m.group(1) in BEACON_FIELD_KEYS:
+                prior = text[starts[-1]:i].lstrip()
+                pm = _BEACON_FIELD_START_RE.match(prior)
+                if not split_comment and pm and pm.group(1) in {"comment", "comments"}:
+                    # A quoted value has an explicit end; an unquoted comment
+                    # could itself be describing a field assignment.
+                    value = prior[pm.end():].strip()
+                    if not (len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]):
+                        continue
+                starts.append(i + 1)
+    chunks = []
+    for k, start in enumerate(starts):
+        raw = text[start:(starts[k + 1] - 1 if k + 1 < len(starts) else len(text))]
+        chunks.append((start + len(raw) - len(raw.lstrip()), raw.strip()))
+    return chunks
 
 
 # @beacon[

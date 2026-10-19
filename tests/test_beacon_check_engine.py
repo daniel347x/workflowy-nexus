@@ -57,9 +57,11 @@ def _pairs(rows) -> set:
 # ---------------------------------------------------------------------------
 
 EXPECTED_ROWS = {
-    # unterminated: the swallowed later opener turns the merged kind into
-    # garbage, so the same opener is also an unknown kind.
-    "unterminated_block": {(14, "unterminated_block"), (14, "unknown_kind")},
+    # Bounded own fields recover both incomplete records; neither receives
+    # a destructive extent or borrows the other's identity/kind.
+    "unterminated_block": {(14, "unterminated_block"), (14, "writer_anchor_mismatch"),
+                           (23, "unterminated_block"), (23, "writer_anchor_mismatch"),
+                           (23, "slice_labels_derived"), (23, "empty_comment")},
     "unknown_kind": {(1, "unknown_kind")},
     "missing_id_py": {(1, "missing_id")},
     "missing_id_md": {(4, "missing_id")},
@@ -70,19 +72,17 @@ EXPECTED_ROWS = {
     "block_not_mapped_sql": {(1, "block_not_mapped")},
     "block_not_mapped_bash": {(2, "block_not_mapped")},
     "two_blocks_one_symbol": {(13, "two_blocks_one_symbol")},
-    "writer_anchor_ambiguous": {
-        (1, "block_end_mismatch"), (13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous"),
-    },
+    "writer_anchor_ambiguous": {(13, "two_blocks_one_symbol")},
     "kind_changed_by_mapper": {(6, "kind_changed_by_mapper"), (6, "span_without_close")},
     "no_slice_labels": {(1, "no_slice_labels")},
     "slice_labels_derived": {(1, "slice_labels_derived")},
     "span_without_close": {(1, "span_without_close")},
     "orphan_close_typo": {(1, "span_without_close"), (8, "orphan_close")},
     "orphan_close_mention": set(),
-    "orphan_close_above": set(),
-    "block_end_comma": {(1, "block_end_mismatch"), (1, "writer_anchor_mismatch")},
-    "block_end_space": {(1, "block_end_mismatch"), (1, "writer_anchor_mismatch")},
-    "block_end_js_block_comment": {(1, "block_end_mismatch"), (1, "block_not_mapped")},
+    "orphan_close_above": {(1, "orphan_close")},
+    "block_end_comma": set(),
+    "block_end_space": set(),
+    "block_end_js_block_comment": {(1, "block_not_mapped")},
     "writer_anchor_mismatch": {(1, "writer_anchor_mismatch")},
     "writer_target_ambiguous": {(9, "writer_target_ambiguous")},
     "ambiguous_js": {(7, "writer_target_ambiguous")},
@@ -121,6 +121,9 @@ def test_file_unreadable(tmp_path):
 def test_every_code_is_exercised():
     covered = {code for rows in EXPECTED_ROWS.values() for _line, code in rows}
     covered |= {"file_unreadable", "file_missing"}  # their own tests
+    # These adapter-disagreement branches are retained but the one structural
+    # authority no longer disagrees with itself on a comma terminator.
+    covered |= {"block_end_mismatch", "writer_anchor_ambiguous"}  # injected witnesses below
     assert covered == set(bi.BEACON_CHECK_CODES)
 
 
@@ -161,8 +164,7 @@ def test_row_details(tmp_path):
     assert gap["detail"] == {"target_line": 8, "symbol": "gap", "writer_extent": [1, 6]}
     assert "lines 1-6" in gap["message"] and "(line 8)" in gap["message"]
     assert "beacon_identity_conflict" in gap["message"]
-    end = [r for r in _check(tmp_path, "block_end_comma") if r["code"] == "block_end_mismatch"][0]
-    assert end["detail"] == {"parser_end_line": 6, "writer_end_line": None}
+    assert _check(tmp_path, "block_end_comma") == []
     kinds = [r for r in _check(tmp_path, "unknown_kind")][0]
     assert kinds["detail"] == {"kind_raw": "asts"}
     keys = [r for r in _check(tmp_path, "unknown_field_key") if r["code"] == "unknown_field_key"][0]
@@ -174,10 +176,36 @@ def test_row_details(tmp_path):
     assert "HTML" not in rejected[1]["message"] and "transport-entity" in rejected[1]["message"]
     two = [r for r in _check(tmp_path, "two_blocks_one_symbol")][0]
     assert two["detail"] == {"ids": ["fx@stack_b", "fx@stack_a"]}
-    amb = [r for r in _check(tmp_path, "writer_anchor_ambiguous") if r["code"] == "writer_anchor_ambiguous"][0]
-    assert amb["detail"] == {"ids": ["fx@amb_a", "fx@amb_b"]}
+    assert _pairs(_check(tmp_path, "writer_anchor_ambiguous")) == {(13, "two_blocks_one_symbol")}
     parse_error = _check(tmp_path, "mapper_parse_error")[0]
     assert parse_error["detail"]["name"].startswith("⚠️ Parse Error")
+
+
+def test_retained_writer_codes_on_injected_adapter_disagreement(tmp_path, monkeypatch):
+    """Keep both public codes effective without preserving a second grammar."""
+    with monkeypatch.context() as patch:
+        real = nmc._beacon_block_extent_for_language
+
+        def no_comma_extent(language, lines, beacon):
+            return None if beacon.get("id") == "fx@end_comma" else real(language, lines, beacon)
+
+        patch.setattr(nmc, "_beacon_block_extent_for_language", no_comma_extent)
+        rows = _check(tmp_path, "block_end_comma")
+        end = next(r for r in rows if r["code"] == "block_end_mismatch")
+        assert end["detail"] == {"parser_end_line": 6, "writer_end_line": None}
+        assert _check(tmp_path, "clean_py") == []
+    with monkeypatch.context() as patch:
+        real = nmc._find_anchor_matched_beacons
+
+        def duplicate_match(*args, **kwargs):
+            got = real(*args, **kwargs)
+            return got * 2 if got and got[0][0].get("id") == "fx@amb_b" else got
+
+        patch.setattr(nmc, "_find_anchor_matched_beacons", duplicate_match)
+        rows = _check(tmp_path, "writer_anchor_ambiguous")
+        amb = next(r for r in rows if r["code"] == "writer_anchor_ambiguous")
+        assert amb["detail"] == {"ids": ["fx@amb_b", "fx@amb_b"]}
+        assert _check(tmp_path, "clean_py") == []
 
 
 # ---------------------------------------------------------------------------
@@ -193,10 +221,11 @@ def test_clean_fixture_has_no_rows(tmp_path, name):
 def test_vue_trap_template_span_is_not_a_duplicate(tmp_path):
     rows = _check(tmp_path, "vue_trap")
     assert rows == []
-    # ... although the writer's whole-file Vue parse sees that block twice.
+    # Structural JS comment ownership no longer sees an HTML template block.
+    # Per-section writer ownership is still separately tested/migrated in U01.
     fname, text = fx.VUE_TRAP_FIXTURE
     _lines, writer_beacons = nmc._parse_disk_beacons_for_language("vue", _write(tmp_path, fname, text))
-    assert [b["id"] for b in writer_beacons] == ["trap@tpl_only", "trap@tpl_only"]
+    assert [b["id"] for b in writer_beacons] == ["trap@tpl_only"]
 
 
 # ---------------------------------------------------------------------------
@@ -489,12 +518,12 @@ def test_summary_line_forms(tmp_path):
         ("unknown_kind", "d.py"), ("missing_id_py", "e.py"), ("unknown_field_key", "f.py"),
     ))
     assert many["summary_line"] == (
-        "6 files · 7 errors · 1 warning · 1 info "
-        "(block_end_mismatch ×2, writer_anchor_mismatch ×2, duplicate_id ×1, missing_id ×1, ...)"
+        "6 files · 3 errors · 1 warning · 1 info "
+        "(duplicate_id ×1, missing_id ×1, unknown_kind ×1, unknown_field_key ×1)"
     )
     two_codes = bi.run_beacon_check(_entries(tmp_path, ("block_end_comma", "a.py")))
     assert two_codes["summary_line"] == (
-        "1 file · 2 errors · 0 warnings · 0 info (block_end_mismatch ×1, writer_anchor_mismatch ×1)"
+        "1 file · 0 errors · 0 warnings · 0 info"
     )
 
 

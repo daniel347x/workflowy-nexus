@@ -31,6 +31,31 @@ def golden() -> dict:
     with open(bsb.GOLDEN_PATH, encoding="utf-8") as f:
         data = json.load(f)
     assert data["base_rev"] == bsb.BASE_REV
+    # Keep the pre-change witness immutable. Apply only named old/new entries,
+    # checking each old value before projecting its deliberate repair.
+    registry = os.path.join(_REPO_ROOT, "tests", "beacon_robustness_expected_changes.json")
+    with open(registry, encoding="utf-8") as f:
+        changes = json.load(f)["changes"]
+    sections = {
+        "test_map_codebase_equals_base": "map_codebase",
+        "test_parse_disk_beacons_default_call_equals_base": "disk_parse",
+        "test_anchor_helpers_default_calls_equal_base": "anchor_view",
+    }
+    for entry in changes:
+        if entry["test"] == "test_parsers_default_call_equals_base":
+            key, parser = entry["case"].rsplit("|", 1)
+            assert data["parsers"][key][parser] == entry["old_result"]
+            data["parsers"][key][parser] = entry["new_result"]
+        elif entry["test"] in sections:
+            section = data[sections[entry["test"]]]
+            assert section[entry["case"]] == entry["old_result"]
+            section[entry["case"]] = entry["new_result"]
+        elif entry["test"] == "test_parse_vue_outline_equals_base":
+            assert data["vue"][entry["case"]]["outline"] == entry["old_result"]
+            data["vue"][entry["case"]]["outline"] = entry["new_result"]
+        elif entry["test"] == "test_vue_sections_and_section_beacons_equal_base":
+            assert data["vue"][entry["case"]]["section_beacons"] == entry["old_result"]
+            data["vue"][entry["case"]]["section_beacons"] = entry["new_result"]
     return data
 
 
@@ -252,13 +277,12 @@ _HASH_LAYOUT = [
     _blk(15, 20, "kept", "ast", "dg@keys", ["id", "kind", "role"], ["slice_label"]),
     _blk(22, 25, "kept", "span", "dg@span_ok", ["id", "kind"]),
     _blk(32, 35, "kept", "span", "dg@span_typo", ["id", "kind"]),
-    _blk(40, None, "kept", "ast", "dg@open", ["id", "kind"]),
-    # (ii) the code line mentioning the marker (27) is examined; its lines
-    # run into the real close (29-31), so the span matches at 27.
-    _close(27, "dg@span_ok"), _match(27, 22),
+    _blk(40, None, "skipped_unknown_kind", "ast, trailing comment", "dg@open", ["id", "kind"]),
+    # Every close is recorded once, including the orphan above the opens.
+    # A code mention is not a structural close and cannot borrow its fields.
+    _close(1, "dg@stray"), _close(29, "dg@span_ok"), _match(29, 22),
     # (i) a close with a different id: examined, never matched.
     _close(37, "dg@span_typ0"),
-    # (iii) the close on lines 1-3, above every span opener: no record.
 ]
 
 _EXPECTED_DIAGNOSTICS = {
@@ -272,8 +296,8 @@ _EXPECTED_DIAGNOSTICS = {
         _blk(17, 22, "kept", "ast", "dg@keys", ["comments", "id", "kind"], ["slice_label"]),
         _blk(26, 29, "kept", "span", "dg@span_ok", ["id", "kind"]),
         _blk(36, 39, "kept", "span", "dg@span_typo", ["id", "kind"]),
-        _blk(44, None, "kept", "ast", "dg@open", ["id", "kind"]),
-        _close(31, "dg@span_ok"), _match(31, 26),
+        _blk(44, None, "skipped_unknown_kind", "ast, trailing comment", "dg@open", ["id", "kind"]),
+        _close(1, "dg@stray"), _close(33, "dg@span_ok"), _match(33, 26),
         _close(41, "dg@span_typ0"),
     ],
     ("diag_md", "markdown"): [
@@ -283,10 +307,9 @@ _EXPECTED_DIAGNOSTICS = {
         _blk(29, 34, "kept", "ast", "dg@keys", ["comments", "id", "kind"], ["slice_label"]),
         _blk(38, 41, "kept", "span", "dg@span_ok", ["id", "kind"]),
         _blk(57, 60, "kept", "span", "dg@span_typo", ["id", "kind"]),
-        _blk(69, None, "kept", "ast", "dg@open", ["id", "kind"]),
-        # The close inside the fence (45) is never examined; the prose
-        # mention (49) is, and runs into the real close.
-        _close(49, "dg@span_ok"), _match(49, 38),
+        _blk(69, None, "skipped_unknown_kind", "ast, trailing text", "dg@open", ["id", "kind"]),
+        # Fenced examples and prose mentions are not live close records.
+        _close(2, "dg@stray"), _close(52, "dg@span_ok"), _match(52, 38),
         _close(64, "dg@span_typ0"),
     ],
 }
@@ -297,9 +320,20 @@ def test_parser_diagnostics_records(fixture, short):
     _fname, text = fx.DIAG_FIXTURES[fixture]
     sink: list = []
     beacons = _PARSERS[short](text.splitlines(), diagnostics=sink)
-    assert sink == _EXPECTED_DIAGNOSTICS[(fixture, short)]
+    assert _diagnostic_core(sink) == _EXPECTED_DIAGNOSTICS[(fixture, short)]
+    for record in sink:
+        if record["record"] == "block":
+            assert record["terminated_by"] in {"bracket", "eof", "non_comment_line", "next_opener", "wrapper_end", "section_end"}
+            assert record["complete"] == (record["end_line"] is not None)
     kept_lines = [r["line"] for r in sink if r["record"] == "block" and r["outcome"] == "kept"]
     assert kept_lines == [b["comment_line"] for b in beacons]
+
+
+def _diagnostic_core(records):
+    """Old public facts plus independent assertions on the new record fields."""
+    return [{k: v for k, v in r.items() if k in {
+        "record", "line", "end_line", "outcome", "kind_raw", "id", "field_keys", "unknown_keys", "opener_line",
+    }} for r in records]
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +386,7 @@ def test_vue_section_beacons_forwards_and_rebases_diagnostics():
     beacons = [b for s in sections for b in _vue_section_beacons(s, diagnostics=sink)]
     assert beacons == [b for s in sections for b in _vue_section_beacons(s)]
     keys = ["comment", "id", "kind", "slice_labels"]
-    assert sink == [
+    assert _diagnostic_core(sink) == [
         # template (Markdown parser)
         _blk(4, 9, "kept", "span", "vo@tpl_span", keys),
         _blk(18, 23, "kept", "ast", "vo@tpl_ast", keys),

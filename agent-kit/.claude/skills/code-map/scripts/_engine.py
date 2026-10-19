@@ -120,36 +120,114 @@ BEACON_FIELD_KEYS = frozenset({
 _BEACON_FIELD_START_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
-def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
+def parse_beacon_field_lines(
+    texts: Any, *, occurrences: list | None = None, diagnostics: list | None = None,
+) -> dict[str, str]:
     fields: dict[str, str] = {}
-    cur_key: Optional[str] = None
-    parts: list[str] = []
+    found: list[dict] = []
+    current = None
 
-    def _flush() -> None:
-        if cur_key is None:
+    def flush():
+        if current is None:
             return
-        val = " ".join(p for p in parts if p).strip()
-        while val and val[-1] in ",]":
-            val = val[:-1].rstrip()
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
-            val = val[1:-1]
-        fields[cur_key] = val
+        val = " ".join(current["parts"]).strip()
+        val = normalize_beacon_id(val)
+        current["value"] = val
+        fields[current["key"]] = val
+        found.append(current.copy())
 
-    for raw in texts or ():
-        text = (raw or "").strip()
-        if not text:
-            continue
-        m = _BEACON_FIELD_START_RE.match(text)
-        if m and m.group(1) in BEACON_FIELD_KEYS:
-            _flush()
-            cur_key = m.group(1)
-            parts = [text[m.end():].strip()]
-        elif cur_key is not None:
-            parts.append(text)
-    _flush()
+    for index, raw in enumerate(texts or ()):
+        item = raw if isinstance(raw, dict) else {"text": raw, "line": index + 1}
+        text = (item.get("text") or "").strip()
+        chunks = _beacon_inline_field_chunks(text) if item.get("inline") else [(0, text)]
+        for column, text in chunks:
+            if not text:
+                continue
+            m = _BEACON_FIELD_START_RE.match(text)
+            if m and m.group(1) in BEACON_FIELD_KEYS:
+                flush()
+                located = dict(item, text=text, column=item.get("column", 0) + column)
+                if item.get("byte_range") is not None:
+                    origin = item["byte_range"][0]
+                    prefix_size = len((item.get("text") or "")[:column].encode("utf-8", errors="surrogatepass"))
+                    located["byte_range"] = (origin + prefix_size, origin + prefix_size + len(text.encode("utf-8", errors="surrogatepass")))
+                current = {
+                    "key": m.group(1), "line": item.get("line", index + 1),
+                    "column": item.get("column", 0) + column,
+                    "byte_range": located.get("byte_range"), "parts": [text[m.end():].strip()],
+                    "raw": [text], "locations": [located],
+                }
+                if item.get("inline") and current["key"] in {"comment", "comments"}:
+                    alternatives = _beacon_inline_field_chunks(text, split_comment=True)
+                    if len(alternatives) > 1 and diagnostics is not None:
+                        diagnostics.append({"code": "inline_field_ambiguity", "line": item.get("line"),
+                                            "raw": text, "alternatives": [v for _, v in alternatives],
+                                            "canonical_multiline": [[text], [v for _, v in alternatives]]})
+            else:
+                if diagnostics is not None:
+                    diagnostics.append({"code": "unknown_field" if m else "field_continuation",
+                                        "line": item.get("line"), "raw": text,
+                                        "key": m.group(1) if m else None})
+                if current is not None:
+                    current["parts"].append(text)
+                    current["raw"].append(text)
+                    current["locations"].append(dict(item, text=text))
+    flush()
+    by_key: dict[str, list] = {}
+    for occurrence in found:
+        by_key.setdefault(occurrence["key"], []).append(occurrence)
+    if diagnostics is not None:
+        for key, values in by_key.items():
+            if len(values) > 1:
+                diagnostics.append({"code": "duplicate_field", "key": key,
+                                    "conflicting": len({v["value"] for v in values}) > 1,
+                                    "occurrences": values})
+    if occurrences is not None:
+        occurrences.extend(found)
     return fields
+
+
+def normalize_beacon_id(value: Any) -> str:
+    text = str(value or "").strip()
+    while text and text[-1] in ",]":
+        text = text[:-1].rstrip()
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
+def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[tuple[int, str]]:
+    starts = [0]
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote:
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == ",":
+            m = _BEACON_FIELD_START_RE.match(text[i + 1:].lstrip())
+            if m and m.group(1) in BEACON_FIELD_KEYS:
+                prior = text[starts[-1]:i].lstrip()
+                pm = _BEACON_FIELD_START_RE.match(prior)
+                if not split_comment and pm and pm.group(1) in {"comment", "comments"}:
+                    value = prior[pm.end():].strip()
+                    if not (len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]):
+                        continue
+                starts.append(i + 1)
+    chunks = []
+    for k, start in enumerate(starts):
+        raw = text[start:(starts[k + 1] - 1 if k + 1 < len(starts) else len(text))]
+        chunks.append((start + len(raw) - len(raw.lstrip()), raw.strip()))
+    return chunks
 
 
 def beacon_field_unknown_keys(texts: Any) -> list[str]:
@@ -361,6 +439,338 @@ def physical_source_lines(text: str) -> list[str]:
     return _physical_source_parts(text)[0]
 
 
+def _source_line_view(lines: list[str]) -> SourceSnapshot:
+    text = "".join(line if line.endswith(("\r", "\n")) else line + "\n" for line in lines)
+    return source_snapshot_from_bytes(text.encode("utf-8", errors="replace"))
+
+
+def _beacon_marker(text: str) -> tuple[str, int] | None:
+    if text.startswith("@beacon-close["):
+        return "close", len("@beacon-close[")
+    if text.startswith("@beacon["):
+        return "open", len("@beacon[")
+    return None
+
+
+def _beacon_inline_bracket(text: str) -> int | None:
+    quote = ""
+    escaped = False
+    depth = 0
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote:
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'":
+            quote = char
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            if depth:
+                depth -= 1
+            elif not text[index + 1:].strip(" ,\t"):
+                return index
+    return None
+
+
+def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, end: int) -> list[dict]:
+    rows = []
+    lines = snapshot.physical_lines
+    prefix = {"python": "#", "shell": "#", "sh": "#", "yaml": "#", "sql": "--",
+              "js": "//", "js_ts": "//", "vue": "//"}.get(language)
+    wrapped = ("<!--", "-->", "html") if language == "markdown" else (
+        ("/*", "*/", "c") if language in {"js", "js_ts", "vue"} else None)
+    active = None
+    fence_char, fence_len = "", 0
+    for index in range(start - 1, end):
+        raw = lines[index]
+        stripped = raw.lstrip()
+        column = len(raw) - len(stripped)
+        fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw) if language == "markdown" else None
+        if active is not None:
+            fresh = stripped.startswith(("<!--",)) if language == "markdown" else stripped.startswith("/*")
+            line_marker = prefix and stripped.startswith(prefix) and _beacon_marker(stripped[len(prefix):].lstrip())
+            boundary = (language == "markdown" and not active["end_hint"]
+                        and (fm or re.match(r"^ {0,3}#{1,6}\s", raw)))
+            if fresh or line_marker or boundary:
+                active["boundary_line"] = index + 1
+                active = None
+        if active is None and fm:
+            run, tail = fm.groups()
+            if not fence_char:
+                fence_char, fence_len = run[0], len(run)
+            elif run[0] == fence_char and len(run) >= fence_len and not tail.strip():
+                fence_char, fence_len = "", 0
+            rows.append({"line": index + 1, "text": "", "column": 0, "form": None, "wrapper": None})
+            continue
+        if active is None and fence_char:
+            rows.append({"line": index + 1, "text": "", "column": 0, "form": None, "wrapper": None})
+            continue
+        if active is None and wrapped and stripped.startswith(wrapped[0]):
+            opening, closing, form = wrapped
+            end_hint = False
+            for later in range(index, end):
+                view = lines[later][column + len(opening):] if later == index else lines[later]
+                if later != index and view.lstrip().startswith(opening):
+                    break
+                if closing in view:
+                    end_hint = True
+                    break
+            active = {"form": form, "start_line": index + 1,
+                      "start": snapshot.byte_offset(index + 1, column),
+                      "open_range": (snapshot.byte_offset(index + 1, column),
+                                     snapshot.byte_offset(index + 1, column + len(opening))),
+                      "end": None, "end_line": None, "close_range": None,
+                      "boundary_line": None, "end_hint": end_hint, "rows": []}
+            column += len(opening)
+        if active is not None:
+            closing = "-->" if active["form"] == "html" else "*/"
+            pos = raw.find(closing, column)
+            stop = pos if pos >= 0 else len(raw)
+            body = raw[column:stop]
+            if active["form"] == "c":
+                star = re.match(r"\s*\*(?!/)", body)
+                if star:
+                    column += star.end()
+                    body = raw[column:stop]
+            trim = len(body) - len(body.lstrip())
+            column += trim
+            row = {"line": index + 1, "text": body.lstrip().rstrip(), "column": column,
+                   "form": active["form"], "wrapper": active}
+            rows.append(row)
+            active["rows"].append(row)
+            if pos >= 0:
+                active["end_line"] = index + 1
+                active["end"] = snapshot.byte_offset(index + 1, pos + len(closing))
+                active["close_range"] = (snapshot.byte_offset(index + 1, pos), active["end"])
+                active["suffix"] = raw[pos + len(closing):]
+                active = None
+            continue
+        if prefix and stripped.startswith(prefix):
+            cut = len(stripped) - len(stripped.lstrip(prefix[0])) if prefix in {"#", "--"} else 2
+            column += cut
+            body = raw[column:]
+            column += len(body) - len(body.lstrip())
+            rows.append({"line": index + 1, "text": body.strip(), "column": column,
+                         "form": "line", "wrapper": None})
+        else:
+            rows.append({"line": index + 1, "text": stripped, "column": column,
+                         "form": None, "wrapper": None})
+    return rows
+
+
+def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, section: dict) -> tuple[dict, int]:
+    first = rows[index]
+    marker, marker_size = _beacon_marker(first["text"])
+    wrapper = first["wrapper"]
+    line = first["line"]
+    start_byte = snapshot.byte_offset(line, first["column"])
+    opener_range = (start_byte, snapshot.byte_offset(line, first["column"] + marker_size))
+    field_rows = []
+    bracket_range = None
+    end_line = None
+    reason = "section_end" if section["end_line"] < len(snapshot.physical_lines) else "eof"
+    offending = None
+    read_end = opener_range[1]
+    cursor = index
+    last = index
+    while cursor < len(rows):
+        row = rows[cursor]
+        text = row["text"]
+        if cursor != index:
+            if row["form"] and _beacon_marker(text):
+                reason, offending = "next_opener", row["line"]
+                break
+            same_region = (row["wrapper"] is wrapper) if wrapper is not None else row["form"] == "line"
+            if not same_region and text.strip():
+                reason = "wrapper_end" if wrapper and wrapper["end"] is not None else "non_comment_line"
+                offending = row["line"]
+                break
+            if wrapper and row["wrapper"] is not wrapper:
+                following = row["wrapper"]
+                first_text = next((r["text"] for r in following["rows"] if r["text"]), "") if following else text
+                reason = ("wrapper_end" if wrapper["end"] is not None else
+                          "next_opener" if _beacon_marker(first_text) else "non_comment_line")
+                offending = row["line"]
+                break
+        content = text[marker_size:].lstrip() if cursor == index else text
+        content_column = row["column"] + (len(text) - len(content) if cursor == index else 0)
+        bracket_index = _beacon_inline_bracket(content) if cursor == index else (0 if content.startswith("]") else None)
+        if bracket_index is not None:
+            bracket_range = (snapshot.byte_offset(row["line"], content_column + bracket_index),
+                             snapshot.byte_offset(row["line"], content_column + bracket_index + 1))
+            content = content[:bracket_index].rstrip()
+            end_line, reason = row["line"], "bracket"
+        if content:
+            field_rows.append({"text": content, "line": row["line"], "column": content_column,
+                               "byte_range": (snapshot.byte_offset(row["line"], content_column),
+                                              snapshot.byte_offset(row["line"], content_column + len(content))),
+                               "inline": cursor == index})
+        read_end = bracket_range[1] if bracket_range else snapshot.byte_offset(row["line"], row["column"] + len(text))
+        last = cursor
+        cursor += 1
+        if bracket_range:
+            break
+        if wrapper and wrapper["end_line"] == row["line"]:
+            reason, offending = "wrapper_end", row["line"]
+            break
+    occurrences, findings = [], []
+    fields = parse_beacon_field_lines(field_rows, occurrences=occurrences, diagnostics=findings)
+    ids = [v["value"] for v in occurrences if v["key"] == "id"]
+    id_conflict = len(set(ids)) > 1
+    wrapper_complete = wrapper is None or wrapper["end"] is not None
+    dedicated = True
+    wrapper_range = None
+    if wrapper:
+        before = [r["text"] for r in wrapper["rows"] if r["line"] < line]
+        after = [r["text"] for r in wrapper["rows"] if r["line"] > (end_line or rows[last]["line"])]
+        end_row = rows[last]
+        tail = ""
+        if bracket_range and end_row["line"] == end_line:
+            raw = snapshot.physical_lines[end_line - 1]
+            tail = snapshot.raw_bytes[bracket_range[1]:snapshot.byte_offset(end_line, len(raw))].decode("utf-8")
+            closing = "-->" if wrapper["form"] == "html" else "*/"
+            tail = tail.split(closing, 1)[0].strip(" ,\t")
+        dedicated = not any(v.strip() for v in before + after) and not tail
+        if wrapper["form"] == "html" and any(re.match(r"^(?:#{1,6}\s|`{3,}|~{3,})", v) for v in after):
+            wrapper_complete = False
+            findings.append({"code": "wrapper_ownership_ambiguity", "line": line,
+                             "wrapper_end_candidate": wrapper["close_range"],
+                             "metadata_end_candidate": read_end})
+        if wrapper_complete:
+            wrapper_range = (wrapper["start"], wrapper["end"])
+        elif bracket_range:
+            findings.append({"code": "missing_wrapper", "line": line})
+    complete = bracket_range is not None and wrapper_complete
+    if not bracket_range:
+        findings.append({"code": "missing_bracket", "line": line, "terminated_by": reason,
+                         "offending_line": offending})
+    write_ranges = None
+    whole_line_extent = None
+    if complete and not id_conflict and not any(f["code"] == "inline_field_ambiguity" for f in findings):
+        owned = wrapper_range if wrapper and dedicated else (start_byte, read_end)
+        write_ranges = [owned]
+        first_line = wrapper["start_line"] if wrapper and dedicated else line
+        last_line = wrapper["end_line"] if wrapper and dedicated else end_line
+        right = snapshot.physical_lines[last_line - 1]
+        line_start = snapshot.byte_offsets[first_line - 1]
+        content_end = snapshot.byte_offset(last_line, len(right))
+        prefix_bytes = snapshot.raw_bytes[line_start:owned[0]]
+        suffix_bytes = snapshot.raw_bytes[owned[1]:content_end]
+        if not wrapper:
+            whole_line_extent = (first_line - 1, last_line - 1)
+            write_ranges = [(line_start, snapshot.byte_offsets[last_line])]
+        elif not prefix_bytes.strip() and not suffix_bytes.strip() and dedicated:
+            whole_line_extent = (first_line - 1, last_line - 1)
+            write_ranges = [(line_start, snapshot.byte_offsets[last_line])]
+    kind = (fields.get("kind") or "span").strip().lower() or "span"
+    clean_repair = (not bracket_range and not wrapper and bool(fields.get("id")) and bool(fields.get("kind"))
+                    and kind in {"ast", "span"} and not id_conflict
+                    and all(f["code"] == "missing_bracket" or (f["code"] == "duplicate_field" and not f["conflicting"])
+                            for f in findings))
+    return {
+        "marker": marker, "comment_form": first["form"], "line": line, "end_line": end_line,
+        "read_end_line": rows[last]["line"], "read_end": read_end,
+        "opener_range": opener_range, "field_ranges": [f["byte_range"] for f in field_rows],
+        "bracket_range": bracket_range, "wrapper_range": wrapper_range,
+        "wrapper_open_range": wrapper["open_range"] if wrapper else None,
+        "wrapper_close_range": wrapper["close_range"] if wrapper else None,
+        "wrapper_dedicated": dedicated, "complete": complete, "write_ranges": write_ranges,
+        "line_extent": whole_line_extent, "terminated_by": reason, "offending_line": offending,
+        "fields": fields, "field_texts": [f["text"] for f in field_rows], "occurrences": occurrences,
+        "id_conflicting": id_conflict, "literal_certainty": "comment", "diagnostics": findings,
+        "section": dict(section), "repair_unambiguous": clean_repair,
+        "repair_candidates": {"body_end": read_end, "field_end": field_rows[-1]["byte_range"][1] if field_rows else opener_range[1]},
+        "pair_state": "unpaired", "closed": False, "close_line": None, "pair_candidates": [],
+        "inner_range": None, "inner_lines": None,
+    }, cursor
+
+
+def _pair_beacon_records(records: list[dict], snapshot: SourceSnapshot, section: dict) -> None:
+    pending: dict[str, list[dict]] = {}
+    for record in records:
+        bid = record["fields"].get("id")
+        if record["marker"] == "open":
+            if (record["fields"].get("kind") or "span").strip().lower() != "span" or not bid:
+                continue
+            record["pair_state"] = "ambiguous" if record["id_conflicting"] else "open_only"
+            if not record["id_conflicting"]:
+                pending.setdefault(bid, []).append(record)
+            continue
+        if not record["complete"] or record["id_conflicting"] or not bid:
+            record["pair_state"] = "incomplete" if not record["complete"] else "ambiguous"
+            continue
+        candidates = pending.get(bid, [])
+        if len(candidates) == 1:
+            opening = candidates[0]
+            opening["closed"], opening["pair_state"] = True, "closed"
+            opening["close_line"] = record["line"]
+            record["pair_state"] = "matched"
+            record["opener_line"] = opening["line"]
+            a = (snapshot.byte_offsets[opening["line_extent"][1] + 1] if opening["line_extent"]
+                 else opening["wrapper_range"][1] if opening["wrapper_range"] else opening["read_end"])
+            b = (snapshot.byte_offsets[record["line_extent"][0]] if record["line_extent"]
+                 else record["wrapper_range"][0] if record["wrapper_range"] else record["opener_range"][0])
+            opening["inner_range"] = (a, b)
+            opening["inner_lines"] = (opening["line_extent"][1] + 2 if opening["line_extent"] else opening["read_end_line"] + 1,
+                                      record["line_extent"][0] if record["line_extent"] else record["line"] - 1)
+            pending[bid] = []
+        elif candidates:
+            record["pair_state"] = "ambiguous"
+            record["pair_candidates"] = [r["line"] for r in candidates]
+            for opening in candidates:
+                opening["pair_state"] = "ambiguous"
+                opening["pair_candidates"].append(record["line"])
+                opening["write_ranges"] = opening["line_extent"] = None
+            record["write_ranges"] = record["line_extent"] = None
+        else:
+            record["pair_state"] = "orphan"
+    for record in records:
+        if record["pair_state"] == "open_only":
+            a = (snapshot.byte_offsets[record["line_extent"][1] + 1] if record["line_extent"]
+                 else record["wrapper_range"][1] if record["wrapper_range"] else record["read_end"])
+            b = snapshot.byte_offsets[section["end_line"]]
+            record["inner_range"] = (a, b)
+            record["inner_lines"] = (record["line_extent"][1] + 2 if record["line_extent"] else record["read_end_line"] + 1,
+                                      section["end_line"])
+
+
+def scan_beacon_structure(
+    snapshot: SourceSnapshot, language: str, *, evidence: list | None = None,
+    section_type: str | None = None, section_start: int = 1, section_end: int | None = None,
+) -> list[dict]:
+    end = len(snapshot.physical_lines) if section_end is None else min(section_end, len(snapshot.physical_lines))
+    start = max(1, section_start)
+    section = {"type": section_type or language, "start_line": start, "end_line": end}
+    rows = _beacon_comment_rows(snapshot, language, start, end)
+    records = []
+    index = 0
+    while index < len(rows):
+        row = rows[index]
+        if row["form"] and _beacon_marker(row["text"]):
+            offset = snapshot.byte_offset(row["line"], row["column"])
+            certainty = next((r.get("certainty") for r in evidence or () if r["start"] <= offset < r["end"]), "comment")
+            if certainty == "literal":
+                index += 1
+                continue
+            record, index = _beacon_record(snapshot, rows, index, section)
+            record["literal_certainty"] = certainty
+            if certainty == "uncertain":
+                record["write_ranges"] = record["line_extent"] = None
+                record["diagnostics"].append({"code": "lexical_uncertainty", "line": record["line"]})
+            records.append(record)
+        else:
+            index += 1
+    _pair_beacon_records(records, snapshot, section)
+    return records
+
+
 EMOJI_CLASS = "📦"
 
 
@@ -382,8 +792,9 @@ def _beacon_block_diagnostic(
     outcome: str,
     fields: dict[str, str],
     field_texts: list[str],
+    structure: dict | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "record": "block",
         "line": line,
         "end_line": end_line,
@@ -393,6 +804,82 @@ def _beacon_block_diagnostic(
         "field_keys": sorted(fields),
         "unknown_keys": beacon_field_unknown_keys(field_texts),
     }
+    if structure is not None:
+        result.update({key: structure[key] for key in (
+            "terminated_by", "offending_line", "complete", "read_end_line",
+            "pair_state", "closed", "pair_candidates", "diagnostics",
+        )})
+    return result
+
+
+def _parse_structural_beacons(language: str, lines: list[str], diagnostics: list | None = None) -> list[dict]:
+    records = scan_beacon_structure(_source_line_view(lines), language)
+    beacons = []
+    for record in records:
+        if record["marker"] != "open":
+            continue
+        fields = record["fields"]
+        kind_raw = fields.get("kind")
+        kind = (kind_raw or "span").strip().lower() or "span"
+        outcome = "kept" if kind in {"ast", "span"} else "skipped_unknown_kind"
+        if language == "markdown" and not fields.get("id"):
+            outcome = "skipped_empty_id"
+        if diagnostics is not None:
+            diagnostics.append(_beacon_block_diagnostic(
+                record["line"], record["end_line"], outcome, fields, record["field_texts"], record,
+            ))
+        if outcome != "kept":
+            continue
+        show_span, explicit = _parse_show_span_fields(fields)
+        beacon = {key: fields.get(key) for key in ("id", "role", "slice_labels", "start_snippet", "end_snippet")}
+        beacon.update({"kind": kind,
+                       "comment": fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments"),
+                       "comment_line": record["line"], "show_span": show_span, "show_span_explicit": explicit})
+        if language in {"python", "js_ts", "markdown"}:
+            beacon["kind_explicit"] = bool(kind_raw)
+        if not record["complete"]:
+            beacon["incomplete"] = True
+        if record["id_conflicting"]:
+            beacon["id_conflicting"] = True
+        if language == "markdown":
+            beacon["span_lineno_start"] = beacon["span_lineno_end"] = None
+            _markdown_beacon_snippet_range(beacon, lines, records)
+        if kind == "span" and record["closed"] and beacon.get("span_lineno_start") is None:
+            beacon["span_lineno_start"], beacon["span_lineno_end"] = record["inner_lines"]
+            if beacon["span_lineno_start"] > beacon["span_lineno_end"]:
+                beacon["closed"] = True
+        beacons.append(beacon)
+    if diagnostics is not None:
+        for record in records:
+            if record["marker"] == "close":
+                diagnostics.append({"record": "close", "line": record["line"], "id": record["fields"].get("id"),
+                                    "pair_state": record["pair_state"], "complete": record["complete"],
+                                    "terminated_by": record["terminated_by"], "pair_candidates": record["pair_candidates"]})
+                if record["pair_state"] == "matched":
+                    diagnostics.append({"record": "close_match", "line": record["line"], "opener_line": record["opener_line"]})
+    return beacons
+
+
+def _markdown_beacon_snippet_range(beacon: dict, lines: list[str], records: list[dict]) -> None:
+    if beacon["kind"] != "span" or not beacon.get("start_snippet"):
+        return
+    norm = normalize_for_match(beacon["start_snippet"])
+    if not norm:
+        return
+    metadata = {line for r in records for line in range(r["line"], r["read_end_line"] + 1)}
+    candidates = [i for i, line in enumerate(lines, 1) if i not in metadata and norm in normalize_for_match(line)]
+    after = [i for i in candidates if i > beacon["comment_line"]]
+    start = candidates[0] if len(candidates) == 1 else after[0] if len(after) == 1 else None
+    if start is None:
+        return
+    if beacon.get("end_snippet"):
+        end_norm = normalize_for_match(beacon["end_snippet"])
+        end = next((i for i in range(start, len(lines) + 1) if end_norm in normalize_for_match(lines[i - 1])), None)
+        if end is None:
+            return
+    else:
+        end = next((i - 1 for i in range(start + 1, len(lines) + 1) if re.match(r"^#{1,64}\s", lines[i - 1])), len(lines))
+    beacon["span_lineno_start"], beacon["span_lineno_end"] = start, end
 
 
 def normalize_for_match(s: str) -> str:
@@ -577,155 +1064,7 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
 def parse_python_beacon_blocks(
     lines: list[str], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    beacons: list[dict[str, Any]] = []
-
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            body = stripped.lstrip("#").lstrip()
-            if body.startswith("@beacon["):
-                comment_line = i + 1
-                block_lines = [body]
-                i += 1
-                block_end_line = None
-                while i < n:
-                    next_line = lines[i].lstrip()
-                    if next_line.startswith("#"):
-                        next_body = next_line.lstrip("#").lstrip()
-                    else:
-                        next_body = next_line
-                    block_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        block_end_line = i + 1
-                        i += 1
-                        break
-                    i += 1
-
-                field_texts: list[str] = []
-                inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
-                for raw in inner_lines:
-                    text = raw.strip()
-                    if not text or text.startswith("@beacon"):
-                        continue
-                    field_texts.append(text)
-                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-                kind_raw = fields.get("kind")
-                kind = (kind_raw or "span").strip().lower() or "span"
-                if kind not in {"ast", "span"}:
-                    if diagnostics is not None:
-                        diagnostics.append(_beacon_block_diagnostic(
-                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
-                        ))
-                    continue
-
-                show_span, show_span_explicit = _parse_show_span_fields(fields)
-
-                beacon = {
-                    "id": fields.get("id"),
-                    "role": fields.get("role"),
-                    "slice_labels": fields.get("slice_labels"),
-                    "kind": kind,
-                    "start_snippet": fields.get("start_snippet"),
-                    "end_snippet": fields.get("end_snippet"),
-                    "comment": (fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments")),
-                    "comment_line": comment_line,
-                    "kind_explicit": bool(kind_raw),
-                    "show_span": show_span,
-                    "show_span_explicit": show_span_explicit,
-                }
-                beacons.append(beacon)
-                if diagnostics is not None:
-                    diagnostics.append(_beacon_block_diagnostic(
-                        comment_line, block_end_line, "kept", fields, field_texts,
-                    ))
-                continue
-        i += 1
-
-    for beacon in beacons:
-        if beacon.get("kind") != "span":
-            continue
-
-        if beacon.get("span_lineno_start") is not None and beacon.get("span_lineno_end") is not None:
-            continue
-
-        b_id = (beacon.get("id") or "").strip()
-        if not b_id:
-            continue
-
-        comment_line = beacon.get("comment_line")
-        if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
-            continue
-
-        j = comment_line
-        open_end = comment_line
-        while j <= n:
-            raw = lines[j - 1]
-            stripped = raw.lstrip()
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-            else:
-                body = stripped
-            if body.strip().startswith("]"):
-                open_end = j
-                break
-            j += 1
-
-        close_comment_line = None
-        k = open_end + 1
-        while k <= n:
-            raw = lines[k - 1]
-            if "@beacon-close[" in raw:
-                close_lines = [raw]
-                k += 1
-                while k <= n:
-                    next_raw = lines[k - 1]
-                    close_lines.append(next_raw)
-                    _nb = next_raw.lstrip()
-                    if _nb.startswith("#"):
-                        _nb = _nb.lstrip("#").lstrip()
-                    if _nb.strip().startswith("]"):
-                        k += 1
-                        break
-                    k += 1
-
-                close_id = None
-                for cl in close_lines:
-                    text = cl.strip()
-                    if text.startswith("#"):
-                        text = text.lstrip("#").lstrip()
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if text.startswith("id="):
-                        _, val = text.split("=", 1)
-                        close_id = val.strip()
-                        break
-
-                if diagnostics is not None:
-                    diagnostics.append(
-                        {"record": "close", "line": k - len(close_lines), "id": close_id}
-                    )
-                if close_id == b_id:
-                    close_comment_line = k - len(close_lines)
-                    if diagnostics is not None:
-                        diagnostics.append(
-                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
-                        )
-                    break
-
-            k += 1
-
-        if close_comment_line is not None:
-            inner_start = open_end + 1
-            inner_end = close_comment_line - 1
-            if inner_start <= inner_end:
-                beacon["span_lineno_start"] = inner_start
-                beacon["span_lineno_end"] = inner_end
-
-    return beacons
+    return _parse_structural_beacons("python", lines, diagnostics)
 
 
 def _iter_ast_outline_nodes(nodes: list[dict[str, Any]]):
@@ -2244,601 +2583,25 @@ def parse_js_ts_outline_core(
 def parse_sql_beacon_blocks(
     lines: list[str], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    beacons: list[dict[str, Any]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        stripped = line.lstrip()
-        if stripped.startswith("--"):
-            body = stripped.lstrip("-").lstrip()
-            if body.startswith("@beacon["):
-                comment_line = i + 1
-                block_lines = [body]
-                i += 1
-                block_end_line = None
-                while i < n:
-                    next_line = lines[i].lstrip()
-                    if next_line.startswith("--"):
-                        next_body = next_line.lstrip("-").lstrip()
-                    else:
-                        next_body = next_line
-                    block_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        block_end_line = i + 1
-                        i += 1
-                        break
-                    i += 1
-
-                field_texts: list[str] = []
-                inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
-                for raw in inner_lines:
-                    text = raw.strip()
-                    if not text or text.startswith("@beacon"):
-                        continue
-                    field_texts.append(text)
-                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-                kind = (fields.get("kind") or "span").strip().lower() or "span"
-                if kind not in {"ast", "span"}:
-                    if diagnostics is not None:
-                        diagnostics.append(_beacon_block_diagnostic(
-                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
-                        ))
-                    continue
-
-                show_span, show_span_explicit = _parse_show_span_fields(fields)
-
-                beacon = {
-                    "id": fields.get("id"),
-                    "role": fields.get("role"),
-                    "slice_labels": fields.get("slice_labels"),
-                    "kind": kind,
-                    "start_snippet": fields.get("start_snippet"),
-                    "end_snippet": fields.get("end_snippet"),
-                    "comment": (fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments")),
-                    "comment_line": comment_line,
-                    "show_span": show_span,
-                    "show_span_explicit": show_span_explicit,
-                }
-                beacons.append(beacon)
-                if diagnostics is not None:
-                    diagnostics.append(_beacon_block_diagnostic(
-                        comment_line, block_end_line, "kept", fields, field_texts,
-                    ))
-                continue
-        i += 1
-
-    for beacon in beacons:
-        if beacon.get("kind") != "span":
-            continue
-
-        b_id = (beacon.get("id") or "").strip()
-        if not b_id:
-            continue
-
-        comment_line = beacon.get("comment_line")
-        if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
-            continue
-
-        j = comment_line
-        open_end = comment_line
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            if raw.startswith("--"):
-                body = raw.lstrip("-").lstrip()
-            else:
-                body = raw
-            if body.strip().startswith("]"):
-                open_end = j
-                break
-            j += 1
-
-        close_comment_line = None
-        k = open_end + 1
-        while k <= n:
-            raw = lines[k - 1].lstrip()
-            if raw.startswith("--"):
-                body = raw.lstrip("-").lstrip()
-            else:
-                body = raw
-
-            if "@beacon-close[" in body:
-                close_lines = [body]
-                k += 1
-                while k <= n:
-                    next_raw = lines[k - 1].lstrip()
-                    if next_raw.startswith("--"):
-                        next_body = next_raw.lstrip("-").lstrip()
-                    else:
-                        next_body = next_raw
-                    close_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        k += 1
-                        break
-                    k += 1
-
-                close_id = None
-                for cl in close_lines:
-                    cl = cl.strip()
-                    if cl.startswith("id="):
-                        close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
-                        break
-
-                if diagnostics is not None:
-                    diagnostics.append(
-                        {"record": "close", "line": k - len(close_lines), "id": close_id}
-                    )
-                if close_id == b_id:
-                    close_comment_line = k - len(close_lines)
-                    if diagnostics is not None:
-                        diagnostics.append(
-                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
-                        )
-                    break
-
-            k += 1
-
-        if close_comment_line is not None:
-            inner_start = open_end + 1
-            inner_end = close_comment_line - 1
-            if inner_start <= inner_end:
-                beacon["span_lineno_start"] = inner_start
-                beacon["span_lineno_end"] = inner_end
-
-    return beacons
+    return _parse_structural_beacons("sql", lines, diagnostics)
 
 
 def parse_js_beacon_blocks(
     lines: list[str], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    beacons: list[dict[str, Any]] = []
-    n = len(lines)
-    i = 0
-
-    def _strip_js_comment_sugar(text: str) -> str:
-        t = text.lstrip()
-        if t.startswith("//"):
-            t = t[2:].lstrip()
-        if t.startswith("/*"):
-            t = t[2:].lstrip()
-        if t.startswith("*/"):
-            t = t[2:].lstrip()
-        if t.startswith("*"):
-            t = t[1:].lstrip()
-        if t.endswith("*/"):
-            t = t[:-2].rstrip()
-        return t
-
-    while i < n:
-        line = lines[i]
-        if "@beacon[" in line:
-            comment_line = i + 1
-            block_lines = [line]
-            i += 1
-            block_end_line = None
-            while i < n:
-                block_lines.append(lines[i])
-                if _strip_js_comment_sugar(lines[i]).strip().startswith("]"):
-                    block_end_line = i + 1
-                    i += 1
-                    break
-                i += 1
-
-            field_texts: list[str] = []
-            inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
-            for raw in inner_lines:
-                text = raw.strip()
-                if not text:
-                    continue
-                text = _strip_js_comment_sugar(text)
-                if not text or text.startswith("@beacon"):
-                    continue
-                field_texts.append(text)
-            fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-            kind_raw = fields.get("kind")
-            kind = (kind_raw or "span").strip().lower() or "span"
-            if kind not in {"ast", "span"}:
-                if diagnostics is not None:
-                    diagnostics.append(_beacon_block_diagnostic(
-                        comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
-                    ))
-                continue
-
-            show_span, show_span_explicit = _parse_show_span_fields(fields)
-
-            beacon = {
-                "id": fields.get("id"),
-                "role": fields.get("role"),
-                "slice_labels": fields.get("slice_labels"),
-                "kind": kind,
-                "start_snippet": fields.get("start_snippet"),
-                "end_snippet": fields.get("end_snippet"),
-                "comment": (fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments")),
-                "comment_line": comment_line,
-                "kind_explicit": bool(kind_raw),
-                "show_span": show_span,
-                "show_span_explicit": show_span_explicit,
-            }
-            beacons.append(beacon)
-            if diagnostics is not None:
-                diagnostics.append(_beacon_block_diagnostic(
-                    comment_line, block_end_line, "kept", fields, field_texts,
-                ))
-        else:
-            i += 1
-
-    for beacon in beacons:
-        if beacon.get("kind") != "span":
-            continue
-
-        if beacon.get("span_lineno_start") is not None and beacon.get("span_lineno_end") is not None:
-            continue
-
-        b_id = (beacon.get("id") or "").strip()
-        if not b_id:
-            continue
-
-        comment_line = beacon.get("comment_line")
-        if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
-            continue
-
-        j = comment_line
-        open_end = comment_line
-        while j <= n:
-            raw = lines[j - 1]
-            body = _strip_js_comment_sugar(raw)
-            if body.strip().startswith("]"):
-                open_end = j
-                break
-            j += 1
-
-        close_comment_line = None
-        k = open_end + 1
-        while k <= n:
-            raw = lines[k - 1]
-            body = _strip_js_comment_sugar(raw)
-            if "@beacon-close[" in body:
-                close_lines = [body]
-                k += 1
-                while k <= n:
-                    next_raw = lines[k - 1]
-                    next_body = _strip_js_comment_sugar(next_raw)
-                    close_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        k += 1
-                        break
-                    k += 1
-
-                close_id = None
-                for cl in close_lines:
-                    text = cl.strip()
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if text.startswith("id="):
-                        _, val = text.split("=", 1)
-                        close_id = val.strip()
-                        break
-
-                if diagnostics is not None:
-                    diagnostics.append(
-                        {"record": "close", "line": k - len(close_lines), "id": close_id}
-                    )
-                if close_id == b_id:
-                    close_comment_line = k - len(close_lines)
-                    if diagnostics is not None:
-                        diagnostics.append(
-                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
-                        )
-                    break
-
-            k += 1
-
-        if close_comment_line is not None:
-            inner_start = open_end + 1
-            inner_end = close_comment_line - 1
-            if inner_start <= inner_end:
-                beacon["span_lineno_start"] = inner_start
-                beacon["span_lineno_end"] = inner_end
-
-    return beacons
+    return _parse_structural_beacons("js_ts", lines, diagnostics)
 
 
 def parse_sh_beacon_blocks(
     lines: list[str], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    beacons: list[dict[str, Any]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            body = stripped.lstrip("#").lstrip()
-            if body.startswith("@beacon["):
-                comment_line = i + 1
-                block_lines = [body]
-                i += 1
-                block_end_line = None
-                while i < n:
-                    next_line = lines[i].lstrip()
-                    if next_line.startswith("#"):
-                        next_body = next_line.lstrip("#").lstrip()
-                    else:
-                        next_body = next_line
-                    block_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        block_end_line = i + 1
-                        i += 1
-                        break
-                    i += 1
-
-                field_texts: list[str] = []
-                inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
-                for raw in inner_lines:
-                    text = raw.strip()
-                    if not text or text.startswith("@beacon"):
-                        continue
-                    field_texts.append(text)
-                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-                kind = (fields.get("kind") or "span").strip().lower() or "span"
-                if kind not in {"ast", "span"}:
-                    if diagnostics is not None:
-                        diagnostics.append(_beacon_block_diagnostic(
-                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
-                        ))
-                    continue
-
-                show_span, show_span_explicit = _parse_show_span_fields(fields)
-
-                beacon = {
-                    "id": fields.get("id"),
-                    "role": fields.get("role"),
-                    "slice_labels": fields.get("slice_labels"),
-                    "kind": kind,
-                    "start_snippet": fields.get("start_snippet"),
-                    "end_snippet": fields.get("end_snippet"),
-                    "comment": (fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments")),
-                    "comment_line": comment_line,
-                    "show_span": show_span,
-                    "show_span_explicit": show_span_explicit,
-                }
-                beacons.append(beacon)
-                if diagnostics is not None:
-                    diagnostics.append(_beacon_block_diagnostic(
-                        comment_line, block_end_line, "kept", fields, field_texts,
-                    ))
-                continue
-        i += 1
-
-    for beacon in beacons:
-        if beacon.get("kind") != "span":
-            continue
-
-        b_id = (beacon.get("id") or "").strip()
-        if not b_id:
-            continue
-
-        comment_line = beacon.get("comment_line")
-        if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
-            continue
-
-        j = comment_line
-        open_end = comment_line
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            if raw.startswith("#"):
-                body = raw.lstrip("#").lstrip()
-            else:
-                body = raw
-            if body.strip().startswith("]"):
-                open_end = j
-                break
-            j += 1
-
-        close_comment_line = None
-        k = open_end + 1
-        while k <= n:
-            raw = lines[k - 1].lstrip()
-            if raw.startswith("#"):
-                body = raw.lstrip("#").lstrip()
-            else:
-                body = raw
-
-            if "@beacon-close[" in body:
-                close_lines = [body]
-                k += 1
-                while k <= n:
-                    next_raw = lines[k - 1].lstrip()
-                    if next_raw.startswith("#"):
-                        next_body = next_raw.lstrip("#").lstrip()
-                    else:
-                        next_body = next_raw
-                    close_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        k += 1
-                        break
-                    k += 1
-
-                close_id = None
-                for cl in close_lines:
-                    cl = cl.strip()
-                    if cl.startswith("id="):
-                        close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
-                        break
-
-                if diagnostics is not None:
-                    diagnostics.append(
-                        {"record": "close", "line": k - len(close_lines), "id": close_id}
-                    )
-                if close_id == b_id:
-                    close_comment_line = k - len(close_lines)
-                    if diagnostics is not None:
-                        diagnostics.append(
-                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
-                        )
-                    break
-
-            k += 1
-
-        if close_comment_line is not None:
-            inner_start = open_end + 1
-            inner_end = close_comment_line - 1
-            if inner_start <= inner_end:
-                beacon["span_lineno_start"] = inner_start
-                beacon["span_lineno_end"] = inner_end
-
-    return beacons
+    return _parse_structural_beacons("shell", lines, diagnostics)
 
 
 def parse_yaml_beacon_blocks(
     lines: list[str], *, diagnostics: list | None = None
 ) -> list[dict[str, Any]]:
-    beacons: list[dict[str, Any]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            body = stripped.lstrip("#").lstrip()
-            if body.startswith("@beacon["):
-                comment_line = i + 1
-                block_lines = [body]
-                i += 1
-                block_end_line = None
-                while i < n:
-                    next_line = lines[i].lstrip()
-                    if next_line.startswith("#"):
-                        next_body = next_line.lstrip("#").lstrip()
-                    else:
-                        next_body = next_line
-                    block_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        block_end_line = i + 1
-                        i += 1
-                        break
-                    i += 1
-
-                field_texts: list[str] = []
-                inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
-                for raw in inner_lines:
-                    text = raw.strip()
-                    if not text or text.startswith("@beacon"):
-                        continue
-                    field_texts.append(text)
-                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
-
-                kind = (fields.get("kind") or "span").strip().lower() or "span"
-                if kind not in {"ast", "span"}:
-                    if diagnostics is not None:
-                        diagnostics.append(_beacon_block_diagnostic(
-                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
-                        ))
-                    continue
-
-                show_span, show_span_explicit = _parse_show_span_fields(fields)
-
-                beacon = {
-                    "id": fields.get("id"),
-                    "role": fields.get("role"),
-                    "slice_labels": fields.get("slice_labels"),
-                    "kind": kind,
-                    "start_snippet": fields.get("start_snippet"),
-                    "end_snippet": fields.get("end_snippet"),
-                    "comment": (fields.get("comment") if fields.get("comment") not in (None, "") else fields.get("comments")),
-                    "comment_line": comment_line,
-                    "show_span": show_span,
-                    "show_span_explicit": show_span_explicit,
-                }
-                beacons.append(beacon)
-                if diagnostics is not None:
-                    diagnostics.append(_beacon_block_diagnostic(
-                        comment_line, block_end_line, "kept", fields, field_texts,
-                    ))
-                continue
-        i += 1
-
-    for beacon in beacons:
-        if beacon.get("kind") != "span":
-            continue
-
-        b_id = (beacon.get("id") or "").strip()
-        if not b_id:
-            continue
-
-        comment_line = beacon.get("comment_line")
-        if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
-            continue
-
-        j = comment_line
-        open_end = comment_line
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            if raw.startswith("#"):
-                body = raw.lstrip("#").lstrip()
-            else:
-                body = raw
-            if body.strip().startswith("]"):
-                open_end = j
-                break
-            j += 1
-
-        close_comment_line = None
-        k = open_end + 1
-        while k <= n:
-            raw = lines[k - 1].lstrip()
-            if raw.startswith("#"):
-                body = raw.lstrip("#").lstrip()
-            else:
-                body = raw
-
-            if "@beacon-close[" in body:
-                close_lines = [body]
-                k += 1
-                while k <= n:
-                    next_raw = lines[k - 1].lstrip()
-                    if next_raw.startswith("#"):
-                        next_body = next_raw.lstrip("#").lstrip()
-                    else:
-                        next_body = next_raw
-                    close_lines.append(next_body)
-                    if next_body.strip().startswith("]"):
-                        k += 1
-                        break
-                    k += 1
-
-                close_id = None
-                for cl in close_lines:
-                    cl = cl.strip()
-                    if cl.startswith("id="):
-                        close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
-                        break
-
-                if diagnostics is not None:
-                    diagnostics.append(
-                        {"record": "close", "line": k - len(close_lines), "id": close_id}
-                    )
-                if close_id == b_id:
-                    close_comment_line = k - len(close_lines)
-                    if diagnostics is not None:
-                        diagnostics.append(
-                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
-                        )
-                    break
-
-            k += 1
-
-        if close_comment_line is not None:
-            inner_start = open_end + 1
-            inner_end = close_comment_line - 1
-            if inner_start <= inner_end:
-                beacon["span_lineno_start"] = inner_start
-                beacon["span_lineno_end"] = inner_end
-
-    return beacons
+    return _parse_structural_beacons("yaml", lines, diagnostics)
 
 
 def _extract_sql_beacon_context(
@@ -3889,63 +3652,13 @@ def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert
     return [indent + line for line in block_lines]
 
 
-_BEACON_EXTENT_LINE_PREFIX = {
-    "python": "#",
-    "js_ts": "//",
-    "vue": "//",
-    "sql": "--",
-    "shell": "#",
-    "yaml": "#",
-}
-
-
 def _beacon_block_extent_for_language(
     language: str,
     lines: list[str],
     beacon: dict,
 ) -> Optional[tuple[int, int]]:
-    cl = beacon.get("comment_line")
-    if not isinstance(cl, int) or cl <= 0 or cl > len(lines):
-        return None
-    if language == "markdown":
-        start_idx = cl - 1
-        j = cl - 1
-        while j >= 1:
-            raw = lines[j - 1]
-            if "<!--" in raw:
-                start_idx = j - 1
-                break
-            if raw.strip():
-                break
-            j -= 1
-        end_idx = None
-        j = cl
-        while j <= len(lines):
-            raw = lines[j - 1]
-            if "-->" in raw:
-                end_idx = j - 1
-                break
-            j += 1
-        if end_idx is None:
-            return None
-        return start_idx, end_idx
-    prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
-    if prefix is None:
-        return None
-    start_idx = cl - 1
-    end_idx = None
-    j = cl
-    while j <= len(lines):
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        body = stripped[len(prefix):].lstrip() if stripped.startswith(prefix) else stripped
-        if body == "]":
-            end_idx = j - 1
-            break
-        j += 1
-    if end_idx is None:
-        return None
-    return start_idx, end_idx
+    return next((r["line_extent"] for r in scan_beacon_structure(_source_line_view(lines), language)
+                 if r["marker"] == "open" and r["line"] == beacon.get("comment_line")), None)
 
 
 def _python_decorator_ranges_by_definition(
@@ -4065,94 +3778,20 @@ def _find_beacon_close_block_extent(
     bid: str,
     search_from_idx: int = 0,
 ) -> Optional[tuple[int, int]]:
-    prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
-    wanted = (bid or "").strip()
-    if not wanted or (prefix is None and language != "markdown"):
-        return None
-    search_from_idx = max(0, search_from_idx)
-    i = 0 if language == "markdown" else search_from_idx
-    fence_char = ""
-    fence_len = 0
-    while i < len(lines):
-        start_idx = i
-        body = lines[i].lstrip()
-        if language == "markdown":
-            fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", lines[i])
-            if fm:
-                run, suffix = fm.groups()
-                if not fence_char:
-                    fence_char, fence_len = run[0], len(run)
-                elif run[0] == fence_char and len(run) >= fence_len and not suffix.strip():
-                    fence_char, fence_len = "", 0
-                i += 1
-                continue
-            if fence_char or not body.startswith("<!--"):
-                i += 1
-                continue
-            body = body[4:]
-            block = []
-            j = i
-            while j < len(lines):
-                text, separator, suffix = body.partition("-->")
-                block.append(text.strip())
-                if separator:
-                    break
-                j += 1
-                if j < len(lines):
-                    body = lines[j]
-            i = j + 1
-            if j == len(lines) or suffix.strip() or start_idx < search_from_idx:
-                continue
-            end_idx = j
-            block = [text for text in block if text]
-            if not block or not block[0].startswith("@beacon-close["):
-                continue
-        else:
-            if not body.startswith(prefix):
-                i += 1
-                continue
-            body = body[len(prefix):].lstrip()
-            if not body.startswith("@beacon-close["):
-                i += 1
-                continue
-            block = [body]
-            end_idx = None
-            j = i + 1
-            while j < len(lines):
-                body = lines[j].lstrip()
-                if not body.startswith(prefix):
-                    break
-                body = body[len(prefix):].strip()
-                if body.startswith(("@beacon[", "@beacon-close[")):
-                    break
-                block.append(body)
-                if body.startswith("]"):
-                    end_idx = j
-                    j += 1
-                    break
-                j += 1
-            i = j
-            if end_idx is None:
-                continue
-
-        found_id = None
-        for k, body in enumerate(block[1:], start=1):
-            if body.startswith("]"):
-                if language == "markdown" and (body != "]" or k != len(block) - 1):
-                    break
-                if found_id == wanted:
-                    return (start_idx, end_idx)
-                break
-            if body.startswith(("@beacon[", "@beacon-close[")):
-                break
-            text = body.strip()
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if text.startswith("id="):
-                found_id = (
-                    text.split("=", 1)[1].strip().strip('"').strip("'").strip()
-                )
-    return None
+    wanted = normalize_beacon_id(bid)
+    records = scan_beacon_structure(_source_line_view(lines), language)
+    openings = [r for r in records if r["marker"] == "open" and r["fields"].get("id") == wanted]
+    if openings:
+        preceding = [r for r in openings if r["read_end_line"] <= search_from_idx]
+        candidates = ([max(preceding, key=lambda r: r["line"])] if preceding else openings if search_from_idx == 0 else [])
+        if len(candidates) != 1:
+            return None
+        if not candidates[0]["closed"]:
+            return None
+        target_line = candidates[0]["close_line"]
+        return next((r["line_extent"] for r in records if r["marker"] == "close" and r["line"] == target_line), None)
+    return next((r["line_extent"] for r in records if r["marker"] == "close" and r["complete"] and r["line_extent"] is not None
+                 and r["fields"].get("id") == wanted and r["line"] - 1 >= max(0, search_from_idx)), None)
 
 
 BYTES_PER_TOKEN_ESTIMATE = 3
