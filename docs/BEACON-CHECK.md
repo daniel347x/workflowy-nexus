@@ -223,6 +223,13 @@ Protected file/folder refresh, terminal-state aggregation, F12+2 warning
 propagation and F12+3 preparation/publication hooks remain deferred to U09's
 integration manifest and work package J at rebase. A pure mapper component
 passing tests does not mean those joined gestures have been deployed.
+J's outstanding joins are R1 (retain the old subtree after outline failure),
+R2 (preparation findings on new and existing files), R3 (all-file findings and
+honest partial terminal state), R4 (F12+2 refresh warnings), R5 (prepare phases
+6–7.5 before one F12+3 publication), R6 (phase-8 outcome separate from committed
+disk outcome), and R7 (satisfied legacy noop success). The protected refresh
+caller currently projects `_carto_identity_seed_report`, not the new
+`_beacon_reconcile_report`; that ambiguity projection is also deferred to U09/J.
 
 ## Relation to map.refresh and tags.ensure
 
@@ -232,6 +239,8 @@ passing tests does not mean those joined gestures have been deployed.
   last refresh mapped, so refresh after adding files.
 - **`beacon.tags.ensure` / `beacon.tags.remove`**: the writer-view codes
   (`block_end_mismatch`, `writer_anchor_mismatch`, `writer_anchor_ambiguous`,
-  `writer_target_ambiguous`) and `duplicate_id` predict their refusals
-  (`beacon_identity_conflict`, `ambiguous_beacon_anchor`,
-  `ambiguous_beacon_id`) before you send a batch. Clear them first.
+  `writer_target_ambiguous`) and `duplicate_id` identify cases to inspect, not
+  a prerequisite check or blanket refusal. The shared selector can write an
+  independently anchored duplicate or identifiable twin, and field-local edits
+  can preserve damaged or opaque neighbours. Only unresolved physical targets
+  or unowned requested bytes are withheld for that item; safe items proceed.

@@ -101,6 +101,12 @@ phase-7 caller still uses the absolute default until its separate migration.
 Satisfied
 legacy noops return a reason without writing; the protected F12 dispatcher still
 maps every noop to unsuccessful until its separate integration change.
+That success mapping is J's deferred R7 join, not an activated U03 gesture
+change. The other protected joins R1–R6 remain deferred too (listed in
+`BEACON-CHECK.md`). Duplicate-id reconciliation returns
+`_beacon_reconcile_report` in the pure mapper; the protected refresh caller
+does not yet project it. Candidate, diagnostic and field data can also be lost
+in the batch's failure/noop/JIT projections until the U05/U09/J integration.
 
 ## Batch-global refusals remain
 

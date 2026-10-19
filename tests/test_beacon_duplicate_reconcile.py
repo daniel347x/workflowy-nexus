@@ -7,6 +7,9 @@ controls. Ambiguous equal spans must expose candidates, not assign by order.
 """
 
 import copy
+import hashlib
+import json
+from pathlib import Path
 
 import pytest
 
@@ -200,3 +203,49 @@ def test_nested_duplicate_ambiguity_reaches_root_without_preserve_ids():
     n.reconcile_trees_cartographer(source, ether)
     assert source["_beacon_reconcile_report"]["ambiguous_count"] == 2
     assert "_carto_identity_seed_report" not in source
+
+
+# Small, fixed compatibility sample from the exact-byte corpus, not generated
+# fixtures or a new expected-change baseline. The whole corpus is characterized
+# separately; these files keep routine reconcile coverage below a few seconds.
+CLEAN_CORPUS_SAMPLE = (
+    "src/workflowy_mcp/__init__.py",
+    "src/workflowy_mcp/ancestor_path.py",
+    "src/workflowy_mcp/coherence/durable_io.py",
+    "src/workflowy_mcp/job_status_view.py",
+    "src/workflowy_mcp/models/errors.py",
+    "workflowy-glimpse-cache/background.js",
+    "workflowy-glimpse-cache/hotkeys-shared.js",
+    "workflowy-glimpse-cache/marked-katex-init.js",
+)
+
+
+@pytest.mark.parametrize("relative", CLEAN_CORPUS_SAMPLE)
+def test_clean_corpus_self_reconcile_keeps_every_uuid(tmp_path, relative):
+    """Unique-id corpus compatibility: both refreshes preserve all assignments."""
+    corpus = Path(__file__).parent / "beacon_robustness_corpus" / "nexus_base"
+    entries = json.loads((corpus / "sources_manifest.json").read_text(encoding="utf-8"))["entries"]
+    entry = next(row for row in entries if row["path"] == relative)
+    before = (corpus / entry["frozen"]).read_bytes()
+    assert hashlib.sha256(before).hexdigest() == entry["sha256"]
+    path = tmp_path / relative  # Restore the real extension; .txt maps differently.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+    mapped = n.map_codebase(str(path), repo_root=str(tmp_path))
+    beacon_ids = [n._extract_beacon_id_from_note(node.get("note") or "")
+                  for _p, node in _walk(mapped)]
+    beacon_ids = [bid for bid in beacon_ids if bid]
+    assert beacon_ids, relative
+    assert len(beacon_ids) == len(set(beacon_ids)), relative
+    ether = _ether(mapped)
+    expected = {p: node["id"] for p, node in _walk(ether)}
+    for _run in range(2):
+        source = copy.deepcopy(mapped)
+        n.reconcile_trees_cartographer(source, ether)
+        _assert_no_churn(source, ether)
+        assert {p: node["id"] for p, node in _walk(source)} == expected
+        assert not source.get("_beacon_reconcile_report")
+        ether = copy.deepcopy(source)
+    assert path.read_bytes() == before
+    assert path.stat().st_mtime_ns == mtime

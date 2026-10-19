@@ -573,19 +573,23 @@ class BeaconWriteIntent:
 #   role=CommentResolution,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Semantic resolved text with API kept-conflict warning or note-authoritative old/new record and field-local validation error; independent labels remain applicable.,
+#   comment=Semantic resolved text and explicit API or note-authoritative outcome; carries kept-conflict warnings, old/new changes and field-local validation errors without blocking independent labels.,
 # ]
 class CommentResolution:
     """Semantic comment result with field-local errors and old/new conflicts.
 
     ``outcome`` is one of 'preserve' | 'fill' | 'idempotent' |
-    'replace' | 'append' | 'kept_existing_conflict'. ``resolved`` is the
+    'replace' | 'append' | 'kept_existing_conflict' | 'note_authoritative' |
+    'invalid_note_comment'. ``resolved`` is the
     value to write (decoded semantic text; ``None`` when there is
     nothing to write). ``existing_comment`` carries the pre-existing
     comment a resolution kept. ``warning`` is the agent-facing message for
     a 'kept_existing_conflict' outcome (both texts: existing vs requested)
     -- a fill-mode conflict is a WARNING, never an error (2R4E1P);
     ``conflict_detail`` carries the same text for continuity.
+    ``conflict`` records a note-authoritative change as field/old/new;
+    ``field_error`` records a rejected note comment, whose disk text stays
+    while independent label changes remain applicable.
     """
 
     outcome: str
