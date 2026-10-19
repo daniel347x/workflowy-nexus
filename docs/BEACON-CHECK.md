@@ -146,10 +146,11 @@ Remaining limits are separate from that structural contract:
 - The check's writer view tests updates on mapped symbols, not every possible
   create operation. A structural record's field/subrange ownership is not a
   claim that every legacy writer already uses byte-local splices.
-- The legacy line serializer can still drop a BOM when its first row is
-  removed, normalize line endings, and escape C0 characters outside the
-  intended edit. Byte-preserving commits belong to the later commit unit;
-  the source snapshot/scanner does not silently repair these writer paths.
+- Planned tag mutations now splice snapshot-owned bytes and use the shared
+  binary atomic commit, preserving the BOM, physical endings, literal controls
+  and EOF outside the edit. The no-plan legacy writers still use the old line
+  serializer pending their byte-edit migration; the scanner alone does not
+  repair those writer paths.
 - Vue template/style tag deltas remain outside the existing script-only
   writer capability (`operation_not_supported_for_target`). Their parser and
   mapper views are section-local and template records are counted once.

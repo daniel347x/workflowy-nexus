@@ -115,6 +115,38 @@ def test_planned_target_missing_is_plan_mismatch(tmp_path):
     assert p.read_bytes() == before
 
 
+def test_plan_commit_never_reaches_global_sanitizer(tmp_path, monkeypatch):
+    p = tmp_path / "local.py"
+    p.write_bytes(PY_SPAN_BEACONED.encode() + b'TEXT = "a\x1bb"\r\n\r\n')
+    before = p.read_bytes()
+    plan = _plan_for(p, op="update", beacon_id="span-1", labels=("new",))
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("ordinary plan edit reached global serializer")
+    monkeypatch.setattr(nmc, "_write_markdown_lines_sanitized", forbidden)
+    result = nmc.update_beacon_from_node_python(str(p), "foo", "note",
+                                               write_intent=plan.write_intent, write_plan=plan)
+    assert result.get("success"), result
+    assert p.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=new,")
+
+
+def test_executor_io_failure_has_kind_and_next_item_commits(tmp_path, monkeypatch):
+    p = tmp_path / "failed.py"
+    p.write_bytes(PY_SPAN_BEACONED.encode())
+    before, mtime = p.read_bytes(), p.stat().st_mtime_ns
+    plan = _plan_for(p, op="update", beacon_id="span-1", labels=("new",))
+    def fail(*_args, **_kwargs):
+        raise PermissionError("injected replace failure")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        result = nmc.update_beacon_from_node_python(str(p), "foo", "note",
+            write_intent=plan.write_intent, write_plan=plan)
+    assert result["error_kind"] == "disk_write_failed"
+    assert (p.read_bytes(), p.stat().st_mtime_ns) == (before, mtime)
+    good = nmc.update_beacon_from_node_python(str(p), "foo", "note",
+        write_intent=plan.write_intent, write_plan=plan)
+    assert good.get("success"), good
+
+
 def test_both_or_neither_asserted(tmp_path):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")

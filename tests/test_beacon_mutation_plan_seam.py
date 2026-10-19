@@ -169,6 +169,43 @@ def test_plan_no_fingerprint_for_preflight_artifact(tmp_path):
     assert plan.source_sha256 is None
 
 
+def test_plan_fingerprints_the_observation_it_parsed_not_a_later_read(tmp_path, monkeypatch):
+    """U02 parse-A/hash-B witness: baseline hashes the interposed editor save."""
+    import nexus_map_codebase as nmc
+    p = tmp_path / "snapshot.py"
+    p.write_bytes(PY_BEACONED.encode())
+    before = p.read_bytes()
+    real_read = nmc.read_source_snapshot
+    reads = []
+
+    def read_then_save(path):
+        snapshot = real_read(path)
+        reads.append(snapshot.sha256)
+        p.write_bytes(before.replace(b"slice_labels=old,", b"slice_labels=editor,"))
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, "read_source_snapshot", read_then_save)
+        plan = _plan(_cache(p, node_note=PY_BEACON_NOTE), ["new"])
+    assert plan.success, plan.error
+    assert reads == [hashlib.sha256(before).hexdigest()]
+    assert plan.intended_slice_labels == ("old", "new")
+    assert plan.source_sha256 == hashlib.sha256(before).hexdigest()
+    assert "raw_bytes" not in plan.to_dict()
+    mtime = p.stat().st_mtime_ns
+    result = nmc.update_beacon_from_node_python(str(p), plan.intended_name, PY_BEACON_NOTE,
+                                               write_intent=plan.write_intent, write_plan=plan)
+    assert result["error_kind"] == "source_changed_since_plan"
+    assert p.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=editor,")
+    assert p.stat().st_mtime_ns == mtime
+    # The next independent item is planned from the editor's version and lands.
+    next_plan = _plan(_cache(p, node_note=PY_BEACON_NOTE), ["new"])
+    next_result = nmc.update_beacon_from_node_python(str(p), next_plan.intended_name, PY_BEACON_NOTE,
+        write_intent=next_plan.write_intent, write_plan=next_plan)
+    assert next_result.get("success"), next_result
+    assert b"slice_labels=editor,new," in p.read_bytes()
+
+
 def test_plan_py_update_by_id_label_union(tmp_path):
     p = tmp_path / "m.py"
     p.write_text(PY_BEACONED, encoding="utf-8")

@@ -63,6 +63,105 @@ def test_atomic_writer_cas_mismatch_writes_nothing(tmp_path):
     assert p.read_bytes() == before
 
 
+def test_generation_adapter_final_hash_follows_temp_io(tmp_path, monkeypatch):
+    """U02: compatibility serialization delegates IO, including the late hash."""
+    p = tmp_path / "generated.md"
+    p.write_bytes(b"original\n")
+    expected = hashlib.sha256(p.read_bytes()).hexdigest()
+    original = nmc.shutil.copymode
+    external = b"editor saved during temp preparation\r\n"
+    state = {}
+    def copymode(*args, **kwargs):
+        original(*args, **kwargs)
+        p.write_bytes(external)
+        state["mtime"] = p.stat().st_mtime_ns
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc.shutil, "copymode", copymode)
+        with pytest.raises(nmc.SourceChangedSincePlanError) as raised:
+            nmc._write_markdown_lines_sanitized(str(p), ["new"], expected_sha256=expected)
+    assert raised.value.evidence["expected"]["sha256"] == expected
+    assert raised.value.evidence["actual"]["sha256"] == hashlib.sha256(external).hexdigest()
+    assert (p.read_bytes(), p.stat().st_mtime_ns) == (external, state["mtime"])
+    # Independent stable work remains usable; no retry or rollback.
+    nmc._write_markdown_lines_sanitized(str(p), ["good"])
+    assert p.read_bytes() == b"good\n"
+
+
+@pytest.mark.parametrize("fault", ["external_save", "fsync"])
+def test_claimed_c0_commit_failure_is_local_and_structured(tmp_path, monkeypatch, fault):
+    path = tmp_path / "repair.md"
+    raw = b"\xef\xbb\xbf# H\r\ntext\x1b\x0c\r\n\r\n"
+    path.write_bytes(raw)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    logs, state = [], {}
+    external = raw + b"external save\r\n"
+    with monkeypatch.context() as patch:
+        if fault == "external_save":
+            original = nmc.shutil.copymode
+            def interpose(*args, **kwargs):
+                original(*args, **kwargs)
+                path.write_bytes(external)
+                state["mtime"] = path.stat().st_mtime_ns
+            patch.setattr(nmc.shutil, "copymode", interpose)
+        else:
+            def fail(*_args, **_kwargs):
+                raise PermissionError("injected fsync failure")
+            patch.setattr(os, "fsync", fail)
+        result = nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed", log_callback=logs.append)
+    expected_kind = "source_changed_since_plan" if fault == "external_save" else "disk_write_failed"
+    assert result.get("error_kind") == expected_kind, result
+    assert result["success"] is False and result["changed"] is False
+    assert result["path"] == str(path) and result["counts"] == {"C0-1B": 1, "FF": 1}
+    assert result["evidence"]["expected"] != result["evidence"]["actual"]
+    expected = (external, state["mtime"]) if fault == "external_save" else before
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == expected
+    assert logs and expected_kind in logs[0]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+    neighbour = tmp_path / "safe.md"
+    neighbour.write_bytes(raw)
+    safe = nmc.repair_markdown_c0_controls_on_disk(str(neighbour), claim_id="claimed")
+    assert safe["success"] and safe["changed"]
+    assert neighbour.read_bytes() == raw.replace(b"\x1b", b"").replace(b"\x0c", b"\\f")
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+@pytest.mark.parametrize("unterminated", [False, True])
+def test_claimed_c0_repair_changes_only_explicit_controls(tmp_path, ending, unterminated):
+    path = tmp_path / "repair.md"
+    raw = b"\xef\xbb\xbf# H" + ending + 'literal \x1b\x0c\x0b\x85\u2028\u2029'.encode() + ending + b"mixed\r\n\r\n"
+    if unterminated:
+        raw = raw[:-2] + b"unterminated"
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")
+    assert result["success"], result
+    assert path.read_bytes() == raw.replace(b"\x1b", b"").replace(b"\x0c", b"\\f").replace(b"\x0b", b"\\v")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    mtime = path.stat().st_mtime_ns
+    assert not nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")["changed"]
+    assert path.stat().st_mtime_ns == mtime
+
+
+def test_claimed_c0_keeps_claim_gate_and_cancels_after_temp_preparation(tmp_path, monkeypatch):
+    path = tmp_path / "cancel.md"
+    path.write_bytes(b"# H\ntext\x0b\n")
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    with pytest.raises(ValueError):
+        nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="")
+    cancelled = [False]
+    original = os.fsync
+    def fsync(fd):
+        original(fd)
+        cancelled[0] = True
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fsync)
+        with pytest.raises(RuntimeError):
+            nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed", cancel_check=lambda: cancelled[0])
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+    assert nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")["success"]
+
+
 def test_atomic_writer_injected_failure_leaves_original_and_cleans_temp(
     tmp_path, monkeypatch
 ):

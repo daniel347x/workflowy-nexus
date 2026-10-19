@@ -8,6 +8,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT_RUNTIME_MODULES = (
+    "beacon_edits.py",
     "beacon_mutation_contract.py",
     "beacon_obtain_code_snippet.py",
     "glimpse_deploy_trampoline.py",
@@ -299,12 +300,7 @@ DELETION_CALLSITE_REGISTRY = {
         "cache_dir",
     ): ("deployment_cache", 1),
     (
-        "nexus_map_codebase:repair_markdown_c0_controls_on_disk",
-        "os.unlink",
-        "temp_path",
-    ): ("temporary_file", 1),
-    (
-        "nexus_map_codebase:_write_markdown_lines_sanitized",
+        "beacon_edits:commit_beacon_edit_plan",
         "os.unlink",
         "tmp_path",
     ): ("temporary_file", 1),

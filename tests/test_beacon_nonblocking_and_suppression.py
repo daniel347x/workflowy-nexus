@@ -141,16 +141,16 @@ def test_batch_parsing_runs_off_the_event_loop(tmp_path, monkeypatch):
     path, ids, nodes = _one_file_fixture(tmp_path)
     _install(monkeypatch, nodes)
     leases = _observe_leases(monkeypatch)
-    real_parse = nmc._parse_disk_beacons_for_language
+    real_parse = nmc._parse_snapshot_beacons_for_language
     parse_threads = []
 
-    def slow_parse(language, source_path):
+    def slow_parse(snapshot, language):
         # Stand-in for a multi-MB file: every whole-file parse takes 0.35 s.
         parse_threads.append(threading.current_thread() is threading.main_thread())
         time.sleep(0.35)
-        return real_parse(language, source_path)
+        return real_parse(snapshot, language)
 
-    monkeypatch.setattr(nmc, "_parse_disk_beacons_for_language", slow_parse)
+    monkeypatch.setattr(nmc, "_parse_snapshot_beacons_for_language", slow_parse)
 
     async def main():
         gaps = []

@@ -422,7 +422,7 @@ def _is_carto_virtual_group_note(note: Any) -> bool:
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=THE ONE shared preflight/JIT-plan computation (SPEC v5 §5 steps 1-11; PURE -- zero disk writes). Implements the independent ID/anchor reconciliation truth table (carried-identity applicability split, occurrence-aware MD matching, cardinality-aware lookups incl. ambiguous_beacon_id), the comment resolver, the end-state/noop rules, the conservative capability matrix, and the target_key contract (canonical realpath + case-normalized). 2R4E1P: a fill-mode comment conflict is KEPT, never a plan failure -- comment_outcome='kept_existing_conflict' + comment_warning on the plan (labels still ensured; replace/append apply the requested text explicitly); kept_existing_conflict counts as comment-satisfied for the noop rule (labels satisfied + kept conflict -> a noop row that still carries the warning). include_fingerprint=False -> the Phase-C preflight artifact; True -> the Phase-D executable plan with the raw-bytes sha256 CAS.,
+#   comment=One shared preflight/JIT plan with unchanged ID/anchor and comment policies: parses one immutable source snapshot and takes the executable fingerprint from those same bytes, never a second disk read. Preflight omits the public fingerprint; source bytes never enter the acknowledgment.,
 # ]
 def _compute_beacon_write_plan(
     nodes_by_id: dict,
@@ -434,9 +434,8 @@ def _compute_beacon_write_plan(
 ) -> "BeaconWritePlan":
     """THE ONE shared preflight/plan computation (SPEC v5 §5 steps 1-11).
 
-    PURE -- performs ZERO disk writes (invariants 3/5/7). Reads exactly two
-    inputs: the /nodes-export cache (``nodes_by_id``, assumed current) and
-    the source file on disk (re-parsed fresh on every call).
+    Performs ZERO disk writes. The cache and one binary source observation
+    supply the plan; parsing and executable fingerprint share those bytes.
     """
 
     def _fail(error: str, error_kind: str, **fields: Any) -> "BeaconWritePlan":
@@ -531,7 +530,8 @@ def _compute_beacon_write_plan(
 
     # 4) PURE disk parse + note-side metadata.
     try:
-        lines, disk_beacons = carto._parse_disk_beacons_for_language(language, source_path)
+        snapshot = carto.read_source_snapshot(source_path)
+        lines, disk_beacons = carto._parse_snapshot_beacons_for_language(snapshot, language)
     except Exception as e:  # noqa: BLE001
         return _fail(
             f"failed_to_read_file: {e}",
@@ -579,12 +579,12 @@ def _compute_beacon_write_plan(
     if language in ("python", "js_ts") and ast_qualname:
         anchor_carried = True
         anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
-            language, source_path, lines, ast_qualname, None, None
+            language, source_path, lines, ast_qualname, None, None, snapshot=snapshot
         )
     elif language == "vue" and ast_qualname and str(ast_qualname).startswith("vue:script"):
         anchor_carried = True
         anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
-            language, source_path, lines, ast_qualname, None, None
+            language, source_path, lines, ast_qualname, None, None, snapshot=snapshot
         )
     elif language == "markdown" and md_path:
         anchor_carried = True
@@ -892,21 +892,8 @@ def _compute_beacon_write_plan(
     if intended:
         intended_name = f"{base_name} {' '.join('#' + t for t in intended)}".strip()
 
-    # 9) Executable plan only: fingerprint of the CURRENT RAW BYTES (§7 CAS).
-    source_sha256 = None
-    if include_fingerprint:
-        try:
-            with open(source_path, "rb") as f:
-                source_sha256 = hashlib.sha256(f.read()).hexdigest()
-        except Exception as e:  # noqa: BLE001
-            return _fail(
-                f"failed_to_read_file: {e}",
-                "disk_read_failed",
-                cached_name=cached_name,
-                file_node_id=file_node_id,
-                source_path=source_path,
-                language=language,
-            )
+    # 9) Fingerprint the observation parsed in step 4, never a later version.
+    source_sha256 = snapshot.sha256 if include_fingerprint else None
 
     return BeaconWritePlan(
         success=True,

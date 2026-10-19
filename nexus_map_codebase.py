@@ -33,7 +33,8 @@ from beacon_mutation_contract import (  # noqa: F401
 )
 from beacon_source import (SourceSnapshot, physical_source_lines, read_source_snapshot, source_snapshot_from_bytes,
                            _source_line_view, scan_beacon_structure, source_lexical_evidence,
-                           js_lexical_evidence, beacon_context_lines, _beacon_comment_rows)
+                            js_lexical_evidence, beacon_context_lines, _beacon_comment_rows)
+from beacon_edits import BeaconEdit, BeaconEditPlan, source_line_edit, commit_beacon_edit_plan
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -1539,7 +1540,7 @@ def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
 #   id=carto-governance@claimed-markdown-c0-repair,
 #   slice_labels=carto-governance,ra-reconcile,ra-carto-jobs,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Explicit claimed Markdown C0 repair authority: pure in-memory transform, cancellation check before one same-directory fsync/copymode/os.replace commit, evidence logging, and zero-write no-op.,
+#   comment=Explicit claimed whole-Markdown C0 repair policy: one snapshot and pure transform, delegated binary publication with final hash and existing pre-publication cancellation; logs and returns per-file failure evidence or a zero-write noop without gating ordinary metadata edits.,
 # ]
 def repair_markdown_c0_controls_on_disk(
     file_path: str,
@@ -1548,13 +1549,18 @@ def repair_markdown_c0_controls_on_disk(
     cancel_check: "Callable[[], bool] | None" = None,
     log_callback: "Callable[[str], Any] | None" = None,
 ) -> dict[str, Any]:
-    """Persist illegal-C0 repair only for a caller naming its live CARTO claim."""
+    """Claimed whole-document C0 repair; delegate IO and preserve local outcomes.
+
+    Noop keeps mtime. Cancellation retains its existing exception contract;
+    publication failure returns expected/actual evidence and logs it so callers
+    can continue independently. Protected refresh result propagation is a later
+    integration hook, not a reason to reintroduce a private writer here.
+    """
     if not str(claim_id or "").strip():
         raise ValueError("A live CARTO claim_id is required for on-disk C0 repair.")
-    abs_path = os.path.realpath(file_path)
-    with open(abs_path, "rb") as handle:
-        raw_bytes = handle.read()
-    text = raw_bytes.decode("utf-8")
+    snapshot = read_source_snapshot(file_path)
+    abs_path = snapshot.canonical_path
+    text = snapshot.parse_text
     repaired = _strip_disallowed_markdown_control_chars(text)
     counts: dict[str, int] = {}
     names = {"\x07": "BEL", "\x08": "BS", "\x0b": "VT", "\x0c": "FF"}
@@ -1563,32 +1569,22 @@ def repair_markdown_c0_controls_on_disk(
         counts[key] = counts.get(key, 0) + 1
     if repaired == text:
         return {"success": True, "changed": False, "path": abs_path, "counts": {}}
-    if cancel_check is not None and cancel_check():
-        raise RuntimeError("C0 repair cancelled before atomic commit; source unchanged.")
-    directory = os.path.dirname(abs_path) or "."
-    fd, temp_path = tempfile.mkstemp(prefix=".carto_c0_repair_", dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(repaired.encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.path.exists(abs_path):
-            shutil.copymode(abs_path, temp_path)
+    def check_cancelled():
         if cancel_check is not None and cancel_check():
             raise RuntimeError("C0 repair cancelled before atomic commit; source unchanged.")
-        os.replace(temp_path, abs_path)
-    except BaseException:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
-        raise
+    check_cancelled()
+    plan = BeaconEditPlan(snapshot, "markdown", (
+        BeaconEdit(snapshot.byte_offsets[0], len(snapshot.raw_bytes), repaired.encode("utf-8"), "document"),
+    ), permitted_structural_effects=("whole_document",))
+    committed = commit_beacon_edit_plan(plan, before_final_hash=check_cancelled)
     message = f"Claimed Markdown C0 repair path={abs_path!r} claim={claim_id} " f"counts={counts}"
+    if not committed["success"]:
+        message += f" failed: {committed['error']} evidence={committed.get('evidence')}"
     if log_callback is not None:
         log_callback(message)
     else:
         logging.getLogger(__name__).info(message)
-    return {"success": True, "changed": True, "path": abs_path, "counts": counts}
+    return {**committed, "path": abs_path, "counts": counts}
 
 
 # @beacon[
@@ -1596,19 +1592,14 @@ def repair_markdown_c0_controls_on_disk(
 #   role=SourceChangedSincePlanError,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=CAS fingerprint mismatch at the atomic source writer. Raised by _write_markdown_lines_sanitized when the optional expected_sha256 compare-and-swap check fails: the on-disk raw bytes changed after the caller computed its plan, so the planned write must NOT land. The file is left byte-for-byte untouched (zero write). The Lightning Rod mutation commit seam maps this to error_kind='source_changed_since_plan' (distinct from 'plan_mismatch', which covers every OTHER plan/disk divergence).,
+#   comment=Compatibility exception for the explicit Markdown generation adapter when its expected snapshot or the shared byte commit final hash differs; ordinary plan commits return the same source_changed_since_plan result directly.,
 # ]
 class SourceChangedSincePlanError(Exception):
-    """CAS fingerprint mismatch at the atomic source writer.
+    """Compatibility exception carrying optional expected/actual hash evidence."""
 
-    Raised by :func:`_write_markdown_lines_sanitized` when the optional
-    ``expected_sha256`` compare-and-swap check fails: the on-disk raw bytes
-    changed after the caller computed its plan, so the planned write must
-    NOT land. The file is left byte-for-byte untouched (zero write). The
-    Lightning Rod mutation commit seam maps this to
-    ``error_kind='source_changed_since_plan'`` (distinct from
-    ``'plan_mismatch'``, which covers every OTHER plan/disk divergence).
-    """
+    def __init__(self, *args, evidence=None):
+        super().__init__(*args)
+        self.evidence = evidence
 
 
 # @beacon[
@@ -1616,7 +1607,7 @@ class SourceChangedSincePlanError(Exception):
 #   role=_write_markdown_lines_sanitized,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=THE mandatory beacon write path for ALL language helpers -- now an ATOMIC REPLACE (build sanitized output in memory -> temp file in the same directory -> write -> flush+os.fsync -> shutil.copymode(source,temp) [permissions only, NOT timestamps -- a successful mutation always leaves a fresh mtime] -> os.replace -> temp cleanup on failure). Optional expected_sha256 CAS: mismatch raises SourceChangedSincePlanError with ZERO bytes written. Zero-preliminary-writes invariant: a planned beacon commit performs no disk write before its one final atomic replacement.,
+#   comment=Compatibility serializer for explicit whole-Markdown generation: sanitizer and exactly-one-final-LF semantics retained; all IO delegates to beacon_edits with a final raw hash. Ordinary plan edits bypass this serializer; remaining legacy callers are migrated separately.,
 # ]
 def _write_markdown_lines_sanitized(
     file_path: str,
@@ -1624,94 +1615,34 @@ def _write_markdown_lines_sanitized(
     *,
     expected_sha256: "str | None" = None,
 ) -> None:
-    """Write Markdown lines after enforcing the no-illegal-C0-controls rule.
+    """Compatibility whole-document Markdown serializer, with delegated IO.
 
-    Trailing-newline discipline: join the supplied physical rows and normalize
-    to EXACTLY ONE trailing newline. This remains idempotent for legacy
-    callers supplying a dangling empty final element; snapshot/Markdown
-    physical views no longer manufacture that parse-buffer sentinel.
-
-    MANDATORY WRITER (Dan, 2026-06-02): every beacon create/update/delete
-    write path in ALL language helpers (python/js_ts/vue/markdown/sql/
-    shell/yaml) MUST go through this function. Do NOT reintroduce the raw
-    open(...).write("\n".join(new_lines) + "\n") idiom -- it is the exact
-    mechanism of the recurring phantom-blank-line bug (it doubled the
-    trailing newline for split("\n")-sourced Markdown lines and stacked
-    one blank line per F12 op). This writer is idempotent (rstrip + single
-    "\n") and therefore also self-heals files that already accumulated
-    stray blank lines, on the next beacon write. All 11 historical raw
-    write sites were swept onto this writer in one pass; keep it that way.
-
-    ATOMIC REPLACE (SPEC v5 §7, commit 1): the write is a single atomic
-    os.replace -- build the sanitized output in memory, write to a temp
-    file in the SAME directory, flush + os.fsync, shutil.copymode(source,
-    temp) (permissions only -- NOT copystat, so a stale mtime never
-    survives a content change; the file keeps a FRESH mtime), then
-    os.replace, with temp cleanup on any failure. The temp file is opened
-    in text mode with the platform-default newline translation -- the SAME
-    text-mode/newline behavior as the legacy direct writer, so the atomic
-    swap never silently changes the file's line-ending regime.
-
-    Optional ``expected_sha256`` CAS (the Lightning Rod mutation executable
-    plan supplies it): the fingerprint is ALWAYS sha256 of the exact RAW
-    source bytes; a mismatch raises :class:`SourceChangedSincePlanError`
-    with ZERO bytes written (error_kind='source_changed_since_plan',
-    distinct from 'plan_mismatch'). Target identity is canonicalized with
-    os.path.realpath by the caller so a symlinked/aliased path cannot
-    defeat disk-target uniqueness (os.replace then targets the real file).
-
-    FSYNC POLICY (SPEC v5 §7 -- measured, not guessed): always-on. Benchmark
-    on the dev machine (2026-07): a full F12+3-sized bulk pass of 533
-    atomic writes costs 823ms with fsync vs 314ms without -- fsync adds
-    ~0.95ms/write, i.e. roughly half a second across an ENTIRE bulk pass
-    that itself takes seconds-to-minutes. Not meaningful; no bulk-path
-    opt-out is warranted.
+    Explicit generation keeps sanitizer/exactly-one-final-LF behavior. Planned
+    metadata edits use byte splices instead. Legacy no-plan callers retain
+    their serialization until their U02 migration, not another IO authority.
     """
     safe_lines = _sanitize_markdown_lines(lines)
     body = "\n".join(safe_lines).rstrip("\n") + "\n"
-
-    if expected_sha256 is not None:
-        try:
-            with open(file_path, "rb") as f:
-                current_bytes = f.read()
-        except Exception as e:  # noqa: BLE001
-            raise SourceChangedSincePlanError(
-                f"source_changed_since_plan: could not read {file_path!r} "
-                f"for the CAS check: {e}"
-            ) from e
-        actual_sha256 = hashlib.sha256(current_bytes).hexdigest()
-        if actual_sha256 != expected_sha256:
-            raise SourceChangedSincePlanError(
-                f"source_changed_since_plan: raw-bytes sha256 mismatch for "
-                f"{file_path!r} (planned {expected_sha256}, current "
-                f"{actual_sha256}); zero bytes written."
-            )
-
-    # realpath (not abspath): a symlinked/aliased source path resolves to the
-    # REAL file, so os.replace updates the target instead of destroying the
-    # link -- matching the target_key canonicalization at plan time (§7).
-    abs_path = os.path.realpath(file_path)
-    dir_name = os.path.dirname(abs_path) or "."
-    fd, tmp_path = tempfile.mkstemp(prefix=".beacon_atomic_", dir=dir_name)
     try:
-        # Text mode with the platform-default newline translation -- byte-
-        # identical newline behavior to the legacy open(..., "w") writer.
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(body)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.exists(abs_path):
-            # Preserve the POSIX mode (e.g. an executable .sh bit) across
-            # the replace. copymode -- NOT copystat: timestamps must NOT
-            # survive, so the file keeps a fresh mtime.
-            shutil.copymode(abs_path, tmp_path)
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+        snapshot = read_source_snapshot(file_path)
+        exists = True
+    except FileNotFoundError:
+        snapshot = source_snapshot_from_bytes(b"", os.path.realpath(file_path))
+        exists = False
+    if expected_sha256 is not None and (not exists or snapshot.sha256 != expected_sha256):
+        raise SourceChangedSincePlanError("source_changed_since_plan: expected snapshot differs; zero bytes written",
+            evidence={"expected": {"exists": True, "sha256": expected_sha256},
+                      "actual": {"exists": exists, "sha256": snapshot.sha256 if exists else None}})
+    if snapshot.had_bom and body.startswith("\ufeff"):
+        body = body[1:]
+    plan = BeaconEditPlan(snapshot, "markdown", (
+        BeaconEdit(snapshot.byte_offsets[0], len(snapshot.raw_bytes), body.encode("utf-8"), "document"),
+    ), permitted_structural_effects=("whole_document",), source_exists=exists)
+    result = commit_beacon_edit_plan(plan)
+    if not result["success"]:
+        if result["error_kind"] == "source_changed_since_plan":
+            raise SourceChangedSincePlanError(result["error"], evidence=result.get("evidence"))
+        raise OSError(result["error"])
 
 
 def _markdown_source_lines(text: str | None) -> list[str]:
@@ -9136,7 +9067,7 @@ def _generate_auto_beacon_hash() -> str:
 #   role=_parse_disk_beacons_for_language(language, source_path),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=PURE disk-plan read from one binary snapshot: all seven languages share physical CRLF/CR/LF rows, BOM-free parsing and original-byte structural records; Vue splits/scans each actual section once. The legacy writer row view keeps its BOM and Markdown control sanitation remains in memory only.,
+#   comment=Compatibility disk read from one binary snapshot; delegates parsing to the pure snapshot seam then retains the legacy BOM/Markdown-sanitized row view for callers not yet migrated to byte edits.,
 # ]
 def _parse_disk_beacons_for_language(
     language: str, source_path: str, *, diagnostics: list | None = None
@@ -9166,6 +9097,33 @@ def _parse_disk_beacons_for_language(
         lines = _markdown_source_lines(_strip_disallowed_markdown_control_chars(snapshot.parse_text))
     if snapshot.had_bom and lines:
         lines[0] = "\ufeff" + lines[0]
+    return _parse_snapshot_beacons_for_language(snapshot, language, diagnostics=diagnostics, line_view=lines)
+
+
+def _beacon_edit_records(snapshot: SourceSnapshot, language: str) -> list[dict]:
+    """Supply the one scanner's original-byte records, including Vue sections."""
+    if language == "vue":
+        return [record for _section, records in _vue_section_records(snapshot) for record in records]
+    return _scan_source_beacons(snapshot, language)
+
+
+# @beacon[
+#   id=beacon-writeback@_parse_snapshot_beacons_for_language,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Pure plan/executor parse from the very snapshot that supplies its hash: physical BOM-free rows with no sanitizer and no source reread; projects shared original-byte records once per actual Vue section.,
+# ]
+def _parse_snapshot_beacons_for_language(
+    snapshot: SourceSnapshot, language: str, *, diagnostics: list | None = None,
+    line_view: list[str] | None = None,
+) -> tuple[list[str], list[dict]]:
+    """Parse supplied bytes without IO or global Markdown serialization policy.
+
+    Only the legacy disk adapter supplies ``line_view`` for its existing
+    BOM/sanitized snippet projection. Byte-edit callers use the raw physical
+    default; structural fields and geometry always come from the snapshot.
+    """
+    lines = list(snapshot.physical_lines) if line_view is None else line_view
     if language == "vue":
         beacons: list[dict] = []
         for section, records in _vue_section_records(snapshot):
@@ -9352,7 +9310,7 @@ def _find_anchor_matched_beacons(
 #   role=_resolve_anchor_target_line(language, source_path, lines, ast_qualname, md_path, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser. Optional keyword-only outline= takes the file's already-built outline in place of re-parsing it per target.,
+#   comment=Resolve existing anchor semantics to a physical target line through pure outline builders or Markdown heading matching; supplied outline/snapshot keeps the plan and executor on the bytes they hash, while legacy path-only callers retain their existing read behavior.,
 # ]
 def _resolve_anchor_target_line(
     language: str,
@@ -9363,6 +9321,7 @@ def _resolve_anchor_target_line(
     occurrence: Optional[int],
     *,
     outline: Optional[list[dict[str, Any]]] = None,
+    snapshot: SourceSnapshot | None = None,
 ) -> tuple[Optional[int], bool]:
     """Return ``(target_idx0, ambiguous)`` -- the 0-based line of this node's
     anchor target (AST def line / Markdown heading line), or ``None`` when
@@ -9371,7 +9330,8 @@ def _resolve_anchor_target_line(
     ``outline``, when given, must be the outline the language's builder
     returns for ``source_path`` (``parse_file_outline`` /
     ``parse_js_ts_outline`` / ``parse_vue_outline``); it is used in place of
-    building it here."""
+    building it here. ``snapshot`` supplies the same source bytes used for
+    fields and hashing when an outline has not already been supplied."""
     if language == "markdown":
         idx = _find_markdown_heading_insert_idx(lines, md_path or [], occurrence)
         return (idx, False) if isinstance(idx, int) and idx >= 0 else (None, False)
@@ -9380,11 +9340,11 @@ def _resolve_anchor_target_line(
     if outline is None:
         try:
             if language == "python":
-                outline = parse_file_outline(source_path)
+                outline = parse_file_outline(source_path, snapshot=snapshot)
             elif language == "js_ts":
-                outline = parse_js_ts_outline(source_path)
+                outline = parse_js_ts_outline(source_path, snapshot=snapshot)
             elif language == "vue":
-                outline = parse_vue_outline(source_path)
+                outline = parse_vue_outline(source_path, snapshot=snapshot)
             else:
                 return None, False
         except Exception:
@@ -9565,7 +9525,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). 2R4E1P: the plan's comment decision is authoritative -- fill keeps an existing comment (a kept conflict's resolved comment IS the on-disk text; only a fill plan that would overwrite a DIFFERENT live comment is refused, existing_comment_present/plan_mismatch); replace/append overwrite/extend explicitly. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
+#   comment=Shared plan executor: parses the same raw snapshot it prechecks; preserves target selection and plan-resolved labels/comments, builds local byte splices and delegates ownership/after-state proof and the one binary atomic publication to beacon_edits. Span deletes remove only selected opener/paired-close metadata; final-hash conflicts and IO failures remain item-local.,
 # ]
 def _execute_beacon_write_plan(
     *,
@@ -9577,7 +9537,7 @@ def _execute_beacon_write_plan(
     write_plan,
     occurrence: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Verify + execute a BeaconWritePlan against live disk state (§6).
+    """Execute existing target semantics using snapshot-local verified byte edits.
 
     Mismatch semantics (contract): a raw-bytes SHA divergence is
     ``source_changed_since_plan``; EVERY OTHER divergence (source path,
@@ -9610,25 +9570,15 @@ def _execute_beacon_write_plan(
         result["error_kind"] = "plan_mismatch"
         return result
 
-    # CAS pre-check (the atomic writer re-checks at the final moment).
-    if planned_sha:
-        try:
-            with open(file_path, "rb") as f:
-                current_bytes = f.read()
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"failed_to_read_file: {e}"
-            result["error_kind"] = "disk_read_failed"
-            return result
-        if hashlib.sha256(current_bytes).hexdigest() != planned_sha:
-            result["error"] = (
-                "source_changed_since_plan: raw-bytes sha256 mismatch; "
-                "zero bytes written"
-            )
-            result["error_kind"] = "source_changed_since_plan"
-            return result
-
     try:
-        lines, beacons = _parse_disk_beacons_for_language(language, file_path)
+        snapshot = read_source_snapshot(file_path)
+        if planned_sha and snapshot.sha256 != planned_sha:
+            result.update(error="source_changed_since_plan: raw-bytes sha256 mismatch; zero bytes written",
+                          error_kind="source_changed_since_plan",
+                          evidence={"expected": planned_sha, "actual": snapshot.sha256})
+            return result
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, language)
+        records = _beacon_edit_records(snapshot, language)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         result["error_kind"] = "disk_read_failed"
@@ -9639,6 +9589,10 @@ def _execute_beacon_write_plan(
     bid = (getattr(write_plan, "beacon_id", None) or "").strip() or None
     operation = "noop"
     section = "script"
+    edits = []
+    witnesses = []
+    intended_state = []
+    insertion_slots = []
 
     if planned_op in ("update", "delete"):
         matches = [b for b in beacons if (b.get("id") or "").strip() == (bid or "")]
@@ -9656,6 +9610,9 @@ def _execute_beacon_write_plan(
             result["error_kind"] = "plan_mismatch"
             return result
         start_idx, end_idx = extent
+        selected_record = next((r for r in records if r["marker"] == "open" and r["line"] == sel.get("comment_line")), None)
+        owner = selected_record["opener_range"][0] if selected_record else "unowned"
+        witnesses.append(owner)
         if language == "vue":
             section = _vue_beacon_section_for_extent(lines, start_idx)
             if section != "script":
@@ -9677,11 +9634,13 @@ def _execute_beacon_write_plan(
                 )
                 if close_extent:
                     ranges.append(close_extent)
-            new_lines = [
-                line
-                for i, line in enumerate(lines)
-                if not any(a <= i <= b for a, b in ranges)
-            ]
+            for a, b in ranges:
+                record = next((r for r in records if r.get("line_extent") == (a, b)), None)
+                range_owner = record["opener_range"][0] if record else owner
+                witnesses.append(range_owner)
+                edits.append(source_line_edit(snapshot, a, b + 1, [], range_owner))
+                intended_state.append({"owner": range_owner, "operation": "absent",
+                                       "marker": record["marker"] if record else "open"})
             operation = "deleted_beacon"
         else:
             # Comment defense-in-depth (§6), 2R4E1P: the plan's comment
@@ -9717,7 +9676,10 @@ def _execute_beacon_write_plan(
             )
             if language != "markdown":
                 new_block = _indent_beacon_block(new_block, lines, start_idx)
-            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1:]
+            edits.append(source_line_edit(snapshot, start_idx, end_idx + 1, new_block, owner))
+            intended_state.append({"owner": owner, "operation": "present", "complete": True, "fields": {
+                "id": bid, "slice_labels": ",".join(intended_labels), "comment": resolved_comment,
+            }})
             operation = "updated_beacon"
     else:  # create
         md_path = None
@@ -9733,7 +9695,7 @@ def _execute_beacon_write_plan(
             target_idx0 = None
             if ast_qualname:
                 target_idx0, _amb = _resolve_anchor_target_line(
-                    language, file_path, lines, ast_qualname, None, None
+                    language, file_path, lines, ast_qualname, None, None, snapshot=snapshot
                 )
         if not isinstance(target_idx0, int) or target_idx0 < 0:
             result["error"] = "plan_mismatch: the planned create anchor no longer resolves"
@@ -9764,18 +9726,25 @@ def _execute_beacon_write_plan(
             section=section,
         )
         new_block = _indent_beacon_block(new_block, lines, target_idx0)
-        new_lines = lines[:target_idx0] + new_block + lines[target_idx0:]
+        edits.append(source_line_edit(snapshot, target_idx0, target_idx0, new_block, "insertion"))
+        insertion_slots.append(snapshot.byte_offsets[target_idx0])
+        intended_state.append({"owner": "insertion", "operation": "present", "complete": True, "fields": {
+            "id": new_id, "slice_labels": ",".join(intended_labels), "comment": resolved_comment,
+        }})
         operation = "created_beacon"
         bid = new_id
 
     try:
-        _write_markdown_lines_sanitized(file_path, new_lines, expected_sha256=planned_sha or None)
-    except SourceChangedSincePlanError as e:
-        result["error"] = str(e)
-        result["error_kind"] = "source_changed_since_plan"
-        return result
+        committed = commit_beacon_edit_plan(BeaconEditPlan(
+            snapshot, language, tuple(edits), tuple(witnesses), tuple(intended_state),
+            insertion_slots=tuple(insertion_slots),
+        ), scanner=_beacon_edit_records)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
+        result["error_kind"] = "disk_write_failed"
+        return result
+    result.update(committed)
+    if not committed["success"]:
         return result
 
     result.update(

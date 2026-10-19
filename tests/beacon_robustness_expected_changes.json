@@ -3,6 +3,34 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_carto_finalization_caller_closure.py",
+      "case": "U02/claimed-C0-temp-cleanup-delegation",
+      "old_result": {"caller": "nexus_map_codebase:repair_markdown_c0_controls_on_disk", "terminal": "os.unlink", "argument": "temp_path", "count": 1},
+      "new_result": {"private_cleanup_calls": 0, "delegate": "beacon_edits:commit_beacon_edit_plan"},
+      "clause": "U02 §6.4/§6.6: explicit claimed whole-document C0 policy keeps its cancellation/noop behavior but has no separate publication or temp-cleanup authority."
+    },
+    {
+      "test": "test_claimed_c0_commit_failure_is_local_and_structured",
+      "case": "U02/claimed-C0-source-conflict-and-IO",
+      "old_result": {"late_external_save": "silently overwritten", "IO_error": "raised OSError"},
+      "new_result": {"late_external_save": "preserved; source_changed_since_plan evidence", "IO_error": "returned disk_write_failed evidence; changed false", "independent_repair": "continues"},
+      "clause": "U02 §6.3/§6.4/§6.6: only the failed publication is refused; return keys are preserved and failure evidence is added/logged. Protected refresh propagation stays deferred."
+    },
+    {
+      "test": "test_batch_parsing_runs_off_the_event_loop",
+      "case": "U02/plan-executor-snapshot-parser-seam",
+      "old_result": {"observed_seam": "_parse_disk_beacons_for_language", "minimum_worker_thread_parses": 9},
+      "new_result": {"observed_seam": "_parse_snapshot_beacons_for_language", "minimum_worker_thread_parses": 9},
+      "clause": "U02 §6.4: parse the observation that supplied the fingerprint, without reopening to parse; nonblocking and lease expectations are unchanged."
+    },
+    {
+      "test": "test_carto_finalization_caller_closure.py",
+      "case": "U02/ordinary-atomic-temp-cleanup-owner",
+      "old_result": {"caller": "nexus_map_codebase:_write_markdown_lines_sanitized", "terminal": "os.unlink", "argument": "tmp_path", "count": 1},
+      "new_result": {"caller": "beacon_edits:commit_beacon_edit_plan", "terminal": "os.unlink", "argument": "tmp_path", "count": 1},
+      "clause": "U02 §6.3/§14: one binary publication/cleanup authority; exact destructive-call inventory is retained and includes the new root module."
+    },
+    {
       "test": "test_parse_disk_beacons_vue_supports_a_sink",
       "case": "fixture:vue_outline/diagnostic-sink-and-document-order",
       "old_result": {"diagnostics": "ValueError", "default_view": "whole-file JS list followed by whole-file Markdown list"},

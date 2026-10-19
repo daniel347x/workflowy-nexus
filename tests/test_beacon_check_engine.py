@@ -297,6 +297,7 @@ _FORBIDDEN = (
     "repair_markdown_c0_controls_on_disk",
     "_execute_beacon_write_plan",
     "_write_markdown_lines_sanitized",
+    "commit_beacon_edit_plan",
 )
 
 

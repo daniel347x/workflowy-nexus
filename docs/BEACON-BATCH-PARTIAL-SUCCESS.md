@@ -29,6 +29,16 @@ not a claim that the in-progress mutation/coherence integration is complete.
 - Successful items keep input order and are JIT-replanned against the current
   file, including prior same-batch writes. CAS and per-write atomicity remain.
 
+The planner parses and fingerprints one immutable binary observation. The
+executor parses its precheck observation, verifies owned byte splices in memory,
+then delegates publication to `beacon_edits.commit_beacon_edit_plan`: binary
+same-directory temp, flush/fsync, mode copy, final existence/hash check, replace.
+Unchanged bytes (including BOM, mixed endings, controls and EOF) stay exact.
+Proof failures carry expected/actual evidence as `plan_mismatch`; IO failures
+carry `disk_write_failed`. Neither rolls back an earlier item. An uncooperative
+save strictly between final hash and replace remains the bounded T2 race, not
+an OS atomic compare-and-replace guarantee.
+
 ## Comment conflicts (2R4E1P)
 
 A different existing beacon comment is a WARNING, never an error, and never a
