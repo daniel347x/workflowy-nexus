@@ -4,11 +4,15 @@ import ast
 import bisect
 import hashlib
 import io
+import json
 import os
+import random
 import re
 import shutil
+import string
 import tempfile
 import tokenize
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence
 
@@ -201,6 +205,29 @@ def normalize_beacon_id(value: Any) -> str:
     if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
         return text[1:-1]
     return text
+
+
+def parse_beacon_note_metadata(note: Any) -> list[dict]:
+    records, current = [], None
+    decode = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"',
+              "&#34;": '"', "&#x22;": '"', "&#X22;": '"'}
+    for number, line in enumerate(str(note or "").splitlines(), 1):
+        text = line.strip()
+        if text.startswith("BEACON ("):
+            current = {"header": text, "line": number, "occurrences": []}
+            records.append(current)
+        elif not text or text == "---":
+            current = None
+        elif current is not None and ":" in text:
+            key, value = text.split(":", 1)
+            key = key.strip().lower()
+            if key not in {"id", "kind", "role", "show_span", "comment", "comments", "slice_labels"}:
+                continue
+            key = "comment" if key == "comments" else key
+            value = re.sub(r"&(?:lt|gt|amp|quot|#34|#[xX]22);", lambda m: decode[m.group()], value.strip())
+            current["occurrences"].append({"key": key, "value": value, "line": number})
+            current[key] = value
+    return records
 
 
 def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[tuple[int, str]]:
@@ -1917,6 +1944,38 @@ def normalize_for_match(s: str) -> str:
     return "".join(ch for ch in s if not ch.isspace())
 
 
+_TAG_LIKE_PATTERN = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
+
+
+def whiten_text_for_header_compare(text: str | None, *, collapse_whitespace: bool = True) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = text
+
+    s = _TAG_LIKE_PATTERN.sub("", s)
+
+    s = s.replace("`", "")
+
+    html_entity_map = {
+        "&quot;": '"',
+        "&lt;": "<",
+        "&gt;": ">",
+        "&amp;": "&",
+    }
+    for ent, ch in html_entity_map.items():
+        if ent in s:
+            s = s.replace(ent, ch)
+
+    s = s.replace('"', "")
+
+    _PRESERVE_SO = {"🔱"}
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "So" or ch in _PRESERVE_SO)
+
+    if collapse_whitespace:
+        s = re.sub(r"\s+", "", s)
+    return s
+
+
 def _is_meaningful_js_local_name(var_name: str | None) -> bool:
     raw = (var_name or "").strip()
     if not raw:
@@ -1957,6 +2016,41 @@ def _js_next_lambda_local_suffix(scope_state: dict[str, Any] | None, var_name: s
     next_n = int(counts.get(var_name) or 0) + 1
     counts[var_name] = next_n
     return str(next_n)
+
+
+def _extract_md_path_from_note(note: str | None) -> list[str] | None:
+    if not isinstance(note, str):
+        return None
+    lines = note.splitlines()
+    in_block = False
+    path_lines: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not in_block:
+            if stripped == "MD_PATH:":
+                in_block = True
+            continue
+        if stripped == "---":
+            break
+        if not stripped:
+            continue
+        if not re.match(r"^#{1,32}\s+\S", stripped):
+            continue
+        path_lines.append(stripped)
+    return path_lines or None
+
+
+def _markdown_path_identity(path_lines) -> tuple:
+    identity = []
+    for raw in path_lines or ():
+        text = (raw or "").strip()
+        if not text:
+            continue
+        match = re.match(r"^(#{1,64})\s*(.*)$", text)
+        if not match:
+            return ()
+        identity.append((len(match[1]), whiten_text_for_header_compare(match[2].strip()).casefold()))
+    return tuple(identity)
 
 
 def _slice_label_tags(slice_labels: str) -> str:
@@ -4285,6 +4379,32 @@ def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert
     return [indent + line for line in block_lines]
 
 
+def _generate_auto_beacon_hash() -> str:
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
+
+
+def allocate_beacon_id(taken_ids, *, base_id: str, random_parts: int = 0) -> str:
+    taken = set(taken_ids)
+    if random_parts:
+        for _attempt in range(4):
+            candidate = base_id + "".join(_generate_auto_beacon_hash() for _ in range(random_parts))
+            if candidate not in taken:
+                return candidate
+    fallback = base_id + "0000" * random_parts
+    if fallback not in taken:
+        return fallback
+    for suffix in range(2, len(taken) + 3):
+        candidate = f"{fallback}-{suffix}"
+        if candidate not in taken:
+            return candidate
+
+
+def _beacon_edit_records(snapshot: SourceSnapshot, language: str) -> list[dict]:
+    if language == "vue":
+        return [record for _section, records in _vue_section_records(snapshot) for record in records]
+    return _scan_source_beacons(snapshot, language)
+
+
 def _beacon_block_extent_for_language(
     language: str,
     lines: list[str],
@@ -4539,6 +4659,431 @@ def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], struc
                        "next_code_line": first, "embedded_in_decorator": embedded, "gap": gap})
     return {"language": language, "anchors": anchors, "blocks": blocks,
             "by_opener": {b["owner"]: b for b in blocks}}
+
+
+def _beacon_anchor_descriptor(anchor: dict | None) -> dict | None:
+    if anchor is None:
+        return None
+    node = anchor["node"]
+    return {"line": anchor["line"], "outline_line": anchor["outline_line"],
+            "ast_qualname": anchor.get("ast_qualname"),
+            "md_path": _extract_md_path_from_note(node.get("note")) if not anchor.get("ast_qualname") else None,
+            "header": anchor["header"],
+            "decorator_ranges": [list(r) for r in anchor.get("decorator_ranges", [])]}
+
+
+def _beacon_physical_witness(snapshot: SourceSnapshot, block: dict | None, anchor=None) -> dict:
+    record = block["record"] if block else None
+    return {"section": dict(record.get("section") or {}) if record else {},
+            "opener_start_byte": record["opener_range"][0] if record else None,
+            "block_hash": hashlib.sha256(snapshot.raw_bytes[record["opener_range"][0]:record["read_end"]]).hexdigest()
+            if record else None,
+            "anchor": _beacon_anchor_descriptor(block.get("anchor") if block else anchor)}
+
+
+def _beacon_candidate(block: dict) -> dict:
+    record = block["record"]
+    fields = record["fields"]
+    return {"line": record["line"], "kind": block["effective_kind"], "id": fields.get("id"),
+            "labels": fields.get("slice_labels"), "comment": fields.get("comment"),
+            "section": dict(record.get("section") or {}), "opener_start_byte": block["owner"],
+            "anchor": _beacon_anchor_descriptor(block.get("anchor")),
+            "complete": record["complete"], "write_ranges": record.get("write_ranges"),
+            "terminated_by": record.get("terminated_by"), "gap": block["gap"],
+            "repair_candidates": record.get("repair_candidates", [])}
+
+
+def _beacon_header_identity(name: str) -> str:
+    return strip_leading_decoration_symbols(split_name_and_tags(name)[0]).strip()
+
+
+def beacon_id_resemblance(snapshot: SourceSnapshot, block: dict | None, anchor: dict | None,
+                          anchors: list[dict], blocks: list[dict]) -> list[dict]:
+    if block is None or anchor is None:
+        return []
+    fields = block["record"]["fields"]
+    bid = fields.get("id") or ""
+    symbol = anchor.get("ast_qualname")
+    if not symbol:
+        return []
+    import difflib
+
+    def fold(value):
+        value = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", value)
+        value = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
+        return ".".join(part.replace("-", "_").casefold().strip("_") for part in value.split("."))
+
+    tail = bid.split("@", 1)[-1]
+    core = re.sub(r"-[a-z0-9]{4}$", "", tail)
+    leaf = symbol.rsplit(".", 1)[-1]
+    full, short = fold(symbol), fold(leaf)
+    if any(value in {symbol, leaf} or fold(value) in {full, short} for value in (tail, core)):
+        return []
+    folded = fold(core)
+    core_leaf = folded.rsplit(".", 1)[-1]
+    others = [a for a in anchors if a.get("ast_qualname") and a["ast_qualname"] != symbol
+              and (fold(a["ast_qualname"]) == folded or
+                   ("." not in folded and fold(a["ast_qualname"].rsplit(".", 1)[-1]) == folded))]
+    relation = None
+    if others:
+        relation = "R8"
+    elif "." in core and core_leaf == short:
+        relation = "R3"
+    elif len(short) >= 3 and (core_leaf.startswith(short) or core_leaf.endswith(short)):
+        return []
+    else:
+        words, symbol_words = set(core_leaf.split("_")), set(short.split("_"))
+        if words <= symbol_words or len(words & symbol_words) / max(1, len(words | symbol_words)) >= 0.34:
+            return []
+        if difflib.SequenceMatcher(None, core_leaf, short).ratio() >= 0.8:
+            relation = "R7"
+    if relation is None:
+        return []
+    named = []
+    for other in others:
+        attached = [b for b in blocks if b.get("anchor") is other]
+        named.append({**_beacon_anchor_descriptor(other), "has_beacon": bool(attached),
+                      "beacon_ids": [b["record"]["fields"].get("id") for b in attached]})
+    return [{"type": "id_symbol_resemblance", "relation": relation, "advisory": True,
+             "file": snapshot.canonical_path, "beacon_id": bid, "line": block["record"]["line"],
+             "id_symbol": core, "attached_symbol": _beacon_anchor_descriptor(anchor),
+             "named_symbols": named, "role": fields.get("role"),
+             "enclosing_path": {"id": core.rpartition(".")[0], "current": symbol.rpartition(".")[0]}
+             if relation == "R3" else None,
+             "suggestions": ["rename_id", "relocate", "edit_descriptive_field", "keep"]}]
+
+
+def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, target: dict) -> dict:
+    language = structures["language"]
+    index = beacon_attachment_index(snapshot, structures.get("outline", []), structures)
+    blocks = index["blocks"]
+    section = target.get("section")
+    if section is not None:
+        blocks = [b for b in blocks if (b["record"].get("section") or {}) == section]
+    bid = (target.get("note_beacon_id") or "").strip()
+    ids = [b for b in blocks if bid and b["record"]["fields"].get("id") == bid]
+    anchors = index["anchors"]
+    qualname, md_path = target.get("ast_qualname"), target.get("md_path")
+    carried = bool(qualname and language in {"python", "js_ts", "vue"}) or bool(md_path and language == "markdown")
+    if qualname:
+        anchors = [a for a in anchors if a.get("ast_qualname") == qualname]
+    elif md_path:
+        desired = _markdown_path_identity(md_path)
+        anchors = [a for a in anchors if desired and
+                   _markdown_path_identity(_extract_md_path_from_note(a["node"].get("note"))) == desired]
+    else:
+        anchors = []
+    if section is not None:
+        anchors = [a for a in anchors if section.get("start_line", 1) <= a["line"] <= section.get("end_line", len(snapshot.physical_lines))]
+
+    evidence = [_beacon_candidate(b) for b in blocks]
+    answer = {"target": dict(target), "candidates": evidence, "diagnostics": [], "anchor": None,
+              "block": None, "physical_witness": None, "status": "candidates"}
+
+    def finish(status, block=None, anchor=None, error_kind=None, error=None):
+        answer.update(status=status, block=block, anchor=anchor,
+                      physical_witness=_beacon_physical_witness(snapshot, block, anchor)
+                      if block is not None or anchor is not None else None)
+        if block is None and anchor is not None and language == "vue":
+            sections = structures.get("sections") or [s for s, _records in _vue_section_records(snapshot)]
+            answer["physical_witness"]["section"] = next(
+                ({"type": s["type"], "start_line": s["content_start_line"], "end_line": s["content_end_line"],
+                  "start_byte": s["content_byte_start"], "end_byte": s["content_byte_end"]}
+                 for s in sections if s["content_start_line"] <= anchor["line"] <= s["content_end_line"]), {})
+        elif block is None and anchor is not None:
+            answer["physical_witness"]["section"] = {"type": language, "start_line": 1,
+                                                       "end_line": len(snapshot.physical_lines)}
+        if error_kind:
+            answer.update(error_kind=error_kind, error=error)
+        answer["resemblance_evidence"] = beacon_id_resemblance(snapshot, block, anchor, index["anchors"], index["blocks"])
+        return answer
+
+    def choose(block, anchor=None, adopted=False):
+        same_ids = [b for b in index["blocks"] if b["record"]["fields"].get("id") == block["record"]["fields"].get("id")]
+        if len(same_ids) > 1:
+            answer["diagnostics"].append({"type": "duplicate_id", "candidates": [_beacon_candidate(b) for b in same_ids]})
+        if adopted:
+            answer['diagnostics'].append({'type': 'beacon_id_adopted', 'note_beacon_id': bid or None,
+                                          'disk_beacon_id': block['record']['fields'].get('id'),
+                                          'candidate': _beacon_candidate(block)})
+        return finish("adopt" if adopted else "selected", block, anchor)
+
+    if target.get('operation') == 'rehydrate' and not (language == 'markdown' and md_path):
+        return finish('candidates', error_kind='no_beacon_anchor_for_node',
+                      error='Rehydration needs the generated heading MD_PATH and occurrence, never an id-only target.')
+    if not carried:
+        if len(ids) == 1:
+            return choose(ids[0])
+        if len(ids) > 1:
+            return finish("candidates", error_kind="ambiguous_beacon_id", error="Exact-id target has several physical members; choose a member from candidates.")
+        if target.get("operation") == "delta_remove":
+            return finish("satisfied_noop")
+        if bid:
+            return finish("conflict", error_kind="beacon_identity_conflict", error="The note's beacon id is absent on disk; inspect the current candidates and the cached identity.")
+        return finish("create")
+
+    if not anchors:
+        return finish("candidates", error_kind="no_beacon_anchor_for_node", error="The carried source anchor does not resolve on disk; no id-only retarget is authorized.")
+    anchor = anchors[0] if len(anchors) == 1 else None
+    if anchor is None:
+        attached_ids = [b for b in ids if b.get("anchor") in anchors]
+        if len(attached_ids) == 1 and target.get('operation') != 'rehydrate':
+            anchor = attached_ids[0]["anchor"]
+        elif language == 'markdown' and isinstance(target.get('occurrence'), int):
+            ordinal = target['occurrence']
+            anchor = anchors[ordinal - 1] if 1 <= ordinal <= len(anchors) else None
+        if anchor is None:
+            witness = target.get("twin_witness") or {}
+            ordinal = witness.get("ordinal")
+            current = [_beacon_header_identity(a["node"].get("name") or "") for a in anchors]
+            matching_identity = (witness.get("ast_qualname") == qualname if qualname
+                                 else witness.get("md_path") == md_path)
+            backed = (matching_identity and witness.get("count") == len(anchors)
+                      and witness.get("headers") == current and len(set(current)) == len(current))
+            pinned = (witness.get("source_sha256") == snapshot.sha256
+                      and witness.get("count") == len(anchors)
+                      and witness.get("source_headers") == [a["header"] for a in anchors]
+                      and matching_identity)
+            if isinstance(ordinal, int) and 1 <= ordinal <= len(anchors) and (backed or pinned):
+                anchor = anchors[ordinal - 1]
+        if anchor is None:
+            answer["anchor_candidates"] = [_beacon_anchor_descriptor(a) for a in anchors]
+            answer["candidates"] += [{"line": a["line"], "kind": "ast", "id": None, "labels": None,
+                                       "comment": None, "anchor": _beacon_anchor_descriptor(a)}
+                                      for a in anchors if not any(b.get("anchor") is a for b in blocks)]
+            return finish("candidates", error_kind="ambiguous_beacon_anchor", error="Several source anchors remain; an ordinal or old line alone cannot choose a twin.")
+    attached = [b for b in blocks if b.get("anchor") is anchor]
+    physical = [b for b in ids if b in attached]
+    if len(physical) == 1:
+        return choose(physical[0], anchor)
+    if len(physical) > 1:
+        return finish("candidates", anchor=anchor, error_kind="ambiguous_beacon_id", error="Several equal-id blocks attach to this same anchor.")
+    if target.get('operation') == 'rehydrate':
+        if ids:
+            answer['diagnostics'].append({'type': 'duplicate_id', 'candidates': [_beacon_candidate(b) for b in ids]})
+        if len(attached) > 1:
+            return finish('candidates', anchor=anchor, error_kind='ambiguous_beacon_anchor',
+                          error='Several blocks attach to the generated heading; choose its metadata member.')
+        if attached:
+            return choose(attached[0], anchor, adopted=True)
+        claimed = [b for b in ids if not b['record']['complete'] and
+                   b.get('next_code_line') == anchor['line']]
+        if claimed:
+            return finish('candidates', anchor=anchor, error_kind='beacon_extent_unreadable',
+                          error='Incomplete claimed metadata at the generated heading needs its extent resolved; candidates retain its owned ranges.')
+        return finish('create', anchor=anchor)
+    damaged = [b for b in ids if not b["record"]["complete"]
+               and (b.get("anchor") is None or b.get("anchor") is anchor)]
+    elsewhere = [b for b in ids if b.get("anchor") is not None and b.get("anchor") is not anchor]
+    if elsewhere:
+        return finish("conflict", anchor=anchor, error_kind="beacon_identity_conflict", error="The note id is attached at a different source anchor; inspect both physical candidates rather than refreshing or guessing a target.")
+    if len(damaged) == 1:
+        return choose(damaged[0], anchor)
+    if len(damaged) > 1 or len(attached) > 1:
+        return finish("candidates", anchor=anchor, error_kind="ambiguous_beacon_anchor", error="Several claimed or attached blocks remain at this source anchor.")
+    if attached:
+        return choose(attached[0], anchor, adopted=True)
+    orphans = [b for b in blocks if b.get("anchor") is None]
+    if orphans:
+        answer["diagnostics"].append({"type": "detached_candidates", "candidates": [_beacon_candidate(b) for b in orphans]})
+    return finish("satisfied_noop" if target.get("operation") == "delta_remove" else "create", anchor=anchor)
+
+
+def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=None) -> tuple | None:
+    witness = selection.get("physical_witness")
+    if not witness:
+        return None
+    target = selection["target"]
+    identity = f"id::{bid}" if selection.get("block") else (
+        f"md::{target.get('occurrence') or 1}::{'|'.join(target.get('md_path') or [])}"
+        if target.get("md_path") else f"ast::{target.get('ast_qualname')}")
+    return (os.path.normcase(os.path.realpath(snapshot.canonical_path)), identity,
+            json.dumps(witness["section"], sort_keys=True), witness["opener_start_byte"],
+            witness["block_hash"], json.dumps(witness["anchor"], sort_keys=True))
+
+
+def plan_beacon_node_mutation(snapshot: SourceSnapshot, selection: dict, intent: dict) -> dict:
+    target = selection["target"]
+    language = target["language"]
+    block = selection.get("block")
+    record = block["record"] if block else None
+    beacon = (block.get("beacon") or record["fields"]) if block else {}
+    result = {"success": True, "edit_plan": None, "selection": selection,
+              "candidates": selection["candidates"], "diagnostics": list(selection["diagnostics"]),
+              "physical_witness": selection.get("physical_witness"), "beacon_id": beacon.get("id"),
+              "disk_comment": beacon.get("comment"), "noop_reason": None}
+    result["resemblance_evidence"] = list(selection.get("resemblance_evidence", ()))
+    result["diagnostics"].extend(result["resemblance_evidence"])
+
+    def fail(kind, error):
+        result.update(success=False, error_kind=kind, error=error, planned_operation=None)
+        return result
+
+    if selection["status"] in {"conflict", "candidates"}:
+        return fail(selection["error_kind"], selection["error"])
+    create_capable = language in {"python", "js_ts", "markdown"} or (
+        language == "vue" and str(target.get("ast_qualname") or "").startswith("vue:script"))
+    if block and language == "vue" and intent["kind"] != "absolute_labels" and (record.get("section") or {}).get("type") != "script_element":
+        return fail("operation_not_supported_for_target", "Vue tags delta supports script targets only; template/style legacy capability is unchanged.")
+    rehydrate = intent['kind'] == 'rehydrate'
+    absolute = intent["kind"] in {'absolute_labels', 'rehydrate'}
+    tags = intent.get("tags")
+    if tags is None:
+        tags = split_name_and_tags(intent.get("name") or "")[1] if absolute else ()
+    requested = [t for t in _canonicalize_slice_labels(",".join(tags), None).split(",") if t]
+    disk_labels = [t for t in _canonicalize_slice_labels(beacon.get("slice_labels") or "", None).split(",") if t]
+    note_records = intent.get("note_metadata")
+    if note_records is None:
+        note_records = parse_beacon_note_metadata(intent.get("note"))
+    label_occurrences = [o for o in (record or {}).get("occurrences", ()) if o["key"] == "slice_labels"]
+    label_ambiguous = len(label_occurrences) > 1 and not (absolute and not requested)
+    field_errors = []
+    if label_ambiguous:
+        field_errors.append({"field": "slice_labels", "error_kind": "ambiguous_beacon_field",
+                             "candidates": label_occurrences})
+    if "intended_labels" in intent:
+        labels = list(intent["intended_labels"])
+    elif absolute:
+        labels = (requested if rehydrate or note_records or not requested else
+                  disk_labels + [t for t in requested if t not in disk_labels])
+    elif intent["kind"] == "delta_ensure":
+        labels = disk_labels + [t for t in requested if t not in disk_labels]
+    else:
+        labels = [t for t in disk_labels if t not in set(requested)]
+    if label_ambiguous:
+        labels = disk_labels
+    header_id = target.get('note_beacon_id') if rehydrate else beacon.get('id')
+    headers = [r for r in note_records if r.get('id') == header_id] if header_id else []
+    headers = headers or note_records
+    note_fields = {}
+    if language == 'markdown' and (rehydrate or selection['status'] == 'create'):
+        for key in ('id', 'kind', 'show_span'):
+            occurrences = [v for r in headers for v in r['occurrences'] if v['key'] == key]
+            if len(occurrences) > 1:
+                field_errors.append({'field': key, 'error_kind': 'ambiguous_beacon_field', 'candidates': occurrences})
+            elif occurrences:
+                value = occurrences[0]['value']
+                if (key == 'kind' and value.lower() not in {'ast', 'span'} or
+                        key == 'show_span' and value.lower() not in {'true', 'false'}):
+                    field_errors.append({'field': key, 'error_kind': 'invalid_beacon_field', 'candidates': occurrences})
+                else:
+                    note_fields[key] = value.lower() if key in {'kind', 'show_span'} else value
+    resolution = intent.get("comment_resolution")
+    if "resolved_comment" in intent:
+        comment = intent["resolved_comment"]
+    else:
+        note_comments = [v for r in headers for v in r["occurrences"] if v["key"] == "comment"]
+        if len(note_comments) > 1:
+            field_errors.append({"field": "comment", "error_kind": "ambiguous_beacon_field",
+                                 "candidates": note_comments})
+        resolved = resolve_beacon_comment(
+            intent=intent.get("comment_intent") or BeaconCommentIntent.preserve(),
+            note_comment=note_comments[0]["value"] if len(note_comments) == 1 else None,
+            note_comment_present=len(note_comments) == 1,
+            disk_comment=beacon.get("comment"), beacon_exists_on_disk=bool(block),
+            note_authoritative=absolute)
+        comment, resolution = resolved.resolved, resolved.to_dict()
+    if resolution:
+        if resolution.get("field_error"):
+            field_errors.append(resolution["field_error"])
+        result.update(comment_outcome=resolution["outcome"], comment_conflict=resolution.get("conflict"),
+                      comment_warning=resolution.get("warning"))
+    result.update(removed_labels=[t for t in disk_labels if t not in labels] if absolute else [],
+                  adoption_additive=bool(absolute and not rehydrate and not note_records and block), field_errors=field_errors)
+    updates = dict(note_fields) if rehydrate else {}
+    if not label_ambiguous:
+        updates["slice_labels"] = ",".join(labels)
+    explicit_comment = getattr(intent.get("comment_intent"), "mode", "preserve") != "preserve"
+    if comment != beacon.get("comment") or explicit_comment:
+        updates["comment"] = comment
+    field_edits = (_build_beacon_block_for_language(language, snapshot=snapshot, record=record,
+                                                  field_updates=updates, field_errors=field_errors) if record else [])
+    if any(e["field"] == "comment" for e in field_errors):
+        comment = beacon.get("comment")
+    if any(e["field"] == "slice_labels" for e in field_errors):
+        labels = disk_labels
+        result["removed_labels"] = []
+    result["diagnostics"].extend(field_errors)
+    operation = intent.get("planned_operation")
+    if operation is None:
+        if selection["status"] == "create":
+            if absolute and not requested:
+                result.update(planned_operation="noop", intended_slice_labels=(), resolved_comment=comment,
+                              noop_reason="no_beacon_at_target", target_key=None)
+                return result
+            if not create_capable:
+                return fail("operation_not_supported_for_target", f"Beacon creation is not supported for {language} targets.")
+            if selection.get("anchor") is None:
+                return fail("no_beacon_anchor_for_node", "No current source anchor exists for beacon creation.")
+            operation = "create"
+        elif selection["status"] == "satisfied_noop":
+            operation = "noop"
+            result["noop_reason"] = "no_beacon_at_target"
+        elif (intent["kind"] == "delta_remove" and not labels and not label_ambiguous) or (absolute and not requested):
+            operation = "delete"
+        elif not field_edits:
+            operation = "noop"
+            result["noop_reason"] = ("field_error" if field_errors else
+                                     "already_satisfied" if intent["kind"] == "delta_ensure" else "labels_already_absent")
+        else:
+            operation = "update"
+    result.update(planned_operation=operation, intended_slice_labels=tuple(labels), resolved_comment=comment,
+                  target_key=_beacon_selection_target_key(snapshot, selection, beacon.get("id")))
+    if operation == "noop":
+        return result
+    if operation == "delete" and record and record.get("line_extent") is None:
+        return fail("beacon_extent_unreadable", "Selected physical block has incomplete owned extent; candidates retain its repair and byte-range evidence.")
+    lines = list(snapshot.physical_lines)
+    edits, witnesses, states, slots = [], [], [], []
+    bid = beacon.get("id")
+    section = "script"
+    if operation == "delete":
+        selected_records = [record]
+        if record.get("closed"):
+            selected_records += [r for r in _beacon_edit_records(snapshot, language)
+                                 if r["marker"] == "close" and r["line"] == record.get("close_line")
+                                 and r.get("section") == record.get("section") and r.get("line_extent") is not None]
+        elif record.get("pair_candidates"):
+            result["diagnostics"].append({"type": "uncertain_close", "candidates": record["pair_candidates"]})
+        for member in selected_records:
+            a, b = member["line_extent"]
+            owner = member["opener_range"][0]
+            edits.append(source_line_edit(snapshot, a, b + 1, [], owner))
+            witnesses.append(owner)
+            states.append({"owner": owner, "operation": "absent", "marker": member["marker"]})
+    elif operation == "update":
+        owner = record["opener_range"][0]
+        edits.extend(field_edits)
+        witnesses.append(owner)
+        blocked = {e["field"] for e in field_errors}
+        expected_fields = {k: v if v is not None else "" for k, v in updates.items() if k not in blocked}
+        if "comment" in expected_fields and "comments" in record["fields"] and "comment" not in record["fields"]:
+            expected_fields["comments"] = expected_fields.pop("comment")
+        states.append({"owner": owner, "operation": "present", "complete": record["complete"],
+                       "fields": expected_fields})
+        slots.extend(e.start_byte for e in field_edits if e.start_byte == e.end_byte)
+    else:
+        if any(e['field'] == 'id' for e in field_errors):
+            return fail('ambiguous_beacon_field', 'The create header has no unambiguous supplied id; inspect its field candidates.')
+        bid = intent.get("create_id") or note_fields.get('id')
+        if not bid:
+            return result
+        anchor = selection["anchor"]
+        a = anchor["line"] - 1
+        rows = _build_beacon_block_for_language(language, bid=bid, role=None,
+                    slice_labels=",".join(labels), kind=note_fields.get('kind', 'ast'),
+                    show_span=(note_fields['show_span'] == 'true') if 'show_span' in note_fields else None,
+                    comment_text=comment, section=section)
+        rows = _indent_beacon_block(rows, lines, a)
+        edits.append(source_line_edit(snapshot, a, a, rows, "insertion"))
+        slots.append(snapshot.byte_offsets[a])
+        states.append({"owner": "insertion", "operation": "present", "complete": True,
+                       "fields": {**note_fields, "id": bid, "slice_labels": ",".join(labels), "comment": comment}})
+    if operation == 'update' and 'id' in updates and not any(e['field'] == 'id' for e in field_errors):
+        bid = updates['id']
+    result.update(beacon_id=bid, edit_plan=BeaconEditPlan(snapshot, language, tuple(edits), tuple(witnesses),
+                                                      tuple(states), insertion_slots=tuple(slots)))
+    return result
 
 
 def _build_beacon_block_for_language(

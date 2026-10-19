@@ -164,8 +164,10 @@ Remaining limits are separate from that structural contract:
    literal controls and EOF outside the edit. Duplicate-id refresh reconciliation
    uses unique composite or independent sibling identities rather than the first
    copy; unresolved copies retain `_beacon_reconcile_report` candidates without
-   assigning UUIDs by order. Protected refresh projection of this new report and
-   kit target/ordinary-field migration remain integration concerns.
+   assigning UUIDs by order. Protected refresh projection of this new report
+   remains an integration concern. Kit tag/untag also consume the shared physical
+   selector and ordinary field planner, preserving wrappers and opaque fields;
+   kit creation retains its decorator-aware insertion and label-based id convention.
   A range crossing unowned code is refused for that node with `plan_mismatch` evidence,
   not repaired by the commit guard. Ordinary Markdown label edits never run a
   whole-document C0 cleanup; that remains an explicit claimed repair.

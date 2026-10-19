@@ -992,6 +992,7 @@ class BuildResult:
 
 
 def build_engine(repo_root: Path) -> BuildResult:
+    """Build the exact closure, ordering mixed plain/aliased imports deterministically."""
     reasons: list[str] = []
 
     texts = {rel: (repo_root / rel).read_text(encoding="utf-8") for rel in SOURCE_FILES}
@@ -1053,7 +1054,7 @@ def build_engine(repo_root: Path) -> BuildResult:
 
     plain: set[tuple[str, str]] = set()
     froms: dict[str, set[tuple[str, str]]] = {}
-    for mod, orig, bound in sorted(stdlib_used):
+    for mod, orig, bound in sorted(stdlib_used, key=lambda entry: (entry[0], entry[1] or "", entry[2])):
         if orig is None or orig == mod:
             # `import M` or `import M as B`
             plain.add((mod, bound))

@@ -382,7 +382,30 @@ def test_seven_legacy_adapters_have_exact_delegation_and_one_publication_recipe(
     bridge_callers = {fn.name for fn in functions.values() if any(isinstance(n, ast.Call) and
         ast.unparse(n.func) == '_commit_beacon_row_changes' for n in ast.walk(fn))}
     assert bridge_callers == {'_normalize_duplicate_ast_beacons_markdown', '_normalize_duplicate_ast_beacons_python',
-                             '_normalize_duplicate_ast_beacons_js_ts'}
+                              '_normalize_duplicate_ast_beacons_js_ts'}
+
+
+def test_kit_ordinary_updates_have_only_shared_selection_and_field_planning():
+    """Retire the kit's id-cardinality extent and full-rebuild update authority."""
+    path = Path(__file__).resolve().parents[1] / 'agent-kit/.claude/skills/code-map/scripts/code_map.py'
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+    def calls(node):
+        return Counter(ast.unparse(c.func) for c in ast.walk(node) if isinstance(c, ast.Call))
+    attached = calls(functions['_attached_block'])
+    assert attached['_engine.select_beacon_block_for_node'] == 1
+    assert attached['_engine._beacon_block_extent_for_language'] == attached['repo.blocks'] == 0
+    tag, untag = functions['cmd_tag'], functions['cmd_untag']
+    for fn in (tag, untag):
+        assert calls(fn)['_engine.plan_beacon_node_mutation'] == 1
+    assert calls(untag)['_engine._build_beacon_block_for_language'] == calls(untag)['_source_edit_plan'] == 0
+    ordinary = next(node for node in ast.walk(tag) if isinstance(node, ast.If) and
+                    ast.unparse(node.test) == "state.get('block') is not None")
+    body = ast.Module(body=ordinary.body, type_ignores=[])
+    creates = ast.Module(body=ordinary.orelse, type_ignores=[])
+    assert calls(body)['_engine._build_beacon_block_for_language'] == calls(body)['_source_edit_plan'] == 0
+    assert calls(creates)['_engine._build_beacon_block_for_language'] == 1
+    assert calls(creates)['_engine.allocate_beacon_id'] == calls(creates)['_source_edit_plan'] == 1
 
 
 @pytest.mark.parametrize('language', ['vue', 'markdown'])

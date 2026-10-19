@@ -358,7 +358,7 @@ def normalize_beacon_id(value: Any) -> str:
 
 # @beacon[
 #   id=beacon-fields@parse_beacon_note_metadata,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=Read every actual BEACON header up to its blank/separator boundary and decode transport values; span text and context/docstring lookalikes never supply mutation metadata.,
 # ]

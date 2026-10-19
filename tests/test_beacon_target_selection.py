@@ -913,6 +913,30 @@ def test_markdown_headerless_mint_keeps_convention_and_supplied_id_never_mints(t
     assert supplied['operation'] == 'created_beacon' and supplied['beacon_id'] == 'supplied@heading', supplied
 
 
+def test_markdown_outline_path_lookup_matches_compatibility_parser_without_reparse(tmp_path, monkeypatch):
+    """Vendoring needs a pure selector, not a second Markdown parser or policy."""
+    rows = ['# **Title**', '', '> ## Quoted', '', '- item', '  ### Nested body', '',
+            '## `Repeat`', '', 'Text', '', '## Repeat', '', 'Setext', '------', '',
+            '######## Deep', '', '## Mixed_CASE']
+    path = tmp_path / 'paths.md'
+    path.write_bytes(('\n'.join(rows) + '\n').encode())
+    snapshot = nmc.read_source_snapshot(path)
+    structures = nmc._beacon_selection_structures(snapshot, 'markdown')
+    index = nmc.beacon_attachment_index(snapshot, structures['outline'], structures)
+    paths = [nmc._extract_md_path_from_note(a['node']['note']) for a in index['anchors']]
+    expected = {}
+    for md_path in paths:
+        for ordinal in range(1, len(paths) + 1):
+            found = nmc._find_markdown_heading_insert_idx(list(snapshot.physical_lines), md_path, ordinal)
+            if found is not None:
+                expected[(tuple(md_path), ordinal)] = found + 1
+    monkeypatch.setattr(nmc, 'MarkdownIt', lambda *a, **kw: pytest.fail('selector reparsed Markdown'))
+    for (md_path, ordinal), line in expected.items():
+        selection = nmc.select_beacon_block_for_node(snapshot, structures,
+            {'language': 'markdown', 'md_path': list(md_path), 'occurrence': ordinal, 'operation': 'rehydrate'})
+        assert selection['status'] == 'create' and selection['anchor']['line'] == line
+
+
 @pytest.mark.parametrize('intent', ['absolute_labels', 'rehydrate'])
 def test_markdown_no_heading_identity_never_uses_a_duplicate_id_to_guess_and_neighbour_runs(tmp_path, intent):
     path = tmp_path / 'ambiguous.md'

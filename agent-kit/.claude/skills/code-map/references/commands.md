@@ -51,7 +51,7 @@ A symbol longer than 64 lines comes back as its first and last lines, with one r
 
 Adds the labels to the symbol's beacon block. `NAME` is a symbol name, `Class.method`, or a `kind=ast` block's `id`; a span block's `id` is refused (spans are edited by hand).
 
-Each label is lowercase letters, digits and hyphens (`demo`, `demo-cli`, `demo--x`); anything else is a usage error. When the symbol has no block, one is created directly above it (above its decorators), with `kind=ast` and the id `<first label>@<qualname>` — `-2`, `-3`, … are appended until the id is unused in the file. When the block exists, its labels come first and the new ones are appended, and the block is rewritten in place; every byte outside the block is unchanged.
+Each label is lowercase letters, digits and hyphens (`demo`, `demo-cli`, `demo--x`); anything else is a usage error. When the symbol has no block, one is created directly above it (above its decorators), with `kind=ast` and the id `<first label>@<qualname>` — `-2`, `-3`, … are appended until the id is unused in the file. When the block exists, its labels come first and the new ones are appended through field-local edits. Unrequested fields, unknown assignments, an implicit kind and comment wrappers (including JSDoc) stay byte-identical.
 
 The block's comment is kept. `--comment TEXT` fills it only when the block has none; a different existing comment is kept, and a warning naming both texts is printed (the labels are still added). `--replace-comment`, which needs `--comment`, overwrites it. When nothing would change, the file is not written and the command says `unchanged`.
 
@@ -64,7 +64,10 @@ Removes the labels from the symbol's block. Only the labels named are removed, c
 - `--file PATH`: as for `read`.
 
 `tag` and `untag` verify the selected byte edit before publishing a binary,
-fsynced temporary file with an atomic replacement. The fingerprint comes from
+fsynced temporary file with an atomic replacement. A repeated id elsewhere
+does not prevent editing a uniquely attached symbol. An unresolved target
+prints its candidates and exits `1` for that symbol; no prior `check` is needed.
+The fingerprint comes from
 the bytes used to read and map the source. A failed proof, a changed source or
 an IO failure exits `1` with the reason and leaves that attempted edit unwritten;
 it does not prohibit editing another symbol or file. No lock or retry is added.

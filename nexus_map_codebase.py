@@ -1775,7 +1775,7 @@ _TAG_LIKE_PATTERN = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
 # @beacon[
 #   id=auto-beacon@whiten_text_for_header_compare-56c5,
 #   role=whiten_text_for_header_compare(text),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,nexus--md-preview,
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,nexus--md-preview,agent-kit-vendor,
 #   kind=ast,
 #   comment=Shared junk-stripper for structural comparison (markup/backtick/HTML-entity/quote/emoji handling in ONE place). collapse_whitespace gates ONLY the final whitespace removal: True (default) = the original header/name comparison behavior, byte-for-byte unchanged; False = preserve whitespace so a whitespace-only content change is still seen as a difference (used by whiten_note_for_compare for the note no-op-suppression path).,
 # ]
@@ -2047,7 +2047,7 @@ def _js_next_lambda_local_suffix(scope_state: dict[str, Any] | None, var_name: s
 # @beacon[
 #   id=auto-beacon@_extract_md_path_from_note-eihl,
 #   role=ƒ _extract_md_path_from_note(note),
-#   slice_labels=ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,
+#   slice_labels=ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,agent-kit-vendor,
 #   kind=ast,
 # ]
 def _extract_md_path_from_note(note: str | None) -> list[str] | None:
@@ -2096,10 +2096,31 @@ def _extract_md_path_from_note(note: str | None) -> list[str] | None:
 
 
 # @beacon[
+#   id=beacon-writeback@_markdown_path_identity,
+#   slice_labels=beacon-writeback,carto-fwd-markdown,agent-kit-vendor,
+#   kind=ast,
+#   comment=One pure level and whitened casefolded-text identity for requested or mapped Markdown heading paths; shared by compatibility lookup and the physical selector so the kit needs no Markdown parser dependency.,
+# ]
+def _markdown_path_identity(path_lines) -> tuple:
+    """Normalize heading levels and semantic text without parsing source or IO."""
+    identity = []
+    for raw in path_lines or ():
+        text = (raw or "").strip()
+        if not text:
+            continue
+        match = re.match(r"^(#{1,64})\s*(.*)$", text)
+        if not match:
+            return ()
+        identity.append((len(match[1]), whiten_text_for_header_compare(match[2].strip()).casefold()))
+    return tuple(identity)
+
+
+# @beacon[
 #   id=auto-beacon@_find_markdown_heading_insert_idx-6t3r,
 #   role=ƒ _find_markdown_heading_insert_idx(lines: list[str], md_path_lines: list[str]),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Compatibility source lookup parses structural headings then compares the shared pure Markdown path identity; preserves all-heading occurrence behavior while the selector consumes its already parsed outline instead of reparsing.,
 # ]
 def _find_markdown_heading_insert_idx(
     lines: list[str],
@@ -2111,6 +2132,7 @@ def _find_markdown_heading_insert_idx(
     This is the reverse/export twin of Markdown heading identity resolution:
     given raw file lines and an MD_PATH sequence, locate the heading line whose
     ancestor chain matches exactly.
+    Path normalization is shared with the selector's already mapped headings.
 
     DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
     ---------------------------------------------------------
@@ -2137,18 +2159,7 @@ def _find_markdown_heading_insert_idx(
     if not lines or not md_path_lines:
         return None
 
-    desired: list[tuple[int, str]] = []
-    for raw in md_path_lines:
-        s = (raw or "").strip()
-        if not s:
-            continue
-        m = re.match(r"^(#{1,64})\s*(.*)$", s)
-        if not m:
-            return None
-        level = len(m.group(1))
-        text = whiten_text_for_header_compare((m.group(2) or "").strip()).casefold()
-        desired.append((level, text))
-
+    desired = _markdown_path_identity(md_path_lines)
     if not desired:
         return None
 
@@ -8801,7 +8812,7 @@ def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert
 # @beacon[
 #   id=auto-beacon@_generate_auto_beacon_hash-22qn,
 #   role=_generate_auto_beacon_hash,
-#   slice_labels=carto-fwd-source,beacon-writeback,
+#   slice_labels=carto-fwd-source,beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Samples one four-character suffix; the shared explicit-taken-set allocator owns collision checks and finite fallback.,
 # ]
@@ -8815,7 +8826,7 @@ def _generate_auto_beacon_hash() -> str:
 
 # @beacon[
 #   id=beacon-writeback@allocate_beacon_id,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=Allocates against an explicit file+planned id set without IO or mutating it; preserves random four/eight-character and plain kit conventions, then uses a deterministic finite numeric fallback even if every random draw repeats.,
 # ]
@@ -8894,6 +8905,12 @@ def _parse_disk_beacons_for_language(
     return _parse_snapshot_beacons_for_language(snapshot, language, diagnostics=diagnostics, line_view=lines)
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_edit_records,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects the shared scanner records for byte edits, retaining actual Vue section geometry.,
+# ]
 def _beacon_edit_records(snapshot: SourceSnapshot, language: str) -> list[dict]:
     """Supply the one scanner's original-byte records, including Vue sections."""
     if language == "vue":
@@ -9334,6 +9351,12 @@ def _beacon_selection_structures(snapshot: SourceSnapshot, language: str, *, out
             _beacon_attachment_outline(snapshot, language)}
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_anchor_descriptor,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects an attachment anchor into serializable identity and location evidence without its mutable node.,
+# ]
 def _beacon_anchor_descriptor(anchor: dict | None) -> dict | None:
     """Serializable source identity, without the mapper's mutable node object."""
     if anchor is None:
@@ -9346,6 +9369,12 @@ def _beacon_anchor_descriptor(anchor: dict | None) -> dict | None:
             "decorator_ranges": [list(r) for r in anchor.get("decorator_ranges", [])]}
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_physical_witness,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Pins the current section opener byte raw block hash and independent anchor for a selected physical operand.,
+# ]
 def _beacon_physical_witness(snapshot: SourceSnapshot, block: dict | None, anchor=None) -> dict:
     """Pin section, opener byte, raw block hash and independent anchor."""
     record = block["record"] if block else None
@@ -9356,6 +9385,12 @@ def _beacon_physical_witness(snapshot: SourceSnapshot, block: dict | None, ancho
             "anchor": _beacon_anchor_descriptor(block.get("anchor") if block else anchor)}
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_candidate,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects physical candidate fields attachment gap and incomplete-range repair evidence.,
+# ]
 def _beacon_candidate(block: dict) -> dict:
     """Actionable member evidence, including damaged records and their extent."""
     record = block["record"]
@@ -9369,6 +9404,12 @@ def _beacon_candidate(block: dict) -> dict:
             "repair_candidates": record.get("repair_candidates", [])}
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_header_identity,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Compares source-derived signatures after the shared decoration and trailing-label split.,
+# ]
 def _beacon_header_identity(name: str) -> str:
     """Compare the source-derived signature, not decorations or slice tags."""
     return strip_leading_decoration_symbols(split_name_and_tags(name)[0]).strip()
@@ -9376,7 +9417,7 @@ def _beacon_header_identity(name: str) -> str:
 
 # @beacon[
 #   id=beacon-writeback@beacon_id_resemblance,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=Returns file-local R3 enclosing-path R7 near-spelling and R8 other-symbol suggestions from an already observed attachment index; folds CamelCase case edge underscores and hyphens; evidence never selects refuses or renames a target and performs no IO.,
 # ]
@@ -9469,9 +9510,9 @@ def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
 
 # @beacon[
 #   id=beacon-writeback@select_beacon_block_for_node,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Pure anchor-first physical selector over the shared attachment index; current AST witnesses or Markdown path+occurrence identify twins and rehydrate names its heading first; stale identities conflict and incomplete records never become absence; file-local resemblance is advisory data only.,
+#   comment=Pure anchor-first physical selector over the shared attachment index; AST witnesses or already parsed Markdown path+occurrence identify twins without reparsing; rehydrate names its heading first; stale identities conflict and incomplete records never become absence; resemblance is advisory only.,
 # ]
 def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, target: dict) -> dict:
     """Return selected/adopt/create/satisfied_noop/conflict/candidates.
@@ -9484,6 +9525,8 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     heading, using the same path matcher as the plan path. ``rehydrate`` is
     heading-authoritative: a supplied id elsewhere never redirects that write.
     File-local id resemblance is returned after selection, never used to choose.
+    Markdown consumes the supplied outline's paths with the same normalization
+    as compatibility lookup; the selector needs no external Markdown parser.
     """
     language = structures["language"]
     index = beacon_attachment_index(snapshot, structures.get("outline", []), structures)
@@ -9499,16 +9542,11 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     if qualname:
         anchors = [a for a in anchors if a.get("ast_qualname") == qualname]
     elif md_path:
-        # Enumerate all current members first: ordinary synchronization keeps
-        # independent id attachment ahead of an old cache ordinal. Rehydrate
-        # instead resolves its generated heading before consulting that id.
-        lines = list(snapshot.physical_lines)
-        positions = set()
-        for ordinal in range(1, len(anchors) + 1):
-            position = _find_markdown_heading_insert_idx(lines, md_path, ordinal)
-            if position is not None:
-                positions.add(position + 1)
-        anchors = [a for a in anchors if a["line"] in positions]
+        # The index already holds every structural heading (including untagged
+        # siblings), so share path identity rather than reparse these bytes.
+        desired = _markdown_path_identity(md_path)
+        anchors = [a for a in anchors if desired and
+                   _markdown_path_identity(_extract_md_path_from_note(a["node"].get("note"))) == desired]
     else:
         anchors = []
     if section is not None:
@@ -9568,9 +9606,8 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
         if len(attached_ids) == 1 and target.get('operation') != 'rehydrate':
             anchor = attached_ids[0]["anchor"]
         elif language == 'markdown' and isinstance(target.get('occurrence'), int):
-            position = _find_markdown_heading_insert_idx(list(snapshot.physical_lines), md_path,
-                                                        occurrence=target['occurrence'])
-            anchor = next((a for a in anchors if position is not None and a['line'] == position + 1), None)
+            ordinal = target['occurrence']
+            anchor = anchors[ordinal - 1] if 1 <= ordinal <= len(anchors) else None
         if anchor is None:
             witness = target.get("twin_witness") or {}
             ordinal = witness.get("ordinal")
@@ -9638,6 +9675,12 @@ def select_beacon_block_for_node(snapshot: SourceSnapshot, structures: dict, tar
     return finish("satisfied_noop" if target.get("operation") == "delta_remove" else "create", anchor=anchor)
 
 
+# @beacon[
+#   id=beacon-writeback@_beacon_selection_target_key,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects a selection witness into a hashable physical claim; distinct duplicate-id blocks remain distinct operands.,
+# ]
 def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=None) -> tuple | None:
     """Hashable physical claims distinguish copies, but collide for one block."""
     witness = selection.get("physical_witness")
@@ -9654,7 +9697,7 @@ def _beacon_selection_target_key(snapshot: SourceSnapshot, selection: dict, bid=
 
 # @beacon[
 #   id=beacon-writeback@plan_beacon_node_mutation,
-#   slice_labels=beacon-writeback,carto-fwd-source,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 #   comment=One pure delta/absolute/rehydrate field planner preserves unrequested fields and supplied ids, returns advisory resemblance without affecting edits, and emits bounded field splices selected-owned deletion or create and U02 plans without IO or reselection.,
 # ]

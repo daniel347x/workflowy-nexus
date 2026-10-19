@@ -856,20 +856,28 @@ def test_u02_kit_postverify_restores_only_its_own_bytes(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("operation", ["tag", "untag"])
 def test_u02_kit_proof_refuses_before_publication_and_safe_neighbour_works(tmp_path, monkeypatch, capsys, operation):
-    """42131b6: overshoot reaches IO and is restored only after the mtime changed."""
+    """Inject an overshoot at the shared plan seam; proof refuses before IO.
+
+    The kit no longer accepts a private attached-block extent to corrupt.
+    The original 42131b6 wrong-range behavior is retained as U02's witness.
+    """
+    from dataclasses import replace
     import code_map as cm
     block, tail = _u02_kit_source()
     raw = block + tail + b"\n"
     repo = make_repo(tmp_path, {"a.py": raw.decode()})
     path = repo / "a.py"
     before = path.read_bytes(), path.stat().st_mtime_ns
-    attached = cm._attached_block
-    def crossing(*args):
-        block, extent, records = attached(*args)
-        return block, (extent[0], extent[1] + 1), records
+    planner = cm._engine.plan_beacon_node_mutation
+    def crossing(*args, **kwargs):
+        mutation = planner(*args, **kwargs)
+        plan = mutation["edit_plan"]
+        end = plan.snapshot.raw_bytes.index(b"def target():") + len(b"def target():\n")
+        mutation["edit_plan"] = replace(plan, edits=(replace(plan.edits[0], end_byte=end), *plan.edits[1:]))
+        return mutation
     monkeypatch.chdir(repo)
     with monkeypatch.context() as patch:
-        patch.setattr(cm, "_attached_block", crossing)
+        patch.setattr(cm._engine, "plan_beacon_node_mutation", crossing)
         assert cm.main([operation, "target", "extra" if operation == "tag" else "old"]) == 1
     assert "plan_mismatch" in capsys.readouterr().err
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
@@ -913,6 +921,76 @@ def test_u02_kit_binary_temp_is_fsynced_and_failure_is_local(tmp_path, monkeypat
         assert cm.main(["tag", "safe", "fresh"]) == 0
     assert calls == ["wb", "fsync"]
     assert b"\r" not in path.read_bytes()
+
+
+@pytest.mark.parametrize("language,filename,prefix,alpha,beta", [
+    ("python", "copy.py", "#", ["def alpha():", "    pass"], ["def beta():", "    pass"]),
+    ("js_ts", "copy.js", "//", ["function alpha() {}"], ["function beta() {}"]),
+])
+@pytest.mark.parametrize("operation", ["tag", "untag", "delete"])
+def test_u03_kit_anchored_duplicate_edits_only_beta(tmp_path, language, filename, prefix, alpha, beta, operation):
+    """004d1ba: _attached_block refuses a physically identified duplicate."""
+    def block(labels):
+        return [f"{prefix} @beacon[", f"{prefix} id=p@copy,", f"{prefix} slice_labels={labels},",
+                f"{prefix} kind=ast,", f"{prefix} comment=Kept.,", f"{prefix} ]"]
+    first = block("one") + alpha + [""]
+    labels = "old" if operation == "delete" else "old,keep"
+    second = block(labels) + beta
+    raw = ("\n".join(first + second) + "\n").encode()
+    repo = make_repo(tmp_path, {filename: raw.decode()})
+    proc = run_kit(repo, "tag" if operation == "tag" else "untag", "beta", "new" if operation == "tag" else "old")
+    assert proc.returncode == 0, proc.stderr
+    prefix_bytes = ("\n".join(first) + "\n").encode()
+    if operation == "delete":
+        expected = prefix_bytes + ("\n".join(beta) + "\n").encode()
+    else:
+        tail = ("\n".join(second) + "\n").encode()
+        replacement = b"slice_labels=old,keep,new," if operation == "tag" else b"slice_labels=keep,"
+        expected = prefix_bytes + tail.replace(b"slice_labels=old,keep,", replacement)
+    assert read_bytes(repo, filename) == expected
+
+
+@pytest.mark.parametrize("operation", ["tag", "untag"])
+def test_u03_kit_jsdoc_unknown_fields_and_snippets_survive(tmp_path, operation):
+    """004d1ba rebuilds as // and drops the opaque field."""
+    rows = ["/**", " * @beacon[", " * id=p@target,", " * slice_labels=old,keep,",
+            " * kind=ast,", " * opaque=author-owned,", " * role=Deliberate role,", " * show_span=true,",
+            " * start_snippet=first token,", " * end_snippet=last token,", " * comment=Kept.,",
+            " * ]", " */", "function target() {}", "", "function safe() {}"]
+    raw = ("\r\n".join(rows) + "\r\n").encode()
+    repo = make_repo(tmp_path, {"doc.js": raw.decode()})
+    # make_repo's text write may normalize on some hosts; the source bytes are
+    # pinned after setup rather than relying on the fixture writer's newline.
+    write_raw(repo, "doc.js", raw)
+    proc = run_kit(repo, operation, "target", "new" if operation == "tag" else "old")
+    assert proc.returncode == 0, proc.stderr
+    replacement = b"slice_labels=old,keep,new," if operation == "tag" else b"slice_labels=keep,"
+    assert read_bytes(repo, "doc.js") == raw.replace(b"slice_labels=old,keep,", replacement)
+    assert read_bytes(repo, "doc.js").count(b"kind=ast,") == 1
+
+
+def test_u03_kit_python_implicit_kind_and_opaque_field_are_not_materialized(tmp_path):
+    rows = ["# @beacon[", "# id=p@target,", "# slice_labels=old,", "# opaque=kept,",
+            "# comment=Keep, punctuation = and ] too.,", "# ]", "def target():", "    pass"]
+    raw = ("\n".join(rows) + "\n").encode()
+    repo = make_repo(tmp_path, {"implicit.py": raw.decode()})
+    proc = run_kit(repo, "tag", "target", "new")
+    assert proc.returncode == 0, proc.stderr
+    assert read_bytes(repo, "implicit.py") == raw.replace(b"slice_labels=old,", b"slice_labels=old,new,")
+
+
+def test_u03_kit_ambiguous_candidates_are_local_and_safe_symbol_writes(tmp_path):
+    rows = ["def twin():", "    pass", "", "def twin():", "    pass", "", "def safe():", "    pass"]
+    raw = ("\n".join(rows) + "\n").encode()
+    repo = make_repo(tmp_path, {"twins.py": raw.decode()})
+    path = repo / "twins.py"
+    stamp = path.stat().st_mtime_ns
+    proc = run_kit(repo, "tag", "twin", "new")
+    assert proc.returncode == 1
+    assert "twins.py:1" in proc.stderr.decode() and "twins.py:4" in proc.stderr.decode()
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (raw, stamp)
+    assert run_kit(repo, "tag", "safe", "new").returncode == 0
+    assert path.read_bytes().startswith(raw[:raw.index(b"def safe():")])
 
 
 def test_u02_kit_damaged_neighbour_does_not_block_safe_tag(tmp_path, monkeypatch):

@@ -23,6 +23,7 @@ and span text found beside the block, fenced as text.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -1072,36 +1073,29 @@ def _edit_target_or_fail(repo: Repository, root: str, args) -> tuple[str, dict, 
 
 def _attached_block(
     repo: Repository, rel: str, language: str, lines: list[str], node: dict, qualname: str
-) -> tuple | int:
-    """The one block the engine attached to the symbol, with its extent and
-    the note's records: (block, extent, records).  An empty list when the
-    symbol carries no block; an int exit code on a failure.  A span id never
-    reaches here (resolution refuses it); two or more attached blocks are
-    check's report 4."""
+) -> dict | int:
+    """Consume the shared physical selector on the retained snapshot/outline.
+
+    Id multiplicity elsewhere is diagnostic, not a veto on this symbol. An
+    unresolved target prints its physical candidates and returns exit 1; no
+    private extent finder or first-id selection remains here.
+    """
     records = _note_beacon_records(node)
-    if not records:
-        return []
-    if len(records) > 1:
-        ids = ", ".join(str(record.get("id") or "") for record in records)
-        print(
-            f"error: two beacon blocks attach to {qualname} in {rel} ({ids})",
-            file=sys.stderr,
-        )
+    snapshot = repo._snapshots[rel]
+    structures = {"language": language, "records": _engine._beacon_edit_records(snapshot, language),
+                  "outline": repo.children(rel)}
+    selection = _engine.select_beacon_block_for_node(snapshot, structures,
+        {"language": language, "ast_qualname": qualname, "operation": "delta_ensure",
+         "note_beacon_id": str(records[0].get("id") or "") if len(records) == 1 else None})
+    if selection["status"] in {"conflict", "candidates"}:
+        if len(records) > 1:
+            ids = ", ".join(str(record.get("id") or "") for record in records)
+            print(f"error: two beacon blocks attach to {qualname} in {rel} ({ids})", file=sys.stderr)
+        else:
+            print(f"error: {selection['error_kind']}: {selection['error']}", file=sys.stderr)
+        print("candidates: " + json.dumps(selection["candidates"], ensure_ascii=False), file=sys.stderr)
         return 1
-    bid = str(records[0].get("id") or "")
-    attached = [b for b in repo.blocks(rel) if str(b.get("id") or "") == bid]
-    if len(attached) != 1:
-        print(
-            f"error: expected exactly one block with id {bid} in {rel}, "
-            f"found {len(attached)}",
-            file=sys.stderr,
-        )
-        return 1
-    extent = _engine._beacon_block_extent_for_language(language, lines, attached[0])
-    if extent is None:
-        print(f"error: block {bid} has no readable extent in {rel}", file=sys.stderr)
-        return 1
-    return attached[0], extent, records
+    return selection
 
 
 def _atomic_replace(path: Path, data: bytes, *, expected_sha256: str, language: str) -> dict:
@@ -1132,25 +1126,29 @@ def _atomic_replace(path: Path, data: bytes, *, expected_sha256: str, language: 
 #   id=code-map@_source_edit_plan,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Projects the existing selected block or insertion row into shared byte edits and target witnesses from the retained snapshot; no private splice or ownership proof.,
+#   comment=Projects kit creation's decorator-aware insertion row into a shared byte plan; ordinary updates and deletes consume the field planner directly and never reach this adapter.,
 # ]
-def _source_edit_plan(snapshot, language, start, stop, rows, block, expected):
-    """Project the existing selection into shared physical ownership and intent."""
-    if block is None:
-        owner = "insertion"
-        witnesses, slots = (), (snapshot.byte_offsets[start],)
-    else:
-        record = next((r for r in _engine._scan_edit_snapshot(snapshot, language)
-                       if r["marker"] == "open" and r["line"] == block.get("comment_line")), None)
-        owner = record["opener_range"][0] if record else "unowned"
-        witnesses, slots = (owner,), ()
-    intent = {"owner": owner, "operation": "absent" if expected is None else "present"}
-    if expected is not None:
-        bid, labels = expected
-        intent.update(complete=True, fields={"id": bid, "kind": "ast", "slice_labels": ",".join(labels)})
+def _source_edit_plan(snapshot, language, start, rows, expected):
+    """Adapt only a create insertion; no existing-block range policy lives here."""
+    bid, labels = expected
+    intent = {"owner": "insertion", "operation": "present", "complete": True,
+              "fields": {"id": bid, "kind": "ast", "slice_labels": ",".join(labels)}}
     return _engine.BeaconEditPlan(snapshot, language,
-        (_engine.source_line_edit(snapshot, start, stop, rows, owner),), witnesses, (intent,),
-        insertion_slots=slots)
+        (_engine.source_line_edit(snapshot, start, start, rows, "insertion"),), (), (intent,),
+        insertion_slots=(snapshot.byte_offsets[start],))
+
+
+def _mutation_problem(mutation: dict) -> bool:
+    """Print shared item/field answers without imposing another mutation policy."""
+    if mutation.get("comment_warning"):
+        print(mutation["comment_warning"], file=sys.stderr)
+    if mutation.get("field_errors"):
+        print("field errors: " + json.dumps(mutation["field_errors"], ensure_ascii=False), file=sys.stderr)
+    if not mutation["success"]:
+        print(f"error: {mutation['error_kind']}: {mutation['error']}", file=sys.stderr)
+        print("candidates: " + json.dumps(mutation["candidates"], ensure_ascii=False), file=sys.stderr)
+        return True
+    return False
 
 
 # @beacon[
@@ -1239,7 +1237,11 @@ def _python_insert_row(text: str, lines: list[str], node: dict) -> int | None:
 
 
 def cmd_tag(args) -> int:
-    """Add deduplicated labels with existing selection and one snapshot plan."""
+    """Tag the shared physical selection with scoped field edits, or create.
+
+    Creates retain kit naming and decorator-aware placement; ordinary updates
+    publish the shared planner's byte plan without rebuilding the block.
+    """
     problem = _label_grammar_problem(args.labels)
     if problem:
         print(
@@ -1280,47 +1282,24 @@ def cmd_tag(args) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if state:
-        block, extent, _records = state
-        existing_labels = _canonical_label_list(block.get("slice_labels"))
-        new_labels = existing_labels + [
-            label for label in requested_labels if label not in existing_labels
-        ]
-        resolution = _engine.resolve_beacon_comment(
-            intent=intent,
-            note_comment=None,
-            disk_comment=block.get("comment"),
-            beacon_exists_on_disk=True,
-        )
-        if resolution.warning:
-            print(resolution.warning, file=sys.stderr)
-        bid = str(block.get("id") or "")
-        rebuilt = _engine._build_beacon_block_for_language(
-            language,
-            bid=bid,
-            role=block.get("role"),
-            slice_labels=",".join(new_labels),
-            kind="ast",
-            show_span=block.get("show_span") if block.get("show_span_explicit") else None,
-            comment_text=resolution.resolved,
-            start_snippet=block.get("start_snippet"),
-            end_snippet=block.get("end_snippet"),
-        )
-        indented = _engine._indent_beacon_block(rebuilt, lines, extent[0])
-        if lines[extent[0] : extent[1] + 1] == indented:
+    if state.get("block") is not None:
+        mutation = _engine.plan_beacon_node_mutation(snapshot, state,
+            {"kind": "delta_ensure", "tags": requested_labels, "comment_intent": intent})
+        if _mutation_problem(mutation):
+            return 1
+        bid = str(mutation["beacon_id"] or "")
+        new_labels = list(mutation["intended_slice_labels"])
+        if mutation["planned_operation"] == "noop":
             print(f"unchanged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
             return 0
         expected = (bid, new_labels)
-        plan = _source_edit_plan(snapshot, language, extent[0], extent[1] + 1, indented, block, expected)
+        plan = mutation["edit_plan"]
     else:
         new_labels = requested_labels
-        taken = {str(b.get("id") or "") for b in repo.blocks(rel)}
+        taken = {o["value"] for r in _engine._beacon_edit_records(snapshot, language)
+                 for o in r.get("occurrences", ()) if o["key"] == "id"}
         first_label = new_labels[0]
-        bid = f"{first_label}@{qualname}"
-        suffix = 2
-        while bid in taken:
-            bid = f"{first_label}@{qualname}-{suffix}"
-            suffix += 1
+        bid = _engine.allocate_beacon_id(taken, base_id=f"{first_label}@{qualname}")
         resolution = _engine.resolve_beacon_comment(
             intent=intent, note_comment=None, disk_comment=None, beacon_exists_on_disk=False
         )
@@ -1343,7 +1322,7 @@ def cmd_tag(args) -> int:
             insert_idx = start_line - 1
         indented = _engine._indent_beacon_block(rebuilt, lines, insert_idx)
         expected = (bid, new_labels)
-        plan = _source_edit_plan(snapshot, language, insert_idx, insert_idx, indented, None, expected)
+        plan = _source_edit_plan(snapshot, language, insert_idx, indented, expected)
     if not _write_source_text(root, rel, plan, qualname, expected):
         return 1
     print(f"tagged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
@@ -1351,7 +1330,11 @@ def cmd_tag(args) -> int:
 
 
 def cmd_untag(args) -> int:
-    """Remove exact labels through the shared proof; restore only our own write."""
+    """Remove exact labels or last-label metadata with the shared field planner.
+
+    Existing wrappers, implicit kind and opaque fields are not re-rendered;
+    publication and restore-only-our-own-bytes behavior remain unchanged.
+    """
     problem = _label_grammar_problem(args.labels)
     if problem:
         print(
@@ -1377,49 +1360,28 @@ def cmd_untag(args) -> int:
     state = _attached_block(repo, rel, language, lines, node, qualname)
     if isinstance(state, int):
         return state
-    if not state:
+    if state.get("block") is None:
         print(f"error: {qualname} in {rel} has no beacon block", file=sys.stderr)
         return 1
-    block, extent, _records = state
-    bid = str(block.get("id") or "")
-    existing_labels = _canonical_label_list(block.get("slice_labels"))
-    wanted = {_engine._sanitize_slice_label_token(label) for label in args.labels}
-    kept = [label for label in existing_labels if label not in wanted]
-    if len(kept) == len(existing_labels):
+    mutation = _engine.plan_beacon_node_mutation(snapshot, state,
+        {"kind": "delta_remove", "tags": args.labels, "comment_intent": _engine.BeaconCommentIntent.preserve()})
+    if _mutation_problem(mutation):
+        return 1
+    bid = str(mutation["beacon_id"] or "")
+    kept = list(mutation["intended_slice_labels"])
+    if mutation["planned_operation"] == "noop":
         print(
             f"unchanged {rel} {qualname}: no such label(s): "
             f"{', '.join(args.labels)} (block {bid})"
         )
         return 0
-    if kept:
-        resolution = _engine.resolve_beacon_comment(
-            intent=_engine.BeaconCommentIntent.preserve(),
-            note_comment=None,
-            disk_comment=block.get("comment"),
-            beacon_exists_on_disk=True,
-        )
-        rebuilt = _engine._build_beacon_block_for_language(
-            language,
-            bid=bid,
-            role=block.get("role"),
-            slice_labels=",".join(kept),
-            kind="ast",
-            show_span=block.get("show_span") if block.get("show_span_explicit") else None,
-            comment_text=resolution.resolved,
-            start_snippet=block.get("start_snippet"),
-            end_snippet=block.get("end_snippet"),
-        )
-        indented = _engine._indent_beacon_block(rebuilt, lines, extent[0])
-        if lines[extent[0] : extent[1] + 1] == indented:
-            print(f"unchanged {rel} {qualname}: {', '.join(kept)} (block {bid})")
-            return 0
+    if mutation["planned_operation"] == "update":
         expected = (bid, kept)
         message = f"untagged {rel} {qualname}: {', '.join(kept)} (block {bid})"
     else:
-        indented = []
         expected = None
         message = f"untagged {rel} {qualname}: removed block {bid}"
-    plan = _source_edit_plan(snapshot, language, extent[0], extent[1] + 1, indented, block, expected)
+    plan = mutation["edit_plan"]
     if not _write_source_text(root, rel, plan, qualname, expected):
         return 1
     print(message)
