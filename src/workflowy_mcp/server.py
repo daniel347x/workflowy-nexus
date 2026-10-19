@@ -12521,12 +12521,34 @@ def _prepare_bulk_candidate(operation: str, value: Any) -> Any:
     raise ValueError(f"Unknown bulk candidate data phase: {operation}")
 
 
+def _bulk_result_log_text(node_id, node_result):
+    """The existing result line, formatted from exclusively returned helper data."""
+    if isinstance(node_result, dict):
+        return (
+            "HELPER RESULT "
+            f"node_id={node_id} "
+            f"success={node_result.get('success')} "
+            f"op={node_result.get('operation')!r} "
+            f"lang={node_result.get('language')!r} "
+            f"beacon_id={node_result.get('beacon_id')!r} "
+            f"slice_labels={node_result.get('slice_labels')!r} "
+            f"tags={node_result.get('tags')!r} "
+            f"base_name={node_result.get('base_name')!r} "
+            f"source_path={node_result.get('source_path')!r} "
+            f"error={node_result.get('error')!r} "
+            f"cache_name_updated={node_result.get('cache_name_updated')!r} "
+            f"cache_note_updated={node_result.get('cache_note_updated')!r} "
+            f"cache_skip={node_result.get('cache_name_update_skipped_reason')!r}"
+        )
+    return f"HELPER RESULT node_id={node_id} non_dict={node_result!r}"
+
+
 # @beacon[
 #   id=bulk-visible-apply@_bulk_apply_per_file_inner_loop,
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=One shared candidate loop under its caller complete grant; text decisions are joined off-loop and loop-side log then counter then progress callbacks retain their order; the daemon caller joins their owned artifact batch before another candidate or send.,
+#   comment=One shared candidate loop under its caller complete grant; loop callbacks retain result-log then counter then progress order while daemon result formatting and serialization run in the joined owned artifact batch before another candidate or send. Legacy arbitrary callbacks remain on-loop.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -12538,6 +12560,7 @@ async def _bulk_apply_per_file_inner_loop(
     progress_tick: Callable[[], None],
     *,
     flush_artifacts: Callable[[], Any] | None = None,
+    log_result: Callable[[str, Any], None] | None = None,
 ) -> tuple[int, bool]:
     """Run the per-candidate inner loop for ONE file. Single-source-of-truth.
 
@@ -12587,6 +12610,10 @@ async def _bulk_apply_per_file_inner_loop(
     flush_artifacts() -> awaitable, optional
         Joins only the daemon caller's queued owned artifact values. Arbitrary
         legacy callbacks still run synchronously on the owning loop, unchanged.
+    log_result(node_id, node_result) -> None, optional
+        Queues exclusively returned result data for the daemon writer to format.
+        Without it the existing arbitrary log callback still receives its string
+        synchronously, at the same point before the counters change.
 
     Side effects on ``summary`` (in place)
     --------------------------------------
@@ -12651,25 +12678,10 @@ async def _bulk_apply_per_file_inner_loop(
                 name=node_name,
                 note=node_note,
             )
-            if isinstance(node_result, dict):
-                log(
-                    "HELPER RESULT "
-                    f"node_id={node_id} "
-                    f"success={node_result.get('success')} "
-                    f"op={node_result.get('operation')!r} "
-                    f"lang={node_result.get('language')!r} "
-                    f"beacon_id={node_result.get('beacon_id')!r} "
-                    f"slice_labels={node_result.get('slice_labels')!r} "
-                    f"tags={node_result.get('tags')!r} "
-                    f"base_name={node_result.get('base_name')!r} "
-                    f"source_path={node_result.get('source_path')!r} "
-                    f"error={node_result.get('error')!r} "
-                    f"cache_name_updated={node_result.get('cache_name_updated')!r} "
-                    f"cache_note_updated={node_result.get('cache_note_updated')!r} "
-                    f"cache_skip={node_result.get('cache_name_update_skipped_reason')!r}"
-                )
+            if log_result is not None:
+                log_result(node_id, node_result)
             else:
-                log(f"HELPER RESULT node_id={node_id} non_dict={node_result!r}")
+                log(_bulk_result_log_text(node_id, node_result))
             if isinstance(node_result, dict) and not node_result.get("success", True):
                 raise RuntimeError(
                     node_result.get("error")
@@ -12884,11 +12896,15 @@ def _bulk_job_snapshot(job):
             "result_summary": dict(job.get("result_summary") or {})}
 
 
+def _bulk_group_warning_values(warnings, grouping_warnings):
+    return [*warnings, *grouping_warnings], [f"WARNING: {message}" for message in grouping_warnings]
+
+
 # @beacon[
 #   id=carto-runtime@bulk-job-artifact,
 #   slice_labels=ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
 #   kind=ast,
-#   comment=Serializes a sequential owned bulk log and atomic status batch off-loop from explicit paths and value snapshots; no client callback task context or registry enters the writer and no writer outlives the caller grant.,
+#   comment=Formats exclusively returned helper results and serializes ordered bulk logs and atomic status batches off-loop from explicit paths and owned values; loop callbacks retain their original order without passing a client callback task context or registry into the writer.,
 # ]
 def _write_bulk_job_artifacts(job_file, log_file, batch):
     for operation, value in batch:
@@ -12896,6 +12912,8 @@ def _write_bulk_job_artifacts(job_file, log_file, batch):
             _write_carto_job_payload(job_file, value)
         elif operation == "log":
             _append_carto_job_log(log_file, value)
+        elif operation == "result-log":
+            _append_carto_job_log(log_file, _bulk_result_log_text(*value))
         else:
             raise ValueError(f"Unknown bulk artifact operation: {operation}")
 
@@ -12925,6 +12943,9 @@ async def _run_carto_bulk_visible_apply_job(
 
     def queue_log(message):
         pending_artifacts.append(("log", message))
+
+    def queue_result(node_id, node_result):
+        pending_artifacts.append(("result-log", (node_id, node_result)))
 
     async def flush_artifacts():
         nonlocal pending_artifacts
@@ -13012,9 +13033,12 @@ async def _run_carto_bulk_visible_apply_job(
         else:
             grouped_files = prepared_groups
         if grouping_warnings:
-            warnings.extend(grouping_warnings)
-            for msg in grouping_warnings:
-                await append(f"WARNING: {msg}")
+            warnings, warning_lines = await run_carto_cpu(
+                "bulk:warning-values", _bulk_group_warning_values, warnings, grouping_warnings,
+            )
+            result_summary["warnings"] = warnings
+            for message in warning_lines:
+                await append(message)
         if skipped_unchanged:
             result_summary["nodes_skipped"] += int(skipped_unchanged)
             result_summary["nodes_unchanged"] = int(skipped_unchanged)
@@ -13096,6 +13120,7 @@ async def _run_carto_bulk_visible_apply_job(
                 log=queue_log,
                 progress_tick=_server_progress_tick,
                 flush_artifacts=flush_artifacts,
+                log_result=queue_result,
             )
 
             if was_cancelled:

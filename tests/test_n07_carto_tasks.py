@@ -1482,7 +1482,20 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
     original = server._write_bulk_job_artifacts
     original_snapshot = server._bulk_job_snapshot
     original_write, original_log = server._write_carto_job_payload, server._append_carto_job_log
+    original_result_text, original_warning_values = server._bulk_result_log_text, server._bulk_group_warning_values
     control = runtime.CartoJobControl()
+    def worker():
+        assert threading.get_ident() != loop_thread, "bulk result/warning formatting ran on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+    def result_text(*args):
+        worker()
+        return original_result_text(*args)
+    def warning_values(*args):
+        worker()
+        return original_warning_values(*args)
+    monkeypatch.setattr(server, "_bulk_result_log_text", result_text)
+    monkeypatch.setattr(server, "_bulk_group_warning_values", warning_values)
     def snapshot(job):
         assert asyncio.current_task() is control.task
         live_jobs.append(job)
@@ -1504,7 +1517,7 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         assert MUTATION_LOCK_STATE.get() is None
         batches.append(batch)
         if len(batch) > 1:
-            assert batch[0][0] == "log" and batch[0][1].startswith("HELPER RESULT")
+            assert batch[0][0] == "result-log" and batch[0][1][0] == node_uuid("symbol")
             if outcome != "result-error":
                 assert batch[1][0] == "status" and batch[1][1]["progress"]["nodes_updated"] == 1
             if outcome == "cancel-during-progress":
@@ -1512,7 +1525,19 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
                 assert release.wait(10), "fixture did not release bulk progress write"
         before = len(disk_events)
         result = original(job_file, log_file, batch)
-        assert disk_events[before:] == batch, "bulk artifact batch order changed"
+        expected = []
+        for operation, value in batch:
+            if operation == "result-log":
+                message = (
+                    f"HELPER RESULT node_id={node_uuid('symbol')} success={outcome != 'result-error'} "
+                    "op='update' lang=None beacon_id=None slice_labels=None tags=None base_name=None "
+                    "source_path=None error='fixture disk refused' cache_name_updated=None "
+                    "cache_note_updated=None cache_skip=None"
+                )
+                expected.append(("log", message))
+            else:
+                expected.append((operation, value))
+        assert disk_events[before:] == expected, "bulk artifact batch order or result text changed"
         if len(batch) > 1:
             finished.set()
         return result
@@ -1556,7 +1581,10 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
                     region_factory=lambda proof: (build_region_subtree(node_uuid("file"), cache_by_id=proof.nodes_by_id),),
                     hold_mode="long_lived", expected_duration_seconds=None):
                     try:
-                        await server._run_carto_bulk_visible_apply_job(str(path), {}, "file", prepared_groups=groups)
+                        await server._run_carto_bulk_visible_apply_job(
+                            str(path), {}, "file", prepared_groups=groups,
+                            grouping_warnings=("fixture grouping one", "fixture grouping two"),
+                        )
                     finally:
                         if outcome == "cancel-during-progress":
                             assert finished.is_set(), "bulk grant released before progress disk future joined"
@@ -1577,6 +1605,9 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         await asyncio.gather(task, return_exceptions=True)
     stored = json.loads(path.read_text())
     summary, progress = stored["result_summary"], stored["progress"]
+    assert summary["warnings"] == ["fixture grouping one", "fixture grouping two"]
+    log_text = log.read_text()
+    assert log_text.index("WARNING: fixture grouping one") < log_text.index("WARNING: fixture grouping two") < log_text.index("Starting bulk")
     if outcome == "empty":
         assert events == [] and stored["cache_refresh_required"] is False and summary["node_updates"] == 0
     elif outcome == "cancel-during-progress":
