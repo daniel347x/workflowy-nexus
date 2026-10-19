@@ -3,6 +3,20 @@
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
     {
+      "test": "test_mgp_eof_byte_table_changes_only_generation_tail",
+      "case": "U02/phase-7.5-EOF-tail-only",
+      "old_result": "EOF normalization reserializes all physical/Unicode lines and internal endings; text-mode truncation",
+      "new_result": "explicit generation plan edits only the terminal blank-line/newline bytes using local ending; raw internal bytes and BOM preserved; char counts reflect disk bytes decoded as UTF-8",
+      "clause": "U02 §6.1/§6.4: EOF wrapper delegates publication and does not normalize unrelated source."
+    },
+    {
+      "test": "test_maintenance_failure_is_local_with_same_file_safe_neighbour",
+      "case": "U02/hygiene-alias-EOF-id-local-failure-evidence",
+      "old_result": "unguarded raw writes, possible overwrite of later bytes and untyped IO failures",
+      "new_result": "file-local plan_mismatch/source_changed_since_plan/disk_write_failed evidence; bytes and mtime unchanged; safe same-file node proceeds",
+      "clause": "U02 §6.2/§6.3/§6.4/§6.6: one proof and binary publisher, existing result keys kept, no new file/refresh gate."
+    },
+    {
       "test": "test_md_update_invokes_atomic_writer_exactly_once",
       "case": "U02/legacy-markdown-one-publication",
       "old_result": {"normal_update": "one _write_markdown_lines_sanitized call", "C0_input": "whole-file pre-write plus final serialized update"},

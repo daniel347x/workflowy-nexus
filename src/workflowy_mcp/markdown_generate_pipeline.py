@@ -44,6 +44,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from beacon_source import read_source_snapshot
+from beacon_edits import BeaconEdit, BeaconEditPlan, commit_beacon_edit_plan, markdown_eof_edit_plan
+
 from .carto_job_governance import carto_cancel_requested
 
 
@@ -198,20 +201,26 @@ def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
     Phase 7 beacon reapplication mutates the file after Phase 6's initial
     write. Therefore the F12+3 pipeline needs this file-level normalizer at
     the true final disk boundary, after all beacon reapplication is complete.
+    The generation-only tail plan and atomic publication are shared byte-edit
+    delegates; internal bytes/endings are not reserialized. Failures are local
+    returned evidence, not an exception that stops the pipeline.
     """
-    with open(file_path, "r", encoding="utf-8") as f:
-        before = f.read()
-    after = _normalize_markdown_eof(before)
-    changed = after != before
-    if changed:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(after)
-    return {
-        "changed": changed,
-        "before_chars": len(before),
-        "after_chars": len(after),
-        "delta_chars": len(after) - len(before),
-    }
+    result = {"changed": False, "before_chars": 0, "after_chars": 0, "delta_chars": 0}
+    try:
+        snapshot = read_source_snapshot(file_path)
+        plan = markdown_eof_edit_plan(snapshot)
+        before_chars = len(snapshot.raw_bytes.decode("utf-8"))
+        result.update(before_chars=before_chars, after_chars=before_chars)
+        if plan.edits:
+            committed = commit_beacon_edit_plan(plan)
+            result.update(committed)
+            if committed["success"]:
+                delta = sum(len(e.replacement.decode("utf-8")) -
+                            len(snapshot.raw_bytes[e.start_byte:e.end_byte].decode("utf-8")) for e in plan.edits)
+                result.update(after_chars=before_chars + delta, delta_chars=delta)
+    except Exception as error:  # noqa: BLE001
+        result.update(success=False, error=f"failed_to_normalize_eof: {error!r}", error_kind="disk_read_failed")
+    return result
 
 
 # @beacon[
@@ -219,7 +228,7 @@ def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
 #   role=_disambiguate_duplicate_beacon_ids_in_file,
 #   slice_labels=carto-rev-markdown-full,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=F12+3 phase-7.5 idempotency guard. After beacon reapplication, scans the FINAL on-disk Markdown for intra-file duplicate beacon ids and rewrites all-but-the-first duplicate's id= line with a --dupN disambiguation postfix. Prevents the non-idempotent F12+1 churn (endless CREATE+DELETE+reorder) that a duplicate id causes, mirroring the F12+1-side detector but repairing the regenerated file in place. Markdown-only; post-write; surgical single-line id rewrites. Returns {changed, duplicates:[{beacon_id,count,renamed:[...]}], renamed_count}.
+#   comment=F12+3 phase-7.5 duplicate-id policy keeps the first and renames later ids with collision-free --dupN; one snapshot supplies parse ranges and hash and only owned id bytes use the shared proof/atomic publisher. Existing result keys remain with local failure evidence added.,
 # ]
 def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]:
     """Rewrite intra-file duplicate beacon ids so the file is F12+1-idempotent.
@@ -259,6 +268,8 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
       ``error`` field rather than raising, so it can never break F12+3.
     * Idempotent: a file with no duplicates is left untouched
       (``changed=False``, empty ``duplicates``).
+    * One snapshot supplies parsing and fingerprint; publication uses the
+      shared owned-byte proof and final hash, preserving all non-id bytes.
 
     Returns a dict::
 
@@ -301,16 +312,13 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
         return result
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            raw = f.read()
+        snapshot = read_source_snapshot(file_path)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e!r}"
         return result
 
-    # Line array WITHOUT terminators (splitlines), matching the coordinate
-    # system parse_markdown_beacon_blocks emits: comment_line is 1-based and
-    # indexes the line containing '@beacon['.
-    lines = raw.splitlines()
+    # Physical snapshot rows supply the parser and all original-byte offsets.
+    lines = list(snapshot.physical_lines)
 
     try:
         beacons = parse_blocks(lines)
@@ -357,6 +365,8 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
     # (terminated by the structural ']' close line).
     rewrites: dict[int, str] = {}  # 0-based line index -> new full line text
     changed = False
+    records = cartographer._beacon_edit_records(snapshot, "markdown")
+    edits, witnesses, intents = [], [], []
 
     def _find_id_line_index(comment_line_1based: int, old_id: str) -> int | None:
         """Return the 0-based index of the 'id=<old_id>' line within this block."""
@@ -403,6 +413,13 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
                 continue
             new_line = f"{m.group('prefix')}{new_id}{m.group('suffix')}"
             rewrites[idx] = new_line
+            record = next((r for r in records if r["marker"] == "open" and r["line"] == cl), None)
+            owner = record["opener_range"][0] if record else "unowned"
+            column = len(m.group("prefix"))
+            edits.append(BeaconEdit(snapshot.byte_offset(idx + 1, column),
+                snapshot.byte_offset(idx + 1, column + len(m.group("val"))), new_id.encode("utf-8"), owner))
+            witnesses.append(owner)
+            intents.append({"owner": owner, "operation": "present", "fields": {"id": new_id}})
             renamed.append({"to": new_id, "comment_line": cl})
             changed = True
         if renamed:
@@ -412,16 +429,13 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
         result["duplicates"] = duplicates_report
         return result
 
-    # Apply the line rewrites and write the file back, preserving the original
-    # trailing-newline convention (splitlines() drops it; re-add one).
-    for idx, new_line in rewrites.items():
-        lines[idx] = new_line
-    new_text = "\n".join(lines)
-    if raw.endswith("\n"):
-        new_text += "\n"
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_text)
+        committed = commit_beacon_edit_plan(BeaconEditPlan(
+            snapshot, "markdown", tuple(edits), tuple(witnesses), tuple(intents),
+        ), scanner=cartographer._beacon_edit_records)
+        result.update(committed)
+        if not committed["success"]:
+            return result
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e!r}"
         return result

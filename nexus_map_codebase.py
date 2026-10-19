@@ -1607,7 +1607,7 @@ class SourceChangedSincePlanError(Exception):
 #   role=_write_markdown_lines_sanitized,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Compatibility serializer for explicit whole-Markdown generation: sanitizer and exactly-one-final-LF semantics retained; all IO delegates to beacon_edits with a final raw hash. Ordinary plan edits bypass this serializer; remaining legacy callers are migrated separately.,
+#   comment=Compatibility serializer reserved for explicit whole-Markdown generation: sanitizer and exactly-one-final-LF semantics retained; all IO delegates to beacon_edits with a final raw hash. No ordinary beacon writer calls it.,
 # ]
 def _write_markdown_lines_sanitized(
     file_path: str,
@@ -1617,9 +1617,9 @@ def _write_markdown_lines_sanitized(
 ) -> None:
     """Compatibility whole-document Markdown serializer, with delegated IO.
 
-    Explicit generation keeps sanitizer/exactly-one-final-LF behavior. Planned
-    metadata edits use byte splices instead. Legacy no-plan callers retain
-    their serialization until their U02 migration, not another IO authority.
+    Explicit generation keeps sanitizer/exactly-one-final-LF behavior. All
+    ordinary plan and no-plan metadata writers bypass this compatibility
+    adapter and use owned byte edits; no private publication IO lives here.
     """
     safe_lines = _sanitize_markdown_lines(lines)
     body = "\n".join(safe_lines).rstrip("\n") + "\n"
@@ -3710,7 +3710,7 @@ def _canonicalize_slice_labels_union(labels: list[str]) -> str:
 #   role=ƒ normalize_duplicate_ast_beacons_in_file(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=F12 hygiene: merge duplicate AST beacon blocks targeting the same AST header (Python/JS/TS/Vue).,
+#   comment=F12 hygiene dispatch: existing duplicate-AST merge policy with snapshot-local owned edits and one shared atomic publisher; a failed file write is returned without stopping refresh.,
 # ]
 def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
     """Normalize duplicate AST beacons that target the same AST header.
@@ -3718,7 +3718,10 @@ def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
     Motivation:
       Agents may add @beacon blocks via edit_file and accidentally create
       multiple AST beacons for the same function/class header. This hygiene
-      pass merges duplicates so Cartographer/F12 refresh remains stable.
+    pass merges duplicates so Cartographer/F12 refresh remains stable.
+
+    Variants retain their merge decisions and delegate owned byte publication
+    from one snapshot; a proof/hash/IO failure is confined to this file write.
 
     Policy:
       - Only AST beacons are considered (span beacons are ignored).
@@ -3751,13 +3754,16 @@ def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_markdown(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Markdown implementation for normalize_duplicate_ast_beacons_in_file: groups by next-heading anchor and merges duplicate '<!-- @beacon[...] -->' blocks targeting the same heading.,
+#   comment=Markdown duplicate-AST hygiene keeps next-heading grouping and merge policy; observes one snapshot and publishes survivor/deletion byte edits through the shared proof and commit.,
 # ]
 def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
     """Markdown variant of normalize_duplicate_ast_beacons_in_file.
 
     Mirrors the Python/JS-TS implementations but operates on HTML-comment
     beacon blocks anchored to the next Markdown heading line.
+
+    One raw snapshot supplies geometry and hash. Final survivor rewrites and
+    duplicate deletions use the shared byte commit, not a whole-file rewrite.
 
     Anchor policy:
       - The anchor for each beacon block is the line number of the next
@@ -3782,9 +3788,8 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
     or overlap and are not subject to the same accidental-duplication
     pattern as AST beacons).
     """
-    with open(file_path, "r", encoding="utf-8") as f:
-        raw_text = f.read()
-    lines = raw_text.splitlines(keepends=True)
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
     n = len(lines)
 
     parsed = parse_markdown_beacon_blocks([line.rstrip("\n\r") for line in lines])
@@ -3883,6 +3888,7 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
 
     deletions: list[tuple[int, int]] = []
     replacements: dict[int, list[str]] = {}
+    replacement_fields: dict[int, dict] = {}
 
     for _anchor, group in by_anchor.items():
         if len(group) <= 1:
@@ -3930,6 +3936,9 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
         new_block_text_lines.append(f"{indent_str}-->\n")
 
         replacements[int(position_block["start_i"])] = new_block_text_lines
+        replacement_fields[int(position_block["start_i"])] = {
+            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
+        }
         deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
         for other in group_sorted[1:]:
             deletions.append((int(other["start_i"]), int(other["end_i"])))
@@ -3941,25 +3950,19 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
     if not changed:
         return {"success": True, "changed": False, "file_path": file_path, "kind": "markdown"}
 
-    deletions_sorted = sorted(deletions, key=lambda t: t[0], reverse=True)
-
-    for start_i, end_i in deletions_sorted:
-        if start_i in replacements:
-            lines[start_i : end_i + 1] = replacements[start_i]
-        else:
-            del lines[start_i : end_i + 1]
-
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
-    return {
-        "success": True,
-        "changed": True,
+    result = {
+        "success": False,
+        "changed": False,
         "file_path": file_path,
         "kind": "markdown",
         "merged_groups": merged_groups,
         "removed_blocks": removed_blocks,
     }
+    _commit_beacon_row_changes(snapshot, "markdown", [
+        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
+        for a, b in deletions
+    ], result, fields_by_start=replacement_fields)
+    return result
 
 
 # @beacon[
@@ -3967,11 +3970,12 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_python(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=Python implementation for normalize_duplicate_ast_beacons_in_file (anchor skips blank/#comments/@decorators).,
+#   comment=Python duplicate-AST hygiene keeps its anchor and merge decisions; one snapshot feeds owned survivor/deletion edits and the shared proof and binary publisher.,
 # ]
 def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
-    with open(file_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+    """Keep Python merge policy; commit selected regions from one snapshot."""
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
 
     n = len(lines)
 
@@ -4078,6 +4082,7 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
     # We'll apply edits from bottom→top to preserve indices.
     deletions: list[tuple[int, int]] = []
     replacements: dict[int, list[str]] = {}  # start_i -> new block lines
+    replacement_fields: dict[int, dict] = {}
 
     for anchor, group in by_anchor.items():
         if len(group) <= 1:
@@ -4122,6 +4127,9 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
 
         # Replace the first-position block with merged block; delete the rest.
         replacements[int(position_block["start_i"])] = new_block
+        replacement_fields[int(position_block["start_i"])] = {
+            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
+        }
         deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
         for other in group_sorted[1:]:
             deletions.append((int(other["start_i"]), int(other["end_i"])))
@@ -4133,28 +4141,19 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
     if not changed:
         return {"success": True, "changed": False, "file_path": file_path, "kind": "python"}
 
-    # Apply deletions/replacements bottom-up.
-    deletions_sorted = sorted(deletions, key=lambda t: t[0], reverse=True)
-
-    for start_i, end_i in deletions_sorted:
-        if start_i in replacements:
-            # Replace this range with new block
-            lines[start_i : end_i + 1] = replacements[start_i]
-        else:
-            # Delete
-            del lines[start_i : end_i + 1]
-
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
-    return {
-        "success": True,
-        "changed": True,
+    result = {
+        "success": False,
+        "changed": False,
         "file_path": file_path,
         "kind": "python",
         "merged_groups": merged_groups,
         "removed_blocks": removed_blocks,
     }
+    _commit_beacon_row_changes(snapshot, "python", [
+        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
+        for a, b in deletions
+    ], result, fields_by_start=replacement_fields)
+    return result
 
 
 # @beacon[
@@ -4162,11 +4161,12 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
 #   role=ƒ _normalize_duplicate_ast_beacons_js_ts(file_path: str),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
-#   comment=JS/TS/Vue implementation for normalize_duplicate_ast_beacons_in_file (anchor skips blank/comments/@decorators).,
+#   comment=JS/TS/Vue duplicate-AST hygiene keeps its anchor and merge decisions; one snapshot feeds section-aware owned edits and the shared proof and binary publisher.,
 # ]
 def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
-    with open(file_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+    """Keep JS/TS/Vue merge policy; publish owned regions from one snapshot."""
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
 
     n = len(lines)
 
@@ -4299,6 +4299,7 @@ def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
     removed_blocks = 0
     deletions: list[tuple[int, int]] = []
     replacements: dict[int, list[str]] = {}
+    replacement_fields: dict[int, dict] = {}
 
     for anchor, group in by_anchor.items():
         if len(group) <= 1:
@@ -4341,6 +4342,9 @@ def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
         new_block.append(f"{indent_str}// ]\n")
 
         replacements[int(position_block["start_i"])] = new_block
+        replacement_fields[int(position_block["start_i"])] = {
+            "id": canonical_id, "slice_labels": merged_slice or None, "comment": merged_comment or None,
+        }
         deletions.append((int(position_block["start_i"]), int(position_block["end_i"])))
         for other in group_sorted[1:]:
             deletions.append((int(other["start_i"]), int(other["end_i"])))
@@ -4352,24 +4356,20 @@ def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
     if not changed:
         return {"success": True, "changed": False, "file_path": file_path, "kind": "js_ts"}
 
-    deletions_sorted = sorted(deletions, key=lambda t: t[0], reverse=True)
-    for start_i, end_i in deletions_sorted:
-        if start_i in replacements:
-            lines[start_i : end_i + 1] = replacements[start_i]
-        else:
-            del lines[start_i : end_i + 1]
-
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
-    return {
-        "success": True,
-        "changed": True,
+    result = {
+        "success": False,
+        "changed": False,
         "file_path": file_path,
         "kind": "js_ts",
         "merged_groups": merged_groups,
         "removed_blocks": removed_blocks,
     }
+    language = "vue" if os.path.splitext(file_path)[1].lower() == ".vue" else "js_ts"
+    _commit_beacon_row_changes(snapshot, language, [
+        (a, b + 1, [row.rstrip("\r\n") for row in replacements.get(a, [])])
+        for a, b in deletions
+    ], result, fields_by_start=replacement_fields)
+    return result
 
 
 # @beacon[
@@ -8776,13 +8776,17 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 #   role=ƒ normalize_beacon_comment_field_aliases_in_file(file_path: str),
 #   slice_labels=ra-reconcile,carto-js-ts-beacons,carto-fwd-source,
 #   kind=ast,
-#   comment=Canonicalize legacy beacon metadata alias comments= to comment= during F12 flows.,
+#   comment=Keeps the legacy comments= alias selection policy but changes only owned field bytes from one snapshot; delegates proof and final hash/atomic publication and returns file-local failure evidence.,
 # ]
 def normalize_beacon_comment_field_aliases_in_file(file_path: str) -> Dict[str, Any]:
     """Normalize legacy beacon key alias `comments=` -> `comment=` inside real beacon metadata blocks only.
 
     This hygiene pass is used by F12 refresh/update flows so users can type
     either field name and the source is silently canonicalized.
+
+    The existing selector is unchanged. Same-line field-key edits use one
+    snapshot's byte coordinates and the shared proof/publisher, so mistaken
+    ranges cannot authorize writes to unrelated source or normalize endings.
 
     SAFETY PRINCIPLE
     ----------------
@@ -8795,13 +8799,12 @@ def normalize_beacon_comment_field_aliases_in_file(file_path: str) -> Dict[str, 
     ``@beacon[...]`` metadata block for the file's language/comment style.
     """
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            original = f.read()
+        snapshot = read_source_snapshot(file_path)
     except Exception as e:  # noqa: BLE001
         return {"success": False, "changed": False, "file_path": file_path, "error": str(e)}
 
     ext = os.path.splitext(file_path)[1].lower()
-    lines = original.splitlines(keepends=True)
+    lines = list(snapshot.physical_lines)
     if not lines:
         return {"success": True, "changed": False, "file_path": file_path}
 
@@ -9000,14 +9003,36 @@ def normalize_beacon_comment_field_aliases_in_file(file_path: str) -> Dict[str, 
     if not changed:
         return {"success": True, "changed": False, "file_path": file_path}
 
-    normalized = "".join(lines)
+    language = ("vue" if ext == ".vue" else "js_ts" if ext in js_like_exts else
+                "markdown" if ext in html_comment_exts else "sql" if ext == ".sql" else
+                "python" if ext == ".py" else "yaml" if ext in {".yaml", ".yml"} else "shell")
+    result = {"success": False, "changed": False, "file_path": file_path}
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(normalized)
+        records = _beacon_edit_records(snapshot, language)
+        edits, witnesses, intents = [], [], {}
+        for idx, (old, new) in enumerate(zip(snapshot.physical_lines, lines)):
+            if old == new:
+                continue
+            # The unchanged alias renderer removes exactly the 's' in the
+            # key. Keep comment sugar, value and line ending outside the edit.
+            column = next(i for i, (a, b) in enumerate(zip(old, new)) if a != b)
+            start = snapshot.byte_offset(idx + 1, column)
+            record = next((r for r in records if any(a <= start < b for a, b in r["field_ranges"])), None)
+            owner = record["opener_range"][0] if record else "unowned"
+            edits.append(BeaconEdit(start, start + 1, b"", owner))
+            witnesses.append(owner)
+            expected_comment = next((value["value"] for value in reversed(record["occurrences"])
+                if value["key"] == "comment" or (value["key"] == "comments" and
+                    lines[value["line"] - 1] != snapshot.physical_lines[value["line"] - 1])), None) if record else None
+            intents[owner] = {"owner": owner, "operation": "present", "fields": {
+                "comment": expected_comment,
+            }}
+        result.update(commit_beacon_edit_plan(BeaconEditPlan(
+            snapshot, language, tuple(edits), tuple(witnesses), tuple(intents.values()),
+        ), scanner=_beacon_edit_records))
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "changed": False, "file_path": file_path, "error": str(e)}
-
-    return {"success": True, "changed": True, "file_path": file_path}
+        result.update(error=str(e), error_kind="disk_write_failed")
+    return result
 
 
 # @beacon[
@@ -9144,7 +9169,7 @@ def _parse_snapshot_beacons_for_language(
 def _commit_beacon_row_changes(
     snapshot: SourceSnapshot, language: str,
     changes: list[tuple[int, int, list[str]]], result: dict,
-    *, fields: dict | None = None,
+    *, fields: dict | None = None, fields_by_start: dict[int, dict] | None = None,
 ) -> bool:
     """Commit selected half-open physical-row intervals, not a rebuilt file.
 
@@ -9153,6 +9178,8 @@ def _commit_beacon_row_changes(
     an old range crossing code is left for the ONE proof to refuse locally.
     ``fields`` describes the caller's single replacement/insertion, while
     deletions independently witness both open and close metadata records.
+    Hygiene's multiple survivors supply their unchanged merge decisions in
+    ``fields_by_start``; this adapter adds no merge or selection policy.
     """
     records = _beacon_edit_records(snapshot, language)
     edits, witnesses, intents, slots = [], [], [], []
@@ -9171,7 +9198,7 @@ def _commit_beacon_row_changes(
         intent = {"owner": owner, "operation": "present" if rows else "absent",
                   "marker": record["marker"] if record and start != stop else "open"}
         if rows:
-            intent.update(complete=True, fields=fields or {})
+            intent.update(complete=True, fields=(fields_by_start or {}).get(start, fields or {}))
         intents.append(intent)
     committed = commit_beacon_edit_plan(BeaconEditPlan(
         snapshot, language, tuple(edits), tuple(witnesses), tuple(intents),

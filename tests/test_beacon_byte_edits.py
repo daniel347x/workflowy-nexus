@@ -70,6 +70,196 @@ def test_executor_outside_bytes_are_identical(tmp_path, language, operation, reg
     assert stat.S_IMODE(path.stat().st_mode) == 0o744
 
 
+def hygiene_fixture(language, ending="\n"):
+    opening = ending.join(block(language, "first", kind="ast")) + ending
+    duplicate = ending.join(block(language, "other@000001", kind="ast")).replace("slice_labels=old,", "slice_labels=second,") + ending
+    target = "# Target" if language == "markdown" else "def target():\n    return 1" if language == "python" else "function target() { return 1; }"
+    safe = ending.join(block(language, "safe", kind="ast")) + ending
+    safe_code = "# Safe" if language == "markdown" else "def safe():\n    return 2" if language == "python" else "function safe() { return 2; }"
+    return (opening + duplicate + target.replace("\n", ending) + ending + safe + safe_code.replace("\n", ending)).encode()
+
+
+@pytest.mark.parametrize("language,suffix", [("python", ".py"), ("js_ts", ".ts"), ("vue", ".vue"), ("markdown", ".md")])
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+def test_hygiene_byte_table_preserves_source_outside_merged_blocks(tmp_path, language, suffix, regime):
+    """b8dbedd: hygiene truncates/rejoins normalized text without a final hash."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'TEXT = "{controls}"' + ("\r\n" if regime == "mixed" else ending)).encode()
+    raw = prefix + hygiene_fixture(language, ending)
+    if regime != "no-eof":
+        raw += ending.encode()
+    if regime == "trailing":
+        raw += (ending * 3).encode()
+    if language == "vue":
+        raw = b"<script>\n" + raw + b"\n</script>"
+    if regime == "bom":
+        raw = b"\xef\xbb\xbf" + raw
+    path = tmp_path / ("hygiene" + suffix)
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = nmc.normalize_duplicate_ast_beacons_in_file(str(path))
+    assert result.get("success") and result.get("changed"), result
+    assert result["merged_groups"] == result["removed_blocks"] == 1
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    records = nmc._beacon_edit_records(read_source_snapshot(path), language)
+    assert [r["fields"]["id"] for r in records] == ["other@000001", "safe"]
+    assert records[0]["fields"]["slice_labels"] == "old,second"
+    written, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    assert nmc.normalize_duplicate_ast_beacons_in_file(str(path))["changed"] is False
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (written, mtime)
+
+
+@pytest.mark.parametrize("language,suffix", [("python", ".py"), ("js_ts", ".js"), ("vue", ".vue"), ("markdown", ".md"), ("sql", ".sql"), ("shell", ".sh"), ("yaml", ".yaml")])
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+def test_alias_byte_table_changes_only_owned_field_key(tmp_path, language, suffix, regime):
+    """b8dbedd: alias writes back the entire universally-newline-decoded file."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'TEXT = "comments={controls}"' + ("\r\n" if regime == "mixed" else ending)).encode()
+    rows = block(language, kind="ast")
+    row_prefix = {"js_ts": "// ", "vue": "// ", "sql": "-- ", "markdown": "  "}.get(language, "# ")
+    rows.insert(-2 if language == "markdown" else -1, row_prefix + "comments = kept comment,")
+    metadata = (ending.join(rows) + ending).encode()
+    tail = ("# Target" if language == "markdown" else "target()").encode()
+    if regime != "no-eof":
+        tail += ending.encode()
+    if regime == "trailing":
+        tail += (ending * 3).encode()
+    raw = prefix + metadata + tail
+    if language == "vue":
+        raw = b"<script>\n" + raw + b"\n</script>"
+    if regime == "bom":
+        raw = b"\xef\xbb\xbf" + raw
+    path = tmp_path / ("alias" + suffix)
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert result.get("success") and result.get("changed"), result
+    assert path.read_bytes() == raw.replace(b"comments = kept comment,", b"comment = kept comment,")
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    mtime = path.stat().st_mtime_ns
+    assert nmc.normalize_beacon_comment_field_aliases_in_file(str(path))["changed"] is False
+    assert path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+def test_mgp_eof_byte_table_changes_only_generation_tail(tmp_path, regime):
+    """b8dbedd: the EOF helper normalizes internal endings/Unicode separators."""
+    from workflowy_mcp import markdown_generate_pipeline as mgp
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = ("# H" + ("\r\n" if regime == "mixed" else ending) + f'TEXT = "{controls}"' + ending + "last  ").encode()
+    if regime == "bom":
+        prefix = b"\xef\xbb\xbf" + prefix
+    raw = prefix if regime == "no-eof" else prefix + (ending + " \t" + ending * (4 if regime == "trailing" else 2)).encode()
+    path = tmp_path / "eof.md"
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = mgp._normalize_markdown_file_eof(str(path))
+    assert result.get("changed"), result
+    assert path.read_bytes() == prefix + ending.encode()
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert result["before_chars"] == len(raw.decode())
+    assert result["after_chars"] == len(path.read_bytes().decode())
+    assert result["delta_chars"] == result["after_chars"] - result["before_chars"]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    mtime = path.stat().st_mtime_ns
+    assert not mgp._normalize_markdown_file_eof(str(path))["changed"]
+    assert path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
+def test_mgp_id_byte_table_changes_only_duplicate_id_value(tmp_path, regime):
+    """b8dbedd: id rewriter splits/rejoins the entire file and loses byte form."""
+    from workflowy_mcp import markdown_generate_pipeline as mgp
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'literal "{controls}"' + ("\r\n" if regime == "mixed" else ending)).encode()
+    opening = (ending.join(block("markdown", kind="ast")) + ending).encode()
+    between = ("# First" + ending + "body" + ending).encode()
+    suffix = ("# Second" + ("" if regime == "no-eof" else ending)).encode()
+    if regime == "trailing":
+        suffix += (ending * 3).encode()
+    if regime == "bom":
+        prefix = b"\xef\xbb\xbf" + prefix
+    raw = prefix + opening + between + opening + suffix
+    path = tmp_path / "ids.md"
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = mgp._disambiguate_duplicate_beacon_ids_in_file(str(path))
+    assert result.get("changed") and result["renamed_count"] == 1, result
+    assert path.read_bytes() == prefix + opening + between + opening.replace(b"id=target,", b"id=target--dup2,") + suffix
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    mtime = path.stat().st_mtime_ns
+    assert not mgp._disambiguate_duplicate_beacon_ids_in_file(str(path))["changed"]
+    assert path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize("case", ["hygiene-python", "hygiene-js_ts", "hygiene-markdown", "alias", "eof", "id"])
+@pytest.mark.parametrize("fault", ["proof", "external_save", "fsync"])
+def test_maintenance_failure_is_local_with_same_file_safe_neighbour(tmp_path, monkeypatch, case, fault):
+    """b8dbedd: raw writers have no ownership/final-hash/typed-IO envelope."""
+    from dataclasses import replace
+    import beacon_edits
+    from workflowy_mcp import markdown_generate_pipeline as mgp
+    if case.startswith("hygiene-"):
+        language = case.split("-", 1)[1]
+        suffix = {"python": ".py", "js_ts": ".js", "markdown": ".md"}[language]
+        raw = hygiene_fixture(language) + b"\n\n"
+        module, run = nmc, nmc.normalize_duplicate_ast_beacons_in_file
+    else:
+        language, suffix = "markdown", ".md"
+        opening = ("\n".join(block(language, kind="ast")) + "\n").encode()
+        safe = ("\n".join(block(language, "safe", kind="ast")) + "\n# Safe\nbody\n\n").encode()
+        if case == "alias":
+            raw = opening.replace(b"  kind=ast,", b"  kind=ast,\n  comments=retained,") + b"# First\n" + safe
+            module, run = nmc, nmc.normalize_beacon_comment_field_aliases_in_file
+        elif case == "eof":
+            raw = opening + b"# First\n" + safe
+            module, run = mgp, mgp._normalize_markdown_file_eof
+        else:
+            raw = opening + b"# First\n" + opening + b"# Second\n" + safe
+            module, run = mgp, mgp._disambiguate_duplicate_beacon_ids_in_file
+    path = tmp_path / ("maintenance" + suffix)
+    path.write_bytes(raw)
+    before = raw, path.stat().st_mtime_ns
+    external = raw + b"external save\r\n\r\n"
+    state = {}
+    with monkeypatch.context() as patch:
+        if fault == "external_save":
+            original = module.read_source_snapshot
+            def observe_then_save(*args, **kwargs):
+                snapshot = original(*args, **kwargs)
+                path.write_bytes(external)
+                state["mtime"] = path.stat().st_mtime_ns
+                return snapshot
+            patch.setattr(module, "read_source_snapshot", observe_then_save)
+        elif fault == "proof":
+            original = module.commit_beacon_edit_plan
+            def crossing(plan, **kwargs):
+                return original(replace(plan, edits=(replace(plan.edits[0], end_byte=len(raw) + 1), *plan.edits[1:])), **kwargs)
+            patch.setattr(module, "commit_beacon_edit_plan", crossing)
+        else:
+            def fail(*_args, **_kwargs):
+                raise PermissionError("injected fsync failure")
+            patch.setattr(beacon_edits.os, "fsync", fail)
+        result = run(str(path))
+    expected_kind = {"proof": "plan_mismatch", "external_save": "source_changed_since_plan", "fsync": "disk_write_failed"}[fault]
+    assert result.get("error_kind") == expected_kind, result
+    assert result.get("success") is False and result["changed"] is False
+    assert result["evidence"]["expected"] != result["evidence"]["actual"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == ((external, state["mtime"]) if fault == "external_save" else before)
+    assert not list(tmp_path.glob(".beacon_atomic_*"))
+    good_before = path.read_bytes()
+    good = legacy(path, language, bid="safe")
+    assert good.get("success"), good
+    assert_outside_edits_identical(good_before, path.read_bytes(), good)
+
+
 def test_first_row_delete_keeps_bom_and_literal_bytes(tmp_path):
     path = tmp_path / "first.py"
     opening = ("\n".join(block("python", kind="ast")) + "\n").encode()

@@ -141,6 +141,35 @@ def source_line_edit(
     return BeaconEdit(a, b, text.encode("utf-8"), owner)
 
 
+# @beacon[
+#   id=beacon-edits@markdown_eof_edit_plan,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Explicit generation-only EOF adapter: plans just the terminal blank-line/newline bytes from physical snapshot rows using local endings; preserves BOM and all internal source and delegates splicing proof and IO.,
+# ]
+def markdown_eof_edit_plan(snapshot: SourceSnapshot) -> BeaconEditPlan:
+    """Plan the phase-7.5 EOF intent without reserializing internal Markdown.
+
+    Keep the last nonblank row, including its trailing spaces, and exactly
+    one local newline; an all-blank document becomes empty apart from its BOM.
+    This explicit generation intent is not an ordinary beacon mutation.
+    """
+    last = len(snapshot.physical_lines) - 1
+    while last >= 0 and not snapshot.physical_lines[last].strip():
+        last -= 1
+    if last < 0:
+        start, replacement = snapshot.byte_offsets[0], b""
+    else:
+        start = snapshot.byte_offset(last + 1, len(snapshot.physical_lines[last]))
+        endings = (*snapshot.line_endings[last:last + 1],
+                   *snapshot.line_endings[max(0, last - 1):last], *snapshot.line_endings)
+        replacement = next((value for value in endings if value), "\n").encode("utf-8")
+    edits = () if snapshot.raw_bytes[start:] == replacement else (
+        BeaconEdit(start, len(snapshot.raw_bytes), replacement, "document"),
+    )
+    return BeaconEditPlan(snapshot, "markdown", edits, permitted_structural_effects=("whole_document",))
+
+
 def _scan_edit_snapshot(snapshot: SourceSnapshot, language: str) -> list[dict]:
     return scan_beacon_structure(snapshot, language, evidence=source_lexical_evidence(snapshot, language))
 

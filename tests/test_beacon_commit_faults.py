@@ -4,7 +4,9 @@ Before-fix distinctions: the old writer hashes before temp IO, uses text
 translation, and has no shared ownership proof; the executor reopens to parse.
 All mutation fixtures are disposable tmp_path files; no daemon or live repo IO.
 """
+import ast
 import builtins
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path
@@ -231,3 +233,100 @@ def test_process_death_leaves_old_or_whole_new_source(tmp_path, point):
     assert completed.returncode == 77, completed.stderr.decode()
     expected = plan.snapshot.raw_bytes if point == "fsync" else plan.snapshot.raw_bytes.replace(b"old", b"new")
     assert path.read_bytes() == expected
+
+
+# Inventory 1: U02-owned paths and the explicitly dispositioned exceptions.
+# Counts include temp creation and publication, not just open-w. The CLI and
+# unwired server helper are not daemon beacon publication paths. Phase 6 is
+# deliberately outstanding for U08/U09/J, not silently treated as migrated.
+OWNED_PATH_WRITE_INVENTORY = {
+    ("beacon_edits.py", "commit_beacon_edit_plan"): (3, "the sole binary publisher"),
+    ("src/workflowy_mcp/markdown_generate_pipeline.py", "run_markdown_generate_pipeline"): (1, "protected phase-6 publication; outstanding U08/U09/J"),
+    ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_job_payload"): (1, "job JSON, not source"),
+    ("src/workflowy_mcp/markdown_generate_pipeline.py", "_append_log"): (1, "job log, not source"),
+    ("nexus_map_codebase.py", "<module>"): (1, "__main__ CLI JSON output, not daemon source publication"),
+    ("markdown_roundtrip.py", "main"): (1, "standalone Markdown generation CLI; unchanged, dispositioned"),
+    ("src/workflowy_mcp/server.py", "_maybe_create_ast_beacon_from_tags"): (1, "unwired helper retained, not an owned reachable writer"),
+}
+
+# Inventory 2: exact, unchanged OUT-OF-SCOPE server writers. Decision 435XPX,
+# Ledger BR-07: keep these separate from the owned-path allowlist. In particular
+# the two materializers really write source; they are not log-file exceptions.
+OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
+    ("src/workflowy_mcp/server.py", "<module>"): (1, "startup log append"),
+    ("src/workflowy_mcp/server.py", "_set_cache_refresh_skip"): (1, "cache deadline file"),
+    ("src/workflowy_mcp/server.py", "log_event"): (1, "server log append"),
+    ("src/workflowy_mcp/server.py", "_ensure_broker_running"): (1, "broker log append"),
+    ("src/workflowy_mcp/server.py", "_append_carto_job_log"): (1, "job log append"),
+    ("src/workflowy_mcp/server.py", "validate_secret_code"): (1, "secret file, not source"),
+    ("src/workflowy_mcp/server.py", "_node_read_impl"): (1, "note-export artifact publication"),
+    ("src/workflowy_mcp/server.py", "_handle_materialize_markdown_file.prepare"): (1, "Markdown materialization source writer outside U02 §14; BR-07"),
+    ("src/workflowy_mcp/server.py", "_handle_bulk_materialize_markdown.prepare"): (1, "bulk Markdown materialization source writer outside U02 §14; BR-07"),
+}
+
+
+def _is_source_write_call(node):
+    if not isinstance(node, ast.Call):
+        return False
+    call = ast.unparse(node.func)
+    if call in {"tempfile.mkstemp", "os.replace", "os.rename", "shutil.move"}:
+        return True
+    if isinstance(node.func, ast.Attribute) and node.func.attr in {"write_text", "write_bytes"}:
+        return True
+    if call in {"open", "builtins.open", "os.fdopen"} or isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+        mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
+        return isinstance(mode, ast.Constant) and isinstance(mode.value, str) and any(c in mode.value for c in "wax+")
+    return False
+
+
+def _source_write_inventory(sources):
+    writes = Counter()
+    def visit(node, file, owner="<module>"):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            owner = node.name if owner == "<module>" else owner + "." + node.name
+        if _is_source_write_call(node):
+            writes[file, owner] += 1
+        for child in ast.iter_child_nodes(node):
+            visit(child, file, owner)
+    for file, text in sources.items():
+        visit(ast.parse(text), file)
+    return writes
+
+
+def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
+    """42131b6: hygiene/alias/EOF/id still contain unclassified raw writes."""
+    root = Path(__file__).resolve().parents[1]
+    files = ("nexus_map_codebase.py", "beacon_edits.py", "markdown_roundtrip.py",
+             "src/workflowy_mcp/markdown_generate_pipeline.py", "src/workflowy_mcp/server.py")
+    sources = {file: (root / file).read_text(encoding="utf-8") for file in files}
+    assert not OWNED_PATH_WRITE_INVENTORY.keys() & OUT_OF_SCOPE_SERVER_WRITE_INVENTORY.keys()
+    expected = {key: count for key, (count, reason) in {
+        **OWNED_PATH_WRITE_INVENTORY, **OUT_OF_SCOPE_SERVER_WRITE_INVENTORY,
+    }.items() if reason}
+    assert _source_write_inventory(sources) == expected
+
+    owned = {"_execute_beacon_write_plan", "_commit_beacon_row_changes",
+             "normalize_duplicate_ast_beacons_in_file", "_normalize_duplicate_ast_beacons_markdown",
+             "_normalize_duplicate_ast_beacons_python", "_normalize_duplicate_ast_beacons_js_ts",
+             "normalize_beacon_comment_field_aliases_in_file", "repair_markdown_c0_controls_on_disk",
+             "_normalize_markdown_file_eof", "_disambiguate_duplicate_beacon_ids_in_file",
+             *("update_beacon_from_node_" + lang for lang in ("python", "js_ts", "vue", "markdown", "sql", "shell", "yaml"))}
+    found = set()
+    for file in ("nexus_map_codebase.py", "src/workflowy_mcp/markdown_generate_pipeline.py"):
+        for function in ast.walk(ast.parse(sources[file])):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name in owned:
+                found.add(function.name)
+                calls = [n for n in ast.walk(function) if isinstance(n, ast.Call)]
+                assert not any(_is_source_write_call(n) for n in calls), (file, function.name)
+                assert not any(ast.unparse(n.func).split(".")[-1] == "_write_markdown_lines_sanitized" for n in calls), (file, function.name)
+    assert found == owned
+
+
+@pytest.mark.parametrize("call", ["open(p, 'w')", "open(p, mode='wb')", "open(p, 'a')", "open(p, 'x')",
+    "os.fdopen(fd, 'wb')", "tempfile.mkstemp()", "os.replace(a, b)", "os.rename(a, b)",
+    "shutil.move(a, b)", "Path(p).write_text(s)", "p.write_bytes(b'')"])
+def test_source_write_inventory_detects_a_planted_extra_writer(call):
+    """A new owner cannot hide behind an existing file-level exception."""
+    source = "def extra_writer():\n    " + call + "\n"
+    assert _source_write_inventory({"nexus_map_codebase.py": source}) == {("nexus_map_codebase.py", "extra_writer"): 1}
+    assert ("nexus_map_codebase.py", "extra_writer") not in OWNED_PATH_WRITE_INVENTORY
