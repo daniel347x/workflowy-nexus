@@ -179,16 +179,16 @@ Remaining limits are separate from that structural contract:
   without changing its wrapper or other fields. Broken or conflicting groups
   retain member/range evidence as local choices; independent groups proceed.
   Structured preparation-result propagation in the protected refresh remains
-   deferred to U09/J. Alias selection now consumes shared field occurrences:
-   only the `s` in an unambiguous, complete `comments` key is deleted; canonical
-   collisions and incomplete/uncertain records retain local candidates while
-   independent aliases proceed. Strings and fenced examples are not records.
-   The explicit whole-Markdown C0 pass returns `not_utf8`/`io_error` findings
-   instead of aborting the independent map; claim and cancellation still raise.
-   Both passes return committed events, ranges/hashes and file-local failures.
-   Undecodable Markdown reaches the mapper's parse-error sentinel, but the
-   untouched protected FILE-header refresh still requires a `LINE COUNT` that
-   this sentinel lacks; completing that refresh remains a U09/J seam decision.
+  deferred to U09/J. Alias selection now consumes shared field occurrences:
+  only the `s` in an unambiguous, complete `comments` key is deleted; canonical
+  collisions and incomplete/uncertain records retain local candidates while
+  independent aliases proceed. Strings and fenced examples are not records.
+  The explicit whole-Markdown C0 pass returns `not_utf8`/`io_error` findings
+  instead of aborting the independent map; claim and cancellation still raise.
+  Both passes return committed events, ranges/hashes and file-local failures.
+  Undecodable Markdown reaches the mapper's parse-error sentinel, but the
+  untouched protected FILE-header refresh still requires a `LINE COUNT` that
+  this sentinel lacks; completing that refresh is deferred to U09/J as BR-09.
   Generation EOF normalization edits the tail only;
   protected phase-6 whole-file publication is still deferred to U08/U09/J.
 - Plan-based Vue template/style tag deltas remain outside its script-only
