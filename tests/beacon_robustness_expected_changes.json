@@ -63013,6 +63013,125 @@
         }
       ],
       "clause": "U01 §6.2 Vue section geometry: parse_vue_outline's whole-file duplicate warning now aggregates once across the SFC sections, so the outline's top level grows 3 → 4 — a leading '🚨 Duplicate beacon ID (JS/TS): vo@dup' node with _position_hint 'top' before the unchanged '⦿ [template]', '⦿ [script setup lang=\"ts\"]' and '⦿ [style scoped]' section nodes."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:two_blocks_one_symbol",
+      "old_result": {"matches": {"12": [[7,6,11]]}, "targets": {"stacked": [12,false]}},
+      "new_result": {"matches": {"12": [[1,0,5],[7,6,11]]}, "targets": {"stacked": [12,false]}},
+      "clause": "U03 §6.1: whole other beacon extents are comments; both stack members share the mapper's physical anchor."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:writer_anchor_ambiguous",
+      "old_result": {"matches": {"12": [[7,6,11]]}, "targets": {"ambiguous": [12,false]}},
+      "new_result": {"matches": {"12": [[1,0,5],[7,6,11]]}, "targets": {"ambiguous": [12,false]}},
+      "clause": "U03 §6.1: one attachment index exposes both physical stack members, never only the lower block."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:span_without_close",
+      "old_result": {"matches": {"6": [[1,0,5]], "7": []}, "targets": {"X": [6,false], "Y": [7,false]}},
+      "new_result": {"matches": {"6": [], "7": []}, "targets": {"X": [6,false], "Y": [7,false]}},
+      "clause": "U03 §6.1: explicit span is not an AST attachment candidate, including open-only spans."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:orphan_close_typo",
+      "old_result": {"matches": {"6": [[1,0,5]], "10": []}, "targets": {"X": [6,false], "Y": [10,false]}},
+      "new_result": {"matches": {"6": [], "10": []}, "targets": {"X": [6,false], "Y": [10,false]}},
+      "clause": "U03 §6.1: a close typo does not turn the explicit span opener into AST."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:orphan_close_mention",
+      "old_result": {"matches": {"6": [[1,0,5]], "7": [], "8": []}, "targets": {"MARKER": [7,false], "X": [6,false], "Y": [8,false]}},
+      "new_result": {"matches": {"6": [], "7": [], "8": []}, "targets": {"MARKER": [7,false], "X": [6,false], "Y": [8,false]}},
+      "clause": "U03 §6.1: an explicit span stays a span; marker text inside code grants no gap permission."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:orphan_close_above",
+      "old_result": {"matches": {"3": [], "10": [[5,4,9]]}, "targets": {"X": [3,false], "Y": [10,false]}},
+      "new_result": {"matches": {"3": [], "10": []}, "targets": {"X": [3,false], "Y": [10,false]}},
+      "clause": "U03 §6.1: a preceding orphan close does not alter the opener's explicit span intent."
+    },
+    {
+      "test": "test_map_codebase_equals_base", "case": "fixture:block_end_js_block_comment",
+      "old_result": "0afa13681987a7e9d3975f444b38ed6c8d4a256c91eb35d30bb129dfaead67b2",
+      "new_result": "7fb0dc0e0ce49dc6d36abae87cd81c057764a0312f2b6077e5f85d77576eb688",
+      "clause": "U03 §6.1: real C-comment state permits an unstarred bracket row inside the comment; jsBlock now carries fx@js_block."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:writer_anchor_mismatch",
+      "old_result": {"matches": {"7": []}, "targets": {"gap": [7,false]}},
+      "new_result": {"matches": {"7": [[1,0,5]]}, "targets": {"gap": [7,false]}},
+      "clause": "U03 §6.1: ordinary comments are shared mapper/writer gap permission."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:clean_ts",
+      "old_result": {"matches": {"6": [[1,0,5]], "16": [[11,10,15]], "17": []}, "targets": {"ONE": [16,false], "TWO": [17,false], "total": [6,false]}},
+      "new_result": {"matches": {"6": [[1,0,5]], "16": [], "17": []}, "targets": {"ONE": [16,false], "TWO": [17,false], "total": [6,false]}},
+      "clause": "U03 §6.1: the existing clean span stays mapped as span and is not adoptable as ONE's AST block."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:vue_outline",
+      "old_result": {"matches": {"35": [[30,29,34]], "43": [[39,38,42]]}, "targets": {"vue:script0:a": [43,false], "vue:script0:load": [35,false]}},
+      "new_result": {"matches": {"35": [[30,29,34]], "43": []}, "targets": {"vue:script0:a": [43,false], "vue:script0:load": [35,false]}},
+      "clause": "U03 §6.1: the script span remains a span; section-local AST attachment does not adopt it for const a."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:diag_py",
+      "old_result": {"matches": {"9": [[4,3,8]], "20": [[15,14,19]], "25": [[22,21,24]], "26": [], "27": [], "35": [[32,31,34]]}, "targets": {"MENTION": [26,false], "X0": [9,false], "X1": [20,false], "X2": [25,false], "X3": [27,false], "X4": [35,false]}},
+      "new_result": {"matches": {"9": [[4,3,8]], "20": [[15,14,19]], "25": [], "26": [], "27": [], "35": []}, "targets": {"MENTION": [26,false], "X0": [9,false], "X1": [20,false], "X2": [25,false], "X3": [27,false], "X4": [35,false]}},
+      "clause": "U03 §6.1: an unknown-kind block and an explicit span are not AST candidates; independent valid attachments remain."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:diag_js",
+      "old_result": {"matches": {"9": [[4,3,8]], "22": [[17,16,21]], "29": [[26,25,28]], "30": [], "31": [], "39": [[36,35,38]]}, "targets": {"kept": [9,false], "keys": [22,false], "mention": [30,false], "x": [29,false], "y": [31,false], "z": [39,false]}},
+      "new_result": {"matches": {"9": [[4,3,8]], "22": [[17,16,21]], "29": [], "30": [], "31": [], "39": []}, "targets": {"kept": [9,false], "keys": [22,false], "mention": [30,false], "x": [29,false], "y": [31,false], "z": [39,false]}},
+      "clause": "U03 §6.1: JS writer view uses mapper-eligible kinds, not every parser record above a declaration."
+    },
+    {
+      "test": "test_anchor_helpers_default_calls_equal_base", "case": "fixture:decorated_py",
+      "old_result": {"matches": {"11": [[4,3,8]], "24": [[16,15,20]], "35": [[29,28,33]], "47": [[41,40,45]], "59": [], "72": []}, "targets": {"between": [47,false], "inside": [72,false], "multiline": [24,false], "paren": [35,false], "separated": [59,false], "stacked": [11,false]}},
+      "new_result": {"matches": {"11": [[4,3,8]], "24": [[16,15,20]], "35": [[29,28,33]], "47": [[41,40,45]], "59": [[52,51,56]], "72": []}, "targets": {"between": [47,false], "inside": [72,false], "multiline": [24,false], "paren": [35,false], "separated": [59,false], "stacked": [11,false]}},
+      "clause": "U03 §6.1: comments between owned decorators and def do not detach a leading block; inside-expression remains unanchored."
+    },
+    {
+      "test": "test_fixture_rows_exact", "case": "U03/writer_anchor_mismatch",
+      "old_result": [[1,"writer_anchor_mismatch"]], "new_result": [],
+      "clause": "U03 §6.1: shared ordinary-comment attachment removes the false check disagreement; the code remains tested by injected adapter mismatch."
+    },
+    {
+      "test": "test_fixture_rows_exact", "case": "U03/block_end_js_block_comment",
+      "old_result": [[1,"block_not_mapped"]], "new_result": [],
+      "clause": "U03 §6.1: real block-comment state maps fx@js_block to jsBlock, eliminating the false unmapped finding."
+    },
+    {
+      "test": "test_fixture_rows_exact", "case": "U03/two_blocks_one_symbol",
+      "old_result": [[13,"two_blocks_one_symbol"]], "new_result": [[13,"two_blocks_one_symbol"],[13,"writer_anchor_ambiguous"]],
+      "clause": "U03 §6.1: both AST stack members now reach the writer view, so its existing multi-block code is emitted."
+    },
+    {
+      "test": "test_fixture_rows_exact", "case": "U03/writer_anchor_ambiguous",
+      "old_result": [[13,"two_blocks_one_symbol"]], "new_result": [[13,"two_blocks_one_symbol"],[13,"writer_anchor_ambiguous"]],
+      "clause": "U03 §6.1: whole other metadata extents are comments; the upper stack member is no longer hidden."
+    },
+    {
+      "test": "test_row_details", "case": "U03/ordinary-comment-gap-details",
+      "old_result": "natural writer_anchor_mismatch detail on a valid ordinary-comment gap", "new_result": "no natural finding; identical public code/detail exercised by injected matcher disagreement",
+      "clause": "U03 §6.1/§10: retire the competing gap rule without removing or renaming the public check code."
+    },
+    {
+      "test": "test_retained_writer_codes_on_injected_adapter_disagreement", "case": "U03/stack-members-and-retained-mismatch",
+      "old_result": "writer matcher sees only fx@amb_b; injection doubles that tuple", "new_result": "writer matcher sees both members; injection selects and doubles fx@amb_b, plus an explicit mismatch injection",
+      "clause": "U03 §6.1/§10: preserve the fault-injection witness, not the superseded production disagreement."
+    },
+    {
+      "test": "test_summary_line_forms", "case": "U03/long-mismatch-message",
+      "old_result": "ordinary comment naturally triggers the long writer_anchor_mismatch summary", "new_result": "same formatting assertion uses an injected adapter mismatch; ordinary comments produce no finding",
+      "clause": "U03 §6.1/§10: public summary formatting stays exact while physical attachment is shared."
+    },
+    {
+      "test": "test_beacon_python_decorator_anchors.py parametrized SOURCES consumers", "case": "U03/comments-between-decorators-and-def",
+      "old_result": "mapper attaches coherence@cache-view but plan conflicts or creates and legacy AST-only adoption creates beside it",
+      "new_result": "the same live id is adopted/updated/deleted through the common attachment; comment and decorator/code bytes stay exact on plan commits",
+      "clause": "U03 §6.1: ordinary comments between owned decorators and the definition are shared gap permission."
     }
   ],
   "planned_stop_rule_delta": "beacon_robustness_corpus/area1/area1_c1c2_delta.json",

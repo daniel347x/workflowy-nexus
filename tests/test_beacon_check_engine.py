@@ -71,8 +71,8 @@ EXPECTED_ROWS = {
     "block_not_mapped_py": {(3, "block_not_mapped")},
     "block_not_mapped_sql": {(1, "block_not_mapped")},
     "block_not_mapped_bash": {(2, "block_not_mapped")},
-    "two_blocks_one_symbol": {(13, "two_blocks_one_symbol")},
-    "writer_anchor_ambiguous": {(13, "two_blocks_one_symbol")},
+    "two_blocks_one_symbol": {(13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous")},
+    "writer_anchor_ambiguous": {(13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous")},
     "kind_changed_by_mapper": {(6, "kind_changed_by_mapper"), (6, "span_without_close")},
     "no_slice_labels": {(1, "no_slice_labels")},
     "slice_labels_derived": {(1, "slice_labels_derived")},
@@ -82,8 +82,8 @@ EXPECTED_ROWS = {
     "orphan_close_above": {(1, "orphan_close")},
     "block_end_comma": set(),
     "block_end_space": set(),
-    "block_end_js_block_comment": {(1, "block_not_mapped")},
-    "writer_anchor_mismatch": {(1, "writer_anchor_mismatch")},
+    "block_end_js_block_comment": set(),
+    "writer_anchor_mismatch": set(),
     "writer_target_ambiguous": {(9, "writer_target_ambiguous")},
     "ambiguous_js": {(7, "writer_target_ambiguous")},
     "ambiguous_vue": {(12, "writer_target_ambiguous")},
@@ -123,7 +123,7 @@ def test_every_code_is_exercised():
     covered |= {"file_unreadable", "file_missing"}  # their own tests
     # These adapter-disagreement branches are retained but the one structural
     # authority no longer disagrees with itself on a comma terminator.
-    covered |= {"block_end_mismatch", "writer_anchor_ambiguous"}  # injected witnesses below
+    covered |= {"block_end_mismatch", "writer_anchor_mismatch"}  # injected witnesses below
     assert covered == set(bi.BEACON_CHECK_CODES)
 
 
@@ -160,10 +160,7 @@ def test_row_details(tmp_path):
     assert dup["beacon_id"] == "fx@dup" and dup["detail"] == {"lines": [1, 11], "mapped_records": 2}
     orphan = [r for r in _check(tmp_path, "orphan_close_typo") if r["code"] == "orphan_close"][0]
     assert orphan["beacon_id"] == "fx@span_y"
-    gap = _check(tmp_path, "writer_anchor_mismatch")[0]
-    assert gap["detail"] == {"target_line": 8, "symbol": "gap", "writer_extent": [1, 6]}
-    assert "lines 1-6" in gap["message"] and "(line 8)" in gap["message"]
-    assert "beacon_identity_conflict" in gap["message"]
+    assert _check(tmp_path, "writer_anchor_mismatch") == []  # Ordinary comments are shared gap permission.
     assert _check(tmp_path, "block_end_comma") == []
     kinds = [r for r in _check(tmp_path, "unknown_kind")][0]
     assert kinds["detail"] == {"kind_raw": "asts"}
@@ -176,7 +173,7 @@ def test_row_details(tmp_path):
     assert "HTML" not in rejected[1]["message"] and "transport-entity" in rejected[1]["message"]
     two = [r for r in _check(tmp_path, "two_blocks_one_symbol")][0]
     assert two["detail"] == {"ids": ["fx@stack_b", "fx@stack_a"]}
-    assert _pairs(_check(tmp_path, "writer_anchor_ambiguous")) == {(13, "two_blocks_one_symbol")}
+    assert _pairs(_check(tmp_path, "writer_anchor_ambiguous")) == {(13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous")}
     parse_error = _check(tmp_path, "mapper_parse_error")[0]
     assert parse_error["detail"]["name"].startswith("⚠️ Parse Error")
 
@@ -199,13 +196,21 @@ def test_retained_writer_codes_on_injected_adapter_disagreement(tmp_path, monkey
 
         def duplicate_match(*args, **kwargs):
             got = real(*args, **kwargs)
-            return got * 2 if got and got[0][0].get("id") == "fx@amb_b" else got
+            selected = [m for m in got if m[0].get("id") == "fx@amb_b"]
+            return selected * 2 if selected else got
 
         patch.setattr(nmc, "_find_anchor_matched_beacons", duplicate_match)
         rows = _check(tmp_path, "writer_anchor_ambiguous")
         amb = next(r for r in rows if r["code"] == "writer_anchor_ambiguous")
         assert amb["detail"] == {"ids": ["fx@amb_b", "fx@amb_b"]}
         assert _check(tmp_path, "clean_py") == []
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, "_find_anchor_matched_beacons", lambda *a, **k: [])
+        gap = _check(tmp_path, "writer_anchor_mismatch")[0]
+        assert gap["code"] == "writer_anchor_mismatch"
+        assert gap["detail"] == {"target_line": 8, "symbol": "gap", "writer_extent": [1, 6]}
+        assert "lines 1-6" in gap["message"] and "(line 8)" in gap["message"]
+        assert "beacon_identity_conflict" in gap["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +500,7 @@ def _entries(tmp_path, *names_as) -> list[dict]:
     return out
 
 
-def test_summary_line_forms(tmp_path):
+def test_summary_line_forms(tmp_path, monkeypatch):
     clean = bi.run_beacon_check(_entries(tmp_path, ("clean_py", "clean.py")))
     assert clean["summary_line"] == "1 file · 0 errors · 0 warnings · 0 info"
     assert clean["rows"] == [] and clean["rows_truncated"] == 0
@@ -506,7 +511,11 @@ def test_summary_line_forms(tmp_path):
         "(n.py:1 no_slice_labels — Block plainid maps with no slice label, so it is in no slice.)"
     )
 
-    long_one = bi.run_beacon_check(_entries(tmp_path, ("writer_anchor_mismatch", "g.py")))
+    # The public disagreement code remains testable without keeping an obsolete
+    # ordinary-comment disagreement in production.
+    with monkeypatch.context() as patch:
+        patch.setattr(nmc, "_find_anchor_matched_beacons", lambda *a, **k: [])
+        long_one = bi.run_beacon_check(_entries(tmp_path, ("writer_anchor_mismatch", "g.py")))
     message = long_one["rows"][0]["message"]
     assert len(message) > 110
     assert long_one["summary_line"] == (

@@ -39,6 +39,7 @@ SOURCES = [
     pytest.param(BLOCK + "@(\n    wrapper\n)\ndef wrapped():\n    return 1\n", "wrapped", id="parenthesized-expression"),
     pytest.param("@dataclass(frozen=True)\n" + BLOCK + "class CacheView:\n    pass\n", "CacheView", id="beacon-after-decorator"),
     pytest.param("@outer\n" + BLOCK + "@inner(\n    value=True,\n)\ndef wrapped():\n    return 1\n", "wrapped", id="beacon-between-decorators"),
+    pytest.param(BLOCK + "@outer\n# Comment between owned decorators.\n@inner(\n    value=True,\n)\n# Comment before the definition.\ndef wrapped():\n    return 1\n", "wrapped", id="comments-between-decorators-and-def"),
     pytest.param("class Container:\n" + textwrap.indent(BLOCK + "@property\ndef value(self):\n    return 1\n", "    "), "Container.value", id="nested-property"),
     pytest.param(BLOCK + "\n\nclass CacheView:\n    pass\n", "CacheView", id="undecorated-control"),
 ]

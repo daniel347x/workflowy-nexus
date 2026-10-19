@@ -2142,17 +2142,6 @@ def parse_python_beacon_blocks(
     return _parse_structural_beacons("python", lines, diagnostics)
 
 
-def _iter_ast_outline_nodes(nodes: list[dict[str, Any]]):
-    for node in nodes:
-        if isinstance(node, dict) and node.get("ast_type"):
-            yield node
-        children = (node.get("children") or []) if isinstance(node, dict) else []
-        for ch in children:
-            if isinstance(ch, dict):
-                for sub in _iter_ast_outline_nodes([ch]):
-                    yield sub
-
-
 def _find_enclosing_ast_node_for_line(
     nodes: list[dict[str, Any]], start_line: int
 ) -> Optional[dict[str, Any]]:
@@ -2197,16 +2186,13 @@ def apply_python_beacons(
         return
     _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="PY")
 
-    ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
-
     if decorator_ranges_by_definition is None:
         decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines)
-    decorator_lines = {
-        idx
-        for ranges in decorator_ranges_by_definition.values()
-        for start, end in ranges
-        for idx in range(start, end + 1)
-    }
+    attachment = beacon_attachment_index(_source_line_view(lines), outline_nodes, {
+        "language": "python", "records": records, "beacons": beacons,
+        "decorator_ranges_by_definition": decorator_ranges_by_definition,
+    })
+    attachment_by_line = {b["record"]["line"]: b for b in attachment["blocks"]}
 
     _, context_mask, context_cleaned = _beacon_context_view(lines, "python", records)
     triple_spans: List[tuple[int, int]] = []
@@ -2224,12 +2210,6 @@ def apply_python_beacons(
             if s <= line_no <= e:
                 return (s, e)
         return None
-
-    def _header_line_for_node(node: dict[str, Any]) -> Optional[str]:
-        ln = node.get("orig_lineno_start_unused")
-        if not isinstance(ln, int) or ln <= 0 or ln > len(lines):
-            return None
-        return lines[ln - 1]
 
     span_sort_lines: dict[int, int] = {}
 
@@ -2254,18 +2234,6 @@ def apply_python_beacons(
                 insert_at = idx
                 break
         siblings.insert(insert_at, child_node)
-
-    def _next_anchor_line_after(line_no: int) -> Optional[int]:
-        if line_no - 1 in decorator_lines:
-            return None
-        for idx in range(line_no + 1, len(lines) + 1):
-            if idx - 1 in decorator_lines:
-                continue
-            stripped = lines[idx - 1].lstrip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            return idx
-        return None
 
     def _extract_python_beacon_context(
         comment_line: int,
@@ -2334,99 +2302,17 @@ def apply_python_beacons(
         return context
 
     for beacon in beacons:
-        kind = beacon.get("kind")
-        start_snippet = beacon.get("start_snippet")
-        if kind not in {"span", "ast"}:
-            continue
-        if start_snippet:
-            continue
-
-        comment_line = beacon.get("comment_line") or 0
-        if isinstance(comment_line, int) and comment_line > 0:
-            anchor = _next_anchor_line_after(comment_line)
-        else:
-            anchor = None
-        if anchor is None:
-            continue
-        beacon["_anchor_lineno"] = anchor
-
-        if kind != "span":
-            continue
-
-        if isinstance(beacon.get("span_lineno_end"), int):
-            continue
-
-        if bool(beacon.get("kind_explicit")):
-            continue
-
-        ast_candidates: list[dict[str, Any]] = []
-        for node in ast_nodes:
-            ast_type = node.get("ast_type")
-            if ast_type not in {"class", "function", "async_function", "const", "const_decl"}:
-                continue
-            ln = node.get("orig_lineno_start_unused")
-            if isinstance(ln, int) and ln == anchor:
-                ast_candidates.append(node)
-
-        if len(ast_candidates) == 1:
-            beacon["kind"] = "ast"
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        if attached:
+            beacon["kind"] = attached["effective_kind"]
+            beacon["_anchor_lineno"] = attached["next_code_line"]
 
     for beacon in beacons:
         if beacon.get("kind") != "ast":
             continue
-        b_id = beacon.get("id") or "(no-id)"
-        start_snippet = beacon.get("start_snippet")
-        comment_line = beacon.get("comment_line") or 0
-        anchor_lineno = beacon.get("_anchor_lineno")
-
-        chosen: Optional[dict[str, Any]] = None
-
-        if start_snippet:
-            norm_snip = normalize_for_match(start_snippet)
-            if not norm_snip:
-                continue
-
-            candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                header = _header_line_for_node(node)
-                if header is None:
-                    continue
-                if norm_snip in normalize_for_match(header):
-                    candidates.append(node)
-
-            if not candidates:
-                continue
-
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                after = [
-                    n
-                    for n in candidates
-                    if isinstance(n.get("orig_lineno_start_unused"), int)
-                    and n["orig_lineno_start_unused"] > comment_line
-                ]
-                if len(after) == 1:
-                    chosen = after[0]
-                else:
-                    continue
-        else:
-            anchor = beacon.get("_anchor_lineno")
-            if not isinstance(anchor, int):
-                continue
-            ast_candidates = [
-                node
-                for node in ast_nodes
-                if node.get("ast_type") in {"class", "function", "async_function", "const", "const_decl"}
-                and isinstance(node.get("orig_lineno_start_unused"), int)
-                and node["orig_lineno_start_unused"] == anchor
-            ]
-            if len(ast_candidates) == 1:
-                chosen = ast_candidates[0]
-            else:
-                continue
-
-        if not chosen:
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        chosen = attached["anchor"]["node"] if attached and attached["anchor"] else None
+        if chosen is None:
             continue
 
         b_id = (beacon.get("id") or "").strip()
@@ -4123,36 +4009,27 @@ def apply_js_beacons(
     lines: list[str],
     outline_nodes: List[Dict[str, Any]],
     beacons: list[dict[str, Any]],
-    *, report_duplicates: bool = True,
+    *, report_duplicates: bool = True, attachment_structures: Optional[dict] = None,
 ) -> None:
     if not beacons:
         return
 
-    ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
-
     n = len(lines)
     context_records, context_mask, context_cleaned = _beacon_context_view(lines, "js_ts")
+    if attachment_structures is None:
+        snapshot = source_snapshot_from_bytes(_source_line_view(lines).raw_bytes, canonical_path=file_path)
+        if file_path.lower().endswith(".vue"):
+            pairs = _vue_section_records(snapshot)
+            attachment_structures = {"language": "vue", "snapshot": snapshot,
+                                     "records": [r for _s, rs in pairs for r in rs],
+                                     "sections": [s for s, _rs in pairs]}
+        else:
+            attachment_structures = {"language": "js_ts", "snapshot": snapshot, "records": context_records}
+    attachment = beacon_attachment_index(attachment_structures["snapshot"], outline_nodes,
+                                        {**attachment_structures, "beacons": beacons})
+    attachment_by_line = {b["record"]["line"]: b for b in attachment["blocks"]}
     if report_duplicates:
         _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
-
-    def _js_next_anchor_line_after(line_no: int) -> Optional[int]:
-        for idx in range(line_no + 1, n + 1):
-            raw = lines[idx - 1]
-            stripped = raw.lstrip()
-            if not stripped:
-                continue
-            if stripped.startswith("//"):
-                continue
-            if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("*/"):
-                continue
-            return idx
-        return None
-
-    def _header_line_for_node(node: dict[str, Any]) -> Optional[str]:
-        ln = node.get("orig_lineno_start_unused")
-        if not isinstance(ln, int) or ln <= 0 or ln > len(lines):
-            return None
-        return lines[ln - 1]
 
     span_sort_lines: dict[int, int] = {}
 
@@ -4182,92 +4059,17 @@ def apply_js_beacons(
         return _collect_beacon_context(lines, comment_line, context_records, context_mask, context_cleaned, stop_at_pair=False)
 
     for beacon in beacons:
-        kind = beacon.get("kind")
-        start_snippet = beacon.get("start_snippet")
-        b_id = beacon.get("id") or "(no-id)"
-        if kind in {"span", "ast"} and not start_snippet:
-            comment_line = beacon.get("comment_line") or 0
-            if isinstance(comment_line, int) and comment_line > 0:
-                anchor = _js_next_anchor_line_after(comment_line)
-            else:
-                anchor = None
-            if anchor is None:
-                continue
-            beacon["_anchor_lineno"] = anchor
-
-            if kind == "span" and isinstance(beacon.get("span_lineno_end"), int):
-                continue
-
-            if kind == "span" and bool(beacon.get("kind_explicit")):
-                continue
-
-            ast_candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                ast_type = node.get("ast_type")
-                if ast_type not in {"class", "function", "method", "const_decl", "let_decl", "var_decl"}:
-                    continue
-                ln = node.get("orig_lineno_start_unused")
-                if isinstance(ln, int) and ln == anchor:
-                    ast_candidates.append(node)
-            if kind == "span" and len(ast_candidates) == 1:
-                beacon["kind"] = "ast"
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        if attached:
+            beacon["kind"] = attached["effective_kind"]
+            beacon["_anchor_lineno"] = attached["next_code_line"]
 
     for beacon in beacons:
         if beacon.get("kind") != "ast":
             continue
-        b_id = beacon.get("id") or "(no-id)"
-        start_snippet = beacon.get("start_snippet")
-        comment_line = beacon.get("comment_line") or 0
-        anchor_lineno = beacon.get("_anchor_lineno")
-
-        chosen: Optional[dict[str, Any]] = None
-
-        if start_snippet:
-            norm_snip = normalize_for_match(start_snippet)
-            if not norm_snip:
-                continue
-
-            candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                header = _header_line_for_node(node)
-                if header is None:
-                    continue
-                if norm_snip in normalize_for_match(header):
-                    candidates.append(node)
-
-            if not candidates:
-                continue
-
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                after = [
-                    n
-                    for n in candidates
-                    if isinstance(n.get("orig_lineno_start_unused"), int)
-                    and n["orig_lineno_start_unused"] > comment_line
-                ]
-                if len(after) == 1:
-                    chosen = after[0]
-                else:
-                    continue
-        else:
-            anchor = beacon.get("_anchor_lineno")
-            if not isinstance(anchor, int):
-                continue
-            ast_candidates = [
-                node
-                for node in ast_nodes
-                if node.get("ast_type") in {"class", "function", "method", "const_decl", "let_decl", "var_decl"}
-                and isinstance(node.get("orig_lineno_start_unused"), int)
-                and node["orig_lineno_start_unused"] == anchor
-            ]
-            if len(ast_candidates) == 1:
-                chosen = ast_candidates[0]
-            else:
-                continue
-
-        if not chosen:
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        chosen = attached["anchor"]["node"] if attached and attached["anchor"] else None
+        if chosen is None:
             continue
 
         b_id = (beacon.get("id") or "").strip()
@@ -4546,6 +4348,196 @@ def _python_decorator_ranges_by_definition(
         return by_definition
     except (SyntaxError, ValueError, tokenize.TokenError):
         return {}
+
+
+def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=None, records=()) -> list[bool]:
+    if language == "vue":
+        comments = []
+        if sections is None:
+            sections = [section for section, _records in _vue_section_records(snapshot)]
+        for section in sections:
+            if section["type"] != "script_element":
+                continue
+            a, b = section["content_byte_start"], section["content_byte_end"]
+            local = source_snapshot_from_bytes(snapshot.raw_bytes[a:b])
+            comments.extend({"start": r["start"] + a, "end": r["end"] + a}
+                            for r in source_lexical_evidence(local, "js_ts") if r["certainty"] == "comment")
+    elif language == "markdown":
+        rows = _beacon_comment_rows(snapshot, language, 1, len(snapshot.physical_lines))
+        wrappers = {row["wrapper"]["start"]: row["wrapper"] for row in rows if row["wrapper"]}
+        comments = [{"start": w["start"], "end": w["end"] if w["end"] is not None else
+                     snapshot.byte_offsets[w["boundary_line"] - 1] if w["boundary_line"] else len(snapshot.raw_bytes)}
+                    for w in wrappers.values()]
+    else:
+        comments = [r for r in source_lexical_evidence(snapshot, language)
+                    if r["certainty"] == "comment"]
+    for record in records:
+        opening = record.get("wrapper_open_range")
+        if opening and not record.get("wrapper_range"):
+            for region in comments:
+                if region["start"] <= opening[0] < region["end"]:
+                    region["end"] = min(region["end"], record["read_end"])
+    comments.extend({"start": r["wrapper_range"][0], "end": r["wrapper_range"][1]}
+                    for r in records if r.get("wrapper_range"))
+    comments.extend({"start": a, "end": b} for r in records if r["complete"]
+                    for a, b in (r.get("write_ranges") or []))
+    comments.sort(key=lambda r: (r["start"], r["end"]))
+    result = []
+    for index, line in enumerate(snapshot.physical_lines):
+        left = snapshot.byte_offsets[index]
+        right = snapshot.byte_offset(index + 1, len(line))
+        cursor = left
+        clean = True
+        for region in comments:
+            if region["end"] <= cursor:
+                continue
+            if region["start"] >= right:
+                break
+            if snapshot.raw_bytes[cursor:min(region["start"], right)].strip():
+                clean = False
+                break
+            cursor = min(right, max(cursor, region["end"]))
+        result.append(clean and not snapshot.raw_bytes[cursor:right].strip())
+    return result
+
+
+def _js_owned_decorator_syntax(snapshot: SourceSnapshot, language: str, sections=None) -> dict:
+    if not _HAVE_TREE_SITTER:
+        return {}
+    if language == "vue":
+        parts = []
+        if sections is None:
+            sections = [section for section, _records in _vue_section_records(snapshot)]
+        for section in sections:
+            if section["type"] != "script_element":
+                continue
+            a, b = section["content_byte_start"], section["content_byte_end"]
+            tag = str(section.get("start_tag") or "").lower()
+            syntax = "tsx" if re.search(r"lang\s*=\s*['\"]?tsx", tag) else "typescript"
+            parts.append((source_snapshot_from_bytes(snapshot.raw_bytes[a:b]),
+                          section["content_start_line"] - 1, syntax))
+    else:
+        ext = os.path.splitext(snapshot.canonical_path)[1].lower()
+        syntax = "tsx" if ext in {".tsx", ".jsx"} else "typescript"
+        parts = [(snapshot, 0, syntax)]
+    result = {}
+    for part, offset, syntax in parts:
+        parser = Parser()
+        parser.language = get_language(syntax)
+        root = parser.parse(part.normalized_text.encode("utf-8")).root_node
+
+        def visit(parent):
+            pending = []
+            for node in parent.named_children:
+                if node.type == "decorator":
+                    pending.append(node)
+                    continue
+                owned = [c for c in node.named_children if c.type == "decorator"]
+                if node.type in {"class_declaration", "method_definition", "export_statement"}:
+                    owned = pending + owned
+                    if owned and not any(d.has_error for d in owned):
+                        declaration = node.child_by_field_name("declaration") if node.type == "export_statement" else node
+                        if declaration is not None:
+                            tokens = [c for c in declaration.children if c.type not in {"decorator", "comment"}]
+                            if tokens:
+                                definition = tokens[0].start_point[0] + offset
+                                ranges = [(d.start_point[0] + offset, d.end_point[0] + offset) for d in owned]
+                                ranges = [(a, min(b, definition - 1)) for a, b in ranges if a < definition]
+                                result[declaration.start_point[0] + offset] = {
+                                    "definition": definition, "ranges": ranges,
+                                }
+                if node.type != "comment":
+                    pending = []
+                visit(node)
+        visit(root)
+    return result
+
+
+def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], structures: dict) -> dict:
+    language = structures["language"]
+    records = structures["records"]
+    lines = list(snapshot.physical_lines)
+    beacons = structures.get("beacons")
+    if beacons is None:
+        beacons = _parse_structural_beacons(language, lines, records=records)
+    projected = {b["comment_line"]: b for b in beacons}
+    comments = _attachment_comment_lines(snapshot, language, structures.get("sections"), records)
+    decorators = structures.get("decorator_ranges_by_definition")
+    js_syntax = {}
+    if language == "python":
+        if decorators is None:
+            decorators = _python_decorator_ranges_by_definition(lines)
+    elif language in {"js_ts", "vue"}:
+        js_syntax = _js_owned_decorator_syntax(snapshot, language, structures.get("sections"))
+        decorators = {key: value["ranges"] for key, value in js_syntax.items()}
+    decorators = decorators or {}
+    decorator_lines = {i for spans in decorators.values() for a, b in spans for i in range(a, b + 1)}
+    eligible = ({"class", "function", "async_function", "const", "const_decl"}
+                if language == "python" else
+                {"class", "function", "method", "const_decl", "let_decl", "var_decl"})
+    anchors = []
+
+    def walk(nodes):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            original = node.get("_md_heading_line") if language == "markdown" else node.get("orig_lineno_start_unused")
+            valid = language == "markdown" or node.get("ast_type") in eligible
+            if valid and isinstance(original, int) and 0 < original <= len(lines):
+                definition = js_syntax.get(original - 1, {}).get("definition", original - 1)
+                anchors.append({"line": definition + 1, "outline_line": original,
+                                "ast_qualname": node.get("ast_qualname"),
+                                "node": node, "decorator_ranges": decorators.get(original - 1, []),
+                                "header": lines[definition]})
+            walk(node.get("children") or [])
+    walk(outline)
+    anchors.sort(key=lambda a: a["line"])
+    blocks = []
+    for record in records:
+        if record["marker"] != "open":
+            continue
+        beacon = projected.get(record["line"])
+        fields = record["fields"]
+        kind = (fields.get("kind") or "span").strip().lower() or "span"
+        explicit = bool(fields.get("kind"))
+        section = record.get("section") or {}
+        first = None
+        gap = {"comment_lines": [], "decorator_lines": [], "blank_lines": [], "prose_lines": []}
+        embedded = record["line"] - 1 in decorator_lines
+        stop = min(len(lines), section.get("end_line", len(lines)))
+        for index in range(record["read_end_line"], stop):
+            if index in decorator_lines:
+                gap["decorator_lines"].append(index + 1)
+            elif not lines[index].strip():
+                gap["blank_lines"].append(index + 1)
+            elif comments[index]:
+                gap["comment_lines"].append(index + 1)
+            else:
+                first = index + 1
+                break
+        anchor = None
+        effective = kind
+        can_promote = (not explicit and not record["closed"] and not record["pair_candidates"]
+                       and not fields.get("start_snippet"))
+        ast_allowed = kind == "ast" or (kind == "span" and can_promote)
+        if language == "markdown":
+            following = [a for a in anchors if a["line"] > record["line"]]
+            if ast_allowed and following:
+                candidate = following[0]
+                if explicit or candidate["line"] == first:
+                    anchor = candidate
+                    effective = "ast"
+                    gap["prose_lines"] = [i + 1 for i in range(record["read_end_line"], candidate["line"] - 1)
+                                           if lines[i].strip() and not comments[i]]
+        elif language in {"python", "js_ts", "vue"} and ast_allowed and not embedded:
+            candidates = [a for a in anchors if a["line"] == first]
+            if len(candidates) == 1:
+                anchor, effective = candidates[0], "ast"
+        blocks.append({"owner": record["opener_range"][0], "record": record,
+                       "beacon": beacon, "anchor": anchor, "effective_kind": effective,
+                       "next_code_line": first, "embedded_in_decorator": embedded, "gap": gap})
+    return {"language": language, "anchors": anchors, "blocks": blocks,
+            "by_opener": {b["owner"]: b for b in blocks}}
 
 
 def _build_beacon_block_for_language(

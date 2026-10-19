@@ -106,8 +106,8 @@ file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 | `span_without_close` | info | parser | `scan_beacon_structure` exact pairing | a legal open-only span runs to file EOF, or its actual Vue section end; an empty paired span is still closed | add an exact-id close where it should end, or leave the open-only span |
 | `orphan_close` | info | parser | `scan_beacon_structure` exact pairing | a structural close with no eligible exact-id opener in its section; closes above opens and adjacent closes are all examined | beside a `span_without_close`, correct the close's id; a marker mentioned in ordinary prose/code is not a close |
 | `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language` → structural records | a legacy whole-line writer has no complete unambiguous owned extent; incomplete and mixed-wrapper metadata still have bounded read/field geometry | restore missing delimiters only at an unambiguous boundary, or use a field/subrange-capable writer when available; canonical comma/space terminators and complete dedicated inline wrappers are accepted |
-| `writer_anchor_mismatch` | error | writer | `_find_anchor_matched_beacons` vs the mapper's attachment | Cartographer attaches this block to a symbol, but the writer's anchor rule does not reach it: `tags.ensure` on that symbol refuses with `beacon_identity_conflict` | if an ordinary line sits between the block's last line and the symbol, move it above the beacon block or delete it; if the block has lost its closing `]` and runs into the next block (T2.11), restore the `]` |
-| `writer_anchor_ambiguous` | error | writer | `_find_anchor_matched_beacons` | two or more blocks anchor this symbol for the writer: `ambiguous_beacon_anchor` | keep one block per symbol |
+| `writer_anchor_mismatch` | error | writer | `beacon_attachment_index` via `_find_anchor_matched_beacons` vs mapper projection | a mapped block has no complete writer tuple at this target; ordinary comments and owned decorators no longer cause a disagreement | inspect the block's structural extent and current target; preserve unrelated code when repairing damaged metadata |
+| `writer_anchor_ambiguous` | error | writer | `beacon_attachment_index` via `_find_anchor_matched_beacons` | two or more AST blocks physically attach to this symbol; all stack members are visible to the writer view | inspect the reported ids and blocks; physical member selection is being migrated separately |
 | `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions): `ambiguous_beacon_anchor` | tag a uniquely named symbol, or rename one of the twins |
 | `comment_rejected` | info | comment | `validate_beacon_comment_text` | the comment would be refused if sent as a new comment; on disk it maps and is kept as is; the validator's message says why | reword it before re-sending it through `tags.ensure`; otherwise optional |
 | `empty_comment` | info | comment | the grammar (comment recommended) | the block has no comment | add a one-sentence `comment=` saying what the code does |
@@ -138,6 +138,13 @@ recorded ranges; malformed metadata cannot consume following human context.
 
 Remaining limits are separate from that structural contract:
 
+- Python, JS/TS and Markdown AST mapping and the writer anchor compatibility
+  helper now share `beacon_attachment_index`. Gaps cross real comments and
+  syntax-owned decorators, never executable code, bare strings or generator
+  methods. Explicit spans and paired implicit spans are not AST candidates.
+  Markdown explicit AST still attaches to the strictly-next parsed heading;
+  the index retains intervening prose as gap evidence. Physical selection and
+  legacy field/intent migration are separate, not implied complete by this step.
 - `duplicate_id` still counts mapped copies, not the full physical-selection
   policy being delivered by the later writer-selection unit. Legacy private
   writer selectors (notably Vue's lost-bracket path) are not all migrated yet.
@@ -148,8 +155,9 @@ Remaining limits are separate from that structural contract:
   claim that every legacy writer already uses byte-local splices.
 - Planned and no-plan legacy tag mutations now splice snapshot-owned bytes and use the shared
   binary atomic commit, preserving the BOM, physical endings, literal controls
-  and EOF outside the edit. Legacy target selection is unchanged: a range
-  crossing unowned code is refused for that node with `plan_mismatch` evidence,
+  and EOF outside the edit. Legacy first-id selection remains pending migration;
+  AST-only adoption paths that delegate the anchor helper now share attachment.
+  A range crossing unowned code is refused for that node with `plan_mismatch` evidence,
   not repaired by the commit guard. Ordinary Markdown label edits never run a
   whole-document C0 cleanup; that remains an explicit claimed repair.
 - Duplicate-AST hygiene, comment-alias canonicalization, the explicit C0

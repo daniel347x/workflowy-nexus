@@ -1012,7 +1012,7 @@ def _extract_markdown_beacon_context(
 #   role=ƒ apply_markdown_beacons(lines: list[str], root_children, beacons),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-js-ts-beacons,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Attaches Markdown beacons under headings or decorates headings directly; implicit promotion and optional comment context consume shared metadata records instead of private bracket/wrapper scans, preserving note metadata ordering.,
+#   comment=Renders Markdown beacons from the shared attachment index: explicit AST selects the strictly-next heading with gap evidence while implicit promotion requires adjacency; span display and note metadata ordering remain separate.,
 # ]
 def apply_markdown_beacons(
     lines: list[str],
@@ -1020,61 +1020,16 @@ def apply_markdown_beacons(
     beacons: list[dict[str, Any]],
     *, records=None,
 ) -> None:
-    """Attach Markdown beacons under headings or decorate headings directly.
+    """Render shared heading attachments and existing enclosing-span display.
 
-    V2:
-      - Supports both kind=span and kind=ast beacons.
-      - kind=ast beacons decorate the nearest heading node's name and note.
-      - kind=span beacons remain child nodes under the nearest enclosing
-        heading (or at the top level if no heading is found).
-
-    Auto-promotion:
-      - For beacons where ``kind`` is *not* explicitly set and the first
-        non-blank, non-HTML-comment line after the beacon block is a heading
-        (e.g. a line starting with one or more ``#`` followed by a space),
-         we auto-upgrade ``kind`` from ``span`` to ``ast`` using the recorded
-         metadata/comment view, never searching for a later bracket.
+    Explicit AST attaches strictly forward; implicit promotion uses adjacency
+    after blank/comment rows. Neither a span nor a snippet independently picks
+    an AST owner in this rendering pass.
     """
     if not beacons or not root_children:
         return
     _prepend_duplicate_beacon_id_warning_nodes(root_children, beacons, language="MD")
     records, context_mask, _ = _beacon_context_view(lines, "markdown", records)
-
-    # Normalize kind and optionally auto-promote some span beacons to AST
-    # based on their position relative to the next heading.
-    for beacon in beacons:
-        kind = (beacon.get("kind") or "span").strip().lower() or "span"
-        beacon["kind"] = kind
-        if kind != "span":
-            continue
-        # Only auto-promote when the user did not explicitly specify kind.
-        if beacon.get("kind_explicit"):
-            continue
-        # Never auto-promote an explicit span region (paired opener/closer).
-        if isinstance(beacon.get("span_lineno_end"), int):
-            continue
-        comment_line = beacon.get("comment_line") or 0
-        if not isinstance(comment_line, int) or comment_line <= 0:
-            continue
-        record = next((r for r in records if r["marker"] == "open" and r["line"] == comment_line), None)
-        if record is None:
-            continue
-        j = record["read_end_line"] + 1
-        while j <= len(lines):
-            raw = lines[j - 1]
-            stripped = raw.strip()
-            if not stripped:
-                j += 1
-                continue
-            if context_mask[j - 1]:
-                j += 1
-                continue
-            # First significant line after the beacon block: if it's a
-            # heading of any level (we accept up to 32 '#' chars for
-            # extended Markdown), upgrade this beacon to AST.
-            if re.match(r"^#{1,32}\s", stripped):
-                beacon["kind"] = "ast"
-            break
 
     # @beacon[
     #   id=auto-beacon@apply_markdown_beacons.iter_nodes-rva1,
@@ -1109,6 +1064,14 @@ def apply_markdown_beacons(
         if ln > 0:
             heading_positions.append((node, ln))
     heading_positions.sort(key=lambda pair: pair[1])
+    attachment = beacon_attachment_index(_source_line_view(lines), root_children, {
+        "language": "markdown", "records": records, "beacons": beacons,
+    })
+    attachment_by_line = {b["record"]["line"]: b for b in attachment["blocks"]}
+    for beacon in beacons:
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        if attached:
+            beacon["kind"] = attached["effective_kind"]
 
     if DEBUG_MD_BEACONS and heading_positions:
         print("[MD-HEAD-LIST] headings:")
@@ -1134,42 +1097,8 @@ def apply_markdown_beacons(
         # ONLY real slice_labels into tag generation (Dan, May 2026).
         tag_suffix = _slice_label_tags(slice_labels) if slice_labels else ""
 
-        comment_line = beacon.get("comment_line") or 0
-        owner: Optional[Dict[str, Any]] = None
-
-        # Preferred: nearest heading *after* the beacon block.
-        if isinstance(comment_line, int) and comment_line > 0 and heading_positions:
-            best_node: Optional[Dict[str, Any]] = None
-            best_lineno: Optional[int] = None
-            for node, h_lineno in heading_positions:
-                if h_lineno > comment_line and (best_lineno is None or h_lineno < best_lineno):
-                    best_lineno = h_lineno
-                    best_node = node
-            if best_node is not None:
-                owner = best_node
-
-        # Fallback: use start_snippet text if it looks like a header line.
-        if owner is None:
-            start_snippet = beacon.get("start_snippet") or ""
-            header_text = None
-            m = (
-                re.match(r"^#{1,32}\\s*(.*)", start_snippet.strip())
-                if start_snippet
-                else None
-            )
-            if m:
-                header_text = m.group(1).strip()
-
-            if header_text:
-                norm_target = normalize_for_match(header_text)
-                for node in all_nodes:
-                    node_name = (node.get("name") or "")
-                    node_norm = normalize_for_match(node_name)
-                    if node_norm == norm_target or (
-                        norm_target and norm_target in node_norm
-                    ):
-                        owner = node
-                        break
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        owner = attached["anchor"]["node"] if attached and attached["anchor"] else None
 
         if owner is None:
             # If we couldn't find a heading to decorate, fall back to SPAN
@@ -4441,7 +4370,7 @@ def _find_enclosing_ast_node_for_line(
 #   role=apply_python_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Attaches Python beacons with shared bounded records for metadata/context and lexical triple-string evidence; the AST-owned decorator index and existing attachment policy remain forward-specific, without private block-end or close-id scans.,
+#   comment=Renders Python AST and span beacons using the shared physical attachment index and bounded metadata/context records; only display and span-body projection remain mapper-specific.,
 # ]
 def apply_python_beacons(
     file_path: str,
@@ -4456,14 +4385,9 @@ def apply_python_beacons(
     - SPAN beacons (kind=span): create child nodes under the enclosing AST node
       (or at file-level if no enclosing AST node is found).
 
-    Snippet-less beacons:
-    - If kind is span and start_snippet is missing, we:
-      1) Find the next non-blank, non-comment, non-decorator line after the
-         beacon block, and treat that as the anchor line.
-      2) If that line is exactly the start of a class/function/async AST node,
-         we auto-upgrade the beacon to kind=ast and decorate that node.
-      3) Otherwise, we treat it as a span beacon anchored under the enclosing
-         AST node for that line.
+    AST ownership and implicit promotion come only from
+    ``beacon_attachment_index``: real comments and owned decorators may be
+    crossed, code and bare strings may not. Explicit/paired spans stay spans.
 
     Comment context:
     - Nearby comments and lexical triple-string ranges are slurped using the
@@ -4479,20 +4403,14 @@ def apply_python_beacons(
     # Warn early if there are duplicate beacon IDs in the file.
     _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="PY")
 
-    # Precompute AST-backed nodes and a helper for line lookups
-    ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
-
-    # The normal outline caller injects its ONE already-built syntax index;
-    # standalone callers use the identical pure authority, never a second
-    # physical-line '@' heuristic. Keep attachment policy local to this pass.
+    # Reuse the syntax index built by the outline's AST observation.
     if decorator_ranges_by_definition is None:
         decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines)
-    decorator_lines = {
-        idx
-        for ranges in decorator_ranges_by_definition.values()
-        for start, end in ranges
-        for idx in range(start, end + 1)
-    }
+    attachment = beacon_attachment_index(_source_line_view(lines), outline_nodes, {
+        "language": "python", "records": records, "beacons": beacons,
+        "decorator_ranges_by_definition": decorator_ranges_by_definition,
+    })
+    attachment_by_line = {b["record"]["line"]: b for b in attachment["blocks"]}
 
     # Context uses the same lexical evidence as structural parsing. A quoted
     # delimiter in a comment cannot invent a triple-string span.
@@ -4518,18 +4436,6 @@ def apply_python_beacons(
             if s <= line_no <= e:
                 return (s, e)
         return None
-
-    # @beacon[
-    #   id=auto-beacon@apply_python_beacons._header_line_for_node-ifew,
-    #   role=apply_python_beacons._header_line_for_node,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _header_line_for_node(node: dict[str, Any]) -> Optional[str]:
-        ln = node.get("orig_lineno_start_unused")
-        if not isinstance(ln, int) or ln <= 0 or ln > len(lines):
-            return None
-        return lines[ln - 1]
 
     span_sort_lines: dict[int, int] = {}
 
@@ -4566,30 +4472,6 @@ def apply_python_beacons(
                 insert_at = idx
                 break
         siblings.insert(insert_at, child_node)
-
-    # @beacon[
-    #   id=auto-beacon@apply_python_beacons._next_anchor_line_after-9xn4,
-    #   role=apply_python_beacons._next_anchor_line_after,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _next_anchor_line_after(line_no: int) -> Optional[int]:
-        """Find the next significant line, crossing only owned decorator syntax.
-
-        ``line_no`` is the beacon opener's 1-based line. A beacon embedded
-        inside a decorator expression is not a leading AST beacon. Unlike
-        reverse matching, forward mapping still permits ordinary comments.
-        """
-        if line_no - 1 in decorator_lines:
-            return None
-        for idx in range(line_no + 1, len(lines) + 1):
-            if idx - 1 in decorator_lines:
-                continue
-            stripped = lines[idx - 1].lstrip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            return idx
-        return None
 
     # @beacon[
     #   id=carto-js-ts@_extract_python_beacon_context-7u3n,
@@ -4675,122 +4557,20 @@ def apply_python_beacons(
 
         return context
 
-    # Pre-pass: for snippet-less beacons (AST or SPAN), compute an anchor
-    # lineno (the next significant line after the metadata block).
-    #
-    # For SPAN beacons only, we may auto-upgrade to AST when the anchor is a
-    # clean class/function/async start.
-    #
-    # IMPORTANT RULES:
-    # - Do NOT auto-upgrade an explicit span region (paired opener/closer),
-    #   indicated by span_lineno_end.
-    # - Do NOT auto-upgrade when the author explicitly wrote kind=span.
-    #   Explicit span means “create a span node”, not “decorate the next AST”.
+    # The authority owns attachment and promotion; rendering does not decide.
     for beacon in beacons:
-        kind = beacon.get("kind")
-        start_snippet = beacon.get("start_snippet")
-        if kind not in {"span", "ast"}:
-            continue
-        if start_snippet:
-            continue
-
-        comment_line = beacon.get("comment_line") or 0
-        if isinstance(comment_line, int) and comment_line > 0:
-            anchor = _next_anchor_line_after(comment_line)
-        else:
-            anchor = None
-        if anchor is None:
-            continue
-        beacon["_anchor_lineno"] = anchor
-
-        # Auto-upgrade logic is SPAN-only.
-        if kind != "span":
-            continue
-
-        # Never auto-upgrade an explicit span region.
-        if isinstance(beacon.get("span_lineno_end"), int):
-            continue
-
-        # Never auto-upgrade an explicitly-declared kind=span beacon.
-        if bool(beacon.get("kind_explicit")):
-            continue
-
-        # See if this line is exactly the start of a class/function/async
-        # AST node. If so, we treat this beacon as an AST beacon by default.
-        ast_candidates: list[dict[str, Any]] = []
-        for node in ast_nodes:
-            ast_type = node.get("ast_type")
-            if ast_type not in {"class", "function", "async_function", "const", "const_decl"}:
-                continue
-            ln = node.get("orig_lineno_start_unused")
-            if isinstance(ln, int) and ln == anchor:
-                ast_candidates.append(node)
-
-        if len(ast_candidates) == 1:
-            beacon["kind"] = "ast"
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        if attached:
+            beacon["kind"] = attached["effective_kind"]
+            beacon["_anchor_lineno"] = attached["next_code_line"]
 
     # Pass 1: AST beacons
     for beacon in beacons:
         if beacon.get("kind") != "ast":
             continue
-        b_id = beacon.get("id") or "(no-id)"
-        start_snippet = beacon.get("start_snippet")
-        comment_line = beacon.get("comment_line") or 0
-        anchor_lineno = beacon.get("_anchor_lineno")
-
-        chosen: Optional[dict[str, Any]] = None
-
-        if start_snippet:
-            # Legacy mode: use start_snippet to match header line
-            norm_snip = normalize_for_match(start_snippet)
-            if not norm_snip:
-                continue
-
-            candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                header = _header_line_for_node(node)
-                if header is None:
-                    continue
-                if norm_snip in normalize_for_match(header):
-                    candidates.append(node)
-
-            if not candidates:
-                # Beacon is stale or misconfigured – skip
-                continue
-
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                # Prefer the first candidate whose header is AFTER the beacon
-                after = [
-                    n
-                    for n in candidates
-                    if isinstance(n.get("orig_lineno_start_unused"), int)
-                    and n["orig_lineno_start_unused"] > comment_line
-                ]
-                if len(after) == 1:
-                    chosen = after[0]
-                else:
-                    # Ambiguous – skip for now
-                    continue
-        else:
-            # Snippet-less AST beacon: use precomputed anchor lineno
-            anchor = beacon.get("_anchor_lineno")
-            if not isinstance(anchor, int):
-                continue
-            ast_candidates = [
-                node
-                for node in ast_nodes
-                if node.get("ast_type") in {"class", "function", "async_function", "const", "const_decl"}
-                and isinstance(node.get("orig_lineno_start_unused"), int)
-                and node["orig_lineno_start_unused"] == anchor
-            ]
-            if len(ast_candidates) == 1:
-                chosen = ast_candidates[0]
-            else:
-                continue
-
-        if not chosen:
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        chosen = attached["anchor"]["node"] if attached and attached["anchor"] else None
+        if chosen is None:
             continue
 
         # Decorate chosen AST node
@@ -7138,7 +6918,7 @@ def _vue_records_for_lines(lines: list[str]) -> list[dict[str, Any]]:
 #   role=ƒ parse_vue_outline(file_path: str),
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Builds Vue section nodes from one supplied snapshot or binary read; the ONE section route splits the SFC once and scans each section once, and the duplicate-id rule is applied once over every section's beacons so a duplicate is never reported twice. Source and script failures remain local diagnostic nodes/data.,
+#   comment=Builds Vue section nodes from one snapshot and passes its section records into shared script attachment without rescanning the SFC; one whole-file duplicate aggregation remains separate from local source/script diagnostics.,
 # ]
 def parse_vue_outline(
     file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
@@ -7157,7 +6937,8 @@ def parse_vue_outline(
     section's own text with those coordinates threaded through the shared
     context. The template uses HTML-comment grammar; script/style use their
     own bounded JS/C-comment views. No section inherits a neighbour's lexical
-    state and no block is counted twice.
+    state and no block is counted twice. Script attachment receives these same
+    section records and bounds rather than asking for a second SFC split.
     """
     if not _HAVE_TREE_SITTER:
         return [{
@@ -7197,13 +6978,13 @@ def parse_vue_outline(
     # One section route for the whole file: the SFC split once, one scanner
     # call per section, then the ONE legacy projector per section. Every later
     # use in this function reads these records/beacons instead of re-parsing.
-    section_beacons: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    section_beacons: list[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = []
     all_beacons: list[dict[str, Any]] = []
     for _section, _records in _vue_section_records(snapshot, root=root):
         _beacons = _parse_structural_beacons(
             _VUE_SECTION_GRAMMAR[_section["type"]], file_lines, records=_records, snapshot=snapshot,
         )
-        section_beacons.append((_section, _beacons))
+        section_beacons.append((_section, _beacons, _records))
         all_beacons.extend(_beacons)
 
     # Build section nodes.
@@ -7213,7 +6994,7 @@ def parse_vue_outline(
     script_ix = 0
     style_ix = 0
 
-    for blk, beacons_abs in section_beacons:
+    for blk, beacons_abs, section_records in section_beacons:
         btype = blk.get("type")
         start_tag_compact = str(blk.get("start_tag") or "").strip() or "<unknown>"
         raw_text_str = str(blk.get("raw_text") or "")
@@ -7290,7 +7071,9 @@ def parse_vue_outline(
                 local_lines = physical_source_lines(raw_text_str)
                 # The SFC parent aggregates duplicates once across all its
                 # sections; do not manufacture then filter local warnings.
-                apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs, report_duplicates=False)
+                apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs, report_duplicates=False,
+                                 attachment_structures={"language": "vue", "snapshot": snapshot,
+                                                        "records": section_records, "sections": [blk]})
                 outline_nodes = group_outline_by_carto_markers(
                     lines=local_lines,
                     outline_nodes=outline_nodes,
@@ -8268,58 +8051,42 @@ def apply_yaml_beacons(
 #   role=apply_js_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Attaches JS/TS AST and span beacons with recorded metadata context projection instead of private end scans; ordinary callers report duplicates here, while Vue delegates one aggregation to its SFC parent.,
+#   comment=Renders JS/TS AST and span beacons through the shared attachment index with real comment state and owned decorators; ordinary callers report duplicates here while Vue delegates one aggregation to its SFC parent.,
 # ]
 def apply_js_beacons(
     file_path: str,
     lines: list[str],
     outline_nodes: List[Dict[str, Any]],
     beacons: list[dict[str, Any]],
-    *, report_duplicates: bool = True,
+    *, report_duplicates: bool = True, attachment_structures: Optional[dict] = None,
 ) -> None:
-    """Attach beacons with shared context geometry and optional SFC aggregation."""
+    """Render shared physical attachments, context and optional SFC aggregation.
+
+    Generator methods are code; only real comments and syntax-owned decorators
+    grant leading-block gap permission. AST target decisions are not repeated
+    by this display pass.
+    """
     if not beacons:
         return
 
     # NOTE: outline_nodes may be empty for "flat" modules (no class/function/method
     # declarations). We still want to attach SPAN beacons at file-level in that case.
-    ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
-
     n = len(lines)
     context_records, context_mask, context_cleaned = _beacon_context_view(lines, "js_ts")
+    if attachment_structures is None:
+        snapshot = source_snapshot_from_bytes(_source_line_view(lines).raw_bytes, canonical_path=file_path)
+        if file_path.lower().endswith(".vue"):
+            pairs = _vue_section_records(snapshot)
+            attachment_structures = {"language": "vue", "snapshot": snapshot,
+                                     "records": [r for _s, rs in pairs for r in rs],
+                                     "sections": [s for s, _rs in pairs]}
+        else:
+            attachment_structures = {"language": "js_ts", "snapshot": snapshot, "records": context_records}
+    attachment = beacon_attachment_index(attachment_structures["snapshot"], outline_nodes,
+                                        {**attachment_structures, "beacons": beacons})
+    attachment_by_line = {b["record"]["line"]: b for b in attachment["blocks"]}
     if report_duplicates:
         _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
-
-    # @beacon[
-    #   id=auto-beacon@apply_js_beacons._js_next_anchor_line_after-kuk8,
-    #   role=apply_js_beacons._js_next_anchor_line_after,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _js_next_anchor_line_after(line_no: int) -> Optional[int]:
-        for idx in range(line_no + 1, n + 1):
-            raw = lines[idx - 1]
-            stripped = raw.lstrip()
-            if not stripped:
-                continue
-            if stripped.startswith("//"):
-                continue
-            if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("*/"):
-                continue
-            return idx
-        return None
-
-    # @beacon[
-    #   id=auto-beacon@apply_js_beacons._header_line_for_node-5itc,
-    #   role=apply_js_beacons._header_line_for_node,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _header_line_for_node(node: dict[str, Any]) -> Optional[str]:
-        ln = node.get("orig_lineno_start_unused")
-        if not isinstance(ln, int) or ln <= 0 or ln > len(lines):
-            return None
-        return lines[ln - 1]
 
     span_sort_lines: dict[int, int] = {}
 
@@ -8368,104 +8135,20 @@ def apply_js_beacons(
         """Preserve JS adjacency policy after subtracting recorded metadata."""
         return _collect_beacon_context(lines, comment_line, context_records, context_mask, context_cleaned, stop_at_pair=False)
 
-    # Pre-pass: for snippet-less beacons (span OR ast), compute anchor lineno.
-    # For span beacons, we *sometimes* auto-upgrade to AST when anchor is a
-    # class/function/method.
-    #
-    # IMPORTANT VUE/JS/TS RULES:
-    # - If a span beacon has an explicit closing delimiter (span_lineno_end is set),
-    #   it is a TRUE SPAN region and must NOT be auto-upgraded to AST.
-    # - If the author explicitly wrote kind=span, preserve that intent.
-    #   Auto-upgrade is only for implicit single-beacon inline anchors.
+    # Attachment and implicit promotion belong to the shared authority.
     for beacon in beacons:
-        kind = beacon.get("kind")
-        start_snippet = beacon.get("start_snippet")
-        b_id = beacon.get("id") or "(no-id)"
-        if kind in {"span", "ast"} and not start_snippet:
-            comment_line = beacon.get("comment_line") or 0
-            if isinstance(comment_line, int) and comment_line > 0:
-                anchor = _js_next_anchor_line_after(comment_line)
-            else:
-                anchor = None
-            if anchor is None:
-                continue
-            beacon["_anchor_lineno"] = anchor
-
-            # Never auto-upgrade an explicit span region (paired opener/closer).
-            if kind == "span" and isinstance(beacon.get("span_lineno_end"), int):
-                continue
-
-            if kind == "span" and bool(beacon.get("kind_explicit")):
-                continue
-
-            ast_candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                ast_type = node.get("ast_type")
-                if ast_type not in {"class", "function", "method", "const_decl", "let_decl", "var_decl"}:
-                    continue
-                ln = node.get("orig_lineno_start_unused")
-                if isinstance(ln, int) and ln == anchor:
-                    ast_candidates.append(node)
-            if kind == "span" and len(ast_candidates) == 1:
-                beacon["kind"] = "ast"
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        if attached:
+            beacon["kind"] = attached["effective_kind"]
+            beacon["_anchor_lineno"] = attached["next_code_line"]
 
     # Pass 1: AST beacons
     for beacon in beacons:
         if beacon.get("kind") != "ast":
             continue
-        b_id = beacon.get("id") or "(no-id)"
-        start_snippet = beacon.get("start_snippet")
-        comment_line = beacon.get("comment_line") or 0
-        anchor_lineno = beacon.get("_anchor_lineno")
-
-        chosen: Optional[dict[str, Any]] = None
-
-        if start_snippet:
-            norm_snip = normalize_for_match(start_snippet)
-            if not norm_snip:
-                continue
-
-            candidates: list[dict[str, Any]] = []
-            for node in ast_nodes:
-                header = _header_line_for_node(node)
-                if header is None:
-                    continue
-                if norm_snip in normalize_for_match(header):
-                    candidates.append(node)
-
-            if not candidates:
-                continue
-
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                after = [
-                    n
-                    for n in candidates
-                    if isinstance(n.get("orig_lineno_start_unused"), int)
-                    and n["orig_lineno_start_unused"] > comment_line
-                ]
-                if len(after) == 1:
-                    chosen = after[0]
-                else:
-                    continue
-        else:
-            anchor = beacon.get("_anchor_lineno")
-            if not isinstance(anchor, int):
-                continue
-            ast_candidates = [
-                node
-                for node in ast_nodes
-                if node.get("ast_type") in {"class", "function", "method", "const_decl", "let_decl", "var_decl"}
-                and isinstance(node.get("orig_lineno_start_unused"), int)
-                and node["orig_lineno_start_unused"] == anchor
-            ]
-            if len(ast_candidates) == 1:
-                chosen = ast_candidates[0]
-            else:
-                continue
-
-        if not chosen:
+        attached = attachment_by_line.get(beacon.get("comment_line"))
+        chosen = attached["anchor"]["node"] if attached and attached["anchor"] else None
+        if chosen is None:
             continue
 
         b_id = (beacon.get("id") or "").strip()
@@ -9240,16 +8923,15 @@ def _beacon_block_extent_for_language(
 #   id=carto-python@decorator-ranges-by-definition,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=ONE pure Python decorator-syntax authority shared by forward beacon attachment, outline/comment-context starts, and reverse beacon identity matching. AST ownership plus tokenizer logical-line boundaries covers stacked/multiline/parenthesized decorators. Builds a whole-file index once; callers may supply the AST from the same source snapshot to avoid reparsing. No I/O, evaluation, mutation, or attachment policy.,
+#   comment=ONE pure Python decorator-syntax authority for the shared attachment index and outline/context starts; AST ownership plus tokenizer logical-line boundaries covers stacked multiline and parenthesized decorators per definition including twins without IO evaluation or mutation.,
 # ]
 def _python_decorator_ranges_by_definition(
     lines: list[str], *, tree: Optional[ast.AST] = None,
 ) -> dict[int, list[tuple[int, int]]]:
     """Map 0-based def/class lines to their owned inclusive decorator ranges.
 
-    This is syntax interpretation, NOT beacon attachment policy. Forward
-    mapping may skip ordinary leading comments; reverse reconciliation keeps
-    its stricter physical-block checks. Both consume these SAME ranges.
+    This is syntax interpretation, NOT beacon attachment policy. Mapping and
+    mutation use these same owned ranges through the shared attachment index.
 
     ``tree``, when supplied, must come from the same ``lines`` snapshot.
     Expression linenos can omit the leading @ and wrapping parentheses, so
@@ -9315,12 +8997,255 @@ def _python_decorator_line_ranges(
     return _python_decorator_ranges_by_definition(lines).get(target_idx0, [])
 
 
+def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=None, records=()) -> list[bool]:
+    """Whole physical rows containing only whitespace and real comments.
+
+    Comment-looking text in strings, a generator's star, and code sharing a
+    comment's row are not gap permission. HTML uses the shared comment-row
+    lexer (including fences); source languages use the lexical byte ranges.
+    """
+    if language == "vue":
+        comments = []
+        if sections is None:
+            sections = [section for section, _records in _vue_section_records(snapshot)]
+        for section in sections:
+            if section["type"] != "script_element":
+                continue
+            a, b = section["content_byte_start"], section["content_byte_end"]
+            local = source_snapshot_from_bytes(snapshot.raw_bytes[a:b])
+            comments.extend({"start": r["start"] + a, "end": r["end"] + a}
+                            for r in source_lexical_evidence(local, "js_ts") if r["certainty"] == "comment")
+    elif language == "markdown":
+        rows = _beacon_comment_rows(snapshot, language, 1, len(snapshot.physical_lines))
+        wrappers = {row["wrapper"]["start"]: row["wrapper"] for row in rows if row["wrapper"]}
+        comments = [{"start": w["start"], "end": w["end"] if w["end"] is not None else
+                     snapshot.byte_offsets[w["boundary_line"] - 1] if w["boundary_line"] else len(snapshot.raw_bytes)}
+                    for w in wrappers.values()]
+    else:
+        comments = [r for r in source_lexical_evidence(snapshot, language)
+                    if r["certainty"] == "comment"]
+    # A missing wrapper's lexical token may run into a later independent
+    # block. Its unowned tail is not gap permission to cross real code.
+    # Recovered complete records restore only their own comment extents.
+    for record in records:
+        opening = record.get("wrapper_open_range")
+        if opening and not record.get("wrapper_range"):
+            for region in comments:
+                if region["start"] <= opening[0] < region["end"]:
+                    region["end"] = min(region["end"], record["read_end"])
+    comments.extend({"start": r["wrapper_range"][0], "end": r["wrapper_range"][1]}
+                    for r in records if r.get("wrapper_range"))
+    comments.extend({"start": a, "end": b} for r in records if r["complete"]
+                    for a, b in (r.get("write_ranges") or []))
+    comments.sort(key=lambda r: (r["start"], r["end"]))
+    result = []
+    for index, line in enumerate(snapshot.physical_lines):
+        left = snapshot.byte_offsets[index]
+        right = snapshot.byte_offset(index + 1, len(line))
+        cursor = left
+        clean = True
+        for region in comments:
+            if region["end"] <= cursor:
+                continue
+            if region["start"] >= right:
+                break
+            if snapshot.raw_bytes[cursor:min(region["start"], right)].strip():
+                clean = False
+                break
+            cursor = min(right, max(cursor, region["end"]))
+        result.append(clean and not snapshot.raw_bytes[cursor:right].strip())
+    return result
+
+
+def _js_owned_decorator_syntax(snapshot: SourceSnapshot, language: str, sections=None) -> dict:
+    """Tree-owned decorators and true declaration rows, including SFC scripts.
+
+    Decorators may be declaration children, export children, or class-body
+    siblings of their method. Only the syntax tree's ownership supplies gap
+    permission. A parse error in one declaration grants no permission there;
+    independent declarations remain available. No source is read or evaluated.
+    """
+    if not _HAVE_TREE_SITTER:
+        return {}
+    if language == "vue":
+        parts = []
+        if sections is None:
+            sections = [section for section, _records in _vue_section_records(snapshot)]
+        for section in sections:
+            if section["type"] != "script_element":
+                continue
+            a, b = section["content_byte_start"], section["content_byte_end"]
+            tag = str(section.get("start_tag") or "").lower()
+            syntax = "tsx" if re.search(r"lang\s*=\s*['\"]?tsx", tag) else "typescript"
+            parts.append((source_snapshot_from_bytes(snapshot.raw_bytes[a:b]),
+                          section["content_start_line"] - 1, syntax))
+    else:
+        ext = os.path.splitext(snapshot.canonical_path)[1].lower()
+        syntax = "tsx" if ext in {".tsx", ".jsx"} else "typescript"
+        parts = [(snapshot, 0, syntax)]
+    result = {}
+    for part, offset, syntax in parts:
+        parser = Parser()
+        parser.language = get_language(syntax)
+        root = parser.parse(part.normalized_text.encode("utf-8")).root_node
+
+        def visit(parent):
+            pending = []
+            for node in parent.named_children:
+                if node.type == "decorator":
+                    pending.append(node)
+                    continue
+                owned = [c for c in node.named_children if c.type == "decorator"]
+                if node.type in {"class_declaration", "method_definition", "export_statement"}:
+                    owned = pending + owned
+                    if owned and not any(d.has_error for d in owned):
+                        declaration = node.child_by_field_name("declaration") if node.type == "export_statement" else node
+                        if declaration is not None:
+                            tokens = [c for c in declaration.children if c.type not in {"decorator", "comment"}]
+                            if tokens:
+                                definition = tokens[0].start_point[0] + offset
+                                ranges = [(d.start_point[0] + offset, d.end_point[0] + offset) for d in owned]
+                                # An inline decorator never hides the declaration on that row.
+                                ranges = [(a, min(b, definition - 1)) for a, b in ranges if a < definition]
+                                result[declaration.start_point[0] + offset] = {
+                                    "definition": definition, "ranges": ranges,
+                                }
+                if node.type != "comment":
+                    pending = []
+                visit(node)
+        visit(root)
+    return result
+
+
+# @beacon[
+#   id=beacon-writeback@beacon_attachment_index,
+#   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=One pure per-language attachment authority over a supplied snapshot outline and structural records; returns physical anchors effective kinds and gap evidence without writes or id-spelling decisions and never adopts explicit or paired spans as AST.,
+# ]
+def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], structures: dict) -> dict:
+    """Index every opener's physical AST/heading attachment and gap evidence.
+
+    ``structures`` is a bundle with ``language`` and the scanner's ``records``;
+    optional ``beacons`` and ``decorator_ranges_by_definition`` reuse projections
+    already computed from these bytes. Lines in the result are 1-based; block
+    keys are original opener byte offsets. ``anchor`` is an outline descriptor
+    (with its node for rendering), not proof that an id belongs to a symbol.
+    Explicit spans and paired implicit spans never attach as AST. Markdown
+    explicit AST retains strictly-next-heading attachment, recording prose;
+    implicit promotion still requires an adjacent heading after comments.
+
+    Mapping and writer-view adapters consume this index; selectors and hygiene
+    can use its richer records without reproducing attachment. No outline
+    builder is called here, so creating the index cannot recurse into mapping.
+    """
+    language = structures["language"]
+    records = structures["records"]
+    lines = list(snapshot.physical_lines)
+    beacons = structures.get("beacons")
+    if beacons is None:
+        beacons = _parse_structural_beacons(language, lines, records=records)
+    projected = {b["comment_line"]: b for b in beacons}
+    comments = _attachment_comment_lines(snapshot, language, structures.get("sections"), records)
+    decorators = structures.get("decorator_ranges_by_definition")
+    js_syntax = {}
+    if language == "python":
+        if decorators is None:
+            decorators = _python_decorator_ranges_by_definition(lines)
+    elif language in {"js_ts", "vue"}:
+        js_syntax = _js_owned_decorator_syntax(snapshot, language, structures.get("sections"))
+        decorators = {key: value["ranges"] for key, value in js_syntax.items()}
+    decorators = decorators or {}
+    decorator_lines = {i for spans in decorators.values() for a, b in spans for i in range(a, b + 1)}
+    eligible = ({"class", "function", "async_function", "const", "const_decl"}
+                if language == "python" else
+                {"class", "function", "method", "const_decl", "let_decl", "var_decl"})
+    anchors = []
+
+    def walk(nodes):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            original = node.get("_md_heading_line") if language == "markdown" else node.get("orig_lineno_start_unused")
+            valid = language == "markdown" or node.get("ast_type") in eligible
+            if valid and isinstance(original, int) and 0 < original <= len(lines):
+                definition = js_syntax.get(original - 1, {}).get("definition", original - 1)
+                anchors.append({"line": definition + 1, "outline_line": original,
+                                "ast_qualname": node.get("ast_qualname"),
+                                "node": node, "decorator_ranges": decorators.get(original - 1, []),
+                                "header": lines[definition]})
+            walk(node.get("children") or [])
+    walk(outline)
+    anchors.sort(key=lambda a: a["line"])
+    blocks = []
+    for record in records:
+        if record["marker"] != "open":
+            continue
+        beacon = projected.get(record["line"])
+        fields = record["fields"]
+        kind = (fields.get("kind") or "span").strip().lower() or "span"
+        explicit = bool(fields.get("kind"))
+        section = record.get("section") or {}
+        first = None
+        gap = {"comment_lines": [], "decorator_lines": [], "blank_lines": [], "prose_lines": []}
+        # Never step out of this section or out of an owning decorator.
+        embedded = record["line"] - 1 in decorator_lines
+        stop = min(len(lines), section.get("end_line", len(lines)))
+        for index in range(record["read_end_line"], stop):
+            if index in decorator_lines:
+                gap["decorator_lines"].append(index + 1)
+            elif not lines[index].strip():
+                gap["blank_lines"].append(index + 1)
+            elif comments[index]:
+                gap["comment_lines"].append(index + 1)
+            else:
+                first = index + 1
+                break
+        anchor = None
+        effective = kind
+        can_promote = (not explicit and not record["closed"] and not record["pair_candidates"]
+                       and not fields.get("start_snippet"))
+        ast_allowed = kind == "ast" or (kind == "span" and can_promote)
+        if language == "markdown":
+            following = [a for a in anchors if a["line"] > record["line"]]
+            if ast_allowed and following:
+                candidate = following[0]
+                if explicit or candidate["line"] == first:
+                    anchor = candidate
+                    effective = "ast"
+                    gap["prose_lines"] = [i + 1 for i in range(record["read_end_line"], candidate["line"] - 1)
+                                           if lines[i].strip() and not comments[i]]
+        elif language in {"python", "js_ts", "vue"} and ast_allowed and not embedded:
+            candidates = [a for a in anchors if a["line"] == first]
+            if len(candidates) == 1:
+                anchor, effective = candidates[0], "ast"
+        blocks.append({"owner": record["opener_range"][0], "record": record,
+                       "beacon": beacon, "anchor": anchor, "effective_kind": effective,
+                       "next_code_line": first, "embedded_in_decorator": embedded, "gap": gap})
+    return {"language": language, "anchors": anchors, "blocks": blocks,
+            "by_opener": {b["owner"]: b for b in blocks}}
+
+
+def _beacon_attachment_outline(snapshot: SourceSnapshot, language: str) -> list[dict]:
+    """Build a same-snapshot outline for non-mapper attachment adapters."""
+    path = snapshot.canonical_path or {
+        "python": "source.py", "js_ts": "source.ts", "vue": "source.vue",
+        "markdown": "source.md",
+    }.get(language, "source")
+    builder = {"python": parse_file_outline, "js_ts": parse_js_ts_outline,
+               "vue": parse_vue_outline, "markdown": parse_markdown_structure}.get(language)
+    if builder is None:
+        return []
+    outline = builder(path, snapshot=snapshot)
+    return outline.get("children", []) if isinstance(outline, dict) else outline
+
+
 # @beacon[
 #   id=auto-beacon@_find_anchor_matched_beacons-anch,
 #   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon. Optional keyword-only decorator_ranges_by_definition= takes the whole-file decorator index precomputed once for the same lines (a whole-file check then parses once, not once per target).,
+#   comment=Compatibility projection of the shared attachment index into legacy beacon/start/end tuples; only complete AST-attached blocks at this physical target are returned and no private gap or kind rule remains.,
 # ]
 def _find_anchor_matched_beacons(
     language: str,
@@ -9330,52 +9255,35 @@ def _find_anchor_matched_beacons(
     *,
     decorator_ranges_by_definition: Optional[dict[int, list[tuple[int, int]]]] = None,
 ) -> list[tuple[dict, int, int]]:
-    """Return ``[(beacon, start_idx, end_idx), ...]`` anchored to the target.
+    """Project complete AST attachments, preserving the public tuple shape.
 
-    Keep the physical def/class line as the target (also used for creates).
-    Only Python gains decorator-aware reachability, from this SAME source
-    snapshot. Do not just move the target to the first decorator: existing
-    writers also place valid beacon blocks after/between decorators.
-
-    ``decorator_ranges_by_definition``, when given, must be
-    ``_python_decorator_ranges_by_definition(lines)`` for the same ``lines``;
-    it replaces the per-call whole-file decorator parse.
+    The index also retains incomplete claimed blocks and gap evidence; this
+    old tuple API cannot express them. Physical selection must use those
+    richer records rather than treating an absent tuple as absence.
+    ``decorator_ranges_by_definition`` must belong to the supplied rows.
     """
-    decorator_ranges = (
-        (
-            decorator_ranges_by_definition.get(target_idx0, [])
-            if decorator_ranges_by_definition is not None
-            else _python_decorator_line_ranges(lines, target_idx0)
-        )
-        if language == "python" and beacons else []
-    )
-    decorator_lines = {
-        idx for start, end in decorator_ranges for idx in range(start, end + 1)
-    }
-    matches: list[tuple[dict, int, int]] = []
-    for b in beacons or []:
-        extent = _beacon_block_extent_for_language(language, lines, b)
-        if extent is None:
-            continue
-        start_idx, end_idx = extent
-        if end_idx >= target_idx0:
-            continue
-        if any(start_idx <= end and end_idx >= start for start, end in decorator_ranges):
-            continue  # A comment INSIDE a decorator is not a leading beacon.
-        anchors = True
-        for k in range(end_idx + 1, target_idx0):
-            if k in decorator_lines:
-                continue
-            line_text = lines[k] if k < len(lines) else ""
-            if not line_text.strip():
-                continue
-            if line_text.lstrip().startswith("<!--") or "@beacon" in line_text or line_text.strip() == "-->":
-                continue
-            anchors = False
-            break
-        if anchors:
-            matches.append((b, start_idx, end_idx))
-    return matches
+    if not beacons:
+        return []
+    snapshot = _source_line_view(lines)
+    if language == "vue":
+        pairs = _vue_section_records(snapshot)
+        records = [r for _s, rs in pairs for r in rs]
+        sections = [s for s, _rs in pairs]
+    else:
+        records, sections = _beacon_edit_records(snapshot, language), None
+    index = beacon_attachment_index(snapshot, _beacon_attachment_outline(snapshot, language), {
+        "language": language, "records": records, "beacons": beacons, "sections": sections,
+        "decorator_ranges_by_definition": decorator_ranges_by_definition,
+    })
+    by_line = {b["record"]["line"]: b for b in index["blocks"]}
+    result = []
+    for beacon in beacons:
+        block = by_line.get(beacon.get("comment_line"))
+        anchor = block["anchor"] if block else None
+        extent = block["record"]["line_extent"] if block else None
+        if anchor and extent and target_idx0 + 1 in {anchor["line"], anchor["outline_line"]}:
+            result.append((beacon, extent[0], extent[1]))
+    return result
 
 
 # @beacon[
