@@ -7,9 +7,8 @@ Commit-1 regression locks for the Lightning Rod beacon mutation seam work:
   mtime) -> os.replace), with an optional ``expected_sha256`` CAS.
 * py/js Case-2 beacon creation is FAIL-CLOSED on an unresolved AST anchor
   (the top-of-file ``insert_idx = 0`` fallback is deleted).
-* The Markdown helper's early control-char sanitize rewrite is routed
-  through the atomic writer, and a normal MD beacon update calls the atomic
-  writer EXACTLY ONCE (zero-preliminary-writes lock, legacy path).
+* Ordinary Markdown updates publish EXACTLY ONCE through the shared byte-edit
+  commit, with no whole-file control-char pre-write or generation serializer.
 """
 
 import asyncio
@@ -237,10 +236,8 @@ def test_js_case2_unresolved_ast_anchor_fails_closed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# MD path: normal update calls the atomic writer EXACTLY ONCE
-# (zero-preliminary-writes lock, legacy path -- the early control-char
-# sanitize only fires on corrupted input and is itself routed through the
-# atomic writer).
+# MD path: ordinary update calls the shared commit EXACTLY ONCE, even with
+# literal controls outside metadata. The generation serializer is forbidden.
 # ---------------------------------------------------------------------------
 
 
@@ -259,7 +256,7 @@ def test_md_update_invokes_atomic_writer_exactly_once(tmp_path, monkeypatch):
         "-->\n"
         "## Target\n"
         "\n"
-        "body\n",
+        "body\x1b\f\u2028\r\n\r\n",
         encoding="utf-8",
     )
     note = (
@@ -269,18 +266,25 @@ def test_md_update_invokes_atomic_writer_exactly_once(tmp_path, monkeypatch):
     )
 
     calls = []
-    real_writer = nmc._write_markdown_lines_sanitized
+    before = md.read_bytes()
+    real_writer = nmc.commit_beacon_edit_plan
 
-    def _counting_writer(file_path, lines, **kwargs):
-        calls.append(str(file_path))
-        return real_writer(file_path, lines, **kwargs)
+    def _counting_writer(plan, **kwargs):
+        calls.append(plan)
+        return real_writer(plan, **kwargs)
 
-    monkeypatch.setattr(nmc, "_write_markdown_lines_sanitized", _counting_writer)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("ordinary update reached whole-document serializer")
+    monkeypatch.setattr(nmc, "commit_beacon_edit_plan", _counting_writer)
+    monkeypatch.setattr(nmc, "_write_markdown_lines_sanitized", forbidden)
     res = nmc.update_beacon_from_node_markdown(
         str(md), "Target #new", note, occurrence=None
     )
     assert res.get("operation") == "updated_beacon", res
-    assert calls == [str(md)]
+    assert len(calls) == 1
+    assert calls[0].snapshot.raw_bytes == before
+    assert calls[0].permitted_structural_effects == ()
+    assert md.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=new,")
     content = md.read_text(encoding="utf-8")
     assert "slice_labels=new," in content
     assert "slice_labels=old," not in content

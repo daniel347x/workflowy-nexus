@@ -326,3 +326,252 @@ def test_unselected_paired_close_cannot_lose_attachment_but_incomplete_close_may
     result = execute(path, "delete")
     assert result.get("success"), result
     assert path.read_bytes() == b"body()\n" + tail
+
+
+LANGUAGES = ["python", "js_ts", "vue", "markdown", "sql", "shell", "yaml"]
+REGIMES = ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"]
+
+
+def legacy(path, language, *, bid="target", labels=True, note=None):
+    """Call the production no-plan writer, including its existing note policy."""
+    if note is None:
+        note = f"BEACON (test)\nid: {bid}\nkind: span\n---\n"
+    return getattr(nmc, f"update_beacon_from_node_{language}")(
+        str(path), "Target #new" if labels else "Target", note,
+    )
+
+
+def assert_outside_edits_identical(before, after, result):
+    """Independently compare each untouched segment in raw byte coordinates."""
+    old_cursor = new_cursor = 0
+    for edit in sorted(result["edited_ranges"], key=lambda e: e["start_byte"]):
+        start, stop = edit["start_byte"], edit["end_byte"]
+        size = start - old_cursor
+        assert before[old_cursor:start] == after[new_cursor:new_cursor + size]
+        old_cursor = stop
+        new_cursor += size + edit["replacement_bytes"]
+    assert before[old_cursor:] == after[new_cursor:]
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize("regime", REGIMES)
+def test_legacy_writers_preserve_every_outside_byte(tmp_path, language, operation, regime):
+    """b8dbedd: every legacy writer globally serializes/sanitizes the file."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    literal = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = (f'TEXT = "{literal}"' + ending).encode()
+    if language == "vue":
+        prefix = b"<script>\n" + prefix
+    if regime == "bom":
+        prefix = b"\xef\xbb\xbf" + prefix
+    opening = (ending.join(block(language)) + ending).encode()
+    body = b"keep_this_code()\r\n" if regime == "mixed" else ("keep_this_code()" + ending).encode()
+    closing = (ending.join(block(language, close=True)) + ending).encode()
+    suffix = (ending.join(block(language, "safe", kind="ast")) + ending + "safe()" + ending).encode()
+    if regime == "trailing":
+        suffix += (ending * 3).encode()
+    if regime == "no-eof":
+        suffix = suffix[:-len(ending)]
+    if language == "vue":
+        suffix += b"\n</script>"
+    raw = prefix + opening + body + closing + suffix
+    path = tmp_path / "source.txt"
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = legacy(path, language, labels=operation == "update")
+    assert result.get("operation") == ("updated_beacon" if operation == "update" else "deleted_beacon"), result
+    written = path.read_bytes()
+    assert written.startswith(prefix) and written.endswith(suffix)
+    assert body in written
+    if operation == "delete":
+        assert written == prefix + body + suffix
+    else:
+        updated = block(language)
+        comment_prefix = {"js_ts": "//   ", "vue": "//   ", "sql": "--   ", "markdown": "  "}.get(language, "#   ")
+        updated.insert(3 if language == "markdown" else 2, f"{comment_prefix}role=Target,")
+        replacement = (ending.join(updated) + ending).encode().replace(b"slice_labels=old,", b"slice_labels=new,")
+        assert written == prefix + replacement + body + closing + suffix
+    assert result.get("success"), result
+    assert_outside_edits_identical(raw, written, result)
+    assert result["before_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert result["after_sha256"] == hashlib.sha256(written).hexdigest()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+
+
+@pytest.mark.parametrize("language,note,source,suffix", [
+    ("python", "AST_QUALNAME: target\n---\n", "def target():\n    return 1", ".py"),
+    ("js_ts", "AST_QUALNAME: target\n---\n", "function target() { return 1; }", ".js"),
+    ("vue", "AST_QUALNAME: vue:script0:target\n---\n", "<script>\nfunction target() { return 1; }\n</script>", ".vue"),
+    ("markdown", "MD_PATH:\n# Target\n---\n", "# Target\nbody", ".md"),
+])
+@pytest.mark.parametrize("regime", REGIMES)
+def test_legacy_create_uses_snapshot_and_preserves_bytes(tmp_path, language, note, source, suffix, regime):
+    """b8dbedd: create normalizes endings/EOF and sanitizes unrelated bytes."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    literal = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
+    prefix = ("<!-- " + literal + " -->" if language in {"vue", "markdown"} else
+              ("// " if language == "js_ts" else "# ") + literal) + ending
+    raw = (prefix + source.replace("\n", ending)).encode()
+    if regime == "mixed":
+        raw += b"\r\n\n"
+    elif regime == "trailing":
+        raw += (ending * 3).encode()
+    elif regime != "no-eof":
+        raw += ending.encode()
+    if regime == "bom":
+        raw = b"\xef\xbb\xbf" + raw
+    path = tmp_path / ("create" + suffix)
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = legacy(path, language, note=note)
+    assert result.get("operation") == "created_beacon", result
+    assert result.get("success"), result
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_legacy_first_row_delete_keeps_bom(tmp_path, language):
+    path = tmp_path / "first.txt"
+    opening = ("\r\n".join(block(language, kind="ast")) + "\r\n").encode()
+    prefix = b"<script>\r\n" if language == "vue" else b""
+    tail = 'TEXT = "\x1b\f\v\x85\u2028\u2029"\r\n\r\n'.encode()
+    if language == "vue":
+        tail += b"</script>"
+    raw = b"\xef\xbb\xbf" + prefix + opening + tail
+    path.write_bytes(raw)
+    result = legacy(path, language, labels=False)
+    assert result.get("success"), result
+    assert path.read_bytes() == b"\xef\xbb\xbf" + prefix + tail
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_legacy_code_crossing_refuses_only_node_and_safe_neighbour_commits(tmp_path, language):
+    """Keep old selectors: their overshoot now refuses instead of deleting code."""
+    path = tmp_path / "crossing.txt"
+    prefix = "<script>\n" if language == "vue" else ""
+    # The first metadata block is incomplete. Old private selectors consume the
+    # safe block's delimiter; the shared record never grants those source bytes.
+    damaged = block(language, kind="ast")
+    damaged = damaged[:-1]
+    code = "# Real code heading" if language == "markdown" else "real_code()"
+    raw = (prefix + "\n".join(damaged) + "\n" + code + "\n" +
+           "\n".join(block(language, "safe", kind="ast")) + "\nsafe_code()\n" +
+           ("</script>" if language == "vue" else "")).encode()
+    path.write_bytes(raw)
+    before = raw, path.stat().st_mtime_ns
+    result = legacy(path, language, labels=False)
+    assert result.get("error_kind") == "plan_mismatch", result
+    assert result["evidence"]["expected"] != result["evidence"]["actual"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    good = legacy(path, language, bid="safe")
+    assert good.get("success"), good
+    assert_outside_edits_identical(raw, path.read_bytes(), good)
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+@pytest.mark.parametrize("fault", ["external_save", "fsync"])
+def test_legacy_commit_failure_is_local_and_next_same_file_node_proceeds(tmp_path, monkeypatch, language, fault):
+    """b8dbedd: no-plan writers have no initial fingerprint or typed failure."""
+    path = tmp_path / "local.txt"
+    raw = ("\n".join(block(language, kind="ast")) + "\ntarget()\n" +
+           "\n".join(block(language, "safe", kind="ast")) + "\nsafe()\n").encode()
+    if language == "vue":
+        raw = b"<script>\n" + raw + b"</script>"
+    path.write_bytes(raw)
+    before = raw, path.stat().st_mtime_ns
+    external = raw + b"\neditor_save()\r\n"
+    state = {}
+    with monkeypatch.context() as patch:
+        if fault == "external_save":
+            original = nmc.read_source_snapshot
+            def observe_then_save(*args, **kwargs):
+                snapshot = original(*args, **kwargs)
+                path.write_bytes(external)
+                state["mtime"] = path.stat().st_mtime_ns
+                return snapshot
+            patch.setattr(nmc, "read_source_snapshot", observe_then_save)
+        else:
+            def fail(*_args, **_kwargs):
+                raise PermissionError("injected fsync failure")
+            patch.setattr(os, "fsync", fail)
+        result = legacy(path, language)
+    assert result.get("error_kind") == ("source_changed_since_plan" if fault == "external_save" else "disk_write_failed"), result
+    assert result.get("error") and result.get("success") is False
+    assert result["evidence"]["expected"] != result["evidence"]["actual"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == ((external, state["mtime"]) if fault == "external_save" else before)
+    assert not list(tmp_path.glob(".beacon_atomic_*"))
+    good_before = path.read_bytes()
+    good = legacy(path, language, bid="safe")
+    assert good.get("success"), good
+    assert_outside_edits_identical(good_before, path.read_bytes(), good)
+
+
+@pytest.mark.parametrize("language,source,qualname,suffix,outline_name", [
+    ("python", "def target():\r\n    return 1", "target", ".py", "parse_file_outline"),
+    ("js_ts", "function target() { return 1; }", "target", ".js", "parse_js_ts_outline"),
+    ("vue", "function target() { return 1; }\r\n</script>", "vue:script0:target", ".vue", "parse_vue_outline"),
+    ("markdown", "# Target\r\nbody", None, ".md", "parse_markdown_structure"),
+])
+def test_legacy_qualname_delete_outline_and_ranges_share_one_snapshot(tmp_path, monkeypatch, language, source, qualname, suffix, outline_name):
+    """A2-D14: old nested deletes parse disk again (Markdown then rereads again)."""
+    path = tmp_path / ("delete" + suffix)
+    opening = ("\r\n".join(block(language, kind="ast")) + "\r\n").encode()
+    prefix = b"\xef\xbb\xbf" + (b"<script>\r\n" if language == "vue" else b"")
+    raw = prefix + opening + source.encode()
+    path.write_bytes(raw)
+    note = f"AST_QUALNAME: {qualname}\n---\n" if qualname else "MD_PATH:\n# Target\n---\n"
+    original_read = nmc.read_source_snapshot
+    original_outline = getattr(nmc, outline_name)
+    observations, outlines = [], []
+    def read(*args, **kwargs):
+        snapshot = original_read(*args, **kwargs)
+        observations.append(snapshot)
+        return snapshot
+    def outline(*args, **kwargs):
+        assert kwargs.get("snapshot") is observations[0]
+        outlines.append(kwargs["snapshot"])
+        return original_outline(*args, **kwargs)
+    monkeypatch.setattr(nmc, "read_source_snapshot", read)
+    monkeypatch.setattr(nmc, outline_name, outline)
+    result = legacy(path, language, labels=False, note=note)
+    assert result.get("operation") == "deleted_beacon", result
+    assert result.get("success"), result
+    assert len(observations) == len(outlines) == 1
+    assert path.read_bytes() == prefix + source.encode()
+
+
+@pytest.mark.parametrize("section,opener,closer,body", [
+    ("template", "<!-- @beacon[", "] -->", "<div>keep</div>"),
+    ("style", "/* @beacon[", "] */", ".keep { color: red; }"),
+])
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize("regime", REGIMES)
+def test_legacy_vue_template_style_capability_keeps_bytes(tmp_path, section, opener, closer, body, operation, regime):
+    """Legacy non-script capabilities stay available; no plan-only gate added."""
+    ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
+    literal = "\x1b\f\v\x85\u2028\u2029" if regime == "controls" else "literal"
+    outside = f'<p title="{literal}">x</p>' if section == "template" else f'.literal {{ content: "{literal}"; }}'
+    prefix = (f"<{section}>" + ending + outside + ending).encode()
+    if regime == "bom":
+        prefix = b"\xef\xbb\xbf" + prefix
+    opening = (ending.join([opener, "id=target,", "slice_labels=old,", "kind=span,", closer]) + ending).encode()
+    content = (body + ("\r\n" if regime == "mixed" else ending)).encode()
+    closing = (ending.join([opener.replace("@beacon[", "@beacon-close["), "id=target,", closer]) + ending).encode()
+    suffix = (ending + f"</{section}>" + ("" if regime == "no-eof" else ending)).encode()
+    if regime == "trailing":
+        suffix += (ending * 3).encode()
+    raw = prefix + opening + content + closing + suffix
+    path = tmp_path / "sections.vue"
+    path.write_bytes(raw)
+    os.chmod(path, 0o744)
+    result = legacy(path, "vue", labels=operation == "update")
+    assert result.get("operation") == ("updated_beacon" if operation == "update" else "deleted_beacon"), result
+    assert result.get("success"), result
+    assert_outside_edits_identical(raw, path.read_bytes(), result)
+    assert path.read_bytes().startswith(prefix) and path.read_bytes().endswith(suffix)
+    assert content in path.read_bytes()
+    if operation == "delete":
+        assert path.read_bytes() == prefix + content + suffix
+    assert stat.S_IMODE(path.stat().st_mode) == 0o744

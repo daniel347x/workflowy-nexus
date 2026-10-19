@@ -9111,7 +9111,7 @@ def _beacon_edit_records(snapshot: SourceSnapshot, language: str) -> list[dict]:
 #   id=beacon-writeback@_parse_snapshot_beacons_for_language,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Pure plan/executor parse from the very snapshot that supplies its hash: physical BOM-free rows with no sanitizer and no source reread; projects shared original-byte records once per actual Vue section.,
+#   comment=Pure writer parse from the very snapshot that supplies its hash: physical BOM-free rows with no sanitizer and no source reread; projects shared original-byte records once per actual Vue section.,
 # ]
 def _parse_snapshot_beacons_for_language(
     snapshot: SourceSnapshot, language: str, *, diagnostics: list | None = None,
@@ -9133,6 +9133,52 @@ def _parse_snapshot_beacons_for_language(
             ))
         return lines, beacons
     return lines, _parse_structural_beacons(language, lines, diagnostics, snapshot=snapshot)
+
+
+# @beacon[
+#   id=beacon-writeback@_commit_beacon_row_changes,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Adapts existing legacy selections to snapshot-owned byte edits and intended states; delegates serialization proof and all publication to beacon_edits without changing selectors or normalizing unrelated source.,
+# ]
+def _commit_beacon_row_changes(
+    snapshot: SourceSnapshot, language: str,
+    changes: list[tuple[int, int, list[str]]], result: dict,
+    *, fields: dict | None = None,
+) -> bool:
+    """Commit selected half-open physical-row intervals, not a rebuilt file.
+
+    The caller retains its existing range/field policy. The record at its
+    selected opener (or dedicated wrapper start) supplies ownership only;
+    an old range crossing code is left for the ONE proof to refuse locally.
+    ``fields`` describes the caller's single replacement/insertion, while
+    deletions independently witness both open and close metadata records.
+    """
+    records = _beacon_edit_records(snapshot, language)
+    edits, witnesses, intents, slots = [], [], [], []
+    for start, stop, rows in changes:
+        record = next((r for r in records if
+                       (r.get("line_extent") and r["line_extent"][0] == start)
+                       or r["line"] == start + 1), None)
+        owner = "insertion" if start == stop else (
+            record["opener_range"][0] if record else "unowned"
+        )
+        if start == stop:
+            slots.append(snapshot.byte_offsets[start])
+        else:
+            witnesses.append(owner)
+        edits.append(source_line_edit(snapshot, start, stop, rows, owner))
+        intent = {"owner": owner, "operation": "present" if rows else "absent",
+                  "marker": record["marker"] if record and start != stop else "open"}
+        if rows:
+            intent.update(complete=True, fields=fields or {})
+        intents.append(intent)
+    committed = commit_beacon_edit_plan(BeaconEditPlan(
+        snapshot, language, tuple(edits), tuple(witnesses), tuple(intents),
+        insertion_slots=tuple(slots),
+    ), scanner=_beacon_edit_records)
+    result.update(committed)
+    return committed["success"]
 
 
 # @beacon[
@@ -9781,6 +9827,7 @@ def _execute_beacon_write_plan(
 #   role=update_beacon_from_node_python,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Keeps legacy Python selection and name/note field policy; observes one snapshot for outlines ranges and fingerprint and publishes only owned byte edits through the shared commit primitive.,
 # ]
 def update_beacon_from_node_python(
     file_path: str,
@@ -9792,6 +9839,8 @@ def update_beacon_from_node_python(
 ) -> Dict[str, Any]:
     """Update/create/delete Python @beacon[...] blocks for a single node.
 
+    Reads one snapshot and publishes bounded byte edits through the shared
+    proof/commit primitive, without changing legacy selection or field policy.
     This helper performs on-disk edits ONLY. It does not touch Workflowy; the
     MCP client is responsible for updating the local /nodes-export cache name
     (and possibly note) to reflect the final state returned here.
@@ -9863,15 +9912,13 @@ def update_beacon_from_node_python(
         "operation": "noop",
     }
 
-    # Load file lines once.
+    # One observation supplies selection, secondary outlines, ranges and hash.
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "python")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    beacons = parse_python_beacon_blocks(lines)
 
     # Helper: locate beacon block by id and return (start_idx,end_idx,comment_line).
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
@@ -9983,13 +10030,9 @@ def update_beacon_from_node_python(
                     )
                     if _close:
                         ranges.append(_close)
-                new_lines = [
-                    line
-                    for i, line in enumerate(lines)
-                    if not any(a <= i <= b for a, b in ranges)
-                ]
                 try:
-                    _write_markdown_lines_sanitized(file_path, new_lines)
+                    if not _commit_beacon_row_changes(snapshot, "python", [(a, b + 1, []) for a, b in ranges], result):
+                        return result
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -10033,9 +10076,10 @@ def update_beacon_from_node_python(
                 comment_text=comment_val,
             )
             new_block = _indent_beacon_block(new_block, lines, start_idx)
-            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
-                _write_markdown_lines_sanitized(file_path, new_lines)
+                if not _commit_beacon_row_changes(snapshot, "python", [(start_idx, end_idx + 1, new_block)], result,
+                        fields={"id": beacon_id, "slice_labels": slice_labels_canon, "comment": comment_val or None}):
+                    return result
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -10065,7 +10109,7 @@ def update_beacon_from_node_python(
     # we do not delete anything.
     def _delete_beacon_for_ast_qualname(target_ast_qualname: str) -> Optional[str]:
         try:
-            outline_nodes = parse_file_outline(file_path)
+            outline_nodes = parse_file_outline(file_path, snapshot=snapshot)
         except Exception as e:  # noqa: BLE001
             print(
                 "[CARTOGRAPHER] update_beacon_from_node_python delete-abort "
@@ -10119,13 +10163,9 @@ def update_beacon_from_node_python(
             )
             if _close:
                 ranges.append(_close)
-        new_lines = [
-            line
-            for i, line in enumerate(lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "python", [(a, b + 1, []) for a, b in ranges], result):
+                return None
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return None
@@ -10170,7 +10210,7 @@ def update_beacon_from_node_python(
         # Insert above the AST node header line (best-effort): use
         # parse_file_outline to discover the node and its start line.
         try:
-            outline_nodes = parse_file_outline(file_path)
+            outline_nodes = parse_file_outline(file_path, snapshot=snapshot)
         except Exception:
             outline_nodes = []
 
@@ -10234,9 +10274,10 @@ def update_beacon_from_node_python(
                     comment_text=None,
                 )
                 new_block = _indent_beacon_block(new_block, lines, _a_start)
-                new_lines = lines[:_a_start] + new_block + lines[_a_end + 1:]
                 try:
-                    _write_markdown_lines_sanitized(file_path, new_lines)
+                    if not _commit_beacon_row_changes(snapshot, "python", [(_a_start, _a_end + 1, new_block)], result,
+                            fields={"id": _existing_id, "slice_labels": slice_labels_canon, "comment": None}):
+                        return result
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -10264,9 +10305,10 @@ def update_beacon_from_node_python(
             comment_text=_comment_val,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "python", [(insert_idx, insert_idx, new_block)], result,
+                    fields={"id": simple_id, "slice_labels": slice_labels_canon, "comment": None}):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -10306,6 +10348,7 @@ def update_beacon_from_node_python(
 #   role=update_beacon_from_node_js_ts,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Keeps legacy JS/TS selection and name/note field policy; one snapshot feeds outlines ranges and fingerprint and owned byte edits use the shared proof and publisher.,
 # ]
 def update_beacon_from_node_js_ts(
     file_path: str,
@@ -10317,7 +10360,8 @@ def update_beacon_from_node_js_ts(
 ) -> Dict[str, Any]:
     """Update/create/delete JS/TS @beacon[...] blocks for a single node.
 
-    Mirrors the Python helper but uses JS/TS beacons and Tree-sitter outlines.
+    Mirrors the Python helper but uses JS/TS beacons and Tree-sitter outlines
+    from one snapshot, committing bounded edits through the shared primitive.
     See update_beacon_from_node_python for the source-of-truth policy.
     """
     _assert_write_intent_plan_pair(write_intent, write_plan)
@@ -10361,13 +10405,11 @@ def update_beacon_from_node_js_ts(
     }
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "js_ts")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    beacons = parse_js_beacon_blocks(lines)
 
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
         bid = (bid or "").strip()
@@ -10481,13 +10523,9 @@ def update_beacon_from_node_js_ts(
                     )
                     if _close:
                         ranges.append(_close)
-                new_lines = [
-                    line
-                    for i, line in enumerate(lines)
-                    if not any(a <= i <= b for a, b in ranges)
-                ]
                 try:
-                    _write_markdown_lines_sanitized(file_path, new_lines)
+                    if not _commit_beacon_row_changes(snapshot, "js_ts", [(a, b + 1, []) for a, b in ranges], result):
+                        return result
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -10530,9 +10568,10 @@ def update_beacon_from_node_js_ts(
                 comment_text=comment_val,
             )
             new_block = _indent_beacon_block(new_block, lines, start_idx)
-            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
-                _write_markdown_lines_sanitized(file_path, new_lines)
+                if not _commit_beacon_row_changes(snapshot, "js_ts", [(start_idx, end_idx + 1, new_block)], result,
+                        fields={"id": beacon_id, "slice_labels": slice_labels_canon, "comment": comment_val or None}):
+                    return result
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -10561,7 +10600,7 @@ def update_beacon_from_node_js_ts(
     # no deletion.
     def _delete_beacon_for_ast_qualname_js_ts(target_ast_qualname: str) -> Optional[str]:
         try:
-            outline_nodes = parse_js_ts_outline(file_path)
+            outline_nodes = parse_js_ts_outline(file_path, snapshot=snapshot)
         except Exception as e:  # noqa: BLE001
             print(
                 "[CARTOGRAPHER] update_beacon_from_node_js_ts delete-abort "
@@ -10613,13 +10652,9 @@ def update_beacon_from_node_js_ts(
             )
             if _close:
                 ranges.append(_close)
-        new_lines = [
-            line
-            for i, line in enumerate(lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "js_ts", [(a, b + 1, []) for a, b in ranges], result):
+                return None
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return None
@@ -10663,7 +10698,7 @@ def update_beacon_from_node_js_ts(
 
         target_line: Optional[int] = None
         try:
-            outline_nodes = parse_js_ts_outline(file_path)
+            outline_nodes = parse_js_ts_outline(file_path, snapshot=snapshot)
         except Exception as e:
             outline_nodes = []
 
@@ -10725,9 +10760,10 @@ def update_beacon_from_node_js_ts(
                     comment_text=None,
                 )
                 new_block = _indent_beacon_block(new_block, lines, _a_start)
-                new_lines = lines[:_a_start] + new_block + lines[_a_end + 1:]
                 try:
-                    _write_markdown_lines_sanitized(file_path, new_lines)
+                    if not _commit_beacon_row_changes(snapshot, "js_ts", [(_a_start, _a_end + 1, new_block)], result,
+                            fields={"id": _existing_id, "slice_labels": slice_labels_canon, "comment": None}):
+                        return result
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -10754,9 +10790,10 @@ def update_beacon_from_node_js_ts(
             comment_text=_comment_val,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "js_ts", [(insert_idx, insert_idx, new_block)], result,
+                    fields={"id": simple_id, "slice_labels": slice_labels_canon, "comment": None}):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -10821,6 +10858,7 @@ def _find_vue_beacon_block_by_exact_id(lines: list[str], bid: str) -> Optional[t
 #   role=ƒ update_beacon_from_node_vue(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
+#   comment=Keeps legacy Vue window selection and section capabilities; one snapshot feeds section parsing and outlines and every final write delegates owned byte edits to the shared publisher.,
 # ]
 def update_beacon_from_node_vue(
     file_path: str,
@@ -10838,7 +10876,8 @@ def update_beacon_from_node_vue(
     - Template blocks: SPAN beacons only (HTML comment syntax).
     - Style blocks: SPAN beacons only (/* ... */ syntax).
 
-    This helper performs on-disk edits ONLY.
+    This helper performs on-disk edits ONLY, from one snapshot through the
+    shared byte-edit proof/publisher; existing section selection is unchanged.
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
@@ -10884,9 +10923,9 @@ def update_beacon_from_node_vue(
         return result
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            source_text = f.read()
-        lines = source_text.splitlines()
+        snapshot = read_source_snapshot(file_path)
+        source_text = snapshot.normalized_text
+        lines = list(snapshot.physical_lines)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
@@ -10955,10 +10994,10 @@ def update_beacon_from_node_vue(
     # If we have a note beacon id but no AST_QUALNAME, we don't know which section;
     # we fall back to searching the whole file for the id.
 
-    def _write_lines(new_lines: list[str]) -> bool:
+    def _write_lines(changes: list[tuple[int, int, list[str]]], *, fields: dict | None = None) -> bool:
+        """Delegate selected Vue rows to the shared section-aware byte commit."""
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
-            return True
+            return _commit_beacon_row_changes(snapshot, "vue", changes, result, fields=fields)
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return False
@@ -10978,7 +11017,7 @@ def update_beacon_from_node_vue(
         show_span: Optional[bool],
         comment_text: Optional[str],
     ) -> bool:
-        """Update first matching @beacon[ id=...] block in [window_lo,window_hi] (1-based inclusive)."""
+        """Select the first matching window block as before; publish owned bytes."""
 
         # Find start line containing '@beacon['
         start_idx: int | None = None
@@ -11061,8 +11100,9 @@ def update_beacon_from_node_vue(
             new_block.append("] */")
 
         new_block = _indent_beacon_block(new_block, lines, start_idx)
-        new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
-        return _write_lines(new_lines)
+        return _write_lines([(start_idx, end_idx + 1, new_block)], fields={
+            "id": bid, "slice_labels": slice_labels, "comment": comment_text or None,
+        })
 
     # ------------------------------
     # Case 1: Update/create based on explicit beacon_id in note
@@ -11108,12 +11148,7 @@ def update_beacon_from_node_vue(
             )
             if close_extent:
                 ranges.append(close_extent)
-            new_lines = [
-                line
-                for i, line in enumerate(lines)
-                if not any(a <= i <= b for a, b in ranges)
-            ]
-            if not _write_lines(new_lines):
+            if not _write_lines([(a, b + 1, []) for a, b in ranges]):
                 return result
             result.update({
                 "operation": "deleted_beacon",
@@ -11152,6 +11187,8 @@ def update_beacon_from_node_vue(
                     "comment": comment_val,
                 })
                 return result
+            if result.get("error"):
+                return result
 
         # Template blocks (HTML comments)
         for tb in [b for b in blocks if b.get("type") == "template_element"]:
@@ -11175,6 +11212,8 @@ def update_beacon_from_node_vue(
                     "comment": comment_val,
                 })
                 return result
+            if result.get("error"):
+                return result
 
         # Style blocks (CSS block comments)
         for sb in [b for b in blocks if b.get("type") == "style_element"]:
@@ -11197,6 +11236,8 @@ def update_beacon_from_node_vue(
                     "slice_labels": slice_labels_canon,
                     "comment": comment_val,
                 })
+                return result
+            if result.get("error"):
                 return result
 
         # If not found, fall back to "create" for scripts when AST_QUALNAME is present.
@@ -11283,9 +11324,9 @@ def update_beacon_from_node_vue(
             new_block.append(f"//   comment={_comment_val},")
         new_block.append("// ]")
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
-
-        if not _write_lines(new_lines):
+        if not _write_lines([(insert_idx, insert_idx, new_block)], fields={
+            "id": simple_id, "slice_labels": slice_labels_canon, "comment": None,
+        }):
             return result
 
         # For script blocks, reuse JS/TS cache note semantics.
@@ -11305,7 +11346,7 @@ def update_beacon_from_node_vue(
     if ast_qualname and not tags and not beacon_id:
         # Use the current Cartographer mapping to find the beacon id, then delete it.
         try:
-            outline = parse_vue_outline(file_path)
+            outline = parse_vue_outline(file_path, snapshot=snapshot)
         except Exception:
             outline = []
 
@@ -11356,12 +11397,7 @@ def update_beacon_from_node_vue(
             _close = _find_beacon_close_block_extent("vue", lines, found_id, search_from_idx=j)
             if _close:
                 ranges.append(_close)
-            new_lines = [
-                line
-                for _i, line in enumerate(lines)
-                if not any(a <= _i <= b for a, b in ranges)
-            ]
-            if not _write_lines(new_lines):
+            if not _write_lines([(a, b + 1, []) for a, b in ranges]):
                 return result
             result.update({
                 "operation": "deleted_beacon",
@@ -11388,7 +11424,7 @@ def update_beacon_from_node_vue(
 #   role=ƒ update_beacon_from_node_markdown(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-fwd-markdown,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Per-node Markdown beacon write helper called once for EVERY bulk-apply candidate during F12+3 step [3]. Cases 1a/1b/1c handle update/recreate/delete; Case 2 handles tag-driven creation with idempotency guard (Fix A from commit d80b3df). Per-call cost dominates F12+3 wall-clock time when bulk-apply touches all ~533 candidates.,
+#   comment=Per-node Markdown update/recreate/delete and tag-driven creation with existing selection and field policy; one raw snapshot feeds outline ranges and hash and only bounded metadata bytes are published; ordinary edits never pre-sanitize the file.,
 # ]
 def update_beacon_from_node_markdown(
     file_path: str,
@@ -11403,6 +11439,10 @@ def update_beacon_from_node_markdown(
 
     Uses MD_PATH to locate the heading and follows the same name-tag-only
     slice_labels semantics as the Python/JS/TS helpers.
+
+    One raw snapshot supplies all file/outline reads and the commit fingerprint.
+    Only selected metadata changes; whole-document C0 cleanup belongs to the
+    separate explicit claimed repair, never to an ordinary label edit.
 
     DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
     ---------------------------------------------------------
@@ -11461,21 +11501,11 @@ def update_beacon_from_node_markdown(
     }
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            raw_text = f.read()
-        safe_text = _strip_disallowed_markdown_control_chars(raw_text)
-        if safe_text != raw_text:
-            # COMMIT-1 SWEEP (SPEC v5 §7): the legacy raw truncate-write is
-            # routed through the ONE atomic writer. (On the Lightning Rod
-            # mutation plan/commit path this sanitize stays IN-MEMORY ONLY
-            # -- zero preliminary writes; see the write_plan branch.)
-            _write_markdown_lines_sanitized(file_path, _markdown_source_lines(safe_text))
-        lines = _markdown_source_lines(safe_text)
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "markdown")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    beacons = parse_markdown_beacon_blocks(lines)
 
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
         bid = (bid or "").strip()
@@ -11597,13 +11627,9 @@ def update_beacon_from_node_markdown(
                     )
                     if _close:
                         ranges.append(_close)
-                new_lines = [
-                    line
-                    for i, line in enumerate(lines)
-                    if not any(a <= i <= b for a, b in ranges)
-                ]
                 try:
-                    _write_markdown_lines_sanitized(file_path, new_lines)
+                    if not _commit_beacon_row_changes(snapshot, "markdown", [(a, b + 1, []) for a, b in ranges], result):
+                        return result
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -11645,9 +11671,11 @@ def update_beacon_from_node_markdown(
                 show_span=show_span_to_write,
                 comment_text=comment_val,
             )
-            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
-                _write_markdown_lines_sanitized(file_path, new_lines)
+                if not _commit_beacon_row_changes(snapshot, "markdown", [(start_idx, end_idx + 1, new_block)], result,
+                        fields={"id": beacon_id, "slice_labels": slice_labels_canon,
+                                "comment": decode_workflowy_transport_entities_for_markdown_source(comment_val) or None}):
+                    return result
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -11734,9 +11762,11 @@ def update_beacon_from_node_markdown(
                 comment_text=comment_val,
             )
             new_block = _indent_beacon_block(new_block, lines, insert_idx)
-            new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
             try:
-                _write_markdown_lines_sanitized(file_path, new_lines)
+                if not _commit_beacon_row_changes(snapshot, "markdown", [(insert_idx, insert_idx, new_block)], result,
+                        fields={"id": beacon_id, "slice_labels": slice_labels_canon or None,
+                                "comment": decode_workflowy_transport_entities_for_markdown_source(comment_val) or None}):
+                    return result
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -11761,7 +11791,7 @@ def update_beacon_from_node_markdown(
             return None
 
         try:
-            outline_nodes = parse_markdown_structure(file_path)
+            outline_nodes = parse_markdown_structure(file_path, snapshot=snapshot)
         except Exception as e:  # noqa: BLE001
             print(
                 "[CARTOGRAPHER] update_beacon_from_node_markdown delete-abort "
@@ -11821,17 +11851,8 @@ def update_beacon_from_node_markdown(
         if not bid:
             return None
 
-        # Re-open file after parse_markdown_structure (which may have rewritten it)
-        # and compute fresh beacon locations.
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                current_text = _strip_disallowed_markdown_control_chars(f.read())
-            current_lines = _markdown_source_lines(current_text)
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"failed_to_read_file: {e}"
-            return None
-
-        current_beacons = parse_markdown_beacon_blocks(current_lines)
+        # Outline selection and deletion geometry use the same observation.
+        current_lines, current_beacons = lines, beacons
 
         def _find_block_by_id(local_bid: str) -> Optional[tuple[int, int, int]]:
             local_bid = (local_bid or "").strip()
@@ -11886,13 +11907,9 @@ def update_beacon_from_node_markdown(
             )
             if _close:
                 ranges.append(_close)
-        new_lines = [
-            line
-            for i, line in enumerate(current_lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "markdown", [(a, b + 1, []) for a, b in ranges], result):
+                return None
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return None
@@ -12057,9 +12074,10 @@ def update_beacon_from_node_markdown(
                 show_span=existing_show_span,
                 comment_text=_case2_comment,
             )
-            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
-                _write_markdown_lines_sanitized(file_path, new_lines)
+                if not _commit_beacon_row_changes(snapshot, "markdown", [(start_idx, end_idx + 1, new_block)], result,
+                        fields={"id": existing_id, "slice_labels": slice_labels_canon, "comment": None}):
+                    return result
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -12088,9 +12106,10 @@ def update_beacon_from_node_markdown(
             comment_text=_case2_comment,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
-        new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "markdown", [(insert_idx, insert_idx, new_block)], result,
+                    fields={"id": simple_id, "slice_labels": slice_labels_canon, "comment": None}):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -12114,6 +12133,7 @@ def update_beacon_from_node_markdown(
 #   role=ƒ update_beacon_from_node_sql(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
+#   comment=Keeps existing SQL id and name/note policy; selects from one snapshot and commits owned metadata bytes through the shared proof and binary publisher.,
 # ]
 def update_beacon_from_node_sql(
     file_path: str,
@@ -12127,6 +12147,9 @@ def update_beacon_from_node_sql(
 
     Currently supports updating role/slice_labels/comment for an existing
     @beacon[...] block identified by id=... in the Workflowy note.
+
+    Selection and fingerprint share one snapshot; final IO is delegated to
+    the bounded byte-edit publisher without serializing unrelated source.
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
@@ -12169,14 +12192,11 @@ def update_beacon_from_node_sql(
         return result
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "sql")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    # Use robust parser
-    beacons = parse_sql_beacon_blocks(lines)
 
     existing_show_span: Optional[bool] = None
     for b in beacons:
@@ -12262,13 +12282,9 @@ def update_beacon_from_node_sql(
             close_extent = _find_beacon_close_block_extent("sql", lines, beacon_id, search_from_idx=end_idx + 1)
             if close_extent:
                 ranges.append(close_extent)
-        new_lines = [
-            line
-            for i, line in enumerate(lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "sql", [(a, b + 1, []) for a, b in ranges], result):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -12316,10 +12332,10 @@ def update_beacon_from_node_sql(
         comment_text=comment_val,
     )
     new_block = _indent_beacon_block(new_block, lines, start_idx)
-    new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
-
     try:
-        _write_markdown_lines_sanitized(file_path, new_lines)
+        if not _commit_beacon_row_changes(snapshot, "sql", [(start_idx, end_idx + 1, new_block)], result,
+                fields={"id": beacon_id, "slice_labels": slice_labels_canon, "comment": comment_val or None}):
+            return result
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result
@@ -12340,6 +12356,7 @@ def update_beacon_from_node_sql(
 #   role=ƒ update_beacon_from_node_shell(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
+#   comment=Keeps existing shell id and name/note policy; one snapshot supplies selection and fingerprint and owned metadata bytes use the shared proof and binary publisher.,
 # ]
 def update_beacon_from_node_shell(
     file_path: str,
@@ -12351,6 +12368,7 @@ def update_beacon_from_node_shell(
 ) -> Dict[str, Any]:
     """Update an existing shell span beacon's metadata for a single node.
 
+    One snapshot supplies selection and the bounded byte-edit commit hash.
     See update_beacon_from_node_python for the source-of-truth policy.
     """
     _assert_write_intent_plan_pair(write_intent, write_plan)
@@ -12392,14 +12410,11 @@ def update_beacon_from_node_shell(
         return result
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "shell")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    # Use robust parser instead of manual scan
-    beacons = parse_sh_beacon_blocks(lines)
 
     existing_show_span: Optional[bool] = None
     for b in beacons:
@@ -12486,13 +12501,9 @@ def update_beacon_from_node_shell(
             close_extent = _find_beacon_close_block_extent("shell", lines, beacon_id, search_from_idx=end_idx + 1)
             if close_extent:
                 ranges.append(close_extent)
-        new_lines = [
-            line
-            for i, line in enumerate(lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "shell", [(a, b + 1, []) for a, b in ranges], result):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -12540,10 +12551,10 @@ def update_beacon_from_node_shell(
         comment_text=comment_val,
     )
     new_block = _indent_beacon_block(new_block, lines, start_idx)
-    new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
-
     try:
-        _write_markdown_lines_sanitized(file_path, new_lines)
+        if not _commit_beacon_row_changes(snapshot, "shell", [(start_idx, end_idx + 1, new_block)], result,
+                fields={"id": beacon_id, "slice_labels": slice_labels_canon, "comment": comment_val or None}):
+            return result
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result
@@ -12564,6 +12575,7 @@ def update_beacon_from_node_shell(
 #   role=ƒ update_beacon_from_node_yaml(file_path: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
+#   comment=Keeps existing YAML id and name/note policy; one snapshot supplies selection and fingerprint and owned metadata bytes use the shared proof and binary publisher.,
 # ]
 def update_beacon_from_node_yaml(
     file_path: str,
@@ -12575,6 +12587,7 @@ def update_beacon_from_node_yaml(
 ) -> Dict[str, Any]:
     """Update an existing YAML span beacon's metadata for a single node.
 
+    One snapshot supplies selection and the bounded byte-edit commit hash.
     See update_beacon_from_node_python for the source-of-truth policy.
     """
     _assert_write_intent_plan_pair(write_intent, write_plan)
@@ -12616,14 +12629,11 @@ def update_beacon_from_node_yaml(
         return result
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        snapshot = read_source_snapshot(file_path)
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, "yaml")
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
         return result
-
-    # Use robust parser
-    beacons = parse_yaml_beacon_blocks(lines)
 
     existing_show_span: Optional[bool] = None
     for b in beacons:
@@ -12708,13 +12718,9 @@ def update_beacon_from_node_yaml(
             close_extent = _find_beacon_close_block_extent("yaml", lines, beacon_id, search_from_idx=end_idx + 1)
             if close_extent:
                 ranges.append(close_extent)
-        new_lines = [
-            line
-            for i, line in enumerate(lines)
-            if not any(a <= i <= b for a, b in ranges)
-        ]
         try:
-            _write_markdown_lines_sanitized(file_path, new_lines)
+            if not _commit_beacon_row_changes(snapshot, "yaml", [(a, b + 1, []) for a, b in ranges], result):
+                return result
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -12762,10 +12768,10 @@ def update_beacon_from_node_yaml(
         comment_text=comment_val,
     )
     new_block = _indent_beacon_block(new_block, lines, start_idx)
-    new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
-
     try:
-        _write_markdown_lines_sanitized(file_path, new_lines)
+        if not _commit_beacon_row_changes(snapshot, "yaml", [(start_idx, end_idx + 1, new_block)], result,
+                fields={"id": beacon_id, "slice_labels": slice_labels_canon, "comment": comment_val or None}):
+            return result
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result

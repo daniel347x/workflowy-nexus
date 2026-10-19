@@ -146,11 +146,12 @@ Remaining limits are separate from that structural contract:
 - The check's writer view tests updates on mapped symbols, not every possible
   create operation. A structural record's field/subrange ownership is not a
   claim that every legacy writer already uses byte-local splices.
-- Planned tag mutations now splice snapshot-owned bytes and use the shared
+- Planned and no-plan legacy tag mutations now splice snapshot-owned bytes and use the shared
   binary atomic commit, preserving the BOM, physical endings, literal controls
-  and EOF outside the edit. The no-plan legacy writers still use the old line
-  serializer pending their byte-edit migration; the scanner alone does not
-  repair those writer paths.
+  and EOF outside the edit. Legacy target selection is unchanged: a range
+  crossing unowned code is refused for that node with `plan_mismatch` evidence,
+  not repaired by the commit guard. Ordinary Markdown label edits never run a
+  whole-document C0 cleanup; that remains an explicit claimed repair.
 - Vue template/style tag deltas remain outside the existing script-only
   writer capability (`operation_not_supported_for_target`). Their parser and
   mapper views are section-local and template records are counted once.
