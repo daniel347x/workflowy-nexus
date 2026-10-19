@@ -246,6 +246,16 @@ def test_fields_occurrences_quotes_unknowns_and_inline_ambiguity():
         assert bool(own["write_ranges"]) is not conflicting
         assert own["pair_state"] == ("ambiguous" if conflicting else "open_only")
         assert repeated[1]["fields"]["id"] == "neighbour" and repeated[1]["write_ranges"]
+    # Only MATCHING quotes protect delimiters. A human apostrophe or an
+    # unmatched quote must not manufacture an incomplete/unwritable block.
+    for comment in ["Dan's block", "unpaired ' text", 'unpaired " text',
+                    "'Dan's quoted, kind=ast ] block'", '"quoted, kind=ast ] block"']:
+        rows = [f"# @beacon[ id=x, kind=ast, comment={comment}, ]", *block("python", "safe")]
+        _, records = scan("python", rows)
+        expected = comment[1:-1] if comment[0] in "\"'" and comment[-1] == comment[0] else comment
+        assert records[0]["complete"] and records[0]["line_extent"] == (0, 0)
+        assert records[0]["fields"]["comment"] == expected
+        assert records[1]["fields"]["id"] == "safe" and records[1]["write_ranges"]
 
 
 @pytest.mark.parametrize("language", PARSERS)

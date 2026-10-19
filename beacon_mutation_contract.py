@@ -363,21 +363,14 @@ def normalize_beacon_id(value: Any) -> str:
 def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[tuple[int, str]]:
     """Split only unquoted commas followed by a known key, never label commas."""
     starts = [0]
-    quote = ""
-    escaped = False
+    quote_until = -1
     for i, ch in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and quote:
-            escaped = True
-            continue
-        if quote:
-            if ch == quote:
-                quote = ""
+        if i <= quote_until:
             continue
         if ch in "\"'":
-            quote = ch
+            end = _beacon_quote_end(text, i)
+            if end is not None:
+                quote_until = end
         elif ch == ",":
             m = _BEACON_FIELD_START_RE.match(text[i + 1:].lstrip())
             if m and m.group(1) in BEACON_FIELD_KEYS:
@@ -395,6 +388,25 @@ def _beacon_inline_field_chunks(text: str, split_comment: bool = False) -> list[
         raw = text[start:(starts[k + 1] - 1 if k + 1 < len(starts) else len(text))]
         chunks.append((start + len(raw) - len(raw.lstrip()), raw.strip()))
     return chunks
+
+
+def _beacon_quote_end(text: str, start: int) -> int | None:
+    """Matching quotes protect delimiters; word apostrophes are punctuation."""
+    quote = text[start]
+    if quote == "'" and start > 0 and start + 1 < len(text) and text[start - 1].isalnum() and text[start + 1].isalnum():
+        return None
+    escaped = False
+    for index in range(start + 1, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == quote:
+            if quote == "'" and index + 1 < len(text) and text[index - 1].isalnum() and text[index + 1].isalnum():
+                continue
+            return index
+    return None
 
 
 # @beacon[

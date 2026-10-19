@@ -12,7 +12,7 @@ import hashlib
 import os
 import re
 
-from beacon_mutation_contract import parse_beacon_field_lines
+from beacon_mutation_contract import parse_beacon_field_lines, _beacon_quote_end
 
 
 # @beacon[
@@ -144,23 +144,16 @@ def _beacon_marker(text: str) -> tuple[str, int] | None:
 
 
 def _beacon_inline_bracket(text: str) -> int | None:
-    """A final unquoted bracket, not brackets embedded in a field's value."""
-    quote = ""
-    escaped = False
+    """A final bracket outside matching quotes and a field's nested brackets."""
+    quote_until = -1
     depth = 0
     for index, char in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if char == "\\" and quote:
-            escaped = True
-            continue
-        if quote:
-            if char == quote:
-                quote = ""
+        if index <= quote_until:
             continue
         if char in "\"'":
-            quote = char
+            end = _beacon_quote_end(text, index)
+            if end is not None:
+                quote_until = end
         elif char == "[":
             depth += 1
         elif char == "]":
