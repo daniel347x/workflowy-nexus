@@ -775,6 +775,97 @@ async def test_job_debug_path_failure_keeps_original_best_effort_semantics(scrub
     assert context.job_control.cpu_failure is None, "best-effort debug failure latched as operational failure"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["normal", "dry", "resolver-update-fail", "poison-update-fail", "threshold"])
+async def test_folder_group_plan_keeps_loop_migrations_and_strict_file_decisions(task_core_environment, monkeypatch, case):
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    from workflowy_mcp.models import NetworkError
+    env = task_core_environment
+    root = env.path / "repository"
+    root.mkdir()
+    present = root / "present.py"
+    present.write_text("def present():\n    return 1\n", encoding="utf-8")
+    folder_id, file_id, missing_id = (node_uuid(name) for name in ("folder", "file", "missing"))
+    old_note = f"Path: {present}\nLINE COUNT: 2\n\nuser suffix\n"
+    if case == "poison-update-fail":
+        old_note = "Path: repository\nLINE COUNT: 2\n\nuser suffix\n"
+    if case == "threshold":
+        old_note = "Path: present.py\nLINE COUNT: 2\n\nuser suffix\n"
+    nodes = [{"id": folder_id, "name": "📂 repository", "note": f"Root: {root}"},
+             {"id": file_id, "name": "🐍 present.py #cosmetic", "note": old_note, "parent_id": folder_id},
+             {"id": node_uuid("prose"), "name": "notes", "note": "prose\nPath: missing-example.py", "parent_id": folder_id}]
+    if case == "threshold":
+        nodes.append({"id": missing_id, "name": "🐍 missing.py", "note": "Path: missing.py", "parent_id": folder_id})
+    client = make_boundary_capable(SimpleNamespace(), nodes=nodes)
+    original_advance, original_plan = nexus._advance_carto_folder_groups, nexus._plan_carto_folder_groups
+    owner, loop_thread = asyncio.current_task(), threading.get_ident()
+    maps, events, advances = [], [], []
+    def planned(*args):
+        # Constructing an unstarted data generator is constant loop work.
+        maps.append(args[1])
+        return original_plan(*args)
+    def advance(*args):
+        assert threading.get_ident() != loop_thread, "folder topology planned on event loop"
+        assert current_operation_cache(required=False) is None and runtime.current_carto_job_context() is None
+        assert MUTATION_LOCK_STATE.get() is None
+        advances.append(True)
+        return original_advance(*args)
+    def no_index(*args):
+        raise AssertionError("folder rebuilt the global index despite a valid authority pin")
+    monkeypatch.setattr(nexus, "_plan_carto_folder_groups", planned)
+    monkeypatch.setattr(nexus, "_advance_carto_folder_groups", advance)
+    monkeypatch.setattr(nexus, "_index_carto_export_nodes", no_index)
+    monkeypatch.setattr(nexus, "get_server_config", lambda: SimpleNamespace(governance=SimpleNamespace(carto_folder_file_delete_threshold=0)))
+    async def update(node_id, request):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        assert current_operation_cache().operation_id == operation_id and node_id == file_id
+        assert request.name is None and request.layoutMode is None
+        # H's segment migration uses splitlines/join (unlike FILE count merge).
+        assert request.note == "Path: present.py\nLINE COUNT: 2\n\nuser suffix"
+        events.append("migration")
+        if case.endswith("update-fail"):
+            raise RuntimeError("fixture migration update failed")
+    async def refresh(**kwargs):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        assert current_operation_cache().operation_id == operation_id
+        assert kwargs["file_node_id"] == file_id and kwargs["diagnostic_parent_id"] == folder_id
+        events.append("refresh")
+        return {"success": True}
+    client.update_node, client.refresh_file_node_beacons = update, refresh
+    client._mark_nodes_export_dirty = lambda ids: None
+    control = runtime.CartoJobControl(task=owner)
+    with runtime.carto_job_scope(job_context(env.path, control)):
+        async with cache_operation_boundary(client, "n07-folder-plan") as snapshot:
+            operation_id = snapshot.operation_id
+            initial_view = snapshot.view
+            async with mutation_region_locks(client=client, operation_label="n07-folder-plan",
+                region_factory=lambda proof: (build_region_subtree(folder_id, cache_by_id=proof.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                if case == "poison-update-fail":
+                    with pytest.raises(RuntimeError, match="fixture migration update failed"):
+                        await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, folder_id)
+                    assert events == ["migration"]
+                elif case == "threshold":
+                    with pytest.raises(NetworkError, match="mass-deletion guard"):
+                        await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, folder_id)
+                    assert events == []
+                else:
+                    result = await nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync(client, folder_id, dry_run=case == "dry")
+                    assert result["success"] and result["refreshed_file_nodes"] == 1
+                    assert result["missing_paths"] == [] and result["files_deleted"] == 0
+                    assert result["present_paths"] == [str(present)]
+                    assert events == (["refresh"] if case == "dry" else ["migration", "refresh"])
+                assert maps == [initial_view.nodes_by_id] and maps[0] is initial_view.nodes_by_id
+                assert advances and current_operation_cache().view is initial_view
+    assert control.cpu_future is None
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

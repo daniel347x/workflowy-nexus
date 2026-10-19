@@ -71,7 +71,7 @@ _BEACON_CLIENT_SOURCE = "src/workflowy_mcp/client/api_client_nexus.py"
 _BEACON_OWNER_CHECK = "return snapshot.owner is (getattr(self, '_cache_view_publisher', None) or self)"
 
 
-@pytest.mark.parametrize("method", ["update_beacon_from_node", "refresh_file_node_beacons"])
+@pytest.mark.parametrize("method", ["update_beacon_from_node", "refresh_file_node_beacons", "refresh_folder_cartographer_sync"])
 def test_beacon_snapshot_owner_has_exact_read_only_registration(method):
     """CUAC55 declares identity observation, never publisher or worker writes."""
     registry = scanner.load_registry()
@@ -95,7 +95,7 @@ def test_beacon_snapshot_owner_has_exact_read_only_registration(method):
     "class WorkFlowyClientNexus:\n    async def update_beacon_from_node(self, snapshot):\n"
     "        self._cache_view_publisher = snapshot.owner\n",
 ])
-@pytest.mark.parametrize("method", ["update_beacon_from_node", "refresh_file_node_beacons"])
+@pytest.mark.parametrize("method", ["update_beacon_from_node", "refresh_file_node_beacons", "refresh_folder_cartographer_sync"])
 def test_beacon_snapshot_permission_rejects_wrong_origin_and_store(source, method):
     source = source.replace("update_beacon_from_node", method)
     violations = scanner.scan_source(_BEACON_CLIENT_SOURCE, source, scanner.load_registry())

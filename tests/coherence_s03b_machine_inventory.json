@@ -53,6 +53,7 @@
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.update_cached_node_note",
     "src/workflowy_mcp/client/api_client_etch.py::export_nodes_impl",
     "src/workflowy_mcp/client/api_client_nexus.py::WorkFlowyClientNexus.refresh_file_node_beacons",
+    "src/workflowy_mcp/client/api_client_nexus.py::WorkFlowyClientNexus.refresh_folder_cartographer_sync",
     "src/workflowy_mcp/client/api_client_nexus.py::WorkFlowyClientNexus.update_beacon_from_node",
     "src/workflowy_mcp/coherence/adoption.py::adopt_manifest_head",
     "src/workflowy_mcp/coherence/operation_cache.py::_authority_identity",
@@ -63,7 +64,7 @@
     "src/workflowy_mcp/server.py::_manifest_base_usable",
     "src/workflowy_mcp/server.py::_select_manifest_linked_snapshot"
   ],
-  "allowlist_size": 30,
+  "allowlist_size": 31,
   "baseline_commit": "06cd024",
   "cache_free_operations": [
     "system.ping",

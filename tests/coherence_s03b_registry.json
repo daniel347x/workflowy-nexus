@@ -305,6 +305,13 @@
       "retirement_session": "never (same-authority snapshot identity check)"
     },
     {
+      "file": "src/workflowy_mcp/client/api_client_nexus.py",
+      "function": "WorkFlowyClientNexus.refresh_folder_cartographer_sync",
+      "access_kind": "publisher_read",
+      "reason": "N07 CUAC55 same-shape pre-authorization: loop-side snapshot-owner identity comparison only; no capture, store, publish or worker access",
+      "retirement_session": "never (same-authority snapshot identity check)"
+    },
+    {
       "file": "src/workflowy_mcp/server.py",
       "function": "_select_manifest_linked_snapshot",
       "access_kind": "publisher_write",

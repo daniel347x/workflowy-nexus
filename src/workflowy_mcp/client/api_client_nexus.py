@@ -7069,6 +7069,220 @@ def _write_carto_file_artifact(kind, values):
     raise ValueError(f"Unknown FILE artifact phase: {kind}")
 
 
+def _carto_folder_path_header(note):
+    lines = note.splitlines()
+    first_line = lines[0].strip() if lines else ""
+    token = first_line.split(None, 1)[0] if first_line else ""
+    return (first_line.split(":", 1)[1].strip() or None) if token in ("Path:", "Root:") else None
+
+
+def _carto_folder_node(node):
+    return str(node.get("name") or "").strip().startswith("📂")
+
+
+def _segment_from_node_name_for_path(raw_name: str) -> str:
+    """Best-effort single segment; retain the complete H cosmetic-strip body."""
+    s = (raw_name or "").strip()
+    while s and (not s[0].isalnum()) and s[0] not in "._/\\-_":
+        s = s[1:].lstrip()
+    _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+    for _i, _ch in enumerate(s):
+        if _ch == "#" or _ch in _cosmetic_marker_cps:
+            s = s[:_i].rstrip()
+            break
+    return s
+
+    # H's unreachable suffix tail is retained, not replaced with a new dummy
+    # constant reference: the cosmetic-site census and its vocabulary STAY.
+    tokens = s.split()
+    if tokens:
+        cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+        cut = len(tokens)
+        for i in range(len(tokens) - 1, -1, -1):
+            t = str(tokens[i])
+            if t.startswith("#"):
+                cut = i
+                continue
+            if t and t[0] in cosmetic_prefixes:
+                cut = i
+                continue
+            break
+        tokens = tokens[:cut]
+    s2 = " ".join(tokens).strip() if tokens else s.strip()
+    if "#" in s2:
+        s2 = s2.split("#", 1)[0].rstrip()
+    return s2
+
+
+# @beacon[
+#   id=carto-runtime@plan-folder-groups,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Classifies immutable folder exports validates the disk root and plans ordered segment migrations and existing or strictly deletable FILE groups off-loop; yielded migration writes and their original exception boundaries stay in the owning task before later collection and threshold decisions.,
+# ]
+def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dry_run):
+    """Data generator; a migration's loop result/exception precedes later work."""
+    node_by_id, parent_of, children_by_parent = {}, {}, {}
+    for node in flat_nodes:
+        node_id = node.get("id")
+        if not node_id:
+            continue
+        node_id = str(node_id)
+        node_by_id[node_id] = node
+        parent = node.get("parent_id") or node.get("parentId")
+        if parent:
+            parent_of[node_id] = str(parent)
+    for node in flat_nodes:
+        if not node.get("id"):
+            continue
+        parent = node.get("parent_id") or node.get("parentId")
+        if parent:
+            children_by_parent.setdefault(str(parent), []).append(node)
+    root_node = node_by_id.get(str(folder_node_id))
+    root_note = str(root_node.get("note") or "") if root_node else ""
+    root_path = _carto_folder_path_header(root_note) if root_note else None
+    repo_root_abs = None
+    if root_path:
+        try:
+            resolved = resolve_cartographer_path_from_node(
+                node_id=str(folder_node_id), nodes_by_id=nodes_by_id_global or node_by_id,
+            )
+            root_path = str(resolved.get("abs_path") or root_path)
+            repo_root_abs = str(resolved.get("root_abs") or "") or None
+        except Exception:
+            root_path = normalize_cartographer_path(root_path) or root_path
+    if not root_path:
+        raise NetworkError(
+            "Cartographer folder refresh REFUSED (root-validity guard): no Root:/Path: "
+            f"header resolved to a root directory for folder_node_id={folder_node_id}. "
+            "Refusing to run the folder refresh: without a resolved root every mapped "
+            "FILE node would count as missing and be deleted. Fix the folder's "
+            "Root:/Path: header (typo, moved repo, unmounted drive) and retry."
+        )
+    if not os.path.isdir(root_path):
+        raise NetworkError(
+            "Cartographer folder refresh REFUSED (root-validity guard): resolved root "
+            f'Path="{root_path}" does not exist, is not a directory, or is unmounted '
+            f"(folder_node_id={folder_node_id}). Refusing to run the folder refresh: "
+            "reconciling against a missing root would delete every mapped FILE node in "
+            "this subtree. Fix the root path (typo, moved repo, unmounted drive) and retry."
+        )
+    if not dry_run and repo_root_abs:
+        repo_root_base = os.path.basename(str(repo_root_abs).rstrip("\\/"))
+        for node in flat_nodes:
+            if not node.get("id"):
+                continue
+            node_id = str(node["id"])
+            note = node.get("note") or node.get("no") or ""
+            if not isinstance(note, str) or not note.strip():
+                continue
+            header = _extract_path_header_from_note(note)
+            if not header or header[0] != "Path":
+                continue
+            raw_value = _cleanse_cartographer_path_value(header[1]) or ""
+            legacy = (_looks_absolute_path(raw_value) or "/" in raw_value or "\\" in raw_value
+                      or (repo_root_base and raw_value == repo_root_base and node_id != str(folder_node_id)))
+            if not raw_value or not legacy:
+                continue
+            if repo_root_base and raw_value == repo_root_base and node_id != str(folder_node_id):
+                segment = _segment_from_node_name_for_path(str(node.get("name") or ""))
+                if segment and segment != repo_root_base:
+                    new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
+                    if new_note != note:
+                        log_event("refresh_folder_cartographer_sync: segment migration (poison-repair) "
+                                  f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                        # In H this poison-repair update was outside the
+                        # best-effort resolver try: its failure propagates.
+                        yield {"node_id": node_id, "note": new_note}
+                else:
+                    log_event("refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
+                              f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                continue
+            try:
+                resolved = resolve_cartographer_path_from_node(node_id=node_id, nodes_by_id=nodes_by_id_global or node_by_id)
+                abs_path = str(resolved.get("abs_path") or "")
+                if not abs_path:
+                    continue
+                root_norm = os.path.normcase(os.path.normpath(str(repo_root_abs)))
+                if os.path.commonpath([os.path.normcase(os.path.normpath(abs_path)), root_norm]) != root_norm:
+                    continue
+                segment = os.path.basename(abs_path.rstrip("\\/"))
+                if not segment:
+                    continue
+                if repo_root_base and segment == repo_root_base and node_id != str(folder_node_id):
+                    log_event("refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
+                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} resolved={resolved!r}", "CARTO_PATH")
+                    continue
+                new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
+                if new_note != note:
+                    log_event("refresh_folder_cartographer_sync: segment migration rewrite "
+                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} seg={segment!r} fallback={resolved.get('fallback_used')!r}", "CARTO_PATH")
+                    yield {"node_id": node_id, "note": new_note}
+            except Exception as exc:  # noqa: BLE001
+                log_event("refresh_folder_cartographer_sync: segment migration failed for node "
+                          f"node_id={node_id}: {exc}", "CARTO_PATH")
+    present_files, present_paths_raw, missing_paths, refresh_errors, file_nodes_info = set(), {}, [], [], []
+    for node in flat_nodes:
+        if not node.get("id"):
+            continue
+        node_id = str(node["id"])
+        note = node.get("note") or node.get("no") or ""
+        if not isinstance(note, str) or _carto_folder_node(node):
+            continue
+        source_header = _carto_folder_path_header(note)
+        if not source_header:
+            continue
+        try:
+            resolved = resolve_cartographer_path_from_node(node_id=node_id, nodes_by_id=nodes_by_id_global or node_by_id)
+            source_path = str(resolved.get("abs_path") or "")
+        except Exception as exc:  # noqa: BLE001
+            source_path = None
+            message = ("refresh_folder_cartographer_sync: failed to resolve Path:/Root: to absolute path "
+                       f"for node_id={node_id} Path={source_header!r}: {exc}")
+            log_event(message, "BEACON")
+            refresh_errors.append(message)
+        if source_path and os.path.isdir(source_path):
+            log_event("refresh_folder_cartographer_sync: skipping directory node during FILE scan "
+                      f'node_id={node_id} Path="{source_header}" abs="{source_path}"', "BEACON")
+            continue
+        canonical = os.path.normcase(os.path.normpath(source_path or source_header))
+        exists = bool(source_path) and os.path.isfile(source_path)
+        if not exists:
+            missing_paths.append(source_header)
+            header = _extract_path_header_from_note(note)
+            kind = header[0] if header else ""
+            value = (_cleanse_cartographer_path_value(header[1] if header else source_header) or source_header or "").strip()
+            base = os.path.basename(value.rstrip("\\/"))
+            safe_delete = (bool(source_path) and kind == "Path" and value not in {".", "..", "..."}
+                           and bool(base) and base not in {".", "..", "..."} and base in str(node.get("name") or ""))
+            if safe_delete:
+                file_nodes_info.append((node_id, source_path, False))
+                log_event("refresh_folder_cartographer_sync: queued missing FILE node for deletion "
+                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+            else:
+                log_event("refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
+                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+            continue
+        present_files.add(canonical)
+        present_paths_raw.setdefault(canonical, source_header)
+        log_event("refresh_folder_cartographer_sync: FILE present on disk "
+                  f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+        file_nodes_info.append((node_id, source_path, True))
+    return {"node_by_id": node_by_id, "parent_of": parent_of, "children_by_parent": children_by_parent,
+            "root_path": root_path, "repo_root_abs": repo_root_abs, "file_nodes_info": file_nodes_info,
+            "present_files": present_files, "present_paths": sorted(present_paths_raw.values()),
+            "missing_paths": missing_paths, "refresh_errors": refresh_errors,
+            "missing_count": sum(1 for _, _, exists in file_nodes_info if not exists),
+            "total_existing_files": sum(1 for _, _, exists in file_nodes_info if exists)}
+
+
+def _advance_carto_folder_groups(plan, error=None):
+    try:
+        return False, plan.throw(error) if error is not None else next(plan)
+    except StopIteration as done:
+        return True, done.value
+
+
 def _index_carto_export_nodes(all_nodes):
     return {str(node.get("id")): node for node in all_nodes if node.get("id")}
 
@@ -17071,7 +17285,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder-subtree F12+1 sync implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError before any write when no Root:/Path: resolved or the resolved root is missing/not a directory/unmounted; fires on dry_run too; there is NO force bypass for an invalid root. (2a) FILE-node delete threshold — after the FILE-scan collection loop and before the per-file refresh loop and the deletion sweep, a missing_count above governance.carto_folder_file_delete_threshold refuses with zero writes unless the run carries an explicit per-run force. The per-file refreshes inside the 2a loop pass force through to refresh_file_node_beacons. force is explicit per-run and never defaults True.,
+    #   comment=Folder-subtree F12+1 sync borrows the same-authority ID map and joins data-only topology root validation ordered segment migrations and FILE collection; migration sends remain on-loop with original failure boundaries. U5 missing or invalid root refuses even on dry-run without a force bypass; the unchanged missing-FILE threshold precedes per-file refresh and deletion and explicit force flows into each FILE refresh.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17112,10 +17326,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raw_global = await export_nodes_impl(
                 self, node_id=None, use_cache=True, force_refresh=False
             )
-            all_nodes_global = raw_global.get("nodes", []) or []
-            nodes_by_id_global: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_global if n.get("id")
-            }
+            from ..coherence.operation_cache import current_operation_cache
+            snapshot = current_operation_cache(required=False)
+            if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+                nodes_by_id_global = snapshot.view.nodes_by_id
+            else:
+                nodes_by_id_global = await run_carto_cpu("folder:index", _index_carto_export_nodes, raw_global.get("nodes", []) or [])
         except Exception:
             nodes_by_id_global = {}
 
@@ -17132,277 +17348,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "error": f"Folder node {folder_node_id} not found or has empty subtree",
             }
 
-        # Index nodes and parents
-        node_by_id: dict[str, dict[str, Any]] = {}
-        parent_of: dict[str, str] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            node_by_id[s_nid] = n
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                parent_of[s_nid] = str(pid)
-
-        # Children index for immediate child lookups (used by folder creation).
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        root_node = node_by_id.get(str(folder_node_id))
-        note_text_root = str(root_node.get("note") or "") if root_node else ""
-
-        def _parse_path_from_note(note_str: str) -> str | None:
-            # A node is only a Path/Root node when the VERY FIRST LINE of its
-            # note has, as its first whitespace-delimited token, exactly
-            # "Path:" or "Root:". Cartographer always writes that header as the
-            # first note line, so scanning only the first line (and requiring
-            # the leading token) prevents prose/context-comment lines deeper in
-            # an AST node's note (e.g. "Root: value (or, as a fallback...)")
-            # from being misclassified as a FILE node with a bogus path.
-            lines = note_str.splitlines()
-            first_line = lines[0].strip() if lines else ""
-            token = first_line.split(None, 1)[0] if first_line else ""
-            if token in ("Path:", "Root:"):
-                return first_line.split(":", 1)[1].strip() or None
-            return None
-
-        def _is_folder_node(node: dict[str, Any]) -> bool:
-            name = str(node.get("name") or "").strip()
-            return name.startswith("📂")
-
-        def _canonical_path(path: str) -> str:
-            return os.path.normcase(os.path.normpath(path))
-
-        # Root Path: (may be None or a directory path)
-        root_path = _parse_path_from_note(note_text_root) if note_text_root else None
-
-        # Resolve possibly-relative Path:/Root: values via ancestor chain.
-        # If this fails (e.g. cache missing), fall back to the legacy normalize helper.
-        repo_root_abs: str | None = None
-        if root_path:
-            try:
-                resolved_root = resolve_cartographer_path_from_node(
-                    node_id=str(folder_node_id),
-                    nodes_by_id=(nodes_by_id_global or node_by_id),
-                )
-                root_path = str(resolved_root.get("abs_path") or root_path)
-                repo_root_abs = str(resolved_root.get("root_abs") or "") or None
-            except Exception:
-                root_path = normalize_cartographer_path(root_path) or root_path
-
-        # U5 GUARD 1 — FAIL-CLOSED root validity (spec [ap:HFYAG2] §6).
-        # This block used to LOG the invalid root and then continue with
-        # root_path=None: every mapped FILE then failed path resolution and
-        # the 2b sweep deleted the whole subtree (the 93-node XY2N10 loss).
-        # Refuse before any write instead — before the FILE-scan collection
-        # loop, the per-file refresh loop, the sweep and the create phase.
-        # Fires on dry_run too, matching the file-level guard's idiom in
-        # refresh_file_node_beacons. There is NO force bypass: an invalid
-        # root has nothing to sync against, so forcing would only guarantee
-        # the mass deletion this guard exists to prevent.
-        if not root_path:
-            raise NetworkError(
-                "Cartographer folder refresh REFUSED (root-validity guard): no Root:/Path: "
-                f"header resolved to a root directory for folder_node_id={folder_node_id}. "
-                "Refusing to run the folder refresh: without a resolved root every mapped "
-                "FILE node would count as missing and be deleted. Fix the folder's "
-                "Root:/Path: header (typo, moved repo, unmounted drive) and retry."
-            )
-        if not os.path.isdir(root_path):
-            raise NetworkError(
-                "Cartographer folder refresh REFUSED (root-validity guard): resolved root "
-                f'Path="{root_path}" does not exist, is not a directory, or is unmounted '
-                f"(folder_node_id={folder_node_id}). Refusing to run the folder refresh: "
-                "reconciling against a missing root would delete every mapped FILE node in "
-                "this subtree. Fix the root path (typo, moved repo, unmounted drive) and retry."
-            )
-
-        # Segments mode migration:
-        # If this folder sync is operating under a Root (repo_root_abs present),
-        # then any descendant nodes that still have absolute paths or multi-segment
-        # relative paths are legacy. Best-effort rewrite them to single-segment
-        # Path: headers (folder name / filename) BEFORE any create/delete logic.
-        #
-        # Guardrails:
-        # - Never touch Root: headers.
-        # - Only rewrite when we can resolve abs_path and it is under repo_root_abs.
-        if (not dry_run) and repo_root_abs:
-            repo_root_base = (
-                os.path.basename(str(repo_root_abs).rstrip("\\/")) if repo_root_abs else ""
-            )
-
-            def _segment_from_node_name_for_path(raw_name: str) -> str:
-                """Best-effort: derive a single-segment Path value from a Cartographer node name.
-
-                Supports cosmetic suffixes in names:
-                - trailing #tags
-                - trailing cosmetic marker emoji tokens (CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS)
-
-                We strip from the RIGHT: once we encounter a #tag or a cosmetic emoji token,
-                we drop that token and everything to its right.
-                """
-                s = (raw_name or "").strip()
-
-                # Strip leading emoji/bullets/decoration.
-                while s and (not s[0].isalnum()) and s[0] not in "._/\\-_":
-                    s = s[1:].lstrip()
-
-                # STRICT suffix cutoff for cosmetic markers in names.
-                # When deriving filesystem segments from node names, treat any suffix that
-                # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
-                # We truncate at the FIRST occurrence (character-wise), not just at the end.
-                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-                for _i, _ch in enumerate(s):
-                    if _ch == "#" or _ch in _cosmetic_marker_cps:
-                        s = s[:_i].rstrip()
-                        break
-                return s
-
-                tokens = s.split()
-                if tokens:
-                    cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-
-                    cut = len(tokens)
-                    for i in range(len(tokens) - 1, -1, -1):
-                        t = str(tokens[i])
-                        if t.startswith("#"):
-                            cut = i
-                            continue
-                        if t and t[0] in cosmetic_prefixes:
-                            cut = i
-                            continue
-                        break
-
-                    tokens = tokens[:cut]
-
-                s2 = " ".join(tokens).strip() if tokens else s.strip()
-
-                # Final safety: if any inline '#' remains, drop everything after the first '#'.
-                if "#" in s2:
-                    s2 = s2.split("#", 1)[0].rstrip()
-
-                return s2
-
-            for n in flat_nodes:
-                nid = n.get("id")
-                if not nid:
-                    continue
-                s_nid = str(nid)
-                note_str = n.get("note") or n.get("no") or ""
-                if not isinstance(note_str, str) or not note_str.strip():
-                    continue
-                header = _extract_path_header_from_note(note_str)
-                if not header:
-                    continue
-                kind, raw_val = header
-                if kind != "Path":
-                    continue
-
-                raw_val = _cleanse_cartographer_path_value(raw_val) or ""
-
-                # Only rewrite legacy-looking values.
-                #
-                # NOTE: In segments-mode, we normally expect *all* Path: values to be
-                # single-segment. However, a prior bug may have rewritten some descendant
-                # nodes to the repo-root basename (e.g. Path: typingmind_mcp_connector),
-                # which then breaks path resolution and snippet tools.
-                is_legacy = (
-                    _looks_absolute_path(raw_val)
-                    or ("/" in raw_val or "\\" in raw_val)
-                    or (
-                        repo_root_base
-                        and raw_val == repo_root_base
-                        and s_nid != str(folder_node_id)
-                    )
-                )
-                if (not raw_val) or (not is_legacy):
-                    continue
-
-                # SAFETY FAST-PATH: if a descendant node's Path is literally the repo basename,
-                # do NOT rely on resolver output (which may collapse to repo root). Instead,
-                # derive the intended segment from the node's name (📂 folder or 🟨 file).
-                if repo_root_base and raw_val == repo_root_base and s_nid != str(folder_node_id):
-                    seg_guess = _segment_from_node_name_for_path(str(n.get("name") or ""))
-                    if seg_guess and seg_guess != repo_root_base:
-                        new_note = _rewrite_note_path_or_root_header(
-                            note_str, seg_guess, prefer="Path"
-                        )
-                        if new_note != note_str:
-                            log_event(
-                                "refresh_folder_cartographer_sync: segment migration (poison-repair) "
-                                f"node_id={s_nid} raw_val={raw_val!r} seg_guess={seg_guess!r}",
-                                "CARTO_PATH",
-                            )
-                            await self.update_node(
-                                s_nid,
-                                NodeUpdateRequest(name=None, note=new_note, layoutMode=None),
-                            )
-                    else:
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
-                            f"node_id={s_nid} raw_val={raw_val!r} seg_guess={seg_guess!r}",
-                            "CARTO_PATH",
-                        )
-                    continue
-
+        # Pure topology/migration work advances off-loop; each original update
+        # is still awaited here, with its exception thrown into the same H try.
+        folder_plan = _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, str(folder_node_id), dry_run)
+        plan_error = None
+        try:
+            while True:
+                done, item = await run_carto_cpu("folder:plan", _advance_carto_folder_groups, folder_plan, plan_error)
+                plan_error = None
+                if done:
+                    break
                 try:
-                    resolved = resolve_cartographer_path_from_node(
-                        node_id=s_nid,
-                        nodes_by_id=(nodes_by_id_global or node_by_id),
-                    )
-                    abs_path = str(resolved.get("abs_path") or "")
-                    if not abs_path:
-                        continue
-                    # Only rewrite in-repo nodes.
-                    root_norm = os.path.normcase(os.path.normpath(str(repo_root_abs)))
-                    abs_norm = os.path.normcase(os.path.normpath(abs_path))
-                    if os.path.commonpath([abs_norm, root_norm]) != root_norm:
-                        continue
-
-                    seg = os.path.basename(abs_path.rstrip("\\/"))
-                    if not seg:
-                        continue
-
-                    # GUARDRAIL: refuse to rewrite a descendant to the repo basename.
-                    if repo_root_base and seg == repo_root_base and s_nid != str(folder_node_id):
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
-                            f"node_id={s_nid} raw_val={raw_val!r} abs_path={abs_path!r} resolved={resolved!r}",
-                            "CARTO_PATH",
-                        )
-                        continue
-
-                    new_note = _rewrite_note_path_or_root_header(note_str, seg, prefer="Path")
-                    if new_note != note_str:
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration rewrite "
-                            f"node_id={s_nid} raw_val={raw_val!r} abs_path={abs_path!r} seg={seg!r} fallback={resolved.get('fallback_used')!r}",
-                            "CARTO_PATH",
-                        )
-                        await self.update_node(
-                            s_nid,
-                            NodeUpdateRequest(name=None, note=new_note, layoutMode=None),
-                        )
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        "refresh_folder_cartographer_sync: segment migration failed for node "
-                        f"node_id={s_nid}: {e}",
-                        "CARTO_PATH",
-                    )
-
-        # 2) Find descendant FILE nodes and refresh them via refresh_file_node_beacons
-        present_files: set[str] = set()
-        present_paths_raw: dict[str, str] = {}
-        missing_paths: list[str] = []
+                    await self.update_node(item["node_id"], NodeUpdateRequest(name=None, note=item["note"], layoutMode=None))
+                except Exception as exc:  # noqa: BLE001
+                    plan_error = exc
+        finally:
+            await run_carto_cpu("folder:plan-close", folder_plan.close)
+        plan = item
+        node_by_id, parent_of = plan["node_by_id"], plan["parent_of"]
+        children_by_parent = plan["children_by_parent"]
+        root_path, repo_root_abs = plan["root_path"], plan["repo_root_abs"]
+        present_files, missing_paths = plan["present_files"], plan["missing_paths"]
+        file_nodes_info = plan["file_nodes_info"]
         refreshed_count = 0
-        refresh_errors: list[str] = []
+        refresh_errors = plan["refresh_errors"]
         # Aggregated non-fatal per-file WARNINGS (e.g. intra-file duplicate
         # beacon ids from refresh_file_node_beacons). Propagated into the folder
         # result so the weave_worker can escalate the CARTO job to
@@ -17410,122 +17379,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
 
-        # Collect file nodes first so per-file refresh runs over a stable list.
-        file_nodes_info: list[tuple[str, str, bool]] = []  # (node_id, source_path, exists_on_disk)
-
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            note = n.get("note") or n.get("no") or ""
-            if not isinstance(note, str):
-                continue
-
-            # Legacy heuristic: folders are usually marked by 📂. Keep it, but do NOT rely on it.
-            # We also classify by resolved on-disk path below.
-            if _is_folder_node(n):
-                continue
-
-            source_path_header = _parse_path_from_note(str(note))
-            if not source_path_header:
-                continue
-
-            # Resolve possibly-relative Path:/Root: values via ancestor chain.
-            source_path_abs: str | None = None
-            try:
-                resolved_file = resolve_cartographer_path_from_node(
-                    node_id=str(s_nid),
-                    nodes_by_id=(nodes_by_id_global or node_by_id),
-                )
-                source_path_abs = str(resolved_file.get("abs_path") or "")
-            except Exception as e:  # noqa: BLE001
-                source_path_abs = None
-                msg = (
-                    "refresh_folder_cartographer_sync: failed to resolve Path:/Root: to absolute path "
-                    f"for node_id={s_nid} Path={source_path_header!r}: {e}"
-                )
-                log_event(msg, "BEACON")
-                refresh_errors.append(msg)
-
-            # Guardrail: if the resolved path is a directory, this is a folder-ish node
-            # (including Cartographer roots like Path: "."). Never treat it as a FILE.
-            if source_path_abs and os.path.isdir(source_path_abs):
-                log_event(
-                    "refresh_folder_cartographer_sync: skipping directory node during FILE scan "
-                    f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}"',
-                    "BEACON",
-                )
-                continue
-
-            canonical = _canonical_path(source_path_abs or source_path_header)
-            exists = bool(source_path_abs) and os.path.isfile(source_path_abs)
-            if not exists:
-                missing_paths.append(source_path_header)
-
-                # Missing FILE nodes are normal during a disk-authoritative
-                # folder refresh: temp/backup files may have been mapped into
-                # Workflowy and later deleted from disk.  The deletion pass
-                # below is responsible for pruning those zombie FILE subtrees.
-                #
-                # Be conservative, though.  Some documentation/prose notes in a
-                # Cartographer subtree contain example "Path:"/"Root:" lines
-                # (e.g. "Path: ..." or explanatory Root text).  Those should
-                # remain report-only in missing_paths, not become deletion
-                # candidates.  A deletable missing FILE must:
-                #   - have a real Path: header (never Root:),
-                #   - have resolved to an absolute candidate path,
-                #   - not use obvious placeholder path values, and
-                #   - have a node name that mentions the path basename.
-                header_info = _extract_path_header_from_note(str(note))
-                header_kind = header_info[0] if header_info else ""
-                header_value = (
-                    _cleanse_cartographer_path_value(
-                        header_info[1] if header_info else source_path_header
-                    )
-                    or source_path_header
-                    or ""
-                ).strip()
-                header_base = os.path.basename(header_value.rstrip("\\/"))
-                node_name_for_match = str(n.get("name") or "")
-                safe_delete_missing_file_node = (
-                    bool(source_path_abs)
-                    and header_kind == "Path"
-                    and header_value not in {".", "..", "..."}
-                    and bool(header_base)
-                    and header_base not in {".", "..", "..."}
-                    and header_base in node_name_for_match
-                )
-
-                if safe_delete_missing_file_node:
-                    file_nodes_info.append((s_nid, source_path_abs, False))
-                    log_event(
-                        "refresh_folder_cartographer_sync: queued missing FILE node for deletion "
-                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                        "BEACON",
-                    )
-                else:
-                    log_event(
-                        "refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
-                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                        "BEACON",
-                    )
-                continue
-
-            present_files.add(canonical)
-            # Prefer first-seen raw path for reporting (the note header, which may be relative)
-            present_paths_raw.setdefault(canonical, source_path_header)
-            log_event(
-                "refresh_folder_cartographer_sync: FILE present on disk "
-                f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                "BEACON",
-            )
-
-            # Record this FILE node for later per-file refresh (NO deletion)
-            # NOTE: for existing FILE nodes that exist_on_disk=True, we always
-            # have a resolved absolute path. Store that absolute path so
-            # .nexusignore path-pattern logic can be applied reliably.
-            file_nodes_info.append((s_nid, source_path_abs, True))
+        # These fixed/keyed helpers remain for the later disk-create driver;
+        # all repository-sized topology work above is owned by the plan.
+        _is_folder_node = _carto_folder_node
+        def _canonical_path(path):
+            return os.path.normcase(os.path.normpath(path))
 
         # U5 GUARD 2a — FAIL-CLOSED FILE-node delete threshold (spec
         # [ap:HFYAG2] §6).  The collection loop is complete: file_nodes_info
@@ -17537,7 +17395,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # conservatism above is untouched; this guards the count of nodes
         # that passed it.  force is explicit per-run, never defaulted;
         # dry_run plans without refusing (the real run refuses).
-        missing_count = sum(1 for _nid, _p, _exists in file_nodes_info if not _exists)
+        missing_count = plan["missing_count"]
         if not dry_run and not force:
             try:
                 _folder_governance = get_server_config().governance
@@ -17563,7 +17421,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
         # Compute total number of existing FILE nodes for optional job progress reporting.
-        total_existing_files = sum(1 for _nid, _path, _exists in file_nodes_info if _exists)
+        total_existing_files = plan["total_existing_files"]
         completed_files = 0
 
         if progress_callback is not None and total_existing_files > 0:
@@ -18187,7 +18045,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 2b) Delete FILE nodes whose source file no longer exists on disk
         if not dry_run:
-            missing_count = sum(1 for _nid, _path, _exists in file_nodes_info if not _exists)
+            missing_count = plan["missing_count"]
             log_event(
                 "refresh_folder_cartographer_sync: starting deletion pass for "
                 f"{missing_count} missing FILE nodes (folder_node_id={folder_node_id})",
@@ -18770,7 +18628,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "refresh_errors": refresh_errors,
             "warnings": refresh_warnings,
             "warning_count": len(refresh_warnings),
-            "present_paths": sorted(present_paths_raw.values()),
+            "present_paths": plan["present_paths"],
             "missing_paths": missing_paths,
             "disk_scan_performed": disk_scan_performed,
             "disk_root": root_path if disk_scan_performed else None,
