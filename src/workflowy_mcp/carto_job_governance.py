@@ -1379,7 +1379,7 @@ def _warn_interactive_claim_problems(claims: tuple[Mapping[str, Any], ...]) -> N
 #   role=read_interactive_carto_claims: interim read-only overlap observation,
 #   slice_labels=mci-lease-carto,mci-lock-plane,
 #   kind=ast,
-#   comment=Observes sorted claim footprints on a stamp change or invalidation; a warm hit costs one directory stat and no scan JSON mutex or liveness check; unclassifiable debris warns once per observation and is skipped until N07 retires this test and CUT-2B removes the memo.,
+#   comment=Retained legacy claim observer and direct-cost test surface for CUT-2B; interactive typed acquisition no longer consumes it. Original stamp memo sorted footprints warm one-stat cost and once-per-observation debris warnings remain unchanged and this memo never owns a claim.,
 # ]
 def read_interactive_carto_claims(jobs_root=None) -> tuple[Mapping[str, Any], ...]:
     """Observe live claims without a sweep, mutex, job scan or status oracle.

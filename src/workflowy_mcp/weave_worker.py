@@ -275,6 +275,7 @@ def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | No
 #   role=main,
 #   slice_labels=nexus-core-v1,mci-lease-seams,
 #   kind=ast,
+#   comment=Retained legacy detached worker entry for CUT-2B and direct primitive tests; no production package Cartographer launch reaches this module after N07. Its bootstrap client process callbacks heartbeats and claim machinery are kept physically present rather than used by daemon tasks.,
 # ]
 async def main():
     """Main worker entry point."""
@@ -288,6 +289,7 @@ async def main():
     #   slice_labels=nexus-portability,nexus-split-boundary,
     #   kind=span,
     #   show_span=false,
+    #   comment=Legacy worker-only environment client and startup path retained for CUT-2B; daemon job scheduling never invokes this bootstrap or creates its second client.,
     # ]
 
     parser = argparse.ArgumentParser(description="Governed CARTO detached worker")
@@ -431,7 +433,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c); S03B Chain-3 (W2): explicit four-way account binding (adopted claim = admitted job = snapshot lineage = client/coherence paths) BEFORE the pin — a mismatch fails the bootstrap loudly with zero mutation work. S04 Remediation Chain 1 (item 1): execution-side coherence barrier recheck via the shared require_coherence_mutation_admission authority after adoption/validation/pin and BEFORE any mutation dispatch — refusal persists a typed coherence_barrier_active job failure and finalizes the adopted claim through the exact-token path with zero mutation dispatch.,
+    #   comment=Retained legacy S02/S03 worker lineage validation account binding and process-lifetime pin followed by the S04 barrier recheck; no daemon task calls this bootstrap. Existing mismatch refusal token-safe finalization and zero-dispatch behavior remain for direct primitive tests until CUT-2B.,
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -642,7 +644,7 @@ async def main():
     #   slice_labels=ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
     #   kind=span,
     #   show_span=false,
-    #   comment=Detached worker dispatch for CARTO_REFRESH jobs (FILE mode → refresh_file_node_beacons; FOLDER mode → refresh_folder_cartographer_sync). Reads job JSON, runs Cartographer reconcile, writes status back. RELEVANT TO F12+3 TIMEOUT: this entire branch runs OUT-OF-PROCESS via subprocess detach, so foreground MCP server is not directly waiting on it — BUT the foreground bulk-apply runner DOES await per-file refresh_file_node_beacons in-process (see _run_carto_bulk_visible_apply_job). HYPOTHESIS (unverified): if the foreground in-process refresh hangs while a separate detached CARTO_REFRESH worker is also active, deadlock-like symptoms could result. Closures _carto_should_cancel{,_file} and _carto_progress{,_for_file} live inside this branch and are individually beaconed.,
+    #   comment=Retained legacy out-of-process CARTO_REFRESH dispatch and its process-local cancel/progress closures; current FILE and FOLDER jobs run under the common daemon task and never enter this branch. JSON sentinel heartbeat worker pin and finalization behavior below are physically retained for CUT-2B and primitive tests.,
     # ]
     carto_cancel_observed = False
 
@@ -1181,7 +1183,7 @@ async def main():
     #   slice_labels=ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,nexus-md-header-path,carto-rev-markdown-full,
     #   kind=span,
     #   show_span=false,
-    #   comment=Detached worker dispatch for MARKDOWN_GENERATE jobs (F12+3). Reads CARTO job JSON for root_uuid, runs the 8-phase markdown generate pipeline (bulk-apply tags + write Markdown to disk + reapply beacons + post-flight refresh) via markdown_generate_pipeline.run_markdown_generate_pipeline(). Writes status/progress back to job JSON. Survives MCP server restart.,
+    #   comment=Retained legacy MARKDOWN_GENERATE dispatch for CUT-2B and primitive tests; current Markdown jobs run in the daemon and await phase8 inside their parent task rather than reaching this worker entry. This legacy branch remains present and is not a launch fallback or resume mechanism.,
     # ]
     # MARKDOWN_GENERATE mode: run F12+3 8-phase pipeline via CARTO job JSON and exit
     if mode == "markdown_generate":
@@ -1306,6 +1308,7 @@ async def main():
 # @beacon-close[
 #   id=wkv1@file-boundary,
 # ]
+# Legacy direct-script guard retained for CUT-2B; no package job launch uses it.
 if __name__ == "__main__":
     try:
         asyncio.run(main())

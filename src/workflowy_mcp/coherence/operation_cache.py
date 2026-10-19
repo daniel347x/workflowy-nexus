@@ -425,7 +425,7 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 #   id=coherence@pin-worker-operation-cache,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03-B Gate (c) worker-scope pin (§7.1 bullet 3): capture + pin the operation snapshot for a process-lifetime worker/job scope (detached CARTO/MARKDOWN workers) where the process IS the operation and no nested reset exists; interactive/async operations use cache_operation_boundary (automatic reset) instead.,
+#   comment=Retained legacy S03-B Gate c process-lifetime worker pin for CUT-2B; no current daemon Cartographer task calls it. Daemon jobs and other async operations use cache_operation_boundary with automatic reset; the legacy worker capture and no-reset algorithm below stays unchanged.,
 # ]
 async def pin_worker_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None

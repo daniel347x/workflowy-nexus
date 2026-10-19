@@ -1542,10 +1542,12 @@ class WorkFlowyClientCore:
         await self.close()
 
     def set_operation_cancel_callback(self, callback: Any | None) -> None:
-        """Install a process-local cooperative cancel probe for retry waits.
+        """Retained process-local probe for legacy detached-worker retry waits.
 
-        Detached CARTO workers set this to their job-JSON status reader. Ordinary
-        MCP/API calls leave it unset, preserving existing retry behavior.
+        Since N07 daemon Cartographer tasks never call this shared setter:
+        their owning task uses operation_cancel_scope with its own user probe.
+        Legacy worker primitives still set their job-JSON reader here; ordinary
+        MCP/API calls leave it unset, preserving the existing retry behavior.
         """
         self._operation_cancel_callback = callback
 

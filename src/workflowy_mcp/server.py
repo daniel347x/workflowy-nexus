@@ -467,18 +467,18 @@ _last_ws_close_reason: dict | None = None
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=span,
 #   show_span=true,
-#   comment=Module-level dict tracking in-memory asyncio jobs (ETCH, NEXUS, CARTO_BULK_APPLY). Populated by _start_background_job, scanned by mcp_job_status. RELEVANT TO F12+3 TIMEOUT INVESTIGATION: when 'MCP died' is observed, one diagnostic question is whether the foreground asyncio task representing _run_carto_bulk_visible_apply_job is still alive in this dict but stuck awaiting a downstream call — inspect via mcp_job_status. Detached CARTO_REFRESH workers do NOT live here; they're tracked via JSON files under cartographer_jobs/.,
+#   comment=Generic ETCH/NEXUS jobs use _jobs; every current Cartographer family instead has its actual task and cooperative control in the adjacent dedicated tables. Operation associations are diagnostics not ownership authority; retained legacy detached JSON rows never stand in for a current task or its completion.,
 # ]
 _jobs: dict[str, dict[str, Any]] = {}
-# Claimed in-process CARTO tasks are tracked separately from generic jobs so
-# both public cancellation fronts can deliver task.cancel only after the
-# sentinel and cancelling presentation have been persisted.
+# Every current Cartographer family is tracked separately from generic jobs.
+# Both cancellation fronts request its cooperative control flag; neither calls
+# Task.cancel. The actual task completion is authoritative, never status or PID.
 _carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
 # Controls belong to those actual tasks; operation association is diagnostic
 # only. Neither table is consulted to acquire or authorize a typed region.
 _carto_job_controls: dict[str, CartoJobControl] = {}
 _carto_operation_jobs: dict[str, str] = {}
-# Restart-only safe-boundary requests for actual in-process bulk tasks. This
+# Restart-only safe-boundary requests for all registered Cartographer tasks. This
 # is not the user cancellation sentinel, job registry, or region authority.
 _inprocess_restart_stops: dict[asyncio.Task[Any], dict[str, Any]] = {}
 # @beacon-close[
