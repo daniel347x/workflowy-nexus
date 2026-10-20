@@ -569,40 +569,22 @@ def _is_markdown_span_beacon_node(node: Dict[str, Any]) -> bool:
 #   role=ƒ _collect_markdown_ast_beacon_nodes(root_node),
 #   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--tags,
 #   kind=ast,
+#   comment=Collects live heading paths in generator priority order with occurrence counted over every heading before filtering tagged candidates; optionally retains node and scoped source-record evidence.,
 # ]
-def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[str, str, list[str]]]:
-    """Collect Markdown heading nodes whose *current name tags* require a beacon.
+def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any], *, with_identity=False):
+    """Collect tagged headings after assigning ALL headings their live ordinal.
 
-    Returns a list of (name, note, md_path_lines) tuples. The returned ``note``
-    has its ``MD_PATH:`` block REBUILT from the live tree's heading hierarchy
-    rather than copied from the cached note.
-
-    Source-of-truth policy for F12+3 Phase [7]
-    ------------------------------------------
-    The current Workflowy heading name is the source of truth for whether a
-    Markdown AST beacon should exist at all:
-
-      - If the current name has trailing ``#tags`` -> emit/reapply a beacon.
-      - If the current name has no trailing ``#tags`` -> do NOT emit a beacon,
-        even if the cached note still contains stale ``BEACON (MD AST)`` text.
-
-    This makes Phase [7] the single clean materialization pass from the live
-    tree state to the final on-disk Markdown file. Existing BEACON metadata in
-    the note is still passed through to ``update_beacon_from_node_markdown``
-    when present so that stable fields such as id/comment/kind/show_span can be
-    preserved. But stale note metadata is no longer treated as evidence that a
-    beacon should continue to exist after the user removed all name tags.
-
-    Why we rebuild MD_PATH from the live tree
-    -----------------------------------------
-    Phase [7]'s downstream helper ``update_beacon_from_node_markdown`` calls
-    ``_find_markdown_heading_insert_idx`` against the JUST-EMITTED on-disk file.
-    Cached MD_PATH blocks can be stale after Workflowy heading renames, while
-    phase [6] emitted headings from the live node names. Therefore we synthesize
-    each candidate's MD_PATH from the same live ancestor chain used for emission,
-    so insertion paths match disk reality byte-for-byte.
+    Default callers retain the legacy (name, rebuilt_note, md_path) tuples.
+    ``with_identity`` returns every heading, tagged or not, with node identity,
+    source records and occurrence. Order matches ``nexus_to_tokens``' stable
+    priority walk, not a depth/path sort. Cached paths are evidence only; the
+    generated target always uses the current ancestor chain.
     """
-    collected: list[tuple[str, str, list[str]]] = []
+    from beacon_mutation_contract import parse_beacon_note_metadata
+
+    collected = []
+    counts = {}
+    source_counts = {}
 
     def _name_has_trailing_tags(raw_name: str) -> bool:
         tokens = (raw_name or "").strip().split()
@@ -624,7 +606,7 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[
 
         # YAML Frontmatter at depth >=1 is emitted as ---/---/blank, not a
         # heading. Skip its descendants from the heading-tree walk.
-        if depth >= 1 and raw_name == "⚙️ YAML Frontmatter":
+        if depth >= 1 and raw_name in {"⚙️ YAML Frontmatter", MD_LEADING_TEXT_NODE_NAME}:
             return
 
         # Build the next chain. Depth 0 (FILE root) does NOT contribute.
@@ -639,7 +621,7 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[
         # heading name currently has trailing #tags. Existing cached BEACON
         # metadata is used only as stable metadata for that write, not as the
         # existence condition.
-        if depth >= 1 and _name_has_trailing_tags(raw_name) and new_chain:
+        if depth >= 1 and new_chain:
             md_path_lines: list[str] = []
             for idx, ancestor_text in enumerate(new_chain):
                 # Arbitrary heading depth: NEXUS Markdown supports up to 64
@@ -650,15 +632,26 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[
                 level = min(idx + 1, 64)
                 md_path_lines.append(f"{'#' * level} {ancestor_text}")
             rewritten_note = _rewrite_md_path_block_in_note(str(note), md_path_lines)
-            collected.append((str(node.get("name") or ""), rewritten_note, md_path_lines))
+            key = tuple(md_path_lines)
+            counts[key] = counts.get(key, 0) + 1
+            source_path = _extract_md_path_lines_from_note(str(note)) or md_path_lines
+            source_key = tuple(source_path)
+            source_counts[source_key] = source_counts.get(source_key, 0) + 1
+            collected.append({"name": raw_name, "note": rewritten_note, "md_path": md_path_lines,
+                              "occurrence": counts[key], "node_id": node.get("id") or node.get("uuid"),
+                              "tagged": _name_has_trailing_tags(raw_name),
+                              "source_md_path": source_path, "source_occurrence": source_counts[source_key],
+                              "source_records": parse_beacon_note_metadata(note)})
 
-        for child in node.get("children") or []:
+        for child in sorted((c for c in node.get("children") or [] if isinstance(c, dict)),
+                            key=lambda c: c.get("priority", 999999)):
             if isinstance(child, dict):
                 walk(child, depth + 1, new_chain)
 
     walk(root_node, 0, [])
-    collected.sort(key=lambda item: (len(item[2]), item[2]))
-    return collected
+    if with_identity:
+        return collected
+    return [(r["name"], r["note"], r["md_path"]) for r in collected if r["tagged"]]
 
 # @beacon[
 #   id=auto-beacon@_rewrite_md_path_block_in_note-4hni,
@@ -705,6 +698,293 @@ def _rewrite_md_path_block_in_note(note: str, md_path_lines: list[str]) -> str:
         rewritten = new_md_path_block_lines + note_lines
 
     return "\n".join(rewritten)
+
+
+def _markdown_generation_analysis(snapshot):
+    """Analyze supplied bytes through U05; an analyzer failure is data, not a veto."""
+    import nexus_map_codebase as source
+    from beacon_mutation_contract import parse_beacon_note_metadata
+    from beacon_findings import beacon_snapshot_analysis_inputs, analyze_beacon_snapshot
+
+    try:
+        outline = source._beacon_attachment_outline(snapshot, "markdown")
+        inputs = beacon_snapshot_analysis_inputs(
+            snapshot, "markdown", source, outline=outline,
+            parse_note=lambda text: [("beacon", r) for r in parse_beacon_note_metadata(text)])
+        return {"findings": analyze_beacon_snapshot(snapshot, **inputs,
+                                                   producer="markdown.generate"),
+                "analysis_error": None, "inputs": inputs}
+    except Exception as error:
+        return {"findings": [], "analysis_error": {
+            "exception": f"{type(error).__name__}: {error}",
+            "canonical_file": snapshot.canonical_path, "file_sha256": snapshot.sha256}, "inputs": None}
+
+
+def _markdown_span_sources(root):
+    """Retain the source nodes reverse Markdown deliberately does not materialize."""
+    from beacon_mutation_contract import parse_beacon_note_metadata
+
+    rows = []
+
+    def walk(node, path):
+        if not isinstance(node, dict):
+            return
+        if _is_markdown_span_beacon_node(node):
+            rows.append({"node_id": node.get("id") or node.get("uuid"), "name": node.get("name"),
+                         "source_md_path": _extract_md_path_lines_from_note(node.get("note")) or path,
+                         "source_occurrence": None,
+                         "source_records": parse_beacon_note_metadata(node.get("note")), "span": True})
+            return
+        for child in sorted((c for c in node.get("children") or [] if isinstance(c, dict)),
+                            key=lambda c: c.get("priority", 999999)):
+            child_path = path + [f"{'#' * min(len(path) + 1, 64)} " +
+                                 _heading_name_from_note_or_name(child.get("note"), child.get("name") or "")]
+            walk(child, path if _is_markdown_span_beacon_node(child) else child_path)
+
+    walk(root, [])
+    return rows
+
+
+def _markdown_block_position(block, index, source):
+    """Heading-relative evidence excludes metadata length and absolute line drift."""
+    anchor = block.get("anchor")
+    path = source._extract_md_path_from_note(anchor["node"].get("note")) if anchor else None
+    same = [a for a in index["anchors"] if path and source._markdown_path_identity(
+        source._extract_md_path_from_note(a["node"].get("note"))) == source._markdown_path_identity(path)]
+    return {"md_path": path, "occurrence": same.index(anchor) + 1 if anchor in same else None,
+            "heading_line": anchor["line"] if anchor else None,
+            "heading_relative_line": block["record"]["read_end_line"] - anchor["line"] if anchor else None,
+            "intervening_prose_lines": list(block["gap"]["prose_lines"])}
+
+
+def _markdown_generation_omissions(previous, final, root, headings, outcomes):
+    """Account for source records individually, never correlate solely by equal id.
+
+    Historical rows are not executable current findings. They retain raw source
+    metadata for manual restoration, and say explicitly that span regeneration
+    remains unsupported. No relocation or keeper policy is inferred here.
+    """
+    import nexus_map_codebase as source
+
+    def index(snapshot):
+        structures = source._beacon_selection_structures(snapshot, "markdown")
+        return source.beacon_attachment_index(snapshot, structures["outline"], structures)
+
+    before, after = index(previous), index(final)
+    notes = []
+    for heading in [*headings, *_markdown_span_sources(root)]:
+        for number, metadata in enumerate(heading["source_records"]):
+            notes.append({"heading": heading, "record_index": number, "metadata": metadata,
+                          "emitted": any(o["node_index"] == headings.index(heading) and
+                                         number in o.get("emitted_records", []) for o in outcomes)
+                          if heading in headings else False})
+    used, rows, relocations = set(), [], []
+    actions = [{"resolution": "keep", "description": "Acknowledge this regeneration outcome; no persistent waiver."},
+               {"action": "manual", "description": "Restore or relocate the recorded source metadata manually, then refresh. Reverse Markdown does not regenerate spans."}]
+    for block in before["blocks"]:
+        record, fields = block["record"], block["record"]["fields"]
+        position = _markdown_block_position(block, before, source)
+        matches = []
+        for n, entry in enumerate(notes):
+            heading, metadata = entry["heading"], entry["metadata"]
+            if n in used or metadata.get("id") != fields.get("id"):
+                continue
+            if block.get("anchor"):
+                if heading.get("span") or source._markdown_path_identity(heading["source_md_path"]) != source._markdown_path_identity(position["md_path"] or []):
+                    continue
+                if heading["source_occurrence"] != position["occurrence"]:
+                    continue
+            elif not heading.get("span"):
+                continue
+            matches.append(n)
+        exact = [n for n in matches if all(notes[n]["metadata"].get(k) == fields.get(k)
+                                         for k in ("comment", "slice_labels") if k in notes[n]["metadata"])]
+        match = (exact or matches)[0] if len(exact or matches) == 1 else None
+        entry = notes[match] if match is not None else None
+        if match is not None:
+            used.add(match)
+        heading = entry["heading"] if entry else {}
+        original = {"fields": dict(fields), "raw_bytes_hex": previous.raw_bytes[
+            record["wrapper_range"][0] if record.get("wrapper_range") else record["opener_range"][0]:
+            record["wrapper_range"][1] if record.get("wrapper_range") else record["read_end"]].hex(),
+                    "record": record, "note_record": entry["metadata"] if entry else None,
+                    "paired_closes": [r for r in source._beacon_edit_records(previous, "markdown")
+                                      if r["marker"] == "close" and r.get("opener_line") == record["line"]]}
+        common = {"node_id": heading.get("node_id"), "name": heading.get("name"),
+                  "file": previous.canonical_path, "id": fields.get("id"),
+                  "kind": fields.get("kind"), "effective_kind": block["effective_kind"],
+                  "owning_heading": position, "original_metadata": original,
+                  "available_actions": actions}
+        if entry and entry["emitted"]:
+            targets = [b for b in after["blocks"] if b["record"]["fields"].get("id") == fields.get("id")
+                       and source._markdown_path_identity((_markdown_block_position(b, after, source)["md_path"] or [])) == source._markdown_path_identity(heading["md_path"])
+                       and _markdown_block_position(b, after, source)["occurrence"] == heading["occurrence"]]
+            if targets:
+                final_position = _markdown_block_position(targets[0], after, source)
+                if position["intervening_prose_lines"] or any(position[k] != final_position[k] for k in ("md_path", "occurrence")):
+                    relocations.append({**common, "reason": "re_emitted_at_generated_heading",
+                                        "original_position": position, "final_position": final_position,
+                                        "target": {"node_id": heading.get("node_id"), "md_path": heading["md_path"],
+                                                   "occurrence": heading["occurrence"]}})
+                continue
+        rows.append({**common, "reason": "demoted_ast_not_re_emitted" if fields.get("kind") == "ast" and not block.get("anchor")
+                     else "implicit_span_not_re_emitted" if not fields.get("kind") and not block.get("anchor")
+                     else "reverse_markdown_span_not_supported" if block["effective_kind"] == "span"
+                     else "heading_tags_removed" if entry and not heading.get("tagged")
+                     else "source_block_not_re_emitted"})
+    for n, entry in enumerate(notes):
+        if n in used or entry["emitted"]:
+            continue
+        heading, metadata = entry["heading"], entry["metadata"]
+        rows.append({"node_id": heading.get("node_id"), "name": heading.get("name"),
+                     "file": previous.canonical_path, "id": metadata.get("id"),
+                     "kind": metadata.get("kind"), "effective_kind": "span" if heading.get("span") else "ast",
+                     "owning_heading": {"md_path": heading["source_md_path"], "occurrence": heading["source_occurrence"]},
+                     "original_metadata": {"note_record": metadata},
+                     "reason": "reverse_markdown_span_not_supported" if heading.get("span") else
+                     "heading_tags_removed" if not heading.get("tagged") else "heading_not_rehydrated",
+                     "available_actions": actions})
+    return rows, relocations
+
+
+# @beacon[
+#   id=markdown-generation@prepare_generated_markdown_beacons,
+#   slice_labels=beacon-writeback,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Pure generated-document preparation: live all-heading identity then heading-authoritative U03 plans with each scoped record retained; U05 duplicate choices and omission/relocation evidence precede physical EOF normalization and one U02 publication plan; no IO or leases.,
+# ]
+def prepare_generated_markdown_beacons(generated_bytes, source_forest, previous_snapshot, *, source_exists=True):
+    """Prepare phase 6 input, all heading metadata, findings and EOF without IO.
+
+    ``previous_snapshot`` is the publication expectation observed BEFORE phase
+    6, not a fresh read of an intermediate file. Existing target BOM is retained;
+    otherwise the supplied generated BOM is retained. Generated physical line
+    endings remain intact; inserted metadata uses U02's local-ending policy.
+    Failures are per-heading outcomes; findings never gate independent work.
+    J must join the protected phase-6 caller to activate whole-gesture atomicity.
+    """
+    import hashlib
+    import nexus_map_codebase as source
+    from beacon_source import source_snapshot_from_bytes
+    from beacon_edits import BeaconEdit, BeaconEditPlan, verify_beacon_edit_plan, markdown_eof_edit_plan
+    from beacon_findings import make_beacon_finding
+
+    root = source_forest if isinstance(source_forest, dict) else {"children": list(source_forest)}
+    headings = _collect_markdown_ast_beacon_nodes(root, with_identity=True)
+    raw = bytes(generated_bytes)
+    if previous_snapshot.had_bom and not raw.startswith(b"\xef\xbb\xbf"):
+        raw = b"\xef\xbb\xbf" + raw
+    current = source_snapshot_from_bytes(raw, previous_snapshot.canonical_path)
+    taken = {o["value"] for snap in (previous_snapshot, current)
+             for r in source._beacon_edit_records(snap, "markdown") for o in r["occurrences"] if o["key"] == "id"}
+    taken.update(o["value"] for h in headings for r in h["source_records"]
+                 for o in r["occurrences"] if o["key"] == "id")
+    outcomes = []
+    for node_index, heading in enumerate(headings):
+        if not heading["tagged"]:
+            continue
+        outcome = {k: heading[k] for k in ("node_id", "name", "md_path", "occurrence", "source_records")}
+        outcome.update(node_index=node_index, file_path=current.canonical_path, language="markdown",
+                       operation="noop", success=True, records=[], emitted_records=[])
+        records = heading["source_records"] or [None]
+        edits = []
+        for number, record in enumerate(records):
+            row = {"record_index": number, "beacon_id": (record or {}).get("id"), "operation": "noop"}
+            try:
+                structures = source._beacon_selection_structures(current, "markdown")
+                selection = source.select_beacon_block_for_node(current, structures, {
+                    "language": "markdown", "md_path": heading["md_path"], "occurrence": heading["occurrence"],
+                    "note_beacon_id": (record or {}).get("id"), "operation": "rehydrate"})
+                # A unique remaining path is not evidence for an out-of-range
+                # ordinal supplied by the live all-heading walk.
+                available = [a for a in source.beacon_attachment_index(current, structures["outline"], structures)["anchors"]
+                             if source._markdown_path_identity(source._extract_md_path_from_note(a["node"].get("note"))) == source._markdown_path_identity(heading["md_path"])]
+                if heading["occurrence"] > len(available):
+                    row.update(success=False, error_kind="no_beacon_anchor_for_node", error="The generated heading occurrence is absent; no id-only retarget is authorized.")
+                else:
+                    intent = {"kind": "rehydrate", "name": heading["name"], "note": heading["note"],
+                              "note_metadata": [record] if record else []}
+                    mutation = source.plan_beacon_node_mutation(current, selection, intent)
+                    if mutation.get("success") and mutation.get("planned_operation") == "create":
+                        bid = (record or {}).get("id")
+                        if not bid:
+                            identity = json.dumps([heading["node_id"], heading["md_path"], heading["occurrence"], number], ensure_ascii=False)
+                            bid = source.allocate_beacon_id(taken, base_id="auto-beacon@" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8])
+                        taken.add(bid)
+                        mutation = source.plan_beacon_node_mutation(current, selection, {**intent, "create_id": bid})
+                    row.update({k: v for k, v in mutation.items() if k not in {"edit_plan", "selection", "target_key"}})
+                    plan = mutation.get("edit_plan")
+                    if row.get("success") and plan is not None:
+                        proof = verify_beacon_edit_plan(plan, scanner=source._beacon_edit_records)
+                        if proof["success"]:
+                            edits.extend(plan.edits)
+                        else:
+                            row.update({k: v for k, v in proof.items() if k != "offset_map"})
+                    if row.get("success"):
+                        row["operation"] = {"create": "created_beacon", "update": "updated_beacon"}.get(mutation.get("planned_operation"), "noop")
+                        if record:
+                            outcome["emitted_records"].append(number)
+            except Exception as error:
+                row.update(success=False, error_kind="heading_preparation_failed", error=f"{type(error).__name__}: {error}")
+            outcome["records"].append(row)
+        # Distinct header records on ONE heading remain distinct blocks. Their
+        # common insertion slot is concatenated in note order, never coalesced
+        # by id. Every component above has already passed U02's bounded proof.
+        combined = []
+        for edit in edits:
+            if combined and edit.start_byte == edit.end_byte == combined[-1].start_byte == combined[-1].end_byte:
+                last = combined.pop()
+                combined.append(BeaconEdit(last.start_byte, last.end_byte, last.replacement + edit.replacement, "document"))
+            else:
+                combined.append(BeaconEdit(edit.start_byte, edit.end_byte, edit.replacement, "document"))
+        if combined:
+            proof = verify_beacon_edit_plan(BeaconEditPlan(current, "markdown", tuple(combined),
+                permitted_structural_effects=("whole_document",)), scanner=source._beacon_edit_records)
+            if proof["success"]:
+                current = source_snapshot_from_bytes(proof["candidate_bytes"], current.canonical_path)
+            else:
+                outcome.update(success=False, error=proof.get("error"), error_kind=proof.get("error_kind"), emitted_records=[])
+        outcome["success"] = outcome["success"] and all(r.get("success") for r in outcome["records"])
+        if len(outcome["records"]) == 1:
+            outcome.update({k: v for k, v in outcome["records"][0].items() if k != "record_index"})
+        else:
+            outcome["operation"] = "rehydrated_group" if outcome["success"] else "partial_group"
+        outcomes.append(outcome)
+    eof = verify_beacon_edit_plan(markdown_eof_edit_plan(current), scanner=source._beacon_edit_records)
+    final = source_snapshot_from_bytes(eof["candidate_bytes"], current.canonical_path)
+    analysis = _markdown_generation_analysis(final)
+    findings = analysis["findings"]
+    if analysis["inputs"]:
+        inputs = analysis["inputs"]
+        for outcome in outcomes:
+            if len(outcome["source_records"]) <= 1:
+                continue
+            members = [inputs["members"][b["owner"]] for b in inputs["attachment_index"]["blocks"]
+                       if (p := _markdown_block_position(b, inputs["attachment_index"], source))["md_path"] and
+                       source._markdown_path_identity(p["md_path"]) == source._markdown_path_identity(outcome["md_path"])
+                       and p["occurrence"] == outcome["occurrence"]]
+            existing = next((f for f in findings if f["code"] == "two_blocks_one_symbol" and
+                             {m["opener_start_byte"] for m in f["members"]} == {m["opener_start_byte"] for m in members}), None)
+            if existing:
+                existing["detail"].update(source_records=outcome["source_records"], node_id=outcome["node_id"])
+                continue
+            findings.append(make_beacon_finding(final.canonical_path, members[0]["line"] if members else 0,
+                "two_blocks_one_symbol", None, "This source heading carries several metadata records; choose or merge explicitly.",
+                {"source_records": outcome["source_records"], "node_id": outcome["node_id"]},
+                snapshot=final, members=members, producer="markdown.generate"))
+    omissions, relocations = _markdown_generation_omissions(previous_snapshot, final, root, headings, outcomes)
+    start = previous_snapshot.byte_offsets[0]
+    replacement = final.raw_bytes[3:] if previous_snapshot.had_bom else final.raw_bytes
+    edits = () if previous_snapshot.raw_bytes == final.raw_bytes else (
+        BeaconEdit(start, len(previous_snapshot.raw_bytes), replacement, "document"),)
+    publication_plan = BeaconEditPlan(previous_snapshot, "markdown", edits,
+        permitted_structural_effects=("whole_document",), source_exists=source_exists)
+    return {"final_bytes": final.raw_bytes, "outcomes": outcomes, "omissions": omissions,
+            "relocations": relocations, "findings": findings, "analysis_error": analysis["analysis_error"],
+            "publication_plan": publication_plan,
+            "publication_policy": {"expected_sha256": previous_snapshot.sha256, "source_exists": source_exists,
+                "bom": "retain_existing_or_generated", "had_bom": final.had_bom,
+                "newlines": "retain_generated_physical_endings_with_local_metadata_and_eof", "line_endings": final.line_endings}}
 
 
 # @beacon[
