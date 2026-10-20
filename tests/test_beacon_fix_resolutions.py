@@ -1,9 +1,11 @@
-"""U06 R1: explicit field/delimiter repairs, not an alternate writer or checker.
+"""U06 R1/R2: explicit catalogue intents, not another writer, parser or grouping.
 
 Each case has a read-only preview, exact binary publication through U02, a fresh
 reread (idempotent or honestly no longer offered), and a stale refusal followed
 by a committing same-file neighbour. At 352b582 this planner API is absent; the
-baseline run records collection failure, not per-predicate sensitivity.
+R1's baseline run records collection failure, not per-predicate sensitivity.
+At f040ce9e structural cases reach the explicit missing-dispatch exception;
+catalogue corrections have separate pre-correction assertion witnesses.
 """
 from __future__ import annotations
 
@@ -503,3 +505,350 @@ def test_planner_has_no_io_governor_or_second_proof_authority():
     assert "source.plan_beacon_comment_aliases" in calls
     assert "source.allocate_beacon_id" in calls
     assert "workflowy_mcp" not in Path(resolutions.__file__).read_text(encoding="utf-8")
+
+
+def _span(bid="demo@span"):
+    return _block(["id=" + bid + ",", "kind=span,", "slice_labels=demo,", "comment=Span.,"])
+
+
+def _structural_case(name):
+    """Independent byte expectations, not a copy of the planner's candidate."""
+    language, ext = "python", ".py"
+    if name == "rename_id":
+        before = _bytes([*_block(["id=demo@g,", "kind=ast,", "slice_labels=demo,", "comment=Concept.,"]),
+                         "def f(): pass", "def g(): pass"])
+        return language, ext, "id_unlike_symbol", name, {"member": 0, "new_id": "other-prefix@concept"}, before, before.replace(b"id=demo@g", b"id=other-prefix@concept")
+    if name == "assign_ids":
+        first = _bytes([*_span(), "FIRST = 1", "# @beacon-close[id=demo@span]"])
+        second = _bytes([*_span(), "SECOND = 2", "# @beacon-close[id=demo@span]"])
+        return language, ext, "duplicate_id", name, {"keeper": 0, "new_ids": [{"member": 1, "new_id": "new@second"}]}, first + second, first + second.replace(b"id=demo@span", b"id=new@second")
+    if name in {"pair_close", "open_only"}:
+        first, second = _bytes(_span()), _bytes(_span())
+        tail = _bytes(["VALUE = 'body stays exact'", "# @beacon-close[id=demo@span]"])
+        if name == "pair_close":
+            params = {"opener": 1, "close": 0, "new_id": "new@pair"}
+            expected = first.replace(b"id=demo@span", b"id=new@pair") + second + tail.replace(b"id=demo@span", b"id=new@pair")
+        else:
+            params = {"opener": 1, "open_only": True, "new_id": "new@open"}
+            expected = first.replace(b"id=demo@span", b"id=new@open") + second + tail
+        return language, ext, "pair_ambiguous", "pair_close", params, first + second + tail, expected
+    if name == "retag_close":
+        before = _bytes([*_span(), "BODY = 1", "# @beacon-close[id=demo@spna]"])
+        return language, ext, "orphan_close", name, {"member": 0, "new_id": "demo@span"}, before, before.replace(b"id=demo@spna", b"id=demo@span")
+    if name == "add_close":
+        before = _bytes([*_span(), "BODY = 1"])
+        boundary = len(before)
+        expected = before + b"\r\n# @beacon-close[id=demo@span]\r\n"
+        return language, ext, "span_without_close", name, {"member": 0, "boundary": boundary}, before, expected
+    if name == "remove_close":
+        before = _bytes(["# @beacon-close[id=orphan@close]", "BODY = 1"])
+        return language, ext, "orphan_close", "delete_metadata", {"member": 0}, before, _bytes(["BODY = 1"])
+    if name == "merge":
+        first = _bytes(_block(["id=demo@first,", "kind=ast,", "slice_labels=one,", "comment=First.,", "show_span=true,", "role=FirstRole,"]))
+        second = _bytes(_block(["id=demo@second,", "kind=ast,", "slice_labels=two,", "comment=Second.,", "show_span=false,", "role=SecondRole,"]))
+        tail = _bytes(["# ordinary retained", "@decorate", "def f():", "    return 42"])
+        expected = first.replace(b"slice_labels=one,", b"slice_labels=one,two,").replace(b"comment=First.,", b"comment=Chosen.,").replace(b"show_span=true,", b"show_span=false,").replace(b"role=FirstRole,", b"role=ChosenRole,") + tail
+        return language, ext, "two_blocks_one_symbol", name, {"survivor": 0, "fields": {"comment": "Chosen.", "show_span": "false", "role": "ChosenRole"}}, first + second + tail, expected
+    if name in {"relocate", "create_block"}:
+        orphan = _bytes(_block(["id=demo@g,", "kind=ast,", "slice_labels=demo,", "comment=Concept.,", "unknown=retain,"]))
+        tail = _bytes(["def f(): pass", "# ordinary retained", "@decorate", "def g():", "    return 2"])
+        if name == "relocate":
+            before = orphan + tail
+            expected = _bytes(["def f(): pass", "# ordinary retained"]) + orphan + _bytes(["@decorate", "def g():", "    return 2"])
+            return language, ext, "id_unlike_symbol", name, {"member": 0, "target": {"ast_qualname": "g"}}, before, expected
+        before = orphan + _bytes(["VALUE = 1"]) + tail
+        created = _bytes(_block(["id=new@block,", "kind=ast,"]))
+        expected = orphan + _bytes(["VALUE = 1", "def f(): pass", "# ordinary retained"]) + created + _bytes(["@decorate", "def g():", "    return 2"])
+        # A real twin-target finding offers creation on an explicitly different
+        # current symbol without treating the observed tagged twin as absence.
+        twins = _bytes(["# @beacon[id=demo@f,kind=ast,slice_labels=demo,comment=Concept.]", "def f(): pass", "def f(): return 2"])
+        before = twins + _bytes(["# ordinary retained", "@decorate", "def g():", "    return 2"])
+        expected = twins + _bytes(["# ordinary retained"]) + created + _bytes(["@decorate", "def g():", "    return 2"])
+        return language, ext, "writer_target_ambiguous", name, {"target": {"ast_qualname": "g"}, "id": "new@block"}, before, expected
+    raise AssertionError(name)
+
+
+STRUCTURAL_CASES = ["rename_id", "assign_ids", "pair_close", "open_only", "retag_close", "add_close", "remove_close", "merge", "relocate", "create_block"]
+
+
+@pytest.mark.parametrize("name", STRUCTURAL_CASES)
+def test_structural_preview_exact_apply_reread_stale_and_neighbour(tmp_path, name):
+    language, ext, code, action, params, before, expected = _structural_case(name)
+    path = tmp_path / (name + ext)
+    suffix = _neighbour(language)
+    before, expected = b"\xef\xbb\xbf" + before + suffix, b"\xef\xbb\xbf" + expected + suffix
+    # Byte operands are relative to the BOM-bearing observation.
+    if action == "add_close":
+        params["boundary"] += 3
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, language)
+    matches = [r for r in rows if r["code"] == code]
+    row = next(r for r in matches if r["members"][0]["kind"] == "close") if name in {"pair_close", "open_only"} else matches[0]
+    if name == "remove_close":
+        params["range"] = row["members"][0]["write_ranges"][0]
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    planned = resolutions.plan_beacon_resolution(snapshot, row, action, params, language=language)
+    assert planned["success"] and planned["changed"], planned
+    assert planned["proof"]["candidate_bytes"] == expected
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    assert planned["edit_plan"].intended_state
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert path.read_bytes() == expected
+    fresh, current = _observe(path, language)
+    assert resolutions.plan_beacon_resolution(fresh, row, action, params, language=language)["status"] == "stale"
+    if name in {"assign_ids", "merge", "remove_close", "retag_close", "add_close", "pair_close", "open_only", "rename_id", "relocate"}:
+        assert not any(r["code"] == code and r["beacon_id"] != "safe@neighbour" for r in current)
+    if name in {"rename_id", "pair_close", "open_only"}:
+        assert any(c.get("potential_workflowy_uuid_change") for c in planned["consequences"])
+    if name == "open_only":
+        assert any(c.get("open_only") for c in planned["consequences"])
+    if name == "relocate":
+        rerow = next(r for r in current if r["code"] == "unknown_field_key" and r["beacon_id"] == "demo@g")
+        # It now names its actual attachment; U03 verifies the current target.
+        assert rerow["members"][0]["anchor"]["ast_qualname"] == "g"
+    if name == "create_block":
+        current_row = next(r for r in current if r["finding_id"] == row["finding_id"])
+        repeated = resolutions.plan_beacon_resolution(fresh, current_row, action, params, language=language)
+        assert not repeated["success"] and "collides" in repeated["error"]
+    unchanged = (path.read_bytes(), path.stat().st_mtime_ns)
+    assert resolutions.plan_beacon_resolution(fresh, row, action, {**params, "force": True}, language=language)["error_kind"] == "invalid_params"
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == unchanged
+    _commit_safe_neighbour(path, language)
+
+
+@pytest.mark.parametrize("language,ext,rows", [
+    ("markdown", ".md", ["<!--", "@beacon[", "  id=demo@wrap,", "  kind=ast,", "  comment=Description.,", "]", "# Hidden", "prose -->"]),
+    ("vue", ".vue", ["<template>", "<!--", "@beacon[", "  id=demo@wrap,", "  kind=span,", "  comment=Description.,", "]", "<div>kept</div>", "</template>", "<script>", "export const safe = 1;", "</script>"]),
+])
+def test_every_offered_wrapper_boundary_plans_and_passes_u02(tmp_path, language, ext, rows):
+    path = tmp_path / ("wrapper" + ext)
+    before = _bytes(rows)
+    path.write_bytes(before)
+    snapshot, findings_rows = _observe(path, language)
+    row = _row(findings_rows, "missing_wrapper")
+    option = next(o for o in row["fix"]["resolutions"] if o["resolution"] == "insert_wrapper")
+    boundaries = option["params_schema"]["properties"]["boundary"]["enum"]
+    assert boundaries and all(b >= row["members"][0]["bracket_range"][1] for b in boundaries)
+    unchanged = (path.read_bytes(), path.stat().st_mtime_ns)
+    for boundary in boundaries:
+        planned = resolutions.plan_beacon_resolution(snapshot, row, "insert_wrapper", {"member": 0, "boundary": boundary}, language=language)
+        assert planned["success"] and planned["proof"]["success"], planned
+        assert planned["proof"]["candidate_bytes"] == before[:boundary] + b" -->" + before[boundary:]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == unchanged
+
+
+@pytest.mark.parametrize("new_id", ["other@chosen", ""])
+@pytest.mark.parametrize("mode", ["pair", "open_only"])
+def test_explicit_pair_or_open_only_id_and_allocation_consequence(tmp_path, new_id, mode):
+    path = tmp_path / "choices.py"
+    _lang, _ext, code, action, params, before, _expected = _structural_case("pair_close" if mode == "pair" else "open_only")
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = next(r for r in rows if r["code"] == code and r["members"][0]["kind"] == "close")
+    params["new_id"] = new_id
+    planned_ids = {"demo@span-2"}
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    planned = resolutions.plan_beacon_resolution(snapshot, row, action, params, language="python", planned_ids=planned_ids)
+    assert planned["success"], planned
+    chosen = new_id or "demo@span-3"
+    assert chosen in planned_ids
+    assert any(c.get("new_ids") == [chosen] and c["potential_workflowy_uuid_change"] for c in planned["consequences"])
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    records = source._beacon_edit_records(read_source_snapshot(path), "python")
+    opening = next(r for r in records if r["fields"].get("id") == chosen and r["marker"] == "open")
+    assert opening["pair_state"] == ("closed" if mode == "pair" else "open_only")
+    _commit_safe_neighbour(path, "python")
+
+
+def test_structural_choices_refuse_locally_without_hidden_keeper_pair_or_target(tmp_path):
+    path = tmp_path / "negative.py"
+    _l, _e, _c, _a, _p, before, _expected = _structural_case("pair_close")
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    duplicate = _row(rows, "duplicate_id")
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    for params in ({"keeper": 0, "new_ids": []},
+                   {"keeper": 0, "new_ids": [{"member": 1, "new_id": "new@id"}]},
+                   {"keeper": 0, "new_ids": [{"member": 1, "new_id": "demo@span", "open_only": True}]},
+                   {"keeper": 0, "new_ids": [{"member": 1, "new_id": "safe@neighbour", "open_only": True}]}):
+        result = resolutions.plan_beacon_resolution(snapshot, duplicate, "assign_ids", params, language="python")
+        assert not result["success"], result
+    pair = next(r for r in rows if r["code"] == "pair_ambiguous" and r["members"][0]["kind"] == "close")
+    for params in ({"opener": 1, "close": 0}, {"opener": 1, "close": 0, "open_only": True, "new_id": "new@id"},
+                   {"opener": 1, "open_only": True, "new_id": "demo@span"}):
+        result = resolutions.plan_beacon_resolution(snapshot, pair, "pair_close", params, language="python")
+        assert not result["success"], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "python")
+
+
+@pytest.mark.parametrize("open_only", [False, True])
+def test_assign_ids_ambiguous_close_choice_uses_physical_operand(tmp_path, open_only):
+    path = tmp_path / "duplicate.py"
+    _l, _e, _c, _a, _p, before, _expected = _structural_case("pair_close")
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "duplicate_id")
+    close = row["detail"]["close_candidates"][0]["opener_start_byte"]
+    choice = {"open_only": True} if open_only else {"close": close}
+    params = {"keeper": 0, "new_ids": [{"member": 1, "new_id": "", **choice}]}
+    planned = resolutions.plan_beacon_resolution(snapshot, row, "assign_ids", params, language="python")
+    assert planned["success"], planned
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    records = source._beacon_edit_records(read_source_snapshot(path), "python")
+    opening = next(r for r in records if r["marker"] == "open" and r["fields"].get("id") == "demo@span-2")
+    assert opening["pair_state"] == ("open_only" if open_only else "closed")
+    assert path.read_bytes().startswith(_bytes(_span()))  # explicit keeper untouched
+    _commit_safe_neighbour(path, "python")
+
+
+def test_merge_missing_conflict_choice_and_code_boundary_do_not_block_neighbour(tmp_path):
+    path = tmp_path / "merge.py"
+    _l, _e, _c, _a, params, before, _expected = _structural_case("merge")
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "two_blocks_one_symbol")
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    params["fields"].pop("show_span")
+    refused = resolutions.plan_beacon_resolution(snapshot, row, "merge", params, language="python")
+    assert not refused["success"] and "show_span" in refused["error"], refused
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "python")
+
+
+def test_relocation_wrong_looking_id_preserves_indentation_and_all_opaque_metadata(tmp_path):
+    path = tmp_path / "relocation.py"
+    fields = ["id=demo@g,", "kind=ast,", "slice_labels=demo,", "comments=Retain alias.,", "unknown=opaque,"]
+    block = _bytes(_block(fields))
+    before = block + _bytes(["def f(): pass", "def g(): pass", "class C:", "    # ordinary retained", "    @decorate", "    def target(self):", "        return 42"]) + _neighbour("python")
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, "python")
+    # Explicit relocation is offered on a real resemblance row; the id points
+    # to g but Dan expressly chooses C.target, with no rename or prefix veto.
+    row = _row(rows, "id_unlike_symbol", "demo@g")
+    planned = resolutions.plan_beacon_resolution(snapshot, row, "relocate", {"member": 0, "target": {"ast_qualname": "C.target"}}, language="python")
+    assert planned["success"], planned
+    assert b"    #   comments=Retain alias.,\r\n" in planned["proof"]["candidate_bytes"]
+    assert b"    #   unknown=opaque,\r\n" in planned["proof"]["candidate_bytes"]
+    assert b"    # ordinary retained\r\n" in planned["proof"]["candidate_bytes"]
+    assert b"    @decorate\r\n    def target(self):\r\n        return 42\r\n" in planned["proof"]["candidate_bytes"]
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    _commit_safe_neighbour(path, "python")
+
+
+def test_vue_script_relocation_and_template_close_are_section_owned(tmp_path):
+    path = tmp_path / "component.vue"
+    before = _bytes(["<template>", "<!-- @beacon[id=demo@template,kind=span,slice_labels=demo] -->", "<div>kept</div>", "</template>",
+                     "<script>", "// @beacon[id=demo@g,slice_labels=demo,comment=Concept.]", "function f() {}", "// ordinary retained", "function g() {}", "</script>",
+                     "<style>", "p { color: red; }", "</style>"])
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, "vue")
+    row = _row(rows, "implicit_kind_promoted", "demo@g")
+    inputs = integrity._snapshot_analysis_inputs(snapshot, "vue", source)
+    target = next(a["ast_qualname"] for a in inputs["attachment_index"]["anchors"] if a["header"] == "function g() {}")
+    planned = resolutions.plan_beacon_resolution(snapshot, row, "relocate", {"member": 0, "target": {"ast_qualname": target}}, language="vue")
+    assert planned["success"], planned
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    snapshot, rows = _observe(path, "vue")
+    template = _row(rows, "span_without_close", "demo@template")
+    record = source._beacon_edit_records(snapshot, "vue")[0]
+    boundary = record["section"]["end_byte"]
+    planned = resolutions.plan_beacon_resolution(snapshot, template, "add_close", {"member": 0, "boundary": boundary}, language="vue")
+    assert planned["success"], planned
+    assert b"<div>kept</div>\r\n" in planned["proof"]["candidate_bytes"]
+    assert b"<style>\r\np { color: red; }\r\n</style>\r\n" in planned["proof"]["candidate_bytes"]
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert not any(r["code"] == "span_without_close" and r["beacon_id"] == "demo@template" for r in _observe(path, "vue")[1])
+
+
+def test_prepared_relocation_mapping_is_verified_before_publication(tmp_path, monkeypatch):
+    path = tmp_path / "wrong_mapping.py"
+    _l, _e, _c, _a, params, before, _expected = _structural_case("relocate")
+    path.write_bytes(before + _bytes(["def h(): pass"]) + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "id_unlike_symbol")
+    real = resolutions._render_at_anchor
+    inputs = integrity._snapshot_analysis_inputs(snapshot, "python", source)
+    wrong = next(a for a in inputs["attachment_index"]["anchors"] if a["ast_qualname"] == "h")
+    def misrender(snapshot, language, anchor, **kwargs):
+        return real(snapshot, language, wrong, **kwargs)
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    with monkeypatch.context() as patch:
+        patch.setattr(resolutions, "_render_at_anchor", misrender)
+        result = resolutions.plan_beacon_resolution(snapshot, row, "relocate", params, language="python")
+    assert not result["success"] and "explicitly selected current target" in result["error"], result
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "python")
+
+
+def test_added_close_must_actually_close_selected_opener_not_duplicate_group(tmp_path):
+    path = tmp_path / "ambiguous_close.py"
+    _l, _e, _c, _a, _p, before, _expected = _structural_case("pair_close")
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = next(r for r in rows if r["code"] == "pair_ambiguous" and r["members"][0]["kind"] == "close")
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    result = resolutions.plan_beacon_resolution(snapshot, row, "add_close", {"member": 1, "boundary": len(before)}, language="python")
+    assert not result["success"] and result["error_kind"] == "plan_mismatch", result
+    assert "non-metadata source" in result["error"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "python")
+
+
+def test_explicit_auto_merge_choices_reuse_u04_exact_edits(tmp_path):
+    path = tmp_path / "auto_merge.py"
+    before = _bytes(["# @beacon[id=demo@same,kind=ast,slice_labels=one,comment=First.]",
+                     "# @beacon[id=demo@same,kind=ast,slice_labels=two,comment=Second.]", "def f(): pass"])
+    path.write_bytes(before + _neighbour("python"))
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "two_blocks_one_symbol")
+    option = next(o for o in row["fix"]["resolutions"] if o["resolution"] == "merge")
+    planned = resolutions.plan_beacon_resolution(snapshot, row, "merge", option["params"], language="python")
+    assert planned["success"], planned
+    inputs = integrity._snapshot_analysis_inputs(snapshot, "python", source)
+    assert planned["edit_plan"].edits == inputs["hygiene"]["edit_plan"].edits
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert not any(r["code"] == "two_blocks_one_symbol" for r in _observe(path, "python")[1])
+    _commit_safe_neighbour(path, "python")
+
+
+def test_delete_operands_match_actual_scanner_whole_ownership_not_read_extent(tmp_path):
+    path = tmp_path / "owned.js"
+    before = _bytes(["/* ordinary", " * @beacon[", " * id=demo@mixed,", " * kind=ast,", " * slice_labels=demo,", " * ]", " * retained", " */", "function f() {}"])
+    path.write_bytes(before + _neighbour("js_ts"))
+    snapshot, rows = _observe(path, "js_ts")
+    row = _row(rows, "mixed_comment_ownership")
+    member = row["members"][0]
+    a, b = member["write_ranges"][0]
+    option = next(o for o in row["fix"]["resolutions"] if o["resolution"] == "delete_metadata")
+    assert [a, b] in option["params_schema"]["properties"]["range"]["enum"]
+    planned = resolutions.plan_beacon_resolution(snapshot, row, "delete_metadata", {"member": 0, "range": [a, b]}, language="js_ts")
+    assert planned["success"] and planned["proof"]["candidate_bytes"] == (before + _neighbour("js_ts"))[:a] + (before + _neighbour("js_ts"))[b:]
+    assert commit_beacon_edit_plan(planned["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert b"/* ordinary\r\n" in path.read_bytes() and b" * retained\r\n */" in path.read_bytes()
+    _commit_safe_neighbour(path, "js_ts")
+    # Missing-wrapper bracket evidence is NOT current write ownership. U02 is
+    # unchanged: no fabricated full/read extent is offered as executable deletion.
+    path = tmp_path / "unowned.md"
+    path.write_bytes(_bytes(["<!--", "@beacon[", "  id=demo@missing,", "  kind=ast,", "]", "# Hidden", "prose -->"]) + _neighbour("markdown"))
+    snapshot, rows = _observe(path, "markdown")
+    row = _row(rows, "missing_wrapper")
+    member = row["members"][0]
+    assert member["bracket_range"] and member["write_ranges"] is None
+    option = next(o for o in row["fix"]["resolutions"] if o["resolution"] == "delete_metadata")
+    assert option["params_schema"]["properties"]["range"]["enum"] == [list(r) for r in member["field_ranges"]]
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    rejected = resolutions.plan_beacon_resolution(snapshot, row, "delete_metadata", {"member": 0, "range": member["read_range"]}, language="markdown")
+    assert rejected["error_kind"] == "invalid_params"
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "markdown")
+
+
+def test_complete_catalogue_has_no_missing_dispatch_and_keeps_shared_authorities():
+    names = {name for entry in findings.BEACON_REPAIR_CATALOGUE.values() for name in entry["resolutions"]}
+    assert names == resolutions.FIELD_RESOLUTIONS | resolutions.STRUCTURAL_RESOLUTIONS
+    tree = ast.parse(Path(resolutions.__file__).read_text(encoding="utf-8"))
+    calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert {"source.select_beacon_block_for_node", "source.beacon_attachment_index", "source.map_source_snapshot", "source.plan_beacon_hygiene"} <= calls
+    assert "NotImplementedError" not in Path(resolutions.__file__).read_text(encoding="utf-8")

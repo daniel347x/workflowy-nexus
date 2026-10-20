@@ -697,7 +697,10 @@ def test_duplicate_stack_label_findings_use_the_correct_physical_copy(tmp_path):
 def test_pair_actions_name_actual_open_and_close_members(tmp_path):
     open_only = next(r for r in _check(tmp_path, "span_without_close") if r["code"] == "span_without_close")
     offered = {r["resolution"]: r for r in open_only["fix"]["resolutions"]}
-    assert "add_close" in offered and "retag_close" not in offered and "pair_close" not in offered
+    assert "add_close" in offered and "retag_close" not in offered and "pair_close" in offered
+    schema = offered["pair_close"]["params_schema"]
+    assert schema["properties"]["close"]["enum"] == []
+    assert "open_only" in schema["properties"] and "new_id" in schema["properties"]
     typo = _check(tmp_path, "orphan_close_typo")
     opening = next(r for r in typo if r["code"] == "span_without_close")
     offered = {r["resolution"]: r for r in opening["fix"]["resolutions"]}
@@ -705,6 +708,16 @@ def test_pair_actions_name_actual_open_and_close_members(tmp_path):
     assert schema["opener"]["enum"] == [0] and schema["close"]["enum"] == [1]
     assert opening["members"][1]["kind"] == "close"
     assert opening["members"][1]["id"] != opening["members"][0]["id"]
+    assert {"new_id", "open_only"} <= schema.keys()
+    duplicate = next(r for r in _check(tmp_path, "pair_ambiguity") if r["code"] == "duplicate_id")
+    assignment = next(o for o in duplicate["fix"]["resolutions"] if o["resolution"] == "assign_ids")
+    item = assignment["params_schema"]["properties"]["new_ids"]["items"]["properties"]
+    assert {"member", "new_id", "close", "open_only"} <= item.keys()
+    assert len(duplicate["detail"]["close_candidates"]) == 1
+    assert duplicate["detail"]["close_candidates"][0]["kind"] == "close"
+    resemblance = next(r for r in _check(tmp_path, "unlike_symbol") if r["code"] == "id_unlike_symbol")
+    rename = next(o for o in resemblance["fix"]["resolutions"] if o["resolution"] == "rename_id")
+    assert {"close", "open_only", "new_id"} <= rename["params_schema"]["properties"].keys()
 
 
 def test_uncertain_marker_without_field_geometry_has_exact_manual_guidance(tmp_path, monkeypatch):
@@ -748,6 +761,7 @@ def test_markdown_wrapper_ownership_variants_and_controls(tmp_path, monkeypatch,
         assert row["fix"]["class"] == "choice"
         assert {r["resolution"] for r in row["fix"]["resolutions"]} >= {"keep", "insert_wrapper", "edit_metadata"}
         assert row["detail"]["boundaries"] and row["members"][0]["wrapper_open_range"]
+        assert all(boundary >= row["members"][0]["bracket_range"][1] for boundary in row["detail"]["boundaries"])
         assert row["detail"]["hidden_or_revealed_headings"] == ["# Hidden"]
     else:
         assert rows == []

@@ -134,6 +134,24 @@ work. Duplicate-id keeper/renames and id resemblance are never auto-selected.
 Same-id compatible merges and safe aliases use the existing pure planners'
 verdicts; skipped groups retain their exact reason and physical members.
 
+`insert_wrapper` offers only boundaries after the existing bracket, never a
+field-end position that would close the wrapper before `]`. `delete_metadata`
+ranges remain member-bound scanner ownership, not the bounded `read_range`:
+when no whole-block write extent is owned, only the shown field ranges are
+available. A later wrapper close or another block's terminator never supplies
+that missing ownership.
+
+Pair choices are explicit operands, not an inferred association: `pair_close`
+uses member indices `opener` and `close`, or `opener` plus `open_only: true`.
+Persisting an ambiguous pair/open-only choice needs `new_id`; `""` expressly
+requests collision-free allocation. `rename_id` and each `assign_ids.new_ids`
+entry also accept `open_only: true` or `close` as the current close member's
+`opener_start_byte` (duplicate rows expose `detail.close_candidates`). A unique
+assigned close follows its opener's rename. No choice silently renames an id,
+selects a keeper or pairs a near spelling; allocated ids and possible identity
+and cached-anchor effects are advisory consequences. These are check catalogue
+operands; the public `beacon.fix` front is not yet registered.
+
 ## The codes
 
 The one code table is in repository-root `beacon_findings.py`, re-exported by

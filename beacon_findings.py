@@ -171,10 +171,15 @@ def _resolution(name, summary, effect, properties=None, required=(), **extra):
 #   id=beacon-findings@beacon_finding_fix,
 #   slice_labels=beacon-writeback,carto-fwd-source,
 #   kind=ast,
-#   comment=Builds the non-executable repair catalogue and parameter schemas from supplied physical geometry and shared planner verdicts; choices always retain keep and metadata-only correction or explicit missing-evidence instructions.,
+#   comment=Projects non-executable repair schemas from physical ownership and shared verdicts; wrapper closes follow existing brackets and explicit pair open-only and id choices never imply a hidden rename or keeper.,
 # ]
 def beacon_finding_fix(code, members, detail):
-    """Project the catalogue and supplied planner verdict, never plan an edit."""
+    """Project owned operands and explicit pairing choices, never plan an edit.
+
+    Pair indices name this finding's members. A rename/assignment's optional
+    close is its current physical opener byte (the whole finding pins the file);
+    execution must validate that choice against the scanner, not its spelling.
+    """
     category = _CATEGORY[code]
     entry = BEACON_REPAIR_CATALOGUE[category]
     klass = entry["default"]
@@ -194,6 +199,8 @@ def beacon_finding_fix(code, members, detail):
     if named_field:
         field = {"type": "string", "enum": [named_field]}
     selected = {"member": member_param}
+    pair_choice = {"close": {"type": "integer", "minimum": 0},
+                   "open_only": {"type": "boolean"}}
     bounded = {**selected, "range": {"enum": ranges}, "text": text}
     target = {"type": "object", "properties": {"ast_qualname": text,
               "md_path": {"type": "array", "items": text}, "header": text},
@@ -211,14 +218,14 @@ def beacon_finding_fix(code, members, detail):
         "preserve_opaque": _resolution("preserve_opaque", "Keep the selected opaque line literal.", "Preserve its bytes rather than guessing a field value.", {**selected, "range": {"enum": ranges}}, ["member", "range"]),
         "rename_field": _resolution("rename_field", "Rename a selected field key.", "Change the selected key only.", {**selected, "range": {"enum": ranges}, "field": field}, ["member", "range", "field"]),
         "delete_field": _resolution("delete_field", "Delete a selected field occurrence.", "Delete only its recorded metadata range.", {**selected, "range": {"enum": ranges}}, ["member", "range"]),
-        "assign_ids": _resolution("assign_ids", "Choose a keeper and new ids for the other members.", "Rename selected metadata and uniquely paired closes; no automatic keeper.", {"keeper": member_param, "new_ids": {"type": "array", "items": _params({"member": member_param, "new_id": text}, ["member", "new_id"])}}, ["keeper", "new_ids"]),
+        "assign_ids": _resolution("assign_ids", "Choose a keeper and new ids for the other members.", "Rename selected metadata and chosen or uniquely paired closes; empty new_id allocates with advisory identity consequences; open_only is explicit, never an automatic keeper.", {"keeper": member_param, "new_ids": {"type": "array", "items": _params({"member": member_param, "new_id": text, **pair_choice}, ["member", "new_id"])}}, ["keeper", "new_ids"]),
         "merge": _resolution("merge", "Choose a survivor and field values; union labels.", "Merge only selected metadata; retain the target source.", {"survivor": member_param, "fields": {"type": "object", "additionalProperties": text}}, ["survivor", "fields"]),
         "convert_to_span": _resolution("convert_to_span", "Make the selected block explicitly a span.", "Change metadata kind only; no FILE-node capability expansion.", selected, ["member"]),
         "relocate": _resolution("relocate", "Relocate metadata to a chosen current target.", "Move metadata only; inspect positional, gap and name evidence first.", {**selected, "target": target}, ["member", "target"]),
         "create_block": _resolution("create_block", "Create a separate block on a current target.", "Retain the observed orphan; insert new metadata only.", {"target": target, "id": text}, ["target", "id"]),
-        "rename_id": _resolution("rename_id", "Choose a new id (spelling is advisory).", "Rename metadata and its uniquely paired close, not the symbol.", {**selected, "new_id": text}, ["member", "new_id"]),
+        "rename_id": _resolution("rename_id", "Choose a new id (spelling is advisory).", "Rename metadata and its unique or selected close, or explicitly leave an ambiguous span open; empty new_id allocates and reports identity consequences.", {**selected, "new_id": text, **pair_choice}, ["member", "new_id"]),
         "edit_descriptive_field": _resolution("edit_descriptive_field", "Describe the intended concept instead of renaming it.", "Change the chosen comment/role field only.", {**selected, "field": {"enum": ["comment", "role"]}, "value": text}, ["member", "field", "value"]),
-        "pair_close": _resolution("pair_close", "Select an opener and structural close explicitly.", "Make the exact-id pairing explicit; no edit-distance pairing.", {"opener": member_param, "close": member_param}, ["opener", "close"]),
+        "pair_close": _resolution("pair_close", "Select a structural pair or an explicit open-only outcome.", "Persist a chosen ambiguous pair with an explicit new_id (empty allocates); no hidden rename, ordinal or edit-distance pairing.", {"opener": member_param, "close": member_param, "open_only": {"type": "boolean"}, "new_id": text}, ["opener"]),
         "retag_close": _resolution("retag_close", "Supply the intended exact close id.", "Change the selected close metadata only.", {**selected, "new_id": text}, ["member", "new_id"]),
         "add_close": _resolution("add_close", "Add an exact close at a supplied valid boundary.", "Insert close metadata without deleting span content.", {**selected, "boundary": {"type": "integer", "minimum": 0}}, ["member", "boundary"]),
         "replace_comment": _resolution("replace_comment", "Replace the comment explicitly.", "Apply comment_mode=replace; independent label work remains valid.", {**selected, "comment": text}, ["member", "comment"], via="tags.ensure where addressable; otherwise shared fix intent"),
@@ -229,7 +236,10 @@ def beacon_finding_fix(code, members, detail):
     if category == "pair":
         openers = [i for i, m in enumerate(members) if m.get("kind") != "close"]
         closes = [i for i, m in enumerate(members) if m.get("kind") == "close"]
-        options["pair_close"]["params_schema"] = _params({"opener": {"enum": openers}, "close": {"enum": closes}}, ["opener", "close"])
+        schema = options["pair_close"]["params_schema"]
+        schema["properties"].update(opener={"enum": openers}, close={"enum": closes})
+        schema["anyOf"] = [{"required": ["close"]},
+                           {"properties": {"open_only": {"const": True}}, "required": ["open_only"]}]
         options["retag_close"]["params_schema"]["properties"]["member"] = {"enum": closes}
         options["add_close"]["params_schema"]["properties"]["member"] = {"enum": openers}
     verdict = detail.get("planner") or {}
@@ -260,7 +270,8 @@ def beacon_finding_fix(code, members, detail):
         field_only = name in {"rename_field", "delete_field"}
         if field_only:
             props["range"] = {"enum": [list(r) for member in members for r in member.get("field_ranges") or []]}
-        if any("enum" in value and not value["enum"] for value in props.values()):
+        if any("enum" in value and not value["enum"] for key, value in props.items()
+               if key != "close" or name != "pair_close"):
             continue  # no fictitious candidate/range to select
         if "member" in props and "range" in props:
             option["params_schema"]["allOf"] = [
@@ -466,7 +477,7 @@ def beacon_snapshot_analysis_inputs(snapshot, language, source, *, outline, pars
 #   id=beacon-findings@analyze_beacon_snapshot,
 #   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Shared daemon and kit physical-block findings from one snapshot scanner records all attachment targets mapper projections and planner verdicts; duplicate copies retain local rows and caller-named writer capability stays separate from parser integrity.,
+#   comment=Shared daemon and kit findings from one scanner attachment and planner view; wrapper-close candidates follow their existing bracket and duplicate groups retain actual close choices without changing identity or pairing policy.,
 # ]
 def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
                             members, duplicate_ids, mapped_nodes=(), mapper_errors=(),
@@ -480,6 +491,8 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
     open records. Planner group/alias verdicts determine automatic eligibility;
     this core does not invent a second merge/alias policy. ``outline`` is kept
     explicit for callers; every actual target comes from the supplied index.
+    Wrapper-close offers never precede the existing structural bracket. Duplicate
+    id rows expose scanner close operands for explicit pair/open-only assignments.
     """
     rows = []
     file = display_path or snapshot.canonical_path
@@ -521,7 +534,9 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
             b = (bisect.bisect_right(snapshot.byte_offsets, close[1]) if close else
                  record["section"]["end_line"])
             retained = list(snapshot.physical_lines[a:b])
-            emit("missing_wrapper", record, {**structural, "retained_text": retained,
+            wrapper_boundaries = [boundary for boundary in boundaries
+                                  if record["bracket_range"] and boundary >= record["bracket_range"][1]]
+            emit("missing_wrapper", record, {**structural, "boundaries": wrapper_boundaries, "retained_text": retained,
                  "hidden_or_revealed_headings": [target["header"] for target in attachment_index["anchors"]
                                                 if a < target["line"] <= b],
                  "diagnostics": ds},
@@ -636,7 +651,12 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
         operands = [members[b["owner"]] for b in copies]
         lines = [b["record"]["line"] for b in copies]
         emit("duplicate_id", detail={"lines": lines, "mapped_records": sum(b["owner"] in mapped for b in copies),
-             "suggested_ids": (id_suggestions or {}).get(bid, [])},
+              "suggested_ids": (id_suggestions or {}).get(bid, []),
+              "close_candidates": [members[r["opener_range"][0]] for r in records
+                                   if r["marker"] == "close" and any(
+                                       r["section"] == b["record"]["section"] and
+                                       (r["line"] == b["record"].get("close_line") or
+                                        r["line"] in b["record"].get("pair_candidates", [])) for b in copies)]},
              message=f"Id {bid} has {len(copies)} physical copies; independently anchored copies remain writable, and an id-only request needs a member choice.",
              operands=operands, line=lines[1] if len(lines) > 1 else 0, bid=bid)
 
