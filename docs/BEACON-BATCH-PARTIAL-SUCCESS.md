@@ -114,15 +114,28 @@ R5 join; the current adapter can still report source-forest span omissions.
 Satisfied
 legacy noops return a reason without writing; the protected F12 dispatcher still
 maps every noop to unsuccessful until its separate integration change.
-That success mapping is J's deferred R7 join, not an activated U03 gesture
-change. The other protected joins R1–R6 remain deferred too (listed in
-`BEACON-CHECK.md`). Duplicate-id reconciliation returns
+That success mapping is J's ready R7 join, not an activated gesture change.
+The other protected joins R1–R6 remain outstanding too; their exact work order
+is `BEACON-ROBUSTNESS-INTEGRATION.md`, applied outside this program at rebase
+before merge. Duplicate-id reconciliation returns
 `_beacon_reconcile_report` in the pure mapper; the protected refresh caller
 does not yet project it. Candidate, diagnostic and field data can also be lost
-in protected F12 projections until U09/J; owned batch and sync fronts retain
+in protected F12 projections until J; owned batch and sync fronts retain
 them now. Batch findings describe the snapshot each row planned against;
 sync findings explicitly describe current disk after the protected writer,
 not an invented precommit witness. Neither observation changes legacy success.
+
+U09's allowed F12+2 inner-loop edit adds `summary.node_outcomes` (the complete
+returned per-node finding/candidate/noop data) and `summary.nodes_satisfied`.
+It does **not** change `errors`, `nodes_skipped`, `node_updates` or the returned
+successful count that currently triggers refresh. Unknown noops/rejected writes
+are never counted as satisfied. R4/R7 must consume the added data before a
+satisfied noop can refresh and the protected job can report honest mixed status.
+The legacy direct tool now uses the same explicitly post-writer current-disk
+projection as sync. Full final F12+2 findings belong once per file through J,
+not one analyzer run per candidate. See `BEACON-ROBUSTNESS.md` for cadence and
+the complete aggregation envelope; this batch's existing success semantics
+are not silently replaced by the new job-presentation adapter.
 
 ## Global infrastructure versus local outcomes
 

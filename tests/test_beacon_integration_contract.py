@@ -8,7 +8,12 @@ doubles. ComponentJoin below is deliberately a TEST-ONLY orchestrator.
 from __future__ import annotations
 
 import asyncio
+import ast
 import copy
+import hashlib
+import json
+from pathlib import Path
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -335,3 +340,97 @@ def test_previous_front_acknowledgements_retain_findings(monkeypatch, tmp_path):
     direct = asyncio.run(srv.update_beacon_from_node("x", "x", ""))
     assert direct["findings"] == [finding] and direct["success"] is False
     assert direct["findings_basis"] == "current_disk_after_legacy_writer"
+
+
+def test_program_evidence_registers_are_complete_current_and_repository_local():
+    """Before U09: closure manifests absent; no final test needs git/scratch."""
+    root = Path(__file__).resolve().parents[1]
+    table = json.loads((root / "tests/beacon_robustness_dispositions.json").read_text())
+    rows = table["rows"]
+    required = {f"A{area}-D{n}" for area, count in enumerate([14, 18, 19, 17, 15, 15, 16, 14, 15, 15], 1)
+                for n in range(1, count + 1)}
+    required |= {f"A9-C{n}" for n in range(1, 11)} | {f"CF-{n:02d}" for n in range(1, 28)}
+    required |= {f"U{n}" for n in range(1, 15)} | {f"F{n}" for n in range(1, 11)}
+    assert len(required) == 219 and required <= {r["id"] for r in rows}
+    assert len(rows) == len({r["id"] for r in rows}) == 224
+    for row in rows:
+        assert row["disposition"] and row["evidence"]
+        assert row["tests"] or row["destination"], row["id"]
+        assert row["commit"] or row["destination"], row["id"]
+        assert row["status"] not in {"missing_per_row_disposition", "in_flight_u09"}
+    assert all(not r["edited"] for r in table["curation_starting_data"])
+    assert "[ap:3HHUXF]" not in json.dumps(table)  # U01 FINAL is cited by UUID.
+
+    expected = json.loads((root / "tests/beacon_robustness_expected_changes.json").read_text())
+    groups = expected["program_lists"]
+    assert len(groups["stop_rule_20_records"]) == 20
+    assert len({(r["source"], r["parser"]) for r in groups["stop_rule_20_records"]}) == 20
+    assert len(groups["window_corrections_258"]) == 258
+    assert len({(r["file"], r["beacon_id"]) for r in groups["window_corrections_258"]}) == 258
+    keys = {(e["test"], e["case"]) for e in expected["changes"]}
+    for group in ("additional_grammar_deltas", "hygiene_policy_changes", "window_corrections_258", "window_additional_deltas"):
+        assert groups[group]
+        assert all((r["test"], r["case"]) in keys for r in groups[group])
+
+    manifest = json.loads((root / "tests/beacon_robustness_u09_manifest.json").read_text())
+    assert len(manifest["protected"]) == 17
+    assert len(manifest["u09_symbols"]) == 15
+    assert {r["file"] for r in manifest["u09_symbols"]} == {
+        "nexus_map_codebase.py", "src/workflowy_mcp/beacon_refresh_support.py", "src/workflowy_mcp/server.py"}
+    integration = (root / "docs/BEACON-ROBUSTNESS-INTEGRATION.md").read_text()
+    for row in manifest["protected"]:
+        versions = row["versions"]
+        assert versions["a345dc7"].get("body_sha256") == versions["worktree"].get("body_sha256")
+        assert versions["d8da543"].get("body_sha256") == versions["worktree"].get("body_sha256")
+        for version in ("worktree", "main"):
+            if versions[version]["present"]:
+                assert versions[version]["body_sha256"] in integration
+        current = versions["worktree"]
+        if current["present"]:
+            lines = (root / row["file"]).read_text(encoding="utf-8").splitlines(keepends=True)
+            a, b = current["range"]
+            assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == current["sha256"]
+    assert sum(r["versions"]["worktree"]["present"] for r in manifest["protected"]) == 11
+    transfer = manifest["seam_transfer"]
+    assert transfer["base"]["sha256"] == transfer["current"]["sha256"]
+    assert "§3/§11.2" in transfer["destination"]
+    by_file = {}
+    for row in manifest["program_symbols"]:
+        assert row["units"] and row["disposition"] in {"added", "removed", "changed"}
+        by_file.setdefault(row["file"], []).append(row)
+    for relative, symbols in by_file.items():
+        path = root / relative
+        if not path.exists():
+            assert all(r["current"] is None for r in symbols)
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        for row in symbols:
+            if row["current"]:
+                a, b = row["current"]["range"]
+                assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == row["current"]["sha256"], (relative, row["symbol"])
+
+
+def test_components_have_no_parallel_source_or_execution_authority_and_docs_match():
+    """Static authority/activation guard, not a runtime restriction for Dan."""
+    root = Path(__file__).resolve().parents[1]
+    text = Path(support.__file__).read_text()
+    tree = ast.parse(text)
+    calls = {n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id
+             for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, (ast.Attribute, ast.Name))}
+    assert {"map_source_snapshot", "beacon_snapshot_analysis_inputs", "analyze_beacon_snapshot",
+            "make_beacon_finding", "project_plan_result", "repair_markdown_c0_controls_on_disk",
+            "normalize_beacon_comment_field_aliases_in_file", "normalize_duplicate_ast_beacons_in_file"} <= calls
+    assert not calls & {"open", "write_bytes", "write_text", "replace", "commit_beacon_edit_plan",
+                        "create_node", "delete_node", "reconcile_tree", "acquire_q3_leases_async", "launch_carto_refresh_job"}
+    assert not any(n.name.startswith(("parse_", "scan_", "plan_", "analyze_")) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    docs = {p.name: p.read_text() for p in (root / "docs").glob("BEACON-*.md")}
+    for name in ("BEACON-ROBUSTNESS.md", "BEACON-ROBUSTNESS-INTEGRATION.md"):
+        assert "component-ready" in docs[name].lower()
+        flat = " ".join(docs[name].split())
+        assert "outside this program" in flat and "before merge" in flat
+    integration = docs["BEACON-ROBUSTNESS-INTEGRATION.md"]
+    assert {int(n) for n in re.findall(r"^> R([1-7]) ", integration, flags=re.M)} == set(range(1, 8))
+    assert "source_changed_since_plan" in docs["BEACON-ROBUSTNESS.md"]
+    assert "no mocks of the hook under test" in integration
+    assert "What the curation run depends on:" in docs["BEACON-ROBUSTNESS.md"]
+    assert "What only J adds:" in docs["BEACON-ROBUSTNESS.md"]
