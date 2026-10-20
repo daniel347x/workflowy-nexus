@@ -141,6 +141,14 @@ when no whole-block write extent is owned, only the shown field ranges are
 available. A later wrapper close or another block's terminator never supplies
 that missing ownership.
 
+One-step whole-block `delete_metadata` is offered only where the scanner owns
+that complete write extent. With missing wrappers, conflicting ids, inline
+ambiguity, ambiguous pairs or uncertain lexical ownership, repair first using
+the offered syntax/pair/id resolution. Then remove the well-formed beacon
+through ordinary `tags.remove` (the final label removes the block), or the
+equivalent existing removal. Check again for any further repair: never reuse a
+stale finding, borrow a later terminator or override the scanner's ownership.
+
 Pair choices are explicit operands, not an inferred association: `pair_close`
 uses member indices `opener` and `close`, or `opener` plus `open_only: true`.
 Persisting an ambiguous pair/open-only choice needs `new_id`; `""` expressly
@@ -152,6 +160,74 @@ selects a keeper or pairs a near spelling; allocated ids and possible identity
 and cached-anchor effects are advisory consequences. These check catalogue
 operands are accepted by `beacon.fix` with the row's `finding_id` and `observed`
 witness; its describe text documents application, optional preview and freshness.
+
+## Applying a selected finding: beacon.fix
+
+Pass the finding's identity and **unchanged `observed` object**, plus one of
+its offered resolution names and the operands shown in its `params_schema`:
+
+```json
+{"verb":"fix","params":{"items":[{
+  "file_path":"E:\\repo\\module.py",
+  "finding_id":"bf1:<the check's full hash>",
+  "observed":"<copy the check's observed OBJECT here, not this string>",
+  "resolution":"set_field",
+  "params":{"member":0,"field":"id","value":"chosen-id"}
+}],"dry_run":false,"atomic":false}}
+```
+
+The example's `observed` placeholder must be replaced by the actual object;
+the tool does not accept a string or an arbitrary byte patch. Use exactly one
+`file_path` or `node_handle` on each item. The handle must name a mapped **FILE**,
+not a symbol or folder. Absolute paths use the same host translation as check;
+path-only fix needs no Workflowy tab. Read `beacon.describe` for the precise
+schema. No preliminary preview, approval, refresh or stored finding is required.
+
+`dry_run: true` reads, plans and verifies without a lease or a file write.
+Each `preview` row gives `before_sha256`, `candidate_sha256`/`after_sha256`,
+`unified_diff`, affected ids/symbols and advisory `consequences` (including
+possible UUID/history or stale-note-anchor effects). Previews in a file are
+independent against one observation; they are not promises about a later apply.
+An explicit rename is not refused to protect Workflowy history. A relocation
+or paired rename is one verified metadata plan/commit, not write-then-restore.
+
+Apply re-derives findings from current disk and validates the supplied witness:
+
+- A missing finding is `stale`, never proof that the requested repair ran.
+- With an unchanged file hash, current physical member locators are accepted.
+  After outside edits, only a uniquely unchanged member and semantic anchor
+  can rebind; shifted lines or an old ordinal alone never select a copy.
+- Identical members need the original observed file version or a newly listed
+  choice. Later items of this same request follow its own proved edit-offset
+  maps, so earlier repairs do not falsely stale a later selected identical copy.
+- Unsupported resolutions/invalid operands are local refusals with findings.
+  `keep`, `retry` and `preserve_opaque` are read-only noops, not stored waivers.
+  Syntax/decode failures that require manual repair get no fake executable fix.
+
+Default execution groups canonical files in first-appearance order, preserving
+input order within each file and global input order in the returned ledger.
+Each file takes one existing Q3 lease through its commits; one busy or
+unresolvable file does not block other files. A path without a FILE node uses
+the nearest mapped FOLDER/Root whose path covers it. With no covering mapping,
+the row reports `lease: none_unmapped` and commits under the shared final-hash
+check alone. No retries, TTL, new governor or refresh are introduced.
+
+Overlapping requested edit domains fail the involved rows. `atomic: true`
+explicitly asks for all-row preflight and one all-target admission before any
+write; a knowable preflight/admission failure leaves zero writes. It is **not**
+multi-file rollback: external JIT changes or a later commit failure can still
+follow earlier successful writes. Non-atomic safe neighbours continue.
+
+The standard mutation acknowledgement keeps the full result in `detail`:
+`rows` (one per input), `files_changed`, `success`, `changed`, `partial_success`,
+`summary`, `summary_line`, `findings`, `dry_run`, `atomic` and `batch_aborted`.
+Rows retain identity, target, resolution, lease and actual outcomes. Statuses
+include `preview`, `committed`, `noop`, `stale`, `refused` and `error`;
+`error_kind` distinguishes invalid items, unavailable paths, analysis/ownership
+or parameter failures, collisions, admission failures, stale source, proof/IO
+and cleanup failures. Inspect both `changed` and the rows on failure: there is
+no implication that `success: false` means nothing was written. Check again
+after applying to see current findings, then refresh separately when wanted.
 
 ## The codes
 
@@ -346,6 +422,18 @@ caller currently projects `_carto_identity_seed_report`, not the new
   independently anchored duplicate or identifiable twin, and field-local edits
   can preserve damaged or opaque neighbours. Only unresolved physical targets
    or unowned requested bytes are withheld for that item; safe items proceed.
+  Invalid identifiable text, duplicate physical targets, raised item exceptions
+  and file-local admission failures now skip only their own rows by default.
+  Invalid comments preserve disk text while valid labels apply, with explicit
+  failed field outcomes. `atomic` is the opt-in all-row/all-target veto, not
+  rollback. Failure/noop/JIT rows carry the check's same-snapshot findings and
+  candidate/field evidence; `already_absent` is safe absence, while an unknown
+  span id with labels on current candidates is `note_beacon_id_missing_on_disk`,
+  not a claimed removal. See `BEACON-BATCH-PARTIAL-SUCCESS.md` for the ledger.
+- **`beacon.sync_node`** keeps the protected writer's fail-closed noop success
+  mapping, adds the reason and retains candidate/diagnostic fields. Its additive
+  findings are explicitly current disk **after** the legacy writer, not that
+  writer's precommit snapshot. The protected F12 joins above remain deferred.
 
 ## Standalone agent-kit check
 

@@ -41133,6 +41133,7 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
+                    "Noops keep their reason and the protected writer's fail-closed success; candidate/diagnostic data is retained. Additive same-shape findings explicitly describe current disk after the legacy writer, not an invented precommit snapshot. "
                     "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata. "
                     "Takes one transient Q3 file-region lease; an overlapping active CARTO job or another Q3 mutation refuses symmetrically (overlap_conflict), and no cooldown is left behind. "
                     "Targets by node handle (UUID / unique prefix / [ap:CORE]), never by symbol, so global #wfy-suppress does not filter it."
