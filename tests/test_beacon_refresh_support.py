@@ -275,13 +275,15 @@ def test_br09_non_utf8_markdown_preserves_bytes_mtime_and_existing_nodes(tmp_pat
     assert support.prepare_beacon_source(neighbour)["status"] == "prepared"
 
 
-def test_unsupported_remains_generic_map_with_visible_skip(tmp_path):
+@pytest.mark.parametrize("raw", [b"unchanged\r\n", b"\xff\x00binary"])
+def test_unsupported_remains_generic_map_with_visible_skip(tmp_path, raw):
     path = tmp_path / "data.txt"
-    path.write_bytes(b"unchanged\r\n")
+    path.write_bytes(raw)
     before = _state(path)
     result = support.prepare_beacon_source(path, claim_id="owned")
     assert result["status"] == "skipped" and result["skip_reason"] == "unsupported_extension"
     assert result["map"]["children"] == [] and result["repair_outcomes"] == []
+    assert support.beacon_refresh_projection(result)["state"] == "valid"
     assert result["warnings"] and _state(path) == before
 
 

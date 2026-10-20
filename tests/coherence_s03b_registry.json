@@ -93,6 +93,7 @@
     "beacon_refresh_support.beacon_refresh_projection": "cache-free (supplied map and existing children only; data-only retention policy)",
     "beacon_refresh_support.aggregate_beacon_outcomes": "cache-free (supplied outcomes only; complete result detail and exact preview totals)",
     "beacon_refresh_support.beacon_job_outcome": "cache-free (supplied aggregate only; terminal presentation does not run jobs)",
+    "beacon_refresh_support.beacon_legacy_outcome": "cache-free (supplied writer result only; delegates U06 evidence and projects precise R7 classification)",
     "server._maybe_create_ast_beacon_from_tags": "already-clean (boundary: ws:refresh_file_node front)",
     "server._handle_refresh_file_node": "migrated (owns boundary via decorator)",
     "server._handle_materialize_markdown_file": "migrated (owns boundary via decorator)",

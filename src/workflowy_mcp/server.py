@@ -11937,7 +11937,7 @@ def _normalize_role_for_in_sync_compare(text: str) -> str:
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Single-source-of-truth implementation of the F12+2/F12+3 bulk-apply per-candidate inner loop. Called from BOTH _run_carto_bulk_visible_apply_job (server.py) and run_bulk_apply_inline (markdown_generate_pipeline.py) to eliminate the duplicate-codepath gotcha that hid the original Bug #2 fix from F12+3 until a follow-up patch was needed.,
+#   comment=F12+2 per-file candidate loop retains the shared per-node finding and noop evidence plus a distinct satisfied count; existing failure counters and follow-up refresh trigger stay unchanged until J joins job aggregation and satisfied-success mapping.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -11948,22 +11948,13 @@ async def _bulk_apply_per_file_inner_loop(
     log: Callable[[str], None],
     progress_tick: Callable[[], None],
 ) -> tuple[int, bool]:
-    """Run the per-candidate inner loop for ONE file. Single-source-of-truth.
+    """Run F12+2 candidates for one file, retaining additive outcome evidence.
 
-    Background
-    ----------
-    The F12+2 and F12+3 step [3] bulk-apply paths used to ship as two
-    near-identical copies of this loop body — one inside
-    ``_run_carto_bulk_visible_apply_job`` (server.py, used directly when
-    F12+2 is invoked via WebSocket), and a duplicate inside
-    ``run_bulk_apply_inline`` (markdown_generate_pipeline.py, used when
-    F12+3 spawns a detached ``markdown_generate`` worker subprocess that
-    runs the 8-phase pipeline inline). The duplicate paths bit Dan on
-    May 1, 2026: the Bug #2 in-sync filter optimization (commit
-    ``bd90026``) was applied only to the server.py copy, so F12+3 still
-    ran at the old slow rate until commit ``e1a8d34`` patched the
-    pipeline copy too. This function exists so any future change to the
-    inner loop touches exactly ONE place.
+    The shared no-IO projection keeps each writer's findings and noop reason.
+    ``node_outcomes`` and ``nodes_satisfied`` are data for J, not a change to
+    today's fail-closed errors, skipped counters or follow-up refresh trigger.
+    Full current analysis belongs once after the file's final write, not here
+    per candidate; J's R2/R4 join supplies that final file observation.
 
     Caller responsibilities (NOT done here)
     ---------------------------------------
@@ -12000,6 +11991,8 @@ async def _bulk_apply_per_file_inner_loop(
     - ``summary['nodes_skipped']``       += 1 per missing-id or error
     - ``summary['nodes_skipped_in_sync']`` += 1 per in-sync filter hit
     - ``summary['errors']`` (list)       appended for each failure
+    - ``summary['node_outcomes']`` (list) retains each returned writer result
+    - ``summary['nodes_satisfied']`` counts precisely satisfied noop reasons
 
     Returns
     -------
@@ -12058,6 +12051,13 @@ async def _bulk_apply_per_file_inner_loop(
                 note=node_note,
             )
             if isinstance(node_result, dict):
+                from .beacon_refresh_support import beacon_legacy_outcome
+
+                # Add data only here. J owns the protected success/gate join.
+                node_result = {**beacon_legacy_outcome(node_result), "success": node_result.get("success", True)}
+                summary.setdefault("node_outcomes", []).append({"node_id": node_id, **node_result})
+                if node_result["satisfied"]:
+                    summary["nodes_satisfied"] = summary.get("nodes_satisfied", 0) + 1
                 log(
                     "HELPER RESULT "
                     f"node_id={node_id} "
@@ -44423,13 +44423,17 @@ async def read_uuid_from_anchor_point(ap_id: str) -> dict:
 #   role=⚡ update_beacon_from_node(node_id: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
+#   comment=Legacy single-node tool retains its existing Q3 lease rate limiter and fail-closed writer result while delegating an explicitly labelled post-writer current-disk findings and noop-reason projection.,
 # ]
 async def update_beacon_from_node(
     node_id: str,
     name: str,
     note: str,
 ) -> dict:
-    """MCP wrapper for WorkFlowyClientNexus.update_beacon_from_node.
+    """Legacy wrapper retains writer success and adds current-disk evidence.
+
+    U06's projection observes after the protected writer, not its precommit
+    snapshot. Findings do not gate the write or change noop success mapping.
 
     The client is expected to:
     - Call this tool when F12 is pressed on a Cartographer-mapped node.
@@ -44452,6 +44456,10 @@ async def update_beacon_from_node(
             name=name,
             note=note,
         )
+        if isinstance(result, dict):
+            from .beacon_batch import project_sync_result
+
+            result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=node_id)
         if _rate_limiter:
             _rate_limiter.on_success()
         return result

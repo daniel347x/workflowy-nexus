@@ -67,7 +67,7 @@ def _finding_totals(result, rows):
 #   id=beacon-refresh@prepare_beacon_source,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Prepares one final source snapshot through existing claimed C0 alias and group hygiene then the shared map and finding core; retains every actual event and fresh external bytes after a refused commit without rerunning hygiene.,
+#   comment=Prepares one final snapshot through claimed C0 alias and group hygiene then the shared map and finding core; projects physical duplicate evidence and retains actual events plus fresh external bytes after a refused commit without rerunning hygiene.,
 # ]
 def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=None,
                           cancel_check=None, log_callback=None):
@@ -79,6 +79,8 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
     that one final read observes the external save (BR-02), not the stale plan.
     Dry/unclaimed paths never call a writer. ``snapshot`` and ``analysis_inputs``
     are in-process handoff values; aggregation omits them from serializable data.
+    Physical duplicate occurrences project the existing core's verdict, including
+    copies absent from the outline; no mapped-note count or extra read decides it.
     """
     source = _import_cartographer_module()
     path = os.path.realpath(os.fspath(file_path))
@@ -129,6 +131,11 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
         # Do not invent a line count or a decoded snapshot (BR-09).
         result["map"] = source._source_file_error(
             path, error, repo_root=repo_root, diagnostics=result["diagnostics"])
+        if language is None:
+            # Generic binary leaves are not failed semantic outlines. Keep
+            # the mapper's existing leaf behavior and an explicit analysis skip.
+            result.update(status="skipped", skip_reason="unsupported_extension", findings=[])
+            result["warnings"].append({"file": path, "reason": "unsupported_extension", "read_error": str(error)})
         return result
     result["snapshot"] = snapshot
     result["file_sha256"] = snapshot.sha256
@@ -151,6 +158,11 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
                 path, 0, "mapper_parse_error", None, "The Vue section analysis failed; independent scopes remain usable.",
                 {"exception": inputs["section_error"]}, snapshot=snapshot, producer="beacon.refresh")]
         else:
+            result["duplicate_source_beacon_ids"] = {
+                bid: [{"name": bid, "path": f"{path}:{record['line']}", "line": record["line"]}
+                      for record in inputs["structures"]["records"]
+                      if record["marker"] == "open" and str(record["fields"].get("id") or "").strip() == bid]
+                for bid in inputs["duplicate_ids"]}
             result["findings"] = analyze_beacon_snapshot(snapshot, **inputs, producer="beacon.refresh")
     except Exception as error:
         result["analysis_error"] = {"exception": type(error).__name__, "message": str(error)}
@@ -159,6 +171,37 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
             {"exception": f"{type(error).__name__}: {error}"}, snapshot=snapshot, producer="beacon.refresh")]
     if errors:
         result["warnings"].extend(errors)
+    return result
+
+
+# @beacon[
+#   id=beacon-refresh@beacon_legacy_outcome,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Delegates legacy evidence projection and classifies only explicit satisfied or safe-absence noops for J; unknown identity and rejected edits stay failures while the branch bulk seam consumes additive data without changing its trigger.,
+# ]
+def beacon_legacy_outcome(writer_result):
+    """Project R7's precise satisfied reasons through U06's evidence adapter.
+
+    The legacy wire synonyms for safe absence project to U06's already_absent
+    vocabulary. This does not infer satisfaction from an unknown noop, nor turn
+    an error into success. J consumes this classification in protected gates;
+    the allowed bulk seam uses only its additive data until that join.
+    """
+    from .beacon_batch import project_plan_result
+
+    reason = writer_result.get("noop_reason") or writer_result.get("reason")
+    if reason in {"labels_already_absent", "no_beacon_at_target"}:
+        reason = "already_absent"
+    result = project_plan_result(None, writer_result)
+    result["noop_reason"] = reason
+    satisfied = (result.get("operation") == "noop" and not result.get("error") and
+                 reason in {"already_satisfied", "already_absent"})
+    result.update(writer_success=writer_result.get("success"), satisfied=satisfied)
+    if result.get("error") or result.get("operation") in {None, "noop"}:
+        result["success"] = satisfied
+    else:
+        result.setdefault("success", True)
     return result
 
 
@@ -199,7 +242,7 @@ def beacon_refresh_projection(prepared, *, existing_children=()):
             sections.append({"identity": list(key), "preserve_existing": True,
                              "existing_uuid": matches[0].get("id") if matches else None,
                              "reconcile_children": None, "create_allowed": False, "delete_allowed": False})
-    preserve = bool(failures or prepared.get("error")) and not localized
+    preserve = bool(failures or (prepared.get("status") == "failed" and prepared.get("error"))) and not localized
     if preserve:
         retained = existing
     state = "parse_failed" if preserve else "partial_section" if failures else "valid"

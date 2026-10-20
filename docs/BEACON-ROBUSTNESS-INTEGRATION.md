@@ -1,0 +1,170 @@
+# Work package J — protected beacon gesture joins
+
+## Delivery boundary and cold start
+
+**Component-ready, not activated F12 protection.** U09 supplies executable data
+components and the allowed front edits. R1–R7 below are NOT wired into the
+protected bodies on this branch. J runs outside this program, at the separately
+authorized rebase, before merge. Dan may instead rule J into this program after
+MCI's wave lands; that is his call. No runtime marker, gate or warning enforces
+this build boundary.
+
+J applies R1–R7 to main's shape as re-measured at the rebase, each as one thin
+component call plus output propagation. It retargets the joined witnesses in
+`tests/test_beacon_integration_contract.py` at the real protected functions,
+with no mocks of the hook under test, and runs the full tier on the committed,
+rebased tree. The `joined` fixture currently supplies a clearly test-only
+`ComponentJoin`; its pass does not make a real-path test green.
+
+Before edits: re-measure `git rev-parse main`, the named qualified symbols and
+body hashes below; compare branch/main AND `a345dc7`/main. **Stale line numbers
+are not edit instructions.** Retain main's task/CPU/artifact/governor shape, not
+the branch's older orchestrator bodies. Use existing operation-cache boundaries,
+claims and Q3 leases. No new runner, lease nesting, Workflowy executor, retry,
+age/TTL or findings store belongs in these joins.
+
+Aliases: acn=`src/workflowy_mcp/client/api_client_nexus.py` (methods are on
+`WorkFlowyClientNexus` unless underscore-prefixed); srv=`src/workflowy_mcp/server.py`;
+mgp=`src/workflowy_mcp/markdown_generate_pipeline.py`;
+cjg=`src/workflowy_mcp/carto_job_governance.py`; ww=`src/workflowy_mcp/weave_worker.py`.
+The components are in `workflowy_mcp.beacon_refresh_support` (support below),
+U08's preparation/publication in repository-root `markdown_roundtrip`.
+
+## R1–R7 exact obligations
+
+> R1 acn _plan_carto_file_refresh/refresh_file_node_beacons → beacon_refresh_projection before sentinel promotion/reconcile; consume preserve_existing/failed-section identities, do not seed [] as a parse-error result.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| acn `_plan_carto_file_refresh` (main split), `refresh_file_node_beacons`; complete R2 prepared map plus the actual existing file children, under the existing parent claim | `policy = support.beacon_refresh_projection(prepared, existing_children=existing_children)` **before** FILE-header completion, sentinel promotion, seed or reconcile. `state`, `preserve_existing`, `reconcile_children`, `create_allowed`, `delete_allowed`, `sections`, `retained_sections`, `retained_uuids`, `findings`, `warnings`, `reconcile_report`, `ambiguities`, `ambiguous_count`. Whole failure: `reconcile_children is None` means no descendant replacement/create/delete, NEVER `[]`. Valid empty: `[]` is authoritative. Partial Vue: reconcile healthy sections only; retain the explicitly identified failed section's existing subtree, without reconciling that scope. Unidentifiable section failure retains the file. After U03 seeding, project the newly attached `_beacon_reconcile_report` too. | Current FILE sentinel can replace symbols; folder promotion can seed `[]`. `test_r1_r2_retention_before_seed_and_uuid_recovery`, `test_vue_section_parser_exception_keeps_healthy_section_and_existing_uuid`, `test_parse_break_restore_retains_every_uuid_and_valid_empty_is_distinct`. |
+
+BR-09 must join **R1 and R2 together**: non-UTF-8 Markdown C03 has no decoded
+snapshot and no honest LINE COUNT. Do not add a count or relax the protected
+header gate on this branch: that would turn today's loud failure into symbol
+deletion. On J's retained-error route, report unavailable header freshness as
+data, keep the old FILE note/descendants, and reconcile no failed scope. Preserve
+recognition of both `⚠️ Parse Error` and `⚠️ MD Parse Error` by the existing
+producer-exact predicate; spelling is not proof of successful parsing. U04's
+ordinary-FILE success witness remains transport at
+`/mnt/c/tmp/beacon_robustness/u04/leg2/c03_required_refresh_witness.patch`, SHA-256
+`a5e9a77e4b79a84f6aadca4fc7987be3669f0e1e53c7c989f50b1d960aa339b2`;
+J imports/retargets it with retention, not a caller monkeypatch. Repository-local
+component witness: `test_br09_non_utf8_markdown_preserves_bytes_mtime_and_existing_nodes`.
+
+> R2 acn _prepare_carto_source_file → prepare_beacon_source, returning structured rows beside messages and map; both existing/new file preparation use it.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| acn `_prepare_carto_source_file` on main; the preparation region in `refresh_file_node_beacons` on branch; folder newly discovered file path too. Caller-selected absolute path, repo root, existing live `carto_claim_id`, `dry_run`, cancellation callback | `prepared = support.prepare_beacon_source(path, dry_run=dry_run, claim_id=carto_claim_id, repo_root=repo_root_abs, cancel_check=cancel_callback, log_callback=log)`. Feed its **same** `snapshot`, `map`, `analysis_inputs` to downstream consumers without rereading. Copy `file`, `status`, `changed`, `file_sha256`, `findings`, `warnings`, `events`, `repair_outcomes`, `diagnostics`, `analysis_error`, `error`, `error_kind`, `unreadable_identity`, `check_target`, `duplicate_source_beacon_ids` when present. Dry/unclaimed never call writers. Claimed C0→alias→groups→one final map/check; BR-02 CAS refusal ends optional hygiene, reads external bytes once for map/findings, no retry. | Existing caller reads only `changed`; new files bypass preparation. `test_preparation_gates_order_one_final_map_and_analysis`, `test_many_candidates_do_not_multiply_full_analysis`, `test_br02_external_save_after_hygiene_plan_is_one_fresh_map_and_check`, `test_r2_r3_folder_clean_corrupt_unreadable_and_new_files`. |
+
+**Transferred MUST MODIFY seam (UnitSpec §3/§11.2):** acn
+`_detect_duplicate_source_beacon_ids(nodes)` receives only the constructed mapped
+`source_root` at its sole production caller (branch 16077). That root copies
+`file_map.children`, not the observation; an unmapped physical copy is absent.
+No thin change to that detector can recover it without a second hidden disk
+observation, mapped-node annotation/return-type interposition, or editing the
+protected call. Thus it stays byte-identical here and moves to R2/R3 at J. J
+passes the complete `prepared` envelope and makes the detector a **full delegate**
+returning `prepared['duplicate_source_beacon_ids']`; preserve the outer shape
+`{beacon_id: [{name, path, ...}, ...]}` and existing
+`duplicate_source_beacon_id` warning type. U05's `duplicate_ids` verdict over
+shared physical records supplies this projection, including unmapped copies;
+do not recount mapped notes or reimplement `_duplicate_beacon_ids`.
+Witness: `test_r2_duplicate_evidence_includes_unmapped_physical_copy`.
+
+> R3 acn refresh_folder_cartographer_sync and srv _carto_task_terminal_payload → aggregate_beacon_outcomes/beacon_job_outcome, retain all file failures and historic events, correct partial status (do not patch obsolete ww path as the solution).
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| acn `refresh_folder_cartographer_sync`; srv `_carto_task_terminal_payload`/`_start_carto_refresh_job`; one final structured outcome for **every** attempted file, new-file map/read failure included | `aggregate = support.aggregate_beacon_outcomes(files)` then `support.beacon_job_outcome(aggregate, infrastructure_error=run_wide_error, cancelled=cancelled)`. Copy entire returned data: `files` with full findings/history/check targets, `findings` (200 preview), `findings_total`, `findings_by_code`, `findings_truncated`, full `warnings` + exact `warnings_total`/`warnings_by_type`/`warnings_truncated`, full `events`, `files_changed`, `changed`, `summary_line`, `status`, `successful`, `failed`, `skipped`, `partial_success`, `success`. Strip only in-process `snapshot`/`analysis_inputs`, as aggregator does. | Branch terminal can say completed after local failures; main can fail whole job for one file. Do not use old ww cap/status as the rebase solution. `test_r2_r3_folder_clean_corrupt_unreadable_and_new_files`, `test_aggregation_complete_cap_status_and_committed_phase8_failure`. |
+
+> R4 srv _run_carto_bulk_visible_apply_job → accumulate node and follow-up refresh findings; satisfied noops can refresh; failed unresolved writes retain fail-closed behavior, mixed outcomes honest.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| srv `_run_carto_bulk_visible_apply_job` and `_start_carto_bulk_visible_apply_job`; existing claim, each file's ordered `summary.node_outcomes`, actual successful updates and distinct `nodes_satisfied`, R2 follow-up refresh outcome | Retain all node data as historic `node_outcomes`, one final R2 finding set per touched file (not per node), follow-up refresh warnings, repair events and errors. Feed all file outcomes through R3. R7-classified satisfied noops may trigger refresh; an unsatisfied noop/rejected write never does. Reuse the already prepared final file observation for the follow-up refresh where it is the same final hash, not 533 full analyses. | Allowed inner loop now adds data/counter ONLY: its existing `errors`, `nodes_skipped`, `node_updates` and returned successful count/refresh trigger remain unchanged. Protected job still drops refresh warnings and marks mixed node errors failed. `test_r4_allowed_bulk_projection_keeps_failclosed_trigger_and_all_node_data`, `test_r4_r7_joined_bulk_keeps_refresh_warning_and_partial_success`. |
+
+> R5 mgp run_markdown_generate_pipeline → feed phase6 generated bytes into U08 pure preparation, publish ONCE only after all beacon/EOF phases; remove its early raw source write and intermediate mutation calls, preserve parent claim/no new Q3 conflict.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| mgp `run_markdown_generate_pipeline`; on main retain `_render_markdown_from_tree` and the one `_write_generated_markdown` dispatcher. Existing generation parent claim, target observed BEFORE phase6 disk mutation (or expected absence), generated phase6 bytes and same live heading forest | Under that parent claim call `prepare_generated_markdown_beacons(generated_bytes, source_forest, previous_snapshot, source_exists=...)`, then `publish_generated_markdown_beacons(prepared['publication_plan'])` once. Do not also publish individual heading/dedup/EOF mutations. Copy `outcomes`, `findings`, `omissions`, `relocations`, `analysis_error`, publication result and policy **separately**. No nested lease/new Q3 conflict. | Branch phase6 still writes beacon-free text at mgp 427–429, before phase7. Late phase7 cannot recover disk-only beacons already erased. `test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk`; U08 `test_beacon_markdown_publish.py` crash/CAS tests remain component evidence, not an activated gesture. |
+
+Copy-ready U08 join: (1) observe target snapshot before protected early write,
+or explicit expected absence; (2) prepare phase6 bytes + same live forest +
+that snapshot; (3) publish once under the parent generation claim through commit
+return, no lease nesting/Q3 conflict; (4) propagate outcomes/findings/omissions/
+relocations/analysis_error/publication evidence separately; (5) separate phase8
+and disk state via R6, retarget real-hook witnesses. Protected phase7 currently
+counts every warning as a skipped beacon and its results include failed heading
+outcomes: J must separate diagnostic rows, failed headings, prepared state and
+committed state, not turn findings into failed work.
+
+> R6 mgp phase8 and job terminal → separate disk committed from map refreshed, merge findings/warnings; a phase8 failure reports committed disk plus failed refresh, not silent complete or fictitious rollback.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| mgp pipeline phase8; main `_run_phase8_refresh_inline`, `_write_generated_markdown`; branch `_launch_phase8_refresh_via_authority`; parent job terminal, actual publication result plus phase8 outcome | R3 aggregate publication files, then `support.beacon_job_outcome(aggregate, phase8=phase8)`; keep `publication` and `phase8` separate. `phase8.files` must carry COMPLETE final per-file findings (including [] for clean), not its capped top preview. These replace that file's prior current finding set; historic publication/omission/relocation evidence stays. Copy status/counts, exact totals, full detail, `files_changed`, `changed` and phase8 errors/warnings. | Branch launch failure can remain log-only, main phase8 warnings can disappear. Failed refresh after commit is useful disk work + warning/failed refresh, not rollback; only run-wide infrastructure/cancel or no useful outcome is `failed`. `test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk`, `test_phase8_current_findings_replace_old_version_without_losing_historic_events`. |
+
+> R7 acn update_beacon_from_node/_apply_beacon_from_node_data and single-F12 prepare gate → only already_satisfied/already_absent count as satisfied success; unknown identity and rejected edit remain failures with reason. No wholesale noop-success change.
+
+| Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
+|---|---|---|
+| acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate; actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
+
+## Rebase coordinates and byte hashes
+
+Measured main: **`6df6b70cf4c98f402a57411fa12060f7ea845b8b`**. Branch coordinates
+are the U09 W source shape (protected bytes unchanged from `d8da543` and
+`a345dc7`). Hash is SHA-256 of exact UTF-8 full source lines from the first body
+statement through `end_lineno`, including indentation/newline, excluding the
+signature/decorators. The repo-local mechanical register additionally carries
+definition and AST hashes. `absent` is explicit, not an unmeasured body.
+
+| Protected qualified symbol | Branch range · body SHA-256 | Main range · body SHA-256 |
+|---|---|---|
+| srv._handle_refresh_file_node | 3155–3338 `e7e38c316e0953e96412ec05f52fa807dd0cb320a44f86758c91dd5c66eebe40` | 3236–3423 `8aaecc2e62c629a4d417c965b1731e48d0c977aff533bd418c4109bc913e8a58` |
+| srv._start_carto_refresh_job | 10999–11137 `2f7ac8ab3ad363faa126f4ff9413cb56cb2bcaea9c421aa366c97bb2093b94f6` | 11652–11734 `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._start_carto_bulk_visible_apply_job | 12547–12808 `38eb608762b1ed6964342eb5ea3db4ce83ad28bc03789640cb408461f89b760d` | 13252–13403 `4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013` |
+| srv._run_carto_bulk_visible_apply_job | 12284–12537 `feb560575b45669227e808e5658587928b27cbd09ab751cc30b357eb2c2875a5` | 12945–13242 `f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877` |
+| srv._carto_task_terminal_payload | absent | 11438–11466 `0afb389a1f6cde5fb7f10e09861c4d8c4e98cf3c5e2f929b57615f38c667a13b` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 15509–16647 `a3b1e747a5b6ce0ee69dea949a2143f12d2e3739d6ce52c40f39d538c03ddaf6` | 17058–17636 `003e3ee66aeeb2b7b1b16d3cc43062885ba54a2485d0c5f8c2c9d86c8197069c` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 16655–16812 `68b07ad03e43ca9464c2b239f2ba77c59bebe0e2e1d04c2e219bc404dd897f7a` | 17645–17682 `07d9566c296a3e096804606db2b6c1033ecd7e91cf8ad304211d236599128814` |
+| acn._apply_beacon_from_node_data | absent | 7807–7881 `ac81d4fe9e69efefc01fd8879f3bad63c3cd680eced8426914621553884c9f0b` |
+| acn._prepare_carto_source_file | absent | 6669–6714 `7d23d7851d7624e676542a89e43102f45ca584291c44efc25718d466dd9a7158` |
+| acn._plan_carto_file_refresh | absent | 6803–6956 `c1345de645adf3733e4a097942a038ce3321492f6764f1a198f9849228d7803e` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 16912–18618 `5ee87e698312487fb571048e19997ad747844c18d88c1cb91feea0f012639911` | 17801–18476 `51ccfcd7864a73305ae8ca6f7637369230e767b40329c3a4c27c1cfff17e869b` |
+| mgp.run_markdown_generate_pipeline | 255–716 `dcedb7fbaa70fef9319bb03b52aeb35aaf6e953d9dafa06f4a87f6043bb7e071` | 638–979 `41ffe4b3cfd6bf259188eed7dae9405dcb08bec84ee79d00d5e1f4776c7c7d5f` |
+| mgp._launch_phase8_refresh_via_authority | 744–838 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828` | 1009–1103 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828` |
+| mgp._write_generated_markdown | absent | 568–595 `b3db34e382cd683ac29a2fc85597fca39ff6228c26da21e4aac8054824fe81e7` |
+| mgp._run_phase8_refresh_inline | absent | 611–628 `a3bd6e0f45b42b59a5edad6bfb3529a10233f697407ea958dba0f9f7ed4db945` |
+| cjg.launch_carto_refresh_job | 4451–4810 `db47419ee7bc78933ec983b44bfc18e441edb3ed43a0875786f02161a2ee0775` | 4668–4864 `782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98` |
+| ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da` |
+
+### Allowed seams and transfer measurement
+
+| Seam | Branch base → U09 range/body hash | Main range/body hash and action |
+|---|---|---|
+| srv._bulk_apply_per_file_inner_loop | 11942–12097 `773dea6d63b7a62601326788e8e0f1a070619a059e3bd39d6ead6b1f09dc6e23` → 11942–12097 `16d7813e243dead472a40e3109b5dacfea9846f8e41968da94d7eb209221003e` | 12570–12723 `db444211b739be78723d3932318c354e0935c0e3f8bc8fcabb01bfcf8dd9ed8d`; main c8f1699 changed candidate preparation to `run_carto_cpu`, added keyword-only `flush_artifacts`/`log_result`, and `_bulk_result_log_text`. Reapply ONLY additive result projection immediately after `client.update_beacon_from_node`, before result logging; keep main callbacks/artifact order. |
+| srv.update_beacon_from_node (legacy tool, NOT acn protected method) | 44427–44471 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4` → 44428–44479 `0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f` | 45250–45294 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4`; same original body. Keep lease/rate limiter/finally; copy U06 post-writer `project_sync_result` call only. |
+| acn._detect_duplicate_source_beacon_ids, TRANSFERRED R2/R3 | 5382–5427, unchanged `494b3e18bb8c28c75553b5c233ba81d97a72eb0830f8f0d4aa65b7e65bedb833` | 5654–5699, same body/hash. Sole protected caller drops observation before detector; transfer rationale and exact delegation above. |
+
+U06 `_compute_beacon_write_plan`: **CONFLICT EXPECTED**, not a new R row. After
+main's existing `mutation = ...plan_beacon_node_mutation(...)`, add U06's
+`project_snapshot_evidence(snapshot, language, selection, mutation,
+requested_tags=requested_canon)` and carry `evidence=evidence` on failure/noop/
+actionable returns. Never reread to avoid this conflict. Retain main's later
+dependencies/build-hook changes when rebasing packaging, not one side wholesale.
+
+BR-07 informational: MCI rewrote both server Markdown materializers on main to write through `_write_generated_markdown(operation="write")`; post-merge attention, with the Ledger row remaining the authority; no U09 code change.
+
+## Activation acceptance
+
+Run the retargeted R1–R7 scenarios, ordinary-FILE BR-09 with retention, the
+four-shape × four-operation matrix, front acknowledgements, inventories and
+governor/finalization fences. Then full tier on the committed rebased tree and
+`python3 scripts/run_tests.py --verify --tier full`. Report the real function
+under test, claim context, raw bytes/mtime, retained UUIDs, exact counts and
+actual publication/refresh outcomes. No component-only pass substitutes for
+that joined verification. J's focused dual audit uses the practical bar; U09
+does not accept its own work or claim deployment.
