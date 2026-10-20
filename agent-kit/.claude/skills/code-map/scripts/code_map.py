@@ -1405,7 +1405,7 @@ def cmd_untag(args) -> int:
 
 
 def cmd_check(args) -> int:
-    """Print shared coded findings plus catalog/slice checks; info is nonfailing.
+    """Print shared findings (including close-only files); info is nonfailing.
 
     Source and mapping failures retain their existing lines and parser gate.
     All beacon classifications, witnesses and suggested actions come from the
@@ -1436,7 +1436,7 @@ def cmd_check(args) -> int:
         if text is None:
             problems.append(f"{rel}:0: file cannot be read or mapped")
             continue
-        if not repo.has_beacon_marker(rel):
+        if "@beacon" not in text:
             continue
         children = repo.children(rel)
         if children is None:

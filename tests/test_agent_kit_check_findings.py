@@ -141,3 +141,20 @@ def test_info_only_open_span_keeps_green_exit_and_safe_neighbour(tmp_path):
     assert result.stdout.decode().splitlines() == [
         "open.py:1: info span_without_close: This legal open-only span runs to its file/section end; keep it or explicitly choose an exact close."]
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before} == before
+
+
+@pytest.mark.parametrize("suffix,prefix", [(".py", "#"), (".js", "//"), (".sql", "--"), (".sh", "#"), (".yml", "#")])
+def test_close_only_file_cli_matches_core(tmp_path, suffix, prefix):
+    """The old opener-only prefilter hid structural orphans before core entry."""
+    name = "orphan" + suffix
+    text = "\n".join([prefix + " @beacon-close[", prefix + "   id=d@absent,", prefix + " ]", ""])
+    repo = make_repo(tmp_path, {name: text}, catalog=catalog_text([]))
+    path = repo / name
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    expected = bi.check_beacon_file(str(path), display_path=name)
+    assert [(r["code"], r["severity"], r["line"]) for r in expected] == [("orphan_close", "info", 1)]
+    result = run_kit(repo, "check")
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.decode().splitlines() == [
+        f"{name}:1: info orphan_close: This structural close matches no unique eligible exact-id span opener; ordinary marker mentions are not close candidates."]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before

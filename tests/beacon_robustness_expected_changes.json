@@ -2,6 +2,7 @@
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
+    {"test":"test_close_only_file_cli_matches_core","case":"U05-K/close-only-prefilter","old_result":"kit opener-only prefilter hides a file containing only structural orphan closes","new_result":"check delegates close-only files to the common core and prints orphan_close info without failing; five supported language controls","clause":"U05 §6.3 / §6.6 / CF-02"},
     {"test":"test_check_clean_f1_reports_shared_info_and_shape_orphan","case":"U05-K/F1-shape","old_result":"uncoded kind=ast attaches-to-nothing line only","new_result":"five legacy_field info rows and one error block_not_mapped row with kit rel:line code severity","clause":"U05 §6.6 / CF-13"},
     {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/ast_orphan","old_result":"uncoded kind=ast attaches-to-nothing line","new_result":"error block_not_mapped at physical opener","clause":"U05 §6.6"},
     {"test":"test_check_f2_shared_rows_and_kit_checks","case":"U05-K/span_unclosed-rows","old_result":"span without matching close reported as problem","new_result":"legacy_field and legal span_without_close are coded info rows","clause":"U05 §6.6"},
