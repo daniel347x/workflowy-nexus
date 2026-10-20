@@ -16816,10 +16816,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ preflight_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=Read-only classification retaining the plan's same-snapshot findings physical candidates noop reasons and field evidence on every outcome.,
+    #   comment=Read-only classification retains target-local planning identity physical candidates noop reasons and fields without full-file analysis; the batch observes final findings once per file.,
     # ]
     async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
-        """Classify one read-only plan without dropping any snapshot evidence.
+        """Classify a target-local read-only plan without full-file analysis.
 
         The batch owns local admission and explicit atomic veto; this adapter
         only returns actionable/noop/failure and the common evidence projection.
@@ -16847,10 +16847,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ plan_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=JIT current-byte plan retaining common snapshot findings and field evidence for every success failure and noop without another observation.,
+    #   comment=JIT current-byte plan retains target-local snapshot identity candidates and fields for success failure and noop without full-file analysis; final findings belong to the batch's once-per-file observation.,
     # ]
     async def plan_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> "BeaconWritePlan":
-        """JIT executable plan with current-byte fingerprint and full evidence.
+        """JIT executable plan with current-byte fingerprint and local evidence.
 
         Regenerated against the CURRENT file state (which includes every
         prior successful same-batch write) and passed INTO the commit seam as

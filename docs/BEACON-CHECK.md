@@ -230,8 +230,12 @@ include `preview`, `committed`, `noop`, `stale`, `refused` and `error`;
 `error_kind` distinguishes invalid items, unavailable paths, analysis/ownership
 or parameter failures, collisions, admission failures, stale source, proof/IO
 and cleanup failures. Inspect both `changed` and the rows on failure: there is
-no implication that `success: false` means nothing was written. Check again
-after applying to see current findings, then refresh separately when wanted.
+no implication that `success: false` means nothing was written. The ack's
+aggregate findings describe each written file's final version, observed once;
+files without commits and noop/error/stale/preview rows retain their planning
+evidence. Committed rows keep final findings for their affected ids and the
+acted-on finding under `finding`. Check again only after other changes, and
+refresh separately when wanted.
 
 ## The codes
 

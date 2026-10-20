@@ -3,6 +3,7 @@
 Baseline witnesses exercise the former vetoes, not a replacement implementation.
 """
 import asyncio
+import hashlib
 import threading
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
@@ -11,6 +12,7 @@ import pytest
 
 import test_lightning_rod_mutation_modes as modes
 from workflowy_mcp import server as srv
+from workflowy_mcp import beacon_integrity as integrity
 from workflowy_mcp.client import api_client_nexus as acn
 from workflowy_mcp.beacon_integrity import check_beacon_file
 from workflowy_mcp.mcp_api_registry import dispatch_operation
@@ -96,6 +98,71 @@ def setup_batch(tmp_path, monkeypatch):
 
 def _run(ops, *, atomic=False, mode="ensure_beacons"):
     return asyncio.run(srv._lightning_rod_mutate_beacons(spec=modes._spec_for(mode, operations=ops, atomic=atomic)))
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_batch_observes_each_final_file_once_not_each_plan(setup_batch, monkeypatch, second):
+    build, _ = setup_batch
+    names = [f"f{i}" for i in range(5)]
+    _client, _ids, paths = build(names, second=second)
+    calls = []
+    observer = integrity.observe_beacon_snapshot
+    def record(snapshot, **kwargs):
+        calls.append((snapshot.canonical_path, snapshot.sha256))
+        return observer(snapshot, **kwargs)
+    monkeypatch.setattr(integrity, "observe_beacon_snapshot", record)
+    result = _run([{"symbol": name, "tags": ["new"]} for name in names + (["last"] if second else [])])
+    assert all(r["status"] == "committed" for r in result["results"])
+    assert len(calls) == len(paths)
+    assert dict(calls) == {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+
+def test_batch_replaced_empty_comment_is_absent_from_final_findings(setup_batch):
+    build, _ = setup_batch
+    _client, _ids, (path,) = build()
+    before = path.read_bytes().replace(b"#   comment=disk,\n", b"", 1)
+    before = before.replace(b"#   id=b-safe,", b"#   id=b-safe,\n#   extra=opaque,")
+    path.write_bytes(before)
+    assert [f["code"] for f in check_beacon_file(str(path)) if f["beacon_id"] == "b-a"] == ["empty_comment"]
+    result = _run([{"symbol": "a", "tags": ["new"], "comment": "Chosen.", "comment_mode": "replace"}])
+    assert result["results"][0]["status"] == "committed"
+    assert not any(f["code"] == "empty_comment" and f["beacon_id"] == "b-a" for f in result["findings"])
+    assert result["findings"] == check_beacon_file(str(path))
+    after_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result["findings"] and all(f["observed"]["file_sha256"] == after_sha for f in result["findings"])
+    assert result["results"][0]["findings"] == []
+
+
+def test_batch_reports_empty_comment_created_by_new_block(setup_batch, tmp_path, monkeypatch):
+    path = tmp_path / "created.py"
+    path.write_bytes(b"def h():\n    return 2\n")
+    uid = str(uuid5(NAMESPACE_URL, str(path) + "h"))
+    client = _Client(nodes=modes._pipeline_nodes(path, [(uid, "h", "AST_QUALNAME: h\n")]), candidates={"h": uid})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    result = _run([{"symbol": "h", "tags": ["x"]}])
+    row = result["results"][0]
+    assert row["status"] == "committed" and row["beacon_id"]
+    assert result["findings"] == check_beacon_file(str(path))
+    assert any(f["code"] == "empty_comment" and f["beacon_id"] == row["beacon_id"] for f in result["findings"])
+    assert all(f["observed"]["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest() for f in result["findings"])
+    assert row["findings"] == result["findings"] and row["finding"]["code"] == "empty_comment"
+
+
+def test_batch_final_analysis_exception_is_data_not_a_write_veto(setup_batch, monkeypatch):
+    build, _ = setup_batch
+    _client, _ids, (path,) = build()
+    before = path.read_bytes()
+    observer = integrity.observe_beacon_snapshot
+    def fail_after_write(snapshot, **kwargs):
+        if snapshot.sha256 != hashlib.sha256(before).hexdigest():
+            raise RuntimeError("final analysis failed")
+        return observer(snapshot, **kwargs)
+    monkeypatch.setattr(integrity, "observe_beacon_snapshot", fail_after_write)
+    result = _run([{"symbol": n, "tags": ["new"]} for n in ("a", "safe")])
+    assert all(r["status"] == "committed" for r in result["results"]) and result["success"]
+    assert all(r["analysis_error"]["message"] == "final analysis failed" for r in result["results"])
+    assert result["findings"] == []
+    assert path.read_bytes() != before
 
 
 def test_fifty_items_one_invalid_tag_keeps_49_exact_deltas(setup_batch):
@@ -253,7 +320,9 @@ def test_ambiguous_row_matches_check_finding_id_and_public_ack_keeps_it(setup_ba
     assert row["finding"]["finding_id"] == expected["finding_id"]
     assert row["source_path"] == str(path) and row["language"] == "python" and row["beacon_id"] == "same"
     assert row["candidate_lines"][:2] == [1, 9]
-    assert expected in row["findings"] and expected in ack["detail"]["findings"]
+    final = next(f for f in check_beacon_file(str(path)) if f["code"] == "duplicate_id")
+    assert final in row["findings"] and final in ack["detail"]["findings"]
+    assert final["observed"]["file_sha256"] != expected["observed"]["file_sha256"]
     assert ack["changed"] and not ack["success"]
     prefix = ("\n".join(_block("same", "a", "span") + _block("same", "b", "span"))).encode()
     assert path.read_bytes().startswith(prefix) and path.read_bytes() != before
@@ -289,8 +358,10 @@ def test_noop_and_commit_keep_findings_and_field_candidates(setup_batch, monkeyp
         monkeypatch.setattr(client, "preflight_beacon_write_from_node", actionable)
     tag = "new" if phase == "commit" else "old"
     result = _run([{"symbol": n, "tags": [tag]} for n in ("a", "safe")])
+    final = check_beacon_file(str(path))
     for row in result["results"]:
         assert row["findings"] and row["candidates"] and "diagnostics" in row and "field_outcomes" in row
+        assert row["findings"] == [f for f in final if f["beacon_id"] == row["beacon_id"]]
         if phase != "commit":
             assert row["noop_reason"] == "already_satisfied"
     expected = before
@@ -346,7 +417,7 @@ def test_snapshot_handoff_observes_exactly_the_planned_bytes_without_second_read
     plan = asyncio.run(client.plan_beacon_write_from_node(ids["a"], operation, "ensure_beacons"))
     assert len(snapshots) == 1
     assert plan.evidence["observed"]["file_sha256"] == snapshots[0].sha256 == plan.source_sha256
-    assert all(f["observed"]["file_sha256"] == plan.source_sha256 for f in plan.evidence["findings"])
+    assert plan.evidence["findings"] == []  # Plans retain only target-local evidence, not full-file findings.
     assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
 
 
@@ -364,7 +435,9 @@ def test_pre_snapshot_jit_failure_retains_labelled_preflight_findings(setup_batc
     result = _run([{"symbol": n, "tags": ["new"]} for n in ("a", "safe")])
     row = result["results"][0]
     assert row["status"] == "error" and row["findings"] and row["candidates"]
-    assert row["retained_preflight_observed"]["file_sha256"] == row["findings"][0]["observed"]["file_sha256"]
+    assert row["retained_preflight_observed"]["file_sha256"] == hashlib.sha256(before).hexdigest()
+    assert row["findings"][0]["observed"]["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert row["retained_preflight_observed"]["file_sha256"] != row["findings"][0]["observed"]["file_sha256"]
     assert result["results"][1]["status"] == "committed" and path.read_bytes() != before
 
 

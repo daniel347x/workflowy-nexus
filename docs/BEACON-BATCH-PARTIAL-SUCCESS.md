@@ -193,10 +193,13 @@ The public acknowledgement keeps the full ledger under `detail`:
 - `detail.summary` reports committed/noop/preflight-failure/commit-failure
   counts; `detail.results` has one ordered row per normalized operation.
 - `detail.summary_line` condenses the ledger into one actable line.
-- `detail.files_changed` lists only committed files, deduplicated. Findings
-  (the same shape as `beacon.fix`/`check`), candidates, diagnostics, field
-  outcomes and observation hashes survive all row outcomes. Inspect the
-  selected row's findings, not just the batch's deduplicated aggregate.
+- `detail.files_changed` lists only committed files, deduplicated. Full findings
+  (the same shape as `beacon.fix`/`check`) are observed once per resolved file at
+  call end, including files with only noop/error rows. The aggregate contains
+  one row per `finding_id`; each ledger row has its beacon's final subset and
+  singular `finding` (duplicate-id first). Candidates, diagnostics, field
+  outcomes and planning hashes remain target-local; `findings_observation`
+  identifies the final version, and analysis exceptions are advisory data.
 
 Inspect the ledger rather than interpreting `success=false` as zero writes.
 Address the reported errors and retry failed/not-run items, not already
@@ -209,7 +212,8 @@ condition first; do not repeatedly re-fire against a live lease conflict.
 to `beacon_batch`, which reuses `beacon_fix.BeaconAdmission`. The normalizer
 retains local text outcomes. Physical selection and delta planning remain in
 the shared pure mapper; `_compute_beacon_write_plan` hands its existing
-snapshot to the common observer and the client methods retain that evidence.
+snapshot to the target-local evidence projector; the batch alone observes final
+file findings after all rows execute, never in each plan or preflight.
 Registry text advertises the partial-success policy. No other
 batch operation adopts it implicitly:
 `tag.batch`, merge/purge, node edits, F12 pipelines, and governance retain their

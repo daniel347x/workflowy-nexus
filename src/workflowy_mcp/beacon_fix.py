@@ -8,6 +8,7 @@ object is also the reusable boundary for the tags batch front.
 from __future__ import annotations
 
 from collections import Counter
+import asyncio
 import copy
 from dataclasses import dataclass
 import difflib
@@ -525,15 +526,21 @@ async def _release_file(admission, leases, rows, indexed, primary_error):
                                error=f"Q3 release failed: {error}", cleanup_error=repr(error))
 
 
-def _finish(rows, dry_run, atomic):
+def _finish(rows, dry_run, atomic, final_findings=None):
+    """Use final observations for written files, retaining other row evidence."""
     counts = Counter(row["status"] for row in rows)
     changed = [row for row in rows if row.get("changed")]
     succeeded = sum(bool(row.get("success")) for row in rows)
     files_changed = list(dict.fromkeys(row["file"] for row in changed))
     findings = {}
     for row in rows:
+        if canonical_beacon_file(row.get("file") or "") in (final_findings or {}):
+            continue
         for finding in row.get("findings", []):
-            findings[(finding["finding_id"], finding["observed"]["file_sha256"])] = finding
+            findings[finding["finding_id"]] = finding
+    for file_rows in (final_findings or {}).values():
+        for finding in file_rows:
+            findings[finding["finding_id"]] = finding
     return {"rows": rows, "files_changed": files_changed, "success": succeeded == len(rows),
             "changed": bool(changed), "partial_success": bool(changed or succeeded) and succeeded < len(rows),
             "summary": dict(counts),
@@ -546,7 +553,7 @@ def _finish(rows, dry_run, atomic):
 #   id=beacon-fix@run-beacon-fix,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Normalizes ordered explicit finding requests and groups canonical files; preflights overlaps and atomic execution order then rederives every actual item under reusable per-file Q3 admission with request-owned offset carry and never-abandoned threads; optional independent previews take no lease or write and atomic never rolls back.,
+#   comment=Groups explicit finding choices under existing Q3 with fresh per-item planning and request-owned offsets; after writes observes each committed file once for final full findings and affected-id subsets while preserving acted-on findings; previews remain independent/read-only and atomic never rolls back.,
 # ]
 async def run_beacon_fix(payload, *, admission, resolve_handle):
     """Apply explicit choices, containing each item/file failure in its own row.
@@ -556,6 +563,9 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
     against one snapshot per file, never a hidden apply prerequisite. Atomic
     preflight/admission also proves the execution sequence in prepared memory,
     but JIT failures never roll back prior writes.
+    Written files are observed once more at call end; their final rows replace
+    planning findings in the aggregate and each committed row's affected ids,
+    while the acted-on finding remains historical evidence under ``finding``.
     """
     items, rows = normalize_fix_request(payload)
     dry_run, atomic = payload.get("dry_run", False), payload.get("atomic", False)
@@ -638,6 +648,8 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
                         result = await _await_thread_to_completion(_execute_item, group["target"], item, history, planned_ids)
                     except Exception as error:
                         result = {**_failure("fix_failed", f"{type(error).__name__}: {error}"), "findings": rows[index]["findings"]}
+                    if result.get("status") == "committed" and result.get("findings"):
+                        result["finding"] = result["findings"][0]
                     rows[index] = _outcome(rows[index], result)
             except BaseException as error:
                 file_error = error
@@ -652,4 +664,24 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
         if all_leases:
             await _release_file(admission, all_leases, rows,
                                 [entry for group in eligible for entry in group["eligible"]], primary_error)
-    return _finish(rows, False, atomic)
+    from .beacon_integrity import _observe_beacon_file
+    final_findings = {}
+    for path, group in files.items():
+        if not any(rows[index].get("changed") for index, _ in group["items"]):
+            continue
+        observation = {}
+        analysis_error = None
+        try:
+            await asyncio.to_thread(_observe_beacon_file, group["target"]["abs_path"], observation=observation)
+        except Exception as error:
+            analysis_error = {"exception": type(error).__name__, "message": str(error)}
+        final_findings[path] = observation.get("rows", [])
+        for index, _ in group["items"]:
+            row = rows[index]
+            if row["status"] != "committed":
+                continue
+            row["findings"] = [f for f in final_findings[path] if f.get("beacon_id") in row.get("affected_ids", [])]
+            row["findings_observation"] = {k: v for k, v in observation.items() if k != "rows"}
+            if analysis_error:
+                row["analysis_error"] = analysis_error
+    return _finish(rows, False, atomic, final_findings)

@@ -132,9 +132,9 @@ def test_public_apply_by_id_exact_bytes_one_file_lease_and_findings(env):
     assert env.a.read_bytes() == before.replace(b"# ]", b"#   comment=Chosen.,\r\n# ]")
     assert len(env.state.acquisitions) == len(env.state.releases) == 1
     assert env.state.acquisitions[0][0]["root_uuid"] == FILE_A
-    assert all(r["findings"] and r["lease"] == "q3" for r in result["rows"])
+    assert all(r["findings"] == [] and r["lease"] == "q3" and r["finding"]["code"] == "empty_comment" for r in result["rows"])
     assert result["rows"][1]["before_sha256"] == result["rows"][0]["after_sha256"]
-    assert result["files_changed"] == [str(env.a)] and result["findings"]
+    assert result["files_changed"] == [str(env.a)] and result["findings"] == bi.check_beacon_file(str(env.a)) == []
     reread = _call([first, safe])
     assert all(row["error_kind"] == "stale" for row in reread["rows"])
     assert not reread["changed"]
@@ -158,6 +158,18 @@ def test_preview_is_optional_read_only_independent_and_real_apply_rederives(env)
     actual = _call([item, safe])
     assert actual["rows"][0]["error_kind"] == "stale"
     assert actual["rows"][1]["changed"] and env.a.read_bytes().startswith(changed.split(b"def first")[0])
+
+
+def test_replace_comment_ack_has_final_findings_and_preserves_acted_on_finding(env):
+    finding = _finding(env.a, bid="demo@first")
+    result = _call([_item(env.a, finding)])
+    row = result["rows"][0]
+    final_sha = hashlib.sha256(env.a.read_bytes()).hexdigest()
+    assert row["status"] == "committed" and row["findings"] == []
+    assert row["finding"] == finding
+    assert result["findings"] == bi.check_beacon_file(str(env.a))
+    assert result["findings"] and all(f["observed"]["file_sha256"] == final_sha for f in result["findings"])
+    assert not any(f["code"] == "empty_comment" and f["beacon_id"] == "demo@first" for f in result["findings"])
 
 
 @pytest.mark.parametrize("change", ["insert", "identical_insert", "content", "rename"])
@@ -231,7 +243,8 @@ def test_bad_item_never_costs_its_committing_same_file_neighbour(env, bad):
     assert result["rows"][0]["error_kind"] == {"unoffered": "resolution_not_offered", "params": "invalid_params", "params_type": "invalid_params", "malformed": "item_invalid"}.get(bad, "stale")
     assert result["rows"][1]["status"] == "committed"
     assert env.a.read_bytes() == raw.rsplit(b"# ]", 1)[0] + b"#   comment=Chosen.,\r\n# ]" + raw.rsplit(b"# ]", 1)[1]
-    assert result["rows"][1]["findings"] and result["findings"]
+    assert result["rows"][1]["findings"] == [] and result["rows"][1]["finding"]["beacon_id"] == "demo@safe"
+    assert result["findings"] == bi.check_beacon_file(str(env.a))
 
 
 def test_colliding_rows_only_fail_before_write_and_safe_neighbour_commits(env):
@@ -446,7 +459,8 @@ def test_noop_error_commit_public_ack_keeps_findings(env):
     result = _call([noop, bad, safe])
     assert [r["status"] for r in result["rows"]] == ["noop", "refused", "committed"]
     assert result["rows"][0]["noop_reason"] == "kept"
-    assert all(r["findings"] for r in result["rows"]) and len(result["findings"]) == 2
+    assert all(r["findings"] for r in result["rows"][:2]) and result["rows"][2]["findings"] == []
+    assert result["findings"] == bi.check_beacon_file(str(env.a)) and len(result["findings"]) == 1
 
 
 def test_distinct_worktrees_cannot_reuse_relative_file_identity(env):

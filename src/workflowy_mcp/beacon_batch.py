@@ -37,12 +37,10 @@ def disk_target_collisions(rows):
 #   id=beacon-batch@project-snapshot-evidence,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Hands the existing planning snapshot to the common check observer and retains findings physical candidates field diagnostics and honest absent-id noop evidence without reading source or choosing a target.,
+#   comment=Projects only target-local planning evidence and snapshot identity with physical candidates field diagnostics and honest absent-id noop reasons; full-file findings belong to the batch's one final observation per canonical file.,
 # ]
 def project_snapshot_evidence(snapshot, language, selection, mutation, *, requested_tags=()):
-    """Project the very planning observation; analysis trouble is advisory data."""
-    from .beacon_integrity import observe_beacon_snapshot
-
+    """Keep target-local evidence and planning identity, without full analysis."""
     candidates = list(mutation.get("candidates") or selection.get("candidates") or [])
     bid = mutation.get("beacon_id") or (selection.get("target") or {}).get("note_beacon_id") or None
     evidence = {"source_path": snapshot.canonical_path, "language": language,
@@ -52,15 +50,6 @@ def project_snapshot_evidence(snapshot, language, selection, mutation, *, reques
                 "field_errors": list(mutation.get("field_errors") or []),
                 "field_outcomes": [{**f, "status": "error"} for f in mutation.get("field_errors") or []], "findings": [],
                 "observed": {"canonical_file": snapshot.canonical_path, "file_sha256": snapshot.sha256}}
-    try:
-        observation = observe_beacon_snapshot(snapshot, language=language)
-        evidence["findings"] = observation["rows"]
-        evidence["observed"] = {k: v for k, v in observation.items() if k != "rows"}
-    except Exception as error:
-        evidence["analysis_error"] = {"exception": type(error).__name__, "message": str(error)}
-    related = [f for f in evidence["findings"] if f.get("beacon_id") == bid]
-    if related:
-        evidence["finding"] = next((f for f in related if f["code"] == "duplicate_id"), related[0])
     reason = mutation.get("noop_reason")
     if mutation.get("planned_operation") == "noop":
         if reason in {"labels_already_absent", "no_beacon_at_target"}:
@@ -144,7 +133,8 @@ def _field_failed(row):
     return any(f.get("status") == "error" for f in row.get("field_outcomes", []))
 
 
-def _finish(spec, rows, report, files_changed, preflight_failures, commit_failures, *, aborted=False, error=None):
+def _finish(spec, rows, report, files_changed, preflight_failures, commit_failures, *, final_findings=(), aborted=False, error=None):
+    """Summarize actual row outcomes and the union of final file observations."""
     successful = [r for r in rows if r["status"] in {"committed", "noop"}
                   and r.get("satisfied", True) and not _field_failed(r)]
     failed = [r for r in rows if r not in successful]
@@ -157,10 +147,7 @@ def _finish(spec, rows, report, files_changed, preflight_failures, commit_failur
         line += f" ({row['symbol']}: {kind}" + (f" — {reason[:110]}" if reason else "") + ")"
     elif failed:
         line += " (" + ", ".join(dict.fromkeys(r.get("error_kind") or r["status"] for r in failed)) + ")"
-    findings = {}
-    for row in rows:
-        for finding in row.get("findings", []):
-            findings[(finding["finding_id"], finding["observed"].get("file_sha256"))] = finding
+    findings = {finding["finding_id"]: finding for finding in final_findings}
     result = {"success": bool(rows) and not failed, "changed": bool(files_changed),
               "partial_success": bool((successful or files_changed) and failed and not aborted),
               "mode": spec.mode, "results": rows, "files_changed": sorted(files_changed),
@@ -178,7 +165,7 @@ def _finish(spec, rows, report, files_changed, preflight_failures, commit_failur
 #   id=beacon-batch@run-beacon-batch,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Ordered tags ledger over the existing client planner and shared BeaconAdmission; text exceptions and physical collisions are local rows and default leases are per file while explicit atomic performs all-row preflight and all-target admission before any write; leases outlive commit workers.,
+#   comment=Ordered tags ledger keeps target-local plans and existing per-file Q3/atomic admission; after all rows run each resolved canonical file is read and observed once for final full findings and row-local subsets; analysis errors stay data and leases outlive commit workers.,
 # ]
 async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error, suppress_tags,
                            resolve_items, resolve_target, check_uniqueness):
@@ -186,21 +173,60 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
 
     Shared cache/root/suppression/resolver failures are global. Once available,
     a raised per-item computation is local. No rollback, retry or refresh.
+    Full findings come once per resolved file at call end, including files with
+    only noop/error rows; each row keeps its own beacon's subset and candidates.
     """
     ops = list(spec.operations)
     rows = [None] * len(ops)
     report = None
     preflight_failures = commit_failures = 0
     files_changed = set()
+    cache = {}
 
-    def finish(**kwargs):
-        return _finish(spec, rows, report, files_changed, preflight_failures, commit_failures, **kwargs)
+    async def finish(**kwargs):
+        from .beacon_integrity import _observe_beacon_file
 
-    def abort(message):
+        by_file = {}
+        for row in rows:
+            path = row.get("source_path")
+            if not path and row.get("uuid"):
+                try:
+                    target = resolve_target(cache, row["uuid"])
+                    path = target.get("source_path") if target.get("success") else None
+                except Exception:
+                    path = None  # An unresolved file cannot supply an observation.
+                if path:
+                    row["source_path"] = path
+            if path:
+                canonical = os.path.normcase(os.path.realpath(str(path)))
+                by_file.setdefault(canonical, []).append(row)
+        final_findings = []
+        for path, file_rows in by_file.items():
+            observation = {}
+            analysis_error = None
+            try:
+                await asyncio.to_thread(_observe_beacon_file, path, observation=observation)
+            except Exception as error:
+                analysis_error = {"exception": type(error).__name__, "message": str(error)}
+            findings = observation.get("rows", [])
+            final_findings.extend(findings)
+            for row in file_rows:
+                related = [f for f in findings if f.get("beacon_id") == row.get("beacon_id")]
+                row["findings"] = related
+                row.pop("finding", None)
+                if related:
+                    row["finding"] = next((f for f in related if f["code"] == "duplicate_id"), related[0])
+                row["findings_observation"] = {k: v for k, v in observation.items() if k != "rows"}
+                if analysis_error:
+                    row["analysis_error"] = analysis_error
+        return _finish(spec, rows, report, files_changed, preflight_failures, commit_failures,
+                       final_findings=final_findings, **kwargs)
+
+    async def abort(message):
         nonlocal preflight_failures
         preflight_failures += 1
         rows[:] = [_row(op, status="not_run_due_to_batch_preflight_failure") for op in ops]
-        return finish(aborted=True, error=message)
+        return await finish(aborted=True, error=message)
 
     try:
         nodes = client._get_nodes_export_cache_nodes() or []
@@ -210,16 +236,16 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
         for handle in spec.root_handles:
             resolved = resolve_root(str(handle).strip(), cache)
             if not resolved.get("resolved_uuid"):
-                return abort(root_error(resolved, display=str(handle), label="root_uuid").get("error") or "Invalid root")
+                return await abort(root_error(resolved, display=str(handle), label="root_uuid").get("error") or "Invalid root")
             roots.append(str(resolved["resolved_uuid"]))
         suppressed = await suppress_tags()
         core = await asyncio.to_thread(asyncio.run, resolve_items(
             cache_by_id=cache, symbols=[op.handle for op in ops], resolved_roots=list(dict.fromkeys(roots)),
             suppress_tags=suppressed, favor=spec.favor))
         if not core.get("ok"):
-            return abort(core.get("error") or "symbol resolution failed")
+            return await abort(core.get("error") or "symbol resolution failed")
     except Exception as exc:
-        return abort(f"Shared cache/root/suppression/resolver unavailable: {exc}")
+        return await abort(f"Shared cache/root/suppression/resolver unavailable: {exc}")
     report = core.get("resolution_report")
     records = list(core.get("records") or [])
     duplicate_uids = {uid for uid, count in Counter(str(r["uuid"]) for r in records
@@ -275,7 +301,7 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
                 row["status"] = "not_run_due_to_batch_preflight_failure"
             elif _field_failed(row):
                 row.update(status="error", error_kind="invalid_comment", error="atomic=true: invalid comment field")
-        return finish(aborted=True, error="atomic=true: item preflight failures present; zero writes and no lease")
+        return await finish(aborted=True, error="atomic=true: item preflight failures present; zero writes and no lease")
 
     async def execute(indices):
         nonlocal commit_failures
@@ -291,7 +317,8 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
             evidence = project_plan_result(plan)
             if not evidence.get("observed"):
                 retained = False
-                for name in ("findings", "finding", "candidates", "candidate_lines", "diagnostics", "field_errors"):
+                for name in ("source_path", "language", "beacon_id", "physical_witness",
+                             "candidates", "candidate_lines", "diagnostics", "field_errors"):
                     if not evidence.get(name) and row.get(name):
                         evidence[name] = row[name]
                         retained = True
@@ -332,7 +359,7 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
                 rows[index].update(status="error", error_kind=failure["error_kind"], error=failure["error"])
                 preflight_failures += 1
             if spec.atomic:
-                return finish(aborted=True, error=f"atomic=true: admission refused: {failure['error']}")
+                return await finish(aborted=True, error=f"atomic=true: admission refused: {failure['error']}")
             continue
         primary = None
         try:
@@ -343,4 +370,4 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
         finally:
             if leases:
                 await admission.release(leases, primary_error=primary)
-    return finish()
+    return await finish()
