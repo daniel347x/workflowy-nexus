@@ -215,14 +215,28 @@ def parse_beacon_note_metadata(note: Any) -> list[dict]:
     records, current = [], None
     decode = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"',
               "&#34;": '"', "&#x22;": '"', "&#X22;": '"'}
-    for number, line in enumerate(str(note or "").splitlines(), 1):
-        text = line.strip()
-        if text.startswith("BEACON ("):
-            current = {"header": text, "line": number, "occurrences": []}
-            records.append(current)
-        elif not text or text == "---":
-            current = None
-        elif current is not None and ":" in text:
+    lines = str(note or "").splitlines()
+    index = 0
+    if lines and lines[0].strip().startswith("AST_QUALNAME:"):
+        index = 1
+    elif lines and lines[0].strip() == "MD_PATH:":
+        index = next((i + 1 for i, row in enumerate(lines) if row.strip() == "---"), len(lines))
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    while index < len(lines) and lines[index].strip().startswith("BEACON ("):
+        text = lines[index].strip()
+        current = {"header": text, "line": index + 1, "occurrences": []}
+        records.append(current)
+        markdown = text.startswith("BEACON (MD ")
+        index += 1
+        while index < len(lines):
+            text = lines[index].strip()
+            if not text or text == "---" or text.startswith("BEACON ("):
+                break
+            number = index + 1
+            index += 1
+            if ":" not in text:
+                continue
             key, value = text.split(":", 1)
             key = key.strip().lower()
             if key not in {"id", "kind", "role", "show_span", "comment", "comments", "slice_labels"}:
@@ -231,6 +245,15 @@ def parse_beacon_note_metadata(note: Any) -> list[dict]:
             value = re.sub(r"&(?:lt|gt|amp|quot|#34|#[xX]22);", lambda m: decode[m.group()], value.strip())
             current["occurrences"].append({"key": key, "value": value, "line": number})
             current[key] = value
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        if markdown and index < len(lines) and lines[index].strip() == "CONTEXT COMMENTS (MD):":
+            while index < len(lines) and lines[index].strip() != "---":
+                index += 1
+        if markdown and index < len(lines) and lines[index].strip() == "---":
+            index += 1
+            while index < len(lines) and not lines[index].strip():
+                index += 1
     return records
 
 

@@ -360,11 +360,16 @@ def normalize_beacon_id(value: Any) -> str:
 #   id=beacon-fields@parse_beacon_note_metadata,
 #   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Read every actual BEACON header up to its blank/separator boundary and decode transport values; span text and context/docstring lookalikes never supply mutation metadata.,
+#   comment=Read the positional header run only: note start or the AST_QUALNAME/MD_PATH prefix; retain adjacent records and skip MD context through its separator but never restart in body text.,
 # ]
 def parse_beacon_note_metadata(note: Any) -> list[dict]:
-    """Return separate header records with decoded, explicitly present fields.
+    """Read separate records only in the note's positional metadata run.
 
+    A run starts at line one, immediately after AST_QUALNAME, or at the first
+    nonblank line after the MD_PATH heading separator. Blank-separated headers
+    continue it; Markdown records also own their closing separator and optional
+    CONTEXT COMMENTS (MD) section through that separator. Any other boundary
+    ends the run permanently, including the separator before an AST docstring.
     Notes contain semantic values, not source field syntax: quotes, trailing
     commas and brackets are content here. Decode transport entities once only.
     ``occurrences`` retains repeated fields for field-local ambiguity answers.
@@ -372,14 +377,28 @@ def parse_beacon_note_metadata(note: Any) -> list[dict]:
     records, current = [], None
     decode = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"',
               "&#34;": '"', "&#x22;": '"', "&#X22;": '"'}
-    for number, line in enumerate(str(note or "").splitlines(), 1):
-        text = line.strip()
-        if text.startswith("BEACON ("):
-            current = {"header": text, "line": number, "occurrences": []}
-            records.append(current)
-        elif not text or text == "---":
-            current = None
-        elif current is not None and ":" in text:
+    lines = str(note or "").splitlines()
+    index = 0
+    if lines and lines[0].strip().startswith("AST_QUALNAME:"):
+        index = 1
+    elif lines and lines[0].strip() == "MD_PATH:":
+        index = next((i + 1 for i, row in enumerate(lines) if row.strip() == "---"), len(lines))
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    while index < len(lines) and lines[index].strip().startswith("BEACON ("):
+        text = lines[index].strip()
+        current = {"header": text, "line": index + 1, "occurrences": []}
+        records.append(current)
+        markdown = text.startswith("BEACON (MD ")
+        index += 1
+        while index < len(lines):
+            text = lines[index].strip()
+            if not text or text == "---" or text.startswith("BEACON ("):
+                break
+            number = index + 1
+            index += 1
+            if ":" not in text:
+                continue
             key, value = text.split(":", 1)
             key = key.strip().lower()
             if key not in {"id", "kind", "role", "show_span", "comment", "comments", "slice_labels"}:
@@ -388,6 +407,16 @@ def parse_beacon_note_metadata(note: Any) -> list[dict]:
             value = re.sub(r"&(?:lt|gt|amp|quot|#34|#[xX]22);", lambda m: decode[m.group()], value.strip())
             current["occurrences"].append({"key": key, "value": value, "line": number})
             current[key] = value
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        if markdown and index < len(lines) and lines[index].strip() == "CONTEXT COMMENTS (MD):":
+            # Example headers inside this section are context, not records.
+            while index < len(lines) and lines[index].strip() != "---":
+                index += 1
+        if markdown and index < len(lines) and lines[index].strip() == "---":
+            index += 1
+            while index < len(lines) and not lines[index].strip():
+                index += 1
     return records
 
 

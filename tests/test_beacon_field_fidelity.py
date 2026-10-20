@@ -70,7 +70,7 @@ def test_rich_fields_are_raw_identical_except_requested_label_value(tmp_path, fi
     assert mutation(path, language, bid)['planned_operation'] == 'noop'
 
 
-def test_scoped_note_records_preserve_all_headers_and_decode_only_once():
+def test_scoped_note_records_never_start_after_ordinary_note_text():
     note = '\n'.join(['id: phantom', 'comment: phantom', 'BEACON (AST)', 'id: b@f',
         'kind: ast', 'role: mine', 'show_span: false', 'comment: x &gt; y,',
         'slice_labels: one,two', '', 'SPAN TEXT', 'id: evil', 'kind: span',
@@ -78,13 +78,8 @@ def test_scoped_note_records_preserve_all_headers_and_decode_only_once():
         'BEACON (SPAN)', 'id: second', 'comments: &amp;lt; remains encoded', '---',
         'CONTEXT COMMENTS', 'comment: not metadata'])
     records = bmc.parse_beacon_note_metadata(note)
-    assert len(records) == 2
-    assert records[0]['id'] == 'b@f' and records[0]['kind'] == 'ast'
-    assert records[0]['role'] == 'mine' and records[0]['show_span'] == 'false'
-    assert records[0]['slice_labels'] == 'one,two' and records[0]['comment'] == 'x > y,'
-    assert records[1]['id'] == 'second' and records[1]['comment'] == '&lt; remains encoded'
-    assert nmc._extract_beacon_id_from_note(note) == 'b@f'
-    assert nmc._extract_show_span_from_note(note) is False
+    assert records == []
+    assert nmc._extract_beacon_id_from_note(note) is None
     from workflowy_mcp.client.api_client_nexus import _extract_note_beacon_comment
     assert _extract_note_beacon_comment('\n'.join(['BEACON (SPAN)', 'id: b@f', '',
         'SPAN TEXT', 'comment: Optional[str] = None'])) is None

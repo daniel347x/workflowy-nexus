@@ -214,7 +214,6 @@ def test_legacy_note_writer_preserves_wrapped_python_comment(tmp_path):
     p.write_text(_py_block(), encoding="utf-8")
     note = (
         "AST_QUALNAME: foo\n"
-        "---\n"
         "BEACON (AST)\n"
         "id: multi-1\n"
         "kind: ast\n"

@@ -552,13 +552,14 @@ def _strip_md_ast_beacon_block(note_text: str | None) -> str:
 #   role=• ƒ _is_markdown_span_beacon_node(node),
 #   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Recognizes scoped MD SPAN navigation headers through the shared note reader; reverse export skips these nodes and preparation retains their metadata as explicit omission data.,
+#   comment=Recognizes MD SPAN navigation records only in the shared positional metadata run; body/fenced lookalikes cannot omit an ordinary heading or its descendants.,
 # ]
 def _is_markdown_span_beacon_node(node: Dict[str, Any]) -> bool:
-    """Scoped navigation spans are omitted, never synthetic generated headings.
+    """Omit navigation spans only when the positional header run identifies them.
 
-    Pure preparation accounts for them; an inline body mention of the header
-    is not a reason to omit an ordinary heading and its descendants.
+    Pure preparation accounts for them. Once the shared reader leaves metadata,
+    even a body/fenced line starting with the header cannot hide a heading or
+    its descendants.
     """
     from beacon_mutation_contract import parse_beacon_note_metadata
     return any(r["header"].startswith("BEACON (MD SPAN)")

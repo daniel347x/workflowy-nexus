@@ -262,7 +262,7 @@ def test_plan_note_id_A_anchor_B_is_identity_conflict(tmp_path):
     )
     p = tmp_path / "m.py"
     p.write_text(text, encoding="utf-8")
-    note = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: a-bar\nkind: ast\n---\n"
+    note = "AST_QUALNAME: foo\nBEACON (AST)\nid: a-bar\nkind: ast\n\n---\n"
     cache = _cache(p, node_note=note)
     plan = _plan(cache, ["new"])
     assert not plan.success
@@ -280,7 +280,7 @@ def test_plan_note_id_present_no_anchor_match_is_conflict_both_modes(tmp_path):
     )
     p = tmp_path / "m.py"
     p.write_text(text, encoding="utf-8")
-    note = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: a-bar\nkind: ast\n---\n"
+    note = "AST_QUALNAME: foo\nBEACON (AST)\nid: a-bar\nkind: ast\n\n---\n"
     cache = _cache(p, node_note=note)
     for mode in ("ensure_beacons", "remove_beacon_tags"):
         plan = _plan(cache, ["new"], mode=mode)
