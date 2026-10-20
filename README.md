@@ -382,7 +382,7 @@ Repeat the same search with the returned `next_offset` to continue past 200:
 continuation. One extra matching line determines `has_more`; there is no full
 scan merely to count a total. Deep offsets rescan the preceding matches.
 Paging is **stateless**, not a frozen multi-call snapshot: each call performs
-the ordinary live read or operation-cache adoption. Changes to note text,
+the ordinary live read or operation-cache capture. Changes to note text,
 titles or tree order between pages can cause repeats or omissions. Keep the
 scope/query/filter stable and restart from offset 0 if the source changes;
 no cursor, snapshot lease or cross-request cache alias is retained.
@@ -398,7 +398,7 @@ are display-only: do not paste them into `node.edit` replacement text.
 - Single-node windowing/grep uses the existing live read and canonical decoder
   exactly once; it does **not** take note contents from the cache.
 - Subtree grep uses `current_operation_cache().view`, after the standard
-  `cache_operation_boundary` adoption. Canonical cache notes are already
+  `cache_operation_boundary` capture. Canonical cache notes are already
   semantic and are **not decoded again**. There is no per-descendant API read,
   implicit refresh, cache mutation, journal publication, or new claim path.
   Existing ingestion-profile differences (including the documented nested-

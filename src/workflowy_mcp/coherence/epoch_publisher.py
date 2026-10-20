@@ -17,8 +17,8 @@ Physical ordering (§6.3):
   precondition holds; a crash after candidate write but before manifest
   replacement leaves an unreferenced candidate eligible for later GC;
 - a crash after manifest replacement leaves a valid new epoch even when
-  claim-terminal bookkeeping is stale (dead-owner recovery recognizes the
-  claim's target epoch identity).
+  the process-local publication record is lost; the durable manifest remains
+  the next process's lineage authority.
 """
 
 from __future__ import annotations
