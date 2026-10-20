@@ -21,6 +21,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
         "snippet",
         "resolve",
         "check",
+        "fix",
         "tags.ensure",
         "tags.remove",
         "sync_node",
@@ -31,6 +32,9 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     assert registry.resolve("check").side_effects == ("pure_read",)
     assert registry.resolve("check").cache_backed is True
     assert registry.resolve("check").async_mode == "never"
+    assert registry.resolve("fix").side_effects == ("disk_mutation",)
+    assert registry.resolve("fix").cache_backed is True
+    assert registry.resolve("fix").async_mode == "never"
     assert registry.resolve("tags.ensure").side_effects == ("disk_mutation",)
     assert registry.resolve("tags.remove").side_effects == ("disk_mutation",)
     assert registry.resolve("sync_node").side_effects == ("disk_mutation",)
@@ -44,6 +48,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     expected_domain = {
         "source_read_failed",
         "beacon_mutation_request_invalid",
+        "beacon_fix_request_invalid",
         "node_handle_unresolved",
         "beacon_target_unsupported",
         "beacon_write_failed",
@@ -57,6 +62,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
         "snippet",
         "resolve",
         "check",
+        "fix",
         "tags.ensure",
         "tags.remove",
         "sync_node",

@@ -100,15 +100,15 @@ def _unobserved_file(abs_path: str) -> dict:
 #   id=beacon-check@_observe_beacon_file,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Reads and analyzes exactly one snapshot into a rows and observation envelope including clean files; records the witness before analysis so a contained exception retains the observed version without reopening source.,
+#   comment=Reads one immutable source snapshot or returns explicit unreadability then delegates to the supplied-snapshot observation shared by check and fix; retains the caller envelope on analyzer failure without reopening source.,
 # ]
 def _observe_beacon_file(abs_path: str, *, display_path: str | None = None,
                          repo_root: str | None = None, observation: dict | None = None) -> dict:
-    """Return rows plus canonical identity and hash (or explicit unreadability).
+    """Read once, then delegate rows and identity to the snapshot-in observer.
 
     The optional caller-owned envelope is filled before analysis, so the report
     boundary can retain an observation even when an analyzer raises. This is
-    the only read/analysis policy; the public list adapter delegates here too.
+    the file-read boundary; check and fix share the analysis below it.
     """
     result = observation if observation is not None else _unobserved_file(abs_path)
     file = display_path or abs_path
@@ -134,7 +134,27 @@ def _observe_beacon_file(abs_path: str, *, display_path: str | None = None,
         result["rows"] = [_row(file, 0, "file_missing" if vanished else "file_unreadable", None,
                                message, {"exception": exc}, **_observation_witness(result))]
         return result
-    result.update(canonical_file=canonical_beacon_file(snapshot.canonical_path), file_sha256=snapshot.sha256)
+    return observe_beacon_snapshot(snapshot, language=language, display_path=file,
+                                   repo_root=repo_root, observation=result)
+
+
+# @beacon[
+#   id=beacon-check@observe_beacon_snapshot,
+#   slice_labels=carto-fwd-source,beacon-writeback,
+#   kind=ast,
+#   comment=Analyzes the caller supplied immutable snapshot into the common findings envelope; check and fix share this projection with no source read lease write or second analysis authority.,
+# ]
+def observe_beacon_snapshot(snapshot, *, language, display_path=None, repo_root=None,
+                            observation=None):
+    """Observe exactly the snapshot the caller read (and may plan against).
+
+    Fill identity before analysis so a contained analyzer exception preserves
+    the actual version. Marker-free snapshots retain identity and empty rows.
+    """
+    result = observation if observation is not None else _unobserved_file(snapshot.canonical_path)
+    file = display_path or snapshot.canonical_path
+    result.update(canonical_file=canonical_beacon_file(snapshot.canonical_path),
+                  file_sha256=snapshot.sha256, rows=[])
     result.pop("unreadable_identity", None)
     if "@beacon" not in snapshot.parse_text:
         return result

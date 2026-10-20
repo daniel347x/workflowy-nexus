@@ -149,8 +149,9 @@ entry also accept `open_only: true` or `close` as the current close member's
 `opener_start_byte` (duplicate rows expose `detail.close_candidates`). A unique
 assigned close follows its opener's rename. No choice silently renames an id,
 selects a keeper or pairs a near spelling; allocated ids and possible identity
-and cached-anchor effects are advisory consequences. These are check catalogue
-operands; the public `beacon.fix` front is not yet registered.
+and cached-anchor effects are advisory consequences. These check catalogue
+operands are accepted by `beacon.fix` with the row's `finding_id` and `observed`
+witness; its describe text documents application, optional preview and freshness.
 
 ## The codes
 

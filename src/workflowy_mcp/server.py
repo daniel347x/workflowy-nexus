@@ -40973,6 +40973,28 @@ async def _beacon_check_impl(
     }
 
 
+# @beacon[
+#   id=mcp-api@beacon-fix-impl,
+#   slice_labels=nexus--mcp-api,beacon-writeback,
+#   kind=ast,
+#   comment=Thin fix request front supplies the pinned cache and existing Q3 boundaries to shared per-file orchestration; malformed requests are typed errors and every item outcome and finding survives the disk-only mutation acknowledgement.,
+# ]
+async def _beacon_fix_impl(params: dict[str, Any]) -> dict[str, Any]:
+    """Delegate explicit fixes; no tab, Workflowy write or automatic refresh."""
+    from .beacon_fix import BeaconAdmission, BeaconFixRequestInvalid, run_beacon_fix
+
+    admission = BeaconAdmission(
+        cache_by_id=_current_cache_by_id(), compute_footprint=compute_footprint,
+        acquire=acquire_q3_leases_async, release=_release_q3_leases_preserving_primary,
+        account_scope=_carto_account_scope_and_env, jobs_root=_governance_jobs_root,
+    )
+    try:
+        result = await run_beacon_fix(params, admission=admission, resolve_handle=_resolve_beacon_graph_handle)
+    except BeaconFixRequestInvalid as exc:
+        raise _BeaconOperationError("beacon_fix_request_invalid", str(exc)) from exc
+    return make_mutation_ack(operation="beacon.fix", result=result, changed=result["changed"])
+
+
 def _beacon_check_run(
     cache_by_id: dict[str, dict[str, Any]] | None,
     node_id: str | None,
@@ -41016,12 +41038,13 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Assembly point for the seven-operation public Beacon family; check documents the shared findings authority stateless paging and one-snapshot containment with current grammar and repository references while unrelated operations retain their registry contracts.,
+#   comment=Assembly point for the eight-operation public Beacon family; check lists current findings and fix applies explicitly selected resolutions through shared snapshot planning per-file admission and byte publication while unrelated registry contracts remain unchanged.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Build seven operations; check documents the current one-table findings API."""
+    """Build eight operations, including current findings and explicit disk fixes."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
+    from .beacon_fix import FIX_PARAMS_SCHEMA, ROW_ERROR_KINDS
 
     SUP = (
         "SUPPRESSION: symbol resolution ignores subtrees under a global-suppress tag "
@@ -41033,7 +41056,7 @@ def build_beacon_registry() -> OperationRegistry:
         "beacon",
         "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
         "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
-        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node, map.refresh and check target node handles (check also an absolute file path), not symbols, and are unaffected."
+        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node, map.refresh and check target node handles (check also an absolute file path), not symbols, and are unaffected. fix likewise targets FILE node handles or absolute file paths, not symbols."
         + _BEACON_FAMILY_SENTENCE_SERVER,
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
@@ -41085,6 +41108,12 @@ def build_beacon_registry() -> OperationRegistry:
             # runs; a mistyped or ambiguous root is a typed parameter error,
             # never a generic operation_failed.
             return _beacon_error_result(registry, "resolve", exc)
+
+    async def _fix(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await _beacon_fix_impl(params)
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, "fix", exc)
 
     async def _check(params: dict[str, Any]) -> dict[str, Any]:
         has_node = bool(str(params.get("node_handle") or "").strip())
@@ -41486,6 +41515,47 @@ def build_beacon_registry() -> OperationRegistry:
     )
 
     ensure_properties = dict(mutation_properties)
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="fix",
+            cache_backed=True,
+            summary="Apply explicit current-disk finding resolutions by finding_id and observed witness; optional dry_run, per-file Q3 admission, no Workflowy refresh.",
+            side_effects=("disk_mutation",),
+            async_mode="never",
+            params_schema=FIX_PARAMS_SCHEMA,
+            returns={"description": (
+                "Mutation ack {success, operation: 'beacon.fix', changed, warnings, detail}. "
+                "detail: {rows (input order), files_changed, success, changed, partial_success, summary, summary_line, findings, dry_run, atomic, batch_aborted}. "
+                "Each item names finding_id, exactly one absolute file_path or mapped FILE node_handle, the check row's observed witness, resolution and optional params from its params_schema. "
+                "Malformed items and stale/unoffered/invalid choices fail only their own rows; current findings remain on noop, error and commit rows. "
+                "Findings are re-derived from the very snapshot planned and committed. Missing means stale, never repaired. Unique unchanged content+semantic witnesses rebind after line drift; "
+                "identical members require the original file version or a newly listed choice, except that later items follow this request's own proved edits via U02 offset maps. "
+                "Overlapping edit domains are collision rows before any write; other items execute in input order within each canonical file, re-reading and re-planning after each commit. "
+                "Files execute in first-appearance order. One existing Q3 lease per admitted file, held until its never-abandoned worker completes (including cancellation); "
+                "a busy file costs only its rows. Path items use a matching mapped FILE, otherwise the nearest covering FOLDER/Root footprint. "
+                "No mapped ancestor: commit under the shared writer's final-hash check and report lease: none_unmapped. No live tab is needed for file_path. "
+                "dry_run is optional, takes no lease, writes nothing and returns independent per-item previews against one snapshot per file: before_sha256, candidate_sha256/after_sha256, "
+                "unified_diff, affected_ids/symbols, would_change and identity consequences. Apply always rederives; no preview, approval or force flag is required. "
+                "atomic=true is an all-row preflight/admission veto with ONE existing all-target acquisition before any write, not rollback or a multi-file transaction. "
+                "Its preflight also plans the execution sequence in prepared memory with accumulated ids; a knowable sequence failure vetoes before admission (phase: atomic_sequence_preflight; findings still describe original disk). "
+                "A JIT source change or commit failure can still fail a later row after earlier writes; returned rows reflect actual writes. "
+                "Renames report predicted UUID churn and stale note anchors as advisory, not a veto. keep/retry write nothing. "
+                "delete_metadata: one-step whole-block deletion is offered exactly where U01 supplies write_ranges, including complete metadata with malformed non-id fields; "
+                "mixed wrappers own only their metadata subrange, never ordinary comment text. Missing wrapper, conflicting ids, inline-field ambiguity, ambiguous-pair members or lexical uncertainty can withhold whole-block ownership. "
+                "There the two-step route is to repair syntax with insert_wrapper/insert_bracket or the explicit pair/id choice, then remove the now well-formed beacon through tags.remove "
+                "(removing its last label deletes the block) or the equivalent existing removal, never by reusing a stale finding. No arbitrary code/prose deletion. "
+                "Disk-only: no automatic Workflowy refresh. Row error kinds: " + ", ".join(ROW_ERROR_KINDS) + "."
+            )},
+            examples=(
+                {"call": {"verb": "fix", "params": {"items": [{"finding_id": "bf1:<from-check>", "file_path": "/mnt/e/repo/src/app.py", "observed": {"canonical_file": "e:/repo/src/app.py", "file_sha256": "<from-check>", "block_ranges": [], "field_ranges": [], "member_fingerprints": [], "identity_ambiguous": False}, "resolution": "normalize", "params": {"member": 0}}], "dry_run": True}}},
+                {"call": {"verb": "fix", "params": {"items": [], "atomic": False}}},
+            ),
+            related=("beacon.check", "beacon.tags.remove", "beacon.tags.ensure"),
+            handler=_fix,
+            domain_error_codes=("beacon_fix_request_invalid", *ROW_ERROR_KINDS),
+        )
+    )
     registry.register(
         OperationSpec(
             family="beacon",

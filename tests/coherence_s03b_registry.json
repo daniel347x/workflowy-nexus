@@ -582,6 +582,13 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:beacon.fix": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook; unchanged default disk-mutation classification)",
+      "owner": "MCP family front 'beacon' -> beacon_fix.run_beacon_fix",
+      "first_side_effect": "existing Q3 acquisition for mapped files, then U02 verified source publication; none_unmapped uses U02 final hash alone",
+      "recheck": "no async job; each item's never-abandoned worker rederives from its current snapshot under the file lease"
+    },
     "mcp:beacon.map.refresh": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",

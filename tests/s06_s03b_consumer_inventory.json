@@ -64,6 +64,7 @@
       "src/workflowy_mcp/client/api_client_nexus.py"
     ],
     "resolve_cartographer_path_from_node": [
+      "src/workflowy_mcp/beacon_fix.py",
       "src/workflowy_mcp/beacon_integrity.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
