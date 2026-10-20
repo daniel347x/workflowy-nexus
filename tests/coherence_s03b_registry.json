@@ -89,6 +89,10 @@
     "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, §9.3)"
   },
   "consumer_dispositions": {
+    "beacon_refresh_support.prepare_beacon_source": "cache-free (caller owns claim; delegates disk hygiene/map/check, no cache access or Workflowy execution)",
+    "beacon_refresh_support.beacon_refresh_projection": "cache-free (supplied map and existing children only; data-only retention policy)",
+    "beacon_refresh_support.aggregate_beacon_outcomes": "cache-free (supplied outcomes only; complete result detail and exact preview totals)",
+    "beacon_refresh_support.beacon_job_outcome": "cache-free (supplied aggregate only; terminal presentation does not run jobs)",
     "server._maybe_create_ast_beacon_from_tags": "already-clean (boundary: ws:refresh_file_node front)",
     "server._handle_refresh_file_node": "migrated (owns boundary via decorator)",
     "server._handle_materialize_markdown_file": "migrated (owns boundary via decorator)",

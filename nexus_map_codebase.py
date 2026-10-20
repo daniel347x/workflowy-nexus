@@ -6863,10 +6863,12 @@ def parse_vue_outline(
 _SOURCE_FILE_KINDS = {
     ".py": ("python", EMOJI_PYTHON),
     ".md": ("markdown", EMOJI_MARKDOWN),
+    ".markdown": ("markdown", EMOJI_MARKDOWN),
     ".js": ("js_ts", EMOJI_JS), ".jsx": ("js_ts", EMOJI_JS),
     ".ts": ("js_ts", EMOJI_TS), ".tsx": ("js_ts", EMOJI_TS),
     ".vue": ("vue", EMOJI_VUE), ".sql": ("sql", EMOJI_SQL),
     ".sh": ("shell", EMOJI_SHELL),
+    ".bash": ("shell", EMOJI_SHELL),
     ".yml": ("yaml", EMOJI_FILE), ".yaml": ("yaml", EMOJI_FILE),
 }
 
@@ -6937,7 +6939,7 @@ def map_source_snapshot(
 #   role=ƒ map_codebase(root_path: str, include_exts: List[str], exclude_patterns: List[str]),
 #   slice_labels=carto-js-ts,nexus-path-resolution-logic,carto-fwd-source,agent-kit,
 #   kind=ast,
-#   comment=Path adapter for snapshot mapping: reads each file once in binary mode, retains ignore/filter policy, and contains decode/outline failures per directory entry so later siblings still map.,
+#   comment=Path adapter for snapshot mapping including markdown and bash aliases and YAML: reads each file once in binary mode retains folder ignore/filter policy and contains decode/outline failures per entry; explicit files remain targetable.,
 # ]
 def map_codebase(
     root_path: str,
@@ -6950,6 +6952,8 @@ def map_codebase(
     """
     Read each source once and delegate to map_source_snapshot. Directory errors
     are entry-local and optionally recorded; a bad file never drops siblings.
+    Markdown and shell aliases share their ordinary dispatch, alongside YAML;
+    folder ignore rules do not remove an explicitly targeted file.
     Returns a single root NEXUS node representing the codebase tree.
 
     NOTE: This function is used to initialize a Cartographer codebase map
