@@ -8551,6 +8551,8 @@ def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=
     Comment-looking text in strings, a generator's star, and code sharing a
     comment's row are not gap permission. HTML uses the shared comment-row
     lexer (including fences); source languages use the lexical byte ranges.
+    The start-sorted region walk resumes monotonically across physical lines;
+    a covering region ends that line's walk, including nested/overlapping spans.
     """
     if language == "vue":
         comments = []
@@ -8587,12 +8589,16 @@ def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=
                     for a, b in (r.get("write_ranges") or []))
     comments.sort(key=lambda r: (r["start"], r["end"]))
     result = []
+    first = 0
     for index, line in enumerate(snapshot.physical_lines):
         left = snapshot.byte_offsets[index]
         right = snapshot.byte_offset(index + 1, len(line))
         cursor = left
         clean = True
-        for region in comments:
+        while first < len(comments) and comments[first]["end"] <= left:
+            first += 1
+        for region_index in range(first, len(comments)):
+            region = comments[region_index]
             if region["end"] <= cursor:
                 continue
             if region["start"] >= right:
@@ -8601,6 +8607,8 @@ def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=
                 clean = False
                 break
             cursor = min(right, max(cursor, region["end"]))
+            if cursor == right:
+                break
         result.append(clean and not snapshot.raw_bytes[cursor:right].strip())
     return result
 

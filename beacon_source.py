@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import bisect
+import collections
+import copy
 import hashlib
 import io
 import os
 import re
+import threading
 import tokenize
 
 from beacon_mutation_contract import parse_beacon_field_lines, _beacon_quote_end
@@ -379,13 +382,39 @@ def js_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
     return _lexical_original_ranges(snapshot, spans)
 
 
+_LEXICAL_EVIDENCE_MEMO = collections.OrderedDict()
+_LEXICAL_EVIDENCE_LOCK = threading.RLock()
+
+
+# @beacon[
+#   id=beacon-source@source_lexical_evidence,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Selects a language lexer through a four-entry content/path/language memo shared by worker threads; computes each resident key once and returns a deep copy so caller edits never affect later evidence; no time expiry or beacon grammar.,
+# ]
 def source_lexical_evidence(snapshot: SourceSnapshot, language: str) -> list[dict]:
-    """Select a language lexer; none of these adapters recognizes a beacon."""
-    adapter = {"python": python_lexical_evidence, "js": js_lexical_evidence,
-               "js_ts": js_lexical_evidence, "vue": js_lexical_evidence,
-               "sql": sql_lexical_evidence, "sh": shell_lexical_evidence,
-               "shell": shell_lexical_evidence, "yaml": yaml_lexical_evidence}.get(language)
-    return adapter(snapshot) if adapter else []
+    """Reuse pure lexical ranges for four content keys, with caller-owned returns.
+
+    The lock covers lookup and computation so concurrent misses cannot compute
+    the same resident key twice. Eviction is content/LRU only, never time-based.
+    Stored values remain private; even a first caller receives a deep copy.
+    None of these adapters recognizes a beacon.
+    """
+    key = (snapshot.sha256, snapshot.canonical_path, language)
+    with _LEXICAL_EVIDENCE_LOCK:
+        cached = _LEXICAL_EVIDENCE_MEMO.get(key)
+        if cached is None:
+            adapter = {"python": python_lexical_evidence, "js": js_lexical_evidence,
+                       "js_ts": js_lexical_evidence, "vue": js_lexical_evidence,
+                       "sql": sql_lexical_evidence, "sh": shell_lexical_evidence,
+                       "shell": shell_lexical_evidence, "yaml": yaml_lexical_evidence}.get(language)
+            cached = adapter(snapshot) if adapter else []
+            _LEXICAL_EVIDENCE_MEMO[key] = cached
+            if len(_LEXICAL_EVIDENCE_MEMO) > 4:
+                _LEXICAL_EVIDENCE_MEMO.popitem(last=False)
+        else:
+            _LEXICAL_EVIDENCE_MEMO.move_to_end(key)
+    return copy.deepcopy(cached)
 
 
 def _beacon_marker(text: str) -> tuple[str, int] | None:
@@ -797,7 +826,7 @@ def _pair_beacon_records(records: list[dict], snapshot: SourceSnapshot, section:
 #   id=beacon-source@scan_beacon_structure,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Single in-memory structural authority: bounded original-byte records with lexical evidence and exact SFC section limits; excludes literals, localizes uncertainty and pairs definite exact-id closes without a file-wide gate.,
+#   comment=Single in-memory structural authority builds one lexical range index per call while retaining original overlap priority; bounded original-byte records and exact SFC limits exclude literals and localize uncertainty; definite exact-id closes pair without a file-wide gate.,
 # ]
 def scan_beacon_structure(
     snapshot: SourceSnapshot, language: str, *, evidence: list | None = None,
@@ -810,6 +839,8 @@ def scan_beacon_structure(
     or uncertain. Adapters supply language lexical evidence, not block grammar.
     Section coordinates are absolute physical lines and optional original-byte
     limits in the supplied snapshot (never normalized tree-sitter indexes).
+    A start-sorted index bounds each marker's evidence window; original evidence
+    ordinals retain first-match semantics even for overlapping unsorted ranges.
     """
     end = len(snapshot.physical_lines) if section_end is None else min(section_end, len(snapshot.physical_lines))
     start = max(1, section_start)
@@ -819,20 +850,31 @@ def scan_beacon_structure(
     if section_byte_end is not None:
         section["end_byte"] = section_byte_end
     rows = _beacon_comment_rows(snapshot, language, start, end, evidence or (), section_byte_start, section_byte_end)
+    indexed_evidence = sorted(enumerate(evidence or ()), key=lambda item: item[1]["start"])
+    evidence_starts = [region["start"] for _order, region in indexed_evidence]
+    longest = max((region["end"] - region["start"] for _order, region in indexed_evidence), default=0)
+
+    def evidence_window(left, right):
+        first = bisect.bisect_left(evidence_starts, left - longest)
+        stop = bisect.bisect_left(evidence_starts, right)
+        return indexed_evidence[first:stop]
+
     records = []
     index = 0
     while index < len(rows):
         row = rows[index]
         if row["form"] and _beacon_marker(row["text"]):
             offset = snapshot.byte_offset(row["line"], row["column"])
-            certainty = next((r.get("certainty") for r in evidence or () if r["start"] <= offset < r["end"]), "comment")
+            certainty = min(((order, region.get("certainty")) for order, region in evidence_window(offset, offset + 1)
+                             if region["start"] <= offset < region["end"]), default=(len(indexed_evidence), "comment"))[1]
             if certainty == "literal":
                 index += 1
                 continue
             record, index = _beacon_record(snapshot, rows, index, section)
             # Any uncertainty in owned metadata affects this block only. It
             # cannot authorize a close or a whole-block replacement.
-            if any(r.get("certainty") == "uncertain" and r["start"] < record["read_end"] and offset < r["end"] for r in evidence or ()):
+            if any(region.get("certainty") == "uncertain" and region["start"] < record["read_end"] and offset < region["end"]
+                   for _order, region in evidence_window(offset, record["read_end"])):
                 certainty = "uncertain"
             record["literal_certainty"] = certainty
             if certainty == "uncertain":

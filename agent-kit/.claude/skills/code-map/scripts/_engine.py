@@ -2,6 +2,7 @@
 
 import ast
 import bisect
+import collections
 import copy
 import hashlib
 import io
@@ -13,6 +14,7 @@ import re
 import shutil
 import string
 import tempfile
+import threading
 import tokenize
 import unicodedata
 from dataclasses import dataclass, field
@@ -692,12 +694,28 @@ def js_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
     return _lexical_original_ranges(snapshot, spans)
 
 
+_LEXICAL_EVIDENCE_MEMO = collections.OrderedDict()
+
+
+_LEXICAL_EVIDENCE_LOCK = threading.RLock()
+
+
 def source_lexical_evidence(snapshot: SourceSnapshot, language: str) -> list[dict]:
-    adapter = {"python": python_lexical_evidence, "js": js_lexical_evidence,
-               "js_ts": js_lexical_evidence, "vue": js_lexical_evidence,
-               "sql": sql_lexical_evidence, "sh": shell_lexical_evidence,
-               "shell": shell_lexical_evidence, "yaml": yaml_lexical_evidence}.get(language)
-    return adapter(snapshot) if adapter else []
+    key = (snapshot.sha256, snapshot.canonical_path, language)
+    with _LEXICAL_EVIDENCE_LOCK:
+        cached = _LEXICAL_EVIDENCE_MEMO.get(key)
+        if cached is None:
+            adapter = {"python": python_lexical_evidence, "js": js_lexical_evidence,
+                       "js_ts": js_lexical_evidence, "vue": js_lexical_evidence,
+                       "sql": sql_lexical_evidence, "sh": shell_lexical_evidence,
+                       "shell": shell_lexical_evidence, "yaml": yaml_lexical_evidence}.get(language)
+            cached = adapter(snapshot) if adapter else []
+            _LEXICAL_EVIDENCE_MEMO[key] = cached
+            if len(_LEXICAL_EVIDENCE_MEMO) > 4:
+                _LEXICAL_EVIDENCE_MEMO.popitem(last=False)
+        else:
+            _LEXICAL_EVIDENCE_MEMO.move_to_end(key)
+    return copy.deepcopy(cached)
 
 
 def _beacon_marker(text: str) -> tuple[str, int] | None:
@@ -1066,18 +1084,29 @@ def scan_beacon_structure(
     if section_byte_end is not None:
         section["end_byte"] = section_byte_end
     rows = _beacon_comment_rows(snapshot, language, start, end, evidence or (), section_byte_start, section_byte_end)
+    indexed_evidence = sorted(enumerate(evidence or ()), key=lambda item: item[1]["start"])
+    evidence_starts = [region["start"] for _order, region in indexed_evidence]
+    longest = max((region["end"] - region["start"] for _order, region in indexed_evidence), default=0)
+
+    def evidence_window(left, right):
+        first = bisect.bisect_left(evidence_starts, left - longest)
+        stop = bisect.bisect_left(evidence_starts, right)
+        return indexed_evidence[first:stop]
+
     records = []
     index = 0
     while index < len(rows):
         row = rows[index]
         if row["form"] and _beacon_marker(row["text"]):
             offset = snapshot.byte_offset(row["line"], row["column"])
-            certainty = next((r.get("certainty") for r in evidence or () if r["start"] <= offset < r["end"]), "comment")
+            certainty = min(((order, region.get("certainty")) for order, region in evidence_window(offset, offset + 1)
+                             if region["start"] <= offset < region["end"]), default=(len(indexed_evidence), "comment"))[1]
             if certainty == "literal":
                 index += 1
                 continue
             record, index = _beacon_record(snapshot, rows, index, section)
-            if any(r.get("certainty") == "uncertain" and r["start"] < record["read_end"] and offset < r["end"] for r in evidence or ()):
+            if any(region.get("certainty") == "uncertain" and region["start"] < record["read_end"] and offset < region["end"]
+                   for _order, region in evidence_window(offset, record["read_end"])):
                 certainty = "uncertain"
             record["literal_certainty"] = certainty
             if certainty == "uncertain":
@@ -5359,12 +5388,16 @@ def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=
                     for a, b in (r.get("write_ranges") or []))
     comments.sort(key=lambda r: (r["start"], r["end"]))
     result = []
+    first = 0
     for index, line in enumerate(snapshot.physical_lines):
         left = snapshot.byte_offsets[index]
         right = snapshot.byte_offset(index + 1, len(line))
         cursor = left
         clean = True
-        for region in comments:
+        while first < len(comments) and comments[first]["end"] <= left:
+            first += 1
+        for region_index in range(first, len(comments)):
+            region = comments[region_index]
             if region["end"] <= cursor:
                 continue
             if region["start"] >= right:
@@ -5373,6 +5406,8 @@ def _attachment_comment_lines(snapshot: SourceSnapshot, language: str, sections=
                 clean = False
                 break
             cursor = min(right, max(cursor, region["end"]))
+            if cursor == right:
+                break
         result.append(clean and not snapshot.raw_bytes[cursor:right].strip())
     return result
 
