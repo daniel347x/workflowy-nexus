@@ -397,6 +397,9 @@ def test_frozen_corpus_own_block_tops_and_unchanged_endpoints(tmp_path, monkeypa
         monkeypatch.setattr(bocs, "source_lexical_evidence", memo_parser(bocs.source_lexical_evidence, lambda a, k: a[0]))
         monkeypatch.setattr(bocs, "_beacon_comment_rows", memo_parser(
             bocs._beacon_comment_rows, lambda a, k: (a[0], a[1], a[2], id(a[3]), tuple(a[4:]))))
+        if hasattr(bocs, "_snippet_analysis_rows"):
+            monkeypatch.setattr(bocs, "_snippet_analysis_rows", memo_parser(
+                bocs._snippet_analysis_rows, lambda a, k: (a[0], id(a[1]), json.dumps(a[2], sort_keys=True))))
     snapshots = []
     original_read = getattr(bocs, "read_source_snapshot", bocs.nexus_map_codebase.read_source_snapshot)
 

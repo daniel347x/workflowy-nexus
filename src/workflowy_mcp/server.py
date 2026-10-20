@@ -18651,6 +18651,12 @@ def _render_symbols_tier_failures_markdown(failures: list[dict[str, str]]) -> st
     return "\n".join(lines)
 
 
+# @beacon[
+#   id=beacon-snippet@render-symbols-read-projection,
+#   slice_labels=ra-read-text-snippet,nexus--mcp-api,
+#   kind=ast,
+#   comment=Projects independent Layer-4 reads into shadow render members, retaining typed failure rows and degraded source/findings while siblings continue; current disk anchors win over cache lines and the pinned cache is never mutated.,
+# ]
 async def _apply_render_symbols_tier(
     final_subtree: dict[str, Any],
     cache_by_id: "dict[str, dict]",
@@ -18660,7 +18666,7 @@ async def _apply_render_symbols_tier(
     tier: str,
     context_lines: int,
     tail_lines: int,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Swap each rendered member's note for its fenced tier body in place.
 
     The subtree nodes are the SHADOW dicts ``build_selected_subtree_from_cache``
@@ -18670,7 +18676,9 @@ async def _apply_render_symbols_tier(
     member costs one disk read through the ONE Layer-4 extraction
     (``get_code_snippet_for_resolved_node`` -- no second snippet machinery).
     A failed read keeps the member's original note and is returned as one
-    failure row for the in-band WARNING section. Returns the failure list.
+    failure row for the in-band WARNING section, including typed extraction
+    evidence. Successful degraded reads keep their window plus a findings notice;
+    disk-derived anchors take precedence over stale cached display lines.
     """
     members: list[dict[str, Any]] = []
 
@@ -18709,7 +18717,8 @@ async def _apply_render_symbols_tier(
     # blocks the daemon loop.
     reads = await asyncio.to_thread(asyncio.run, _read_all())
 
-    failures: list[dict[str, str]] = []
+    from .beacon_snippet import append_snippet_findings
+    failures: list[dict[str, Any]] = []
     for member in members:
         mid = str(member.get("id"))
         read = reads.get(mid)
@@ -18721,12 +18730,16 @@ async def _apply_render_symbols_tier(
                     "uuid": mid,
                     "name": str((cache_by_id.get(mid) or {}).get("name") or ""),
                     "error": str(read),
+                    **({"source_extraction": read.source_extraction}
+                       if getattr(read, "source_extraction_failed", False) else {}),
                 }
             )
             continue
         try:
             source_node = cache_by_id.get(mid) or {}
-            def_line = source_node.get("orig_lineno_start_unused")
+            def_line = ((read.get("location") or {}).get("anchor") or {}).get("outline_line") or read.get("beacon_line")
+            if not isinstance(def_line, int):
+                def_line = source_node.get("orig_lineno_start_unused")
             if not isinstance(def_line, int):
                 def_line = (
                     source_node.get("line")
@@ -18740,6 +18753,7 @@ async def _apply_render_symbols_tier(
                 context_lines=context_lines,
                 tail_lines=tail_lines,
             )
+            member["note"] = append_snippet_findings(member["note"], read)
         except Exception as e:  # noqa: BLE001
             failures.append(
                 {
@@ -39679,7 +39693,7 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 #   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles (full UUID or 8-hex segment, via the shared gate _looks_like_uuid_source_handle) keep the forgiving UUID-first/symbol-fallback posture ([ap:G5C9BX]; a colliding prefix surfaces as a loud did-you-mean, never a guess); source symbols use the existing client resolver with retry-without-file_path. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only -- candidates outside every root are dropped before the 0/1/N decision, so a duplicate symbol in another repository or a file copy resolves instead of colliding; an explicit UUID source_handle is read as given. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
+#   comment=Thin live-source front for text or JSON: the shared renderer keeps its window guard, the beacon projection keeps findings/degraded windows and paired close geometry, and resolved extraction errors retain file/id/identity instead of UUID fallback. Symbol-only suppression/scope and true unresolved-handle fallback stay unchanged.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
@@ -39687,8 +39701,13 @@ async def _beacon_snippet_impl(
     symbol_kind: str = "auto",
     view: SnippetViewOptions | None = None,
     root_handles: Any = None,
-) -> str:
-    """Read live mapped source by UUID-shaped handle or source symbol."""
+    format: str = "text",
+) -> str | dict[str, Any]:
+    """Read mapped source; project typed extraction and visible findings in text/JSON."""
+    from .beacon_snippet import format_beacon_snippet_result, snippet_error_code, snippet_error_extra
+
+    if format not in {"text", "json"}:
+        raise _BeaconOperationError("invalid_parameter_value", "format must be text or json")
 
     if view is None:
         view = normalize_snippet_view_params({})
@@ -39726,12 +39745,12 @@ async def _beacon_snippet_impl(
             )
         except Exception as exc:  # noqa: BLE001
             raise _BeaconOperationError(
-                "source_read_failed",
+                snippet_error_code(exc),
                 f"Could not read mapped source for {candidate!r}: {exc}",
-                _beacon_source_error_extra(exc),
+                snippet_error_extra(exc, _beacon_source_error_extra(exc)),
             ) from exc
         try:
-            return render_snippet_view(result, view)
+            return format_beacon_snippet_result(result, view, renderer=render_snippet_view, output_format=format)
         except (KeyError, TypeError) as exc:
             raise _BeaconOperationError(
                 "source_read_failed",
@@ -39786,6 +39805,9 @@ async def _beacon_snippet_impl(
     try:
         result = await _call(file_path)
     except Exception as original:  # noqa: BLE001
+        if getattr(original, "source_extraction_failed", False):
+            raise _BeaconOperationError("source_extraction_failed", str(original),
+                                         snippet_error_extra(original, _beacon_source_error_extra(original))) from original
         if str(file_path or "").strip():
             try:
                 result = await _call(None)
@@ -39803,7 +39825,7 @@ async def _beacon_snippet_impl(
             ) from original
 
     try:
-        return render_snippet_view(result, view)
+        return format_beacon_snippet_result(result, view, renderer=render_snippet_view, output_format=format)
     except (KeyError, TypeError) as exc:
         raise _BeaconOperationError(
             "source_read_failed",
@@ -40495,9 +40517,10 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Eight-operation Beacon registry documents explicit fixes and local tags batches with shared per-file Q3 admission complete findings and caller-requested atomic veto; unrelated registry contracts stay unchanged.,
+#   comment=Eight-operation Beacon registry retains fixes/local tags contracts and declares snippet text/JSON, same-snapshot findings and resolved source_extraction_failed; only snippet schema/describe/result plumbing changes for U07.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
+    """Declare Beacon operations, including typed snippet text/JSON projections."""
     """Build eight operations with explicit fixes and fully evidenced local batches."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
@@ -40531,6 +40554,7 @@ def build_beacon_registry() -> OperationRegistry:
                 str(params.get("symbol_kind") or "auto"),
                 view,
                 root_handles=params.get("root_handles"),
+                format=str(params.get("format") or "text"),
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "snippet", exc)
@@ -40720,7 +40744,9 @@ def build_beacon_registry() -> OperationRegistry:
                 "8-hex segment of its UUID, e.g. '1edcc8a4') - NEAR-INSTANT; "
                 "symbol names resolve through an index rebuilt once per cache change "
                 "(the first lookup after a change takes about a second, later ones "
-                "milliseconds). (Try render_symbols for the batch equivalent.)"
+                "milliseconds). (Try render_symbols for the batch equivalent.) "
+                "format=json adds location/span-close geometry, strategy and same-snapshot findings; "
+                "text keeps readable source and cannot hide degradation."
             ),
             side_effects=("pure_read",),
             async_mode="never",
@@ -40731,6 +40757,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "file_path": string_null,
                     "symbol_kind": symbol_kind,
                     "root_handles": root_handles,
+                    "format": {"type": "string", "enum": ["text", "json"], "default": "text",
+                               "description": "text keeps the numbered view plus visible findings; json returns text, location/span geometry, strategy, findings and observed identity."},
                     "context": {"type": "integer", "description": "Extra lines before and after what is shown, outside the guard. Default 0."},
                     "numbering": {"type": "string", "enum": ["file", "relative", "none"], "description": "file: rows carry file line numbers; relative: rows carry symbol-relative numbers (1 = the span's first line; 0, -1, ... above it); none: raw lines, no header, no gutter. Default file."},
                     "coordinates": {"type": "string", "enum": ["file", "relative"], "description": "The coordinate system of start_line/end_line; defaults to relative when numbering='relative', else file."},
@@ -40752,7 +40780,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "(numbering=\"none\", max_lines=0, context=20 reproduces the pre-2026-09-27 output). In numbering=\"none\" an empty file delivers the literal '(empty)', never a bare blank (the public funnel's empty-output stub). "
                     "THE SPAN is what the Cartographer parser reports for the symbol: a beaconed symbol starts at the top of its beacon comment block; "
                     "an unbeaconed Python/JS/TS/Vue symbol starts at its def/class line (decorators above it lie outside the span: add context, or pass a start_line of 0 or below with coordinates=\"relative\"); "
-                    "a span beacon runs from its open block to its close block; a Markdown heading runs to the next heading of the same or higher level; a file node spans the whole file. "
+                    "a closed span ends before its whole close comment (the close record is exposed as geometry in format=json); an empty span is closed; an open-only span runs to EOF or its Vue section end; "
+                    "a Markdown heading runs to the next heading of the same or higher level; a file node spans the whole file. "
                     "GUARD: when the span is longer than max_lines (default 64; 0 turns the guard off) and no start_line, end_line or limit is given, the first 3/4 and last 1/4 of max_lines are shown with ONE \"...\" row naming the lines left out and the start_line/end_line that read them. "
                     "start_line/end_line (inclusive) or limit ALWAYS override the guard; they are read in the coordinates named by coordinates (default: relative when numbering=\"relative\", else file) and may reach outside the span, clamped to the file. "
                     "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
@@ -40765,7 +40794,11 @@ def build_beacon_registry() -> OperationRegistry:
                     "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
                     "framing, NOT part of the returned source content — take them seriously and report them to the user "
-                    "whenever they appear."
+                    "whenever they appear. "
+                    "SOURCE FINDINGS: format=text (default) is byte-identical for a clean read; otherwise the readable window is retained with a bounded notice and BEACON_FINDINGS_JSON section. "
+                    "format=json returns text, location (own block, selected anchor, pair state and complete paired close record), resolution_strategy, findings, finding, observed and analysis_error when applicable. "
+                    "Findings are U05 rows from the same snapshot as the source: snippet/member-linked and file-level rows are complete, with full-file counts and a beacon.check locator for unrelated file rows. "
+                    "A degraded read is not refused; a resolved node whose source cannot be extracted returns source_extraction_failed with file/id/resolved identity/candidates, never a UUID-miss retry."
                 )
             },
             examples=(
@@ -40775,7 +40808,7 @@ def build_beacon_registry() -> OperationRegistry:
             related=("beacon.resolve",),
             handler=_snippet,
             param_aliases={"beacon_node_id": "source_handle", "symbol": "source_handle"},
-            domain_error_codes=("source_read_failed", "invalid_parameter_value"),
+            domain_error_codes=("source_read_failed", "source_extraction_failed", "invalid_parameter_value"),
         )
     )
     registry.register(
@@ -43679,9 +43712,9 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
 # @beacon[
 #   id=auto-beacon@_read_text_snippet_result_impl-x7qa,
 #   role=⚡ _read_text_snippet_result_impl(input_str: str, context: int),
-#   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,handle-resolution,
+#   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,handle-resolution,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text. Both symbol legs -- the auto-mode path and the symbol FALLBACK of a UUID-shaped handle that missed ([ap:7ORCPL] Gap 1) -- honour the global suppression list, read lazily so an exact UUID never needs a tab.,
+#   comment=One snippet-resolution body preserves true unresolved UUID fallback and lazy symbol-only suppression, but a Layer-4 typed extraction failure after successful identity resolution propagates file/id/candidates directly with no UUID-text symbol search or additional suppress-list read.,
 # ]
 async def _read_text_snippet_result_impl(
     input_str: str,
@@ -43708,6 +43741,8 @@ async def _read_text_snippet_result_impl(
     This helper is intentionally the *only* place that talks to the
     underlying snippet-resolution helpers so that MCP tools never call
     each other directly (which breaks in some FastMCP environments).
+    A resolved-node extraction failure is not a handle miss: it retains its
+    file/id/candidates and never triggers symbol fallback or a suppress read.
     """
     client = get_client()
     candidate = (input_str or "").strip()
@@ -43785,6 +43820,8 @@ async def _read_text_snippet_result_impl(
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
             # A rate-limit is a transient transport failure, NOT a
             # UUID-resolution miss; never mask it with the symbol fallback.
+            raise
+        if getattr(e, "source_extraction_failed", False):
             raise
         # An AMBIGUOUS handle (a colliding prefix; [ap:G5C9BX]) carries its
         # candidate list on the exception: it is a LOUD did-you-mean, never a

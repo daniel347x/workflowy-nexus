@@ -414,3 +414,28 @@ def test_call_forwards_tier_params_to_the_impl(monkeypatch):
     assert calls[-1]["tier"] == "context"
     assert calls[-1]["context_lines"] == 2
     assert calls[-1]["tail_lines"] == 3
+
+
+def test_typed_extraction_failure_keeps_siblings_and_current_disk_anchor():
+    from workflowy_mcp.beacon_snippet import mark_snippet_error
+
+    class Client:
+        async def get_code_snippet_for_resolved_node(self, handle, node, nodes, context):
+            if handle == "bad":
+                raise mark_snippet_error(RuntimeError("vanished source"), file_path="bad.py",
+                                         beacon_id="gone@0", resolved_node_id=handle)
+            return {**_snippet_result(), "beacon_line": _DEF_LINE,
+                    "location": {"anchor": {"outline_line": _DEF_LINE}}}
+
+    shadow = {"id": "root", "children": [
+        {"id": "bad", "note": "keep original", "children": []},
+        {"id": "good", "note": "old", "children": []}]}
+    cache = {"bad": {"id": "bad", "name": "bad"},
+             "good": {"id": "good", "name": "good", "orig_lineno_start_unused": 999}}
+    failures = asyncio.run(srv._apply_render_symbols_tier(
+        shadow, cache, Client(), {"bad", "good"}, tier="context", context_lines=2, tail_lines=0))
+    assert len(failures) == 1 and failures[0]["uuid"] == "bad"
+    assert failures[0]["source_extraction"]["file_path"] == "bad.py"
+    assert shadow["children"][0]["note"] == "keep original"
+    assert "return x + 1" in shadow["children"][1]["note"]
+    assert "999" not in shadow["children"][1]["note"]

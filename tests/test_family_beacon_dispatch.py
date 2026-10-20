@@ -125,11 +125,11 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
 def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
     calls = []
 
-    async def snippet(handle, file_path=None, symbol_kind="auto", view=None, root_handles=None):
+    async def snippet(handle, file_path=None, symbol_kind="auto", view=None, root_handles=None, format="text"):
         # U01: the registry normalizes params into a SnippetViewOptions and
         # passes it as the fourth argument; context rides inside the view.
         # [ap:WB323O]: root_handles rides as a keyword.
-        calls.append(("snippet", handle, file_path, symbol_kind, view, root_handles))
+        calls.append(("snippet", handle, file_path, symbol_kind, view, root_handles, format))
         return "RAW SOURCE"
 
     async def resolve(handle, file_path=None, symbol_kind="auto", root_handles=None):
@@ -234,6 +234,7 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
     assert isinstance(calls[0][4], SnippetViewOptions)
     assert calls[0][4].context == 31
     assert calls[0][5] is None
+    assert calls[0][6] == "text"
     assert calls[1:] == [
         ("resolve", "fn", None, "name", None),
         (
@@ -967,3 +968,25 @@ def test_beacon_snippet_resolve_declare_root_handles_scope():
             validate_params(spec, {"source_handle": "fn", "root_handles": value})
     # The family summary names the new disambiguator role.
     assert "scope symbol resolution" in registry.family_summary
+
+
+def test_snippet_json_format_routes_and_declares_extraction_failure(monkeypatch):
+    calls = []
+
+    async def snippet(handle, file_path=None, symbol_kind="auto", view=None, root_handles=None, format="text"):
+        calls.append(format)
+        return {"text": "code", "location": {"span": {"pair_state": "closed"}}, "findings": []} if format == "json" else "code"
+
+    monkeypatch.setattr(server, "_beacon_snippet_impl", snippet)
+    registry = server.build_beacon_registry()
+    spec = registry.resolve("snippet")
+    assert list(spec.params_schema["properties"]["format"]["enum"]) == ["text", "json"]
+    assert "source_extraction_failed" in spec.domain_error_codes
+    result = asyncio.run(dispatch_operation(registry, "snippet", {"source_handle": "fn", "format": "json"}))
+    assert result["location"]["span"]["pair_state"] == "closed"
+    assert calls == ["json"]
+    result = asyncio.run(dispatch_operation(registry, "snippet", {"source_handle": "fn", "format": "xml"}))
+    assert result["error"]["code"] == "invalid_enum_value"
+    assert calls == ["json"]
+    assert asyncio.run(dispatch_operation(registry, "snippet", {"source_handle": "fn"})) == "code"
+    assert calls == ["json", "text"]

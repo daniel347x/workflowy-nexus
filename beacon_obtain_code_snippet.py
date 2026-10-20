@@ -33,6 +33,8 @@ For now, this file implements the safer subset:
 from __future__ import annotations
 
 import argparse
+import json
+import hashlib
 from bisect import bisect_right
 from dataclasses import dataclass, field
 import os
@@ -58,6 +60,10 @@ from beacon_source import (  # noqa: E402
     source_snapshot_from_bytes,
     source_lexical_evidence,
 )
+from beacon_findings import (  # noqa: E402
+    analyze_beacon_snapshot, beacon_snapshot_analysis_inputs, finalize_beacon_findings,
+    canonical_beacon_file,
+)
 
 try:
     # Local Cartographer implementation (no Workflowy calls)
@@ -75,6 +81,118 @@ except Exception as e:  # noqa: BLE001
 # files. Preserve multi-language beacon, AST, and MD_PATH snippet extraction
 # as a Core v1 capability.
 # @beacon[
+#   id=beacon-snippet@BeaconSnippetError,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Typed source extraction failure with file/id, complete candidates and same-snapshot evidence, distinct from handle resolution; its outcome is not a new beacon.check code and its findings remain U05 rows.,
+# ]
+class BeaconSnippetError(RuntimeError):
+    """Typed extraction failure, distinct from failure to resolve a node handle.
+
+    ``outcome`` classifies extraction, not a new beacon.check finding family.
+    Findings, when present, are exclusively the shared U05 rows.
+    """
+    source_extraction_failed = True
+
+    def __init__(self, message: str, *, file_path: str, beacon_id: str | None,
+                 outcome: str, candidates=None, evidence=None):
+        super().__init__(f"{message} [file={file_path!r}, id={beacon_id!r}]")
+        self.candidates = list(candidates or [])
+        self.source_extraction = {"file_path": file_path, "beacon_id": beacon_id,
+                                  "outcome": outcome, "candidates": self.candidates,
+                                  **(evidence or {})}
+
+
+def _read_snippet_snapshot(path: str, beacon_id: str | None = None) -> SourceSnapshot:
+    try:
+        return read_source_snapshot(path)
+    except (OSError, UnicodeDecodeError) as error:
+        identity = {"state": "missing" if isinstance(error, FileNotFoundError) else "unreadable",
+                    "exception_type": type(error).__name__}
+        if isinstance(error, UnicodeDecodeError):
+            identity.update(undecodable_bytes_sha256=hashlib.sha256(error.object).hexdigest(),
+                            start=error.start, end=error.end, reason=error.reason)
+        raise BeaconSnippetError(str(error), file_path=str(path), beacon_id=beacon_id,
+                                 outcome="file_missing" if isinstance(error, FileNotFoundError) else "file_unreadable",
+                                 evidence={"exception_type": type(error).__name__, "observed": {
+                                     "canonical_file": canonical_beacon_file(os.path.realpath(path)),
+                                     "file_sha256": None, "unreadable_identity": identity}}) from error
+
+
+def _qualname_error(snapshot, qualifier, language, outline, message, outcome):
+    errors = _snippet_outline_errors(outline)
+    return BeaconSnippetError(message, file_path=snapshot.canonical_path, beacon_id=qualifier,
+                               outcome="outline_parse_failed" if errors else outcome,
+                               candidates=[{"line": node.get("orig_lineno_start_unused"),
+                                            "anchor_symbol": qualifier} for node in _iter_outline_nodes(outline)
+                                           if node.get("ast_qualname") == qualifier],
+                               evidence=_snippet_finding_evidence(snapshot, language, outline,
+                                                                    errors=errors, beacon_id=qualifier))
+
+
+def snippet_target_from_note(note: str, *, twin_witness=None, occurrence=None) -> dict:
+    """Project source identity only; the client supplies its pinned-cache witness."""
+    prefix = []
+    for line in str(note or "").splitlines():
+        if line.strip().startswith(("BEACON (", "SPAN TEXT:", "CONTEXT COMMENTS", "DOCSTRING")):
+            break
+        prefix.append(line)
+    identity_note = "\n".join(prefix)
+    return {"ast_qualname": nexus_map_codebase._extract_ast_qualname_from_note(identity_note),
+            "md_path": nexus_map_codebase._extract_md_path_from_note(identity_note),
+            "occurrence": occurrence, "twin_witness": twin_witness}
+
+
+# @beacon[
+#   id=beacon-snippet@_snippet_analysis_rows,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Runs the one portable U05 analysis over the supplied read snapshot and caller-owned outline, without reopening source or inventing finding codes; the snippet evidence projector owns locality and analysis-error containment.,
+# ]
+def _snippet_analysis_rows(snapshot, language, outline, errors=()):
+    """The single portable analysis of this read's already-observed bytes."""
+    inputs = beacon_snapshot_analysis_inputs(
+        snapshot, language, nexus_map_codebase, outline=outline,
+        parse_note=lambda note: [("beacon", row) for row in parse_beacon_note_metadata(note)],
+        mapper_errors=errors)
+    if "section_error" in inputs:
+        raise RuntimeError(inputs["section_error"])
+    return finalize_beacon_findings(analyze_beacon_snapshot(snapshot, **inputs, producer="beacon.snippet"))
+
+
+# @beacon[
+#   id=beacon-snippet@_snippet_finding_evidence,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Projects member-linked and file findings from the read's one shared analysis, including orphan-close operands, exact observation identity and complete file counts/locator; analyzer failure remains data and never discards a readable window.,
+# ]
+def _snippet_finding_evidence(snapshot, language, outline, *, own=None, errors=(), beacon_id=None):
+    """Analyze once, without a second read; only shared finding codes/identity.
+
+    The snippet scope includes member-linked close candidates and global rows.
+    Complete file counts and the check locator make the scope explicit.
+    """
+    result = {"findings": [], "observed": {"canonical_file": canonical_beacon_file(snapshot.canonical_path),
+                                            "file_sha256": snapshot.sha256, "had_bom": snapshot.had_bom}}
+    try:
+        rows = _snippet_analysis_rows(snapshot, language, outline, errors)
+        owner = own["opener_range"][0] if own else None
+        related = [row for row in rows if row.get("line") == 0 or
+                   (beacon_id and row.get("beacon_id") == beacon_id) or
+                   (owner is not None and any(member.get("opener_start_byte") == owner
+                                             for member in row.get("members") or []))]
+        result["findings"] = related
+        result["finding_scope"] = {"kind": "snippet", "file_total": len(rows), "returned": len(related),
+                                   "complete_file": {"family": "beacon", "verb": "check", "params": {
+                                       "file_path": snapshot.canonical_path, "min_severity": "info"}}}
+        if related:
+            result["finding"] = next((row for row in related if row["code"] == "duplicate_id"), related[0])
+    except Exception as error:
+        result["analysis_error"] = {"exception": type(error).__name__, "message": str(error)}
+    return result
+
+
+# @beacon[
 #   id=bocsv1@file-core,
 #   role=🔱 core keeper: beacon-aware snippet extraction engine across mapped source files,
 #   slice_labels=nexus-portability,nexus-core-v1,carto-fwd-source,
@@ -90,7 +208,7 @@ except Exception as e:  # noqa: BLE001
 #   id=beacon-snippet@BeaconSnippetResult,
 #   slice_labels=ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
-#   comment=One snippet observation and selected projection: source snapshot, own block, anchor, core lines, paired close geometry, strategy and findings; legacy tuples and serializable locations delegate to this model.,
+#   comment=One snippet observation with own block, current anchor, core lines and paired close geometry; shared findings/observation and typed degradation project through legacy tuples and JSON locations without losing useful source.,
 # ]
 @dataclass
 class BeaconSnippetResult:
@@ -114,16 +232,21 @@ class BeaconSnippetResult:
     evidence: dict = field(default_factory=dict)
 
     def metadata(self) -> dict:
-        """Serializable compatibility metadata; original bytes stay internal."""
+        """Project strategy/findings and observation; original bytes stay internal."""
         return {"resolution_strategy": self.resolution_strategy,
                 "confidence": 0.0 if self.resolution_strategy == "degraded" else 1.0,
                 "ambiguity": "none", "candidates": None,
-                "location": self.location(), "findings": self.findings, **self.evidence}
+                "location": self.location(), "findings": self.findings,
+                "observed": {"canonical_file": canonical_beacon_file(self.snapshot.canonical_path),
+                             "file_sha256": self.snapshot.sha256, "had_bom": self.snapshot.had_bom}, **self.evidence}
 
     def location(self) -> dict:
-        """Expose U01's own/close extents and pair state without another scan."""
+        """Expose current effective kind and U01 own/close geometry without rescanning."""
         record = self.own_block
+        kind = ("ast" if self.selected_anchor is not None else
+                (record["fields"].get("kind") or "span").strip().lower()) if record else None
         return {"file_path": self.snapshot.canonical_path,
+                "kind": kind,
                 "beacon_id": record["fields"].get("id") if record else None,
                 "beacon_line": self.beacon_line,
                 "core_start_line": self.core_start_line, "core_end_line": self.core_end_line,
@@ -132,7 +255,7 @@ class BeaconSnippetResult:
                 "span": {"pair_state": record["pair_state"], "closed": record["closed"],
                          "inner_lines": record["inner_lines"], "inner_range": record["inner_range"],
                          "section": record["section"], "close": _snippet_record_location(self.paired_close)}
-                if record and (record["fields"].get("kind") or "span") == "span" else None}
+                if record and kind == "span" else None}
 
     def window_tuple(self) -> Tuple[int, int, List[str], int, int, int]:
         """The historical six-field private window shape, with normal padding."""
@@ -148,10 +271,11 @@ class BeaconSnippetResult:
 def _snippet_record_location(record: dict | None) -> dict | None:
     if record is None:
         return None
-    return {key: record.get(key) for key in (
+    return {"id": record["fields"].get("id"), **{key: record.get(key) for key in (
+        "marker", "read_end", "diagnostics",
         "line", "end_line", "read_end_line", "line_extent", "opener_range", "bracket_range",
         "wrapper_range", "wrapper_open_range", "wrapper_close_range", "complete",
-        "terminated_by", "pair_state", "closed", "close_line", "opener_line", "section")}
+        "terminated_by", "pair_state", "closed", "close_line", "opener_line", "section")}}
 
 
 def _paired_span_for_id(lines: List[str], language: str, beacon_id: str) -> Optional[Tuple[int, int]]:
@@ -172,6 +296,24 @@ def _snippet_lines(snapshot: SourceSnapshot, language: str) -> List[str]:
     return list(snapshot.physical_lines)
 
 
+def _snippet_outline_errors(outline, errors=()):
+    """Retain parser diagnostics; warning sentinels have no real source anchor.
+
+    A real heading/constant named 'Parse Error' is not a parser failure.
+    """
+    errors = list(errors)
+    for node in _iter_outline_nodes(outline):
+        name = str(node.get("name") or "")
+        if (node.get("orig_lineno_start_unused") or node.get("_md_heading_line")
+                or not name.startswith("⚠️")):
+            continue
+        if "Parse Error" in name or "parsing not available" in name:
+            message = str(node.get("note") or "")
+            if not any(error.get("exception") == message for error in errors):
+                errors.append({"record": "outline_error", "exception": message})
+    return errors
+
+
 def _snippet_outline(snapshot: SourceSnapshot, language: str) -> tuple[list, list]:
     builder = {"python": nexus_map_codebase.parse_file_outline,
                "js_ts": nexus_map_codebase.parse_js_ts_outline,
@@ -182,10 +324,7 @@ def _snippet_outline(snapshot: SourceSnapshot, language: str) -> tuple[list, lis
         return [], errors
     try:
         outline = builder(snapshot.canonical_path, snapshot=snapshot, diagnostics=errors)
-        for node in _iter_outline_nodes(outline):
-            if "Parse Error" in str(node.get("name") or ""):
-                errors.append({"record": "outline_error", "exception": str(node.get("note") or "")})
-        return outline, errors
+        return outline, _snippet_outline_errors(outline, errors)
     except Exception as error:
         return [], [{"record": "outline_error", "exception": f"{type(error).__name__}: {error}"}]
 
@@ -280,7 +419,7 @@ def _snippet_explicit_range(snapshot: SourceSnapshot, language: str, record: dic
 #   id=beacon-snippet@get_beacon_snippet_result,
 #   slice_labels=ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
-#   comment=Builds one typed read from a single immutable source snapshot, shared structural records and physical attachment; includes own metadata and full AST or paired/open-only span, keeps the close as geometry outside closed text and preserves bounded degraded reads.,
+#   comment=Builds one typed read with exact U03 target/witness selection and same-snapshot U05 findings; keeps own metadata, AST/span windows and paired close geometry through degradation, returns complete ambiguity data and contains analyzer failure without a gate.,
 # ]
 def get_beacon_snippet_result(file_path: str, beacon_id: str, context: int = 0, *,
                               snapshot: SourceSnapshot | None = None, target: dict | None = None) -> BeaconSnippetResult:
@@ -288,24 +427,57 @@ def get_beacon_snippet_result(file_path: str, beacon_id: str, context: int = 0, 
 
     A supplied snapshot belongs to the caller and is never reopened. A span's
     open-only state is normal; content degradation does not discard its window.
+    Ambiguity/failure carries file/id/candidates; analyzer exceptions remain data.
     """
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
-    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    snapshot = snapshot if snapshot is not None else _read_snippet_snapshot(file_path, beacon_id)
     language = {".py": "python", ".js": "js_ts", ".jsx": "js_ts", ".ts": "js_ts", ".tsx": "js_ts",
                 ".vue": "vue", ".md": "markdown", ".markdown": "markdown", ".sql": "sql",
                 ".sh": "shell", ".yaml": "yaml", ".yml": "yaml"}.get(Path(file_path).suffix.lower())
     if language is None:
         raise RuntimeError(f"Unsupported file extension for beacon snippets: {Path(file_path).suffix}")
     lines = _snippet_lines(snapshot, language)
+    requested_id = str(beacon_id or "").strip()
     outline, errors = _snippet_outline(snapshot, language)
-    structures = _snippet_structures(snapshot, language, outline)
+    try:
+        structures = _snippet_structures(snapshot, language, outline)
+    except Exception as error:
+        raise BeaconSnippetError(str(error), file_path=snapshot.canonical_path, beacon_id=beacon_id,
+                                 outcome="geometry_unavailable", evidence={"exception_type": type(error).__name__,
+                                 "observed": {"canonical_file": canonical_beacon_file(snapshot.canonical_path),
+                                              "file_sha256": snapshot.sha256}}) from error
     selection = nexus_map_codebase.select_beacon_block_for_node(
-        snapshot, structures, {**(target or {}), "note_beacon_id": beacon_id.strip(), "operation": "read"})
+        snapshot, structures, {**(target or {}), "note_beacon_id": requested_id, "operation": "read"})
+    anchor_degradation = None
+    if errors and selection.get("block") is None:
+        # An unavailable outline cannot prove an AST attachment. It also cannot
+        # veto an independently unique physical id's bounded metadata/span read.
+        # U03 still chooses the physical operand; duplicates still return choices.
+        physical = nexus_map_codebase.select_beacon_block_for_node(
+            snapshot, structures, {"note_beacon_id": requested_id, "operation": "read"})
+        if physical.get("block") is not None or str(physical.get("error_kind", "")).startswith("ambiguous"):
+            anchor_degradation = selection.get("error")
+            selection = physical
     block = selection.get("block")
-    if block is None:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not uniquely found in {language} file {file_path!r}: "
-                           f"{selection.get('error') or selection['status']}")
+    evidence = _snippet_finding_evidence(snapshot, language, outline,
+                                         own=block["record"] if block else None,
+                                         errors=errors, beacon_id=beacon_id)
+    if anchor_degradation:
+        evidence["anchor_degradation"] = anchor_degradation
+    if block is None or (requested_id and block["record"]["fields"].get("id") != requested_id):
+        candidates = selection.get("candidates") or []
+        if selection.get("error_kind") == "ambiguous_beacon_id":
+            candidates = [candidate for candidate in candidates if candidate.get("id") == requested_id]
+        candidates = [{**candidate,
+                       "anchor_symbol": (candidate.get("anchor") or {}).get("ast_qualname") or
+                                         (candidate.get("anchor") or {}).get("md_path"),
+                       "comment_head": str(candidate.get("comment") or "").split("\n", 1)[0]}
+                      for candidate in candidates]
+        raise BeaconSnippetError(selection.get("error") or f"Beacon id {beacon_id!r} not found",
+                                 file_path=snapshot.canonical_path, beacon_id=beacon_id,
+                                 outcome="ambiguous" if str(selection.get("error_kind", "")).startswith("ambiguous") else "not_found",
+                                 candidates=candidates, evidence=evidence)
     own = block["record"]
     # The selector's id-only leg need not select an anchor; the shared index
     # still carries this physical block's current independent attachment.
@@ -351,9 +523,14 @@ def get_beacon_snippet_result(file_path: str, beacon_id: str, context: int = 0, 
         strategy = "degraded"
     if not own["complete"] or own["literal_certainty"] == "uncertain" or own["pair_state"] == "ambiguous":
         strategy = "degraded"
+    findings = evidence.pop("findings", [])
+    if "analysis_error" in evidence or any(row["code"] in {
+            "orphan_close", "unterminated_block", "missing_wrapper", "lexical_uncertainty",
+            "mapper_parse_error", "pair_ambiguous"} for row in findings):
+        strategy = "degraded"
     return BeaconSnippetResult(snapshot, lines, own, anchor, top, max(metadata_end, end), own["line"],
                                context=context, resolution_strategy=strategy, paired_close=close,
-                               evidence={"outline_errors": errors} if errors else {})
+                               findings=findings, evidence={**evidence, **({"outline_errors": errors} if errors else {})})
 
 
 def _read_lines(path: str) -> List[str]:
@@ -1296,7 +1473,7 @@ def _sh_snippet_for_beacon(
 #   role=get_snippet_for_ast_qualname,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Resolves exactly one Python AST_QUALNAME from the same snapshot supplying its physical lines; zero or multiple matches remain errors, never a stale-line guess.,
+#   comment=Resolves one Python AST_QUALNAME from the same snapshot as its physical lines; zero, multiple or failed-outline outcomes are typed with file/id/evidence, never a stale-line guess.,
 # ]
 def get_snippet_for_ast_qualname(
     file_path: str,
@@ -1311,7 +1488,7 @@ def get_snippet_for_ast_qualname(
     - If exactly one AST node in the outline has `ast_qualname == ast_qualname`,
       return a snippet spanning its [start,end] lines with the usual context
       padding.
-    - If zero or multiple matches, raise RuntimeError to signal an error to
+    - If zero or multiple matches, raise a typed RuntimeError outcome to
       the caller (MCP tool should surface this, not silently guess).
     """
     if nexus_map_codebase is None:
@@ -1321,7 +1498,7 @@ def get_snippet_for_ast_qualname(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for AST snippet resolution")
 
-    snapshot = read_source_snapshot(file_path)
+    snapshot = _read_snippet_snapshot(file_path, ast_qualname)
     lines = list(snapshot.physical_lines)
     n = len(lines)
 
@@ -1351,14 +1528,12 @@ def get_snippet_for_ast_qualname(
             matches.append(node)
 
     if not matches:
-        raise RuntimeError(
-            f"AST_QUALNAME {ast_qualname!r} not found in Python file {file_path!r}"
-        )
+        raise _qualname_error(snapshot, ast_qualname, "python", outline_nodes,
+                              f"AST_QUALNAME {ast_qualname!r} not found in Python file {file_path!r}", "not_found")
     if len(matches) > 1:
-        raise RuntimeError(
+        raise _qualname_error(snapshot, ast_qualname, "python", outline_nodes,
             f"AST_QUALNAME {ast_qualname!r} is ambiguous in Python file {file_path!r} "
-            f"({len(matches)} matches); refresh Cartographer mapping."
-        )
+            f"({len(matches)} matches); refresh Cartographer mapping.", "ambiguous")
 
     node = matches[0]
     start = node.get("orig_lineno_start_unused")
@@ -1381,7 +1556,8 @@ def get_snippet_for_ast_qualname(
         "ambiguity": "none",
         "candidates": None,
     }
-    return start_line, end_line, lines, core_start, core_end, core_start, metadata
+    return BeaconSnippetResult(snapshot, lines, None, None, core_start, core_end, core_start,
+                               context=context, resolution_strategy=metadata["resolution_strategy"]).legacy_tuple()
 
 
 # @beacon[
@@ -1398,14 +1574,14 @@ def get_snippet_for_ast_qualname(
 #   role=get_snippet_for_ast_qualname_js_ts,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Keeps JS/TS AST_QUALNAME uniqueness rules while deriving outline and physical lines from one source snapshot, without reopening the file.,
+#   comment=Keeps JS/TS AST_QUALNAME uniqueness and one source observation while projecting typed not-found, ambiguity and outline-failure evidence beside compatible successful tuples.,
 # ]
 def get_snippet_for_ast_qualname_js_ts(
     file_path: str,
     ast_qualname: str,
     context: int,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
-    """Resolve a unique JS/TS qualname from one source observation; never guess."""
+    """Resolve one JS/TS qualname or a typed extraction failure; never guess."""
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
 
@@ -1413,7 +1589,7 @@ def get_snippet_for_ast_qualname_js_ts(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for AST snippet resolution (JS/TS)")
 
-    snapshot = read_source_snapshot(file_path)
+    snapshot = _read_snippet_snapshot(file_path, ast_qualname)
     lines = list(snapshot.physical_lines)
     n = len(lines)
 
@@ -1443,14 +1619,12 @@ def get_snippet_for_ast_qualname_js_ts(
             matches.append(node)
 
     if not matches:
-        raise RuntimeError(
-            f"AST_QUALNAME {ast_qualname!r} not found in JS/TS file {file_path!r}"
-        )
+        raise _qualname_error(snapshot, ast_qualname, "js_ts", outline_nodes,
+                              f"AST_QUALNAME {ast_qualname!r} not found in JS/TS file {file_path!r}", "not_found")
     if len(matches) > 1:
-        raise RuntimeError(
+        raise _qualname_error(snapshot, ast_qualname, "js_ts", outline_nodes,
             f"AST_QUALNAME {ast_qualname!r} is ambiguous in JS/TS file {file_path!r} "
-            f"({len(matches)} matches); refresh Cartographer mapping."
-        )
+            f"({len(matches)} matches); refresh Cartographer mapping.", "ambiguous")
 
     node = matches[0]
     start = node.get("orig_lineno_start_unused")
@@ -1473,7 +1647,8 @@ def get_snippet_for_ast_qualname_js_ts(
         "ambiguity": "none",
         "candidates": None,
     }
-    return start_line, end_line, lines, core_start, core_end, core_start, metadata
+    return BeaconSnippetResult(snapshot, lines, None, None, core_start, core_end, core_start,
+                               context=context, resolution_strategy=metadata["resolution_strategy"]).legacy_tuple()
 
 
 # @beacon[
@@ -1481,7 +1656,7 @@ def get_snippet_for_ast_qualname_js_ts(
 #   role=ƒ get_snippet_for_ast_qualname_vue(file_path: str, ast_qualname: str, context: int),
 #   slice_labels=carto-js-ts,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
-#   comment=Keeps exact unique Vue AST_QUALNAME resolution with rebased section lines from the same source snapshot; zero and multiple matches retain their errors.,
+#   comment=Keeps unique Vue AST_QUALNAME resolution and current rebased section lines, with typed not-found, ambiguity and outline-failure outcomes carrying the same source observation.,
 # ]
 def get_snippet_for_ast_qualname_vue(
     file_path: str,
@@ -1493,7 +1668,7 @@ def get_snippet_for_ast_qualname_vue(
     Strategy:
     - Use the same snapshot in parse_vue_outline(...) to obtain the rebased
       JS/TS AST nodes (which already have absolute file line numbers).
-    - Match ast_qualname exactly.
+    - Match ast_qualname exactly; failed extraction retains typed evidence.
     """
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
@@ -1502,7 +1677,7 @@ def get_snippet_for_ast_qualname_vue(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for Vue AST snippet resolution")
 
-    snapshot = read_source_snapshot(file_path)
+    snapshot = _read_snippet_snapshot(file_path, ast_qualname)
     lines = list(snapshot.physical_lines)
     n = len(lines)
 
@@ -1532,14 +1707,12 @@ def get_snippet_for_ast_qualname_vue(
             matches.append(node)
 
     if not matches:
-        raise RuntimeError(
-            f"AST_QUALNAME {ast_qualname!r} not found in Vue file {file_path!r}"
-        )
+        raise _qualname_error(snapshot, ast_qualname, "vue", outline_nodes,
+                              f"AST_QUALNAME {ast_qualname!r} not found in Vue file {file_path!r}", "not_found")
     if len(matches) > 1:
-        raise RuntimeError(
+        raise _qualname_error(snapshot, ast_qualname, "vue", outline_nodes,
             f"AST_QUALNAME {ast_qualname!r} is ambiguous in Vue file {file_path!r} "
-            f"({len(matches)} matches); refresh Cartographer mapping."
-        )
+            f"({len(matches)} matches); refresh Cartographer mapping.", "ambiguous")
 
     node = matches[0]
     start = node.get("orig_lineno_start_unused")
@@ -1562,7 +1735,8 @@ def get_snippet_for_ast_qualname_vue(
         "ambiguity": "none",
         "candidates": None,
     }
-    return start_line, end_line, lines, core_start, core_end, core_start, metadata
+    return BeaconSnippetResult(snapshot, lines, None, None, core_start, core_end, core_start,
+                               context=context, resolution_strategy=metadata["resolution_strategy"]).legacy_tuple()
 
 
 # @beacon[
@@ -1619,7 +1793,7 @@ def _vue_snippet_for_beacon(
 #   role=get_snippet_data,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Seven-tuple compatibility dispatcher over typed language readers; keeps one snapshot per beacon read and projects strategy, location/span geometry and findings rather than inventing clean beacon metadata.,
+#   comment=Seven-tuple adapter over typed readers with optional independent U03 target evidence; projects observation, findings and close geometry, preserving source-extraction errors instead of making every result appear clean.,
 # ]
 def get_snippet_data(
     file_path: str,
@@ -1627,6 +1801,7 @@ def get_snippet_data(
     context: int,
     node_name: str | None = None,
     parent_names: List[str] | None = None,
+    *, target: dict | None = None,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
     """Return (start_line, end_line, lines, core_start, core_end, beacon_line, metadata).
 
@@ -1639,6 +1814,7 @@ def get_snippet_data(
       line for non-beacon AST nodes.
     - `metadata` projects resolution, location/span geometry and findings from
       the typed result (or the preserved non-beacon heuristic path).
+      `target` carries current independent source identity, never a cache line.
 
     Callers that only care about the visible window can ignore `core_*`,
     `beacon_line`, and `metadata`. Callers that want to drive an editor to the
@@ -1648,7 +1824,8 @@ def get_snippet_data(
     ext = Path(file_path).suffix.lower()
 
     if not os.path.isfile(file_path):
-        raise RuntimeError(f"Source file not found: {file_path}")
+        raise BeaconSnippetError("Source file not found", file_path=file_path,
+                                 beacon_id=beacon_id, outcome="file_missing")
 
     # Non-beacon AST node path: node_name provided → use AST-first
     # resolver. For beacon-based lookups we call this function without
@@ -1677,6 +1854,8 @@ def get_snippet_data(
               ".yaml": _yaml_snippet_for_beacon, ".sh": _sh_snippet_for_beacon}.get(ext)
     if reader is None:
         raise RuntimeError(f"Unsupported file extension for beacon snippets: {ext}")
+    if target is not None:
+        return get_beacon_snippet_result(file_path, beacon_id, context, target=target).legacy_tuple()
     return reader(file_path, beacon_id, context).legacy_tuple()
 
 
@@ -1889,7 +2068,7 @@ def _build_ambiguous_md_path_error(
 #   role=get_snippet_for_md_path,
 #   slice_labels=carto-fwd-markdown,
 #   kind=ast,
-#   comment=Builds a typed-backed seven-tuple Markdown section from one C0-sanitized snapshot view and canonical heading authority, preserving duplicate-path occurrence/candidate rules and opt-in brief bounds.,
+#   comment=Projects Markdown sections through one C0 snapshot/heading authority and typed-backed tuples; preserves duplicate-path occurrence/candidates and brief bounds while extraction failures retain file/id evidence.,
 # ]
 def get_snippet_for_md_path(
     file_path: str,
@@ -1910,6 +2089,7 @@ def get_snippet_for_md_path(
     anchored to Cartographer's parsed tree prevents parser drift.
 
     Outline, brief labels and displayed C0 line view share one binary snapshot.
+    Failed path extraction has typed file/id evidence; ambiguity keeps its picker.
 
     DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
     ---------------------------------------------------------
@@ -1936,7 +2116,7 @@ def get_snippet_for_md_path(
 
     # Heading parsing, beacon geometry and the C0-sanitized display view all
     # belong to this one binary observation; Markdown is never repaired on disk.
-    snapshot = read_source_snapshot(file_path)
+    snapshot = _read_snippet_snapshot(file_path, " | ".join(md_path_lines))
     lines = _snippet_lines(snapshot, "markdown")
     n = len(lines)
 
@@ -1962,7 +2142,8 @@ def get_snippet_for_md_path(
     # Parse with Cartographer's canonical Markdown parser (same as F12+1).
     outline_nodes = nexus_map_codebase.parse_markdown_structure(file_path, snapshot=snapshot)
     if not outline_nodes:
-        raise RuntimeError(f"No headings found while resolving MD_PATH for {file_path!r}")
+        raise _qualname_error(snapshot, " | ".join(md_path_lines), "markdown", outline_nodes,
+                              f"No headings found while resolving MD_PATH for {file_path!r}", "not_found")
 
     headings = _markdown_heading_rows(outline_nodes)
 
@@ -1978,9 +2159,8 @@ def get_snippet_for_md_path(
             candidates.append((i, h))
 
     if not candidates:
-        raise RuntimeError(
-            f"MD_PATH {md_path_lines!r} not found in Markdown file {file_path!r}"
-        )
+        raise _qualname_error(snapshot, " | ".join(md_path_lines), "markdown", outline_nodes,
+                              f"MD_PATH {md_path_lines!r} not found in Markdown file {file_path!r}", "not_found")
     if len(candidates) > 1:
         # Ambiguous: same MD_PATH chain matches multiple sibling headings in
         # document order. If the caller supplied a 1-based occurrence ordinal

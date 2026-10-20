@@ -27,6 +27,10 @@ from ..config import (
     get_server_config,
 )
 from ..handle_corrections import record_handle_correction
+from ..beacon_snippet import (
+    resolved_snippet_errors, mark_snippet_error, snippet_note_identity,
+    snippet_target, snippet_metadata_projection,
+)
 from ..models import (
     APIResponseError,
     NetworkError,
@@ -14177,8 +14181,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID. A FILE node ALWAYS spans the whole file: when the resolved node IS the enclosing FILE node, or its derived name token equals the file's basename, the anchored name search is skipped and the whole-file file_top path runs ([ap:803VZI]) -- a file that names itself (module docstring) can no longer collapse the span to one line.,
+    #   comment=LAYER-4 resolved-node extraction only: scoped BEACON headers and current U03 anchor/witness feed the single source reader; own windows, strategy, findings and typed extraction failures retain resolved identity. Ancestor/path ownership and non-beacon uniqueness/file-top policies remain here, with no cache reload or handle retry.,
     # ]
+    @resolved_snippet_errors
     async def get_code_snippet_for_resolved_node(
         self,
         beacon_node_id: str,
@@ -14193,6 +14198,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         already resolved (via Layer 1). Owns the ancestor walk to the FILE
         node, path resolution, and language-specific snippet extraction; it
         performs NO UUID/handle resolution itself.
+
+        Header/result/error adapters delegate to beacon_snippet; a failure here
+        is after identity resolution, never permission to retry the UUID text.
 
         Args:
             beacon_node_id: the ORIGINAL caller-supplied handle, used only for
@@ -14227,14 +14235,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return core
 
         # Helper: heuristic snippet around first occurrence of search_text.
-        def _heuristic_snippet_for_node(file_path: str, search_text: str, ctx: int) -> tuple[int, int, list[str]]:
+        def _heuristic_snippet_for_node(lines_local: list[str], search_text: str, ctx: int) -> tuple[int, int, list[str]]:
             if not search_text:
                 raise RuntimeError("Empty search text for heuristic snippet lookup")
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    lines_local = f.read().splitlines()
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"Failed to read source file {file_path!r}: {exc}") from exc
 
             anchor: int | None = None
             for idx, line in enumerate(lines_local, start=1):
@@ -14259,18 +14262,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Step 2: Parse beacon note for id and kind (if present)
         note = beacon_node.get("note") or beacon_node.get("no") or ""
-        beacon_id: str | None = None
-        kind: str | None = None
-        has_beacon_metadata = False
-        if isinstance(note, str) and ("BEACON (" in note or "@beacon[" in note):
-            for line in note.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("id:"):
-                    beacon_id = stripped.split(":", 1)[1].strip()
-                elif stripped.startswith("kind:"):
-                    kind = stripped.split(":", 1)[1].strip()
-            if beacon_id:
-                has_beacon_metadata = True
+        beacon_id, kind, has_beacon_metadata = snippet_note_identity(note)
 
         # Step 3: Walk ancestors to find FILE node with Path: ... in its note
         logger.info(
@@ -14351,16 +14343,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             )
 
         if not os.path.exists(file_path):
-            raise NetworkError(
+            raise mark_snippet_error(NetworkError(
                 "beacon_get_code_snippet: resolved file_path does not exist on disk: "
                 f"{file_path!r} (file_node_id={file_id})"
-            )
+            ), file_path=file_path, beacon_id=beacon_id)
 
         # Step 4A: Beacon-aware snippet (AST/span) using helper module
-        # For Markdown AST headings with MD_PATH, prefer MD_PATH semantics (same as non-beacon AST nodes)
-        if has_beacon_metadata and beacon_id and not (
-            Path(file_path).suffix.lower() in {".md", ".markdown"} and (kind or "").strip().lower() == "ast"
-        ):
+        # A beacon heading now has the same heading authority inside the source
+        # reader, while retaining its own metadata. Plain MD_PATH stays below.
+        if has_beacon_metadata:
             try:
                 import importlib
 
@@ -14383,11 +14374,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ) from e
 
             try:
-                snippet_result = bos.get_snippet_data(file_path, beacon_id, context)  # type: ignore[attr-defined]
+                snippet_result = bos.get_snippet_data(  # type: ignore[attr-defined]
+                    file_path, beacon_id or "", context,
+                    target=snippet_target(note, nodes_by_id, beacon_node,
+                                          _compute_same_name_sibling_ordinal(nodes_by_id, beacon_node)))
             except Exception as e:  # noqa: BLE001
-                raise NetworkError(
+                raise mark_snippet_error(NetworkError(
                     f"Failed to obtain snippet for beacon id {beacon_id!r} in file {file_path!r}: {e}"
-                ) from e
+                ), file_path=file_path, beacon_id=beacon_id, cause=e) from e
 
             # Unpack the tuple from helper: prefer enriched 7-tuple but support legacy 6-tuple.
             if isinstance(snippet_result, tuple) and len(snippet_result) == 7:
@@ -14430,6 +14424,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "confidence": metadata.get("confidence"),
                 "ambiguity": metadata.get("ambiguity"),
                 "candidates": metadata.get("candidates"),
+                **snippet_metadata_projection(metadata),
             }
 
         # Step 4B: Non-beacon Cartographer node – resolve via AST_QUALNAME when available
@@ -14471,10 +14466,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         context,
                     )
                 except Exception as e:  # noqa: BLE001
-                    raise NetworkError(
+                    raise mark_snippet_error(NetworkError(
                         f"Failed to obtain AST_QUALNAME-based snippet for node {beacon_node_id!r} "
                         f"in file {file_path!r}: {e}"
-                    ) from e
+                    ), file_path=file_path, beacon_id=ast_qualname, cause=e) from e
 
                 if isinstance(snippet_result, tuple) and len(snippet_result) == 7:
                     start, end, lines, core_start, core_end, beacon_line, metadata = snippet_result
@@ -14504,6 +14499,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "confidence": metadata.get("confidence"),
                     "ambiguity": metadata.get("ambiguity"),
                     "candidates": metadata.get("candidates"),
+                    **snippet_metadata_projection(metadata),
                 }
 
         # @beacon[
@@ -14548,10 +14544,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         context,
                     )
                 except Exception as e:  # noqa: BLE001
-                    raise NetworkError(
+                    raise mark_snippet_error(NetworkError(
                         f"Failed to obtain JS/TS AST_QUALNAME-based snippet for node {beacon_node_id!r} "
                         f"in file {file_path!r}: {e}"
-                    ) from e
+                    ), file_path=file_path, beacon_id=ast_qualname, cause=e) from e
 
                 if isinstance(snippet_result, tuple) and len(snippet_result) == 7:
                     start, end, lines, core_start, core_end, beacon_line, metadata = snippet_result
@@ -14581,6 +14577,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "confidence": metadata.get("confidence"),
                     "ambiguity": metadata.get("ambiguity"),
                     "candidates": metadata.get("candidates"),
+                    **snippet_metadata_projection(metadata),
                 }
 
         # For Vue script AST nodes, prefer AST_QUALNAME when present.
@@ -14618,10 +14615,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         context,
                     )
                 except Exception as e:  # noqa: BLE001
-                    raise NetworkError(
+                    raise mark_snippet_error(NetworkError(
                         f"Failed to obtain Vue AST_QUALNAME-based snippet for node {beacon_node_id!r} "
                         f"in file {file_path!r}: {e}"
-                    ) from e
+                    ), file_path=file_path, beacon_id=ast_qualname, cause=e) from e
 
                 if isinstance(snippet_result, tuple) and len(snippet_result) == 7:
                     start, end, lines, core_start, core_end, beacon_line, metadata = snippet_result
@@ -14649,6 +14646,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "confidence": metadata.get("confidence"),
                     "ambiguity": metadata.get("ambiguity"),
                     "candidates": metadata.get("candidates"),
+                    **snippet_metadata_projection(metadata),
                 }
 
         # For Markdown heading nodes, prefer MD_PATH when present; otherwise fall through
@@ -14712,15 +14710,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # present a picker rather than silently guessing.
                     amb_candidates = getattr(e, "candidates", None)
                     if amb_candidates is not None:
-                        raise AmbiguousMarkdownNodeError(
+                        raise mark_snippet_error(AmbiguousMarkdownNodeError(
                             str(e),
                             file_path=file_path,
                             candidates=amb_candidates,
-                        ) from e
-                    raise NetworkError(
+                        ), file_path=file_path, beacon_id=" | ".join(md_path_lines), cause=e) from e
+                    raise mark_snippet_error(NetworkError(
                         f"Failed to obtain MD_PATH-based snippet for node {beacon_node_id!r} "
                         f"in file {file_path!r}: {e}"
-                    ) from e
+                    ), file_path=file_path, beacon_id=" | ".join(md_path_lines), cause=e) from e
 
                 if isinstance(snippet_result, tuple) and len(snippet_result) == 7:
                     start, end, lines, core_start, core_end, beacon_line, metadata = snippet_result
@@ -14749,6 +14747,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "confidence": metadata.get("confidence"),
                     "ambiguity": metadata.get("ambiguity"),
                     "candidates": metadata.get("candidates"),
+                    **snippet_metadata_projection(metadata),
                 }
 
         # For nodes without AST/MD_PATH metadata, fall back to a file-level snippet
@@ -14789,6 +14788,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ext == "" and base_name in {"Dockerfile", "dockerfile", "Makefile", "makefile"}
         )
         if is_text_like:
+            try:
+                from beacon_obtain_code_snippet import _read_snippet_snapshot, _snippet_lines
+                source_snapshot = _read_snippet_snapshot(file_path, base_name)
+                file_lines = _snippet_lines(source_snapshot, "markdown" if ext in {".md", ".markdown"} else "text")
+            except Exception as exc:
+                raise mark_snippet_error(NetworkError(f"Failed to read source file {file_path!r}: {exc}"),
+                                         file_path=file_path, beacon_id=base_name, cause=exc) from exc
             lines: list[str] = []
             start = end = 0
             strategy = "file_top"
@@ -14807,7 +14813,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if search_text and not (resolved_is_file_node or token_is_file_basename):
                 try:
                     start, end, lines = _heuristic_snippet_for_node(
-                        file_path,
+                        file_lines,
                         search_text,
                         context,
                     )
@@ -14816,13 +14822,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # Fall through to top-of-file snippet
                     lines = []
             if not lines:
-                try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        lines = f.read().splitlines()
-                except Exception as exc:  # noqa: BLE001
-                    raise NetworkError(
-                        f"Failed to read source file {file_path!r}: {exc}"
-                    ) from exc
+                lines = file_lines
                 start = 1
                 end = min(len(lines), max(1, context * 2))
                 strategy = "file_top"
@@ -14847,6 +14847,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "confidence": 0.7,
                 "ambiguity": "none",
                 "candidates": None,
+                "observed": {"canonical_file": source_snapshot.canonical_path,
+                             "file_sha256": source_snapshot.sha256, "had_bom": source_snapshot.had_bom},
             }
 
         # Non-text: still require explicit metadata
