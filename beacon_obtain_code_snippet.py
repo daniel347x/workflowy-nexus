@@ -33,6 +33,7 @@ For now, this file implements the safer subset:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import os
 import sys
 from pathlib import Path
@@ -47,6 +48,13 @@ if str(_THIS_DIR) not in sys.path:
 # THE ONE shared beacon field parser (multi-line values; stdlib-only module,
 # so this import never touches the nexus_map_codebase load cycle).
 from beacon_mutation_contract import parse_beacon_field_lines  # noqa: E402
+from beacon_source import (  # noqa: E402
+    _beacon_comment_rows,
+    _source_line_view,
+    read_source_snapshot,
+    scan_beacon_structure,
+    source_lexical_evidence,
+)
 
 try:
     # Local Cartographer implementation (no Workflowy calls)
@@ -76,8 +84,67 @@ except Exception as e:  # noqa: BLE001
 
 
 def _read_lines(path: str) -> List[str]:
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read().splitlines()
+    """Read the shared BOM-free physical-line view, without changing the file."""
+    return list(read_source_snapshot(path).physical_lines)
+
+
+# @beacon[
+#   id=beacon-snippet@_comment_block_span_from_records,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Includes the selected scanner record's complete readable metadata and contiguous ordinary comments; stops at foreign structural records, stray bracket metadata or code, using the shared lexical comment rows rather than a private block-end scan.,
+# ]
+def _comment_block_span_from_records(
+    lines: List[str], comment_line: int, language: str,
+) -> Optional[Tuple[int, int]]:
+    """Project one own-block context window from U01's geometry.
+
+    The rows are an in-memory adapter over the caller's observed source, not
+    another file read. Blank gaps can connect ordinary comments but are never
+    themselves used to widen the window. A neighbour's entire readable extent
+    (including its owned wrapper) is a boundary in either direction.
+    """
+    if not 1 <= comment_line <= len(lines):
+        return None
+    snapshot = _source_line_view(lines)
+    evidence = source_lexical_evidence(snapshot, language)
+    records = scan_beacon_structure(snapshot, language, evidence=evidence)
+    own = next((r for r in records if r["marker"] == "open" and r["line"] == comment_line), None)
+    if own is None:
+        return None
+
+    def readable_extent(record: dict) -> Tuple[int, int]:
+        start, end = record["line"], record["read_end_line"]
+        if record["wrapper_dedicated"] and record["wrapper_open_range"]:
+            start = bisect_right(snapshot.byte_offsets, record["wrapper_open_range"][0])
+            if record["wrapper_range"]:
+                end = bisect_right(snapshot.byte_offsets, record["wrapper_range"][1] - 1)
+        return start, end
+
+    top, bottom = readable_extent(own)
+    foreign = set()
+    for record in records:
+        if record is not own:
+            a, b = readable_extent(record)
+            foreign.update(range(a, b + 1))
+    rows = _beacon_comment_rows(snapshot, language, 1, len(lines), evidence)
+    for direction, origin in ((-1, top - 1), (1, bottom + 1)):
+        line = origin
+        while 1 <= line <= len(lines):
+            if line in foreign:
+                break
+            if not lines[line - 1].strip():
+                line += direction
+                continue
+            row = rows[line - 1]
+            if not row["form"] or row["text"].startswith("]"):
+                break
+            if direction < 0:
+                top = line
+            else:
+                bottom = line
+            line += direction
+    return top, bottom
 
 
 # CORE V1 KEEPER:
@@ -745,103 +812,14 @@ def _python_find_ast_node_for_beacon(
 #   role=ƒ _python_comment_block_span(lines: List[str], comment_line: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Delegates Python own-block and ordinary-comment bounds to shared scanner records, stopping before foreign metadata.,
 # ]
 def _python_comment_block_span(
     lines: List[str],
     comment_line: int,
 ) -> Optional[Tuple[int, int]]:
-    """Return (top, bottom) of the Python comment block around a beacon.
-
-    Walks contiguous '#' comment lines (regardless of whether their body is
-    empty) above and below the beacon's metadata block. Blank lines between
-    consecutive '#' lines are skipped but do NOT terminate the walk. The walk
-    terminates on the first line that is neither blank nor a '#' comment.
-
-    Semantics:
-    - Start from the beacon's comment_line.
-    - Find the end of the @beacon[...] metadata block (first line containing ']').
-    - ABOVE: walk upward through contiguous '#' lines and blank lines until
-      a non-'#'-non-blank line is encountered. The topmost '#' line found is
-      returned as ``top``.
-    - BELOW: same walk downward from end-of-metadata-block. The bottommost
-      '#' line found is returned as ``bottom``.
-
-    Empty-body '#' separator lines (e.g. a lone ``#`` between paragraphs in
-    a long comment block) are INCLUDED in the returned span. Earlier versions
-    of this function treated empty-body '#' lines as paragraph separators
-    that terminated the walk; that subtle heuristic produced surprising
-    snippet results (the snippet would start mid-paragraph when the human
-    above the function had structured their comments into multiple
-    paragraphs separated by lone '#' lines) and was inconsistent with the
-    Cartographer slurp walkers, which always walk through such separators.
-    The function now slurps the entire contiguous '#'-and-blank region above
-    or below the beacon as one block.
-
-    Returns None if no '#' comment lines are found above OR below.
-    """
-
-    n = len(lines)
-    if comment_line <= 0 or comment_line > n:
-        return None
-
-    # Determine end of the beacon metadata block
-    j = int(comment_line)
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("#"):
-            body = raw.lstrip("#").lstrip()
-        else:
-            body = raw
-        if "]" in body:
-            block_end = j
-            break
-        j += 1
-
-    top: Optional[int] = None
-    bottom: Optional[int] = None
-
-    # ABOVE
-    j = comment_line - 1
-    while j >= 1:
-        stripped = lines[j - 1].lstrip()
-        if not stripped:
-            j -= 1
-            continue
-        if stripped.startswith("#"):
-            # Empty-body '#' lines are included in the span (no paragraph
-            # separator semantics).
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW
-    j = block_end + 1
-    while j <= n:
-        stripped = lines[j - 1].lstrip()
-        if not stripped:
-            j += 1
-            continue
-        if stripped.startswith("#"):
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                bottom = j
-            j += 1
-            continue
-        break
-
-    if top is None:
-        return None
-    if bottom is None:
-        bottom = top
-    return top, bottom
+    """Delegate Python own-block/context geometry to the shared record view."""
+    return _comment_block_span_from_records(lines, comment_line, "python")
 
 
 # @beacon[
@@ -849,89 +827,13 @@ def _python_comment_block_span(
 #   role=_comment_block_span_js,
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Delegates JS/TS own-block and ordinary-comment bounds to shared scanner and lexical rows, excluding literals and foreign metadata.,
 # ]
 def _comment_block_span_js(
     lines: List[str], comment_line: int
 ) -> Tuple[int, int]:
-    """Return (top, bottom) of the JS/TS comment block around a beacon.
-
-    Module-level twin of ``_python_comment_block_span``. Walks above and
-    below the beacon's @beacon[...] metadata block, collecting contiguous
-    JS/TS comment lines (both '//' line comments and '/* ... */' block
-    interiors). Blank lines between comments are skipped but do not
-    terminate the walk. The walk terminates on the first non-comment,
-    non-blank line.
-
-    Uses the module-level nexus_map_codebase._build_js_comment_mask to
-    identify comment lines uniformly (the same helper used by the
-    Cartographer outline builders), so the snippet engine and the
-    Workflowy CONTEXT COMMENTS slurp agree on what counts as a comment.
-
-    Returns ``(top, bottom)`` always:
-      - ``top``: line number of the topmost comment line in the
-        contiguous comment block ABOVE the beacon's metadata block,
-        or ``comment_line`` if no preceding comments exist.
-      - ``bottom``: line number of the bottommost comment line in the
-        contiguous comment block BELOW the beacon's metadata block,
-        or the metadata block's closing ']' line if no following
-        comments exist.
-
-    Lifted to module level in May 2026 so it sits as a sibling of
-    ``_python_comment_block_span`` and is available to any future caller
-    that needs JS/TS comment-block detection (e.g. additional snippet
-    inspection or debug tools).
-    """
-    n_lines = len(lines)
-
-    # First, find the end of the @beacon[...] metadata block by
-    # scanning forward from comment_line for the first ']'.
-    j = comment_line
-    block_end = comment_line
-    while j <= n_lines:
-        raw = lines[j - 1]
-        if "]" in raw:
-            block_end = j
-            break
-        j += 1
-
-    # Build the JS comment mask once. We use the same shared helper as
-    # the Cartographer outline builders so the snippet's notion of
-    # 'what's a comment line' matches what shows up in Workflowy.
-    comment_mask, _cleaned = nexus_map_codebase._build_js_comment_mask(lines)  # type: ignore[attr-defined]
-
-    # ABOVE: walk upward from comment_line - 1 through contiguous
-    # comment-or-blank lines.
-    top = comment_line
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        if not stripped:
-            j -= 1
-            continue
-        if comment_mask[j - 1]:
-            top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW: walk downward from block_end + 1 through contiguous
-    # comment-or-blank lines.
-    bottom = block_end
-    j = block_end + 1
-    while j <= n_lines:
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        if not stripped:
-            j += 1
-            continue
-        if comment_mask[j - 1]:
-            bottom = j
-            j += 1
-            continue
-        break
-
-    return top, bottom
+    """Delegate JS/TS own-block/context geometry to shared lexical records."""
+    return _comment_block_span_from_records(lines, comment_line, "js_ts") or (comment_line, comment_line)
 
 
 # @beacon[
@@ -1531,73 +1433,14 @@ def _markdown_find_closing_beacon_span(
 #   role=ƒ _markdown_comment_block_span(lines: List[str], comment_line: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Delegates Markdown owned-wrapper and ordinary-comment bounds to shared scanner records, excluding fences and foreign metadata.,
 # ]
 def _markdown_comment_block_span(
     lines: List[str],
     comment_line: int,
 ) -> Optional[Tuple[int, int]]:
-    """Return (top, bottom) of the Markdown HTML-comment block around a beacon.
-
-    Mirrors nexus_map_codebase._extract_markdown_beacon_context but returns
-    line indices instead of comment text.
-    """
-
-    n = len(lines)
-    if comment_line <= 0 or comment_line > n:
-        return None
-
-    # Determine end of the beacon metadata block (first line containing ']')
-    j = int(comment_line)
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1]
-        if "]" in raw:
-            block_end = j
-            break
-        j += 1
-
-    top: Optional[int] = None
-    bottom: Optional[int] = None
-
-    # ABOVE
-    j = comment_line - 1
-    while j >= 1:
-        stripped = lines[j - 1].strip()
-        if not stripped:
-            j -= 1
-            continue
-        if stripped.startswith("<!--") and "@beacon[" not in stripped:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW
-    j = block_end + 1
-    while j <= n:
-        stripped = lines[j - 1].strip()
-        if not stripped:
-            j += 1
-            continue
-        if stripped.startswith("<!--") and "@beacon[" not in stripped:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                bottom = j
-            j += 1
-            continue
-        break
-
-    if top is None:
-        return None
-    if bottom is None:
-        bottom = top
-    return top, bottom
+    """Delegate Markdown own-wrapper/context geometry to shared records."""
+    return _comment_block_span_from_records(lines, comment_line, "markdown")
 
 
 # @beacon[
@@ -1726,73 +1569,14 @@ def _markdown_snippet_for_beacon(
 #   role=ƒ _yaml_comment_block_span(lines: List[str], comment_line: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-snippet-range-ast-beacon-yaml,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Delegates YAML own-block and ordinary-comment bounds to shared scanner records, stopping before foreign metadata.,
 # ]
 def _yaml_comment_block_span(
     lines: List[str],
     comment_line: int,
 ) -> Optional[Tuple[int, int]]:
-    """Return (top, bottom) of the YAML '#' comment block around a beacon."""
-
-    n = len(lines)
-    if comment_line <= 0 or comment_line > n:
-        return None
-
-    # Determine end of the beacon metadata block (first line containing ']')
-    j = int(comment_line)
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("#"):
-            body = raw.lstrip("#").lstrip()
-        else:
-            body = raw
-        if "]" in body:
-            block_end = j
-            break
-        j += 1
-
-    top: Optional[int] = None
-    bottom: Optional[int] = None
-
-    # ABOVE
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j -= 1
-            continue
-        if raw.startswith("#") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW
-    j = block_end + 1
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j += 1
-            continue
-        if raw.startswith("#") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                bottom = j
-            j += 1
-            continue
-        break
-
-    if top is None:
-        return None
-    if bottom is None:
-        bottom = top
-    return top, bottom
+    """Delegate YAML own-block/context geometry to the shared record view."""
+    return _comment_block_span_from_records(lines, comment_line, "yaml")
 
 
 # @beacon[
@@ -1999,73 +1783,14 @@ def _sql_find_closing_beacon_span(
 #   role=ƒ _sql_comment_block_span(lines: List[str], comment_line: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Delegates SQL own-block and ordinary-comment bounds to shared scanner records, stopping before foreign metadata.,
 # ]
 def _sql_comment_block_span(
     lines: List[str],
     comment_line: int,
 ) -> Optional[Tuple[int, int]]:
-    """Return (top, bottom) of the SQL `--` comment block around a beacon."""
-
-    n = len(lines)
-    if comment_line <= 0 or comment_line > n:
-        return None
-
-    # Determine end of the beacon metadata block (first line containing ']')
-    j = int(comment_line)
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("--"):
-            body = raw.lstrip("-").lstrip()
-        else:
-            body = raw
-        if "]" in body:
-            block_end = j
-            break
-        j += 1
-
-    top: Optional[int] = None
-    bottom: Optional[int] = None
-
-    # ABOVE
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j -= 1
-            continue
-        if raw.startswith("--") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW
-    j = block_end + 1
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j += 1
-            continue
-        if raw.startswith("--") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                bottom = j
-            j += 1
-            continue
-        break
-
-    if top is None:
-        return None
-    if bottom is None:
-        bottom = top
-    return top, bottom
+    """Delegate SQL own-block/context geometry to the shared record view."""
+    return _comment_block_span_from_records(lines, comment_line, "sql")
 
 
 # @beacon[
@@ -2317,73 +2042,14 @@ def _sh_find_closing_beacon_span(
 #   role=ƒ _sh_comment_block_span(lines: List[str], comment_line: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Delegates shell own-block and ordinary-comment bounds to shared scanner records, stopping before foreign metadata.,
 # ]
 def _sh_comment_block_span(
     lines: List[str],
     comment_line: int,
 ) -> Optional[Tuple[int, int]]:
-    """Return (top, bottom) of the shell '#' comment block around a beacon."""
-
-    n = len(lines)
-    if comment_line <= 0 or comment_line > n:
-        return None
-
-    # Determine end of the beacon metadata block (first line containing ']')
-    j = int(comment_line)
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("#"):
-            body = raw.lstrip("#").lstrip()
-        else:
-            body = raw
-        if "]" in body:
-            block_end = j
-            break
-        j += 1
-
-    top: Optional[int] = None
-    bottom: Optional[int] = None
-
-    # ABOVE
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j -= 1
-            continue
-        if raw.startswith("#") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                top = j
-            j -= 1
-            continue
-        break
-
-    # BELOW
-    j = block_end + 1
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if not raw:
-            j += 1
-            continue
-        if raw.startswith("#") and "@beacon" not in raw:
-            if top is None:
-                top = j
-                bottom = j
-            else:
-                bottom = j
-            j += 1
-            continue
-        break
-
-    if top is None:
-        return None
-    if bottom is None:
-        bottom = top
-    return top, bottom
+    """Delegate shell own-block/context geometry to the shared record view."""
+    return _comment_block_span_from_records(lines, comment_line, "shell")
 
 
 # @beacon[
