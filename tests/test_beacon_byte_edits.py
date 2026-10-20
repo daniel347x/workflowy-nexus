@@ -179,7 +179,7 @@ def test_mgp_eof_byte_table_changes_only_generation_tail(tmp_path, regime):
 
 @pytest.mark.parametrize("regime", ["lf", "crlf", "cr", "mixed", "bom", "no-eof", "trailing", "controls"])
 def test_mgp_id_byte_table_changes_only_duplicate_id_value(tmp_path, regime):
-    """b8dbedd: id rewriter splits/rejoins the entire file and loses byte form."""
+    """U08: default analysis is read-only; explicit chosen rename stays byte-local."""
     from workflowy_mcp import markdown_generate_pipeline as mgp
     ending = {"crlf": "\r\n", "cr": "\r"}.get(regime, "\n")
     controls = "\x1b\f\v\x1c\x1d\x1e\x85\u2028\u2029" if regime == "controls" else "literal"
@@ -195,7 +195,11 @@ def test_mgp_id_byte_table_changes_only_duplicate_id_value(tmp_path, regime):
     path = tmp_path / "ids.md"
     path.write_bytes(raw)
     os.chmod(path, 0o744)
-    result = mgp._disambiguate_duplicate_beacon_ids_in_file(str(path))
+    observed = mgp._disambiguate_duplicate_beacon_ids_in_file(str(path))
+    finding, = [f for f in observed["findings"] if f["code"] == "duplicate_id"]
+    result = mgp._disambiguate_duplicate_beacon_ids_in_file(str(path), selected_resolution={
+        "finding_id": finding["finding_id"], "resolution": "assign_ids",
+        "params": {"keeper": 0, "new_ids": [{"member": 1, "new_id": "target--dup2"}]}})
     assert result.get("changed") and result["renamed_count"] == 1, result
     assert path.read_bytes() == prefix + opening + between + opening.replace(b"id=target,", b"id=target--dup2,") + suffix
     assert_outside_edits_identical(raw, path.read_bytes(), result)
@@ -208,7 +212,7 @@ def test_mgp_id_byte_table_changes_only_duplicate_id_value(tmp_path, regime):
 @pytest.mark.parametrize("case", ["hygiene-python", "hygiene-js_ts", "hygiene-markdown", "alias", "eof", "id"])
 @pytest.mark.parametrize("fault", ["proof", "external_save", "fsync"])
 def test_maintenance_failure_is_local_with_same_file_safe_neighbour(tmp_path, monkeypatch, case, fault):
-    """b8dbedd: raw writers have no ownership/final-hash/typed-IO envelope."""
+    """Owned maintenance and U08 explicit-id requests retain local fault evidence."""
     from dataclasses import replace
     import beacon_edits
     from workflowy_mcp import markdown_generate_pipeline as mgp
@@ -232,6 +236,12 @@ def test_maintenance_failure_is_local_with_same_file_safe_neighbour(tmp_path, mo
             module, run = mgp, mgp._disambiguate_duplicate_beacon_ids_in_file
     path = tmp_path / ("maintenance" + suffix)
     path.write_bytes(raw)
+    if case == "id":
+        observed = mgp._disambiguate_duplicate_beacon_ids_in_file(str(path))
+        finding, = [f for f in observed["findings"] if f["code"] == "duplicate_id"]
+        request = {"finding_id": finding["finding_id"], "resolution": "assign_ids",
+                   "params": {"keeper": 0, "new_ids": [{"member": 1, "new_id": "chosen"}]}}
+        run = lambda p: mgp._disambiguate_duplicate_beacon_ids_in_file(p, selected_resolution=request)
     before = raw, path.stat().st_mtime_ns
     external = raw + b"external save\r\n\r\n"
     state = {}

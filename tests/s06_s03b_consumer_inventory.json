@@ -73,7 +73,6 @@
       "src/workflowy_mcp/weave_worker.py"
     ],
     "update_beacon_from_node": [
-      "markdown_roundtrip.py",
       "nexus_map_codebase.py",
       "src/workflowy_mcp/carto_job_governance.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
@@ -97,7 +96,6 @@
       "nexus_map_codebase.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/client/workflowy_move_reconcile.py",
-      "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py"
     ],
     "adopt_carto_worker_claim": [

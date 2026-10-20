@@ -104,7 +104,13 @@ synchronization still prefers an independently attached note id over
 an unbacked cache ordinal. The opt-in
 `intent="rehydrate"` restores the chosen heading's scoped id/kind/show_span/comment
 and name labels even when another heading carries the same id. The roundtrip's
-phase-7 caller still uses the absolute default until its separate migration.
+phase-7 adapter now uses that intent in pure preparation, with occurrence counted
+over all live headings before filtering tagged candidates. It publishes once,
+returns every ordered heading outcome and copies duplicate findings and
+omission/relocation rows into its legacy warnings channel. Shared ids remain
+choices (`assign_ids` / `keep`), never automatic keeper/`--dupN` decisions.
+Original disk-only omissions/positions require the pre-phase-6 snapshot at J's
+R5 join; the current adapter can still report source-forest span omissions.
 Satisfied
 legacy noops return a reason without writing; the protected F12 dispatcher still
 maps every noop to unsuccessful until its separate integration change.

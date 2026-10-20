@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from beacon_source import read_source_snapshot
-from beacon_edits import BeaconEdit, BeaconEditPlan, commit_beacon_edit_plan, markdown_eof_edit_plan
+from beacon_edits import commit_beacon_edit_plan
 
 from .carto_job_governance import carto_cancel_requested
 
@@ -170,54 +170,32 @@ def _strip_disallowed_markdown_control_chars(text: str | None) -> str:
 
 
 def _normalize_markdown_eof(text: str) -> str:
-    """Trim EOF blank-line runs and end Markdown with exactly one newline.
+    """Pure physical-newline EOF-only delegate shared with preparation/file EOF.
 
-    F12+3 regenerates Markdown by joining Workflowy-derived heading/body
-    tokens. The token stream intentionally contains blank separator tokens,
-    and very large Workflowy/99-file trees can occasionally surface long
-    blank-token tails. Those tails are semantically meaningless but create
-    noisy diffs with dozens or hundreds of blank lines at EOF.
-
-    This boundary normalizer is deliberately narrow: it removes only final
-    blank/whitespace-only lines and preserves all internal spacing and all
-    trailing spaces on the last nonblank line.
+    Retains BOM, interior Unicode separators and CRLF/CR/LF; only the terminal
+    blank rows/final newline change. Protected phase 6 still publishes early.
     """
-    if not isinstance(text, str) or text == "":
-        return ""
-
-    lines = text.splitlines()
-    while lines and not lines[-1].strip():
-        lines.pop()
-
-    if not lines:
-        return ""
-
-    return "\n".join(lines) + "\n"
+    from markdown_roundtrip import _normalize_generated_markdown_eof
+    return _normalize_generated_markdown_eof(text)
 
 
 def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
-    """Normalize EOF blank lines for an already-written Markdown file.
+    """Compatibility projection over the same U02 EOF rule as pure preparation.
 
-    Phase 7 beacon reapplication mutates the file after Phase 6's initial
-    write. Therefore the F12+3 pipeline needs this file-level normalizer at
-    the true final disk boundary, after all beacon reapplication is complete.
-    The generation-only tail plan and atomic publication are shared byte-edit
-    delegates; internal bytes/endings are not reserialized. Failures are local
-    returned evidence, not an exception that stops the pipeline.
+    Phase 7 now includes EOF before its single publication; this legacy call
+    normally has no edits. The protected phase-6 early write remains J's R5.
     """
+    from markdown_roundtrip import _markdown_eof_preparation
     result = {"changed": False, "before_chars": 0, "after_chars": 0, "delta_chars": 0}
     try:
         snapshot = read_source_snapshot(file_path)
-        plan = markdown_eof_edit_plan(snapshot)
-        before_chars = len(snapshot.raw_bytes.decode("utf-8"))
-        result.update(before_chars=before_chars, after_chars=before_chars)
-        if plan.edits:
-            committed = commit_beacon_edit_plan(plan)
+        prepared = _markdown_eof_preparation(snapshot)
+        result.update({k: v for k, v in prepared.items() if k not in {"edit_plan", "final_bytes", "changed"}})
+        if prepared.get("edit_plan") and prepared["edit_plan"].edits:
+            committed = commit_beacon_edit_plan(prepared["edit_plan"])
             result.update(committed)
-            if committed["success"]:
-                delta = sum(len(e.replacement.decode("utf-8")) -
-                            len(snapshot.raw_bytes[e.start_byte:e.end_byte].decode("utf-8")) for e in plan.edits)
-                result.update(after_chars=before_chars + delta, delta_chars=delta)
+            if not committed["success"]:
+                result.update(after_chars=result["before_chars"], delta_chars=0)
     except Exception as error:  # noqa: BLE001
         result.update(success=False, error=f"failed_to_normalize_eof: {error!r}", error_kind="disk_read_failed")
     return result
@@ -228,221 +206,32 @@ def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
 #   role=_disambiguate_duplicate_beacon_ids_in_file,
 #   slice_labels=carto-rev-markdown-full,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=F12+3 phase-7.5 duplicate-id policy keeps the first and renames later ids with collision-free --dupN; one snapshot supplies parse ranges and hash and only owned id bytes use the shared proof/atomic publisher. Existing result keys remain with local failure evidence added.,
+#   comment=F12+3 phase-7.5 compatibility analyzer returns U05 duplicate choices without renaming; only an explicit selected resolution delegates to U06's paired opener/close plan and U02 publication. Findings never require a keeper or prevent safe regeneration.,
 # ]
-def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]:
-    """Rewrite intra-file duplicate beacon ids so the file is F12+1-idempotent.
+def _disambiguate_duplicate_beacon_ids_in_file(file_path: str, *, selected_resolution=None) -> dict[str, Any]:
+    """Analyze without renaming; an explicit current finding request uses U06.
 
-    WHY THIS EXISTS
-    ---------------
-    Beacon ids are only required unique WITHIN one file, and F12+1's
-    ``reconcile_trees_cartographer`` matches node identity by beacon id FIRST.
-    When two nodes in one file share an id, the match is ambiguous: one node
-    consumes the id, the real owner enters reconcile with ``id=None`` -> CREATE
-    a new node + DELETE the old one + reorder the survivors, endlessly, on
-    every F12+1 (see SESSION_HANDOFF_duplicate_beacon_warning.md).
-
-    F12+3 can PROPAGATE such a duplicate: it regenerates the file purely from
-    Workflowy, and ``reapply_markdown_ast_beacons`` -> ``update_beacon_from_
-    node_markdown`` PRESERVES each node note's existing ``beacon_id`` (Case 1b
-    'recreate' reuses it rather than minting a fresh one). So if two Workflowy
-    heading notes carry BEACON blocks with the same ``id:`` (the corruption
-    state), F12+3 faithfully writes TWO on-disk blocks with that same id.
-
-    THE FIX (Dan's design)
-    ----------------------
-    Run this AFTER phase 7 (beacon reapplication), on the FINAL written file.
-    Parse every ``@beacon[...]`` HTML-comment block with the same parser F12
-    uses (``parse_markdown_beacon_blocks``), group by id, keep the FIRST
-    occurrence of each id untouched, and rewrite every SUBSEQUENT duplicate's
-    ``id=<value>`` line to ``id=<value>--dup2`` / ``--dup3`` / ... (collision-
-    safe against ids already present in the file). That single-line rewrite is
-    all that is needed to make the regenerated file idempotent under the next
-    F12+1; the disambiguated blocks otherwise keep their role/slice_labels/kind.
-
-    SCOPE / SAFETY
-    --------------
-    * Markdown-only, and only touches the ``id=`` line inside a duplicate
-      block; everything else in the file is preserved byte-for-byte.
-    * Best-effort and non-fatal: any failure returns ``changed=False`` with an
-      ``error`` field rather than raising, so it can never break F12+3.
-    * Idempotent: a file with no duplicates is left untouched
-      (``changed=False``, empty ``duplicates``).
-    * One snapshot supplies parsing and fingerprint; publication uses the
-      shared owned-byte proof and final hash, preserving all non-id bytes.
-
-    Returns a dict::
-
-        {
-          "changed": bool,
-          "duplicates": [
-            {"beacon_id": str, "count": int,
-             "renamed": [{"to": str, "comment_line": int}, ...]},
-            ...
-          ],
-          "renamed_count": int,
-          "error": str | None,   # present only on failure
-        }
+    Existing changed/duplicates/renamed_count/error keys remain. No request
+    returns changed=False plus U05 findings/ambiguities, never --dupN or a
+    keeper. A request carries finding_id/resolution/params from those findings;
+    the shared resolver owns chosen opener/close edits and their byte proof.
     """
-    result: dict[str, Any] = {
-        "changed": False,
-        "duplicates": [],
-        "renamed_count": 0,
-    }
-
-    # Resilient import of the Markdown beacon parser, mirroring
-    # reapply_markdown_ast_beacons' strategy (the module lives at the project
-    # root, not under workflowy_mcp).
-    try:
-        cartographer = importlib.import_module("nexus_map_codebase")
-    except Exception:
-        try:
-            here = os.path.dirname(os.path.abspath(__file__))
-            candidate = os.path.join(here, "MCP_Servers", "workflowy_mcp")
-            if os.path.isdir(candidate) and candidate not in sys.path:
-                sys.path.insert(0, candidate)
-            cartographer = importlib.import_module("nexus_map_codebase")
-        except Exception as e:  # noqa: BLE001
-            result["error"] = f"nexus_map_codebase import failed: {e!r}"
-            return result
-
-    parse_blocks = getattr(cartographer, "parse_markdown_beacon_blocks", None)
-    if parse_blocks is None:
-        result["error"] = "parse_markdown_beacon_blocks helper not available"
-        return result
-
+    from markdown_roundtrip import _plan_markdown_duplicate_resolution
+    result = {"changed": False, "duplicates": [], "renamed_count": 0}
     try:
         snapshot = read_source_snapshot(file_path)
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"failed_to_read_file: {e!r}"
-        return result
-
-    # Physical snapshot rows supply the parser and all original-byte offsets.
-    lines = list(snapshot.physical_lines)
-
-    try:
-        beacons = parse_blocks(lines)
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"parse_markdown_beacon_blocks failed: {e!r}"
-        return result
-
-    # Group parsed beacons by id, preserving document order (parse order).
-    by_id: dict[str, list[dict[str, Any]]] = {}
-    for b in beacons:
-        bid = str((b.get("id") or "")).strip()
-        if not bid:
-            continue
-        by_id.setdefault(bid, []).append(b)
-
-    dup_ids = {bid: blks for bid, blks in by_id.items() if len(blks) > 1}
-    if not dup_ids:
-        # Clean file: nothing to do.
-        return result
-
-    # Set of ids already present so generated disambiguated ids never collide
-    # with an existing id (or with a previously-assigned disambiguated one).
-    existing_ids: set[str] = set(by_id.keys())
-
-    def _next_free_id(base: str) -> str:
-        n = 2
-        while True:
-            candidate = f"{base}--dup{n}"
-            if candidate not in existing_ids:
-                existing_ids.add(candidate)
-                return candidate
-            n += 1
-
-    # Regex to rewrite the value on an 'id=' beacon-field line while preserving
-    # leading whitespace, the optional Markdown comment prefix, and the
-    # trailing ',' punctuation the beacon grammar uses. Matches e.g.
-    #   '  id=auto-beacon@foo-1234,'
-    id_line_re = re.compile(r"^(?P<prefix>\s*(?:#+\s*)?id\s*=\s*)(?P<val>.*?)(?P<suffix>\s*,?\s*)$")
-
-    # Build the set of (comment_line -> new_id) rewrites for the SUBSEQUENT
-    # duplicates (skip the first occurrence of each id). We locate the exact
-    # 'id=' line by scanning DOWN from each block's comment_line (the
-    # '@beacon[' line) to the first matching 'id=' field line within the block
-    # (terminated by the structural ']' close line).
-    rewrites: dict[int, str] = {}  # 0-based line index -> new full line text
-    changed = False
-    records = cartographer._beacon_edit_records(snapshot, "markdown")
-    edits, witnesses, intents = [], [], []
-
-    def _find_id_line_index(comment_line_1based: int, old_id: str) -> int | None:
-        """Return the 0-based index of the 'id=<old_id>' line within this block."""
-        i = comment_line_1based - 1  # 0-based '@beacon[' line
-        # Scan forward to the structural close ']' (inclusive-ish), looking for
-        # the id= field carrying old_id.
-        j = i
-        n = len(lines)
-        while j < n:
-            raw_line = lines[j]
-            stripped = raw_line.strip()
-            # Structural close line: stop (do not scan past this block).
-            t = stripped
-            if t.startswith("<!--"):
-                t = t[4:].lstrip()
-            if t.startswith("#"):
-                t = t.lstrip("#").lstrip()
-            elif t.startswith("//"):
-                t = t[2:].lstrip()
-            m = id_line_re.match(raw_line)
-            if m is not None and m.group("val").strip() == old_id:
-                return j
-            # Terminate at the block's structural ']' close (only after we've
-            # moved past the opener line to avoid a degenerate one-line match).
-            if j > i and t.startswith("]"):
-                break
-            j += 1
-        return None
-
-    duplicates_report: list[dict[str, Any]] = []
-    for bid, blks in dup_ids.items():
-        renamed: list[dict[str, Any]] = []
-        # Keep the FIRST block's id; rewrite every subsequent one.
-        for blk in blks[1:]:
-            cl = blk.get("comment_line")
-            if not isinstance(cl, int) or cl <= 0:
-                continue
-            idx = _find_id_line_index(cl, bid)
-            if idx is None or idx in rewrites:
-                continue
-            new_id = _next_free_id(bid)
-            m = id_line_re.match(lines[idx])
-            if m is None:
-                continue
-            new_line = f"{m.group('prefix')}{new_id}{m.group('suffix')}"
-            rewrites[idx] = new_line
-            record = next((r for r in records if r["marker"] == "open" and r["line"] == cl), None)
-            owner = record["opener_range"][0] if record else "unowned"
-            column = len(m.group("prefix"))
-            edits.append(BeaconEdit(snapshot.byte_offset(idx + 1, column),
-                snapshot.byte_offset(idx + 1, column + len(m.group("val"))), new_id.encode("utf-8"), owner))
-            witnesses.append(owner)
-            intents.append({"owner": owner, "operation": "present", "fields": {"id": new_id}})
-            renamed.append({"to": new_id, "comment_line": cl})
-            changed = True
-        if renamed:
-            duplicates_report.append({"beacon_id": bid, "count": len(blks), "renamed": renamed})
-
-    if not changed:
-        result["duplicates"] = duplicates_report
-        return result
-
-    try:
-        committed = commit_beacon_edit_plan(BeaconEditPlan(
-            snapshot, "markdown", tuple(edits), tuple(witnesses), tuple(intents),
-        ), scanner=cartographer._beacon_edit_records)
-        result.update(committed)
-        if not committed["success"]:
-            return result
-    except Exception as e:  # noqa: BLE001
-        result["error"] = f"failed_to_write_file: {e!r}"
-        return result
-
-    result["changed"] = True
-    result["duplicates"] = duplicates_report
-    result["renamed_count"] = len(rewrites)
+        prepared = _plan_markdown_duplicate_resolution(snapshot, selected_resolution)
+        plan = prepared.pop("edit_plan", None)
+        renames = prepared.pop("planned_renames", [])
+        result.update(prepared)
+        if plan is not None and plan.edits:
+            result.update(commit_beacon_edit_plan(plan))
+            if result["success"]:
+                result["renamed_count"] = len(renames)
+                for group in result["duplicates"]:
+                    group["renamed"] = [r for r in renames if r["from"] == group["beacon_id"]]
+    except Exception as error:  # noqa: BLE001
+        result.update(success=False, changed=False, error=f"failed_to_analyze_or_resolve_ids: {error!r}")
     return result
 
 

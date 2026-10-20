@@ -62,6 +62,14 @@ def test_nested_repeated_paths_follow_generator_priority_not_path_sort():
     assert [o["occurrence"] for o in result["outcomes"]] == [2, 3]
 
 
+def test_occurrences_use_the_selectors_path_identity_not_raw_title_spelling():
+    result = prepare(b"# A\n\n# a\n\n# A\n", [heading("A"), heading("a #second", "second"),
+        heading("A #third", "third")])
+    assert result["final_bytes"] == (b"# A\n\n" + block("second", "second") + b"# a\n\n" +
+                                     block("third", "third") + b"# A\n")
+    assert [o["occurrence"] for o in result["outcomes"]] == [2, 3]
+
+
 def test_equal_note_ids_keep_both_own_labels_comment_fields_and_duplicate_choice():
     children = [heading("Alpha #first", "shared", comment="alpha"),
                 heading("Beta #second", "shared", comment="beta")]

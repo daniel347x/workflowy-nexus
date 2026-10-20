@@ -514,31 +514,31 @@ def _strip_md_path_block(note: str | None) -> str:
 #   role=• ƒ _strip_md_ast_beacon_block(note_text),
 #   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Removes every scoped MD AST note-header record before prose generation so conflicting records are rehydrated separately rather than leaked as body text; ordinary body text remains after the header boundary.,
 # ]
 def _strip_md_ast_beacon_block(note_text: str | None) -> str:
-    """Remove the BEACON (MD AST) metadata block from note text before emission."""
+    """Remove all scoped MD AST headers; their records belong to preparation.
+
+    U03's note reader identifies actual headers and their blank/separator
+    boundary. Several records are not one last-wins metadata/prose mixture.
+    """
+    from beacon_mutation_contract import parse_beacon_note_metadata
     if not isinstance(note_text, str):
         return ""
 
     lines = note_text.splitlines()
-    start_idx: Optional[int] = None
-    for idx, raw in enumerate(lines):
-        if raw.strip().startswith("BEACON (MD AST)"):
-            start_idx = idx
-            break
-
-    if start_idx is None:
-        cleaned = lines
-    else:
-        end_idx = start_idx + 1
-        while end_idx < len(lines):
-            if lines[end_idx].strip() == "---":
-                end_idx += 1
-                break
-            end_idx += 1
-        while end_idx < len(lines) and not lines[end_idx].strip():
-            end_idx += 1
-        cleaned = lines[:start_idx] + lines[end_idx:]
+    removed = set()
+    for record in parse_beacon_note_metadata(note_text):
+        if not record["header"].startswith("BEACON (MD AST)"):
+            continue
+        start = record["line"] - 1
+        end = start + 1
+        while end < len(lines) and lines[end].strip() and lines[end].strip() != "---" and not lines[end].strip().startswith("BEACON ("):
+            end += 1
+        if end < len(lines) and lines[end].strip() == "---":
+            end += 1
+        removed.update(range(start, end))
+    cleaned = [row for idx, row in enumerate(lines) if idx not in removed]
 
     while cleaned and not cleaned[0].strip():
         cleaned.pop(0)
@@ -552,16 +552,17 @@ def _strip_md_ast_beacon_block(note_text: str | None) -> str:
 #   role=• ƒ _is_markdown_span_beacon_node(node),
 #   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Recognizes scoped MD SPAN navigation headers through the shared note reader; reverse export skips these nodes and preparation retains their metadata as explicit omission data.,
 # ]
 def _is_markdown_span_beacon_node(node: Dict[str, Any]) -> bool:
-    """Return True for Workflowy child nodes that represent Markdown SPAN beacons.
+    """Scoped navigation spans are omitted, never synthetic generated headings.
 
-    Executive decision (Dan): reverse Markdown round-trip currently ignores
-    Markdown SPAN beacons entirely. Markdown structure should be modeled using
-    headings/content blocks, not exported as synthetic SPAN beacon headings.
+    Pure preparation accounts for them; an inline body mention of the header
+    is not a reason to omit an ordinary heading and its descendants.
     """
-    note = str(node.get("note") or "")
-    return "BEACON (MD SPAN)" in note
+    from beacon_mutation_contract import parse_beacon_note_metadata
+    return any(r["header"].startswith("BEACON (MD SPAN)")
+               for r in parse_beacon_note_metadata(node.get("note")))
 
 
 # @beacon[
@@ -581,6 +582,7 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any], *, with_identi
     generated target always uses the current ancestor chain.
     """
     from beacon_mutation_contract import parse_beacon_note_metadata
+    from nexus_map_codebase import _markdown_path_identity
 
     collected = []
     counts = {}
@@ -632,10 +634,10 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any], *, with_identi
                 level = min(idx + 1, 64)
                 md_path_lines.append(f"{'#' * level} {ancestor_text}")
             rewritten_note = _rewrite_md_path_block_in_note(str(note), md_path_lines)
-            key = tuple(md_path_lines)
+            key = _markdown_path_identity(md_path_lines)
             counts[key] = counts.get(key, 0) + 1
             source_path = _extract_md_path_lines_from_note(str(note)) or md_path_lines
-            source_key = tuple(source_path)
+            source_key = _markdown_path_identity(source_path)
             source_counts[source_key] = source_counts.get(source_key, 0) + 1
             collected.append({"name": raw_name, "note": rewritten_note, "md_path": md_path_lines,
                               "occurrence": counts[key], "node_id": node.get("id") or node.get("uuid"),
@@ -747,13 +749,15 @@ def _markdown_span_sources(root):
 
 def _markdown_block_position(block, index, source):
     """Heading-relative evidence excludes metadata length and absolute line drift."""
-    anchor = block.get("anchor")
+    anchor = block.get("anchor") or next((a for a in reversed(index["anchors"])
+                                         if a["line"] < block["record"]["line"]), None)
     path = source._extract_md_path_from_note(anchor["node"].get("note")) if anchor else None
     same = [a for a in index["anchors"] if path and source._markdown_path_identity(
         source._extract_md_path_from_note(a["node"].get("note"))) == source._markdown_path_identity(path)]
     return {"md_path": path, "occurrence": same.index(anchor) + 1 if anchor in same else None,
             "heading_line": anchor["line"] if anchor else None,
-            "heading_relative_line": block["record"]["read_end_line"] - anchor["line"] if anchor else None,
+            "attachment": "attached_heading" if block.get("anchor") else "containing_heading" if anchor else "file_leading",
+            "heading_relative_line": ((block["record"]["read_end_line"] if block.get("anchor") else block["record"]["line"]) - anchor["line"]) if anchor else None,
             "intervening_prose_lines": list(block["gap"]["prose_lines"])}
 
 
@@ -771,6 +775,7 @@ def _markdown_generation_omissions(previous, final, root, headings, outcomes):
         return source.beacon_attachment_index(snapshot, structures["outline"], structures)
 
     before, after = index(previous), index(final)
+    source_records = source._beacon_edit_records(previous, "markdown")
     notes = []
     for heading in [*headings, *_markdown_span_sources(root)]:
         for number, metadata in enumerate(heading["source_records"]):
@@ -808,8 +813,10 @@ def _markdown_generation_omissions(previous, final, root, headings, outcomes):
             record["wrapper_range"][0] if record.get("wrapper_range") else record["opener_range"][0]:
             record["wrapper_range"][1] if record.get("wrapper_range") else record["read_end"]].hex(),
                     "record": record, "note_record": entry["metadata"] if entry else None,
-                    "paired_closes": [r for r in source._beacon_edit_records(previous, "markdown")
-                                      if r["marker"] == "close" and r.get("opener_line") == record["line"]]}
+                    "paired_closes": [{"record": r, "raw_bytes_hex": previous.raw_bytes[
+                        r["wrapper_range"][0] if r.get("wrapper_range") else r["opener_range"][0]:
+                        r["wrapper_range"][1] if r.get("wrapper_range") else r["read_end"]].hex()}
+                        for r in source_records if r["marker"] == "close" and r.get("opener_line") == record["line"]]}
         common = {"node_id": heading.get("node_id"), "name": heading.get("name"),
                   "file": previous.canonical_path, "id": fields.get("id"),
                   "kind": fields.get("kind"), "effective_kind": block["effective_kind"],
@@ -832,6 +839,15 @@ def _markdown_generation_omissions(previous, final, root, headings, outcomes):
                      else "reverse_markdown_span_not_supported" if block["effective_kind"] == "span"
                      else "heading_tags_removed" if entry and not heading.get("tagged")
                      else "source_block_not_re_emitted"})
+    for record in source_records:
+        if record["marker"] != "close" or record.get("opener_line"):
+            continue
+        rows.append({"node_id": None, "name": None, "file": previous.canonical_path,
+                     "id": record["fields"].get("id"), "kind": "close", "effective_kind": "close",
+                     "owning_heading": None, "reason": "unassigned_close_not_re_emitted",
+                     "original_metadata": {"fields": dict(record["fields"]), "record": record,
+                         "raw_bytes_hex": previous.raw_bytes[record["opener_range"][0]:record["read_end"]].hex()},
+                     "available_actions": actions})
     for n, entry in enumerate(notes):
         if n in used or entry["emitted"]:
             continue
@@ -866,7 +882,7 @@ def prepare_generated_markdown_beacons(generated_bytes, source_forest, previous_
     import hashlib
     import nexus_map_codebase as source
     from beacon_source import source_snapshot_from_bytes
-    from beacon_edits import BeaconEdit, BeaconEditPlan, verify_beacon_edit_plan, markdown_eof_edit_plan
+    from beacon_edits import BeaconEdit, BeaconEditPlan, verify_beacon_edit_plan
     from beacon_findings import make_beacon_finding
 
     root = source_forest if isinstance(source_forest, dict) else {"children": list(source_forest)}
@@ -950,8 +966,8 @@ def prepare_generated_markdown_beacons(generated_bytes, source_forest, previous_
         else:
             outcome["operation"] = "rehydrated_group" if outcome["success"] else "partial_group"
         outcomes.append(outcome)
-    eof = verify_beacon_edit_plan(markdown_eof_edit_plan(current), scanner=source._beacon_edit_records)
-    final = source_snapshot_from_bytes(eof["candidate_bytes"], current.canonical_path)
+    eof = _markdown_eof_preparation(current)
+    final = source_snapshot_from_bytes(eof["final_bytes"], current.canonical_path)
     analysis = _markdown_generation_analysis(final)
     findings = analysis["findings"]
     if analysis["inputs"]:
@@ -987,82 +1003,111 @@ def prepare_generated_markdown_beacons(generated_bytes, source_forest, previous_
                 "newlines": "retain_generated_physical_endings_with_local_metadata_and_eof", "line_endings": final.line_endings}}
 
 
+def _markdown_eof_preparation(snapshot):
+    """The text, file and whole-generation EOF adapters consume U02's ONE rule."""
+    from beacon_edits import markdown_eof_edit_plan, verify_beacon_edit_plan
+    plan = markdown_eof_edit_plan(snapshot)
+    proof = verify_beacon_edit_plan(plan)
+    if not proof["success"]:
+        return {**proof, "edit_plan": None}
+    before = len(snapshot.raw_bytes.decode("utf-8"))
+    final = proof["candidate_bytes"]
+    after = len(final.decode("utf-8"))
+    return {"success": True, "changed": bool(plan.edits), "edit_plan": plan, "final_bytes": final,
+            "before_chars": before, "after_chars": after, "delta_chars": after - before}
+
+
+def _normalize_generated_markdown_eof(text):
+    """Pure str compatibility surface over the byte/physical-row EOF authority."""
+    from beacon_source import source_snapshot_from_bytes
+    if not isinstance(text, str) or not text:
+        return ""
+    return _markdown_eof_preparation(source_snapshot_from_bytes(text.encode("utf-8"), "generated.md"))["final_bytes"].decode("utf-8")
+
+
+def _plan_markdown_duplicate_resolution(snapshot, selected_resolution=None):
+    """U05 current choices, optionally ONE explicit U06 request; never a keeper policy.
+
+    Request shape: finding_id, resolution and params from a current finding.
+    A stale/unoffered request is local data. Counts and rename rows are only
+    projections of the shared resolver's chosen physical opener states.
+    """
+    from beacon_resolutions import plan_beacon_resolution
+    import nexus_map_codebase as source
+
+    analysis = _markdown_generation_analysis(snapshot)
+    findings = analysis["findings"]
+    duplicates = [f for f in findings if f["code"] == "duplicate_id"]
+    result = {"changed": False, "duplicates": [{"beacon_id": f["beacon_id"],
+        "count": len(f["members"]), "renamed": []} for f in duplicates], "renamed_count": 0,
+        "findings": findings, "ambiguities": duplicates, "analysis_error": analysis["analysis_error"],
+        "edit_plan": None, "planned_renames": []}
+    if selected_resolution is None:
+        return result
+    finding = next((f for f in findings if f["finding_id"] == selected_resolution.get("finding_id")), None)
+    if finding is None:
+        return {**result, "success": False, "error_kind": "finding_not_found",
+                "error": "The selected finding is not current; re-list and choose its physical members."}
+    resolved = plan_beacon_resolution(snapshot, finding, selected_resolution.get("resolution"),
+                                      selected_resolution.get("params"), language="markdown")
+    result.update({k: v for k, v in resolved.items() if k != "finding"})
+    result["changed"] = False  # a pure plan is not a committed rename
+    plan = resolved.get("edit_plan")
+    if plan is not None:
+        records = {r["opener_range"][0]: r for r in source._beacon_edit_records(snapshot, "markdown")}
+        for state in plan.intended_state:
+            old = records.get(state["owner"])
+            new_id = state.get("fields", {}).get("id")
+            if old and old["marker"] == "open" and new_id and new_id != old["fields"].get("id"):
+                result["planned_renames"].append({"from": old["fields"].get("id"), "to": new_id,
+                                                  "comment_line": old["line"]})
+    return result
+
+
+# @beacon[
+#   id=markdown-generation@publish_generated_markdown_beacons,
+#   slice_labels=beacon-writeback,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Publishes a prepared generated-document plan once through U02's proof temp fsync final-hash and atomic replacement; no lease nesting retry rollback marker or independent source writer.,
+# ]
+def publish_generated_markdown_beacons(plan, *, before_final_hash=None):
+    """One atomic publication, against the preparation-start snapshot; no new claim.
+
+    The caller retains its existing generation claim until this commit returns.
+    A noncooperating save before the final hash leaves external bytes untouched.
+    The final hash-to-replace instruction race is U02's stated T2 limitation.
+    """
+    from beacon_edits import commit_beacon_edit_plan
+    return commit_beacon_edit_plan(plan, before_final_hash=before_final_hash)
+
+
 # @beacon[
 #   id=auto-beacon@reapply_markdown_ast_beacons-4n6x,
 #   role=ƒ reapply_markdown_ast_beacons(file_path: str, root_node, log_callback),
 #   slice_labels=nexus-md-header-path,ra-reconcile,ra-bulk-visible-apply,carto-js-ts-beacons,carto-rev-markdown-full,nexus--tags,
 #   kind=ast,
-#   comment=F12+3 phase 7 disk-write rehydrator. Walks Workflowy subtree for heading nodes whose current names carry trailing #tags and materializes exactly those as HTML-comment beacon blocks via update_beacon_from_node_markdown. Runs AFTER nexus_to_tokens emits beacon-free Markdown (phase 6).,
+#   comment=F12+3 compatibility adapter: one snapshot then pure all-heading rehydration and one U02 publication; returns every heading outcome and projects findings omissions and relocations through the legacy warnings channel. Protected phase 6 still writes early until J's R5 join.,
 # ]
 def reapply_markdown_ast_beacons(
     file_path: str,
     root_node: Dict[str, Any],
     log_callback: "Callable[[str], None] | None" = None,
 ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
-    """Rehydrate Markdown AST beacons onto a regenerated Markdown file.
+    """One-read/one-publication compatibility adapter over pure preparation.
 
-    Strategy:
-      1. Export beacon-free Markdown content from Workflowy.
-      2. Walk the Workflowy subtree for heading nodes whose current names have
-         trailing #tags. Existing BEACON (MD AST) note metadata is used only to
-         preserve stable fields (id/comment/kind/show_span), not as the beacon
-         existence condition.
-      3. Create/update the corresponding HTML comment beacon blocks on disk via
-         Cartographer's existing update_beacon_from_node_markdown helper.
+    Results contain ALL ordered heading outcomes, including unresolved items.
+    Warnings keep name/error/md_path/operation and add node/file/id and typed
+    finding/omission/relocation data. The protected caller already copies these
+    warnings into its job. Its old count calls every warning a skip; J's R5/R6
+    projection must distinguish diagnostics from failed headings.
 
-    Heading nodes without trailing #tags intentionally emit no beacon, even if
-    their cached note still contains stale BEACON (MD AST) metadata. Markdown
-    SPAN beacons are intentionally ignored.
-
-    Per-beacon failure policy (May 2026 hardening)
-    ----------------------------------------------
-    Individual beacon failures are NON-FATAL. If a single beacon's
-    `update_beacon_from_node_markdown` call returns an error or an
-    unexpected operation, the failure is recorded as a structured warning
-    entry (with name, error message, and md_path when available) and the
-    loop CONTINUES to the next beacon. The function only raises on
-    catastrophic conditions (helper not importable, helper not callable).
-
-    This protects long-running F12+3 runs from losing thousands of
-    successfully-written beacons because of a single anomalous node.
-    The caller is expected to:
-      - Inspect the returned warnings list.
-      - Mark the overall job status as `completed_with_warnings` if any
-        warnings are present.
-      - Persist warning details into the job log so the user can review.
-
-    Args:
-        file_path: Absolute path to the on-disk Markdown file.
-        root_node: Workflowy subtree root (from cache export).
-        log_callback: Optional callable that receives one line per beacon
-            attempt (success and skip). Designed to plug into the F12+3
-            pipeline's `_append_log` helper so each beacon's outcome is
-            captured in the per-job log file. The callable must be
-            best-effort and must not raise; this function wraps each
-            invocation in try/except.
-
-    Returns:
-        Tuple of (results, warnings) where:
-          - results: list of successful per-beacon helper result dicts
-          - warnings: list of dicts with shape
-              {"name": str, "error": str, "md_path": list[str] | None,
-               "operation": str | None}
-            One entry per skipped/failed beacon.
+    This phase-7 adapter cannot observe the pre-phase-6 file: the protected
+    pipeline has already written it. Forest-only omissions remain reportable;
+    original disk-only omissions/positions require J to pass the earlier snapshot
+    directly to ``prepare_generated_markdown_beacons`` before publishing once.
+    No Workflowy calls, leases or per-heading disk writes occur here.
     """
-    import importlib
-
-    try:
-        cartographer = importlib.import_module("nexus_map_codebase")
-    except Exception:
-        here = os.path.dirname(os.path.abspath(__file__))
-        candidate = os.path.join(here, "MCP_Servers", "workflowy_mcp")
-        if os.path.isdir(candidate) and candidate not in sys.path:
-            sys.path.insert(0, candidate)
-        cartographer = importlib.import_module("nexus_map_codebase")
-
-    helper = getattr(cartographer, "update_beacon_from_node_markdown", None)
-    if helper is None:
-        raise RuntimeError("update_beacon_from_node_markdown helper not available")
+    from beacon_source import read_source_snapshot
 
     def _emit_log(msg: str) -> None:
         # Best-effort log emit. Never let logging break the pipeline.
@@ -1079,104 +1124,34 @@ def reapply_markdown_ast_beacons(
             return s
         return s[:n - 3] + "..."
 
-    candidates = _collect_markdown_ast_beacon_nodes(root_node)
-    total_candidates = len(candidates)
+    snapshot = read_source_snapshot(file_path)
+    prepared = prepare_generated_markdown_beacons(snapshot.raw_bytes, root_node, snapshot)
+    results = prepared["outcomes"]
+    total_candidates = len(results)
     _emit_log(
         f"Phase 7: rehydrating Markdown AST beacons "
         f"({total_candidates} candidate(s) to process)."
     )
 
-    # Option C duplicate-sibling disambiguation (Dan June 2026): a single
-    # MD_PATH chain may be shared by N>1 sibling headings under one parent
-    # (e.g. two '## Dump Bay' under one Curation Capsule). Precompute each
-    # candidate's 1-based document-order occurrence among candidates that
-    # share its exact MD_PATH chain, so the downstream helper anchors each
-    # duplicate's beacon to the correct heading instead of fail-closing.
-    #
-    # Ordering invariant: _collect_markdown_ast_beacon_nodes sorts with a
-    # STABLE sort keyed by (len(md_path), md_path), so candidates with an
-    # identical chain stay adjacent AND retain their relative document order
-    # (the pre-order tree-walk order). A running per-chain counter therefore
-    # yields the true disk document-order occurrence, which equals the
-    # Workflowy sibling order F12 reconcile maintains.
-    occurrence_by_index: list[Optional[int]] = []
-    _chain_counts: Dict[tuple, int] = {}
-    for _name, _note, _md_path in candidates:
-        chain_key = tuple(_md_path) if _md_path else ()
-        nth = _chain_counts.get(chain_key, 0) + 1
-        _chain_counts[chain_key] = nth
-        occurrence_by_index.append(nth)
-    # Only chains that appear MORE THAN ONCE actually need an occurrence hint;
-    # for unique chains pass None so single-heading behaviour is unchanged.
-    _chain_totals: Dict[tuple, int] = dict(_chain_counts)
-
-    results: list[Dict[str, Any]] = []
+    committed = publish_generated_markdown_beacons(prepared["publication_plan"])
     warnings: list[Dict[str, Any]] = []
-    for idx, (name, note, md_path) in enumerate(candidates, start=1):
+    for idx, result in enumerate(results, start=1):
+        name, md_path = result["name"], result["md_path"]
         depth = len(md_path) if md_path else 0
-        chain_key = tuple(md_path) if md_path else ()
-        occurrence = (
-            occurrence_by_index[idx - 1]
-            if _chain_totals.get(chain_key, 0) > 1
-            else None
-        )
-        try:
-            result = helper(file_path, name, note, occurrence=occurrence)
-        except Exception as exc:  # noqa: BLE001
-            warnings.append({
-                "name": name,
-                "error": f"helper raised exception: {exc!r}",
-                "md_path": list(md_path) if md_path else None,
-                "operation": None,
-            })
-            _emit_log(
-                f"  beacon[{idx}/{total_candidates}] depth={depth} "
-                f"name={_short_name(name)!r} -> SKIPPED (helper raised: {exc!r})"
-            )
-            continue
-
-        if not isinstance(result, dict):
-            warnings.append({
-                "name": name,
-                "error": f"unexpected non-dict helper result: {result!r}",
-                "md_path": list(md_path) if md_path else None,
-                "operation": None,
-            })
-            _emit_log(
-                f"  beacon[{idx}/{total_candidates}] depth={depth} "
-                f"name={_short_name(name)!r} -> SKIPPED (non-dict result: {result!r})"
-            )
-            continue
-
-        if result.get("error"):
-            err_str = str(result.get("error"))
-            warnings.append({
-                "name": name,
-                "error": err_str,
-                "md_path": list(md_path) if md_path else None,
-                "operation": str(result.get("operation") or "") or None,
-            })
-            _emit_log(
-                f"  beacon[{idx}/{total_candidates}] depth={depth} "
-                f"name={_short_name(name)!r} -> SKIPPED (error: {err_str})"
-            )
-            continue
-
-        op = str(result.get("operation") or "")
-        if op not in {"created_beacon", "updated_beacon", "noop"}:
-            warnings.append({
-                "name": name,
-                "error": f"unexpected operation: {op!r}",
-                "md_path": list(md_path) if md_path else None,
-                "operation": op or None,
-            })
-            _emit_log(
-                f"  beacon[{idx}/{total_candidates}] depth={depth} "
-                f"name={_short_name(name)!r} -> SKIPPED (unexpected operation: {op!r})"
-            )
-            continue
-
-        results.append(result)
+        result["publication"] = committed
+        if not committed["success"]:
+            result.update(success=False, prepared_operation=result["operation"], operation="noop",
+                          error=committed.get("error"), error_kind=committed.get("error_kind"))
+        if not result["success"]:
+            error = result.get("error") or "; ".join(r.get("error", "") for r in result["records"] if not r.get("success"))
+            warnings.append({"name": name, "error": error, "md_path": md_path,
+                "operation": result["operation"], "node_id": result["node_id"], "file_path": file_path,
+                "beacon_id": result.get("beacon_id"), "beacon_ids": [r.get("beacon_id") for r in result["records"]], "outcome": result})
+        for field_error in (e for r in result["records"] for e in r.get("field_errors", [])):
+            warnings.append({"name": name, "error": "A metadata field remains unresolved.", "md_path": md_path,
+                "operation": result["operation"], "file_path": file_path, "node_id": result["node_id"],
+                "beacon_id": result.get("beacon_id"), "field_error": field_error})
+        op = result["operation"] if result["success"] else "SKIPPED"
         beacon_id = str(result.get("beacon_id") or result.get("id") or "")
         beacon_id_part = f" id={beacon_id}" if beacon_id else ""
         _emit_log(
@@ -1184,10 +1159,20 @@ def reapply_markdown_ast_beacons(
             f"name={_short_name(name)!r} -> {op}{beacon_id_part}"
         )
 
-    _emit_log(
-        f"Phase 7 complete: {len(results)} written, {len(warnings)} skipped "
-        f"({total_candidates} total)."
-    )
+    for kind, rows in (("finding", prepared["findings"]), ("omission", prepared["omissions"]),
+                       ("relocation", prepared["relocations"])):
+        for row in rows:
+            warnings.append({"name": row.get("name") or row.get("beacon_id") or row.get("id") or file_path,
+                "error": row.get("message") or row.get("reason"), "md_path": row.get("target", {}).get("md_path"),
+                "operation": kind, "file_path": file_path, "type": "beacon_" + kind, kind: row})
+    if prepared["analysis_error"]:
+        warnings.append({"name": file_path, "error": "Beacon analysis failed; heading preparation still published.",
+                         "md_path": None, "operation": "analysis_error", "analysis_error": prepared["analysis_error"]})
+    if not committed["success"] and not results:
+        warnings.append({"name": file_path, "error": committed.get("error"), "md_path": None,
+                         "operation": "publication_failed", "publication": committed})
+    written = sum(bool(r["success"]) for r in results)
+    _emit_log(f"Phase 7 complete: {written} written, {total_candidates - written} skipped ({total_candidates} total).")
     return results, warnings
 
 
@@ -1367,8 +1352,11 @@ def clean_html_entities(markdown_text: str) -> str:
 #   role=main,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Standalone JSON-to-Markdown CLI prepares all generated heading metadata findings omissions and EOF against one pre-generation target snapshot then publishes once through U02; reports actual heading and warning counts.,
 # ]
 def main() -> None:
+    """Generate from a supplied forest with the same preparation/publication seam."""
+    from beacon_source import read_source_snapshot, source_snapshot_from_bytes
     parser = argparse.ArgumentParser(
         description="Convert NEXUS JSON to normalized Markdown (round-trip test)"
     )
@@ -1386,6 +1374,12 @@ def main() -> None:
     
     nexus_path = args.json_path
     output_path = args.output
+    try:
+        previous = read_source_snapshot(output_path)
+        source_exists = True
+    except FileNotFoundError:
+        previous = source_snapshot_from_bytes(b"", os.path.realpath(output_path))
+        source_exists = False
 
     # Load NEXUS JSON
     with open(nexus_path, "r", encoding="utf-8") as f:
@@ -1420,17 +1414,24 @@ def main() -> None:
         body_clean = final_markdown.lstrip("\n")
         final_markdown = f"---\n{frontmatter_clean}\n---\n\n{body_clean}"
     
-    # Write output
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(final_markdown)
-
-    beacon_results = reapply_markdown_ast_beacons(output_path, root_for_render)
+    prepared = prepare_generated_markdown_beacons(final_markdown.encode("utf-8"), root_for_render,
+                                                 previous, source_exists=source_exists)
+    publication = publish_generated_markdown_beacons(prepared["publication_plan"])
+    if not publication["success"]:
+        raise RuntimeError(publication.get("error") or "Markdown publication failed")
 
     print(f"\n{'='*60}")
     print(f"ROUND-TRIP COMPLETE")
     print(f"Output file: {output_path}")
-    print(f"Output size: {len(final_markdown)} chars")
-    print(f"Markdown AST beacons reapplied: {len(beacon_results)}")
+    print(f"Output size: {len(prepared['final_bytes'].decode('utf-8'))} chars")
+    print(f"Markdown AST beacons reapplied: {sum(bool(r['success']) for r in prepared['outcomes'])}")
+    print(f"Findings: {len(prepared['findings'])}; omissions: {len(prepared['omissions'])}; relocations: {len(prepared['relocations'])}")
+    for key in ("findings", "omissions", "relocations"):
+        for row in prepared[key]:
+            print(json.dumps({key: row}, ensure_ascii=False))
+    for row in prepared["outcomes"]:
+        if not row["success"] or row.get("field_errors"):
+            print(json.dumps({"heading_outcome": row}, ensure_ascii=False))
     print(f"{'='*60}\n")
 
 

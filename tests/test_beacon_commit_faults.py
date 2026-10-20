@@ -238,16 +238,15 @@ def test_process_death_leaves_old_or_whole_new_source(tmp_path, point):
 
 
 # Inventory 1: U02-owned paths and the explicitly dispositioned exceptions.
-# Counts include temp creation and publication, not just open-w. The CLI and
-# unwired server helper are not daemon beacon publication paths. Phase 6 is
-# deliberately outstanding for U08/U09/J, not silently treated as migrated.
+# Counts include temp creation and publication, not just open-w. U08's Markdown
+# CLI now delegates to the publisher. Protected phase 6 remains J's R5 join;
+# the unwired server helper is not an owned reachable beacon publication path.
 OWNED_PATH_WRITE_INVENTORY = {
     ("beacon_edits.py", "commit_beacon_edit_plan"): (3, "the sole binary publisher"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "run_markdown_generate_pipeline"): (1, "protected phase-6 publication; outstanding U08/U09/J"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_job_payload"): (1, "job JSON, not source"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_append_log"): (1, "job log, not source"),
     ("nexus_map_codebase.py", "<module>"): (1, "__main__ CLI JSON output, not daemon source publication"),
-    ("markdown_roundtrip.py", "main"): (1, "standalone Markdown generation CLI; unchanged, dispositioned"),
     ("src/workflowy_mcp/server.py", "_maybe_create_ast_beacon_from_tags"): (1, "unwired helper retained, not an owned reachable writer"),
 }
 
@@ -324,9 +323,10 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
              "_normalize_duplicate_ast_beacons_python", "_normalize_duplicate_ast_beacons_js_ts",
              "normalize_beacon_comment_field_aliases_in_file", "repair_markdown_c0_controls_on_disk",
              "_normalize_markdown_file_eof", "_disambiguate_duplicate_beacon_ids_in_file",
+             "prepare_generated_markdown_beacons", "publish_generated_markdown_beacons", "reapply_markdown_ast_beacons",
              *("update_beacon_from_node_" + lang for lang in ("python", "js_ts", "vue", "markdown", "sql", "shell", "yaml"))}
     found = set()
-    for file in ("nexus_map_codebase.py", "src/workflowy_mcp/markdown_generate_pipeline.py"):
+    for file in ("nexus_map_codebase.py", "src/workflowy_mcp/markdown_generate_pipeline.py", "markdown_roundtrip.py"):
         for function in ast.walk(ast.parse(sources[file])):
             if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name in owned:
                 found.add(function.name)
