@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
+from dataclasses import dataclass, field
 import os
 import sys
 from pathlib import Path
@@ -47,12 +48,14 @@ if str(_THIS_DIR) not in sys.path:
 
 # THE ONE shared beacon field parser (multi-line values; stdlib-only module,
 # so this import never touches the nexus_map_codebase load cycle).
-from beacon_mutation_contract import parse_beacon_field_lines  # noqa: E402
+from beacon_mutation_contract import parse_beacon_note_metadata  # noqa: E402
 from beacon_source import (  # noqa: E402
+    SourceSnapshot,
     _beacon_comment_rows,
     _source_line_view,
     read_source_snapshot,
     scan_beacon_structure,
+    source_snapshot_from_bytes,
     source_lexical_evidence,
 )
 
@@ -83,6 +86,276 @@ except Exception as e:  # noqa: BLE001
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=beacon-snippet@BeaconSnippetResult,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=One snippet observation and selected projection: source snapshot, own block, anchor, core lines, paired close geometry, strategy and findings; legacy tuples and serializable locations delegate to this model.,
+# ]
+@dataclass
+class BeaconSnippetResult:
+    """One immutable source observation and its selected readable projection.
+
+    The close record is geometry, never partly included in a closed span's
+    text (U07 ruling A). Compatibility tuples are projections of this result.
+    """
+
+    snapshot: SourceSnapshot
+    file_lines: List[str]
+    own_block: dict | None
+    selected_anchor: dict | None
+    core_start_line: int
+    core_end_line: int
+    beacon_line: int
+    context: int = 0
+    resolution_strategy: str = "beacon"
+    findings: List[dict] = field(default_factory=list)
+    paired_close: dict | None = None
+    evidence: dict = field(default_factory=dict)
+
+    def metadata(self) -> dict:
+        """Serializable compatibility metadata; original bytes stay internal."""
+        return {"resolution_strategy": self.resolution_strategy,
+                "confidence": 0.0 if self.resolution_strategy == "degraded" else 1.0,
+                "ambiguity": "none", "candidates": None,
+                "location": self.location(), "findings": self.findings, **self.evidence}
+
+    def location(self) -> dict:
+        """Expose U01's own/close extents and pair state without another scan."""
+        record = self.own_block
+        return {"file_path": self.snapshot.canonical_path,
+                "beacon_id": record["fields"].get("id") if record else None,
+                "beacon_line": self.beacon_line,
+                "core_start_line": self.core_start_line, "core_end_line": self.core_end_line,
+                "anchor": nexus_map_codebase._beacon_anchor_descriptor(self.selected_anchor),
+                "block": _snippet_record_location(record),
+                "span": {"pair_state": record["pair_state"], "closed": record["closed"],
+                         "inner_lines": record["inner_lines"], "inner_range": record["inner_range"],
+                         "section": record["section"], "close": _snippet_record_location(self.paired_close)}
+                if record and (record["fields"].get("kind") or "span") == "span" else None}
+
+    def window_tuple(self) -> Tuple[int, int, List[str], int, int, int]:
+        """The historical six-field private window shape, with normal padding."""
+        return (max(1, self.core_start_line - self.context),
+                min(len(self.file_lines), self.core_end_line + self.context), self.file_lines,
+                self.core_start_line, self.core_end_line, self.beacon_line)
+
+    def legacy_tuple(self) -> Tuple[int, int, List[str], int, int, int, dict]:
+        """Keep the seven-field public API without a competing window reader."""
+        return (*self.window_tuple(), self.metadata())
+
+
+def _snippet_record_location(record: dict | None) -> dict | None:
+    if record is None:
+        return None
+    return {key: record.get(key) for key in (
+        "line", "end_line", "read_end_line", "line_extent", "opener_range", "bracket_range",
+        "wrapper_range", "wrapper_open_range", "wrapper_close_range", "complete",
+        "terminated_by", "pair_state", "closed", "close_line", "opener_line", "section")}
+
+
+def _paired_span_for_id(lines: List[str], language: str, beacon_id: str) -> Optional[Tuple[int, int]]:
+    """Legacy inner-range adapter; all recognition/pairing belongs to U01."""
+    snapshot = _source_line_view(lines)
+    records = scan_beacon_structure(snapshot, language, evidence=source_lexical_evidence(snapshot, language))
+    matches = [record for record in records if record["marker"] == "open"
+               and record["fields"].get("id") == beacon_id.strip()]
+    if len(matches) != 1 or not matches[0]["closed"]:
+        return None
+    return matches[0]["inner_lines"]
+
+
+def _snippet_lines(snapshot: SourceSnapshot, language: str) -> List[str]:
+    if language == "markdown":
+        return nexus_map_codebase._markdown_source_lines(
+            nexus_map_codebase._strip_disallowed_markdown_control_chars(snapshot.parse_text))
+    return list(snapshot.physical_lines)
+
+
+def _snippet_outline(snapshot: SourceSnapshot, language: str) -> tuple[list, list]:
+    builder = {"python": nexus_map_codebase.parse_file_outline,
+               "js_ts": nexus_map_codebase.parse_js_ts_outline,
+               "vue": nexus_map_codebase.parse_vue_outline,
+               "markdown": nexus_map_codebase.parse_markdown_structure}.get(language)
+    errors = []
+    if builder is None:
+        return [], errors
+    try:
+        outline = builder(snapshot.canonical_path, snapshot=snapshot, diagnostics=errors)
+        for node in _iter_outline_nodes(outline):
+            if "Parse Error" in str(node.get("name") or ""):
+                errors.append({"record": "outline_error", "exception": str(node.get("note") or "")})
+        return outline, errors
+    except Exception as error:
+        return [], [{"record": "outline_error", "exception": f"{type(error).__name__}: {error}"}]
+
+
+# @beacon[
+#   id=beacon-snippet@_snippet_structures,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Projects one snapshot into U01 structural records and supplied outline; Vue scans only its actual SFC sections and every other language uses the shared lexical-evidence scanner without a second block or close grammar.,
+# ]
+def _snippet_structures(snapshot: SourceSnapshot, language: str, outline: list) -> dict:
+    """Thread the caller's observation/outline through the one section grammar."""
+    if language == "vue":
+        pairs = nexus_map_codebase._vue_section_records(snapshot)
+        records = [record for _section, rows in pairs for record in rows]
+        sections = [section for section, _rows in pairs]
+    else:
+        records = scan_beacon_structure(snapshot, language,
+                                        evidence=source_lexical_evidence(snapshot, language))
+        sections = None
+    return {"language": language, "records": records, "sections": sections, "outline": outline}
+
+
+def _snippet_read_extent(snapshot: SourceSnapshot, record: dict) -> Tuple[int, int]:
+    start, end = record["line"], record["read_end_line"]
+    if record["wrapper_dedicated"] and record["wrapper_open_range"]:
+        start = bisect_right(snapshot.byte_offsets, record["wrapper_open_range"][0])
+        if record["wrapper_range"]:
+            end = bisect_right(snapshot.byte_offsets, record["wrapper_range"][1] - 1)
+    return start, end
+
+
+def _markdown_heading_rows(outline: list) -> List[dict]:
+    """Project the canonical heading authority, shared by id and MD_PATH reads."""
+    import re
+    headings = []
+    for node in _iter_outline_nodes(outline):
+        md_path = nexus_map_codebase._extract_md_path_from_note(node.get("note"))
+        line = node.get("_md_heading_line")
+        if md_path and isinstance(line, int) and line > 0:
+            path = []
+            for component in md_path:
+                match = re.match(r"^(#{1,64})\s*(.*)$", component.strip())
+                if match:
+                    path.append((len(match[1]), nexus_map_codebase.whiten_text_for_header_compare(match[2].strip()).casefold()))
+            if path:
+                headings.append({"level": path[-1][0], "path": path, "start_line": line, "node": node})
+    return sorted(headings, key=lambda heading: heading["start_line"])
+
+
+def _markdown_heading_end(headings: List[dict], index: int, n: int, brief: bool) -> int:
+    level = 64 if brief else headings[index]["level"]
+    return next((other["start_line"] - 1 for other in headings[index + 1:]
+                 if other["level"] <= level), n)
+
+
+def _snippet_explicit_range(snapshot: SourceSnapshot, language: str, record: dict,
+                            records: list, outline: list, lines: list) -> tuple[int, int] | None:
+    """Resolve legacy text anchors, never by treating them as beacon metadata."""
+    fields = record["fields"]
+    needle = nexus_map_codebase.normalize_for_match(fields.get("start_snippet") or "")
+    if not needle:
+        return None
+    if language == "markdown":
+        beacon = {**fields, "kind": "span", "comment_line": record["line"]}
+        nexus_map_codebase._markdown_beacon_snippet_range(beacon, lines, records)
+        a, b = beacon.get("span_lineno_start"), beacon.get("span_lineno_end")
+        return (a, b) if isinstance(a, int) and isinstance(b, int) else None
+    metadata = {line for r in records for line in range(r["line"], r["read_end_line"] + 1)}
+    rows = _beacon_comment_rows(snapshot, language, record["section"]["start_line"],
+                                record["section"]["end_line"], source_lexical_evidence(snapshot, language))
+    comments = {row["line"] for row in rows if row["form"]}
+    candidates = [i for i in range(record["section"]["start_line"], record["section"]["end_line"] + 1)
+                  if i not in metadata and i not in comments and needle in nexus_map_codebase.normalize_for_match(lines[i - 1])]
+    after = [i for i in candidates if i > record["line"]]
+    start = candidates[0] if len(candidates) == 1 else after[0] if len(after) == 1 else None
+    if start is None:
+        return None
+    end_needle = nexus_map_codebase.normalize_for_match(fields.get("end_snippet") or "")
+    if end_needle:
+        end = next((i for i in range(start, record["section"]["end_line"] + 1)
+                    if i not in metadata and end_needle in nexus_map_codebase.normalize_for_match(lines[i - 1])), None)
+        return (start, end) if end is not None else None
+    enclosing = [node for node in _iter_outline_nodes(outline)
+                 if isinstance(node.get("orig_lineno_start_unused"), int)
+                 and node["orig_lineno_start_unused"] <= start <= (node.get("orig_lineno_end_unused") or 0)]
+    end = min((node["orig_lineno_end_unused"] for node in enclosing), default=record["section"]["end_line"])
+    return start, end
+
+
+# @beacon[
+#   id=beacon-snippet@get_beacon_snippet_result,
+#   slice_labels=ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+#   comment=Builds one typed read from a single immutable source snapshot, shared structural records and physical attachment; includes own metadata and full AST or paired/open-only span, keeps the close as geometry outside closed text and preserves bounded degraded reads.,
+# ]
+def get_beacon_snippet_result(file_path: str, beacon_id: str, context: int = 0, *,
+                              snapshot: SourceSnapshot | None = None, target: dict | None = None) -> BeaconSnippetResult:
+    """Resolve a beacon through U01/U03, never a close or substring-id scan.
+
+    A supplied snapshot belongs to the caller and is never reopened. A span's
+    open-only state is normal; content degradation does not discard its window.
+    """
+    if nexus_map_codebase is None:
+        raise RuntimeError("nexus_map_codebase could not be imported")
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    language = {".py": "python", ".js": "js_ts", ".jsx": "js_ts", ".ts": "js_ts", ".tsx": "js_ts",
+                ".vue": "vue", ".md": "markdown", ".markdown": "markdown", ".sql": "sql",
+                ".sh": "shell", ".yaml": "yaml", ".yml": "yaml"}.get(Path(file_path).suffix.lower())
+    if language is None:
+        raise RuntimeError(f"Unsupported file extension for beacon snippets: {Path(file_path).suffix}")
+    lines = _snippet_lines(snapshot, language)
+    outline, errors = _snippet_outline(snapshot, language)
+    structures = _snippet_structures(snapshot, language, outline)
+    selection = nexus_map_codebase.select_beacon_block_for_node(
+        snapshot, structures, {**(target or {}), "note_beacon_id": beacon_id.strip(), "operation": "read"})
+    block = selection.get("block")
+    if block is None:
+        raise RuntimeError(f"Beacon id {beacon_id!r} not uniquely found in {language} file {file_path!r}: "
+                           f"{selection.get('error') or selection['status']}")
+    own = block["record"]
+    # The selector's id-only leg need not select an anchor; the shared index
+    # still carries this physical block's current independent attachment.
+    anchor = block.get("anchor")
+    top, metadata_end = _snippet_read_extent(snapshot, own)
+    grammar = "markdown" if language == "vue" and own["section"]["type"] == "template_element" else "js_ts" if language == "vue" else language
+    context_bounds = _comment_block_span_from_records(lines, own["line"], grammar,
+                                                      snapshot=snapshot, records=structures["records"], own=own)
+    if context_bounds:
+        top = min(top, context_bounds[0])
+    close = next((r for r in structures["records"] if own["closed"]
+                  and r["line"] == own["close_line"] and r["marker"] == "close"
+                  and r["section"] == own["section"]), None)
+    strategy = "beacon"
+    if block["effective_kind"] == "ast" and anchor is not None:
+        if language == "markdown":
+            headings = _markdown_heading_rows(outline)
+            index = next(i for i, h in enumerate(headings) if h["start_line"] == anchor["line"])
+            labels = (own["fields"].get("slice_labels") or "").split(",")
+            brief = any(label.strip() == "b" or label.strip().startswith("b-") for label in labels)
+            end = _markdown_heading_end(headings, index, len(lines), brief)
+        else:
+            node = anchor["node"]
+            top = min(top, int(node.get("orig_lineno_start_unused") or anchor["line"]))
+            end = int(node.get("orig_lineno_end_unused") or anchor["line"])
+    elif (own["fields"].get("kind") or "span").strip().lower() == "span":
+        explicit = _snippet_explicit_range(snapshot, grammar, own, structures["records"], outline, lines)
+        if own["fields"].get("start_snippet") and explicit is None:
+            strategy = "degraded"
+        if explicit is not None:
+            top, end = min(top, explicit[0]), explicit[1]
+        elif own["closed"]:
+            # Ruling A: do not partly show an owned wrapper of the close.
+            end = _snippet_read_extent(snapshot, close)[0] - 1
+        else:
+            end = own["section"]["end_line"]
+    else:
+        # An outline failure or lost attachment retains readable own metadata,
+        # not a fabricated successful AST body or a whole-file refusal.
+        end = max(metadata_end, block.get("next_code_line") or metadata_end)
+        strategy = "degraded"
+    if errors:
+        strategy = "degraded"
+    if not own["complete"] or own["literal_certainty"] == "uncertain" or own["pair_state"] == "ambiguous":
+        strategy = "degraded"
+    return BeaconSnippetResult(snapshot, lines, own, anchor, top, max(metadata_end, end), own["line"],
+                               context=context, resolution_strategy=strategy, paired_close=close,
+                               evidence={"outline_errors": errors} if errors else {})
+
+
 def _read_lines(path: str) -> List[str]:
     """Read the shared BOM-free physical-line view, without changing the file."""
     return list(read_source_snapshot(path).physical_lines)
@@ -92,51 +365,53 @@ def _read_lines(path: str) -> List[str]:
 #   id=beacon-snippet@_comment_block_span_from_records,
 #   slice_labels=ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
-#   comment=Includes the selected scanner record's complete readable metadata and contiguous ordinary comments; stops at foreign structural records, stray bracket metadata or code, using the shared lexical comment rows rather than a private block-end scan.,
+#   comment=Reuses the supplied snapshot and records for complete own metadata plus ordinary comment context; section-local lexical rows stop at foreign records, stray bracket metadata or code without reopening source or scanning for block ends.,
 # ]
 def _comment_block_span_from_records(
-    lines: List[str], comment_line: int, language: str,
+    lines: List[str], comment_line: int, language: str, *,
+    snapshot: SourceSnapshot | None = None, records: list | None = None, own: dict | None = None,
 ) -> Optional[Tuple[int, int]]:
     """Project one own-block context window from U01's geometry.
 
-    The rows are an in-memory adapter over the caller's observed source, not
+    Supplied snapshot/records are reused; legacy rows adapt in memory, never
     another file read. Blank gaps can connect ordinary comments but are never
     themselves used to widen the window. A neighbour's entire readable extent
     (including its owned wrapper) is a boundary in either direction.
     """
     if not 1 <= comment_line <= len(lines):
         return None
-    snapshot = _source_line_view(lines)
-    evidence = source_lexical_evidence(snapshot, language)
-    records = scan_beacon_structure(snapshot, language, evidence=evidence)
-    own = next((r for r in records if r["marker"] == "open" and r["line"] == comment_line), None)
+    snapshot = snapshot if snapshot is not None else _source_line_view(lines)
+    section = own["section"] if own is not None else {"start_line": 1, "end_line": len(lines)}
+    first, last = section["start_line"], section["end_line"]
+    if section.get("start_byte") is not None:
+        left, right = section["start_byte"], section["end_byte"]
+        local = source_snapshot_from_bytes(snapshot.raw_bytes[left:right])
+        evidence = [{**row, "start": row["start"] + left, "end": row["end"] + left}
+                    for row in source_lexical_evidence(local, language)]
+    else:
+        evidence = source_lexical_evidence(snapshot, language)
+    records = records if records is not None else scan_beacon_structure(snapshot, language, evidence=evidence)
+    own = own if own is not None else next((r for r in records if r["marker"] == "open" and r["line"] == comment_line), None)
     if own is None:
         return None
 
-    def readable_extent(record: dict) -> Tuple[int, int]:
-        start, end = record["line"], record["read_end_line"]
-        if record["wrapper_dedicated"] and record["wrapper_open_range"]:
-            start = bisect_right(snapshot.byte_offsets, record["wrapper_open_range"][0])
-            if record["wrapper_range"]:
-                end = bisect_right(snapshot.byte_offsets, record["wrapper_range"][1] - 1)
-        return start, end
-
-    top, bottom = readable_extent(own)
+    top, bottom = _snippet_read_extent(snapshot, own)
     foreign = set()
     for record in records:
         if record is not own:
-            a, b = readable_extent(record)
+            a, b = _snippet_read_extent(snapshot, record)
             foreign.update(range(a, b + 1))
-    rows = _beacon_comment_rows(snapshot, language, 1, len(lines), evidence)
+    rows = {row["line"]: row for row in _beacon_comment_rows(
+        snapshot, language, first, last, evidence, section.get("start_byte"), section.get("end_byte"))}
     for direction, origin in ((-1, top - 1), (1, bottom + 1)):
         line = origin
-        while 1 <= line <= len(lines):
+        while first <= line <= last:
             if line in foreign:
                 break
             if not lines[line - 1].strip():
                 line += direction
                 continue
-            row = rows[line - 1]
+            row = rows[line]
             if not row["form"] or row["text"].startswith("]"):
                 break
             if direction < 0:
@@ -335,6 +610,7 @@ def _build_candidates_list(cands: List[dict]) -> List[dict]:
 #   role=_resolve_ast_node_heuristic_shared,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Preserves the Python and JS/TS heuristic stages while building outline and physical lines from one binary snapshot; source is never reopened for the outline.,
 # ]
 def _resolve_ast_node_heuristic_shared(
     file_path: str,
@@ -357,7 +633,7 @@ def _resolve_ast_node_heuristic_shared(
         context: Number of lines of padding to include above/below the
             resolved core span.
         parse_outline_fn: Language-specific outline parser. Must accept
-            ``(file_path)`` and return a list of NEXUS outline dicts.
+            ``(file_path, snapshot=...)`` and return outline dicts without IO.
         classify_node_name_fn: Language-specific name classifier. Must accept
             a raw display label and return ``(simple_name, expected_type)``.
         language_label: Human-readable language tag woven into the
@@ -376,11 +652,12 @@ def _resolve_ast_node_heuristic_shared(
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
 
-    lines = _read_lines(file_path)
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
     n = len(lines)
 
     try:
-        outline_nodes = parse_outline_fn(file_path)
+        outline_nodes = parse_outline_fn(file_path, snapshot=snapshot)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
             f"Failed to parse {language_label} outline for {file_path}: {e}"
@@ -640,118 +917,15 @@ def _js_ts_resolve_ast_node_heuristic(
 #   role=ƒ _python_find_closing_beacon_span(lines: List[str], beacons: List[dict], target_id: str),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility delegate only: U01 lexical records decide the unique exact Python pair and its inner range, including an empty pair; production reads consume those records directly.,
 # ]
 def _python_find_closing_beacon_span(
     lines: List[str],
     beacons: List[dict],
     target_id: str,
 ) -> Optional[Tuple[int, int]]:
-    """If there are two snippet-less beacons with the same id, treat them as
-    an open/close delimiter pair and return a (start_line, end_line) span.
-
-    Semantics (snippet-only, local to this CLI):
-    - We scan the parsed beacon list for entries whose id matches target_id.
-    - If the first two matches both have no start_snippet/end_snippet, we
-      treat the first as the opener and the second as the closer.
-    - The content span is:
-        (end_of_open_block + 1) .. (close_comment_line - 1)
-      where end_of_open_block is the line whose text contains "]" in the
-      beacon block that starts at open_comment_line.
-    - If that range is empty or inverted, we return None and let the caller
-      fall back to existing heuristics.
-    """
-
-    # @beacon[
-    #   id=auto-beacon@_python_find_closing_beacon_span._block_end_lineno-6i2j,
-    #   role=_python_find_closing_beacon_span._block_end_lineno,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _block_end_lineno(comment_line: int) -> int:
-        j = max(1, int(comment_line))
-        n = len(lines)
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            # For Python, beacon metadata lines are usually comments starting
-            # with '#', but we only care about the first line that contains ']'.
-            body = raw.lstrip("#").lstrip() if raw.startswith("#") else raw
-            if "]" in body:
-                return j
-            j += 1
-        return int(comment_line) or 1
-
-    tid = target_id.strip()
-    if not tid:
-        return None
-
-    # Find the first snippet-less opener for this id in the parsed beacons.
-    open_b: Optional[dict] = None
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if bid != tid:
-            continue
-        if b.get("start_snippet") or b.get("end_snippet"):
-            continue
-        open_b = b
-        break
-
-    if not open_b:
-        return None
-
-    open_comment = int(open_b.get("comment_line") or 1)
-    open_end = _block_end_lineno(open_comment)
-    n = len(lines)
-
-    # Scan forward for a @beacon-close[...] block with matching id.
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("#"):
-            body = raw.lstrip("#").lstrip()
-        else:
-            body = raw
-
-        if "@beacon-close[" not in body:
-            j += 1
-            continue
-
-        # Collect full close block
-        block_lines: List[str] = [body]
-        close_comment = j
-        k = j + 1
-        while k <= n:
-            raw2 = lines[k - 1].lstrip()
-            if raw2.startswith("#"):
-                body2 = raw2.lstrip("#").lstrip()
-            else:
-                body2 = raw2
-            block_lines.append(body2)
-            if "]" in body2:
-                break
-            k += 1
-
-        # Parse fields to get id
-        field_texts: list[str] = []
-        inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-        for raw_line in inner:
-            text = raw_line.strip()
-            if not text or text.startswith("@beacon-close"):
-                continue
-            field_texts.append(text)
-        # THE ONE shared field parser (beacon_mutation_contract): a line
-        # starts a field only with a known key + '='; others continue it.
-        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
-
-        close_id = (fields.get("id") or "").strip()
-        if close_id == tid:
-            core_lo = open_end + 1
-            core_hi = close_comment - 1
-            if core_lo <= core_hi:
-                return core_lo, core_hi
-
-        j = k + 1
-
-    return None
+    """Compatibility delegate to U01's exact Python pair, including empty pairs."""
+    return _paired_span_for_id(lines, "python", target_id)
 
 
 # @beacon[
@@ -759,52 +933,16 @@ def _python_find_closing_beacon_span(
 #   role=ƒ _python_find_ast_node_for_beacon(outline_nodes: List[dict], beacon_id: str),
 #   slice_labels=model-forward,ra-snippet-range-ast-beacon-py,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility-only unique AST metadata lookup through scoped BEACON header records; never first-match selection or span-text id parsing, and production extraction selects via U03.,
 # ]
 def _python_find_ast_node_for_beacon(
     outline_nodes: List[dict], beacon_id: str
 ) -> Optional[dict]:
-    """Search the Cartographer AST outline tree for an AST beacon with id.
-
-    We rely on nexus_map_codebase.apply_python_beacons behavior:
-    - For kind=ast beacons, it appends a block like:
-
-        BEACON (AST)
-        id: model:forward@1
-        role: model:forward
-        slice_labels: model-forward
-        kind: ast
-
-      into the node's note.
-
-    We scan all nodes' notes for such a block and match the id.
-    """
-
-    # @beacon[
-    #   id=auto-beacon@_python_find_ast_node_for_beacon.iter_nodes-aphb,
-    #   role=_python_find_ast_node_for_beacon.iter_nodes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def iter_nodes(nodes: Iterable[dict]) -> Iterable[dict]:
-        for n in nodes:
-            if isinstance(n, dict):
-                yield n
-                for ch in n.get("children") or []:
-                    if isinstance(ch, dict):
-                        yield from iter_nodes([ch])
-
-    target = beacon_id.strip()
-    for node in iter_nodes(outline_nodes):
-        note = node.get("note") or ""
-        if "BEACON (AST)" not in note:
-            continue
-        for line in str(note).splitlines():
-            stripped = line.strip()
-            if stripped.startswith("id:"):
-                val = stripped.split(":", 1)[1].strip()
-                if val == target:
-                    return node
-    return None
+    """Compatibility metadata lookup, unique only; extraction uses U03 instead."""
+    matches = [node for node in _iter_outline_nodes(outline_nodes)
+               if any(record.get("id") == beacon_id.strip() and record.get("kind") == "ast"
+                      for record in parse_beacon_note_metadata(node.get("note")))]
+    return matches[0] if len(matches) == 1 else None
 
 
 # @beacon[
@@ -842,170 +980,22 @@ def _comment_block_span_js(
 #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-span-beacon,ra-snippet-range-ast-beacon-py,ra-read-text-snippet,carto-fwd-source,
 #   kind=span,
 # ]
-# Phase 3 JS/TS: Python beacon snippet template.
-# Reference for a future JS/TS beacon helper that will return
-# (start, end, lines, core_start, core_end, beacon_line) with the
-# core region including both the @beacon[...] comment block and the
-# associated JS/TS code span.
+# Python and JS/TS beacon readers now build the same typed result;
+# the public dispatcher alone projects its compatibility tuple.
 # @beacon[
 #   id=auto-beacon@_python_snippet_for_beacon-xf1j,
 #   role=_python_snippet_for_beacon,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Builds a typed Python snippet through the single snapshot reader and U01/U03 geometry; includes own block and full AST or closed/open-only span.,
 # ]
 def _python_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Return (start_line, end_line, lines, core_start, core_end) for a beacon.
-
-    • The **core region** `[core_start, core_end]` always includes:
-        - The associated comment block around the @beacon[...] (if any), and
-        - The relevant code span (AST body or span region).
-
-    • The returned `[start_line, end_line]` expands that core region by
-      `context` lines above and below, but never shrinks it.
-
-    This matches the Cartographer note behavior: comments that are pulled into
-    "CONTEXT COMMENTS (PYTHON)" for a beacon are also included in the core
-    snippet, with any further `context` lines landing *outside* that block.
-    """
-
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_codebase could not be imported")
-
-    lines = _read_lines(file_path)
-
-    # Parse AST outline once (for AST beacons) and beacon blocks once (for
-    # both AST and SPAN beacons).
-    try:
-        outline_nodes = nexus_map_codebase.parse_file_outline(file_path)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse Python AST for {file_path}: {e}") from e
-
-    try:
-        beacons = nexus_map_codebase.parse_python_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse Python beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-
-    # Helper: lookup comment_line for this beacon id (if present)
-    # @beacon[
-    #   id=auto-beacon@_python_snippet_for_beacon._comment_line_for_id-ic06,
-    #   role=_python_snippet_for_beacon._comment_line_for_id,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    n = len(lines)
-
-    # 1) AST beacon path – decorate the AST node and include its body as core.
-    node = _python_find_ast_node_for_beacon(outline_nodes, beacon_id)
-    if node is not None:
-        start_code = node.get("orig_lineno_start_unused")
-        end_code = node.get("orig_lineno_end_unused")
-        if isinstance(start_code, int) and isinstance(end_code, int) and start_code > 0 and end_code >= start_code:
-            comment_line = _comment_line_for_id(target)
-            core_start = start_code
-            if comment_line is not None:
-                span = _python_comment_block_span(lines, comment_line)
-                if span is not None:
-                    core_start = span[0]
-                else:
-                    core_start = comment_line
-            core_end = end_code
-            start = max(1, core_start - context)
-            end = min(n, core_end + context)
-            beacon_line = comment_line if comment_line is not None else start_code
-            return start, end, lines, core_start, core_end, beacon_line
-
-    # 2) SPAN beacons – use closing-delimiter span if present, otherwise
-    #    single-beacon heuristic with anchor line.
-
-    # First, see if there is a closing-delimiter pair for this id
-    span = _python_find_closing_beacon_span(lines, beacons, target)
-    if span is not None:
-        inner_start, inner_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _python_comment_block_span(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = inner_start
-        core_end = inner_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else inner_start
-        return start, end, lines, core_start, core_end, beacon_line
-
-    # Otherwise, fall back to the original single-beacon heuristic
-    chosen = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in Python file {file_path!r}")
-
-    comment_line = int(chosen.get("comment_line") or 1)
-
-    # Anchor on next non-blank, non-comment, non-decorator line after block
-    anchor = None
-    j = comment_line
-    # Advance until the end of the beacon block (first line containing ']')
-    while j <= n:
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        body = stripped.lstrip("#").lstrip() if stripped.startswith("#") else stripped
-        if "]" in body:
-            j += 1
-            break
-        j += 1
-
-    while j <= n:
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        if not stripped:
-            j += 1
-            continue
-        if stripped.startswith("#") or stripped.startswith("@"):
-            j += 1
-            continue
-        anchor = j
-        break
-
-    if anchor is None:
-        anchor = comment_line
-
-    # Core region: comment block (if any) plus the anchor line
-    cb_span = _python_comment_block_span(lines, comment_line)
-    if cb_span is not None:
-        core_start = cb_span[0]
-    else:
-        core_start = comment_line
-    core_end = anchor
-
-    start = max(1, core_start - context)
-    end = min(n, core_end + context)
-    beacon_line = comment_line
-    return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build the Python result through the shared snapshot/geometry authority."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 
 # @beacon[
@@ -1013,108 +1003,15 @@ def _python_snippet_for_beacon(
 #   role=ƒ _js_ts_find_closing_beacon_span(lines: List[str], beacons: List[dict], target_id: str),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility delegate only: shared lexical records and exact pairing provide the JS/TS inner range, never a private close scan.,
 # ]
 def _js_ts_find_closing_beacon_span(
     lines: List[str],
     beacons: List[dict],
     target_id: str,
 ) -> Optional[Tuple[int, int]]:
-    """Open/close span for JS/TS beacons with a matching id.
-
-    This mirrors the Markdown helper: we use the beacon list to locate the
-    opener for a given id, then scan the raw lines for a matching
-    @beacon-close[...] block. We no longer support the legacy "two snippet-less
-    beacons" pairing; the only supported forms are:
-
-        // @beacon[ id=foo@123, ... ]
-        ...
-        // @beacon-close[ id=foo@123, ]
-
-    or a single opener without a close, which falls back to the
-    single-beacon heuristic in _js_ts_snippet_for_beacon.
-    """
-    tid = (target_id or "").strip()
-    if not tid:
-        return None
-
-    # Find the opener in the parsed beacons to get its comment_line.
-    open_b: Optional[dict] = None
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if bid != tid:
-            continue
-        # We only care about snippet-less beacons for open/close semantics.
-        if b.get("start_snippet") or b.get("end_snippet"):
-            continue
-        open_b = b
-        break
-
-    if not open_b:
-        return None
-
-    open_comment = int(open_b.get("comment_line") or 1)
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_find_closing_beacon_span._block_end_lineno-r20w,
-    #   role=_js_ts_find_closing_beacon_span._block_end_lineno,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _block_end_lineno(comment_line: int) -> int:
-        j = max(1, int(comment_line))
-        n = len(lines)
-        while j <= n:
-            raw = lines[j - 1]
-            if "]" in raw:
-                return j
-            j += 1
-        return int(comment_line) or 1
-
-    open_end = _block_end_lineno(open_comment)
-    n = len(lines)
-
-    # Scan forward for a @beacon-close[...] block with matching id.
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if "@beacon-close[" not in raw:
-            j += 1
-            continue
-
-        # Collect full close block
-        block_lines: List[str] = [raw]
-        close_comment = j
-        k = j + 1
-        while k <= n:
-            raw2 = lines[k - 1]
-            block_lines.append(raw2)
-            if "]" in raw2:
-                break
-            k += 1
-
-        # Parse fields to get id
-        field_texts: list[str] = []
-        inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-        for raw_line in inner:
-            text = raw_line.strip()
-            text = text.lstrip("/").lstrip("*").lstrip()
-            field_texts.append(text)
-        # THE ONE shared field parser (beacon_mutation_contract): a line
-        # starts a field only with a known key + '='; others continue it.
-        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
-
-        close_id = (fields.get("id") or "").strip()
-        if close_id != tid:
-            j += 1
-            continue
-
-        content_start = open_end + 1
-        content_end = close_comment - 1
-        if content_start > content_end:
-            return None
-        return content_start, content_end
-
-    return None
+    """Compatibility delegate to U01's exact JS/TS pair, including empty pairs."""
+    return _paired_span_for_id(lines, "js_ts", target_id)
 
 
 # @beacon[
@@ -1130,46 +1027,14 @@ def _js_ts_find_closing_beacon_span(
 #   role=ƒ _js_ts_find_ast_node_for_beacon(outline_nodes: List[dict], beacon_id: str),
 #   slice_labels=test-beacon,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility delegate to the scoped unique AST metadata lookup; production beacon reads select physical attachments with U03.,
 # ]
 def _js_ts_find_ast_node_for_beacon(
     outline_nodes: List[dict],
     beacon_id: str,
 ) -> Optional[dict]:
-    """Find AST node decorated by this beacon ID (JS/TS version).
-    
-    Searches recursively through the outline tree for a node whose note
-    contains the beacon metadata block with matching id.
-    """
-    # @beacon[
-    #   id=auto-beacon@_js_ts_find_ast_node_for_beacon._iter_nodes-y8vz,
-    #   role=_js_ts_find_ast_node_for_beacon._iter_nodes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _iter_nodes(nodes: List[dict]) -> Iterable[dict]:
-        for node in nodes or []:
-            if isinstance(node, dict):
-                yield node
-                for ch in node.get("children") or []:
-                    if isinstance(ch, dict):
-                        yield from _iter_nodes([ch])
-    
-    target = beacon_id.strip()
-    for node in _iter_nodes(outline_nodes):
-        note = node.get("note") or ""
-        if not isinstance(note, str):
-            continue
-        # Look for beacon metadata in note
-        if "BEACON (JS/TS AST)" not in note:
-            continue
-        # Parse id from note
-        for line in note.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("id:"):
-                found_id = stripped.split(":", 1)[1].strip()
-                if found_id == target:
-                    return node
-    return None
+    """Compatibility delegate to the shared unique scoped-note lookup."""
+    return _python_find_ast_node_for_beacon(outline_nodes, beacon_id)
 
 
 # @beacon[
@@ -1179,141 +1044,21 @@ def _js_ts_find_ast_node_for_beacon(
 #   kind=span,
 # ]
 # Phase 3 JS/TS: JS/TS beacon snippet helper.
-# Returns (start, end, lines, core_start, core_end, beacon_line) for a JS/TS beacon.
+# Builds the shared typed result; get_snippet_data projects its legacy tuple.
 # @beacon[
 #   id=auto-beacon@_js_ts_snippet_for_beacon-8x4f,
 #   role=_js_ts_snippet_for_beacon,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Builds the typed JS/TS read through the single snapshot and shared geometry, retaining complete AST bodies and section-independent exact span pairing.,
 # ]
 def _js_ts_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_codebase could not be imported")
-
-    lines = _read_lines(file_path)
-    n = len(lines)
-
-    # Parse AST outline once (for AST beacons) and beacon blocks once (for
-    # both AST and SPAN beacons).
-    try:
-        outline_nodes = nexus_map_codebase.parse_js_ts_outline(file_path)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse JS/TS AST for {file_path}: {e}") from e
-
-    try:
-        beacons = nexus_map_codebase.parse_js_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse JS/TS beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-
-    # Helper: lookup comment_line for this beacon id (if present)
-    # @beacon[
-    #   id=auto-beacon@_js_ts_snippet_for_beacon._comment_line_for_id-xhje,
-    #   role=_js_ts_snippet_for_beacon._comment_line_for_id,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    # _comment_block_span_js is module-level (lifted as a sibling of
-    # _python_comment_block_span). The three call sites below reference it
-    # via module scope.
-
-    # 1) AST beacon path – decorate the AST node and include its body as core.
-    node = _js_ts_find_ast_node_for_beacon(outline_nodes, beacon_id)
-    if node is not None:
-        start_code = node.get("orig_lineno_start_unused")
-        end_code = node.get("orig_lineno_end_unused")
-        if isinstance(start_code, int) and isinstance(end_code, int) and start_code > 0 and end_code >= start_code:
-            comment_line = _comment_line_for_id(target)
-            core_start = start_code
-            if comment_line is not None:
-                span = _comment_block_span_js(lines, comment_line)
-                if span is not None:
-                    core_start = span[0]
-                else:
-                    core_start = comment_line
-            core_end = end_code
-            start = max(1, core_start - context)
-            end = min(n, core_end + context)
-            beacon_line = comment_line if comment_line is not None else start_code
-            return start, end, lines, core_start, core_end, beacon_line
-
-    # 2) SPAN beacons – use closing-delimiter span if present, otherwise
-    #    single-beacon heuristic with anchor line.
-
-    # First, see if there is a closing-delimiter pair for this id
-    span = _js_ts_find_closing_beacon_span(lines, beacons, target)
-    if span is not None:
-        content_start, content_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _comment_block_span_js(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = content_start
-        core_end = content_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else content_start
-        return start, end, lines, core_start, core_end, beacon_line
-
-    # Otherwise, fall back to the original single-beacon heuristic
-    chosen: Optional[dict] = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in JS/TS file {file_path!r}")
-
-    comment_line = int(chosen.get("comment_line") or 1)
-    cb_start, cb_end = _comment_block_span_js(lines, comment_line)
-
-    # Anchor on next non-blank, non-comment line after the beacon block
-    anchor = None
-    j = cb_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        stripped = raw.lstrip()
-        if not stripped:
-            j += 1
-            continue
-        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("*/"):
-            j += 1
-            continue
-        anchor = j
-        break
-
-    if anchor is None:
-        anchor = comment_line
-
-    # Core region: comment block (if any) plus the anchor line
-    core_start = cb_start
-    core_end = anchor
-    start = max(1, core_start - context)
-    end = min(n, core_end + context)
-    beacon_line = comment_line
-    return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build the JS/TS result through the shared snapshot/geometry authority."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 
 # ---------------------------------------------------------------------------
@@ -1326,106 +1071,15 @@ def _js_ts_snippet_for_beacon(
 #   role=ƒ _markdown_find_closing_beacon_span(lines: List[str], beacons: List[dict], target_id: str),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Compatibility delegate only: U01 Markdown records own fence exclusion and exact close pairing; no local delimiter scanner remains.,
 # ]
 def _markdown_find_closing_beacon_span(
     lines: List[str],
     beacons: List[dict],
     target_id: str,
 ) -> Optional[Tuple[int, int]]:
-    """Closing-delimiter span for Markdown beacons with matching id.
-
-    Similar semantics as the Python helper but adapted to HTML comments:
-    - We look for the first two snippet-less beacons with the given id.
-    - The opener's block is assumed to end at the first line containing ']'
-      in its @beacon[...] comment block.
-    - The closer's `comment_line` marks the start of the closing block; the
-      content span ends just before that line.
-    """
-
-    # @beacon[
-    #   id=auto-beacon@_markdown_find_closing_beacon_span._block_end_lineno-iz8g,
-    #   role=_markdown_find_closing_beacon_span._block_end_lineno,
-    #   slice_labels=carto-fwd-markdown,
-    #   kind=ast,
-    # ]
-    def _block_end_lineno(comment_line: int) -> int:
-        j = max(1, int(comment_line))
-        n = len(lines)
-        while j <= n:
-            raw = lines[j - 1]
-            if "]" in raw:
-                return j
-            j += 1
-        return int(comment_line) or 1
-
-    tid = target_id.strip()
-    if not tid:
-        return None
-
-    # Find the first snippet-less opener for this id in the parsed beacons.
-    open_b: Optional[dict] = None
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if bid != tid:
-            continue
-        if b.get("start_snippet") or b.get("end_snippet"):
-            continue
-        open_b = b
-        break
-
-    if not open_b:
-        return None
-
-    open_comment = int(open_b.get("comment_line") or 1)
-    open_end = _block_end_lineno(open_comment)
-    n = len(lines)
-
-    # Scan forward for a @beacon-close[...] block with matching id.
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if "@beacon-close[" not in raw:
-            j += 1
-            continue
-
-        # Collect full close block
-        block_lines: List[str] = [raw]
-        close_comment = j
-        k = j + 1
-        while k <= n:
-            raw2 = lines[k - 1]
-            block_lines.append(raw2)
-            if "]" in raw2:
-                break
-            k += 1
-
-        # Parse fields to get id
-        field_texts: list[str] = []
-        inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-        for raw_line in inner:
-            text = raw_line.strip()
-            # Strip leading SQL comment prefix if present
-            if text.startswith("--"):
-                text = text[2:].lstrip()
-            if not text or text.startswith("@beacon-close"):
-                continue
-            if text.startswith("<!--") or text.startswith("-->"):
-                continue
-            field_texts.append(text)
-        # THE ONE shared field parser (beacon_mutation_contract): a line
-        # starts a field only with a known key + '='; others continue it.
-        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
-
-        close_id = (fields.get("id") or "").strip()
-        if close_id == tid:
-            core_lo = open_end + 1
-            core_hi = close_comment - 1
-            if core_lo <= core_hi:
-                return core_lo, core_hi
-
-        j = k + 1
-
-    return None
+    """Compatibility delegate to U01's fence-aware exact Markdown pair."""
+    return _paired_span_for_id(lines, "markdown", target_id)
 
 
 # @beacon[
@@ -1448,115 +1102,15 @@ def _markdown_comment_block_span(
 #   role=ƒ _markdown_snippet_for_beacon(file_path: str, beacon_id: str, context: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-snippet-range-ast-beacon-md,ra-read-text-snippet,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Builds a typed Markdown beacon read using own wrapper records and the same canonical heading-section authority as MD_PATH, with explicit text anchors preserved.,
 # ]
 def _markdown_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Return (start_line, end_line, lines, core_start, core_end) for a beacon.
-
-    Uses nexus_map_codebase.parse_markdown_beacon_blocks(), which already
-    computes span_lineno_start/span_lineno_end for kind=span beacons. The
-    core region is expanded to include the nearby HTML comment block that
-    serves as beacon context, so those comments are never dropped even when
-    `context` is small.
-    """
-
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_codebase could not be imported")
-
-    lines = _read_lines(file_path)
-
-    try:
-        beacons = nexus_map_codebase.parse_markdown_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse Markdown beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_markdown_snippet_for_beacon._comment_line_for_id-batl,
-    #   role=_markdown_snippet_for_beacon._comment_line_for_id,
-    #   slice_labels=carto-fwd-markdown,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    # First, try closing-delimiter pairing for snippet-less beacons
-    span = _markdown_find_closing_beacon_span(lines, beacons, target)
-    if span is not None:
-        inner_start, inner_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _markdown_comment_block_span(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = inner_start
-        core_end = inner_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else inner_start
-        return start, end, lines, core_start, core_end, beacon_line
-
-    # No closing tag: fall back to single-beacon semantics.
-    # Core span is all lines from the opening beacon comment block down to
-    # just before the next Markdown heading at ANY level.
-    chosen = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in Markdown file {file_path!r}")
-
-    comment_line = int(chosen.get("comment_line") or 1)
-
-    # Find end of the beacon block (first line containing ']')
-    j = comment_line
-    block_end = comment_line
-    while j <= n:
-        raw = lines[j - 1]
-        if "]" in raw:
-            block_end = j
-            break
-        j += 1
-
-    # Next heading at ANY level after the beacon block
-    next_header: int | None = None
-    import re as _re_md_beacon
-
-    for j in range(block_end + 1, n + 1):
-        stripped = lines[j - 1].strip()
-        # Heading: one or more '#' characters followed by a space
-        if _re_md_beacon.match(r"^#{1,32}\s", stripped):
-            next_header = j
-            break
-
-    core_start = comment_line
-    core_end = next_header - 1 if next_header is not None else n
-    if core_end < core_start:
-        core_end = core_start
-
-    start = max(1, core_start - context)
-    end = min(n, core_end + context)
-    beacon_line = comment_line
-    return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build a Markdown block/heading section from the canonical authorities."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 
 # ---------------------------------------------------------------------------
@@ -1584,87 +1138,15 @@ def _yaml_comment_block_span(
 #   role=ƒ _yaml_snippet_for_beacon(file_path: str, beacon_id: str, context: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-snippet-range-ast-beacon-yaml,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Builds typed YAML windows directly from U01 pairing and own metadata; span text never supplies identity and open-only spans extend to EOF.,
 # ]
 def _yaml_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Return (start_line, end_line, lines, core_start, core_end, beacon_line) for a YAML beacon."""
-
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_codebase could not be imported")
-
-    lines = _read_lines(file_path)
-
-    try:
-        beacons = nexus_map_codebase.parse_yaml_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse YAML beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_yaml_snippet_for_beacon._comment_line_for_id-5jxp,
-    #   role=ƒ _comment_line_for_id(bid: str),
-    #   slice_labels=test-beacon,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    # Locate the primary beacon entry (required for all paths)
-    chosen: Optional[dict] = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in YAML file {file_path!r}")
-
-    # Prefer Cartographer-driven span semantics when available (span_lineno_* on beacon)
-    span_start = chosen.get("span_lineno_start")
-    span_end = chosen.get("span_lineno_end")
-    span: Optional[Tuple[int, int]] = None
-    if isinstance(span_start, int) and isinstance(span_end, int):
-        span = (span_start, span_end)
-
-    if span is not None:
-        inner_start, inner_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _yaml_comment_block_span(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = inner_start
-        core_end = inner_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else inner_start
-        return start, end, lines, core_start, core_end, beacon_line
-
-    # No span metadata: default to symmetric context around the opening beacon line
-    comment_line = int(chosen.get("comment_line") or 1)
-    core_start = comment_line
-    core_end = comment_line
-    start = max(1, comment_line - context)
-    end = min(n, comment_line + context)
-    beacon_line = comment_line
-    return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build YAML windows from own records, never projected span line fields."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 
 # ---------------------------------------------------------------------------
@@ -1677,105 +1159,15 @@ def _yaml_snippet_for_beacon(
 #   role=ƒ _sql_find_closing_beacon_span(lines: List[str], beacons: List[dict], target_id: str),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility delegate only: U01 SQL lexical records supply exact paired inner lines; no private block end or close scanner remains.,
 # ]
 def _sql_find_closing_beacon_span(
     lines: List[str],
     beacons: List[dict],
     target_id: str,
 ) -> Optional[Tuple[int, int]]:
-    """Closing-delimiter span for SQL beacons with matching id.
-
-    The semantics mirror the Python/Markdown helpers but adapted to `--` comments.
-    """
-
-    # @beacon[
-    #   id=auto-beacon@_sql_find_closing_beacon_span._block_end_lineno-iezp,
-    #   role=_sql_find_closing_beacon_span._block_end_lineno,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _block_end_lineno(comment_line: int) -> int:
-        j = max(1, int(comment_line))
-        n = len(lines)
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            if raw.startswith("--"):
-                body = raw.lstrip("-").lstrip()
-            else:
-                body = raw
-            if "]" in body:
-                return j
-            j += 1
-        return int(comment_line) or 1
-
-    tid = target_id.strip()
-    if not tid:
-        return None
-
-    # Find the first snippet-less opener for this id in the parsed beacons.
-    open_b: Optional[dict] = None
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if bid != tid:
-            continue
-        if b.get("start_snippet") or b.get("end_snippet"):
-            continue
-        open_b = b
-        break
-
-    if not open_b:
-        return None
-
-    open_comment = int(open_b.get("comment_line") or 1)
-    open_end = _block_end_lineno(open_comment)
-    n = len(lines)
-
-    # Scan forward for a @beacon-close[...] block with matching id.
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if "@beacon-close[" not in raw:
-            j += 1
-            continue
-
-        # Collect full close block
-        block_lines: List[str] = [raw]
-        close_comment = j
-        k = j + 1
-        while k <= n:
-            raw2 = lines[k - 1]
-            block_lines.append(raw2)
-            if "]" in raw2:
-                break
-            k += 1
-
-        # Parse fields to get id
-        field_texts: list[str] = []
-        inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-        for raw_line in inner:
-            text = raw_line.strip()
-            # Strip leading SQL comment prefix if present
-            if text.startswith("--"):
-                text = text[2:].lstrip()
-            if not text or text.startswith("@beacon-close"):
-                continue
-            if text.startswith("<!--") or text.startswith("-->"):
-                continue
-            field_texts.append(text)
-        # THE ONE shared field parser (beacon_mutation_contract): a line
-        # starts a field only with a known key + '='; others continue it.
-        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
-
-        close_id = (fields.get("id") or "").strip()
-        if close_id == tid:
-            core_lo = open_end + 1
-            core_hi = close_comment - 1
-            if core_lo <= core_hi:
-                return core_lo, core_hi
-
-        j = k + 1
-
-    return None
+    """Compatibility delegate to U01's exact SQL pair, excluding literals."""
+    return _paired_span_for_id(lines, "sql", target_id)
 
 
 # @beacon[
@@ -1798,103 +1190,15 @@ def _sql_comment_block_span(
 #   role=ƒ _sql_snippet_for_beacon(file_path: str, beacon_id: str, context: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Builds the typed SQL read through shared snapshot geometry; closed and legal open-only spans need no nonexistent compute_span fallback.,
 # ]
 def _sql_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Return (start_line, end_line, lines, core_start, core_end) for a SQL beacon.
-
-    Preferred path (v2):
-      - Use Cartographer's _sql_compute_span (if available) to compute the inner
-        span between paired beacons.
-      - Treat the comment block around the beacon as part of the core region.
-    Fallback path (legacy v1):
-      - Use _sql_find_closing_beacon_span with the same semantics as before when
-        Cartographer has not yet been upgraded.
-    """
-
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_code_snippet could not be imported")
-
-    lines = _read_lines(file_path)
-
-    try:
-        beacons = nexus_map_codebase.parse_sql_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse SQL beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_sql_snippet_for_beacon._comment_line_for_id-w483,
-    #   role=_sql_snippet_for_beacon._comment_line_for_id,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    # Locate the primary beacon entry (required for all paths)
-    chosen: Optional[dict] = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in SQL file {file_path!r}")
-
-    # First, prefer Cartographer-driven span semantics when available
-    span: Optional[Tuple[int, int]] = None
-    compute_span = getattr(nexus_map_codebase, "_sql_compute_span", None)
-    if callable(compute_span):  # type: ignore[truthy-function]
-        try:
-            span = compute_span(lines, beacons, chosen)  # type: ignore[misc]
-        except Exception:  # noqa: BLE001
-            span = None
-
-    # Fallback: legacy closing-delimiter pairing
-    if span is None:
-        span = _sql_find_closing_beacon_span(lines, beacons, target)
-
-    if span is not None:
-        inner_start, inner_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _sql_comment_block_span(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = inner_start
-        core_end = inner_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else inner_start
-        return start, end, lines, core_start, core_end, beacon_line
-
-    # No closing delimiter span: default to symmetric context around the
-    # opening beacon comment line (context lines above and below).
-    comment_line = int(chosen.get("comment_line") or 1)
-    core_start = comment_line
-    core_end = comment_line
-    start = max(1, comment_line - context)
-    end = min(n, comment_line + context)
-    beacon_line = comment_line
-    return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build SQL windows through shared records, including open-only spans."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 # ---------------------------------------------------------------------------
 # Public CLI: beacon snippet extraction (print helper)
@@ -1935,106 +1239,15 @@ def _print_snippet(
 #   role=ƒ _sh_find_closing_beacon_span(lines: List[str], beacons: List[dict], target_id: str),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Compatibility delegate only: U01 shell lexical evidence and exact pairing supply inner lines, excluding heredoc examples without a private scanner.,
 # ]
 def _sh_find_closing_beacon_span(
     lines: List[str],
     beacons: List[dict],
     target_id: str,
 ) -> Optional[Tuple[int, int]]:
-    """Closing-delimiter span for shell beacons with matching id.
-
-    Uses '#' comment syntax, mirrors the Python/SQL pattern.
-    """
-
-    # @beacon[
-    #   id=auto-beacon@_sh_find_closing_beacon_span._block_end_lineno-reih,
-    #   role=_sh_find_closing_beacon_span._block_end_lineno,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _block_end_lineno(comment_line: int) -> int:
-        j = max(1, int(comment_line))
-        n = len(lines)
-        while j <= n:
-            raw = lines[j - 1].lstrip()
-            if raw.startswith("#"):
-                body = raw.lstrip("#").lstrip()
-            else:
-                body = raw
-            if "]" in body:
-                return j
-            j += 1
-        return int(comment_line) or 1
-
-    tid = target_id.strip()
-    if not tid:
-        return None
-
-    open_b: Optional[dict] = None
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if bid != tid:
-            continue
-        if b.get("start_snippet") or b.get("end_snippet"):
-            continue
-        open_b = b
-        break
-
-    if not open_b:
-        return None
-
-    open_comment = int(open_b.get("comment_line") or 1)
-    open_end = _block_end_lineno(open_comment)
-    n = len(lines)
-
-    # Scan forward for @beacon-close[...]
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1].lstrip()
-        if raw.startswith("#"):
-            body = raw.lstrip("#").lstrip()
-        else:
-            body = raw
-
-        if "@beacon-close[" not in body:
-            j += 1
-            continue
-
-        block_lines: List[str] = [body]
-        close_comment = j
-        k = j + 1
-        while k <= n:
-            raw2 = lines[k - 1].lstrip()
-            if raw2.startswith("#"):
-                body2 = raw2.lstrip("#").lstrip()
-            else:
-                body2 = raw2
-            block_lines.append(body2)
-            if "]" in body2:
-                break
-            k += 1
-
-        field_texts: list[str] = []
-        inner = block_lines[1:-1] if len(block_lines) >= 2 else []
-        for raw_line in inner:
-            text = raw_line.strip()
-            if not text or text.startswith("@beacon-close"):
-                continue
-            field_texts.append(text)
-        # THE ONE shared field parser (beacon_mutation_contract): a line
-        # starts a field only with a known key + '='; others continue it.
-        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
-
-        close_id = (fields.get("id") or "").strip()
-        if close_id == tid:
-            core_lo = open_end + 1
-            core_hi = close_comment - 1
-            if core_lo <= core_hi:
-                return core_lo, core_hi
-
-        j = k + 1
-
-    return None
+    """Compatibility delegate to U01's exact shell pair, excluding heredocs."""
+    return _paired_span_for_id(lines, "shell", target_id)
 
 
 # @beacon[
@@ -2057,88 +1270,15 @@ def _sh_comment_block_span(
 #   role=ƒ _sh_snippet_for_beacon(file_path: str, beacon_id: str, context: int),
 #   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Builds a total typed shell read through the one snapshot/pairing authority; empty spans are closed and open-only spans reach EOF rather than returning None.,
 # ]
 def _sh_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Return (start_line, end_line, lines, core_start, core_end) for a shell beacon.
-
-    Shell uses '#' comments (like Python), but has no AST.
-    We only support span-style beacons.
-    """
-
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_code_snippet could not be imported")
-
-    lines = _read_lines(file_path)
-
-    try:
-        beacons = nexus_map_codebase.parse_sh_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse shell beacon blocks in {file_path}: {e}") from e
-
-    target = beacon_id.strip()
-    n = len(lines)
-
-    # @beacon[
-    #   id=auto-beacon@_sh_snippet_for_beacon._comment_line_for_id-d9od,
-    #   role=_sh_snippet_for_beacon._comment_line_for_id,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_line_for_id(bid: str) -> Optional[int]:
-        bid = bid.strip()
-        if not bid:
-            return None
-        for b in beacons:
-            if (b.get("id") or "").strip() != bid:
-                continue
-            cl = b.get("comment_line")
-            if isinstance(cl, int) and cl > 0:
-                return cl
-        return None
-
-    # Locate the primary beacon entry (required for all paths)
-    chosen: Optional[dict] = None
-    for b in beacons:
-        if (b.get("id") or "").strip() == target:
-            chosen = b
-            break
-
-    if not chosen:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in shell file {file_path!r}")
-
-    # First, prefer Cartographer-driven span semantics when available
-    span: Optional[Tuple[int, int]] = None
-    compute_span = getattr(nexus_map_codebase, "_sh_compute_span", None)
-    if callable(compute_span):  # type: ignore[truthy-function]
-        try:
-            span = compute_span(lines, beacons, chosen)  # type: ignore[misc]
-        except Exception:  # noqa: BLE001
-            span = None
-
-    # Fallback: legacy closing-delimiter pairing
-    if span is None:
-        span = _sh_find_closing_beacon_span(lines, beacons, target)
-
-    if span is not None:
-        inner_start, inner_end = span
-        comment_line = _comment_line_for_id(target)
-        if comment_line is not None:
-            cb_span = _sh_comment_block_span(lines, comment_line)
-            if cb_span is not None:
-                core_start = cb_span[0]
-            else:
-                core_start = comment_line
-        else:
-            core_start = inner_start
-        core_end = inner_end
-        start = max(1, core_start - context)
-        end = min(n, core_end + context)
-        beacon_line = comment_line if comment_line is not None else inner_start
-        return start, end, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build a total shell read through shared pairing; never return None."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 # @beacon[
 #   id=carto-js-ts@get_snippet_for_ast_qualname,
@@ -2156,6 +1296,7 @@ def _sh_snippet_for_beacon(
 #   role=get_snippet_for_ast_qualname,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Resolves exactly one Python AST_QUALNAME from the same snapshot supplying its physical lines; zero or multiple matches remain errors, never a stale-line guess.,
 # ]
 def get_snippet_for_ast_qualname(
     file_path: str,
@@ -2164,7 +1305,7 @@ def get_snippet_for_ast_qualname(
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
     """Resolve snippet for a Python AST node identified by its ast_qualname.
 
-    This is the primary resolution path for non-beacon Python AST nodes.
+    This is the non-beacon Python path; one snapshot supplies outline and lines.
 
     Contract:
     - If exactly one AST node in the outline has `ast_qualname == ast_qualname`,
@@ -2180,11 +1321,12 @@ def get_snippet_for_ast_qualname(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for AST snippet resolution")
 
-    lines = _read_lines(file_path)
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
     n = len(lines)
 
     try:
-        outline_nodes = nexus_map_codebase.parse_file_outline(file_path)  # type: ignore[attr-defined]
+        outline_nodes = nexus_map_codebase.parse_file_outline(file_path, snapshot=snapshot)  # type: ignore[attr-defined]
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"Failed to parse Python AST for {file_path}: {e}") from e
 
@@ -2256,12 +1398,14 @@ def get_snippet_for_ast_qualname(
 #   role=get_snippet_for_ast_qualname_js_ts,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Keeps JS/TS AST_QUALNAME uniqueness rules while deriving outline and physical lines from one source snapshot, without reopening the file.,
 # ]
 def get_snippet_for_ast_qualname_js_ts(
     file_path: str,
     ast_qualname: str,
     context: int,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
+    """Resolve a unique JS/TS qualname from one source observation; never guess."""
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
 
@@ -2269,11 +1413,12 @@ def get_snippet_for_ast_qualname_js_ts(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for AST snippet resolution (JS/TS)")
 
-    lines = _read_lines(file_path)
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
     n = len(lines)
 
     try:
-        outline_nodes = nexus_map_codebase.parse_js_ts_outline(file_path)  # type: ignore[attr-defined]
+        outline_nodes = nexus_map_codebase.parse_js_ts_outline(file_path, snapshot=snapshot)  # type: ignore[attr-defined]
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"Failed to parse JS/TS AST for {file_path}: {e}") from e
 
@@ -2336,6 +1481,7 @@ def get_snippet_for_ast_qualname_js_ts(
 #   role=ƒ get_snippet_for_ast_qualname_vue(file_path: str, ast_qualname: str, context: int),
 #   slice_labels=carto-js-ts,ra-read-text-snippet,carto-fwd-source,
 #   kind=ast,
+#   comment=Keeps exact unique Vue AST_QUALNAME resolution with rebased section lines from the same source snapshot; zero and multiple matches retain their errors.,
 # ]
 def get_snippet_for_ast_qualname_vue(
     file_path: str,
@@ -2345,7 +1491,7 @@ def get_snippet_for_ast_qualname_vue(
     """Resolve snippet for a Vue script AST node identified by its AST_QUALNAME.
 
     Strategy:
-    - Use nexus_map_codebase.parse_vue_outline(...) to obtain the rebased
+    - Use the same snapshot in parse_vue_outline(...) to obtain the rebased
       JS/TS AST nodes (which already have absolute file line numbers).
     - Match ast_qualname exactly.
     """
@@ -2356,11 +1502,12 @@ def get_snippet_for_ast_qualname_vue(
     if not ast_qualname:
         raise RuntimeError("Empty ast_qualname for Vue AST snippet resolution")
 
-    lines = _read_lines(file_path)
+    snapshot = read_source_snapshot(file_path)
+    lines = list(snapshot.physical_lines)
     n = len(lines)
 
     try:
-        outline_nodes = nexus_map_codebase.parse_vue_outline(file_path)  # type: ignore[attr-defined]
+        outline_nodes = nexus_map_codebase.parse_vue_outline(file_path, snapshot=snapshot)  # type: ignore[attr-defined]
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"Failed to parse Vue outline for {file_path}: {e}") from e
 
@@ -2423,181 +1570,15 @@ def get_snippet_for_ast_qualname_vue(
 #   role=_vue_snippet_for_beacon,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Resolve Vue beacon snippets through the AST or delimiter fallback; the fallback's close-marker test is constructed without a literal marker to protect this code from older span writers.,
+#   comment=Builds a typed Vue read from exact ids and actual U01 SFC section records, including script AST bodies and section-bounded spans; no substring id or inline close/window scanner remains.,
 # ]
 def _vue_snippet_for_beacon(
     file_path: str,
     beacon_id: str,
     context: int,
-) -> Tuple[int, int, List[str], int, int, int]:
-    """Beacon snippet helper for .vue files.
-
-    Supports:
-    - AST beacons in <script> blocks (via parse_vue_outline + note metadata)
-    - SPAN beacons in <template>, <script>, and <style> (via delimiter scanning)
-    """
-    if nexus_map_codebase is None:
-        raise RuntimeError("nexus_map_codebase could not be imported")
-
-    lines = _read_lines(file_path)
-    n = len(lines)
-    target = (beacon_id or "").strip()
-    if not target:
-        raise RuntimeError("Empty beacon id for Vue beacon snippet resolution")
-
-    # 1) Try AST-path using the mapped outline (script beacons decorate AST nodes).
-    try:
-        outline_nodes = nexus_map_codebase.parse_vue_outline(file_path)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        outline_nodes = []
-
-    # @beacon[
-    #   id=auto-beacon@_vue_snippet_for_beacon._iter_nodes-drx2,
-    #   role=_vue_snippet_for_beacon._iter_nodes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _iter_nodes(nodes: Iterable[dict]) -> Iterable[dict]:
-        for node in nodes or []:
-            if isinstance(node, dict):
-                yield node
-                for ch in node.get("children") or []:
-                    if isinstance(ch, dict):
-                        yield from _iter_nodes([ch])
-
-    ast_hit: Optional[dict] = None
-    for node in _iter_nodes(outline_nodes):
-        note = node.get("note") or ""
-        if not isinstance(note, str) or "BEACON (JS/TS AST)" not in note:
-            continue
-        for ln in note.splitlines():
-            s = ln.strip()
-            if s.startswith("id:") and s.split(":", 1)[1].strip() == target:
-                ast_hit = node
-                break
-        if ast_hit is not None:
-            break
-
-    # @beacon[
-    #   id=auto-beacon@_vue_snippet_for_beacon._find_beacon_comment_line-lnh9,
-    #   role=_vue_snippet_for_beacon._find_beacon_comment_line,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _find_beacon_comment_line() -> Optional[int]:
-        # Best-effort: find the line that contains '@beacon[' and 'id=<target>' within the same block.
-        i = 1
-        while i <= n:
-            if "@beacon[" not in lines[i - 1]:
-                i += 1
-                continue
-            j = i
-            block = [lines[i - 1]]
-            while j + 1 <= n and "]" not in lines[j - 1]:
-                j += 1
-                block.append(lines[j - 1])
-                if "]" in lines[j - 1]:
-                    break
-            block_text = "\n".join(block)
-            if f"id={target}" in block_text:
-                return i
-            i = j + 1
-        return None
-
-    # @beacon[
-    #   id=auto-beacon@_vue_snippet_for_beacon._comment_block_span-lcml,
-    #   role=_vue_snippet_for_beacon._comment_block_span,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_block_span(comment_line: int) -> Tuple[int, int]:
-        # Expand to include a leading '<!--' line when present.
-        start = comment_line
-        if comment_line > 1 and lines[comment_line - 2].strip() == "<!--":
-            start = comment_line - 1
-        end = comment_line
-        j = comment_line
-        while j <= n:
-            if "]" in lines[j - 1]:
-                end = j
-                break
-            j += 1
-        # Include trailing '-->' when present.
-        if end < n and lines[end].strip() == "-->":
-            end = end + 1
-        return start, end
-
-    # AST hit: use node range as core, prepend beacon comment if found.
-    if ast_hit is not None:
-        start_code = ast_hit.get("orig_lineno_start_unused")
-        end_code = ast_hit.get("orig_lineno_end_unused")
-        if isinstance(start_code, int) and isinstance(end_code, int) and start_code > 0 and end_code >= start_code:
-            cl = _find_beacon_comment_line()
-            core_start = start_code
-            if cl is not None:
-                cb_start, _cb_end = _comment_block_span(cl)
-                core_start = min(core_start, cb_start)
-            core_end = end_code
-            start_line = max(1, core_start - context)
-            end_line = min(n, core_end + context)
-            beacon_line = cl if cl is not None else start_code
-            return start_line, end_line, lines, core_start, core_end, beacon_line
-
-    # 2) Span path: find opening beacon block and optional close block.
-    open_line = _find_beacon_comment_line()
-    if open_line is None:
-        raise RuntimeError(f"Beacon id {beacon_id!r} not found in Vue file {file_path!r}")
-
-    cb_start, cb_end = _comment_block_span(open_line)
-
-    # Find close block with matching id
-    close_line: Optional[int] = None
-    j = cb_end + 1
-    while j <= n:
-        if "@beacon" + "-close[" not in lines[j - 1]:
-            j += 1
-            continue
-        k = j
-        block = [lines[j - 1]]
-        while k + 1 <= n and "]" not in lines[k - 1]:
-            k += 1
-            block.append(lines[k - 1])
-            if "]" in lines[k - 1]:
-                break
-        block_text = "\n".join(block)
-        if f"id={target}" in block_text:
-            close_line = j
-            break
-        j = k + 1
-
-    if close_line is not None:
-        core_start = cb_start
-        core_end = max(cb_end, close_line - 1)
-        # Span body ends right before close block begins.
-        body_end = close_line - 1
-        core_end = max(core_end, body_end)
-    else:
-        # Single-beacon heuristic: include the first following non-blank line.
-        anchor = cb_end
-        j = cb_end + 1
-        while j <= n:
-            s = lines[j - 1].strip()
-            if not s:
-                j += 1
-                continue
-            # Skip comment-like lines for all syntaxes.
-            if s.startswith("//") or s.startswith("/*") or s.startswith("*") or s.startswith("--"):
-                j += 1
-                continue
-            anchor = j
-            break
-        core_start = cb_start
-        core_end = anchor
-
-    start_line = max(1, core_start - context)
-    end_line = min(n, core_end + context)
-    beacon_line = open_line
-    return start_line, end_line, lines, core_start, core_end, beacon_line
+) -> BeaconSnippetResult:
+    """Build a Vue read from exact-id, section-bounded U01 records and outline."""
+    return get_beacon_snippet_result(file_path, beacon_id, context)
 
 
 # @beacon-close[
@@ -2638,6 +1619,7 @@ def _vue_snippet_for_beacon(
 #   role=get_snippet_data,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Seven-tuple compatibility dispatcher over typed language readers; keeps one snapshot per beacon read and projects strategy, location/span geometry and findings rather than inventing clean beacon metadata.,
 # ]
 def get_snippet_data(
     file_path: str,
@@ -2655,7 +1637,8 @@ def get_snippet_data(
     - `beacon_line` is the exact line of the @beacon[...] tag itself (for
       editor navigation independent of context/core) *or* the primary anchor
       line for non-beacon AST nodes.
-    - `metadata` describes how the snippet was resolved (AST vs token search).
+    - `metadata` projects resolution, location/span geometry and findings from
+      the typed result (or the preserved non-beacon heuristic path).
 
     Callers that only care about the visible window can ignore `core_*`,
     `beacon_line`, and `metadata`. Callers that want to drive an editor to the
@@ -2685,46 +1668,16 @@ def get_snippet_data(
             context,
         )
 
-    if ext == ".py":
-        start, end, lines, core_start, core_end, beacon_line = _python_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext in {".js", ".jsx", ".ts", ".tsx"}:
-        start, end, lines, core_start, core_end, beacon_line = _js_ts_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext == ".vue":
-        start, end, lines, core_start, core_end, beacon_line = _vue_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext in {".md", ".markdown"}:
-        start, end, lines, core_start, core_end, beacon_line = _markdown_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext == ".sql":
-        start, end, lines, core_start, core_end, beacon_line = _sql_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext in {".yml", ".yaml"}:
-        start, end, lines, core_start, core_end, beacon_line = _yaml_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    elif ext == ".sh":
-        start, end, lines, core_start, core_end, beacon_line = _sh_snippet_for_beacon(
-            file_path, beacon_id, context
-        )
-    else:
+    reader = {".py": _python_snippet_for_beacon,
+              ".js": _js_ts_snippet_for_beacon, ".jsx": _js_ts_snippet_for_beacon,
+              ".ts": _js_ts_snippet_for_beacon, ".tsx": _js_ts_snippet_for_beacon,
+              ".vue": _vue_snippet_for_beacon,
+              ".md": _markdown_snippet_for_beacon, ".markdown": _markdown_snippet_for_beacon,
+              ".sql": _sql_snippet_for_beacon, ".yml": _yaml_snippet_for_beacon,
+              ".yaml": _yaml_snippet_for_beacon, ".sh": _sh_snippet_for_beacon}.get(ext)
+    if reader is None:
         raise RuntimeError(f"Unsupported file extension for beacon snippets: {ext}")
-
-    # Legacy beacon path: wrap in metadata for callers that expect the
-    # enriched return shape.
-    metadata = {
-        "resolution_strategy": "beacon",
-        "confidence": 1.0,
-        "ambiguity": "none",
-        "candidates": None,
-    }
-    return start, end, lines, core_start, core_end, beacon_line, metadata
+    return reader(file_path, beacon_id, context).legacy_tuple()
 
 
 # SPLIT BOUNDARY:
@@ -2806,8 +1759,10 @@ if __name__ == "__main__":  # pragma: no cover
 #   role=ƒ _md_beacon_has_brief_label(file_path: str, heading_line: int),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-read-text-snippet,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Checks opt-in Markdown brief labels through U01 owned block/wrapper extents from the caller snapshot; preserves the six-line blank-gap rule without a wrapper-close scan or second read.,
 # ]
-def _md_beacon_has_brief_label(file_path: str, heading_line: int) -> bool:
+def _md_beacon_has_brief_label(file_path: str, heading_line: int, *,
+                               snapshot: SourceSnapshot | None = None) -> bool:
     """Check whether the on-disk MD beacon decorating a heading has a brief label.
 
     "Brief" labels are slice_labels that are exactly ``b`` or start with ``b-``.
@@ -2821,8 +1776,8 @@ def _md_beacon_has_brief_label(file_path: str, heading_line: int) -> bool:
     tags to slice_labels on the on-disk beacon block, where this function
     discovers them.
 
-    Returns False on any error (e.g., no beacon directly above the heading,
-    parse failure). Brief mode is purely opt-in.
+    Own block/wrapper ends come from U01 records. A supplied snapshot is never
+    reopened; the six-line blank-gap compatibility rule is unchanged.
     """
     if heading_line <= 1:
         return False
@@ -2830,78 +1785,20 @@ def _md_beacon_has_brief_label(file_path: str, heading_line: int) -> bool:
     if nexus_map_codebase is None:
         return False
 
-    try:
-        lines = _read_lines(file_path)
-    except Exception:  # noqa: BLE001
-        return False
-
-    if heading_line > len(lines):
-        return False
-
-    try:
-        beacons = nexus_map_codebase.parse_markdown_beacon_blocks(lines)  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001
-        return False
-
-    if not beacons:
-        return False
-
-    # Find the closest beacon block whose closing '-->' sits in the few lines
-    # immediately above the heading line. apply_markdown_beacons inserts AST
-    # beacon blocks directly above the heading, so the gap is typically zero
-    # or one blank line. We search up to ~6 lines above to be lenient toward
-    # mdformat reformatting.
-    # @beacon[
-    #   id=auto-beacon@_md_beacon_has_brief_label.LOOKBACK-wrzm,
-    #   role=_md_beacon_has_brief_label.LOOKBACK,
-    #   slice_labels=carto-fwd-markdown,
-    #   kind=ast,
-    # ]
-    LOOKBACK = 6
-    chosen: Optional[dict[str, Any]] = None
-    for b in beacons:
-        cl = b.get("comment_line")
-        if not isinstance(cl, int) or cl <= 0 or cl >= heading_line:
+    snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
+    lines = _snippet_lines(snapshot, "markdown")
+    candidates = []
+    for record in scan_beacon_structure(snapshot, "markdown"):
+        if record["marker"] != "open":
             continue
-        # Walk forward from comment_line to find the closing '-->'.
-        block_end = cl
-        j = cl
-        while j <= len(lines):
-            if "-->" in lines[j - 1]:
-                block_end = j
-                break
-            j += 1
-        # Only consider beacons whose block ends within LOOKBACK lines above
-        # the heading. Lines between block_end and heading_line should be
-        # blank.
-        if block_end >= heading_line:
-            continue
-        if heading_line - block_end > LOOKBACK:
-            continue
-        gap_lines = lines[block_end:heading_line - 1]
-        if any(line.strip() for line in gap_lines):
-            continue
-        # Closer match wins (smaller gap).
-        if chosen is None or block_end > int(chosen.get("_block_end") or 0):
-            chosen = dict(b)
-            chosen["_block_end"] = block_end
-
-    if chosen is None:
+        _start, end = _snippet_read_extent(snapshot, record)
+        if 0 < heading_line - end <= 6 and not any(line.strip() for line in lines[end:heading_line - 1]):
+            candidates.append((end, record))
+    if not candidates:
         return False
-
-    raw_labels = str(chosen.get("slice_labels") or "")
-    if not raw_labels.strip():
-        return False
-
-    # slice_labels in beacon blocks are comma-separated (and may carry minor
-    # whitespace). Split, strip, and check the brief rule.
-    for token in raw_labels.split(","):
-        label = token.strip()
-        if not label:
-            continue
-        if label == "b" or label.startswith("b-"):
-            return True
-    return False
+    record = max(candidates, key=lambda item: item[0])[1]
+    labels = (record["fields"].get("slice_labels") or "").split(",")
+    return any(label.strip() == "b" or label.strip().startswith("b-") for label in labels)
 
 
 # @beacon[
@@ -2992,6 +1889,7 @@ def _build_ambiguous_md_path_error(
 #   role=get_snippet_for_md_path,
 #   slice_labels=carto-fwd-markdown,
 #   kind=ast,
+#   comment=Builds a typed-backed seven-tuple Markdown section from one C0-sanitized snapshot view and canonical heading authority, preserving duplicate-path occurrence/candidate rules and opt-in brief bounds.,
 # ]
 def get_snippet_for_md_path(
     file_path: str,
@@ -3010,6 +1908,8 @@ def get_snippet_for_md_path(
     parser correctly treats them as body content. Result: MD_PATH lookup failed
     and F9 fell through to a bad name-search guess. Keeping MD_PATH resolution
     anchored to Cartographer's parsed tree prevents parser drift.
+
+    Outline, brief labels and displayed C0 line view share one binary snapshot.
 
     DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
     ---------------------------------------------------------
@@ -3034,21 +1934,10 @@ def get_snippet_for_md_path(
 
     import re
 
-    # Read source lines with the same control-character and LF-oriented line
-    # semantics as Cartographer when those helpers are available.
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            raw_text = f.read()
-        sanitizer = getattr(nexus_map_codebase, "_strip_disallowed_markdown_control_chars", None)
-        if callable(sanitizer):
-            raw_text = sanitizer(raw_text)
-        splitter = getattr(nexus_map_codebase, "_markdown_source_lines", None)
-        if callable(splitter):
-            lines = splitter(raw_text)
-        else:
-            lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    except Exception:
-        lines = _read_lines(file_path)
+    # Heading parsing, beacon geometry and the C0-sanitized display view all
+    # belong to this one binary observation; Markdown is never repaired on disk.
+    snapshot = read_source_snapshot(file_path)
+    lines = _snippet_lines(snapshot, "markdown")
     n = len(lines)
 
     desired: List[tuple[int, str]] = []
@@ -3071,69 +1960,11 @@ def get_snippet_for_md_path(
     target_level = desired[-1][0]
 
     # Parse with Cartographer's canonical Markdown parser (same as F12+1).
-    outline_nodes = nexus_map_codebase.parse_markdown_structure(file_path)
+    outline_nodes = nexus_map_codebase.parse_markdown_structure(file_path, snapshot=snapshot)
     if not outline_nodes:
         raise RuntimeError(f"No headings found while resolving MD_PATH for {file_path!r}")
 
-    headings: List[dict] = []
-
-    # @beacon[
-    #   id=auto-beacon@get_snippet_for_md_path._extract_md_path-caur,
-    #   role=get_snippet_for_md_path._extract_md_path,
-    #   slice_labels=carto-fwd-markdown,
-    #   kind=ast,
-    # ]
-    def _extract_md_path(note: str) -> List[str]:
-        out: List[str] = []
-        in_block = False
-        for line in (note or "").splitlines():
-            stripped = line.strip()
-            if not in_block:
-                if stripped == "MD_PATH:":
-                    in_block = True
-                continue
-            if stripped == "---":
-                break
-            if stripped:
-                out.append(stripped)
-        return out
-
-    # @beacon[
-    #   id=auto-beacon@get_snippet_for_md_path._walk-3ftp,
-    #   role=get_snippet_for_md_path._walk,
-    #   slice_labels=carto-fwd-markdown,
-    #   kind=ast,
-    # ]
-    def _walk(nodes: List[dict]) -> None:
-        for node in nodes or []:
-            if not isinstance(node, dict):
-                continue
-            note = node.get("note") or ""
-            node_md = _extract_md_path(note)
-            heading_line = node.get("_md_heading_line")
-            if node_md and isinstance(heading_line, int) and heading_line > 0:
-                last = node_md[-1].strip()
-                m = re.match(r"^(#{1,64})\s*(.*)$", last)
-                if m:
-                    level = len(m.group(1))
-                    path_norm: List[tuple[int, str]] = []
-                    for raw_path_line in node_md:
-                        pm = re.match(r"^(#{1,64})\s*(.*)$", raw_path_line.strip())
-                        if not pm:
-                            continue
-                        p_level = len(pm.group(1))
-                        p_text = (pm.group(2) or "").strip()
-                        p_norm = nexus_map_codebase.whiten_text_for_header_compare(p_text).casefold()
-                        path_norm.append((p_level, p_norm))
-                    headings.append({
-                        "level": level,
-                        "path": path_norm,
-                        "start_line": int(heading_line),
-                    })
-            _walk(node.get("children") or [])
-
-    _walk(outline_nodes)
-    headings.sort(key=lambda h: int(h.get("start_line") or 0))
+    headings = _markdown_heading_rows(outline_nodes)
 
     candidates: List[tuple[int, dict]] = []
     for i, h in enumerate(headings):
@@ -3173,20 +2004,11 @@ def get_snippet_for_md_path(
     else:
         match_index, match = candidates[0]
     heading_line = int(match.get("start_line") or 1)
-    heading_level = int(match.get("level") or target_level)
 
-    brief_mode = _md_beacon_has_brief_label(file_path, heading_line)
-    termination_max_level = 64 if brief_mode else heading_level
+    brief_mode = _md_beacon_has_brief_label(file_path, heading_line, snapshot=snapshot)
 
     core_start = heading_line
-    core_end = n
-    for j in range(match_index + 1, len(headings)):
-        other = headings[j]
-        other_level = int(other.get("level") or 0)
-        other_start = int(other.get("start_line") or 0)
-        if other_level <= termination_max_level and other_start > 0:
-            core_end = other_start - 1
-            break
+    core_end = _markdown_heading_end(headings, match_index, n, brief_mode)
 
     if core_end < core_start:
         core_end = core_start
@@ -3201,7 +2023,9 @@ def get_snippet_for_md_path(
         "candidates": None,
         "brief_mode": brief_mode,
     }
-    return start_line, end_line, lines, core_start, core_end, core_start, metadata
+    return BeaconSnippetResult(snapshot, lines, None, None, core_start, core_end, core_start,
+                               context=context, resolution_strategy=metadata["resolution_strategy"],
+                               evidence={"brief_mode": brief_mode}).legacy_tuple()
 
 
 # @beacon-close[
