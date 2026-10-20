@@ -23,6 +23,7 @@ and span text found beside the block, fenced as text.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import json
 import os
 import re
@@ -769,7 +770,14 @@ def _normalize_file_filter(root: str, value: str) -> str:
     return norm
 
 
+# @beacon[
+#   id=beacon-kit@cmd_read,
+#   slice_labels=ra-read-text-snippet,
+#   kind=ast,
+#   comment=Resolves exact CLI block or symbol targets from retained source; span reads do not require a successful AST map, while ambiguous targets and the existing JS parser capability remain explicit.,
+# ]
 def cmd_read(args) -> int:
+    """Read retained source: block geometry survives an unrelated outline error."""
     opened = _open_repository()
     if isinstance(opened, int):
         return opened
@@ -804,12 +812,12 @@ def cmd_read(args) -> int:
     block_matches: list[tuple[str, dict]] = []
     ast_matches: list[tuple[str, dict]] = []
     for rel in candidate_rels:
-        children = repo.children(rel)
-        if children is None:
-            continue
         for block in repo.blocks(rel):
             if str(block.get("id") or "") == name:
                 block_matches.append((rel, block))
+        children = repo.children(rel)
+        if children is None:
+            continue
         for node in _iter_ast_nodes(children):
             qualname = str(node.get("ast_qualname") or "")
             if qualname == name or qualname.endswith("." + name):
@@ -856,30 +864,38 @@ def cmd_read(args) -> int:
     return _print_span(repo, rel, start, end, args)
 
 
+# @beacon[
+#   id=beacon-kit@_resolve_block_span,
+#   slice_labels=ra-read-text-snippet,
+#   kind=ast,
+#   comment=Projects U01 records from the repository snapshot: CLI closed spans retain opener-through-whole-close presentation, empty spans stay closed and open-only spans read to EOF; AST reads keep their intentional symbol-only scope.,
+# ]
 def _resolve_block_span(repo: Repository, rel: str, block: dict, name: str):
     """A block id's read span.  kind=ast: the attached symbol's lines.
     kind=span: the opening block's first line through the closing block's
-    last line."""
+    last line. Open-only spans reach EOF. All bounds come from shared records,
+    never a writer-only extent or a separate close/end scan."""
     ext = os.path.splitext(rel)[1].lower()
     if str(block.get("kind") or "") == "span":
         text = repo.text(rel)
         if text is None:
             print(f"error: cannot read {rel}", file=sys.stderr)
             return None
-        lines = text.splitlines()
+        snapshot = repo._snapshots[rel]
         language = LANGUAGE_BY_EXT[ext]
-        extent = _engine._beacon_block_extent_for_language(language, lines, block)
-        if extent is None:
+        records = _engine._beacon_edit_records(snapshot, language)
+        own = next((record for record in records if record["marker"] == "open"
+                    and record["line"] == block.get("comment_line") and record["fields"].get("id") == name), None)
+        if own is None:
             print(f"error: span block {name} has no readable extent", file=sys.stderr)
             return None
-        close = _engine._find_beacon_close_block_extent(language, lines, name, extent[1] + 1)
-        if close is None:
-            print(
-                f"error: span block {name} has no matching @beacon-close block",
-                file=sys.stderr,
-            )
-            return None
-        return rel, extent[0] + 1, close[1] + 1
+        start, _opening_end = _record_read_lines(snapshot, own)
+        end = own["section"]["end_line"]
+        if own["closed"]:
+            close = next(record for record in records if record["marker"] == "close"
+                         and record["line"] == own["close_line"] and record["section"] == own["section"])
+            _close_start, end = _record_read_lines(snapshot, close)
+        return rel, start, end
     children = repo.children(rel)
     if children is None:
         print(f"error: cannot map {rel}", file=sys.stderr)
@@ -900,6 +916,16 @@ def _resolve_block_span(repo: Repository, rel: str, block: dict, name: str):
     return rel, span[0], span[1]
 
 
+def _record_read_lines(snapshot, record):
+    """Project U01 owned wrapper bytes into physical display lines, not write bounds."""
+    start, end = record["line"], record["read_end_line"]
+    if record["wrapper_dedicated"] and record["wrapper_open_range"]:
+        start = bisect_right(snapshot.byte_offsets, record["wrapper_open_range"][0])
+        if record["wrapper_range"]:
+            end = bisect_right(snapshot.byte_offsets, record["wrapper_range"][1] - 1)
+    return start, end
+
+
 def _print_candidates(candidates) -> None:
     ordered = sorted((str(path), int(line), str(qual)) for path, line, qual in candidates)
     print("error: ambiguous name; candidates:", file=sys.stderr)
@@ -908,11 +934,12 @@ def _print_candidates(candidates) -> None:
 
 
 def _print_span(repo: Repository, rel: str, start: int, end: int, args) -> int:
+    """Print the retained snapshot's physical lines under the unchanged guard."""
     text = repo.text(rel)
     if text is None:
         print(f"error: cannot read {rel}", file=sys.stderr)
         return 1
-    lines = text.splitlines()
+    lines = list(repo._snapshots[rel].physical_lines)
     total = len(lines)
     start = max(1, int(args.start) if args.start is not None else start)
     end = min(total, int(args.end) if args.end is not None else end)

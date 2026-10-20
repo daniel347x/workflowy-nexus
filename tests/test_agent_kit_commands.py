@@ -7,10 +7,12 @@ account: the only writes are the fixture's own code-map/ files.
 from __future__ import annotations
 
 import ast
+import io
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -383,8 +385,65 @@ UNCLOSED_FILES = {
 
 def test_read_unclosed_span_id(tmp_path: Path):
     repo = make_repo(tmp_path, UNCLOSED_FILES)
+    path = repo / "u.py"
+    before = path.read_bytes(), path.stat().st_mtime_ns
     kit = run_kit(repo, "read", "open@1")
-    assert kit.returncode == 1
+    assert kit.returncode == 0, kit.stderr
+    assert kit.stdout.decode().splitlines()[0].startswith("[u.py | lines 1-7 of 7 |")
+    assert "MAX = 1" in kit.stdout.decode()
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+
+
+@pytest.mark.parametrize("extension,prefix,body", [
+    (".py", "#", "value = 1"), (".js", "//", "const value = 1;"),
+    (".sql", "--", "SELECT 1;"), (".sh", "#", "echo safe"), (".yaml", "#", "value: safe"),
+])
+def test_read_open_only_uses_shared_eof_and_keeps_closed_neighbour(tmp_path, monkeypatch, extension, prefix, body):
+    if extension == ".js" and not cm.parser_ready():
+        pytest.skip("existing JS parser capability is unavailable")
+    opening = [prefix + " " + line for line in ["@beacon[", "id=read@open,", "kind=span,", "slice_labels=x,", "],"]]
+    target = tmp_path / ("open" + extension)
+    target.write_bytes(("\n".join(opening + [body, "", body]) + "\n").encode())
+    safe = tmp_path / ("safe" + extension)
+    safe_lines = [line.replace("read@open", "read@safe") for line in opening] + [body]
+    safe_lines += [prefix + " " + line for line in ["@beacon-close[", "id=read@safe,", "]"]]
+    safe.write_bytes(("\n".join(safe_lines) + "\n").encode())
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (target, safe)}
+    repo = cm.Repository(str(tmp_path), [target.name, safe.name])
+    monkeypatch.setattr(cm, "_open_repository", lambda: (str(tmp_path), repo))
+    for name, expected_end in (("read@open", 8), ("read@safe", 9)):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stream)
+            result = cm.cmd_read(SimpleNamespace(name=name, file=None, start=None, end=None, size=False))
+            output = stream.buffer.getvalue().decode()
+        assert result == 0
+        assert f"lines 1-{expected_end} of {expected_end}" in output
+    assert before == {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (target, safe)}
+
+
+def test_read_span_survives_missing_bracket_and_outline_error_with_physical_lines(tmp_path, monkeypatch):
+    path = tmp_path / "bad.py"
+    lines = ["# before\fnot a physical line", "# @beacon[", "# id=read@bad,", "# kind=span,", "# slice_labels=x,", "if ("]
+    path.write_bytes(("\n".join(lines) + "\n").encode())
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    repo = cm.Repository(str(tmp_path), [path.name])
+    monkeypatch.setattr(cm, "_open_repository", lambda: (str(tmp_path), repo))
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        result = cm.cmd_read(SimpleNamespace(name="read@bad", file=None, start=None, end=None, size=False))
+        output = stream.buffer.getvalue().decode()
+    assert result == 0
+    assert "lines 2-6 of 6" in output and "if (" in output
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+    safe = tmp_path / "safe.py"
+    safe.write_bytes((block("Safe.", bid="safe@0", labels="x", kind="span") + "\nvalue = 1\n" + close_block("safe@0") + "\n").encode())
+    before_safe = safe.read_bytes(), safe.stat().st_mtime_ns
+    safe_repo = cm.Repository(str(tmp_path), [safe.name])
+    selected = safe_repo.blocks(safe.name)[0]
+    assert cm._resolve_block_span(safe_repo, safe.name, selected, "safe@0") == (safe.name, 1, 10)
+    assert before_safe == (safe.read_bytes(), safe.stat().st_mtime_ns)
 
 
 AMBIGUOUS_FILES = {

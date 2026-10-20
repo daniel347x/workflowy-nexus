@@ -411,6 +411,26 @@ caller currently projects `_carto_identity_seed_report`, not the new
 
 ## Relation to map.refresh and tags.ensure
 
+- **`beacon.snippet`** reads one immutable snapshot for its physical lines,
+  own metadata, current symbol/span and findings. Closed spans stop before the
+  whole closing comment; `format="json"` exposes that paired U01 record's id,
+  line/byte/wrapper extents, pair state and section under `location.span.close`.
+  Empty spans remain closed. A legal open-only span reads to EOF (or its Vue
+  section end), under the existing shared window/head-tail guard. Explicit
+  legacy text anchors still select their documented target range.
+  Default `format="text"` is unchanged when there are no findings; otherwise
+  the readable window stays, followed by a notice and `BEACON_FINDINGS_JSON`.
+  JSON returns `text`, `location`, `resolution_strategy`, `findings` and the
+  same-snapshot `observed` identity, with `finding`/`analysis_error` when present.
+  Snippet findings include member-linked closes and file-level failures, with
+  complete file counts and a `beacon.check` locator for unrelated file rows.
+  Analysis failure is data, never a read veto. Parse failure retains bounded
+  metadata/span text as `degraded`, not a claimed full AST resolution.
+  Duplicate ids use current independent attachment/signature evidence; a stale
+  cache line alone cannot choose. Unresolved targets return candidates. Once a
+  node resolved, extraction failure is `source_extraction_failed` with file/id
+  and resolved identity, never another UUID-text symbol/suppression lookup.
+  Reads change neither source bytes nor mtime and never repair metadata.
 - **`beacon.map.refresh`** writes Workflowy and, on claimed runs, rewrites
   source. Use `beacon.check` to find beacon problems, fix them on disk, then
   run one refresh to bring the map up to date. A folder check sees what the
@@ -451,3 +471,12 @@ Writer-view authority explicitly names the kit's metadata capability rather
 than implying a daemon operation is available. The kit still edits only its
 supported Python/JS/TS targets, offers no fix command, and does not add Markdown,
 Vue or the daemon's `.bash` suffix merely for fixture parity.
+
+`code_map.py read` consumes those same U01 records over its retained snapshot.
+Its established CLI presentation includes a closed span's whole opening and
+closing metadata; an empty pair is still closed, and an open-only span now reads
+to EOF rather than being refused. A span does not need an otherwise successful
+AST map. An AST block still prints only its attached symbol (including Python
+decorators when recorded), intentionally unlike the daemon's own-block view.
+The existing CLI size/head-tail guard stays in place. `check`, not `read`, is
+the kit's finding listing; neither command rewrites source.
