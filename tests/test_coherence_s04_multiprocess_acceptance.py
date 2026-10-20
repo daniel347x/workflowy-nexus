@@ -67,6 +67,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from test_coherence_s02_refresh_claim import async_test
 
 from coherence_harness import (
     ACCOUNT_A,
@@ -86,9 +87,11 @@ from workflowy_mcp.coherence import (
     materialize_current_payload,
     parse_journal_record_filename,
     read_manifest,
-    read_refresh_claim,
     run_checkpoint_rotation,
+    run_full_refresh,
 )
+from workflowy_mcp.coherence import checkpoint as cp
+from workflowy_mcp.coherence import refresh_authority as ra
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -447,65 +450,52 @@ print(json.dumps({"status": result.status}))
 """
 
 
-def test_two_checkpoint_requesters_as_separate_subprocesses(tmp_path):
-    """Two REAL checkpoint requesters race on the ONE fixed
-    RefreshPublicationClaim — strengthened (Round 2, item 3): an explicit
-    actor-ready rendezvous gates the go signal; the WINNING owner is paused
-    after claim acquisition (inside the candidate write, claim held); the
-    LOSER provably attempts acquisition while THAT fixed claim is active —
-    its dedupe disposition (reachable ONLY under an active covering
-    checkpoint claim) plus the still-active winner-owned claim at that
-    moment are the deterministic contention proof.  Exactly one epoch
-    publication results."""
-
+@async_test
+async def test_two_checkpoint_requesters_as_separate_subprocesses(tmp_path, monkeypatch):
+    """Historical name: ready/go gates two tasks; loser sees the parked record."""
     root = tmp_path / "share"
-    paths, _sd = _based_root(root, records=3)
-    first = launch_subprocess(_CHECKPOINT_RACER, str(root), "A", str(REPO))
-    second = launch_subprocess(_CHECKPOINT_RACER, str(root), "B", str(REPO))
-    # Actor-ready rendezvous before the shared go signal.
-    assert wait_for_file(root / "ready_A", timeout=60), "racer A never ready"
-    assert wait_for_file(root / "ready_B", timeout=60), "racer B never ready"
-    touch(root / "go")
-    # Whichever actor wins the claim pauses holding it mid-rotation — poll
-    # BOTH sentinels under one shared deadline (a sequential per-name wait
-    # would burn the whole budget when the second name wins).
-    winner = None
-    deadline = time.monotonic() + 90
-    while winner is None and time.monotonic() < deadline:
-        for name in ("A", "B"):
-            if (root / f"ck_holding_{name}").exists():
-                winner = name
-                break
-        if winner is None:
-            time.sleep(0.05)
-    assert winner is not None, "neither requester acquired the checkpoint claim"
-    loser = "B" if winner == "A" else "A"
-    # The LOSER must complete its acquisition attempt while the fixed claim
-    # is active.  The dedupe disposition is reachable ONLY under an active
-    # covering checkpoint claim — the deterministic proof of contention.
-    assert wait_for_file(root / f"result_{loser}", timeout=60), "loser never attempted"
-    loser_result = json.loads((root / f"result_{loser}").read_text())
-    assert loser_result == {"status": "deferred_publisher_busy"}, loser_result
-    # … and the winner's fixed claim is STILL active at that moment (the
-    # loser attempted while THAT claim was held), owned by the winner
-    # actor's real interpreter pid (the venv python.exe is a launcher shim
-    # on this machine, so Popen.pid is the shim, not the interpreter).
-    claim = read_refresh_claim(paths)
-    assert claim is not None and not claim.is_terminal
-    assert claim.refresh_kind == "checkpoint"
-    winner_pid = int((root / f"ck_holding_{winner}").read_text().strip())
-    assert claim.owner_pid == winner_pid
-    touch(root / "release_ck")
-    out1, err1 = first.communicate(timeout=180)
-    out2, err2 = second.communicate(timeout=180)
-    assert first.returncode == 0, f"racer A failed:\n{err1}"
-    assert second.returncode == 0, f"racer B failed:\n{err2}"
-    winner_out = out1 if winner == "A" else out2
-    r_winner = json.loads(winner_out.strip().splitlines()[-1])
-    assert r_winner == {"status": "published"}, r_winner
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 1  # the epoch advanced EXACTLY once
-    assert manifest.base_incorporated_through_seq == 3
+    paths, snapshot_dir = _based_root(root, records=3)
+    ready = {name: asyncio.Event() for name in ("A", "B")}
+    go, holding, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    winner = []
+    real_publish = cp.publish_epoch
+    async def paused_publish(**kwargs):
+        winner.append(asyncio.current_task().get_name())
+        holding.set()
+        await release.wait()
+        return await real_publish(**kwargs)
+    monkeypatch.setattr(cp, "publish_epoch", paused_publish)
+    async def racer(name):
+        ready[name].set()
+        await go.wait()
+        return await run_checkpoint_rotation(
+            paths, snapshot_dir=snapshot_dir, config=s04_checkpoint_config(record_threshold=2),
+        )
+    tasks = {name: asyncio.create_task(racer(name), name=name) for name in ("A", "B")}
+    try:
+        for event in ready.values():
+            await asyncio.wait_for(event.wait(), 60)
+        go.set()
+        await asyncio.wait_for(holding.wait(), 90)
+        assert len(winner) == 1
+        loser = "B" if winner[0] == "A" else "A"
+        loser_result = await asyncio.wait_for(tasks[loser], 60)
+        assert loser_result.status == "deferred_publisher_busy"
+        assert any("deduplicated" in warning for warning in loser_result.warnings)
+        claim = ra._read_publication_record(paths)
+        assert claim is not None and not claim.is_terminal
+        assert claim.refresh_kind == "checkpoint"
+        release.set()
+        r_winner = await tasks[winner[0]]
+        assert r_winner.status == "published", r_winner.warnings
+        manifest = read_manifest(paths, required=True)
+        assert manifest.epoch_number == 1
+        assert manifest.base_incorporated_through_seq == 3
+    finally:
+        go.set()
+        release.set()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
 
 
 # ---------------------------------------------------------------------------
@@ -620,46 +610,51 @@ print(json.dumps({"status": outcome.status, "epoch_number": outcome.epoch_number
 """
 
 
-def test_checkpoint_first_full_refresh_waits_and_publishes_after(tmp_path):
-    """Claim-first ordering A: the CHECKPOINT publisher wins the fixed
-    claim; the full-refresh publisher (a second REAL subprocess) cannot
-    publish concurrently — it waits through the claim lifecycle and
-    publishes only after the checkpoint's epoch is durable.  Strengthened
-    (Round 2, item 3): the checkpoint is NOT released merely because the
-    refresh actor launched — the parent requires the injected-sleep-seam
-    acknowledgement that the refresh OBSERVED the active checkpoint claim
-    and entered the contended acquisition path, and verifies the fixed
-    claim is still active (and winner-owned) at the release instant."""
-
+@async_test
+async def test_checkpoint_first_full_refresh_waits_and_publishes_after(tmp_path, monkeypatch):
+    """Two tasks; refresh acknowledges waiting before the checkpoint releases."""
     root = tmp_path / "share"
-    paths, _sd = _based_root(root, records=3)
-    ck = launch_subprocess(_CHECKPOINT_HOLDER, str(root), str(REPO))
-    assert wait_for_file(root / "ck_holding", timeout=90), "checkpoint never held the claim"
-    fr = launch_subprocess(_FULL_REFRESH_ACTOR, str(root), str(REPO))
-    # The deterministic acknowledgement (Round 2, item 3): the refresh must
-    # have reached/observed the ACTIVE checkpoint claim (entered the
-    # contended acquisition path) BEFORE the checkpoint is released.
-    assert wait_for_file(root / "fr_contending", timeout=60), (
-        "full refresh never entered the contended acquisition path"
-    )
-    claim = read_refresh_claim(paths)
-    assert claim is not None and not claim.is_terminal
-    assert claim.refresh_kind == "checkpoint"
-    assert claim.owner_pid == int((root / "ck_holding").read_text().strip())
-    touch(root / "release_ck")
-    out_ck, err_ck = ck.communicate(timeout=180)
-    out_fr, err_fr = fr.communicate(timeout=180)
-    assert ck.returncode == 0, f"checkpoint holder failed:\n{err_ck}"
-    assert fr.returncode == 0, f"full-refresh actor failed:\n{err_fr}"
-    r_ck = json.loads(out_ck.strip().splitlines()[-1])
-    r_fr = json.loads(out_fr.strip().splitlines()[-1])
-    assert r_ck["status"] == "published", r_ck
-    assert r_ck["incorporated"] == 3
-    # Serialization proof: the full refresh published ONLY after the
-    # checkpoint — the checkpoint's E+1, then the refresh's E+2.
-    assert r_fr == {"status": "published", "epoch_number": 2}
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 2
+    paths, snapshot_dir = _based_root(root, records=3)
+    holding, contending, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fetches = []
+    real_publish = cp.publish_epoch
+    async def paused_publish(**kwargs):
+        holding.set()
+        await release.wait()
+        return await real_publish(**kwargs)
+    monkeypatch.setattr(cp, "publish_epoch", paused_publish)
+    async def ack_sleep(seconds):
+        if seconds > 0:
+            contending.set()
+        await asyncio.sleep(seconds)
+    async def fetch():
+        fetches.append("fetch")
+        return {"nodes": [s02_node("fr-node")]}
+    ck = asyncio.create_task(run_checkpoint_rotation(
+        paths, snapshot_dir=snapshot_dir, config=s04_checkpoint_config(record_threshold=2),
+    ))
+    fr = None
+    try:
+        await asyncio.wait_for(holding.wait(), 90)
+        fr = asyncio.create_task(run_full_refresh(
+            paths=paths, fetch=fetch, settle_seconds=0, snapshot_dir=snapshot_dir,
+            sleep=ack_sleep, poll_seconds=0.05, max_wait_seconds=60,
+        ))
+        await asyncio.wait_for(contending.wait(), 60)
+        claim = ra._read_publication_record(paths)
+        assert claim is not None and not claim.is_terminal
+        assert claim.refresh_kind == "checkpoint"
+        assert fetches == []
+        release.set()
+        r_ck, r_fr = await asyncio.gather(ck, fr)
+        assert r_ck.status == "published", r_ck.warnings
+        assert r_ck.incorporated_through_seq == 3
+        assert r_fr.status == "published" and r_fr.epoch_number == 2
+        assert read_manifest(paths, required=True).epoch_number == 2
+    finally:
+        release.set()
+        await asyncio.gather(*(task for task in (ck, fr) if task is not None), return_exceptions=True)
+        ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
 
 
 _FULL_REFRESH_HOLDER = r"""
@@ -727,41 +722,40 @@ print(json.dumps({"status": result.status}))
 """
 
 
-def test_full_refresh_first_checkpoint_defers_then_publishes_after(tmp_path):
-    """Claim-first ordering B: the FULL-REFRESH publisher wins the fixed
-    claim; the checkpoint requester (a second REAL subprocess) defers
-    WITHOUT waiting (defer-not-queue, §10.1), and a later checkpoint
-    publishes cleanly once the refresh's epoch is durable."""
-
+@async_test
+async def test_full_refresh_first_checkpoint_defers_then_publishes_after(tmp_path):
+    """Two tasks; checkpoint returns before release, then a later one owns E+2."""
     root = tmp_path / "share"
     paths, snapshot_dir = _based_root(root, records=3)
-    fr = launch_subprocess(_FULL_REFRESH_HOLDER, str(root), str(REPO))
-    assert wait_for_file(root / "fr_holding", timeout=90), "full refresh never held the claim"
-    ck = launch_subprocess(_CHECKPOINT_DEFER_ACTOR, str(root), str(REPO))
-    out_ck, err_ck = ck.communicate(timeout=120)
-    assert ck.returncode == 0, f"checkpoint defer actor failed:\n{err_ck}"
-    r_ck = json.loads(out_ck.strip().splitlines()[-1])
-    # Defer-not-queue: the checkpoint refuses to contend with the active
-    # full-refresh publisher and does NOT publish.
-    assert r_ck == {"status": "deferred_publisher_busy"}, r_ck
-    assert wait_for_file(root / "ck_done", timeout=30)
-    touch(root / "release_fr")
-    out_fr, err_fr = fr.communicate(timeout=180)
-    assert fr.returncode == 0, f"full-refresh holder failed:\n{err_fr}"
-    r_fr = json.loads(out_fr.strip().splitlines()[-1])
-    assert r_fr == {"status": "published", "epoch_number": 1}
-    # A later checkpoint over the post-refresh tail publishes E+2.
-    s04_append_n(paths, 2)
-    result = asyncio.run(
-        run_checkpoint_rotation(
-            paths,
-            snapshot_dir=snapshot_dir,
-            config=s04_checkpoint_config(record_threshold=2),
+    holding, release = asyncio.Event(), asyncio.Event()
+    async def fetch():
+        holding.set()
+        await release.wait()
+        return {"nodes": [s02_node("fr-node")]}
+    fr = asyncio.create_task(run_full_refresh(
+        paths=paths, fetch=fetch, settle_seconds=0, snapshot_dir=snapshot_dir,
+        poll_seconds=0.05, max_wait_seconds=60,
+    ))
+    try:
+        await asyncio.wait_for(holding.wait(), 90)
+        r_ck = await asyncio.wait_for(run_checkpoint_rotation(
+            paths, snapshot_dir=snapshot_dir, config=s04_checkpoint_config(record_threshold=2),
+        ), 120)
+        assert r_ck.status == "deferred_publisher_busy"
+        assert not release.is_set()
+        release.set()
+        r_fr = await fr
+        assert r_fr.status == "published" and r_fr.epoch_number == 1
+        s04_append_n(paths, 2)
+        result = await run_checkpoint_rotation(
+            paths, snapshot_dir=snapshot_dir, config=s04_checkpoint_config(record_threshold=2),
         )
-    )
-    assert result.status == "published", result.warnings
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 2
+        assert result.status == "published", result.warnings
+        assert read_manifest(paths, required=True).epoch_number == 2
+    finally:
+        release.set()
+        await asyncio.gather(fr, return_exceptions=True)
+        ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
 
 
 # ---------------------------------------------------------------------------

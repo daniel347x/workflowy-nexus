@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 from mutation_lease_harness import (
     ACCOUNT_A, append_tx, async_test, cache_of, effects_create,
     live_identity, make_lease_env, node,
@@ -303,12 +304,26 @@ async def _assert_holder_refuses(root, key="file", candidate="file"):
 
 
 @async_test
-async def test_t1_same_task_root_holder_refuses(tmp_path):
+async def test_t1_same_task_root_holder_refuses(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_holder_refuses(tmp_path)
 
 
 @async_test
-async def test_t2_descendant_holder_refuses(tmp_path):
+async def test_t2_descendant_holder_refuses(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_holder_refuses(tmp_path, "f1")
 
 
@@ -317,6 +332,7 @@ async def test_t3_unrelated_holder_admits(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
     async with _hold(env, _u("p")):
         result = gov.admit_carto_job_locked(**_admit_kwargs(env, _u("file"), live_mutation_lease_view=_REGION_CACHE))
     assert result["success"] is True
@@ -328,6 +344,7 @@ async def test_t5_no_view_with_holder_refuses(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
     async with _hold(env, _u("file")):
         with pytest.raises(gov.AdmissionRefusal) as info:
             gov.admit_carto_job_locked(**_admit_kwargs(env))
@@ -353,6 +370,7 @@ async def test_t6_unplaceable_keys_build_before_overlap_scan(tmp_path, bad):
     # Acquire from a valid view, then publish the W8 fault. The typed plane
     # correctly refuses to acquire a key which was already unplaceable.
     env = _region_env(tmp_path, extra=[{"id": _u(k), "parent_id": _u("vault")} for k in ("a_missing", "z_missing")])
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
     view = dict(_REGION_CACHE)
     if bad == "parent":
         view[_u("z_missing")] = {"id": _u("z_missing"), "parent_id": _u("absent")}
@@ -383,6 +401,7 @@ async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path, monkeypat
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
     parent = _write_claim(env, root_uuid=_u("file"), job_id="parent-job", job_type="CARTO_MARKDOWN_GENERATE")
     # This retained witness isolates the forward co-claim rule; the new
     # reverse direction has its own real-claim refusal witnesses.
@@ -429,7 +448,14 @@ async def _assert_two_task_refusal_then_retry(root):
 
 
 @async_test
-async def test_t8_two_tasks_release_then_retry(tmp_path):
+async def test_t8_two_tasks_release_then_retry(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_two_task_refusal_then_retry(tmp_path)
 
 
@@ -437,6 +463,13 @@ async def test_t8_two_tasks_release_then_retry(tmp_path):
 async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypatch):
     from workflowy_mcp import mutation_locks
 
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     for label, witness in (("t1", _assert_holder_refuses), ("t8", _assert_two_task_refusal_then_retry)):
         with monkeypatch.context() as patch:
             patch.setattr(mutation_locks, "registry_held_regions", lambda: mutation_locks.RegistryMutationRegions((), None, True))
@@ -447,63 +480,66 @@ async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypa
 
 @async_test
 async def test_t10_base_shaped_files_and_inert_residue(tmp_path):
-    from test_coherence_s02_refresh_claim import _fake_claim
-    from workflowy_mcp.coherence import read_manifest, read_refresh_claim, run_full_refresh
-    from workflowy_mcp.coherence.schema import CoherenceManifest, RefreshPublicationClaim
+    from coherence_harness import s04_write_base_snapshot
+    from workflowy_mcp.coherence import read_manifest, run_full_refresh
+    from workflowy_mcp.coherence.schema import CoherenceManifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    _fake_claim(env.paths, status="completed")
-    # BASE-shaped isolated files, with explicit persisted empty fields.
+    # BASE-shaped raw legacy input; the retired key is never emitted again.
     manifest_payload = json.loads(env.paths.manifest_path.read_text())
-    claim_payload = json.loads(env.paths.refresh_publication_path.read_text())
-    assert manifest_payload["covered_barrier_required_lease_ids"] == []
-    assert claim_payload["cut_token"]["barrier_required_lease_ids"] == []
+    legacy_base = s04_write_base_snapshot(
+        env.paths, env.snapshot_dir, list(_CACHE.values()), epoch_number=737, epoch_id="7" * 32,
+    )
+    manifest_payload.update(
+        epoch_number=737, epoch_id="7" * 32, previous_epoch_id="6" * 32,
+        base_snapshot_path=str(legacy_base), coherence_mode="transition",
+    )
+    manifest_payload["covered_barrier_required_lease_ids"] = []
+    env.paths.manifest_path.write_text(json.dumps(manifest_payload))
     assert CoherenceManifest.from_dict(manifest_payload) == read_manifest(env.paths)
-    assert RefreshPublicationClaim.from_dict(claim_payload) == read_refresh_claim(env.paths)
+    assert "covered_barrier_required_lease_ids" not in CoherenceManifest.from_dict(manifest_payload).to_dict()
 
     async def fetch():
         return {"nodes": list(_CACHE.values())}
 
     outcome = await run_full_refresh(paths=env.paths, fetch=fetch, settle_seconds=0, snapshot_dir=env.snapshot_dir)
     assert outcome.status == "published"
-    assert json.loads(env.paths.manifest_path.read_text())["covered_barrier_required_lease_ids"] == []
-    new_claim = json.loads(env.paths.refresh_publication_path.read_text())
-    assert new_claim["cut_token"]["barrier_required_lease_ids"] == []
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
     assert json.loads(env.paths.manifest_path.read_text())["schema_version"] == 1
-    assert new_claim["cut_token"]["schema_version"] == 2
 
 
 @async_test
 async def test_t10_nonempty_parser_and_compat_carry_are_preserved(tmp_path):
-    """Nonempty parser/compat-patch preservation, not full-refresh behavior."""
+    """Nonempty legacy receipt is discarded; compat writes omit it."""
     from workflowy_mcp.coherence import read_manifest, run_compat_patch
-    from workflowy_mcp.coherence.schema import CoherenceManifest, manifest_with_updates, write_manifest
+    from workflowy_mcp.coherence.schema import CoherenceManifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     old = read_manifest(env.paths)
-    write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
-                   expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
-    assert CoherenceManifest.from_dict(read_manifest(env.paths).to_dict()).covered_barrier_required_lease_ids == ("1" * 32,)
+    payload = old.to_dict()
+    payload["covered_barrier_required_lease_ids"] = ["1" * 32]
+    env.paths.manifest_path.write_text(json.dumps(payload))
+    assert "covered_barrier_required_lease_ids" not in CoherenceManifest.from_dict(payload).to_dict()
     await run_compat_patch(paths=env.paths, patches=[{"id": "file", "name": "renamed"}], snapshot_dir=env.snapshot_dir)
-    assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
 
 
 @async_test
 async def test_p7_full_refresh_carries_nonempty_inert_field(tmp_path):
-    """P7 new-behavior witness: BASE overwrites this synthetic receipt."""
+    """Historical name: full refresh omits arbitrary obsolete input."""
     from workflowy_mcp.coherence import read_manifest, run_full_refresh
-    from workflowy_mcp.coherence.schema import manifest_with_updates, write_manifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     old = read_manifest(env.paths)
-    write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
-                   expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
+    payload = old.to_dict()
+    payload["covered_barrier_required_lease_ids"] = ["1" * 32]
+    env.paths.manifest_path.write_text(json.dumps(payload))
 
     async def fetch():
         return {"nodes": list(_CACHE.values())}
 
     await run_full_refresh(paths=env.paths, fetch=fetch, settle_seconds=0, snapshot_dir=env.snapshot_dir)
-    assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
 
 
 @async_test

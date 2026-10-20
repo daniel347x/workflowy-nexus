@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .durable_io import DurableFileOps
 from .errors import (
@@ -43,11 +43,9 @@ from .schema import (
     DirtyBarrierState,
     ExternalDirtState,
     RefreshCutToken,
-    RefreshPublicationClaim,
     manifest_with_updates,
     read_external_dirt,
     read_manifest,
-    read_refresh_claim,
     write_external_dirt,
     write_manifest,
 )
@@ -62,6 +60,9 @@ from .snapshot_store import (
 # Kinds publish_epoch accepts.  ``job_basis`` is NEVER a manifest base and
 # never advances epoch/floor/head, so it is rejected here by construction.
 PUBLISHABLE_KINDS = frozenset({"full_refresh", COMPAT_PATCH_KIND, "checkpoint"})
+
+if TYPE_CHECKING:
+    from .refresh_authority import _PublicationRecord
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 #   id=coherence@epoch-publisher,
 #   slice_labels=carto-governance,ra-workflowy-cache,mci-epoch-authority,
 #   kind=ast,
-#   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. Since CUT-1 the persisted covered_barrier_required_lease_ids field is inert residue carried unchanged by every publisher through manifest_with_updates, pending CUT-2A removal. Waypoint A Stage2-16: the full candidate-envelope reparse runs OUTSIDE the coherence mutex (the measured 0.20 s span at ~27 MB); the mutex verifies only the immutable candidate file identity (device/inode/size/mtime_ns TOCTOU proof) before pure in-memory lineage validation — span reduced without weakening validation; error precedence preserved by deferred re-raise at the in-lock site.,
+#   comment=S02 single epoch-publication authority: exact in-memory record token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. Waypoint A Stage2-16: the full candidate-envelope reparse runs OUTSIDE the coherence mutex (the measured 0.20 s span at ~27 MB); the mutex verifies only the immutable candidate file identity (device/inode/size/mtime_ns TOCTOU proof) before pure in-memory lineage validation — span reduced without weakening validation; error precedence preserved by deferred re-raise at the in-lock site.,
 # ]
 async def publish_epoch(
     *,
@@ -136,6 +137,8 @@ async def publish_epoch(
     All preconditions are validated under the coherence mutex; the function
     fails closed and leaves the existing lineage untouched on any mismatch.
     """
+
+    from .refresh_authority import _read_publication_record
 
     if publication_kind not in PUBLISHABLE_KINDS:
         raise CoherenceSchemaError(
@@ -195,35 +198,30 @@ async def publish_epoch(
 
     async with coherence_lock_async(paths):
         # 1. Exact refresh-publication claim token and account.
-        claim = read_refresh_claim(paths)
+        claim = _read_publication_record(paths)
         if claim is None:
             raise CoherenceStateMissingError(
-                "publish_epoch: no active refresh-publication claim",
-                path=paths.refresh_publication_path,
+                "publish_epoch: no active refresh-publication record",
             )
         _validate_claim_for_publication(claim, claim_id=claim_id, paths=paths)
 
         # 1b. SELF-DEFENSE (A2): the sole publication authority binds the
-        # supplied kind/cut to the PERSISTED claim — never to its caller.
-        # Clearing ceilings derive from the persisted claim cut, and the
+        # supplied kind/cut to the memory record — never to its caller.
+        # Clearing ceilings derive from the record cut, and the
         # publication kind must match the claim kind.
         if publication_kind == "full_refresh":
             if claim.refresh_kind not in FULL_REFRESH_KINDS:
                 raise CoherenceSchemaError(
                     "publish_epoch: full_refresh publication requires a full-refresh "
                     f"claim kind, not {claim.refresh_kind!r}",
-                    path=paths.refresh_publication_path,
                 )
             if claim.cut_token is None:
                 raise CoherenceSchemaError(
-                    "publish_epoch: a full_refresh claim must carry a persisted cut token",
-                    path=paths.refresh_publication_path,
+                    "publish_epoch: a full_refresh claim must carry an in-memory cut token",
                 )
             if refresh_cut != claim.cut_token:
                 raise ManifestConflictError(
-                    "publish_epoch: supplied refresh cut does not equal the persisted "
-                    "claim cut",
-                    path=paths.refresh_publication_path,
+                    "publish_epoch: supplied refresh cut does not equal the record cut",
                     account_scope_id=claim.account_scope_id,
                 )
             effective_hard_ceiling = claim.cut_token.hard_barrier_generation
@@ -233,12 +231,10 @@ async def publish_epoch(
                 raise CoherenceSchemaError(
                     "publish_epoch: compat_patch publication requires a compat_patch "
                     f"claim, not {claim.refresh_kind!r}",
-                    path=paths.refresh_publication_path,
                 )
             if refresh_cut is not None:
                 raise CoherenceSchemaError(
                     "publish_epoch: compat_patch accepts no refresh cut",
-                    path=paths.refresh_publication_path,
                 )
             effective_hard_ceiling = None
             effective_external_ceiling = None
@@ -255,12 +251,10 @@ async def publish_epoch(
                 raise CoherenceSchemaError(
                     "publish_epoch: checkpoint publication requires a checkpoint "
                     f"claim, not {claim.refresh_kind!r}",
-                    path=paths.refresh_publication_path,
                 )
             if refresh_cut is not None:
                 raise CoherenceSchemaError(
                     "publish_epoch: checkpoint accepts no refresh cut",
-                    path=paths.refresh_publication_path,
                 )
             effective_hard_ceiling = None
             effective_external_ceiling = None
@@ -284,9 +278,9 @@ async def publish_epoch(
                 epoch_id=manifest.epoch_id,
             )
 
-        # 4b. A5.2 — the persisted cut must belong to the CURRENT publication
-        # basis (post-orphan-recovery manifest identity).  Argument↔persisted
-        # equality (step 1b) is not enough: the persisted cut itself must be
+        # 4b. A5.2 — the record cut must belong to the CURRENT publication
+        # basis (post-orphan-recovery manifest identity). Argument↔record
+        # equality (step 1b) is not enough: the record cut itself must be
         # consistent with the epoch being cut.  Any inconsistency is exactly
         # the detectable malformed-ownership state the sole authority must
         # fail closed on.
@@ -295,25 +289,22 @@ async def publish_epoch(
             assert cut is not None  # proven at step 1b
             if cut.account_scope_id != manifest.account_scope_id:
                 raise CoherenceAccountMismatchError(
-                    "publish_epoch: persisted cut account does not match the current "
+                    "publish_epoch: record cut account does not match the current "
                     "manifest account",
-                    path=paths.refresh_publication_path,
                     account_scope_id=cut.account_scope_id,
                     epoch_id=cut.epoch_id,
                 )
             if cut.epoch_number != manifest.epoch_number or cut.epoch_id != manifest.epoch_id:
                 raise ManifestConflictError(
-                    "publish_epoch: persisted cut names a different epoch than the "
+                    "publish_epoch: record cut names a different epoch than the "
                     "current publication basis",
-                    path=paths.refresh_publication_path,
                     account_scope_id=manifest.account_scope_id,
                     epoch_id=manifest.epoch_id,
                 )
             if cut.journal_head_seq > manifest.journal_head_seq:
                 raise ManifestConflictError(
-                    "publish_epoch: persisted cut journal head is ahead of the current "
+                    "publish_epoch: record cut journal head is ahead of the current "
                     "manifest head",
-                    path=paths.refresh_publication_path,
                     account_scope_id=manifest.account_scope_id,
                     epoch_id=manifest.epoch_id,
                     sequence=manifest.journal_head_seq,
@@ -335,13 +326,11 @@ async def publish_epoch(
         if claim.target_epoch_id is None or claim.target_epoch_number is None:
             raise CoherenceSchemaError(
                 "publish_epoch: the active claim carries no target epoch identity",
-                path=paths.refresh_publication_path,
             )
         if claim.target_epoch_number != expected_epoch_number:
             raise CoherenceSchemaError(
                 f"publish_epoch: claim target epoch {claim.target_epoch_number} != "
                 f"expected {expected_epoch_number}",
-                path=paths.refresh_publication_path,
             )
         validate_snapshot_lineage(
             envelope,
@@ -431,25 +420,22 @@ async def publish_epoch(
 
 
 def _validate_claim_for_publication(
-    claim: RefreshPublicationClaim, *, claim_id: str, paths: CoherencePaths
+    claim: _PublicationRecord, *, claim_id: str, paths: CoherencePaths
 ) -> None:
     """Exact-token, exact-account, active-status publication guard."""
 
     if claim.claim_id != claim_id:
         raise ManifestConflictError(
             "publish_epoch: refresh-publication claim token mismatch",
-            path=paths.refresh_publication_path,
             account_scope_id=claim.account_scope_id,
         )
     if claim.account_scope_id != paths.account_root.name:
         raise CoherenceAccountMismatchError(
             "publish_epoch: claim account does not match the coherence account root",
-            path=paths.refresh_publication_path,
             account_scope_id=claim.account_scope_id,
         )
     if claim.is_terminal:
         raise ManifestConflictError(
             f"publish_epoch: claim is already terminal ({claim.status})",
-            path=paths.refresh_publication_path,
             account_scope_id=claim.account_scope_id,
         )

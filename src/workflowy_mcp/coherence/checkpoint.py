@@ -4,8 +4,7 @@ Checkpointing is storage compaction, never reconciliation: it replays the
 existing semantic journal onto the manifest base (canonical after-states
 only — no new delta format, no Workflowy I/O), atomically publishes the
 result as epoch E+1 through S02's SOLE epoch-publication authority (the
-same claim schema, fixed artifact, token validation, PID liveness
-classifier, dead-owner recovery, terminal bookkeeping, and
+same in-memory publication record, token validation, terminal bookkeeping, and
 ``publish_epoch`` — H2), rotates the journal floor, and physically retires
 incorporated records.
 
@@ -18,7 +17,7 @@ Hard rules (§1/§10):
   revalidate-and-publish under the lock with bounded head catch-up
   (invariant 13, §10.4);
 - ONE epoch-publication authority: checkpoint, full refresh, and compat
-  patch are mutually exclusive through the one fixed-path claim; epoch
+  patch are mutually exclusive through the one in-memory record; epoch
   identity (not merely a longer tail) is revalidated before publication;
 - an expected basis-race/defer is NOT hard dirt (§11.4);
 - active journal thresholds count the replay tail only (invariant 14).
@@ -31,7 +30,6 @@ import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .. import carto_job_governance as gov
 from .durable_io import DurableFileOps
 from .epoch_publisher import publish_epoch
 from .errors import (
@@ -58,19 +56,17 @@ from .paths import (
     journal_record_filename,
 )
 from .refresh_authority import (
-    _owner_identity,
-    _recover_dead_owner_locked,
+    _PublicationRecord,
+    _read_publication_record,
+    _store_publication_record,
     _write_claim_status,
 )
 from .schema import (
     CoherenceManifest,
-    RefreshPublicationClaim,
     new_claim_id,
     new_epoch_id,
     read_manifest,
-    read_refresh_claim,
     utc_now,
-    write_refresh_claim,
 )
 from .snapshot_store import (
     load_manifest_base_envelope,
@@ -188,12 +184,10 @@ async def _acquire_checkpoint_claim(
     *,
     due_head: int,
     fs_ops: DurableFileOps | None,
-) -> tuple[str, RefreshPublicationClaim | None]:
+) -> tuple[str, _PublicationRecord | None]:
     """Checkpoint publication-claim acquisition.
 
-    Same fixed artifact, schema, clock-independent owner-incarnation
-    identity (start ticks + boot id, U01), dead-owner recovery, and
-    exact-token discipline as the S02 full-refresh claim.
+    Same in-memory record and exact-token discipline as the S02 full refresh.
     Decision vocabulary:
 
     - ``owner``   — this caller minted the active checkpoint claim;
@@ -210,18 +204,12 @@ async def _acquire_checkpoint_claim(
         async with coherence_lock_async(paths):
             manifest = read_manifest(paths, required=True)
             assert manifest is not None
-            claim = read_refresh_claim(paths)
+            claim = _read_publication_record(paths)
             if claim is None or claim.is_terminal:
-                owner_identity = _owner_identity()
                 now = utc_now()
-                new_claim = RefreshPublicationClaim(
-                    schema_version=1,
+                new_claim = _PublicationRecord(
                     account_scope_id=manifest.account_scope_id,
                     claim_id=new_claim_id(),
-                    owner_pid=owner_identity.pid,
-                    owner_pid_create_time=float(owner_identity.create_time),
-                    owner_start_ticks=owner_identity.start_ticks,
-                    owner_boot_id=owner_identity.boot_id,
                     refresh_kind="checkpoint",
                     status="claimed",
                     cut_token=None,
@@ -235,14 +223,8 @@ async def _acquire_checkpoint_claim(
                     candidate_snapshot_path=None,
                     basis_head_seq=manifest.journal_head_seq,
                 )
-                write_refresh_claim(paths, new_claim, fs_ops=fs_ops)
+                _store_publication_record(paths, new_claim)
                 return ("owner", new_claim)
-            liveness = gov.classify_owner_liveness(
-                gov.StoredOwnerIdentity.from_refresh_claim(claim)
-            )
-            if liveness == "dead":
-                _recover_dead_owner_locked(paths, claim, manifest, fs_ops=fs_ops)
-                continue
             if claim.refresh_kind == "checkpoint" and (claim.basis_head_seq or 0) >= due_head:
                 return ("deduped", claim)
             return ("busy", claim)
@@ -250,7 +232,7 @@ async def _acquire_checkpoint_claim(
 
 async def _terminalize_checkpoint_quiet(
     paths: CoherencePaths,
-    claim: RefreshPublicationClaim,
+    claim: _PublicationRecord,
     result: dict[str, Any],
     *,
     fs_ops: DurableFileOps | None,
@@ -259,7 +241,7 @@ async def _terminalize_checkpoint_quiet(
 
     try:
         await _write_claim_status(paths, claim, "failed", result=result, fs_ops=fs_ops)
-    except Exception:  # noqa: BLE001 — dead-owner recovery reclassifies later
+    except Exception:  # noqa: BLE001 — never mask the primary path
         pass
 
 
@@ -272,7 +254,7 @@ async def _terminalize_checkpoint_quiet(
 #   id=coherence@checkpoint-rotation,
 #   slice_labels=ra-coherence,ra-coherence-journal,carto-governance,mci-epoch-compaction,
 #   kind=ast,
-#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE publication-claim lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER claim acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
+#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE in-memory publication-record lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER record acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
 # ]
 async def run_checkpoint_rotation(
     paths: CoherencePaths,
@@ -523,7 +505,7 @@ async def run_checkpoint_rotation(
         raise
     except _TYPED_PROPAGATE:
         # Typed lineage corruption fails closed as itself (§11.5) after a
-        # best-effort terminal claim write (dead-owner doctrine).
+        # best-effort terminal record update.
         await _terminalize_checkpoint_quiet(
             paths, claim, {"error": "typed lineage failure"}, fs_ops=fs_ops
         )

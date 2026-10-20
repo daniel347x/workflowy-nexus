@@ -40,7 +40,6 @@ _EXTERNAL_DIRT_NAME = "external_dirt.json"
 _MUTEX_NAME = "coherence.mutex"
 _JOURNAL_DIRNAME = "journal"
 _QUARANTINE_DIRNAME = "quarantine"
-_REFRESH_PUBLICATION_NAME = "refresh_publication.json"
 _WRITER_LOCK_NAME = "writer.lock"
 
 
@@ -48,7 +47,7 @@ _WRITER_LOCK_NAME = "writer.lock"
 #   id=coherence@paths,
 #   slice_labels=carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=Account-scoped coherence and lifetime writer-lock paths: validated 32-hex scope, physically containment-checked layout beneath <jobs_root>/.coherence/<account>/, zero directory creation in pure computation.,
+#   comment=Account-scoped durable coherence and lifetime writer-lock paths; publication ownership has no path. Validated containment and pure path computation create no directories.,
 # ]
 @dataclass(frozen=True)
 class CoherencePaths:
@@ -60,10 +59,6 @@ class CoherencePaths:
     journal_dir: Path
     quarantine_dir: Path
     coherence_mutex: Path
-    # S02: the fixed account-scoped refresh-publication ownership artifact.
-    # One active claim at one canonical path; a terminal claim is replaced
-    # only under the coherence mutex by the next acquisition.
-    refresh_publication_path: Path
     writer_lock_path: Path
 
 
@@ -150,7 +145,6 @@ def coherence_paths(
         journal_dir=account_root / _JOURNAL_DIRNAME,
         quarantine_dir=account_root / _QUARANTINE_DIRNAME,
         coherence_mutex=account_root / _MUTEX_NAME,
-        refresh_publication_path=account_root / _REFRESH_PUBLICATION_NAME,
         writer_lock_path=_resolve_physical_normalized(account_root / _WRITER_LOCK_NAME),
     )
     for path in (
@@ -159,7 +153,6 @@ def coherence_paths(
         paths.journal_dir,
         paths.quarantine_dir,
         paths.coherence_mutex,
-        paths.refresh_publication_path,
         paths.writer_lock_path,
     ):
         normalized = Path(os.path.normpath(str(path)))

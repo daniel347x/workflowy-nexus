@@ -739,11 +739,11 @@ class WorkFlowyClientCore:
         )
 
     async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:
-        """S03 §7.1 operation-boundary adoption adapter.
+        """Retained dead-worker adoption adapter until CUT-2B.
 
         Adopts the manifest epoch/head into this process's publisher (fast
-        path is a no-op when the current view already matches).  Called
-        exactly once per cache-backed operation boundary.
+        path is a no-op when the current view already matches). Daemon
+        operation boundaries capture their publisher-current view instead.
         """
 
         from ..coherence.adoption import adopt_manifest_head
@@ -928,6 +928,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic,
     #   slice_labels=mci-epoch-seams,
     #   kind=ast,
+    #   comment=Synchronous manifest-aware GC consumes an immutable active-candidate projection; manifest and retained CARTO job protection and age/count policy are unchanged.,
     # ]
     def _gc_nodes_export_snapshots_diagnostic(
         self,
@@ -937,12 +938,12 @@ class WorkFlowyClientCore:
         """Manifest-aware snapshot GC with a diagnostic return (S02 §11.2).
 
         Protected (never deleted, regardless of age): every account
-        manifest's referenced active base, any candidate named by an active
-        refresh-publication claim, and any snapshot named by an active CARTO
-        job.  A malformed/unreadable manifest or claim aborts the sweep
+        manifest's referenced active base, active memory candidates, and any
+        snapshot named by an active CARTO job. A malformed/unreadable manifest
+        aborts the sweep
         conservatively (nothing is deleted).  Unreferenced candidates remain
         subject to the ordinary max-count/min-age rules.  GC never edits
-        manifests, journals, claims, or external dirt.
+        manifests, journals, job claims, or external dirt.
         """
         result: dict[str, Any] = {
             "deleted": [],
@@ -971,13 +972,17 @@ class WorkFlowyClientCore:
 
         # Manifest-aware protected set (all accounts under this jobs root).
         try:
+            from ..coherence.refresh_authority import _active_candidate_snapshot_paths
             from ..coherence.snapshot_store import (
                 collect_protected_snapshot_paths,
                 normalize_snapshot_path,
             )
 
             protected_paths, gc_diag = collect_protected_snapshot_paths(
-                self._write_governor.paths.jobs_root
+                self._write_governor.paths.jobs_root,
+                active_candidate_paths=_active_candidate_snapshot_paths(
+                    self._write_governor.paths.jobs_root
+                ),
             )
             if gc_diag.get("abort"):
                 result["aborted"] = True
@@ -2220,7 +2225,7 @@ class WorkFlowyClientCore:
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
     #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,mci-epoch-seams,
     #   kind=ast,
-    #   comment=Transitional narrow name/note epoch publication: one indexed S2 materialization plus sparse strict reduction, then explicit transfer of the owned result into local lineage adoption. Existing compat claim, all-or-none semantics, barrier/dirt non-clearing, archive guard and refresh_required taxonomy remain unchanged.,
+    #   comment=Transitional narrow name/note epoch publication: one indexed S2 materialization plus sparse strict reduction, then explicit transfer of the owned result into local lineage publication. Existing compat in-memory record, all-or-none semantics, barrier/dirt non-clearing, archive guard and refresh_required taxonomy remain unchanged.,
     # ]
     async def patch_nodes_export_snapshot_on_disk(
         self,
@@ -2229,7 +2234,7 @@ class WorkFlowyClientCore:
         """Transitional mini epoch publication for narrow patches (S02 §12).
 
         The legacy lineage-blind patcher is gone.  This bridge acquires the
-        same epoch-publication claim as a full refresh (``compat_patch``
+        same in-memory publication authority as a full refresh (``compat_patch``
         kind, never deduped), materializes the active manifest base PLUS the
         journal through the captured head, applies the validated narrow
         name/note patches all-or-none through the S01 effect reducer, and
@@ -2237,7 +2242,7 @@ class WorkFlowyClientCore:
         external-dirt generations.  Fail-closed: any failure returns a
         structured ``refresh_required`` result so the still-active transition
         terminal-refresh healer repairs lineage.
-        The owned materialized result is explicitly transferred at local adoption.
+        The owned materialized result is explicitly transferred at local lineage publication.
 
         ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
         dicts.  Does NOT call the Workflowy API.
@@ -2270,7 +2275,7 @@ class WorkFlowyClientCore:
                 "refresh_required": True,
             }
 
-        # Surrender the owned materialized lineage to local adoption (H3-f).
+        # Surrender the owned materialized lineage to local lineage publication (H3-f).
         details = dict(outcome.details or {})
         self._publish_lineage_view(
             outcome.nodes_export,
@@ -2453,7 +2458,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
-    #   comment=Own or join the existing full-refresh authority, replay through indexed S2, and explicitly transfer the materialized result to local adoption; require_new_fetch and final publication receipt semantics are preserved.,
+    #   comment=Own or join the existing full-refresh authority, replay through indexed S2, and explicitly transfer the materialized result to local lineage publication; require_new_fetch and final publication receipt semantics are preserved.,
     # ]
     async def refresh_nodes_export_cache(
         self,
@@ -2468,9 +2473,9 @@ class WorkFlowyClientCore:
         S02: this is the coherence refresh-authority path.  The download is
         canonicalized and replayed through one captured contiguous journal
         head, published as a new manifest epoch by the single epoch
-        publisher, and only THEN adopted locally from the fully materialized
+        publisher, and only THEN published locally from the fully materialized
         result — never an eager pre-publication assignment.
-        Local adoption consumes the owned materialization without copying it.
+        Local lineage publication consumes the owned materialization without copying it.
         """
         from ..coherence.refresh_authority import run_full_refresh
         from .api_client_etch import fetch_nodes_export_uncached

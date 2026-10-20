@@ -1,10 +1,10 @@
-"""Stage2-17 (Waypoint A locked work order) — claim-schema cross-field
+"""Stage2-17 (Waypoint A locked work order) — memory-record cross-field
 legality (CF-S04-H4) + PERMANENT_FENCE mutation sensitivity.
 
 Two halves:
 
-1. ``RefreshPublicationClaim.basis_head_seq`` cross-field legality, enforced
-   at schema construction AND deserialization (``__post_init__``): the
+1. ``_PublicationRecord.basis_head_seq`` cross-field legality at construction:
+   the
    shipped lifecycle contract is that a ``checkpoint`` claim ALWAYS carries
    the journal head captured at acquisition (the checkpoint↔checkpoint
    dedupe-coverage input), and no other claim kind ever carries the field.
@@ -26,12 +26,11 @@ from test_mutation_leases_s05_fences import _offenders_in
 
 from workflowy_mcp.coherence import (
     COMPAT_PATCH_KIND,
-    RefreshPublicationClaim,
-    claim_with_updates,
     new_claim_id,
     new_epoch_id,
 )
 from workflowy_mcp.coherence.errors import CoherenceSchemaError
+from workflowy_mcp.coherence.refresh_authority import _PublicationRecord
 
 # ---------------------------------------------------------------------------
 # Part 1 — basis_head_seq cross-field legality (CF-S04-H4)
@@ -40,11 +39,8 @@ from workflowy_mcp.coherence.errors import CoherenceSchemaError
 
 def _claim_kwargs(refresh_kind: str, basis_head_seq: int | None) -> dict:
     return {
-        "schema_version": 1,
         "account_scope_id": ACCOUNT_A,
         "claim_id": new_claim_id(),
-        "owner_pid": 4242,
-        "owner_pid_create_time": 1.5,
         "refresh_kind": refresh_kind,
         "status": "claimed",
         "cut_token": None,
@@ -59,57 +55,30 @@ def _claim_kwargs(refresh_kind: str, basis_head_seq: int | None) -> dict:
     }
 
 
-def test_checkpoint_claim_requires_basis_head_seq_at_construction():
-    """CF-S04-H4: a checkpoint claim without the captured due head is
-    illegal — construction fails closed."""
-    with pytest.raises(CoherenceSchemaError, match="must carry basis_head_seq"):
-        RefreshPublicationClaim(**_claim_kwargs("checkpoint", None))
-
-
-def test_checkpoint_claim_requires_basis_head_seq_at_deserialization():
-    """The same legality holds through from_dict (durable read path): a
-    checkpoint payload missing the field fails closed."""
-    payload = _claim_kwargs("checkpoint", None)
-    with pytest.raises(CoherenceSchemaError, match="must carry basis_head_seq"):
-        RefreshPublicationClaim.from_dict(payload)
-    # Also when the key is entirely absent from the durable payload.
-    del payload["basis_head_seq"]
-    with pytest.raises(CoherenceSchemaError, match="must carry basis_head_seq"):
-        RefreshPublicationClaim.from_dict(payload)
-
-
-def test_full_refresh_claim_forbids_basis_head_seq():
-    """A full-refresh-kind claim carrying the checkpoint-only field is
-    illegal (construction AND deserialization)."""
-    with pytest.raises(CoherenceSchemaError, match="forbidden.*checkpoint-only"):
-        RefreshPublicationClaim(**_claim_kwargs("system", 7))
-    with pytest.raises(CoherenceSchemaError, match="forbidden.*checkpoint-only"):
-        RefreshPublicationClaim.from_dict(_claim_kwargs("manual", 7))
-
-
-def test_compat_patch_claim_forbids_basis_head_seq():
-    with pytest.raises(CoherenceSchemaError, match="forbidden.*checkpoint-only"):
-        RefreshPublicationClaim(**_claim_kwargs(COMPAT_PATCH_KIND, 7))
-
-
-def test_checkpoint_claim_with_basis_head_seq_roundtrips():
-    """The legal shape: a checkpoint claim carrying the captured due head
-    constructs, serializes, deserializes, and updates unchanged."""
-    claim = RefreshPublicationClaim(**_claim_kwargs("checkpoint", 11))
-    assert claim.basis_head_seq == 11
-    restored = RefreshPublicationClaim.from_dict(claim.to_dict())
-    assert restored == claim
-    updated = claim_with_updates(claim, status="materializing")
-    assert updated.basis_head_seq == 11
-    assert updated.status == "materializing"
-
-
-def test_non_checkpoint_claim_without_basis_head_seq_remains_valid():
-    """Regression control: ordinary full-refresh claims (no field) are
-    untouched by the new legality."""
-    claim = RefreshPublicationClaim(**_claim_kwargs("system", None))
-    assert claim.basis_head_seq is None
-    assert RefreshPublicationClaim.from_dict(claim.to_dict()) == claim
+@pytest.mark.parametrize("kind,basis,status,error", [
+    ("checkpoint", None, "claimed", "must carry basis_head_seq"),
+    ("checkpoint", -1, "claimed", "non-negative integer"),
+    ("checkpoint", True, "claimed", "non-negative integer"),
+    ("checkpoint", 0, "claimed", None),
+    ("checkpoint", 11, "materializing", None),
+    ("system", 7, "claimed", "forbidden.*checkpoint-only"),
+    (COMPAT_PATCH_KIND, 7, "claimed", "forbidden.*checkpoint-only"),
+    ("unknown", None, "claimed", "refresh_kind must be one of"),
+    ("system", None, "unknown", "status must be one of"),
+    ("system", None, "claimed", None),
+    (COMPAT_PATCH_KIND, None, "publishing", None),
+])
+def test_in_memory_publication_record_checkpoint_basis_rule(kind, basis, status, error):
+    """Retained basis legality, with no persistent model or parser."""
+    fields = _claim_kwargs(kind, basis)
+    fields["status"] = status
+    if error:
+        with pytest.raises(CoherenceSchemaError, match=error):
+            _PublicationRecord(**fields)
+    else:
+        record = _PublicationRecord(**fields)
+        assert record.basis_head_seq == basis
+        assert record.refresh_kind == kind and record.status == status
 
 
 # ---------------------------------------------------------------------------

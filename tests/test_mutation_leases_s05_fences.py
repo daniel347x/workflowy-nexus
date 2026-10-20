@@ -407,7 +407,7 @@ def test_retired_structural_surface_n1_n7():
         if rel.startswith("workflowy_mcp/coherence/"):
             assert not re.search("mutation_lease_governance|skip_if_lease_token_covered|req_lease_ids", text), rel
     assert not any("mutation_lease" in n or "MutationLease" in str(f.alias) for n, f in GovernanceConfiguration.model_fields.items())
-    assert S02_ARTIFACTS == ("record", "manifest", "claim", "dirt", "candidate")
+    assert S02_ARTIFACTS == ("record", "manifest", "dirt", "candidate")
     assert S02_PHASES == ("temp_write", "fsynced", "replace", "unlink")
 
 

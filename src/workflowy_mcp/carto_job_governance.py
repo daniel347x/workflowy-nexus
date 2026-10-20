@@ -1745,17 +1745,6 @@ class StoredOwnerIdentity:
             boot_id=claim.get("pid_boot_id"),
         )
 
-    @classmethod
-    def from_refresh_claim(cls, claim: Any) -> StoredOwnerIdentity:
-        """Read the stored owner identity off a ``RefreshPublicationClaim``."""
-
-        return cls(
-            pid=claim.owner_pid,
-            pid_create_time=claim.owner_pid_create_time,
-            start_ticks=claim.owner_start_ticks,
-            boot_id=claim.owner_boot_id,
-        )
-
 
 # @beacon[
 #   id=carto-governance@pid-liveness,
@@ -4101,7 +4090,7 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
     paths = governance_paths(kwargs.get("jobs_root"))
     mutex_wait = float(kwargs.pop("mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS))
     cancel_check = kwargs.pop("cancel_check", None)
-    # S05 (A1c): the caller-supplied adoption hook — adopts the manifest head
+    # S05 (A1c): the caller-supplied recapture hook — captures the current local view
     # and returns {"view": nodes_by_id, "basis_sequence": int,
     # "basis_epoch_id": str}.  On a head-stale refusal the wrapper ITSELF
     # re-derives the footprint from the fresh view via compute_footprint over
@@ -4128,7 +4117,7 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
                     and adopt_fn is not None
                     and attempt < max_attempts
                 ):
-                    # admission.mutex is released: adopt + re-derive + retry once.
+                    # admission.mutex is released: recapture + re-derive + retry once.
                     refreshed = adopt_fn()
                     if inspect.isawaitable(refreshed):
                         refreshed = await refreshed
