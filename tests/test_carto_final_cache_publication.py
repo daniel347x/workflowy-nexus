@@ -149,9 +149,6 @@ def test_known_active_identity_survives_simultaneous_artifact_omissions(final_en
     path, _ = write_job(jobs)
     asyncio.run(srv._refresh_carto_job_tracker_once())
     path.unlink()
-    marker = jobs / ".refresh_claims" / "A.claim.json"
-    gov.atomic_write_json(marker, {"legacy": "non-authoritative"})
-    marker.unlink()
     write_job(jobs, "B", "completed")
     asyncio.run(srv._refresh_carto_job_tracker_once())
     assert len(calls) == 1 and {o["job_id"] for o in calls[0]["final_obligations"]} == {"B"}
@@ -167,7 +164,6 @@ def test_legacy_flag_default_false_and_unknown_status(final_env):
     assert srv._scan_carto_job_files(str(jobs))[0]["cache_refresh_required"] is True
     asyncio.run(srv._refresh_carto_job_tracker_once())
     assert record(jobs)["state"] == "observing"
-    assert not (jobs / ".refresh_claims" / "excluded.claim.json").exists()
     assert not calls
 
 
@@ -560,30 +556,37 @@ def test_inventory_uncertainty_blocks_another_terminal_and_recovers(final_env, t
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("owner_state", ["dead", "unknown", "alive"])
-def test_legacy_reservation_owner_does_not_create_lifetime_responsibility(final_env, monkeypatch, owner_state):
+def test_legacy_reservation_owner_does_not_create_lifetime_responsibility(final_env, monkeypatch):
     jobs, calls = final_env
-    # RETIRE disk-owner recovery: an old marker is not this daemon's task proof.
+    # History without an actual task is not this daemon's terminal proof.
     gov.atomic_write_json(jobs / "A.json", {"id": "A", "type": "CARTO_REFRESH", "status": "completed"})
-    saved = {"schema_version": 2, "job_id": "A", "state": "reserved", "attempt_token": "old-attempt"}
-    saved["owner"] = {"pid": 99999999, "pid_create_time": 0, "pid_start_ticks": 1, "pid_boot_id": "other"}
-    saved["claimed_at"] = "1900-01-01"  # deliberately meaningless
-    gov.atomic_write_json(jobs / ".refresh_claims" / "A.claim.json", saved)
     monkeypatch.setattr(srv, "_carto_final_live_attempts", set())
-    monkeypatch.setattr(gov, "classify_owner_liveness", lambda *a, **k: owner_state)
     asyncio.run(srv._refresh_carto_job_tracker_once())
     assert calls == [] and not srv._carto_final_obligations
-    assert json.loads((jobs / ".refresh_claims" / "A.claim.json").read_text()) == saved
 
 
-def test_legacy_marker_is_not_success_and_exact_receipt_survives_history_omission(final_env):
+def test_legacy_marker_is_not_success_and_exact_receipt_survives_history_omission(final_env, monkeypatch):
     jobs, calls = final_env
     write_job(jobs, status="completed")
-    gov.atomic_write_json(jobs / ".refresh_claims" / "A.claim.json", {
-        "job_id": "A", "claimed_by_pid": os.getpid(), "claimed_at": "2020-01-01"})
     async def exercise():
         await srv._refresh_carto_job_tracker_once()
         assert len(calls) == 1
+        # Keep the exact-receipt oracle without the obsolete disk marker:
+        # a structurally valid but non-new-fetch receipt cannot discharge debt.
+        from dataclasses import replace
+        assert not srv._carto_final_receipt_valid(None)
+        original = srv._carto_final_obligations["A"]
+        with monkeypatch.context() as patch:
+            clone = replace(original)
+            patch.setattr(srv, "_carto_final_obligations", {"A": clone})
+            patch.setattr(srv, "_carto_job_states", dict(srv._carto_job_states))
+            patch.setattr(srv, "_carto_pending_terminal_cache_jobs", set(srv._carto_pending_terminal_cache_jobs))
+            patch.setattr(srv, "_carto_jobs_quiescent_event", asyncio.Event())
+            srv._finish_carto_final_batch_locked(
+                calls[0]["final_obligations"], calls[0]["attempt_token"],
+                receipt=good_receipt(new_fetch=False),
+            )
+            assert clone.state == "pending"
         await srv._finish_carto_final_batch(calls[0]["final_obligations"], calls[0]["attempt_token"], receipt=good_receipt())
         assert record(jobs)["state"] == "published"
         srv._carto_jobs_tracker_initialized = False
@@ -639,12 +642,9 @@ def test_later_job_cannot_inherit_inflight_batch_receipt_and_gc_cannot_erase_it(
         await srv._refresh_carto_job_tracker_once()
         await entered.wait()
         b_task = srv._nodes_export_refresh_task
-        marker = jobs / ".refresh_claims" / "B.claim.json"
-        gov.atomic_write_json(marker, {"legacy": "non-authoritative"})
-        os.utime(marker, (1, 1))
         srv._gc_carto_jobs(str(jobs), protected_ids=srv._carto_gc_protection())
         await srv._clear_carto_job_history(str(jobs))
-        assert (jobs / "B.json").exists() and marker.exists()
+        assert (jobs / "B.json").exists()
         write_job(jobs, "A", "running")
         await srv._refresh_carto_job_tracker_once()
         write_job(jobs, "A", "completed")
@@ -814,6 +814,7 @@ def test_restart_ignores_invalid_v2_receipts_without_reconstructing_debt(final_e
     # RETIRE durable restart recovery, retaining invalid-receipt/no-false-success
     # checks. F05 covers the real fresh lifetime and explicit cache healing.
     async def exercise():
+        records = {}
         for jid in ("A", "B", "valid_published", "valid_skipped"):
             gov.atomic_write_json(jobs / f"{jid}.json", {"id": jid, "type": "CARTO_REFRESH", "status": "completed"})
             base = {"schema_version": 2, "job_id": jid, "path": str(jobs / f"{jid}.json"),
@@ -823,11 +824,11 @@ def test_restart_ignores_invalid_v2_receipts_without_reconstructing_debt(final_e
             if jid == "valid_skipped":
                 base.update(state="skipped_policy", skip_reason="cache_refresh_skip_toggle_active")
                 base.pop("receipt")
-            gov.atomic_write_json(jobs / ".refresh_claims" / f"{jid}.claim.json", base)
-        valid_published = json.loads((jobs / ".refresh_claims" / "valid_published.claim.json").read_text())
-        valid_skipped = json.loads((jobs / ".refresh_claims" / "valid_skipped.claim.json").read_text())
+            records[jid] = base
+        valid_published = records["valid_published"]
+        valid_skipped = records["valid_skipped"]
         for jid in ("A", "B"):
-            damaged = json.loads((jobs / ".refresh_claims" / f"{jid}.claim.json").read_text())
+            damaged = dict(records[jid])
             if bad_receipt == "missing":
                 damaged.pop("receipt")
             else:
@@ -838,13 +839,11 @@ def test_restart_ignores_invalid_v2_receipts_without_reconstructing_debt(final_e
                            "foreign_account": good_receipt(account_scope_id="other-account")}[bad_receipt]
                 damaged["receipt"] = receipt
             assert not srv._carto_final_disposition_valid(damaged)
-            gov.atomic_write_json(jobs / ".refresh_claims" / f"{jid}.claim.json", damaged)
             if omit_rows:
                 (jobs / f"{jid}.json").unlink()
         await srv._refresh_carto_job_tracker_once()
         assert calls == [] and not srv._carto_final_obligations
-        assert json.loads((jobs / ".refresh_claims" / "valid_published.claim.json").read_text()) == valid_published
-        assert json.loads((jobs / ".refresh_claims" / "valid_skipped.claim.json").read_text()) == valid_skipped and "receipt" not in valid_skipped
+        assert "receipt" not in valid_skipped
         await srv._refresh_carto_job_tracker_once()
         assert calls == [], "legacy marker created responsibility in a fresh lifetime"
         assert srv._carto_final_disposition_valid(valid_published) and srv._carto_final_disposition_valid(valid_skipped)

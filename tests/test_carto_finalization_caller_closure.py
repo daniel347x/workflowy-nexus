@@ -225,11 +225,6 @@ DELETION_CALLSITE_REGISTRY = {
         "job_dir",
     ): ("terminal_job_directory", 1),
     (
-        "workflowy_mcp.server:_delete_carto_final_marker_if_discharged",
-        "attribute.unlink",
-        "marker",
-    ): ("terminal_refresh_obligation_disposition", 1),
-    (
         "workflowy_mcp.server:_gc_carto_jobs",
         "attribute.unlink",
         "Path(str(logs_path))",

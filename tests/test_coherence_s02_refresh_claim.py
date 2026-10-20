@@ -232,16 +232,25 @@ async def test_newer_generation_serializes_exactly_one_successor(tmp_path, monke
     monkeypatch.setattr(authority, "_join_refresh", observe_join)
     async def successor_fetch():
         calls.append(1)
+        assert calls == [1], "uncovered contenders started multiple successor fetches"
         await joined.wait()
         return s02_make_export([s02_node("x")])
     async def contender():
+        recorded_sleep = RecordedSleep()
+        async def observe_wait(seconds):
+            current = _read_publication_record(paths)
+            if seconds > 0 and current is not None and current.claim_id != active.claim_id:
+                # A broken no-join decision must not deadlock the fetch gate:
+                # observing the active successor is sufficient acknowledgment.
+                joined.set()
+            await recorded_sleep(seconds)
         return await run_full_refresh(
         paths=paths,
         fetch=successor_fetch,
         refresh_kind="recovery",
         settle_seconds=0,
         snapshot_dir=_snapshot_dir(tmp_path),
-        sleep=RecordedSleep(),
+        sleep=observe_wait,
         poll_seconds=0.02,
         )
     outcomes = await asyncio.gather(contender(), contender())
@@ -275,10 +284,19 @@ async def test_compat_patch_never_dedupes_with_full_refresh(tmp_path):
 
 
 @async_test
-async def test_full_refresh_waits_for_active_compat_patch(tmp_path):
+async def test_full_refresh_waits_for_active_compat_patch(tmp_path, monkeypatch):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _fake_claim(paths, status="publishing", refresh_kind=COMPAT_PATCH_KIND)
     calls: list[int] = []
+    # DI40KK: the retained join deadline masks a wrong join's completion;
+    # observe the prohibited acquisition decision without changing that budget.
+    import workflowy_mcp.coherence.refresh_authority as authority
+    join_entries = []
+    real_join = authority._join_refresh
+    async def observe_join(*args, **kwargs):
+        join_entries.append(kwargs["joined"].claim_id)
+        return await real_join(*args, **kwargs)
+    monkeypatch.setattr(authority, "_join_refresh", observe_join)
     with pytest.raises(RefreshClaimError):
         await run_full_refresh(
             paths=paths,
@@ -290,6 +308,7 @@ async def test_full_refresh_waits_for_active_compat_patch(tmp_path):
             max_wait_seconds=0.2,
         )
     assert calls == []
+    assert join_entries == []
 
 
 # ---------------------------------------------------------------------------
@@ -365,10 +384,19 @@ async def test_final_new_fetch_waits_older_download_and_owns_successor(tmp_path,
 
 
 @async_test
-async def test_final_demand_still_obeys_wait_bound_and_cancel(tmp_path):
+async def test_final_demand_still_obeys_wait_bound_and_cancel(tmp_path, monkeypatch):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _fake_claim(paths)
     calls = []
+    # DI40KK's same-shape ruling: joining an immortal fixture owner hits
+    # the retained join deadline too, so additionally observe no join entry.
+    import workflowy_mcp.coherence.refresh_authority as authority
+    join_entries = []
+    real_join = authority._join_refresh
+    async def observe_join(*args, **kwargs):
+        join_entries.append(kwargs["joined"].claim_id)
+        return await real_join(*args, **kwargs)
+    monkeypatch.setattr(authority, "_join_refresh", observe_join)
     with pytest.raises(RefreshClaimError):
         await run_full_refresh(paths=paths, fetch=s02_fetch(s02_make_export([]), calls),
             require_new_fetch=True, settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path),
@@ -380,3 +408,4 @@ async def test_final_demand_still_obeys_wait_bound_and_cancel(tmp_path):
             require_new_fetch=True, settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path),
             cancel_check=cancelled)
     assert calls == []
+    assert join_entries == []

@@ -188,6 +188,16 @@ async def test_stale_candidate_cannot_publish_after_claim_turnover(tmp_path, mon
             paths=paths, fetch=fetch, settle_seconds=0, snapshot_dir=snapshot_dir, poll_seconds=0.05,
         )
         assert r_fr.status == "published" and r_fr.epoch_number == 1
+        # DI40KK: reusing the stale owner's otherwise lawful record is also
+        # rejected by the retained basis guard. It must never cross token
+        # validation into the following committed-range validation phase.
+        from workflowy_mcp.coherence import epoch_publisher as authority
+        post_token_steps = []
+        real_validate = authority._validate_committed_range
+        def observe_after_token(*args, **kwargs):
+            post_token_steps.append("committed_range")
+            return real_validate(*args, **kwargs)
+        monkeypatch.setattr(authority, "_validate_committed_range", observe_after_token)
         release.set()
         result = (await asyncio.gather(stale, return_exceptions=True))[0]
         assert isinstance(result, Exception)
@@ -197,6 +207,7 @@ async def test_stale_candidate_cannot_publish_after_claim_turnover(tmp_path, mon
         payload = materialize_current_payload(paths, manifest).payload
         by_id = {n["id"]: n for n in payload["nodes"]}
         assert by_id["base"]["name"] == "node-base"
+        assert post_token_steps == []
     finally:
         release.set()
         await asyncio.gather(stale, return_exceptions=True)

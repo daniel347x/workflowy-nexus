@@ -886,9 +886,12 @@ def test_live_claim_pins_job_json_and_live_tombstone_survives_history_clear(tmp_
 def test_refresh_claim_and_q3_lease_lifecycles_remain_separate(tmp_path):
     paths = gov.governance_paths(tmp_path / "jobs")
     assert paths.leases_dir.name == ".q3_leases"
-    assert (paths.jobs_root / ".refresh_claims") != paths.leases_dir
     source = inspect.getsource(server._gc_carto_jobs)
-    assert ".refresh_claims" in source
+    server_source = inspect.getsource(server)
+    for name in ("_carto_refresh_claims_dir", "_carto_final_record_path",
+                 "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged"):
+        assert name not in server_source
+    assert ".refresh_claims" not in server_source
     assert "leases_dir" not in source
     for adapter in (server._claim_carto_terminal_refresh_jobs, server._observe_carto_final_obligations,
                     server._finish_carto_final_batch_locked):

@@ -252,9 +252,18 @@ async def test_orphan_recovered_before_epoch_crossing(tmp_path):
 
 
 @async_test
-async def test_stale_basis_epoch_cannot_publish(tmp_path):
+async def test_stale_basis_epoch_cannot_publish(tmp_path, monkeypatch):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     await _refresh(paths, tmp_path)
+    # DI40KK: the durable writer's retained CAS also rejects a stale basis.
+    # Observe the earlier authority guard directly; never disable that CAS.
+    from workflowy_mcp.coherence import epoch_publisher as authority
+    write_attempts = []
+    real_write = authority.write_manifest
+    def observe_write(*args, **kwargs):
+        write_attempts.append(kwargs.get("expected_epoch_id"))
+        return real_write(*args, **kwargs)
+    monkeypatch.setattr(authority, "write_manifest", observe_write)
     manifest = read_manifest(paths, required=True)
     claim = _read_publication_record(paths)
     assert claim is not None and claim.status == "completed"
@@ -294,10 +303,11 @@ async def test_stale_basis_epoch_cannot_publish(tmp_path):
     after = read_manifest(paths, required=True)
     assert after.epoch_id == manifest.epoch_id
     assert after.epoch_number == manifest.epoch_number
+    assert write_attempts == []
 
 
 @async_test
-async def test_publish_rejects_job_basis_and_foreign_claim_tokens(tmp_path):
+async def test_publish_rejects_job_basis_and_foreign_claim_tokens(tmp_path, monkeypatch):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     await _refresh(paths, tmp_path)
     manifest = read_manifest(paths, required=True)
@@ -317,6 +327,15 @@ async def test_publish_rejects_job_basis_and_foreign_claim_tokens(tmp_path):
     )
     # job_basis is never publishable.
     assert "job_basis" not in PUBLISHABLE_KINDS
+    # DI40KK: the later checkpoint-kind guard also rejects job_basis.
+    # The public-kind guard must reject before even normalizing a candidate.
+    from workflowy_mcp.coherence import epoch_publisher as authority
+    normalized = []
+    real_normalize = authority.normalize_snapshot_path
+    def observe_normalize(path):
+        normalized.append(path)
+        return real_normalize(path)
+    monkeypatch.setattr(authority, "normalize_snapshot_path", observe_normalize)
     with pytest.raises(CoherenceSchemaError):
         await publish_epoch(
             paths=paths,
@@ -329,6 +348,7 @@ async def test_publish_rejects_job_basis_and_foreign_claim_tokens(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    assert normalized == []
     # Foreign token, with otherwise valid full-refresh candidate/lineage.
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)), {"nodes": []},
@@ -516,7 +536,7 @@ async def test_forged_cut_cannot_clear_post_cut_barrier(tmp_path):
 
 
 @async_test
-async def test_publish_kind_must_match_claim_kind(tmp_path):
+async def test_publish_kind_must_match_claim_kind(tmp_path, monkeypatch):
     """A2: full_refresh publication requires a full-refresh claim; compat
     publication requires a compat_patch claim."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
@@ -577,6 +597,17 @@ async def test_publish_kind_must_match_claim_kind(tmp_path):
         incorporated_through_seq=0,
         publication_kind="full_refresh",
     )
+    # DI40KK: a compat record's absent cut is another retained typed guard.
+    # Observe reaching that later field check, without disabling it or
+    # changing any supplied record, candidate, cut or existing oracle.
+    from workflowy_mcp.coherence.refresh_authority import _PublicationRecord
+    cut_reads = []
+    real_getattribute = _PublicationRecord.__getattribute__
+    def observe_cut(self, name):
+        if self is compat_claim and name == "cut_token":
+            cut_reads.append(name)
+        return real_getattribute(self, name)
+    monkeypatch.setattr(_PublicationRecord, "__getattribute__", observe_cut)
     with pytest.raises(CoherenceSchemaError):
         await publish_epoch(
             paths=paths,
@@ -589,6 +620,7 @@ async def test_publish_kind_must_match_claim_kind(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    assert cut_reads == []
 
 
 # ---------------------------------------------------------------------------

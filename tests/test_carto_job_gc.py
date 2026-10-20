@@ -290,7 +290,7 @@ def test_watcher_loop_wires_the_gc_trigger():
     assert "_maybe_start_carto_job_gc()" in inspect.getsource(srv._carto_jobs_watcher_loop)
 
 
-@pytest.mark.parametrize("state", ["missing", "legacy", "observing", "uncertain", "pending", "reserved", "malformed", "published", "skipped_policy"])
+@pytest.mark.parametrize("state", ["pending", "reserved", "published", "skipped_policy"])
 @pytest.mark.parametrize("manual", [False, True])
 def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_path, monkeypatch, state, manual):
     from workflowy_mcp.carto_job_runtime import CartoFinalObligation
@@ -298,19 +298,6 @@ def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_pat
     monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
     jobs = tmp_path / "jobs"
     artifacts = _write_real_shaped_job(jobs, job_id="pin", status="completed", age=OLD)
-    marker = jobs / ".refresh_claims" / "pin.claim.json"
-    if state != "missing":
-        _mark_discharged(artifacts, state=state)
-        record = json.loads(marker.read_text())
-        if state == "legacy":
-            record = {"job_id": "pin", "claimed_by_pid": os.getpid(), "claimed_at": "2020-01-01"}
-        elif state == "published":
-            from test_carto_final_cache_publication import good_receipt
-            record["receipt"] = good_receipt(account_scope_id=ACCOUNT)
-        gov.atomic_write_json(marker, record)
-        if state == "malformed":
-            marker.write_text("{bad")
-        os.utime(marker, (1, 1))
     protected = state in {"observing", "pending", "reserved"}
     if state in {"observing", "pending", "reserved", "published", "skipped_policy"}:
         srv._carto_final_obligations["pin"] = CartoFinalObligation(
@@ -322,8 +309,6 @@ def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_pat
     else:
         srv._gc_carto_jobs(str(jobs), protected_ids=srv._carto_gc_protection())
     assert artifacts["json"].exists() is protected
-    if state != "missing":
-        assert marker.exists(), "N07 reaped a retained legacy marker"
 
 
 def test_orphaned_unfinished_marker_is_not_age_or_manual_cleaned(tmp_path, monkeypatch):

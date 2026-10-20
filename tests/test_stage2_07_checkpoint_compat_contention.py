@@ -38,6 +38,14 @@ async def test_checkpoint_first_compat_waits_then_publishes(tmp_path, monkeypatc
     paths, snapshot_dir = _based_root(tmp_path / "share", records=3)
     holding, contending, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     real_publish = cp.publish_epoch
+    real_acquire = ra._acquire_or_join
+    async def observe_acquisition(*args, **kwargs):
+        result = await real_acquire(*args, **kwargs)
+        # A wrongly admitted compat owner must also release the observation
+        # rendezvous, so the original kind/order oracle catches it, not a timeout.
+        contending.set()
+        return result
+    monkeypatch.setattr(ra, "_acquire_or_join", observe_acquisition)
 
     async def paused_publish(**kwargs):
         holding.set()

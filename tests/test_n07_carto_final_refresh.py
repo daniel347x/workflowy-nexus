@@ -96,9 +96,6 @@ async def test_terminal_task_creates_one_lifetime_obligation(final_environment, 
         release.set()
         await task
     assert record.state == "pending" and record.terminal_proof["kind"] == "task_terminal"
-    marker = env.jobs / ".refresh_claims" / "poison.claim.json"
-    marker.parent.mkdir()
-    marker.write_text("invalid legacy marker")
     original_read = gov._read_json
     marker_reads = []
     def read(path, *args, **kwargs):
@@ -124,7 +121,6 @@ async def test_terminal_task_creates_one_lifetime_obligation(final_environment, 
     Path(record.path).unlink()
     await srv._refresh_carto_job_tracker_once()
     assert record.snapshot() == before and len(calls) == 1
-    assert marker.read_text() == "invalid legacy marker"
     assert marker_reads == []
     assert not srv._carto_inprocess_tasks and not srv._carto_job_controls
     status = await srv._system_job_status_impl(job_id=ack["job_id"])
@@ -250,17 +246,6 @@ async def test_policy_skip_and_gc_are_memory_scoped(final_environment, monkeypat
     spec, _, _ = terminal_notification(env, "gc-job")
     spec.job_file.write_text(json.dumps({"id": "gc-job", "type": "CARTO_REFRESH", "status": "completed",
         "claim_id": spec.claim_id, "updated_at": "2020-01-01", "cache_refresh_required": True}))
-    marker = env.jobs / ".refresh_claims" / "gc-job.claim.json"
-    marker.parent.mkdir()
-    marker.write_text("invalid legacy marker")
-    original_open = Path.open
-    marker_reads = []
-    def marker_trap(path, *args, **kwargs):
-        if path == marker:
-            marker_reads.append(path)
-        assert path != marker, "GC/clear read a legacy final marker"
-        return original_open(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "open", marker_trap)
     await srv._run_carto_job_gc_pass()
     assert spec.job_file.exists()
     pending = await srv._clear_carto_job_history(str(env.jobs))
@@ -275,11 +260,10 @@ async def test_policy_skip_and_gc_are_memory_scoped(final_environment, monkeypat
         await srv._finish_carto_final_batch(calls[0]["final_obligations"], calls[0]["attempt_token"], receipt=receipt())
     assert record.state == ("skipped_policy" if skip else "published")
     cleared = await srv._clear_carto_job_history(str(env.jobs))
-    assert cleared["deleted_jobs"] == 1 and not spec.job_file.exists() and marker.exists()
-    assert cleared["deleted_claims"] == 0
+    assert cleared["deleted_jobs"] == 1 and not spec.job_file.exists()
+    assert "deleted_claims" not in cleared
     await srv._refresh_carto_job_tracker_once()
     assert len(calls) == 1 and srv._carto_final_obligations["gc-job"] is record
-    assert marker_reads == [], "a retained marker was consulted by a history reaper"
 
 
 def test_lost_done_callback_recovers_from_actual_refresh_task(final_environment, monkeypatch):
@@ -464,9 +448,6 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
         pid_create_time=identity.create_time, handoff_state="running", spawn_started_at=None, execution_owner="launcher")
     claim_path = gov.write_claim(claim, env.jobs)
     claim_before = claim_path.read_bytes()
-    marker = env.jobs / ".refresh_claims" / "old-terminal.claim.json"
-    marker.parent.mkdir()
-    marker.write_text("legacy pending marker is not restart authority")
     (env.jobs / "abandoned.json").write_text(json.dumps({"id": "abandoned", "type": "CARTO_REFRESH",
         "execution_model": "daemon_task", "status": "running", "cache_refresh_required": True,
         "claim_id": claim["claim_id"], "account_scope_id": claim["account_scope_id"]}))
@@ -479,7 +460,7 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
     assert client._safe_account_scope_id() == claim["account_scope_id"]
     monkeypatch.setattr(srv, "get_client", lambda: client)
     # A fresh incarnation has a fresh client/cache authority AND empty lifetime
-    # tables, with the actual old JSON/claim/marker bytes retained on disk.
+    # tables, with the actual old JSON/job-claim bytes retained on disk.
     monkeypatch.setattr(srv, "_carto_final_obligations", {})
     monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
     monkeypatch.setattr(srv, "_carto_job_controls", {})
@@ -493,12 +474,12 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
     await srv._refresh_carto_job_tracker_once()
     assert not srv._carto_final_obligations and len(fetches) == 1
     assert "acknowledged" not in client._cache_view_publisher.capture().nodes_by_id
-    assert claim_path.read_bytes() == claim_before and marker.read_text() == "legacy pending marker is not restart authority"
+    assert claim_path.read_bytes() == claim_before
     assert json.loads(spec.job_file.read_text())["status"] == "completed"
     result = await client.refresh_nodes_export_cache(refresh_kind="system", require_new_fetch=True)
     assert result["success"], result
     assert client._cache_view_publisher.capture().nodes_by_id["acknowledged"]["name"] == "retained write"
     assert len(fetches) == 2 and not srv._carto_final_obligations
     assert fetches == [old_client, client] and not srv._carto_inprocess_tasks
-    assert claim_path.read_bytes() == claim_before and marker.exists()
+    assert claim_path.read_bytes() == claim_before
     await client.close()

@@ -504,8 +504,8 @@ _nodes_export_refresh_pending_new_fetch: bool = False
 _nodes_export_refresh_pending_final_batches: dict[str, list[dict[str, Any]]] = {}
 _nodes_export_refresh_idle_event.set()
 
-# Current task terminal-refresh responsibility is loop memory, not history or
-# .refresh_claims. The existing watcher tick supplies retry notifications in
+# Current task terminal-refresh responsibility is loop memory, not history.
+# The existing watcher tick supplies retry notifications in
 # serving AND draining states. No job execution is serialized by this table.
 _carto_final_obligations: dict[str, CartoFinalObligation] = {}
 _carto_final_delivery_task: asyncio.Task | None = None
@@ -1805,56 +1805,6 @@ def _delete_carto_job_json_if_unclaimed_locked(
     return True
 
 
-def _carto_final_cleanup_permitted_locked(base, job_path, job):
-    """Retained legacy marker predicate for CUT-2A, uncalled by current GC."""
-    from . import carto_job_governance as gov
-    jid = job.get("id") or job_path.stem
-    record_path = _carto_final_record_path(base, jid)
-    try:
-        record = gov._read_json(record_path) if record_path.exists() else None
-    except Exception:
-        return False
-    if record is None:
-        return not _carto_job_requires_cache_refresh(job)
-    return (_carto_final_disposition_valid(record)
-            and record.get("job_id") == jid and record.get("path") == str(job_path)
-            and record.get("incarnation") == _carto_job_incarnation(job, job_path))
-
-
-# @beacon[
-#   id=carto-jobs@final-marker-retention,
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
-#   kind=ast,
-#   comment=Retained legacy marker deletion primitive for CUT-2A and direct tests; both production history-reaper branches are inert and memory task responsibility never calls this file predicate.,
-# ]
-def _delete_carto_final_marker_if_discharged(base, marker):
-    """Conditional marker cleanup under the SAME admission mutex as receipts."""
-    from . import carto_job_governance as gov
-    config = get_server_config()
-    paths = governance_paths(base)
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        record = gov._read_json(marker)
-        if not _carto_final_disposition_valid(record):
-            return False
-        sweep = sweep_region_governance_locked(
-            paths.jobs_root, cooldown_seconds=config.admission.cooldown_seconds,
-            start_grace_seconds=config.admission.start_grace_seconds,
-            spawn_grace_seconds=config.admission.spawn_grace_seconds)
-        if sweep.unclassifiable_artifacts or any(c["job_id"] == record["job_id"] for c in sweep.live_claims):
-            return False
-        job_path = Path(record["path"])
-        if job_path.exists():
-            job = gov._read_json(job_path)
-            if not is_carto_job_terminal(job.get("status")) or not _carto_final_cleanup_permitted_locked(base, job_path, job):
-                return False
-            # Keep the receipt while its history row survives, including
-            # warning/failed age-GC exemptions. Otherwise the next startup
-            # would recreate debt for the very incarnation just discharged.
-            return False
-        marker.unlink(missing_ok=True)
-        return True
-
-
 def _delete_carto_job_json_if_unclaimed(
     base_path: Path,
     job_path: Path,
@@ -1976,7 +1926,7 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Joins history reads then captures immutable active and pending memory protection before joined cleanup; existing terminal and live-claim predicates remain while legacy refresh markers are never scanned read or reaped and lifetime identities survive history deletion.,
+#   comment=Joins history reads, captures immutable active and pending memory protection, then joins cleanup; terminal/live-claim predicates and lifetime identities survive history deletion.,
 # ]
 async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     base = base_dir_str or _get_carto_jobs_base_dir()
@@ -2034,8 +1984,7 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
     them on demand once dealt with. Both are terminal, so both are eligible
     here.)
 
-    Legacy .refresh_claims reaping remains physically present but inert for
-    CUT-2A. Only the immutable loop projection supplies unfinished responsibility.
+    Only the immutable loop projection supplies unfinished responsibility.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -2046,16 +1995,11 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
         "deleted_jobs": 0,
         "deleted_artifacts": 0,
         "skipped_active_jobs": 0,
-        "deleted_claims": 0,
         "errors": list(candidates["errors"]),
     }
 
     if not base_path.exists():
         return result
-
-    # Track the ids of jobs we PRESERVE (still non-terminal) so their claim
-    # files are not swept out from under an in-flight terminal refresh below.
-    preserved_job_ids: set[str] = set()
 
     for job_path, job in candidates["rows"]:
         if not str(job.get("type") or "").startswith("CARTO_"):
@@ -2065,9 +2009,6 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
         # in-flight / unrecognized / blank status (see is_carto_job_terminal).
         if not is_carto_job_terminal(job.get("status")):
             result["skipped_active_jobs"] += 1
-            jid = str(job.get("id") or job_path.stem).strip()
-            if jid:
-                preserved_job_ids.add(jid)
             continue
 
         if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
@@ -2078,35 +2019,6 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
         result["deleted_jobs"] += 1
         result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
         result["errors"].extend(deleted_info.get("errors") or [])
-
-    # Sweep orphaned terminal-refresh claim files under .refresh_claims/.
-    # Mirror the path resolution used by _carto_refresh_claims_dir (a subdir
-    # of base_path) WITHOUT creating it, so a manual clear never conjures the
-    # directory just to scan it. Delete any <job_id>.claim.json whose job is
-    # not currently active AND its exact responsibility is discharged. An
-    # orphaned reservation remains recovery evidence, not garbage.
-    try:
-        claims_dir = base_path / ".refresh_claims"
-        if False:  # N07: retained reaper body is inert until CUT-2A removes it.
-            for claim_path in claims_dir.glob("*.claim.json"):
-                try:
-                    if not claim_path.is_file():
-                        continue
-                    # Filename is "<job_id>.claim.json"; strip the .claim.json
-                    # suffix to recover the owning job id.
-                    claim_job_id = claim_path.name[: -len(".claim.json")].strip()
-                    if claim_job_id and claim_job_id in preserved_job_ids:
-                        continue
-                    if not _delete_carto_final_marker_if_discharged(base_path, claim_path):
-                        continue
-                    result["deleted_claims"] += 1
-                    result["deleted_artifacts"] += 1
-                except Exception as e:  # noqa: BLE001
-                    result["errors"].append(f"{claim_path}: claim cleanup failed ({e})")
-                    continue
-    except Exception as e:  # noqa: BLE001
-        # Claim-file cleanup must never break the primary job-history clear.
-        result["errors"].append(f".refresh_claims sweep failed ({e})")
 
     try:
         config = get_server_config()
@@ -2127,28 +2039,6 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
 
 
 # @beacon[
-#   id=cache-refresh@_carto_refresh_claims_dir,
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
-#   kind=ast,
-#   comment=Retained legacy refresh-marker directory helper for CUT-2A only; current tracker finishers and GC never call it and both old marker-reaper branches are inert. Job-lifetime memory now owns terminal publication dedupe rather than these files.,
-# ]
-def _carto_refresh_claims_dir() -> str:
-    """Legacy terminal-refresh marker directory, retained uncalled for CUT-2A.
-
-    Lives as a `.refresh_claims` subdirectory of the CARTO jobs base dir so it
-    travels with the rest of the CARTO job artifacts (same config/portable
-    resolution, same neighborhood for cleanup).
-    """
-    import os as _os
-    base = _os.path.join(_get_carto_jobs_base_dir(), ".refresh_claims")
-    try:
-        _os.makedirs(base, exist_ok=True)
-    except Exception:  # noqa: BLE001 - best-effort; claim attempts fail-open below
-        pass
-    return base
-
-
-# @beacon[
 #   id=cache-refresh@_claim_carto_terminal_refresh_jobs,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
@@ -2165,12 +2055,6 @@ def _claim_carto_terminal_refresh_jobs(obligations, *, attempt_token):
         current.state, current.attempt_token = "reserved", attempt_token
         reserved.append(current.snapshot())
     return reserved
-
-
-def _carto_final_record_path(base, job_id):
-    if not isinstance(job_id, str) or not job_id or "/" in job_id or "\\" in job_id:
-        raise ValueError("invalid final obligation job id")
-    return Path(base) / ".refresh_claims" / f"{job_id}.claim.json"
 
 
 def _carto_final_proof_valid(record):
@@ -10781,7 +10665,7 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Off-loop best-effort history GC keeps the original clean-exit age and live-claim rules with immutable loop-captured active and pending job protection; it never consults task tables in the worker and its legacy refresh-marker reaper is inert.,
+#   comment=Off-loop best-effort history GC retains clean-exit age and live-claim rules with immutable loop-captured active and pending job protection; no terminal-refresh marker reaper remains.,
 # ]
 def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
@@ -10806,9 +10690,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
         We do *not* attempt to tie these back to a specific job_id; they are
         treated as global F12 artifacts and pruned purely by age.
 
-    Refresh-claim GC:
-        The old .refresh_claims reaper is retained but inert until CUT-2A;
-        immutable loop protection pins active/pending/reserved current jobs.
+    Immutable loop protection pins active/pending/reserved current jobs.
 
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
@@ -10930,36 +10812,6 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                         continue
         except Exception:  # noqa: BLE001
             # F12 GC failures must not affect callers.
-            pass
-
-        # 3) Orphaned terminal-refresh claim files under .refresh_claims/
-        #
-        # These ``<job_id>.claim.json`` markers (see
-        # _claim_carto_terminal_refresh_jobs) are NOT caught by Phase 1: that
-        # sweep uses a non-recursive ``*.json`` glob over carto_jobs_base and
-        # filters on a ``CARTO_*`` ``type`` field, while claim files live in
-        # the ``.refresh_claims`` subdirectory and carry no ``type`` key. The
-        # manual _clear_carto_job_history path shares the same blind spot. So
-        # without this phase completed orphan records accumulate. Age alone
-        # never discharges unfinished responsibility. We mirror the path used by
-        # _carto_refresh_claims_dir (a subdir of carto_jobs_base) WITHOUT
-        # creating it, so GC never makes the directory just to scan it.
-        try:
-            claims_dir = base_path / ".refresh_claims"
-            if False:  # N07: retained legacy marker reaper is not authoritative.
-                for claim_path in claims_dir.glob("*.claim.json"):
-                    try:
-                        if not claim_path.is_file():
-                            continue
-                        mtime = datetime.utcfromtimestamp(claim_path.stat().st_mtime)
-                        if mtime > cutoff:
-                            continue
-                        if not _delete_carto_final_marker_if_discharged(base_path, claim_path):
-                            continue
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception:  # noqa: BLE001
-            # Claim-file GC failures must not affect callers.
             pass
 
     except Exception:  # noqa: BLE001

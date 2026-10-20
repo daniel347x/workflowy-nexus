@@ -629,6 +629,9 @@ async def test_checkpoint_first_full_refresh_waits_and_publishes_after(tmp_path,
         await asyncio.sleep(seconds)
     async def fetch():
         fetches.append("fetch")
+        # Let the existing zero-fetch oracle reject an illegally early owner
+        # directly instead of waiting for the contention acknowledgment.
+        contending.set()
         return {"nodes": [s02_node("fr-node")]}
     ck = asyncio.create_task(run_checkpoint_rotation(
         paths, snapshot_dir=snapshot_dir, config=s04_checkpoint_config(record_threshold=2),

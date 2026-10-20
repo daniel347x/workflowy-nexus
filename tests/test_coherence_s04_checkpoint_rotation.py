@@ -222,7 +222,7 @@ def test_checkpoint_dedupes_onto_covering_checkpoint_claim(tmp_path, basis_offse
     assert _read_publication_record(paths).claim_id == claim.claim_id
 
 
-def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
+def test_stale_basis_epoch_rejection_discards_candidate(tmp_path, monkeypatch):
     """§11.4: an epoch cut racing the checkpoint defers it — never a stale
     publication, never hard dirt.
 
@@ -237,6 +237,22 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
+
+    # DI40KK: the later basis guard also defers a writer whose token store
+    # was wrongly admitted. Observe that exact-token crossing directly.
+    from workflowy_mcp.coherence import refresh_authority as authority
+    foreign_stores = []
+    real_store = authority._store_publication_record
+    def observe_store(paths_arg, record, *, expected_claim_id=None):
+        current = authority._read_publication_record(paths_arg)
+        foreign = expected_claim_id is not None and (
+            current is None or current.claim_id != expected_claim_id
+        )
+        result = real_store(paths_arg, record, expected_claim_id=expected_claim_id)
+        if foreign:
+            foreign_stores.append(expected_claim_id)
+        return result
+    monkeypatch.setattr(authority, "_store_publication_record", observe_store)
 
     real_write = checkpoint_module.write_snapshot_candidate
     raced = {"done": False}
@@ -291,6 +307,7 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
     assert manifest.dirty_status.active is False
     claim = _read_publication_record(paths)
     assert claim is not None and claim.is_terminal
+    assert foreign_stores == []
 
 
 def test_candidate_write_failure_keeps_old_lineage(tmp_path):

@@ -462,7 +462,7 @@ _MEMORY_FINALIZERS = {
 
 
 def _memory_refresh_offenders(source):
-    """No file/PID authority in memory adapters; retain the old inert reapers."""
+    """No file/PID authority in memory adapters or retired marker code anywhere."""
     import ast
     tree, offenders = ast.parse(source), []
     forbidden = {"_carto_refresh_claims_dir", "_carto_final_record_path", "_carto_final_cleanup_permitted_locked",
@@ -470,6 +470,13 @@ def _memory_refresh_offenders(source):
                  "inspect_carto_job_liveness", "process_identity", "verify_carto_job_process_identity", "Process",
                  "os_lock", "async_os_lock", "open", "read_text", "write_text", "read_bytes", "write_bytes",
                  "unlink", "mkdir", "makedirs", "glob", "rglob", "stat", "to_thread", "run_carto_cpu"}
+    retired = {"_carto_refresh_claims_dir", "_carto_final_record_path",
+               "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in retired:
+            offenders.append((node.name, node.lineno, "retired marker definition"))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and ".refresh_claims" in node.value:
+            offenders.append(("<module>", node.lineno, "retired marker path"))
     for function in tree.body:
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -491,22 +498,10 @@ def _memory_refresh_offenders(source):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in forbidden:
                     offenders.append((function.name, node.lineno, "dynamic terminal authority selection"))
         if function.name in {"_clear_carto_job_history_data", "_gc_carto_jobs"}:
-            parents = {child: parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
             for node in ast.walk(function):
-                # Merely forming the retained Path is not an effect. Its
-                # glob/stat/read/delete calls must all remain under False.
                 if not isinstance(node, ast.Call) or not any(isinstance(part, ast.Name) and part.id in {"claims_dir", "claim_path", "_delete_carto_final_marker_if_discharged"} for part in ast.walk(node)):
                     continue
-                cursor, inert = node, False
-                while cursor in parents:
-                    cursor = parents[cursor]
-                    if isinstance(cursor, ast.If):
-                        test = cursor.test
-                        inert |= (isinstance(test, ast.Constant) and test.value is False or
-                                  isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
-                                  and any(isinstance(part, ast.Constant) and part.value is False for part in test.values))
-                if not inert:
-                    offenders.append((function.name, node.lineno, "reachable legacy marker reaper"))
+                offenders.append((function.name, node.lineno, "retired marker operation"))
     return offenders
 
 
@@ -523,13 +518,11 @@ async def test_memory_refresh_has_no_disk_authority_or_pid_terminality(final_env
     server = env.server
     source = _n07_runtime_sources()["src/workflowy_mcp/server.py"]
     assert _memory_refresh_offenders(source) == []
-    marker = env.jobs / ".refresh_claims" / "poison.claim.json"
-    marker.parent.mkdir()
-    marker.write_text("invalid legacy marker must remain untouched")
     def forbidden(*args, **kwargs):
         raise AssertionError("X03 new task used disk/PID terminal authority")
-    for name in ("_carto_refresh_claims_dir", "_carto_final_record_path", "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged", "inspect_carto_job_liveness"):
-        monkeypatch.setattr(server, name, forbidden)
+    for name in ("_carto_refresh_claims_dir", "_carto_final_record_path", "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged"):
+        assert not hasattr(server, name)
+    monkeypatch.setattr(server, "inspect_carto_job_liveness", forbidden)
     monkeypatch.setattr(gov, "inspect_carto_job_liveness", forbidden)
     for name in ("open", "read_text", "write_text", "unlink", "glob", "rglob"):
         original = getattr(Path, name)
@@ -576,7 +569,7 @@ async def test_memory_refresh_has_no_disk_authority_or_pid_terminality(final_env
     assert server._carto_final_obligations[job_id].state == "published"
     await server._run_carto_job_gc_pass()
     await server._clear_carto_job_history(str(env.jobs))
-    assert marker.exists() and not server._daemon_drain_snapshot()["carto_inprocess"]
+    assert not server._daemon_drain_snapshot()["carto_inprocess"]
 
 
 @pytest.mark.parametrize("body", [
@@ -584,6 +577,9 @@ async def test_memory_refresh_has_no_disk_authority_or_pid_terminality(final_env
     "from .carto_job_governance import inspect_carto_job_liveness as classify\n    classify(row)",
     "await asyncio.to_thread(_carto_refresh_claims_dir)", "Path(base, '.refresh_claims').mkdir()",
     "old = getattr(server, '_carto_final_record_path')\n    old(base, job_id)",
+    "Path(base, '.refresh_claims', 'old.claim.json').read_text()",
+    "Path(base, '.refresh_claims', 'old.claim.json').unlink()",
+    "if False:\n        def _carto_final_record_path(base, job_id):\n            return None",
 ])
 def test_memory_adapter_fence_rejects_marker_and_pid_neutralizations(body):
     body = "\n".join("    " + line if index == 0 else line for index, line in enumerate(body.splitlines()))

@@ -12,6 +12,8 @@ import pytest
 
 from coherence_harness import publish_fixture_head, s02_node
 from test_coherence_s03_operation_boundary import _make_lineage_client, async_test
+from n07_job_harness import scrubbed_runtime, task_core_environment, claimed_task_environment
+from test_n07_carto_final_refresh import final_environment
 
 from workflowy_mcp.coherence.operation_cache import (
     cache_operation_boundary,
@@ -47,6 +49,96 @@ def _publication_records_cleanup(tmp_path, monkeypatch):
     for key in tuple(ra._PUBLICATION_RECORDS):
         if key.startswith(prefix):
             ra._PUBLICATION_RECORDS.pop(key, None)
+
+
+@async_test
+async def test_legacy_claim_and_marker_artifacts_are_ignored_untouched(
+    tmp_path, monkeypatch, final_environment
+):
+    """T02: stale malformed carriers are silent, inert bytes, never cleanup work."""
+    import builtins
+    import glob
+    import io
+    import logging
+    from workflowy_mcp.client import api_client_etch
+    from test_coherence_s03_operation_boundary import _make_client
+
+    server = final_environment.server
+    for present in (True, False):
+        root = tmp_path / ("legacy-present" if present else "artifact-free")
+        setup_client, paths = _make_lineage_client(root, monkeypatch)
+        await setup_client.close()
+        jobs = root / "cartographer_jobs"
+        retired_claim = paths.account_root / "refresh_publication.json"
+        retired_dir = jobs / ".refresh_claims"
+        marker = retired_dir / "old.claim.json"
+        if present:
+            retired_claim.write_bytes(b"{malformed stale publication")
+            retired_dir.mkdir()
+            marker.write_bytes(b"{malformed stale marker")
+            before = (retired_claim.read_bytes(), marker.read_bytes(), sorted(p.name for p in retired_dir.iterdir()))
+        touched = []
+
+        def targets_retired(value):
+            if isinstance(value, (str, bytes, os.PathLike)):
+                text = os.fsdecode(value)
+                return "refresh_publication.json" in text or ".refresh_claims" in text
+            if isinstance(value, (tuple, list)):
+                return any(targets_retired(part) for part in value)
+            if isinstance(value, dict):
+                return any(targets_retired(part) for part in value.values())
+            return False
+
+        def install_spy(patch, owner, name):
+            original = getattr(owner, name)
+            def guarded(*args, **kwargs):
+                if targets_retired(args) or targets_retired(kwargs):
+                    touched.append(name)
+                    raise AssertionError("retired publication/marker artifact touched: " + name)
+                return original(*args, **kwargs)
+            patch.setattr(owner, name, guarded)
+
+        async def fake_fetch(*args, **kwargs):
+            return {"nodes": [s02_node("A", name="refreshed"), s02_node("B")]}
+
+        with monkeypatch.context() as patch:
+            # Track swallowed failures too: touched is asserted after all surfaces.
+            for owner, names in (
+                (Path, ("open", "read_text", "read_bytes", "write_text", "write_bytes", "stat", "lstat", "glob", "rglob", "unlink", "mkdir", "rmdir", "touch", "rename", "replace", "iterdir", "exists", "is_file", "is_dir")),
+                (os, ("open", "stat", "lstat", "scandir", "listdir", "mkdir", "makedirs", "unlink", "remove", "rmdir", "rename", "replace")),
+                (builtins, ("open",)), (io, ("open",)),
+                (glob, ("glob", "iglob")),
+                (logging.Logger, ("warning", "error", "log")),
+                (server, ("log_event",)),
+            ):
+                for name in names:
+                    install_spy(patch, owner, name)
+
+            # Construction performs the real warm load AFTER the traps exist.
+            client, _, _ = _make_client(root, patch)
+            patch.setattr(api_client_etch, "fetch_nodes_export_uncached", fake_fetch)
+            patch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
+            patch.setattr(server, "get_client", lambda: client)
+            try:
+                warm = client._capture_view_and_dirty()[0]
+                assert warm.epoch_id == read_manifest(paths).epoch_id
+                full = await client.refresh_nodes_export_cache(settle_seconds=0)
+                assert full["success"] is True
+                compat = await client.patch_nodes_export_snapshot_on_disk([{"id": "A", "name": "patched"}])
+                assert compat["success"] is True
+                collected = client._gc_nodes_export_snapshots_diagnostic(max_keep=1, min_age_seconds=0)
+                assert collected["aborted"] is False
+                await server._refresh_carto_job_tracker_once()
+                cleared = await server._clear_carto_job_history(str(jobs))
+                assert cleared["success"] is True and "deleted_claims" not in cleared
+                assert client._capture_view_and_dirty()[0].nodes_by_id["A"]["name"] == "patched"
+            finally:
+                await client.close()
+        assert touched == []
+        if present:
+            assert (retired_claim.read_bytes(), marker.read_bytes(), sorted(p.name for p in retired_dir.iterdir())) == before
+        else:
+            assert not retired_claim.exists() and not retired_dir.exists()
 
 
 @async_test
