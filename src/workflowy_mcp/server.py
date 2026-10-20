@@ -40517,11 +40517,11 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Eight-operation Beacon registry retains fixes/local tags contracts and declares snippet text/JSON, same-snapshot findings and resolved source_extraction_failed; only snippet schema/describe/result plumbing changes for U07.,
+#   comment=Eight-operation Beacon registry declares explicit fixes with line-start/EOF close boundaries and local tags contracts plus snippet text/JSON with same-snapshot findings and resolved source_extraction_failed.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
     """Declare Beacon operations, including typed snippet text/JSON projections."""
-    """Build eight operations with explicit fixes and fully evidenced local batches."""
+    """Build eight operations with line-boundary fixes and evidenced local batches."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
     from .beacon_fix import FIX_PARAMS_SCHEMA, ROW_ERROR_KINDS
@@ -41017,7 +41017,7 @@ def build_beacon_registry() -> OperationRegistry:
             returns={"description": (
                 "Mutation ack {success, operation: 'beacon.fix', changed, warnings, detail}. "
                 "detail: {rows (input order), files_changed, success, changed, partial_success, summary, summary_line, findings, dry_run, atomic, batch_aborted}. "
-                "Each item names finding_id, exactly one absolute file_path or mapped FILE node_handle, the check row's observed witness, resolution and optional params from its params_schema. "
+                "Each item names finding_id, exactly one absolute file_path or mapped FILE node_handle, the check row's observed witness, resolution and optional params from its params_schema; add_close requires a physical line start within the span section after the opener, or EOF. "
                 "Malformed items and stale/unoffered/invalid choices fail only their own rows; current findings remain on noop, error and commit rows. "
                 "Findings are re-derived from the very snapshot planned and committed. Missing means stale, never repaired. Unique unchanged content+semantic witnesses rebind after line drift; "
                 "identical members require the original file version or a newly listed choice, except that later items follow this request's own proved edits via U02 offset maps. "

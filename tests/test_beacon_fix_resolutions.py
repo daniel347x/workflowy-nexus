@@ -538,7 +538,7 @@ def _structural_case(name):
     if name == "add_close":
         before = _bytes([*_span(), "BODY = 1"])
         boundary = len(before)
-        expected = before + b"\r\n# @beacon-close[id=demo@span]\r\n"
+        expected = before + b"# @beacon-close[id=demo@span]\r\n"
         return language, ext, "span_without_close", name, {"member": 0, "boundary": boundary}, before, expected
     if name == "remove_close":
         before = _bytes(["# @beacon-close[id=orphan@close]", "BODY = 1"])
@@ -569,6 +569,67 @@ def _structural_case(name):
 
 
 STRUCTURAL_CASES = ["rename_id", "assign_ids", "pair_close", "open_only", "retag_close", "add_close", "remove_close", "merge", "relocate", "create_block"]
+
+
+@pytest.mark.parametrize("line,offset", [
+    ("value = 123", 9),
+    ("# ordinary note about the next call", 6),
+])
+def test_add_close_refuses_mid_line_without_changing_bytes_or_mtime(tmp_path, line, offset):
+    path = tmp_path / "boundary.py"
+    before = _bytes([*_span(), line, "print(123)"]) + _neighbour("python")
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "span_without_close", "demo@span")
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    result = resolutions.plan_beacon_resolution(snapshot, row, "add_close",
+        {"member": 0, "boundary": before.index(line.encode()) + offset}, language="python")
+    assert result["status"] == "refused" and result["error_kind"] == "no_safe_geometry", result
+    assert "boundary must be a physical line start within the span section, or EOF" in result["error"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    _commit_safe_neighbour(path, "python")
+
+
+def test_add_close_at_line_start_inserts_exactly_one_metadata_line(tmp_path):
+    path = tmp_path / "line_start.py"
+    before = _bytes([*_span(), "value = 123", "print(value)"])
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "span_without_close", "demo@span")
+    boundary = snapshot.byte_offsets[len(_span()) + 1]
+    assert boundary == before.index(b"print(value)")
+    result = resolutions.plan_beacon_resolution(snapshot, row, "add_close",
+        {"member": 0, "boundary": boundary}, language="python")
+    assert result["success"], result
+    expected = before[:boundary] + b"# @beacon-close[id=demo@span]\r\n" + before[boundary:]
+    assert result["proof"]["candidate_bytes"] == expected
+    assert commit_beacon_edit_plan(result["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert path.read_bytes() == expected
+    ast.parse(path.read_bytes())
+
+
+@pytest.mark.parametrize("terminated", [True, False])
+def test_add_close_at_eof_preserves_termination_without_blank_line(tmp_path, terminated):
+    path = tmp_path / "eof.py"
+    before = _bytes([*_span(), "value = 123"])
+    if not terminated:
+        before = before[:-2]
+    path.write_bytes(before)
+    snapshot, rows = _observe(path, "python")
+    row = _row(rows, "span_without_close", "demo@span")
+    result = resolutions.plan_beacon_resolution(snapshot, row, "add_close",
+        {"member": 0, "boundary": len(before)}, language="python")
+    assert result["success"], result
+    suffix = (b"# @beacon-close[id=demo@span]\r\n" if terminated
+              else b"\r\n# @beacon-close[id=demo@span]")
+    assert result["proof"]["candidate_bytes"] == before + suffix
+    option = next(o for o in row["fix"]["resolutions"] if o["resolution"] == "add_close")
+    boundary_schema = option["params_schema"]["properties"]["boundary"]
+    assert boundary_schema["type"] == "integer" and boundary_schema["minimum"] == 0
+    assert "physical line start within the span section, or EOF" in boundary_schema["description"]
+    assert commit_beacon_edit_plan(result["edit_plan"], scanner=source._beacon_edit_records)["success"]
+    assert path.read_bytes() == before + suffix
+    ast.parse(path.read_bytes())
 
 
 @pytest.mark.parametrize("name", STRUCTURAL_CASES)

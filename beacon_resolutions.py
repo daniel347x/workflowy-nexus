@@ -441,7 +441,7 @@ def _identity_consequence(snapshot, old_ids, new_ids):
 #   id=beacon-resolutions@plan_beacon_resolution,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Pure complete catalogue dispatch validates current physical members and explicit fields groups target and pair choices; delegates scanner rendering grouping and byte proof then verifies prepared target attachment and span pairing; identity consequences are advisory and no IO or admission occurs.,
+#   comment=Pure catalogue dispatch validates physical members and explicit choices; add_close inserts one metadata line only at a physical line start or EOF; shared byte proof and prepared attachment/pair checks precede plans with advisory identity effects and no IO or admission.,
 # ]
 def plan_beacon_resolution(snapshot, finding, resolution, params=None, *, language, planned_ids=None):
     """Return a verified U02 plan or a local refusal for one current finding.
@@ -454,6 +454,8 @@ def plan_beacon_resolution(snapshot, finding, resolution, params=None, *, langua
     have no plan and never publish.
     Structural work uses the scanner's pairing, U03 targets/rendering and U04
     groups; prepared pair/attachment checks happen before returning a plan.
+    A new span close occupies one physical line at a line start or EOF, retaining
+    the original file's terminated or unterminated EOF state without blank lines.
     """
     option = next((o for o in finding.get("fix", {}).get("resolutions", ())
                    if o["resolution"] == resolution), None)
@@ -548,8 +550,9 @@ def plan_beacon_resolution(snapshot, finding, resolution, params=None, *, langua
                     not record["fields"].get("id")):
                 raise ValueError("add_close needs an identified span opener")
             section = record["section"]
-            if not record["read_end"] <= boundary <= section.get("end_byte", snapshot.byte_offsets[section["end_line"]]):
-                raise ValueError("selected close boundary is outside this span section")
+            if (not record["read_end"] <= boundary <= section.get("end_byte", snapshot.byte_offsets[section["end_line"]]) or
+                    boundary not in snapshot.byte_offsets[:len(snapshot.physical_lines)] and boundary != len(snapshot.raw_bytes)):
+                raise ValueError("boundary must be a physical line start within the span section, or EOF")
             prefix, _field_prefix = _prefixes(snapshot, record)
             bid = record["fields"]["id"]
             close = "@beacon-close[id=" + bid + "]"
@@ -562,7 +565,8 @@ def plan_beacon_resolution(snapshot, finding, resolution, params=None, *, langua
             else:
                 text = prefix + close
             ending = _newline(snapshot, boundary)
-            text = ending + text + ending
+            text = (ending + text if boundary == len(snapshot.raw_bytes) and not snapshot.line_endings[-1]
+                    else text + ending)
             insertion = BeaconEdit(boundary, boundary, text.encode("utf-8"), "close_insertion")
             edits, slots = [insertion], [boundary]
             states = [_state(record), {"owner": "close_insertion", "operation": "present", "marker": "close",

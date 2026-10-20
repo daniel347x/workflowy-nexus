@@ -204,6 +204,10 @@ Apply re-derives findings from current disk and validates the supplied witness:
   `keep`, `retry` and `preserve_opaque` are read-only noops, not stored waivers.
   Syntax/decode failures that require manual repair get no fake executable fix.
 
+`add_close` accepts only a physical line start within the span section after
+the opener, or EOF; it inserts one close line without adding a blank line and
+preserves whether the last line is terminated.
+
 Default execution groups canonical files in first-appearance order, preserving
 input order within each file and global input order in the returned ledger.
 Each file takes one existing Q3 lease through its commits; one busy or

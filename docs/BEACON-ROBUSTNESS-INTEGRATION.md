@@ -45,8 +45,8 @@ deletion. On J's retained-error route, report unavailable header freshness as
 data, keep the old FILE note/descendants, and reconcile no failed scope. Preserve
 recognition of both `⚠️ Parse Error` and `⚠️ MD Parse Error` by the existing
 producer-exact predicate; spelling is not proof of successful parsing. U04's
-ordinary-FILE success witness remains transport at
-`/mnt/c/tmp/beacon_robustness/u04/leg2/c03_required_refresh_witness.patch`, SHA-256
+ordinary-FILE success witness is stored in the repository at
+`tests/beacon_robustness_witnesses/c03_required_refresh_witness.patch`, SHA-256
 `a5e9a77e4b79a84f6aadca4fc7987be3669f0e1e53c7c989f50b1d960aa339b2`;
 J imports/retargets it with retention, not a caller monkeypatch. Repository-local
 component witness: `test_br09_non_utf8_markdown_preserves_bytes_mtime_and_existing_nodes`.
