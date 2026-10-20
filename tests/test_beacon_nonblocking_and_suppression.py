@@ -174,9 +174,9 @@ def test_batch_parsing_runs_off_the_event_loop(tmp_path, monkeypatch):
     res, gaps = asyncio.run(main())
     assert res["success"] is True, res
     assert [r["status"] for r in res["results"]] == ["committed"] * 3
-    # preflight + plan + commit parse per item, all in worker threads.
-    assert len(parse_threads) >= 9 and not any(parse_threads)
-    # 9+ blocking parses of 0.35 s each; the loop never stalled for one.
+    # Each selection version plus final analysis parses once, all in workers.
+    assert len(parse_threads) == len(ids) + 1 and not any(parse_threads)
+    # These real 0.35 s parses must still never stall the event loop.
     assert max(gaps) < 0.3, f"event loop stalled for {max(gaps):.3f}s"
     assert leases.releases == [None]
     text = path.read_text(encoding="utf-8")

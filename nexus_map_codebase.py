@@ -1,4 +1,5 @@
 import ast
+import copy
 import hashlib
 import json
 import logging
@@ -9,6 +10,8 @@ import argparse
 import tempfile
 import random
 import string
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -8796,12 +8799,45 @@ def _beacon_attachment_outline(snapshot: SourceSnapshot, language: str) -> list[
     return outline.get("children", []) if isinstance(outline, dict) else outline
 
 
+_BEACON_SELECTION_MEMO = OrderedDict()
+_BEACON_SELECTION_LOCK = threading.RLock()
+
+
+# @beacon[
+#   id=beacon-writeback@_beacon_selection_structures,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=Collects selection inputs once per resident content/path/language key in a locked four-entry LRU; every implicit-outline caller gets one whole-dict deep copy while explicit outlines keep their supplied-observation behavior.,
+# ]
 def _beacon_selection_structures(snapshot: SourceSnapshot, language: str, *, outline=None) -> dict:
-    """Collect same-observation inputs; selection never uses tuple extents."""
-    lines, beacons = _parse_snapshot_beacons_for_language(snapshot, language)
-    return {"language": language, "records": _beacon_edit_records(snapshot, language),
-            "beacons": beacons, "outline": outline if outline is not None else
-            _beacon_attachment_outline(snapshot, language)}
+    """Reuse four same-observation selections, with caller-owned whole-dict copies.
+
+    Lookup and computation share a lock; eviction is LRU, never time-based.
+    The sha/path/language key makes JIT plans and executor re-selection share
+    unchanged bytes without skipping either check. Copy the whole dict once,
+    including on the first return, to preserve intra-structure references.
+    A supplied outline bypasses the memo and retains its original ownership.
+    """
+    def collect():
+        """Build the complete selection from this snapshot and optional outline."""
+        lines, beacons = _parse_snapshot_beacons_for_language(snapshot, language)
+        return {"language": language, "records": _beacon_edit_records(snapshot, language),
+                "beacons": beacons, "outline": outline if outline is not None else
+                _beacon_attachment_outline(snapshot, language)}
+
+    if outline is not None:
+        return collect()
+    key = (snapshot.sha256, snapshot.canonical_path, language)
+    with _BEACON_SELECTION_LOCK:
+        cached = _BEACON_SELECTION_MEMO.get(key)
+        if cached is None:
+            cached = collect()
+            _BEACON_SELECTION_MEMO[key] = cached
+            if len(_BEACON_SELECTION_MEMO) > 4:
+                _BEACON_SELECTION_MEMO.popitem(last=False)
+        else:
+            _BEACON_SELECTION_MEMO.move_to_end(key)
+    return copy.deepcopy(cached)
 
 
 # @beacon[

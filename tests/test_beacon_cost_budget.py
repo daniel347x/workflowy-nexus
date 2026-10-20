@@ -1,10 +1,11 @@
-"""Remediation-1: bounded shared-analysis cost without changing source results.
+"""Remediation-1/2: bounded shared-analysis cost without changing source results.
 
-The two wall-clock budgets run in the full tier's serial timing tail. The
+The wall-clock budgets run in the full tier's serial timing tail. The
 unmarked witnesses count actual lexer/range work and verify mutation/thread
 isolation; they do not depend on machine speed or any external source copy.
 """
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -45,16 +46,175 @@ def test_server_three_item_batch_cost_budget(setup_batch, tmp_path, monkeypatch,
     nodes = modes._pipeline_nodes(path, [(uid, name, f"AST_QUALNAME: {name}\n") for name, uid in ids.items()])
     client = _Client(nodes=nodes, candidates=ids)
     monkeypatch.setattr(srv, "get_client", lambda: client)
+    builds = []
+    builder = nmc._beacon_attachment_outline
+    def record(snapshot, language):
+        builds.append((snapshot.sha256, snapshot.canonical_path, language))
+        return builder(snapshot, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
     started = time.perf_counter()
     result = _run([{"symbol": name, "tags": ["audit-probe"]} for name in names])
     elapsed = time.perf_counter() - started
     statuses = [row["status"] for row in result["results"]]
     with capsys.disabled():
         print("BEACON_COST " + json.dumps({"operation": "tags.ensure_3", "seconds": elapsed,
-              "budget_s": 60.0, "statuses": statuses,
+              "budget_s": 30.0, "statuses": statuses, "selection_builds": len(builds),
               "final_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}), flush=True)
     assert statuses == ["committed"] * 3
-    assert elapsed <= 60.0, f"3-item tags.ensure(server.py copy): {elapsed:.3f}s > 60s"
+    assert elapsed <= 30.0, f"3-item tags.ensure(server.py copy): {elapsed:.3f}s > 30s"
+
+
+@pytest.mark.timing
+def test_server_ten_item_batch_cost_budget(setup_batch, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "server.py"
+    shutil.copyfile(Path(srv.__file__), path)
+    names = ["get_client", "_ws_cache_boundary", "get_ws_connection", "get_and_clear_ws_close_reason",
+             "get_ws_connection_with_grace_wait", "_send_ws_json_best_effort", "_cache_refresh_skip_file",
+             "_cache_refresh_skip_until_epoch", "_cache_refresh_should_skip", "_cache_refresh_remaining_seconds"]
+    ids = {name: str(uuid5(NAMESPACE_URL, str(path) + name)) for name in names}
+    nodes = modes._pipeline_nodes(path, [(uid, name, f"AST_QUALNAME: {name}\n") for name, uid in ids.items()])
+    client = _Client(nodes=nodes, candidates=ids)
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    builds = []
+    builder = nmc._beacon_attachment_outline
+    def record(snapshot, language):
+        builds.append((snapshot.sha256, snapshot.canonical_path, language))
+        return builder(snapshot, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
+    started = time.perf_counter()
+    result = _run([{"symbol": name, "tags": ["audit-probe"]} for name in names])
+    elapsed = time.perf_counter() - started
+    statuses = [row["status"] for row in result["results"]]
+    with capsys.disabled():
+        print("BEACON_COST " + json.dumps({"operation": "tags.ensure_10", "seconds": elapsed,
+              "per_item_s": elapsed / 10, "budget_s": 75.0, "statuses": statuses,
+              "selection_builds": len(builds),
+              "final_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}), flush=True)
+    assert statuses == ["committed"] * 10
+    assert elapsed <= 75.0, f"10-item tags.ensure(server.py copy): {elapsed:.3f}s > 75s"
+
+
+@pytest.mark.parametrize("mode", ["ensure_beacons", "remove_beacon_tags"])
+def test_committing_five_item_batch_builds_at_most_once_per_version(setup_batch, monkeypatch, capsys, mode):
+    build, _ = setup_batch
+    names = [f"f{i}" for i in range(5)]
+    client, _, _ = build(names)
+    calls = []
+    builder = nmc._beacon_attachment_outline
+    def record(snapshot, language):
+        calls.append((snapshot.sha256, snapshot.canonical_path, language))
+        return builder(snapshot, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
+    tags = ["new"] if mode == "ensure_beacons" else ["old"]
+    result = _run([{"symbol": name, "tags": tags} for name in names], mode=mode)
+    with capsys.disabled():
+        print("BEACON_BUILDS " + json.dumps({"mode": mode, "items": 5, "builds": len(calls),
+              "statuses": [r["status"] for r in result["results"]]}), flush=True)
+    assert [r["status"] for r in result["results"]] == ["committed"] * 5
+    assert len(client.preflight_calls) == len(client.plan_calls) == len(client.commit_calls) == 5
+    assert len(calls) <= 6, calls
+
+
+def test_selection_memo_returns_isolated_whole_structures_for_each_content_key(tmp_path, monkeypatch):
+    snapshot = source.source_snapshot_from_bytes(("\n".join([
+        "# @beacon[", "# id=memo@f,", "# kind=ast,", "# slice_labels=old,", "# ]",
+        "def f():", "    return 1", ""]) ).encode(), str(tmp_path / "memo.py"))
+    calls = []
+    builder = nmc._beacon_attachment_outline
+    def record(current, language):
+        calls.append((current.sha256, current.canonical_path, language))
+        return builder(current, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
+    first = nmc._beacon_selection_structures(snapshot, "python")
+    expected = copy.deepcopy(first)
+    first["records"][0]["fields"]["id"] = "changed"
+    first["beacons"][0]["comment"] = "changed"
+    first["outline"][0]["note"] = "changed"
+    first["outline"].append({"children": [{"name": "changed"}]})
+    first["language"] = "changed"
+    clone = source.source_snapshot_from_bytes(snapshot.raw_bytes, snapshot.canonical_path)
+    assert nmc._beacon_selection_structures(clone, "python") == expected
+    changed = source.source_snapshot_from_bytes(snapshot.raw_bytes + b"value = 2\n", snapshot.canonical_path)
+    elsewhere = source.source_snapshot_from_bytes(snapshot.raw_bytes, str(tmp_path / "elsewhere.py"))
+    for current, language in ((changed, "python"), (elsewhere, "python"), (snapshot, "js_ts")):
+        value = nmc._beacon_selection_structures(current, language)
+        assert nmc._beacon_selection_structures(current, language) == value
+    assert len(calls) == len(set(calls)) == 4, calls
+
+
+def test_selection_memo_preserves_aliases_in_one_deepcopy_and_isolates_first_return(tmp_path, monkeypatch):
+    snapshot = source.source_snapshot_from_bytes(b"value = 1\n", str(tmp_path / "aliases.py"))
+    shared = {"fields": {"id": "own"}, "children": [{"name": "own"}]}
+    calls = []
+    monkeypatch.setattr(nmc, "_beacon_edit_records", lambda *_: [shared])
+    monkeypatch.setattr(nmc, "_parse_snapshot_beacons_for_language", lambda *_: ([], [shared]))
+    def outline(*_):
+        calls.append(1)
+        return [shared]
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", outline)
+    first = nmc._beacon_selection_structures(snapshot, "python")
+    assert first["records"][0] is first["beacons"][0] is first["outline"][0]
+    first["outline"][0]["children"][0]["name"] = "changed"
+    second = nmc._beacon_selection_structures(snapshot, "python")
+    assert second["outline"][0]["children"][0]["name"] == "own"
+    assert second["records"][0] is second["beacons"][0] is second["outline"][0]
+    assert calls == [1]
+
+
+def test_concurrent_selection_calls_build_once_with_independent_returns(tmp_path, monkeypatch):
+    snapshot = source.source_snapshot_from_bytes(b"def f():\n    return 1\n", str(tmp_path / "threads.py"))
+    builder = nmc._beacon_attachment_outline
+    calls = []
+    def record(current, language):
+        calls.append(current.sha256)
+        time.sleep(0.02)
+        return builder(current, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
+    start = threading.Barrier(6)
+    def read(_):
+        start.wait(timeout=10)
+        return nmc._beacon_selection_structures(snapshot, "python")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(read, range(6)))
+    expected = copy.deepcopy(results[0])
+    assert all(result == expected for result in results)
+    results[0]["outline"][0]["name"] = "changed"
+    assert all(result == expected for result in results[1:])
+    assert nmc._beacon_selection_structures(snapshot, "python") == expected
+    assert calls == [snapshot.sha256], calls
+
+
+def test_selection_memo_evicts_least_recent_of_four_keys(tmp_path, monkeypatch):
+    snapshots = [source.source_snapshot_from_bytes(f"value = {i}\n".encode(), str(tmp_path / "lru.py"))
+                 for i in range(5)]
+    calls = []
+    builder = nmc._beacon_attachment_outline
+    def record(current, language):
+        calls.append(current.sha256)
+        return builder(current, language)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", record)
+    for snapshot in snapshots[:4]:
+        nmc._beacon_selection_structures(snapshot, "python")
+    nmc._beacon_selection_structures(snapshots[0], "python")  # Touch eldest.
+    nmc._beacon_selection_structures(snapshots[4], "python")  # Evict key 1.
+    nmc._beacon_selection_structures(snapshots[0], "python")
+    assert calls == [s.sha256 for s in snapshots]
+    nmc._beacon_selection_structures(snapshots[1], "python")
+    assert calls == [s.sha256 for s in snapshots] + [snapshots[1].sha256]
+
+
+def test_explicit_outline_keeps_supplied_observation_and_bypasses_memo(tmp_path, monkeypatch):
+    snapshot = source.source_snapshot_from_bytes(b"value = 1\n", str(tmp_path / "explicit.py"))
+    outline = [{"name": "supplied"}]
+    calls = []
+    scanner = nmc._beacon_edit_records
+    def record(current, language):
+        calls.append(current.sha256)
+        return scanner(current, language)
+    monkeypatch.setattr(nmc, "_beacon_edit_records", record)
+    for _ in range(2):
+        assert nmc._beacon_selection_structures(snapshot, "python", outline=outline)["outline"] is outline
+    assert calls == [snapshot.sha256] * 2
 
 
 def test_one_plan_does_not_recompute_python_lexical_evidence(tmp_path, monkeypatch):

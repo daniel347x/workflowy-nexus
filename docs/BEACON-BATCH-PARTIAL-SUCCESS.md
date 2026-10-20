@@ -17,6 +17,8 @@ by default, held through that file's JIT commits and released only after its
 worker completes, including cancellation. Only explicit `atomic: true` uses
 all-target acquisition. No retry, queue, cooldown or automatic refresh is added.
 
+Per-item cost grows with file size (measured 5.89 s/item on the 45,200-line `server.py` copy in a 10-item call), so unattended callers should keep each call's committed work well inside the connector's 900 s (100 items would be roughly 589 s at that measured rate).
+
 ## Item-local outcomes
 
 - An unresolved, ambiguous, or out-of-scope symbol keeps its error/candidate row
