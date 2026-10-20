@@ -71,7 +71,8 @@ EXPECTED_ROWS = {
     "duplicate_id": {(11, "duplicate_id")},
     "block_not_mapped_py": {(3, "block_not_mapped")},
     "block_not_mapped_sql": {(1, "block_not_mapped")},
-    "block_not_mapped_bash": {(2, "block_not_mapped")},
+    # U09 aligns .bash dispatch with the existing shell beacon capability.
+    "block_not_mapped_bash": set(),
     "two_blocks_one_symbol": {(13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous")},
     "writer_anchor_ambiguous": {(1, "noncanonical_terminator"), (13, "two_blocks_one_symbol"), (13, "writer_anchor_ambiguous")},
     "kind_changed_by_mapper": {(6, "kind_changed_by_mapper"), (6, "span_without_close")},

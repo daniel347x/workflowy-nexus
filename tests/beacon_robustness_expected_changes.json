@@ -2,6 +2,8 @@
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
+    {"test":"test_map_codebase_equals_base","case":"fixture:block_not_mapped_bash","old_result":"b3a73f67050abee74d089e0fcc291991062c41928fa5259f8045d39a8550ed3a","new_result":"a8a4ea949b2cc6a99f0f3cf3ec5f23a046382a57eace1c0c6255bc7b388a79c4","clause":"U09 §6.1 .bash maps as shell; A8-D12"},
+    {"test":"test_fixture_rows_exact","case":"U09-C/block_not_mapped_bash","old_result":[[2,"block_not_mapped"]],"new_result":[],"clause":"U09 §6.1 .bash maps as shell; A8-D12"},
     {"test":"test_preparation_gates_order_one_final_map_and_analysis","case":"U09-C/preparation","old_result":"no shared preparation or structured repair projection","new_result":"claimed C0 then aliases then groups; one final snapshot map and full analysis; dry and unclaimed byte/mtime pure","clause":"U09 §6.1 / A03 / A11"},
     {"test":"test_br02_external_save_after_hygiene_plan_is_one_fresh_map_and_check","case":"U09-C/BR-02","old_result":"no preparation contract for stale hygiene plan","new_result":"refused hygiene not retried; one fresh external snapshot feeds map and findings","clause":"BR-02 / U09 §6.1"},
     {"test":"test_parse_break_restore_retains_every_uuid_and_valid_empty_is_distinct","case":"U09-C/retention-policy","old_result":"no component policy; protected caller still reconciles sentinel","new_result":"component returns preserve_existing and no replacement plan; J must consume it before seed/reconcile","clause":"U09 §6.2 / R1"},
