@@ -19323,31 +19323,12 @@ def _render_symbols_report_markdown(
 #   role=_check_disk_target_uniqueness(preflighted),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Phase-C DISK-TARGET UNIQUENESS check (SPEC v5 §5 step 11): no two preflighted items with a RESOLVED TARGET KEY -- actionable OR noop -- may claim the same disk target key. A noop row still asserts an intended end-state for its target; letting it collide with another row's mutation would make its ledger row dishonest. Returns a collisions list (batch preflight failure) or None.,
+#   comment=Delegates actionable/noop physical-claim grouping to the beacon batch module; collisions retain input indices and fail only their rows by default while atomic keeps its explicit veto.,
 # ]
 def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[dict[str, Any]] | None":
-    """Return collision details when ≥2 preflighted rows claim one disk target.
-
-    Every row with a RESOLVED ``target_key`` (actionable OR noop) asserts an
-    intended end-state for that target; two rows claiming the same key is a
-    batch preflight failure with a complete ledger (SPEC v5 §5 step 11).
-    """
-    claims: dict[tuple, list[str]] = {}
-    for row in preflighted or []:
-        if not isinstance(row, dict):
-            continue
-        tk = row.get("target_key")
-        if not tk:
-            continue
-        claims.setdefault(tuple(tk), []).append(
-            str(row.get("symbol") or row.get("node_id") or "?")
-        )
-    collisions = [
-        {"target_key": list(tk), "symbols": syms}
-        for tk, syms in claims.items()
-        if len(syms) > 1
-    ]
-    return collisions or None
+    """Delegate physical target collisions without an independent id policy."""
+    from .beacon_batch import disk_target_collisions
+    return disk_target_collisions(preflighted or [])
 
 
 # @beacon[
@@ -19355,559 +19336,31 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 #   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written. COMMENT CONFLICTS (2R4E1P): a fill-mode conflict is KEPT, never an error -- the labels are still ensured, comment_outcome='kept_existing_conflict' rides every row status (committed/noop alike) with a warning carrying BOTH texts; the batch result gains a top-level warnings list and a summary.comment_conflicts_kept count, which make_mutation_ack lifts to the ack's warnings. ATOMIC OPT-IN ([ap:LPC157] residue): spec.atomic=true (default false) restores the strict preflight veto AFTER Phase C and BEFORE lease acquisition -- any item failure leaves every other row not_run with zero writes and no lease (the failing item keeps its error row); a mid-batch commit failure is still per item (writes are individually CAS-atomic, no rollback exists). ONE-LINE SUMMARY: the result carries a top-level summary_line ('N committed · M noop · K failed (...)' -- the single failure's symbol/kind/reason, else the distinct failure kinds) so an agent can act without reading the ledger.,
+#   comment=Thin disk-only tags front injects existing cache resolver and Q3 APIs into the beacon batch ledger; default text collisions exceptions and leases are local while atomic opts into all-row veto and all-target admission; full findings and noop reasons survive and commit workers finish before release.,
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
-    """Preflight-all-then-JIT-commit, with item-local domain failures.
+    """Delegate the ordered ledger and per-file admission; never refresh.
 
-    DISK-ONLY (invariant 9): performs ZERO Workflowy API calls and never
-    patches the /nodes-export cache. Phase A roots -> Phase B resolve ->
-    Phase C item preflight + batch-global safety gates -> Phase D JIT-plan
-    + ONE atomic commit per eligible item. The complete ledger carries one
-    row per normalized operation in input order, including partial success.
-
-    Ordinary resolution and returned planner failures skip ONLY that item.
-    Unexpected preflight exceptions, invalid scope/cache, duplicate targets,
-    and lease admission failures keep their existing batch-wide refusal.
-    Lease acquisition/lifetime/cleanup and JIT/CAS behavior are UNCHANGED.
-    This narrowly supersedes SPEC v5's ordinary-item preflight veto; see
-    docs/BEACON-BATCH-PARTIAL-SUCCESS.md. ``files_changed`` still drives the
-    user's separate F12+1 pass; this function never auto-refreshes.
+    Infrastructure stays server-owned. BeaconAdmission is shared with fix;
+    the module owns local outcomes, atomic veto and JIT execution, not srv.
     """
     from .client.api_client_nexus import (
         _resolve_beacon_target_from_cache,
         resolve_uuid_or_anchor_point_handle,
     )
 
-    client = get_client()
-    mode = spec.mode
-    operations = list(spec.operations)
-    ops_by_handle = {op.handle: op for op in operations}
-    ordered_handles = [op.handle for op in operations]
-
-    def _row(
-        op,
-        *,
-        uuid=None,
-        status,
-        operation=None,
-        beacon_id=None,
-        source_path=None,
-        disk_changed=False,
-        comment_outcome=None,
-        warning=None,
-        error=None,
-        error_kind=None,
-        candidates=None,
-    ):
-        row = {
-            "symbol": op.handle if op is not None else "?",
-            "uuid": uuid,
-            "status": status,
-            "operation": operation,
-            "beacon_id": beacon_id,
-            "source_path": source_path,
-            "disk_changed": bool(disk_changed),
-            "comment_outcome": comment_outcome,
-        }
-        if warning is not None:
-            # 2R4E1P: a kept fill-mode comment conflict is a warning, never
-            # an error -- the row carries BOTH texts (existing vs requested).
-            row["warning"] = warning
-        if error is not None:
-            row["error"] = error
-        if error_kind is not None:
-            row["error_kind"] = error_kind
-        if candidates is not None:
-            row["candidates"] = candidates
-        return row
-
-    def _finish(
-        rows,
-        *,
-        batch_aborted,
-        resolution_report,
-        files_changed,
-        preflight_failures,
-        commit_failures,
-        top_error=None,
-    ):
-        any_ok = any(r["status"] in ("committed", "noop") for r in rows)
-        any_fail = any(r["status"] not in ("committed", "noop") for r in rows)
-        # 2R4E1P: kept fill-mode comment conflicts ride the batch as warnings
-        # (self-locating strings), never as failures; the summary counts them.
-        batch_warnings = [
-            f"{r.get('symbol') or '?'}: {r['warning']}"
-            for r in rows
-            if r.get("warning")
-        ]
-
-        def _summary_line() -> str:
-            """[ap:LPC157] residue: ONE line an agent can act on without
-            re-reading the ledger. 'N committed · M noop · K failed', with
-            the first failure's symbol/kind/reason when exactly one item
-            failed, else the distinct failure kinds (bounded)."""
-            committed_n = sum(1 for r in rows if r["status"] == "committed")
-            noop_n = sum(1 for r in rows if r["status"] == "noop")
-            failed_rows = [r for r in rows if r["status"] not in ("committed", "noop")]
-            line = f"{committed_n} committed · {noop_n} noop · {len(failed_rows)} failed"
-            if not failed_rows:
-                return line
-            if len(failed_rows) == 1:
-                r0 = failed_rows[0]
-                kind = r0.get("error_kind") or r0["status"]
-                reason = str(r0.get("error") or "").strip()
-                if len(reason) > 110:
-                    reason = reason[:107] + "..."
-                head = f"{r0.get('symbol') or '?'}: {kind}"
-                return f"{line} ({head} — {reason})" if reason else f"{line} ({head})"
-            kinds: list[str] = []
-            for r in failed_rows:
-                k = str(r.get("error_kind") or r["status"])
-                if k not in kinds:
-                    kinds.append(k)
-            shown = ", ".join(kinds[:4]) + (", ..." if len(kinds) > 4 else "")
-            return f"{line} ({shown})"
-
-        out = {
-            # success = True IFF every row is committed or noop (§8).
-            "success": bool(rows) and all(r["status"] in ("committed", "noop") for r in rows),
-            # partial_success: ≥1 successful end-state AND ≥1 failure; a
-            # batch-preflight abort (zero commits) is always False (§8).
-            "partial_success": bool(any_ok and any_fail and not batch_aborted),
-            "mode": mode,
-            "results": rows,
-            "files_changed": sorted(files_changed),
-            "warnings": batch_warnings,
-            "summary": {
-                "requested": len(operations),
-                "committed": sum(1 for r in rows if r["status"] == "committed"),
-                "noop": sum(1 for r in rows if r["status"] == "noop"),
-                "preflight_failures": preflight_failures,
-                "commit_failures": commit_failures,
-                "comment_conflicts_kept": sum(
-                    1 for r in rows if r.get("comment_outcome") == "kept_existing_conflict"
-                ),
-            },
-            "resolution_report": resolution_report,
-        }
-        # [ap:LPC157] residue: the one-line ledger summary (top level, so it
-        # is detail.summary_line on the public mutation ack).
-        out["summary_line"] = _summary_line()
-        if top_error:
-            out["error"] = top_error
-        return out
-
-    def _abort_all(*, resolution_report, preflight_failures, top_error):
-        rows = [_row(op, status="not_run_due_to_batch_preflight_failure") for op in operations]
-        return _finish(
-            rows,
-            batch_aborted=True,
-            resolution_report=resolution_report,
-            files_changed=set(),
-            preflight_failures=preflight_failures,
-            commit_failures=0,
-            top_error=top_error,
-        )
-
-    # ---- Phase A ROOTS ------------------------------------------------------
-    try:
-        all_nodes = client._get_nodes_export_cache_nodes() or []
-    except Exception as e:  # noqa: BLE001
-        return _abort_all(
-            resolution_report=None,
-            preflight_failures=1,
-            top_error=f"/nodes-export cache unavailable ({e}); refresh and retry.",
-        )
-    cache_by_id: dict[str, dict[str, Any]] = {
-        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-    }
-
-    resolved_roots: list[str] = []
-    for r in spec.root_handles:
-        h = resolve_uuid_or_anchor_point_handle(str(r).strip(), cache_by_id)
-        if h.get("resolved_uuid"):
-            resolved_roots.append(str(h["resolved_uuid"]))
-        else:
-            err = _cache_root_resolution_error(h, display=str(r), label="root_uuid")
-            return _abort_all(
-                resolution_report=None,
-                preflight_failures=1,
-                top_error=err.get("error") or f"root handle {r!r} could not be resolved",
-            )
-    resolved_roots = list(dict.fromkeys(resolved_roots))
-
-    # ---- Phase B RESOLVE (shared one-pass resolver; records unchanged) ------
-    # GLOBAL SUPPRESSION (Dan's ruling [ap:7ORCPL]): symbol resolution ignores
-    # #wfy-suppress'd subtrees here too -- a suppressed-only item becomes an
-    # item-local 'all_suppressed' row and is never written. The list comes
-    # from the ONE config read render_symbols uses, fail-loud without a tab.
-    try:
-        suppress_tags = await _beacon_symbol_suppress_tags()
-    except Exception as e:  # noqa: BLE001
-        return _abort_all(
-            resolution_report=None,
-            preflight_failures=1,
-            top_error=(
-                "global suppression config (#wfy-suppress list) unavailable, so "
-                f"symbol resolution cannot run: {e}"
-            ),
-        )
-    # OFF THE EVENT LOOP (NBBW): the per-symbol resolver passes walk the whole
-    # nodes cache synchronously; run them in a worker thread (its own private
-    # loop; cache-only -- the pinned operation snapshot rides the copied
-    # context, no network/WebSocket inside) so the daemon keeps serving.
-    core = await asyncio.to_thread(
-        asyncio.run,
-        _resolve_lightning_rod_symbol_items_from_cache(
-            cache_by_id=cache_by_id,
-            symbols=ordered_handles,
-            resolved_roots=resolved_roots,
-            suppress_tags=suppress_tags,
-            favor=spec.favor,
-        ),
+    from .beacon_batch import run_beacon_batch
+    from .beacon_fix import BeaconAdmission
+    admission = BeaconAdmission(
+        cache_by_id={}, compute_footprint=compute_footprint,
+        acquire=acquire_q3_leases_async, release=_release_q3_leases_preserving_primary,
+        account_scope=_carto_account_scope_and_env, jobs_root=_governance_jobs_root,
     )
-    if not core.get("ok"):
-        return _abort_all(
-            resolution_report=None,
-            preflight_failures=1,
-            top_error=core.get("error") or "symbol resolution failed",
-        )
-    records = list(core.get("records") or [])
-    resolution_report = core.get("resolution_report")
-
-    # Duplicate-resolved-UUID preflight (complete ledger; zero mutations).
-    _uuid_to_items: dict[str, list[str]] = {}
-    for rec in records:
-        if rec.get("status") == "resolved" and rec.get("uuid"):
-            _uuid_to_items.setdefault(str(rec["uuid"]), []).append(str(rec.get("item") or ""))
-    duplicate_uuids = {uid for uid, items in _uuid_to_items.items() if len(items) > 1}
-    if duplicate_uuids:
-        dup_failures = 0
-        dup_rows: list[dict[str, Any]] = []
-        for rec in records:
-            item = str(rec.get("item") or "")
-            op = ops_by_handle.get(item)
-            if rec.get("status") == "resolved" and str(rec.get("uuid") or "") in duplicate_uuids:
-                dup_failures += 1
-                dup_rows.append(
-                    _row(
-                        op,
-                        uuid=str(rec.get("uuid")),
-                        status="duplicate_resolved_uuid",
-                        error="multiple mutation inputs resolve to the same Workflowy node",
-                        error_kind="duplicate_resolved_uuid",
-                    )
-                )
-            elif rec.get("status") == "resolved":
-                dup_rows.append(
-                    _row(
-                        op,
-                        uuid=str(rec.get("uuid")),
-                        status="not_run_due_to_batch_preflight_failure",
-                    )
-                )
-            else:
-                dup_failures += 1
-                dup_rows.append(
-                    _row(
-                        op,
-                        status=str(rec.get("status") or "unresolved"),
-                        candidates=rec.get("candidates") or [],
-                    )
-                )
-        return _finish(
-            dup_rows,
-            batch_aborted=True,
-            resolution_report=resolution_report,
-            files_changed=set(),
-            preflight_failures=dup_failures,
-            commit_failures=0,
-            top_error="multiple mutation inputs resolve to the same Workflowy node; split or merge them explicitly before retrying.",
-        )
-
-    # ---- Phase C PREFLIGHT (item outcomes; global safety gates retained) --
-    row_by_handle: dict[str, dict[str, Any]] = {}
-    actionable: list[dict[str, Any]] = []
-    uniqueness_rows: list[dict[str, Any]] = []
-    preflight_failures = 0
-    batch_aborted = False
-
-    for rec in records:
-        item = str(rec.get("item") or "")
-        op = ops_by_handle.get(item)
-        if rec.get("status") != "resolved":
-            row_by_handle[item] = _row(
-                op,
-                status=str(rec.get("status") or "unresolved"),
-                candidates=rec.get("candidates") or [],
-            )
-            preflight_failures += 1
-            continue  # This item cannot be targeted; other items remain eligible.
-        uid = str(rec.get("uuid") or "")
-        try:
-            pf = await client.preflight_beacon_write_from_node(uid, op, mode)
-        except Exception as e:  # noqa: BLE001
-            # A raised exception is NOT a normal returned planner rejection:
-            # it can be cache/infrastructure failure. Preserve the previous
-            # batch-wide refusal; do not reinterpret coherence or governance.
-            batch_aborted = True
-            pf = {
-                "outcome": "failure",
-                "error": f"preflight failed: {e}",
-                "error_kind": "preflight_error",
-            }
-        outcome = pf.get("outcome")
-        if outcome == "failure":
-            row_by_handle[item] = _row(
-                op,
-                uuid=uid,
-                status="error",
-                error=pf.get("error"),
-                error_kind=pf.get("error_kind"),
-            )
-            preflight_failures += 1
-            # Structured domain failure: report it, but do not veto valid items.
-        elif outcome == "noop":
-            row_by_handle[item] = _row(
-                op,
-                uuid=uid,
-                status="noop",
-                operation="noop",
-                comment_outcome=pf.get("comment_outcome"),
-                warning=pf.get("comment_warning"),
-            )
-            if pf.get("noop_reason"):
-                # Say WHY nothing was written (Manager-Session-088): a skipped
-                # write must never be indistinguishable from a satisfied one.
-                row_by_handle[item]["noop_reason"] = pf.get("noop_reason")
-            if pf.get("target_key"):
-                uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
-        else:
-            actionable.append({"op": op, "uid": uid, "target_key": pf.get("target_key")})
-            if pf.get("target_key"):
-                uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
-
-    # DISK-TARGET UNIQUENESS (§5 step 11): no two preflighted rows with a
-    # resolved target_key -- actionable OR noop -- may claim the same target.
-    top_error = None
-    collisions = _check_disk_target_uniqueness(uniqueness_rows)
-    if collisions:
-        batch_aborted = True
-        top_error = "disk-target collision: multiple rows claim the same disk target key"
-        collided = {sym for c in collisions for sym in c.get("symbols", [])}
-        preflight_failures += len(collided)
-        uid_by_symbol = {e["op"].handle: e["uid"] for e in actionable}
-        for sym in collided:
-            existing = row_by_handle.get(sym)
-            row_by_handle[sym] = _row(
-                ops_by_handle.get(sym),
-                uuid=(existing.get("uuid") if existing else uid_by_symbol.get(sym)),
-                status="error",
-                error="disk_target_collision: multiple rows claim the same disk target",
-                error_kind="disk_target_collision",
-            )
-
-    # ATOMIC OPT-IN ([ap:LPC157] residue): atomic=true restores the strict
-    # all-or-nothing gate over the per-item outcomes -- any preflight item
-    # failure (unresolved/ambiguous symbol, returned planner rejection,
-    # disk-target collision) leaves every other row not_run with zero writes
-    # and NO lease. The default (false) keeps per-item partial success. This
-    # runs after Phase C and BEFORE lease acquisition, so an atomic veto
-    # never even applies for a lease. A mid-batch commit failure is still
-    # reported per item (each write is individually CAS-atomic; there is no
-    # batch rollback to restore).
-    if spec.atomic and not batch_aborted and preflight_failures:
-        batch_aborted = True
-        top_error = (
-            "atomic=true: item preflight failures present, so nothing was "
-            "written (all-or-nothing opt-in); fix or drop the failing items "
-            "and re-run, or omit atomic."
-        )
-        for h in ordered_handles:
-            existing = row_by_handle.get(h)
-            if existing is not None and existing.get("status") == "error":
-                continue  # the failing item keeps its error row
-            row_by_handle[h] = _row(
-                ops_by_handle.get(h),
-                uuid=(existing or {}).get("uuid"),
-                status="not_run_due_to_batch_preflight_failure",
-            )
-
-    # Q1 symmetric ownership: acquire every actionable file lease atomically
-    # after pure preflight and before the first JIT/CAS disk mutation.
-    leases: list[dict[str, Any]] = []
-    if not batch_aborted and actionable:
-        try:
-            account_scope_id, _env = _carto_account_scope_and_env()
-            lease_targets_by_path: dict[str, dict[str, Any]] = {}
-            for entry in actionable:
-                target_key = entry.get("target_key")
-                if target_key and target_key[0]:
-                    canonical_target = os.path.normcase(os.path.realpath(str(target_key[0])))
-                else:
-                    resolved_target = _resolve_beacon_target_from_cache(cache_by_id, entry["uid"])
-                    if not resolved_target.get("success"):
-                        raise RuntimeError(
-                            resolved_target.get("error")
-                            or f"Actionable Q3 row lacks resolved target path: {entry['uid']}"
-                        )
-                    canonical_target = os.path.normcase(
-                        os.path.realpath(str(resolved_target["source_path"]))
-                    )
-                lease_targets_by_path.setdefault(
-                    canonical_target,
-                    compute_footprint(canonical_target, entry["uid"], cache_by_id, kind="file"),
-                )
-            leases = await acquire_q3_leases_async(
-                list(lease_targets_by_path.values()),
-                account_scope_id=account_scope_id,
-                jobs_root=_governance_jobs_root(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            batch_aborted = True
-            top_error = f"Q3 lease acquisition refused before disk mutation: {exc}"
-            preflight_failures += len(actionable)
-            for entry in actionable:
-                row_by_handle[entry["op"].handle] = _row(
-                    entry["op"],
-                    uuid=entry["uid"],
-                    status="error",
-                    error=top_error,
-                    error_kind="overlap_conflict",
-                )
-
-    primary_error: BaseException | None = None
-    try:
-        # ---- Phase D COMMIT (per ACTIONABLE item, in order) --------------------
-        commit_failures = 0
-        files_changed: set[str] = set()
-        if batch_aborted:
-            # Innocent actionable rows are not_run; the failures keep their rows.
-            for entry in actionable:
-                item = entry["op"].handle
-                if row_by_handle.get(item, {}).get("status") != "error":
-                    row_by_handle[item] = _row(
-                        entry["op"],
-                        uuid=entry["uid"],
-                        status="not_run_due_to_batch_preflight_failure",
-                    )
-        else:
-            for entry in actionable:
-                op = entry["op"]
-                uid = entry["uid"]
-                node = cache_by_id.get(uid) or {}
-                cached_note = str(node.get("note") or node.get("no") or "")
-
-                # 1. JUST-IN-TIME EXECUTABLE PLAN -- regenerated against the
-                # CURRENT file state (incl. every prior same-batch write).
-                try:
-                    plan = await client.plan_beacon_write_from_node(uid, op, mode)
-                    jit_error = None
-                except Exception as e:  # noqa: BLE001
-                    plan = None
-                    jit_error = f"plan_beacon_write_from_node failed: {e}"
-                if plan is None:
-                    row_by_handle[op.handle] = _row(
-                        op,
-                        uuid=uid,
-                        status="error",
-                        error=jit_error,
-                        error_kind="jit_plan_error",
-                    )
-                    commit_failures += 1
-                    continue
-                if not getattr(plan, "success", False):
-                    row_by_handle[op.handle] = _row(
-                        op,
-                        uuid=uid,
-                        status="error",
-                        error=getattr(plan, "error", None) or "JIT plan failed",
-                        error_kind=getattr(plan, "error_kind", None),
-                    )
-                    commit_failures += 1
-                    continue
-                if getattr(plan, "planned_operation", None) == "noop":
-                    # runtime noop: the disk state converged between preflight
-                    # and commit; nothing is mutated; the batch CONTINUES.
-                    row_by_handle[op.handle] = _row(
-                        op,
-                        uuid=uid,
-                        status="noop",
-                        operation="noop",
-                        comment_outcome=getattr(plan, "comment_outcome", None),
-                        warning=getattr(plan, "comment_warning", None),
-                    )
-                    continue
-
-                # 2. commit (exactly ONE atomic replacement, or NOTHING mutates).
-                try:
-                    commit_res = await client.commit_beacon_write_plan(plan=plan, note=cached_note)
-                except Exception as e:  # noqa: BLE001
-                    commit_res = {
-                        "success": False,
-                        "error": f"commit_beacon_write_plan failed: {e}",
-                        "error_kind": "commit_error",
-                        "disk_changed": False,
-                    }
-                if commit_res.get("success"):
-                    src = commit_res.get("source_path")
-                    if src:
-                        files_changed.add(str(src))
-                    row_by_handle[op.handle] = _row(
-                        op,
-                        uuid=uid,
-                        status="committed",
-                        operation=commit_res.get("operation"),
-                        beacon_id=commit_res.get("beacon_id"),
-                        source_path=src,
-                        disk_changed=bool(commit_res.get("disk_changed", True)),
-                        comment_outcome=getattr(plan, "comment_outcome", None),
-                        warning=getattr(plan, "comment_warning", None),
-                    )
-                else:
-                    row_by_handle[op.handle] = _row(
-                        op,
-                        uuid=uid,
-                        status="error",
-                        error=commit_res.get("error") or "commit failed",
-                        error_kind=commit_res.get("error_kind"),
-                    )
-                    commit_failures += 1
-
-    except BaseException as exc:
-        primary_error = exc
-        raise
-    finally:
-        if leases:
-            await _release_q3_leases_preserving_primary(
-                leases,
-                primary_error=primary_error,
-            )
-
-    rows: list[dict[str, Any]] = []
-    for h in ordered_handles:
-        if h in row_by_handle:
-            rows.append(row_by_handle[h])
-        else:  # defensive: invariant 8 demands a row for EVERY operation
-            rows.append(
-                _row(
-                    ops_by_handle.get(h),
-                    status="error",
-                    error="internal ledger gap",
-                    error_kind="internal_error",
-                )
-            )
-            preflight_failures += 1
-
-    return _finish(
-        rows,
-        batch_aborted=batch_aborted,
-        resolution_report=resolution_report,
-        files_changed=files_changed,
-        preflight_failures=preflight_failures,
-        commit_failures=commit_failures,
-        top_error=top_error,
+    return await run_beacon_batch(
+        spec=spec, client=get_client(), admission=admission,
+        resolve_root=resolve_uuid_or_anchor_point_handle, root_error=_cache_root_resolution_error,
+        suppress_tags=_beacon_symbol_suppress_tags, resolve_items=_resolve_lightning_rod_symbol_items_from_cache,
+        resolve_target=_resolve_beacon_target_from_cache, check_uniqueness=_check_disk_target_uniqueness,
     )
 
 
@@ -40450,7 +39903,7 @@ async def _beacon_resolve_impl(
 #   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, comment_mode, atomic, root_handles, favor),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator. 2R4E1P: carries comment_mode (fill | replace | append) beside comment -- fill keeps a conflicting existing comment as a row warning (labels still ensured), replace/append apply the requested text explicitly. [ap:LPC157] residue: carries atomic (batch-level all-or-nothing opt-in, default false) through to the orchestrator's post-preflight veto.,
+#   comment=Normalizes tags ensure/remove into local item and field outcomes and delegates to the shared per-file batch; preserves ordered row findings and explicit atomic veto in the disk-only public result.,
 # ]
 async def _beacon_tags_mutate_impl(
     mode: str,
@@ -40464,7 +39917,7 @@ async def _beacon_tags_mutate_impl(
     root_handles: Any = None,
     favor: Any = "uuid",
 ) -> dict[str, Any]:
-    """Normalize and execute the existing disk-only Q3 beacon mutation path."""
+    """Normalize local outcomes and retain common findings in the disk-only ack."""
 
     spec, error = LightningRodMutationSpec.normalize_from_tool_args(
         mode=mode,
@@ -40483,7 +39936,9 @@ async def _beacon_tags_mutate_impl(
             "beacon_mutation_request_invalid",
             error or "Invalid beacon mutation request.",
         )
-    return await _lightning_rod_mutate_beacons(spec=spec)
+    result = await _lightning_rod_mutate_beacons(spec=spec)
+    result.setdefault("findings", [])
+    return result
 
 
 # @beacon[
@@ -40648,10 +40103,10 @@ async def _release_q3_leases_preserving_primary(
 #   role=async _beacon_sync_node_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows. NBBW follow-up: the writer runs in a worker thread that is never abandoned (_await_thread_to_completion), inside the Q3 lease.,
+#   comment=Node-handle disk sync retains the protected writer's fail-closed success and noop reason plus current-disk findings after its non-abandoned worker completes; live note decoding and existing Q3 ownership are unchanged and no refresh follows.,
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
-    """Write one node's current live semantic name/note to its disk beacon."""
+    """Write live semantic fields and retain reasons/findings, not a new success policy."""
 
     resolved, outcome = _resolve_beacon_graph_handle(node_handle)
     if not resolved:
@@ -40708,6 +40163,8 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 
     if not isinstance(result, dict):
         result = {"success": False, "error": "Unexpected beacon-writer result"}
+    from .beacon_batch import project_sync_result
+    result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=resolved)
     if result.get("reason") == "unsupported_extension":
         raise _BeaconOperationError(
             "beacon_target_unsupported",
@@ -41038,10 +40495,10 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Assembly point for the eight-operation public Beacon family; check lists current findings and fix applies explicitly selected resolutions through shared snapshot planning per-file admission and byte publication while unrelated registry contracts remain unchanged.,
+#   comment=Eight-operation Beacon registry documents explicit fixes and local tags batches with shared per-file Q3 admission complete findings and caller-requested atomic veto; unrelated registry contracts stay unchanged.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Build eight operations, including current findings and explicit disk fixes."""
+    """Build eight operations with explicit fixes and fully evidenced local batches."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
     from .beacon_fix import FIX_PARAMS_SCHEMA, ROW_ERROR_KINDS
@@ -41568,8 +41025,8 @@ def build_beacon_registry() -> OperationRegistry:
                 "Labels match EXACTLY, per named symbol: ensuring `mci` never "
                 "satisfies or touches `mci-lease` -- the family match is a "
                 "render-side behaviour only. "
-                "Ordinary item failures do not block valid items; batch safety gates remain; "
-                "atomic=true opts into strict all-or-nothing instead. "
+                "Item text/collision failures and busy files skip only their rows; "
+                "atomic=true opts into all-row preflight and all-target admission, not rollback. "
                 "A different existing beacon comment is a WARNING, never an error: the labels are "
                 "still ensured, the existing comment is kept (comment_mode fill, default); "
                 "replace overwrites it, append extends it. "
@@ -41582,11 +41039,11 @@ def build_beacon_registry() -> OperationRegistry:
                 "description": (
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
                     "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
-                    "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
-                    "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
+                    "Only invalid envelope/root/cache or shared resolver/suppression failure refuses the batch globally. Unexpected item exceptions and duplicate physical targets fail only their rows by default. "
+                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. All failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Invalid comments preserve disk text while valid labels land. "
                     "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
                     "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
-                    "atomic=true ([ap:LPC157] all-or-nothing opt-in; default false) refuses the whole batch -- every other row not_run, zero writes, no lease -- when ANY item fails preflight; a mid-batch commit failure is still reported per item (writes are individually CAS-atomic; no rollback exists). "
+                    "atomic=true (default false) vetoes all writes on any item preflight failure (before leases), or on failure of the one all-target admission. A mid-batch commit failure is still per item; no rollback exists. "
                     "Labels match EXACTLY, per named symbol: ensuring `mci` never satisfies or touches `mci-lease`; the family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
@@ -41618,9 +41075,8 @@ def build_beacon_registry() -> OperationRegistry:
             summary=(
                 "Remove beacon slice labels from source files; removing a "
                 "beacon's final label deletes the empty block. Same payload "
-                "grammar as tags.ensure, including item-local failures and "
-                "batch safety gates; atomic=true opts into strict "
-                "all-or-nothing instead. "
+                "grammar as tags.ensure, including local item/collision/file failures; "
+                "atomic=true opts into all-row preflight and all-target admission, not rollback. "
                 "Removal matches each label EXACTLY, per named symbol: "
                 "removing `mci` never touches `mci-lease` or any other "
                 "postfix label -- no prefix or family cascade, and no "
@@ -41637,11 +41093,11 @@ def build_beacon_registry() -> OperationRegistry:
                 "description": (
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
                     "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
-                    "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
-                    "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
+                    "Only invalid envelope/root/cache or shared resolver/suppression failure refuses the batch globally. Unexpected item exceptions and duplicate physical targets fail only their rows by default. "
+                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. All failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Safe absence is already_absent; a missing span id with labels on current candidates is note_beacon_id_missing_on_disk, never proof of removal. "
                     "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
                     "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
-                    "atomic=true ([ap:LPC157] all-or-nothing opt-in; default false) refuses the whole batch -- every other row not_run, zero writes, no lease -- when ANY item fails preflight; a mid-batch commit failure is still reported per item (writes are individually CAS-atomic; no rollback exists). "
+                    "atomic=true (default false) vetoes all writes on any item preflight failure (before leases), or on failure of the one all-target admission. A mid-batch commit failure is still per item; no rollback exists. "
                     "REMOVAL IS EXACT, per named symbol ([ap:IUXIJ2]): a label equal to a requested tag is dropped from that one symbol's beacon block; removing `mci` never touches `mci-lease` or `mci-lease-seams` -- no prefix or family cascade, and no remove-everywhere mode. The family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only: build removal lists from the exact labels on disk (beacon.snippet's slice_labels), not from a family render. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "

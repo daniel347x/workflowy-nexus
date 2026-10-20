@@ -98,8 +98,10 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     assert "transient Q3 file-region leases" in remove_description
     for description in (ensure_description, remove_description):
         assert "failures skip only that item" in description
-        assert "ONE atomic all-eligible-files call" in description
-        assert "unexpected preflight exceptions" in description
+        assert "Default Q3 admission is per canonical file" in description
+        assert "Unexpected item exceptions" in description
+        assert "one all-target admission" in description
+        assert "rows retain findings" in description
         assert "detail.partial_success=true" in description
         assert "retry failed/not-run items" in description
     sync_description = registry.describe_full("sync_node")["returns"]["description"]
@@ -460,7 +462,8 @@ def test_beacon_tags_reuses_one_normalizer_and_preserves_full_q3_ledger(monkeypa
             },
         )
     )
-    assert remove_comment["error"]["code"] == "beacon_mutation_request_invalid"
+    assert "comment" in captured[-1].operations[0].item_error
+    assert remove_comment["detail"] is legacy
 
 
 def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(monkeypatch):

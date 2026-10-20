@@ -105,6 +105,8 @@
     "server._glimpse_root_uuid_from_cache": "already-clean (boundary: glimpse.run front via dispatch hook)",
     "server._lightning_rod_render_symbols": "already-clean (boundary: lightning_rod family front / ws:render_slice_modal)",
     "server._lightning_rod_mutate_beacons": "already-clean (boundary: beacon.tags.ensure/remove family fronts)",
+    "beacon_batch.run_beacon_batch": "already-clean (boundary: beacon.tags.ensure/remove or legacy lightning_rod fronts; delegated pinned-cache read, no adoption or cache mutation)",
+    "beacon_batch.project_sync_result": "already-clean (boundary: beacon.sync_node front inherited by asyncio.to_thread; read-only current-disk findings projection, no cache mutation)",
     "server._lightning_rod_from_cache": "already-clean (boundary: lightning_rod family front)",
     "server._merge_slice_groups": "already-clean (boundary: ws:merge_slice_groups front; same-operation COW advance serves post-mutation verification, §6.3)",
     "server._glimpse_slice_group_from_cache": "already-clean (boundary: glimpse.run front)",

@@ -1,20 +1,21 @@
-# Beacon batch partial success — narrow policy addendum
+# Beacon batch partial success
 
 ## Decision and scope
 
-`beacon.tags.ensure` and `beacon.tags.remove` now continue past ordinary
-item-level resolution and returned preflight failures. Their legacy Lightning
+`beacon.tags.ensure` and `beacon.tags.remove` continue past item-level text,
+resolution, planning, collision and file-local admission failures. Their legacy Lightning
 Rod modes inherit the same behavior through `_lightning_rod_mutate_beacons`.
 
-This supersedes only the older Q3/SPEC-v5 policy that an ordinary failed item
-vetoes every other item before writing. The batch already supported partial
-success for JIT/write failures; this extends that existing result contract to
-earlier domain failures. No new parameter, mode, or response field is added.
+U06 deliberately supersedes the older Q3/SPEC-v5 default batch-wide vetoes for
+invalid identifiable items, raised item exceptions, duplicate-resolved nodes,
+physical disk-target collisions and a busy/unresolvable file. Each input has
+its own ordered row; independent files can proceed unattended.
 
-**Explicit boundary agreed with Dan:** do not change the governor, coherence
-migration, lease substrate, or the batch's lease acquisition/lifetime/cleanup.
-This policy change can be included in the later coherence-system audit; it is
-not a claim that the in-progress mutation/coherence integration is complete.
+The governor, coherence boundary and lease substrate are unchanged. Admission
+uses the same `BeaconAdmission` as `beacon.fix`: one lease per canonical file
+by default, held through that file's JIT commits and released only after its
+worker completes, including cancellation. Only explicit `atomic: true` uses
+all-target acquisition. No retry, queue, cooldown or automatic refresh is added.
 
 ## Item-local outcomes
 
@@ -26,9 +27,15 @@ not a claim that the in-progress mutation/coherence integration is complete.
   NOT one of these failures (see Comment conflicts below).
 - Preflight noops still skip writing. JIT failures/noops and commit failures
   retain their established per-item behavior.
-- Successful items keep input order and are JIT-replanned against the current
+- Files execute in first-appearance order; items within a file keep input order
+  and are JIT-replanned against the current
   file, including prior same-batch writes. Final-hash checks and per-write
-  atomic replacement remain.
+  atomic replacement remain. Returned rows always keep global input order.
+- Invalid labels fail that item. An invalid ensure comment preserves the disk
+  comment while valid labels still apply. Its row retains the actual committed
+  or noop status plus a failed `field_outcomes` entry (`preserved_disk`); overall
+  `success` is false and `partial_success` reflects safe work that did land.
+  Atomic treats that field failure as a preflight veto, before any write.
 
 The planner parses and fingerprints one immutable binary observation. The
 executor parses its precheck observation, verifies owned byte splices in memory,
@@ -42,8 +49,8 @@ an OS atomic compare-and-replace guarantee.
 
 Tag deltas select current AST/heading attachments before considering duplicate
 ids. Independently anchored copies remain writable; exact-id-only ambiguity
-returns candidates on the plan/preflight seams (batch-ledger projection is a
-separate integration surface). Executable operands pin the physical section, opener byte,
+returns candidates and the check's same-snapshot `finding_id` on failure,
+noop and JIT rows. Executable operands pin the physical section, opener byte,
 block hash and source anchor, so two copies are not a disk-target collision.
 Incomplete claimed blocks are retained as extent evidence, never treated as
 permission to create beside them. Detached orphans are reported and preserved
@@ -106,33 +113,35 @@ change. The other protected joins R1–R6 remain deferred too (listed in
 `BEACON-CHECK.md`). Duplicate-id reconciliation returns
 `_beacon_reconcile_report` in the pure mapper; the protected refresh caller
 does not yet project it. Candidate, diagnostic and field data can also be lost
-in the batch's failure/noop/JIT projections until the U05/U09/J integration.
+in protected F12 projections until U09/J; owned batch and sync fronts retain
+them now. Batch findings describe the snapshot each row planned against;
+sync findings explicitly describe current disk after the protected writer,
+not an invented precommit witness. Neither observation changes legacy success.
 
-## Batch-global refusals remain
+## Global infrastructure versus local outcomes
 
-Malformed requests, invalid root scope, required cache/resolver failure,
-unexpected **raised** preflight exceptions, duplicate-resolved UUIDs, and
-disk-target collisions retain their existing batch-wide refusal behavior.
-Raised preflight exceptions are deliberately not treated as ordinary returned
-planner rejections: they may represent cache/infrastructure failures.
+Only an invalid whole envelope/root scope or required shared cache, resolver
+or suppression-list failure refuses the whole batch. Once that infrastructure
+is available, unexpected per-item preflight/JIT exceptions are local errors.
+Duplicate-resolved nodes and physical-target collisions fail every involved
+row, not innocent neighbours. Independently anchored equal ids do not collide.
 
-The existing lease call remains **one atomic acquisition over all eligible
-file footprints** after preflight, with same-file deduplication. Any lease
-refusal still prevents every eligible write. There is no per-file admission
-loop, no fallback without a lease, no extra retry, and no relaxation of global
-governance/coherence checks. Acquisition, release, cancellation, and cleanup
-code are unchanged. This remains an in-request disk batch, not a new detached
+Default admission is **per canonical file**, with same-file deduplication.
+`overlap_conflict`, `footprint_unresolvable` or `admission_failed` leaves that
+file unchanged; other files continue. Existing governor acquisition/release
+and non-abandoned commit workers are reused, not reimplemented. This remains an in-request disk batch, not a new detached
 job; it performs no Workflowy mutation, cache patch, or automatic map refresh.
 
 ## The atomic opt-in ([ap:LPC157] residue)
 
 `atomic: true` (batch-level, `beacon.tags.ensure` and `beacon.tags.remove`;
-default `false`) restores the old strict all-or-nothing gate for callers who
-want it: when ANY item fails preflight (unresolved/ambiguous symbol, returned
-planner rejection, disk-target collision), every other row becomes
+default `false`) requests an all-row preflight and admission veto: when ANY
+item fails preflight (including an invalid comment field, raised exception or
+collision), every other eligible row becomes
 `not_run_due_to_batch_preflight_failure` with zero writes and no lease. The
-veto runs after Phase C and before lease acquisition; the failing item keeps
-its error row. A mid-batch commit failure is still reported per item — each
+veto runs before lease acquisition; failing items keep their evidence. If
+preflight passes, one all-target acquisition admits all eligible files; any
+admission failure leaves zero writes. A mid-batch commit failure is still reported per item — each
   write uses a final hash check and atomic replacement, and no batch rollback exists. The default
 (false) keeps the per-item partial-success behavior this document describes.
 
@@ -153,16 +162,22 @@ refresh is not a required step and does not itself resolve a swapped identity.
 
 The public acknowledgement keeps the full ledger under `detail`:
 
-- `success=true` only when every row is committed or noop.
+- `success=true` only when every row is committed or noop with no failed field.
 - `changed=true` when at least one operation committed, even if `success=false`.
 - `detail.partial_success=true` for mixed successful/failed item outcomes when
   a batch-global refusal did not abort preflight.
-- A noop is a successful end-state, so noop + failure can be partial success
-  with `changed=false` and no writes.
+- Noops have reasons: safe absence is `already_absent`; a stale span id with
+  requested labels on current candidates is `note_beacon_id_missing_on_disk`,
+  with `rename_candidates` and a warning, never proof that those labels were
+  removed. The protected sync dispatcher remains fail-closed on noops.
+- A successful noop plus a failed item can be partial success with no writes.
 - `detail.summary` reports committed/noop/preflight-failure/commit-failure
   counts; `detail.results` has one ordered row per normalized operation.
 - `detail.summary_line` condenses the ledger into one actable line.
-- `detail.files_changed` lists only committed files, deduplicated.
+- `detail.files_changed` lists only committed files, deduplicated. Findings
+  (the same shape as `beacon.fix`/`check`), candidates, diagnostics, field
+  outcomes and observation hashes survive all row outcomes. Inspect the
+  selected row's findings, not just the batch's deduplicated aggregate.
 
 Inspect the ledger rather than interpreting `success=false` as zero writes.
 Address the reported errors and retry failed/not-run items, not already
@@ -171,18 +186,11 @@ condition first; do not repeatedly re-fire against a live lease conflict.
 
 ## Review and regression surface
 
-Behavior changes are confined to item-failure gating in
-`server._lightning_rod_mutate_beacons`, the comment-mode plumbing through
-`lightning_rod_mutation_spec` / `beacon_mutation_contract` /
-`_compute_beacon_write_plan`, and the comment defense-in-depth in
-`_execute_beacon_write_plan` (which now honours the plan's kept decision
-instead of re-refusing it). The client preflight method's reduction of a plan
-to its outcome dict is unchanged except that a noop outcome now also carries
-the plan's `comment_outcome`/`comment_warning` (the kept-conflict warning
-must reach the batch row). The [ap:LPC157] residue adds the `atomic` opt-in
-(normalizer → orchestrator veto before lease acquisition), the top-level
-`summary_line`. Physical selection and delta edit planning live in the shared
-pure mapper module; `_compute_beacon_write_plan` projects their evidence.
+`server._lightning_rod_mutate_beacons` delegates admission and ledger logic
+to `beacon_batch`, which reuses `beacon_fix.BeaconAdmission`. The normalizer
+retains local text outcomes. Physical selection and delta planning remain in
+the shared pure mapper; `_compute_beacon_write_plan` hands its existing
+snapshot to the common observer and the client methods retain that evidence.
 Registry text advertises the partial-success policy. No other
 batch operation adopts it implicitly:
 `tag.batch`, merge/purge, node edits, F12 pipelines, and governance retain their
@@ -191,8 +199,10 @@ own contracts.
 `tests/test_lightning_rod_mutation_modes.py` covers the 50-item/one-failure case,
 ensure/remove/final-label deletion, failure positions, complete ordered ledgers,
 same-file JIT sequencing, all-failure/noop cases, public acknowledgement,
-unexpected preflight exceptions, one multi-file lease refusal with zero writes,
-and cancellation cleanup. Existing duplicate/collision, JIT/CAS, dispatcher,
+unexpected item exceptions, local busy files, explicit atomic zero-write veto,
+and cancellation cleanup. `test_beacon_batch_local_admission.py` covers text,
+physical collisions, exact finding identity, public evidence and cancellation.
+Existing duplicate/collision, JIT/CAS, dispatcher,
 and governance regressions remain part of validation. Lease-observer test
 doubles test caller sequencing only; they do not replace the governor's own
 unchanged safety tests.

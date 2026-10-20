@@ -61,9 +61,10 @@ def _coerce_tag_list(value: Any) -> list[str]:
 #   role=BeaconMutationOperation,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Frozen identifiable item keeps input position local validation error and safe-label comment field outcomes for the ordered batch ledger.,
 # ]
 class BeaconMutationOperation:
-    """ONE normalized mutation operation (frozen).
+    """ONE identifiable item, including local validation and field outcomes.
 
     ``handle`` is the raw input item (a symbol / UUID / UUID prefix / AP-ID
     -- resolution happens LATER, in the shared resolver core, never here).
@@ -75,6 +76,8 @@ class BeaconMutationOperation:
     handle: str
     tags: tuple
     comment: BeaconCommentIntent
+    item_error: Optional[str] = None
+    field_outcomes: tuple = ()
 
     def to_dict(self) -> dict:
         return {
@@ -82,6 +85,8 @@ class BeaconMutationOperation:
             "handle": self.handle,
             "tags": list(self.tags),
             "comment": self.comment.to_dict(),
+            "item_error": self.item_error,
+            "field_outcomes": list(self.field_outcomes),
         }
 
 
@@ -91,6 +96,7 @@ class BeaconMutationOperation:
 #   role=LightningRodMutationSpec,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Single frozen request normalizer keeps envelope/root errors global and text or comment errors local while preserving duplicate input slots and explicit atomic policy.,
 # ]
 class LightningRodMutationSpec:
     """ONE normalized, immutable beacon-mutation request (frozen).
@@ -127,34 +133,13 @@ class LightningRodMutationSpec:
         root_uuid: Any,
         favor: Any,
     ) -> "tuple[LightningRodMutationSpec | None, str | None]":
-        """THE ONE mutation normalizer -- every mutation ingress funnels here.
+        """Normalize the envelope once; retain identifiable bad items as rows.
 
-        Absorbs the legacy ``_normalize_lightning_rod_mutation_operations``
-        semantics (granular/shorthand mutual exclusion, unknown-field
-        rejection, blank-symbol rejection, textual-duplicate rejection,
-        non-empty tags, comment forbidden in remove mode) PLUS:
-
-          * root-handle coercion (bare string -> 1-tuple);
-          * favor validation ('uuid' | 'symbol');
-          * root-handle mutual exclusion: passing BOTH root_uuid AND
-            root_uuids (after coercion, non-empty) is a loud normalization
-            error -- no silent precedence;
-          * roots REQUIRED (mutation resolution must be scoped);
-          * comment_mode (2R4E1P, ensure only): 'fill' (default) |
-            'replace' | 'append' -- how `comment` meets an existing beacon
-            comment. Accepted top-level (shorthand) or per-operation
-            (granular); never with remove mode; an explicit comment_mode
-            without a comment is a loud error; per-operation wins.
-          * atomic ([ap:LPC157] residue): batch-level all-or-nothing opt-in.
-            Default False (per-item partial success). True restores the
-            strict preflight veto at the orchestrator: any item failure
-            leaves every other row not_run with zero writes and no lease.
-            A boolean; None/absent is False; anything else is a loud
-            normalization error.
-
-        Returns ``(spec, None)`` on success, ``(None, error)`` on any
-        rejection -- errors are returned as strings, never raised, so the
-        MCP tool boundary can produce structured failures.
+        Roots, mode, favor and mixed payload shapes are request errors. Text
+        errors are item-local. An invalid ensure comment becomes a failed
+        field with preserve intent, so valid label deltas can still land.
+        Duplicates retain their input slots for physical collision admission.
+        Atomic is an explicit caller veto, interpreted by the batch executor.
         """
         try:
             _mode = str(mode or "").strip().lower()
@@ -197,55 +182,12 @@ class LightningRodMutationSpec:
                     "symbol resolution."
                 )
 
-            top_comment = validate_beacon_comment_text(comment)
-            if _mode == "remove_beacon_tags" and top_comment is not None:
-                return None, "remove_beacon_tags does not accept a top-level comment."
-
-            def _validate_comment_mode(raw: Any, label: str) -> "str | None":
-                """Shared comment_mode validation (2R4E1P). None -> default."""
-                if raw is None or str(raw).strip() == "":
-                    return None
-                word = str(raw).strip().lower()
-                if word not in COMMENT_MUTATION_MODES:
-                    return f"unknown comment_mode {raw!r} on {label}; use 'fill', 'replace', or 'append'."
-                if _mode == "remove_beacon_tags":
-                    return f"{label} is not accepted in remove_beacon_tags."
-                return None
-
-            top_comment_mode = _validate_comment_mode(comment_mode, "comment_mode")
-            if top_comment_mode:
-                return None, top_comment_mode
-            top_mode_word = (
-                str(comment_mode).strip().lower()
-                if comment_mode is not None and str(comment_mode).strip()
-                else "fill"
-            )
-
-            def _intent_for(comment_value: Optional[str], mode_word: str) -> BeaconCommentIntent:
-                if mode_word == "replace":
-                    return BeaconCommentIntent.replace(comment_value)
-                if mode_word == "append":
-                    return BeaconCommentIntent.append(comment_value)
-                return BeaconCommentIntent.fill_if_empty(comment_value)
-
-            top_intent = (
-                _intent_for(top_comment, top_mode_word)
-                if top_comment is not None
-                else BeaconCommentIntent.preserve()
-            )
-            if top_comment is None and comment_mode is not None and str(comment_mode).strip():
-                return None, (
-                    "comment_mode requires comment (there is no comment to "
-                    "apply it to)."
-                )
-
             has_operations = operations is not None
-            has_symbols = bool([s for s in (symbols or []) if str(s).strip()])
-            top_tags = _coerce_tag_list(tags)
-            has_top_tags = bool(top_tags)
-
+            if symbols is not None and not isinstance(symbols, list):
+                return None, "symbols must be a list of strings."
+            has_symbols = bool(symbols)
             if has_operations:
-                if has_symbols or has_top_tags or top_comment is not None:
+                if has_symbols or tags or comment is not None or comment_mode is not None:
                     return None, (
                         "Use either granular `operations=[{symbol,tags,comment?,comment_mode?}, ...]` "
                         "OR shorthand `symbols=[...], tags=[...]`; do not mix operations "
@@ -253,89 +195,55 @@ class LightningRodMutationSpec:
                     )
                 if not isinstance(operations, list) or not operations:
                     return None, "operations must be a non-empty list of {symbol, tags, comment?} objects."
-                ops: list[BeaconMutationOperation] = []
-                seen_symbols: set[str] = set()
-                for idx, op in enumerate(operations):
-                    if not isinstance(op, dict):
-                        return None, f"operations[{idx}] must be an object."
-                    extra = set(op.keys()) - {"symbol", "tags", "comment", "comment_mode"}
-                    if extra:
-                        return None, f"operations[{idx}] has unknown field(s): {sorted(extra)}."
-                    sym = str(op.get("symbol") or "").strip()
-                    if not sym:
-                        return None, f"operations[{idx}].symbol is required."
-                    if sym in seen_symbols:
-                        return None, f"duplicate operation for symbol {sym!r}; pass each symbol once."
-                    seen_symbols.add(sym)
+                raw_items = operations
+            else:
+                if not has_symbols:
+                    return None, f"{_mode} requires either operations=[...] or a non-empty symbols=[...] list."
+                raw_items = [{"symbol": sym, "tags": tags, "comment": comment,
+                              "comment_mode": comment_mode} for sym in symbols]
+
+            ops: list[BeaconMutationOperation] = []
+            for idx, op in enumerate(raw_items):
+                if not isinstance(op, dict):
+                    return None, f"operations[{idx}] must be an object."
+                if not isinstance(op.get("symbol"), str) or not op["symbol"].strip():
+                    return None, (f"operations[{idx}].symbol" if has_operations else f"symbols[{idx}]") + " must be a STRING and non-empty."
+                sym = op["symbol"].strip()
+                error = None
+                fields = []
+                extra = set(op) - {"symbol", "tags", "comment", "comment_mode"}
+                if extra:
+                    error = f"operations[{idx}] has unknown field(s): {sorted(extra)}."
+                try:
                     op_tags = _coerce_tag_list(op.get("tags"))
                     if not op_tags:
-                        return None, f"operations[{idx}].tags must be a non-empty list."
-                    op_comment = validate_beacon_comment_text(op.get("comment"))
-                    op_comment_mode = _validate_comment_mode(
-                        op.get("comment_mode"), f"operations[{idx}].comment_mode"
-                    )
-                    if op_comment_mode:
-                        return None, op_comment_mode
-                    if _mode == "remove_beacon_tags" and op_comment is not None:
-                        return None, f"operations[{idx}].comment is not accepted in remove_beacon_tags."
-                    if (
-                        op_comment is None
-                        and op.get("comment_mode") is not None
-                        and str(op.get("comment_mode")).strip()
-                    ):
-                        return None, (
-                            f"operations[{idx}].comment_mode requires comment "
-                            "(there is no comment to apply it to)."
-                        )
-                    op_intent = (
-                        _intent_for(op_comment, str(op.get("comment_mode") or "fill").strip().lower())
-                        if op_comment is not None
-                        else BeaconCommentIntent.preserve()
-                    )
-                    ops.append(
-                        BeaconMutationOperation(
-                            input_index=idx,
-                            handle=sym,
-                            tags=tuple(op_tags),
-                            comment=op_intent,
-                        )
-                    )
-                return cls(
-                    mode=_mode,  # type: ignore[arg-type]
-                    root_handles=root_handles,
-                    favor=_favor,  # type: ignore[arg-type]
-                    operations=tuple(ops),
-                    atomic=_atomic,
-                ), None
-
-            # Shorthand mode.
-            if not has_symbols:
-                return None, f"{_mode} requires either operations=[...] or a non-empty symbols=[...] list."
-            if not has_top_tags:
-                return None, f"{_mode} shorthand requires a non-empty tags=[...] list."
-            ops = []
-            seen_symbols = set()
-            for idx, raw in enumerate(symbols or []):
-                if not isinstance(raw, str):
-                    return None, (
-                        f"symbols[{idx}] must be a STRING in mutation modes; "
-                        "object elements ({'uuid'|'symbol', 'expand'?}) are "
-                        "the render_symbols-only grammar."
-                    )
-                sym = raw.strip()
-                if not sym:
-                    return None, f"symbols[{idx}] must be a non-empty string."
-                if sym in seen_symbols:
-                    return None, f"duplicate symbol {sym!r}; pass each symbol once."
-                seen_symbols.add(sym)
-                ops.append(
-                    BeaconMutationOperation(
-                        input_index=idx,
-                        handle=sym,
-                        tags=tuple(top_tags),
-                        comment=top_intent,
-                    )
-                )
+                        raise ValueError(f"operations[{idx}].tags must be a non-empty list.")
+                except ValueError as exc:
+                    op_tags = []
+                    error = error or str(exc)
+                intent = BeaconCommentIntent.preserve()
+                try:
+                    text = validate_beacon_comment_text(op.get("comment"))
+                    word = str(op.get("comment_mode") or "fill").strip().lower() or "fill"
+                    if word not in COMMENT_MUTATION_MODES:
+                        raise ValueError(f"unknown comment_mode {word!r}; use 'fill', 'replace', or 'append'.")
+                    if _mode == "remove_beacon_tags" and (text is not None or op.get("comment_mode") is not None):
+                        raise ValueError("remove_beacon_tags does not accept comment or comment_mode.")
+                    if text is None and op.get("comment_mode") is not None and str(op["comment_mode"]).strip():
+                        raise ValueError("comment_mode requires comment (there is no comment to apply it to).")
+                    if text is not None:
+                        intent = (BeaconCommentIntent.replace(text) if word == "replace" else
+                                  BeaconCommentIntent.append(text) if word == "append" else
+                                  BeaconCommentIntent.fill_if_empty(text))
+                except ValueError as exc:
+                    if _mode == "ensure_beacons":
+                        fields.append({"field": "comment", "status": "error", "error_kind": "invalid_comment",
+                                       "error": str(exc), "outcome": "preserved_disk"})
+                    else:
+                        error = error or str(exc)
+                ops.append(BeaconMutationOperation(input_index=idx, handle=sym, tags=tuple(op_tags),
+                                                   comment=intent, item_error=error,
+                                                   field_outcomes=tuple(fields)))
             return cls(
                 mode=_mode,  # type: ignore[arg-type]
                 root_handles=root_handles,
@@ -363,10 +271,10 @@ class LightningRodMutationSpec:
 #   role=BeaconWritePlan,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Executable beacon operand with physical section/opener/hash/anchor witness and candidate evidence; target_key claims one physical block rather than every block sharing its id.,
+#   comment=Executable physical beacon operand carrying same-snapshot observations findings candidates and field outcomes through preflight JIT and commit projections; target_key claims a physical block not every equal id.,
 # ]
 class BeaconWritePlan:
-    """The executable per-item commit operand (§5 step 11).
+    """Executable per-item operand and same-observation findings carrier.
 
     Produced JUST-IN-TIME by ``plan_beacon_write_from_node`` against the
     CURRENT file state (which includes every prior successful same-batch
@@ -419,6 +327,7 @@ class BeaconWritePlan:
     selection_target: Optional[dict] = None
     candidates: tuple = ()
     diagnostics: tuple = ()
+    evidence: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -447,4 +356,6 @@ class BeaconWritePlan:
             "selection_target": self.selection_target,
             "candidates": list(self.candidates),
             "diagnostics": list(self.diagnostics),
+            "evidence": self.evidence,
+            "noop_reason": self.noop_reason,
         }

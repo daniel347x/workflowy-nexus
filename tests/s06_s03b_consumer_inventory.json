@@ -3,10 +3,11 @@
   "baseline_commit": "06cd024",
   "consumer_idiom_sites": {
     "_get_nodes_export_cache_nodes(": {
+      "src/workflowy_mcp/beacon_batch.py": 2,
       "src/workflowy_mcp/client/api_client_core.py": 1,
       "src/workflowy_mcp/client/api_client_nexus.py": 4,
       "src/workflowy_mcp/markdown_generate_pipeline.py": 1,
-      "src/workflowy_mcp/server.py": 28,
+      "src/workflowy_mcp/server.py": 27,
       "src/workflowy_mcp/weave_worker.py": 1
     },
     "export_nodes_impl(": {
@@ -80,17 +81,17 @@
       "src/workflowy_mcp/server.py"
     ],
     "preflight_beacon_write_from_node": [
-      "src/workflowy_mcp/client/api_client_nexus.py",
-      "src/workflowy_mcp/server.py"
+      "src/workflowy_mcp/beacon_batch.py",
+      "src/workflowy_mcp/client/api_client_nexus.py"
     ],
     "plan_beacon_write_from_node": [
+      "src/workflowy_mcp/beacon_batch.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
-      "src/workflowy_mcp/lightning_rod_mutation_spec.py",
-      "src/workflowy_mcp/server.py"
+      "src/workflowy_mcp/lightning_rod_mutation_spec.py"
     ],
     "commit_beacon_write_plan": [
-      "src/workflowy_mcp/client/api_client_nexus.py",
-      "src/workflowy_mcp/server.py"
+      "src/workflowy_mcp/beacon_batch.py",
+      "src/workflowy_mcp/client/api_client_nexus.py"
     ],
     "reconcile_tree": [
       "nexus_map_codebase.py",
@@ -110,6 +111,7 @@
       "src/workflowy_mcp/weave_worker.py"
     ],
     "_get_nodes_export_cache_nodes": [
+      "src/workflowy_mcp/beacon_batch.py",
       "src/workflowy_mcp/client/api_client_core.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",

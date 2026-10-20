@@ -145,8 +145,7 @@ def test_mutation_normalization_unknown_fields_empty_tags_duplicates():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "unknown field" in err
+    assert err is None and "unknown field" in spec.operations[0].item_error
 
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
@@ -158,8 +157,7 @@ def test_mutation_normalization_unknown_fields_empty_tags_duplicates():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "non-empty" in err
+    assert err is None and "non-empty" in spec.operations[0].item_error
 
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
@@ -171,8 +169,8 @@ def test_mutation_normalization_unknown_fields_empty_tags_duplicates():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "duplicate" in err
+    assert err is None and [op.handle for op in spec.operations] == ["foo", "foo"]
+    assert [op.input_index for op in spec.operations] == [0, 1]
 
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
@@ -184,8 +182,8 @@ def test_mutation_normalization_unknown_fields_empty_tags_duplicates():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "duplicate" in err
+    assert err is None and [op.handle for op in spec.operations] == ["foo", "foo"]
+    assert [op.input_index for op in spec.operations] == [0, 1]
 
 
 def test_mutation_normalization_roots_favor_and_comment_rules():
@@ -259,7 +257,7 @@ def test_mutation_normalization_roots_favor_and_comment_rules():
     assert spec is None
     assert err and "favor" in err
 
-    # comment in remove mode rejected (granular and top-level)
+    # Identifiable remove-mode comment errors stay on their own items.
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="remove_beacon_tags",
         symbols=None,
@@ -270,8 +268,7 @@ def test_mutation_normalization_roots_favor_and_comment_rules():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "comment" in err
+    assert err is None and "comment" in spec.operations[0].item_error
 
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="remove_beacon_tags",
@@ -283,8 +280,7 @@ def test_mutation_normalization_roots_favor_and_comment_rules():
         root_uuid=None,
         favor="uuid",
     )
-    assert spec is None
-    assert err and "comment" in err
+    assert err is None and "comment" in spec.operations[0].item_error
 
 
 def test_mutation_normalization_comment_modes():
@@ -330,7 +326,7 @@ def test_mutation_normalization_comment_modes():
     assert err is None and spec.operations[0].comment.mode == "fill_if_empty"
 
     # an explicit comment_mode without a comment is a loud error
-    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=["foo"],
         tags=["a"],
@@ -341,10 +337,10 @@ def test_mutation_normalization_comment_modes():
         root_uuid=None,
         favor="uuid",
     )
-    assert err and "comment_mode requires comment" in err
+    assert err is None and "comment_mode requires comment" in spec.operations[0].field_outcomes[0]["error"]
 
     # unknown comment_mode
-    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=["foo"],
         tags=["a"],
@@ -355,10 +351,10 @@ def test_mutation_normalization_comment_modes():
         root_uuid=None,
         favor="uuid",
     )
-    assert err and "upsert" in err
+    assert err is None and "upsert" in spec.operations[0].field_outcomes[0]["error"]
 
     # remove mode refuses comment_mode (top-level and per-op)
-    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="remove_beacon_tags",
         symbols=["foo"],
         tags=["a"],
@@ -369,8 +365,8 @@ def test_mutation_normalization_comment_modes():
         root_uuid=None,
         favor="uuid",
     )
-    assert err and "comment_mode" in err and "remove_beacon_tags" in err
-    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+    assert err is None and "comment_mode" in spec.operations[0].item_error
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="remove_beacon_tags",
         symbols=None,
         tags=None,
@@ -380,10 +376,10 @@ def test_mutation_normalization_comment_modes():
         root_uuid=None,
         favor="uuid",
     )
-    assert err and "comment_mode" in err
+    assert err is None and "comment_mode" in spec.operations[0].item_error
 
     # per-op comment_mode without a per-op comment is a loud error
-    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=None,
         tags=None,
@@ -393,7 +389,7 @@ def test_mutation_normalization_comment_modes():
         root_uuid=None,
         favor="uuid",
     )
-    assert err and "comment_mode requires comment" in err
+    assert err is None and "comment_mode requires comment" in spec.operations[0].field_outcomes[0]["error"]
 
     # top-level comment_mode with granular operations follows comment's
     # mixing rule: rejected
@@ -1093,7 +1089,7 @@ def test_partial_batch_nonunique_or_out_of_scope_item_is_not_written(tmp_path, m
     assert res["partial_success"] is True and leases.releases == [None]
 
 
-def test_partial_batch_unexpected_preflight_exception_still_aborts(tmp_path, monkeypatch):
+def test_partial_batch_unexpected_preflight_exception_is_local(tmp_path, monkeypatch):
     path = tmp_path / "m.py"
     client, identities = _partial_batch_fixture(path, monkeypatch)
     before = path.read_bytes()
@@ -1102,24 +1098,24 @@ def test_partial_batch_unexpected_preflight_exception_still_aborts(tmp_path, mon
 
     async def failing_preflight(node_id, operation, mode):
         if node_id == identities["ghost"]:
-            raise RuntimeError("infrastructure failure, not a returned domain rejection")
+            raise RuntimeError("one item computation after shared infrastructure")
         return await preflight(node_id, operation, mode)
 
     monkeypatch.setattr(client, "preflight_beacon_write_from_node", failing_preflight)
     res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost", "bar"], tags=["new"]))
-    assert [row["status"] for row in res["results"]] == ["not_run_due_to_batch_preflight_failure", "error", "not_run_due_to_batch_preflight_failure"]
+    assert [row["status"] for row in res["results"]] == ["committed", "error", "committed"]
     assert res["results"][1]["error_kind"] == "preflight_error"
-    assert res["partial_success"] is False and res["files_changed"] == []
-    assert leases.acquisitions == leases.releases == []
-    assert client.plan_calls == client.commit_calls == []
-    assert path.read_bytes() == before
+    assert res["partial_success"] is True and res["files_changed"] == [str(path)]
+    assert len(leases.acquisitions) == 1 and leases.releases == [None]
+    assert client.plan_calls == client.commit_calls == [identities["foo"], identities["bar"]]
+    assert path.read_bytes() == before.replace(b"slice_labels=old,keep,", b"slice_labels=old,keep,new,")
 
 
 @pytest.mark.parametrize("refuse", [False, True])
-def test_partial_batch_lease_admission_remains_one_atomic_multi_file_call(tmp_path, monkeypatch, refuse):
+def test_partial_batch_lease_admission_is_per_file(tmp_path, monkeypatch, refuse):
     path = tmp_path / "m.py"
     client, identities = _partial_batch_fixture(path, monkeypatch)
-    # Move bar to a second file so admission really is one multi-file call.
+    # Move bar to a second file: default admission is two independent calls.
     second = tmp_path / "second.py"
     second.write_text("def bar():\n    return 2\n", encoding="utf-8")
     second_id = "55555555-5555-5555-5555-555555555555"
@@ -1131,7 +1127,7 @@ def test_partial_batch_lease_admission_remains_one_atomic_multi_file_call(tmp_pa
     if refuse:
         leases.refusal = RuntimeError("one target is busy; atomic batch admission refuses")
     res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost", "bar"], tags=["new"]))
-    assert len(leases.acquisitions) == 1 and len(leases.acquisitions[0]) == 2
+    assert len(leases.acquisitions) == 2 and all(len(group) == 1 for group in leases.acquisitions)
     assert not leases.held
     if refuse:
         assert leases.releases == []
@@ -1140,7 +1136,7 @@ def test_partial_batch_lease_admission_remains_one_atomic_multi_file_call(tmp_pa
         assert client.plan_calls == client.commit_calls == []
         assert (path.read_bytes(), second.read_bytes()) == before
     else:
-        assert leases.releases == [None]
+        assert leases.releases == [None, None]
         assert res["partial_success"] is True and res["summary"]["committed"] == 2
         assert set(res["files_changed"]) == {str(path), str(second)}
         assert client.commit_calls == [identities["foo"], identities["bar"]]
@@ -1321,12 +1317,18 @@ def test_partial_batch_global_gates_still_block_innocent_items(tmp_path, monkeyp
     else:
         client.cache_by_id[identities["ghost"]]["note"] = "AST_QUALNAME: foo\n"
     res = _run(client, _spec_for("ensure_beacons", symbols=symbols, tags=["new"], roots=roots))
-    assert res["success"] is False and res["partial_success"] is False
-    assert res["files_changed"] == [] and res["summary"]["committed"] == 0
-    assert leases.acquisitions == leases.releases == []
-    assert client.plan_calls == client.commit_calls == []
-    assert res["results"][-1]["status"] == "not_run_due_to_batch_preflight_failure"
-    assert path.read_bytes() == before
+    assert res["success"] is False
+    if failure in {"duplicate", "disk_collision"}:
+        assert res["partial_success"] is True and res["summary"]["committed"] == 1
+        assert res["results"][-1]["status"] == "committed"
+        assert client.plan_calls == client.commit_calls == [identities["bar"]]
+        assert path.read_bytes() != before
+    else:
+        assert res["partial_success"] is False and res["files_changed"] == []
+        assert leases.acquisitions == leases.releases == []
+        assert client.plan_calls == client.commit_calls == []
+        assert res["results"][-1]["status"] == "not_run_due_to_batch_preflight_failure"
+        assert path.read_bytes() == before
 
 
 def test_pipeline_ensure_create_commits_real_disk_write(tmp_path, monkeypatch):

@@ -559,8 +559,17 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
     }
     assert _callers_of("acquire_q3_leases_async") == {
         "_acquire_single_beacon_q3_lease",
-        "_lightning_rod_mutate_beacons",
     }
+    # B and F inject this exact existing API into the one shared admission.
+    tree = ast.parse((REPO / "src/workflowy_mcp/server.py").read_text(encoding="utf-8"))
+    for name in ("_lightning_rod_mutate_beacons", "_beacon_fix_impl"):
+        function = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+        assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "BeaconAdmission"
+                   and any(k.arg == "acquire" and isinstance(k.value, ast.Name)
+                           and k.value.id == "acquire_q3_leases_async" for k in n.keywords) for n in ast.walk(function))
+    batch = ast.parse((REPO / "src/workflowy_mcp/beacon_batch.py").read_text(encoding="utf-8"))
+    assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "admit"
+               and isinstance(n.func.value, ast.Name) and n.func.value.id == "admission" for n in ast.walk(batch))
 
 
 def test_no_direct_carto_worker_spawn_outside_governance_authority():

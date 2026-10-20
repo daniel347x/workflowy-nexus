@@ -396,7 +396,7 @@ def _is_carto_virtual_group_note(note: Any) -> bool:
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Thin preflight/JIT cache and snapshot adapter delegates physical selection and field-local planning to nmc and scoped semantic comments to the shared resolver; projects physical witnesses and field diagnostics and never fingerprints a later read.,
+#   comment=Thin cache/snapshot adapter delegates selection planning and comments unchanged and hands that same snapshot to the beacon evidence projector for findings field diagnostics and physical witnesses; never fingerprints a later read.,
 # ]
 def _compute_beacon_write_plan(
     nodes_by_id: dict,
@@ -411,7 +411,8 @@ def _compute_beacon_write_plan(
     Performs ZERO disk writes. The cache and one binary source observation
     supply the plan; parsing and executable fingerprint share those bytes.
     Target and label decisions belong exclusively to the pure nmc planner;
-    this seam retains shared semantic comment resolution and result projection.
+    this seam retains shared semantic comment resolution and hands the existing
+    snapshot to the common findings projector, without another read or policy.
     """
 
     def _fail(error: str, error_kind: str, **fields: Any) -> "BeaconWritePlan":
@@ -561,12 +562,15 @@ def _compute_beacon_write_plan(
         "kind": selection_target["operation"], "tags": requested_canon,
         "resolved_comment": resolution.resolved, "comment_resolution": resolution.to_dict(),
         "comment_intent": intent, "name": cached_name})
+    from ..beacon_batch import project_snapshot_evidence
+    evidence = project_snapshot_evidence(snapshot, language, selection, mutation,
+                                         requested_tags=requested_canon)
     if not mutation["success"]:
         return _fail(mutation["error"], mutation["error_kind"], cached_name=cached_name,
                      file_node_id=file_node_id, source_path=source_path, language=language,
                      occurrence=occurrence, candidates=tuple(mutation["candidates"]),
                      diagnostics=tuple(mutation["diagnostics"]), selection_target=selection_target,
-                     physical_witness=selection.get("physical_witness"))
+                      physical_witness=selection.get("physical_witness"), evidence=evidence)
     intended = mutation["intended_slice_labels"]
     planned_operation = mutation["planned_operation"]
     noop_reason = mutation["noop_reason"]
@@ -598,6 +602,7 @@ def _compute_beacon_write_plan(
             physical_witness=mutation["physical_witness"],
             candidates=tuple(mutation["candidates"]),
             diagnostics=tuple(mutation["diagnostics"]),
+            evidence=evidence,
         )
 
     # CREATE-PATH ID CHOICE: Markdown create REUSES the note-carried id when
@@ -648,6 +653,7 @@ def _compute_beacon_write_plan(
         physical_witness=mutation["physical_witness"],
         candidates=tuple(mutation["candidates"]),
         diagnostics=tuple(mutation["diagnostics"]),
+        evidence=evidence,
     )
 
 
@@ -16808,19 +16814,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ preflight_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=Read-only preflight projection of the shared physical plan; carries item-local candidate and diagnostic evidence alongside the established actionable/noop/failure acknowledgement.,
+    #   comment=Read-only classification retaining the plan's same-snapshot findings physical candidates noop reasons and field evidence on every outcome.,
     # ]
     async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
-        """Phase-C PREFLIGHT: side-effect-free per-item plan classification.
+        """Classify one read-only plan without dropping any snapshot evidence.
 
-        Takes the WHOLE ``BeaconMutationOperation`` (requested label delta +
-        comment intent) because the planned operation cannot be determined
-        without it. Returns ONE of THREE outcome classes: ``actionable``
-        (create|update|delete), ``noop``, or ``failure``. The shared batch
-        orchestrator skips ordinary failure/noop rows; batch-global safety
-        gates remain its responsibility. Raised infrastructure errors are
-        distinct from returned domain failures. Physical candidate/diagnostic
-        evidence is projected unchanged from the planner. ZERO disk writes.
+        The batch owns local admission and explicit atomic veto; this adapter
+        only returns actionable/noop/failure and the common evidence projection.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
         # Off the event loop (NBBW): the dict build + whole-file parse run in a
@@ -16833,49 +16833,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             mode,
             include_fingerprint=False,
         )
-        if not plan.success:
-            return {
-                "outcome": "failure",
-                "planned_operation": None,
-                "node_id": str(node_id),
-                "target_key": plan.target_key,
-                "error": plan.error,
-                "error_kind": plan.error_kind,
-                "candidates": list(plan.candidates),
-                "diagnostics": list(plan.diagnostics),
-            }
-        if plan.planned_operation == "noop":
-            return {
-                "outcome": "noop",
-                "planned_operation": "noop",
-                "node_id": str(node_id),
-                "target_key": plan.target_key,
-                "noop_reason": getattr(plan, "noop_reason", None),
-                # 2R4E1P: a preflight noop may still carry a kept fill-mode
-                # comment conflict (labels already satisfied) -- surface it
-                # so the batch row's warning is never silent.
-                "comment_outcome": getattr(plan, "comment_outcome", None),
-                "comment_warning": getattr(plan, "comment_warning", None),
-                "candidates": list(plan.candidates),
-                "diagnostics": list(plan.diagnostics),
-            }
-        return {
-            "outcome": "actionable",
-            "planned_operation": plan.planned_operation,
-            "node_id": str(node_id),
-            "target_key": plan.target_key,
-            "candidates": list(plan.candidates),
-            "diagnostics": list(plan.diagnostics),
-        }
+        from ..beacon_batch import project_plan_result
+        return project_plan_result(plan, {
+            "outcome": "failure" if not plan.success else "noop" if plan.planned_operation == "noop" else "actionable",
+            "planned_operation": plan.planned_operation, "node_id": str(node_id),
+            "target_key": plan.target_key, "error": plan.error, "error_kind": plan.error_kind,
+        })
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.plan_beacon_write_from_node-plbw,
     #   role=⚡ plan_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
+    #   comment=JIT current-byte plan retaining common snapshot findings and field evidence for every success failure and noop without another observation.,
     # ]
     async def plan_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> "BeaconWritePlan":
-        """Phase-D step 1 JUST-IN-TIME EXECUTABLE PLAN (SPEC v5 §5).
+        """JIT executable plan with current-byte fingerprint and full evidence.
 
         Regenerated against the CURRENT file state (which includes every
         prior successful same-batch write) and passed INTO the commit seam as
@@ -16884,7 +16857,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
         # Off the event loop (NBBW): pure read + parse in a worker thread.
-        return await asyncio.to_thread(
+        plan = await asyncio.to_thread(
             _compute_beacon_write_plan_over_nodes,
             raw.get("nodes") or [],
             node_id,
@@ -16892,15 +16865,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             mode,
             include_fingerprint=True,
         )
+        from dataclasses import replace
+        from ..beacon_batch import project_plan_result
+        return replace(plan, evidence=project_plan_result(plan))
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.commit_beacon_write_plan-cbwp,
     #   role=⚡ commit_beacon_write_plan(self, *, plan, note),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
+    #   comment=Awaits the existing commit worker to completion then retains plan findings candidates and fields on its actual result without changing commit semantics or fail-closed legacy noop mapping.,
     # ]
     async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str) -> dict:
-        """The Lightning Rod mutation path's ONLY disk-write entry point (§6).
+        """Await the existing writer and project its actual outcome with evidence.
 
         Re-runs the factored ``_resolve_beacon_target_from_cache``; a
         divergence from ``plan.source_path`` / ``plan.file_node_id`` is a
@@ -16917,9 +16894,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # (parse, atomic write, fsync) run in a worker thread that is NEVER
         # abandoned on cancellation, so the caller's Q3 lease is released only
         # after this write has finished.
-        return await _await_thread_to_completion(
+        result = await _await_thread_to_completion(
             _commit_beacon_write_plan_over_nodes, raw.get("nodes") or [], plan, note
         )
+        from ..beacon_batch import project_plan_result
+        return project_plan_result(plan, result)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
