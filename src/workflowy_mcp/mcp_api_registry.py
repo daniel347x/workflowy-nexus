@@ -913,7 +913,6 @@ _TOLERATED_KEY_SLIPS: Mapping[str, tuple[str, ...]] = _deep_freeze(
         "headings": ("headings_only",),
         "markdown": ("as_markdown",),
         "path": ("file_path",),
-        "diff": ("return_diff",),
         "recurse": ("recursive",),
         "operation": ("operations",),
         "max": ("max_matches", "max_name_chars", "max_chars"),

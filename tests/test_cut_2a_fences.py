@@ -246,6 +246,15 @@ PROTECTED = {
     CP: ("request_checkpoint_if_due", "_scheduled_checkpoint"),
 }
 SERVER_REMOVED_OR_MODIFIED = MARKERS | {"_carto_select_live_basis", "_carto_admission_coherence_kwargs", "_clear_carto_job_history_data", "_gc_carto_jobs"}
+# 2026-10-20: the separately authorized note-report/text-file feature evolves
+# these content/parameter definitions, not CUT-2A's preserved CARTO planes.
+# The remaining server pin is recomputed from the SAME b1c6f35b baseline with
+# only these named definitions excluded, never blessed from the changed tree.
+NOTE_WRITE_EVOLUTION = {
+    "_resolve_note_diff_mode", "_note_diff_small_changes", "_note_diff_change_spans",
+    "_collapse_note_diff_line", "_note_diff_seam_lines", "_render_note_unified_diff",
+    "_node_edit_impl", "_node_edit_core", "build_node_registry",
+}
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
 
 
@@ -258,7 +267,7 @@ def _preservation_parts(sources):
         for name in names:
             parts[path + ":" + name] = definitions[name][1]
     server = _definitions(sources[SERVER])
-    parts["server:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(server.items()) if "." not in name and name not in SERVER_REMOVED_OR_MODIFIED)
+    parts["server:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(server.items()) if "." not in name and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION)
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(name + "\n" + text for name, (node, text) in sorted(client.items()) if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1 and name.split(".")[-1] not in CLIENT_MODIFIED)
     for name in CLIENT_MODIFIED - {"_gc_nodes_export_snapshots_diagnostic"}:
@@ -349,7 +358,7 @@ BASE_PINS = {
     "governance:other definitions": "d3dcaa9bdbf5e7e5795d51988b8afc9d60717dcd77ce32121fb095683774f4fb",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     "retained job-basis GC edge": "191b404726a086c6d545cbb438e40f9b9a4746727579b88ff9f0c34cb3599818",
-    "server:other definitions": "7b1a51a285ffe66f8cc8b695fdcb4f2f358e64bb4bad605dbe7c9ae523b666b9",
+    "server:other definitions": "8020c4fe1dbbb3a572a42f37bf0889cf578adc947074e718e767e416022bde58",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "b4d1d1aaa654e19f1abbe3da8d38a2fc0268544315fcdd0ff134b518f875d144",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

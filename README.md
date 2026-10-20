@@ -232,11 +232,11 @@ when the replacement contains the search string. Later entries still see the
 results of earlier entries. Empty searches remain errors; omitted/null
 replacement still means deletion.
 
-The ordinary JSON-metadata-plus-diff report is retained. Entries using
+The JSON-metadata-plus-selected-diff report is retained. Entries using
 replace-all add `replace_all: true` and `replacement_count` (zero on a miss).
 `index` remains the first match's index in that entry's input text;
 `edits_applied` and `edits_noop` still count entries, not occurrences. Default
-first-match reports are unchanged. A miss remains a note no-op, and an
+first-match ledgers are unchanged. A miss remains a note no-op, and an
 explicit accompanying name/layout change still behaves as before.
 
 This remains **one live read and at most one update through the existing
@@ -267,9 +267,9 @@ is no replacement-character fallback or partial file import.
 
 A non-null `note_file` cannot combine with non-null `note`, `note_search`,
 `note_replace` or `note_edits`, or enabled `replace_all`. Omitted/null
-`note_file` leaves the existing inline edit behavior unchanged. By default,
-the ordinary metadata-only acknowledgement is returned, without echoing the
-imported document; opt into a diff with `return_diff: true` (below).
+`note_file` leaves the existing inline edit behavior unchanged. The same
+four diff modes below apply to inline and file input; the default shows only
+the seams, not the imported document's bulk.
 
 Read the existing note before replacing it. This has exactly the same
 whole-note overwrite semantics as `note=`: it does not merge concurrent edits
@@ -280,30 +280,68 @@ The file is loaded at the family edge after normal admission, then the
 existing `_node_edit_impl` / `_node_edit_core` path owns the update. No new
 mutation transport, claim path, cache write, AP-ID allocation or UI change.
 
-## Optional diff for whole-note replacement
+## Append or prepend note text from a file
 
-Add top-level **`return_diff: true`** to `node.edit` with either `note` or
-`note_file`. This **applies the replacement**, then reports it; it is not a dry run.
+`node.append_note` and `node.prepend_note` accept the same file source as
+`node.edit(note_file=...)`, under the parameter name **`text_file`**:
 
 ```json
-{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note":"# Updated\n\nNew body.","return_diff":true}}
-{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_file":"C:/notes/replacement.md","return_diff":true}}
+{"verb":"append_note","params":{"node_handle":"[ap:K7M2QF]","text_file":"C:/notes/part4.md"}}
 ```
 
-The existing raw report format is reused: a pretty-printed JSON metadata
-object (`success`, `no_op`, `note_changed`, `node_id`), followed by a blank
-line and the literal unified diff (`note (before)` / `note (after)`). The diff
-is not JSON-escaped or placed in a `diff` field; whole-note replacements do
-not fabricate search/replace ledger entries. An unchanged note returns just
-the report metadata. **Identical replacements still invoke the update**:
-`no_op: false`, `note_changed: false`. Empty diff does not mean zero writes.
-Both `note: ""` and an empty file remain valid note-clearing operations.
+Pass **exactly one** of inline `text` / non-null `text_file`: combining them,
+or passing neither, is refused before any file is opened and before the note
+is read. `text_file` is a non-blank **absolute path on the MCP server host**,
+read with the same strict UTF-8 / CRLF-to-LF reader as `note_file`; missing,
+relative, directory and invalid-UTF-8 inputs fail with no note read or write,
+and an empty file is the same loud empty-text error as empty inline text.
+The acknowledgement carries the top-level `path_record`
+(requested/resolved/translated/host); concatenation, separator and returned
+sizes behave exactly as with inline text.
 
-Omitted or false preserves the existing whole-note acknowledgement and read
-behavior. The flag must be Boolean (null, numbers and strings are rejected).
-True is inapplicable to name/layout-only requests. Existing search/replace
-modes always return their original diff reports, regardless of either flag
-value; `replace_all` and per-entry overrides are unchanged.
+## Four diff modes for every note edit
+
+`node.edit` uses the same top-level **`diff`** mode for single search/replace,
+`note_edits`, whole-note `note`, and `note_file`. This **applies the edit**,
+then reports it; it is not a dry run.
+
+```json
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_search":"old","note_replace":"new"}}
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_file":"C:/notes/replacement.md","diff":"seams_full"}}
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note":"# Updated\n\nNew body.","diff":"none"}}
+```
+
+- **`seams` (default):** for each changed old/new block, show the line before,
+  its first two and last two lines, and the line after. Elide the middle with
+  a line count. Long seam lines collapse to roughly 128 characters around
+  each change, with ellipses at cuts; distant changes retain separate windows.
+  Context faces the changed block: the preceding line's end and following
+  line's start. Hunk headers carry full `+added / -removed` counts.
+- **`seams_full`:** the same seams and counted middle elisions, but seam
+  lines are shown whole.
+- **`full`:** the historical unified diff, including the one-line
+  `note was empty; N lines written` summary for an empty old note.
+- **`none`:** only the JSON metadata header, for every note-write kind.
+
+`return_diff: true` / `false` remains an alias for `full` / `none`, including
+search/replace. Omit both parameters for `seams`; matching enum/alias pairs
+are accepted, conflicting pairs fail. `diff` is a string enum, not the old
+tolerated Boolean spelling of `return_diff`. A nonempty diff mode requires
+a note operation; name/layout-only edits retain their small acknowledgement.
+
+Every note edit returns one raw text report: pretty-printed JSON metadata
+(`success`, `no_op`, `note_changed`, `node_id`, `note_chars`), followed by a
+blank line and the selected diff when present. The diff is not JSON-escaped
+or placed in a `diff` field. Search/replace keeps `edits_applied`,
+`edits_noop`, and compact `edit_results` (`ordinal`, `matched`, `index`, plus
+existing matching diagnostics); whole-note writes fabricate no search ledger.
+File-backed reports also keep `path_record` in that header. `none` still
+uses the one live snapshot for truthful `note_changed`; it skips diff rendering.
+
+An unchanged note returns just metadata. **Identical matched/replacement
+edits still invoke the update**: `no_op: false`, `note_changed: false`.
+Empty diff does not mean zero writes. Both `note: ""` and an empty file remain
+valid note-clearing operations; a search miss alone remains a zero-write no-op.
 
 The before text comes from the edit core's **one memoized live-node snapshot**,
 not the cache, decoded through the canonical note decoder. A combined name
@@ -315,10 +353,11 @@ downstream verification, coherence admission, cache publication, identity and
 failure/recovery paths remain unchanged. This is not a concurrent-edit merge
 or CAS: read live and avoid simultaneous edits to the same note.
 
-**Existing size-limit gap:** raw note-edit diff reports have no output-size
-cap, handshake or file-output fallback in this path. A wholesale rewrite can
-return much of both documents. Nothing is silently truncated; leave the flag
-false for very large replacements when a diff is not needed.
+**Size guard:** all nonempty diff modes retain the shared 400-line head/tail
+guard. One additional elision row names the omitted diff-line region, hidden
+hunks, and true whole-diff addition/removal totals (including lines already
+hidden by seam projection). `seams_full` and `full` intentionally retain
+whole lines; use `seams` for bounded paragraph windows or `none` for no diff.
 
 ## Node-as-a-file: line windows and note grep
 

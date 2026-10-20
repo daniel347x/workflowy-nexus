@@ -432,18 +432,18 @@ def test_plain_note_only_edit_fetches_once_for_the_default_diff(monkeypatch):
     assert isinstance(result, str) and result.startswith("{")
 
 
-def test_plain_note_only_edit_with_return_diff_false_fetches_nothing(monkeypatch):
-    # The explicit opt-out keeps the old no-fetch shape, and the
-    # acknowledgement is the [ap:PHO4BG] detail dict.
+def test_plain_note_only_edit_with_return_diff_false_returns_only_header(monkeypatch):
+    # False now aliases none on every note write: one truthful live snapshot,
+    # no rendered diff, and no echoed note body.
     client = MagicMock()
-    client.get_node = AsyncMock()
+    client.get_node = AsyncMock(return_value=_fake_node(note="old"))
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
     result = asyncio.run(server._node_edit_impl("11111111-1111-4111-8111-111111111111", note="brand new note", return_diff=False))
-    client.get_node.assert_not_called()
+    client.get_node.assert_awaited_once()
     client.update_node.assert_awaited_once()
-    assert isinstance(result, dict)
+    assert isinstance(result, str) and "brand new note" not in result
 
 
 def test_layout_only_edit_does_not_fetch_for_name_protection(monkeypatch):

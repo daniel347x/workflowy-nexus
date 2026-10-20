@@ -14009,48 +14009,233 @@ def _apply_note_search_replace(
     return "".join(parts), first_idx, info
 
 
+_NOTE_DIFF_MODES = ("seams", "seams_full", "full", "none")
+
+
+def _resolve_note_diff_mode(diff: str | None, return_diff: bool | None) -> str:
+    """Resolve the public enum and its Boolean alias without silent conflicts."""
+    if diff is not None and (not isinstance(diff, str) or diff not in _NOTE_DIFF_MODES):
+        raise ValueError("diff must be 'seams', 'seams_full', 'full', or 'none'")
+    if return_diff is not None and not isinstance(return_diff, bool):
+        raise ValueError("return_diff must be a boolean")
+    alias = None if return_diff is None else ("full" if return_diff else "none")
+    if diff is not None and alias is not None and diff != alias:
+        raise ValueError("diff conflicts with return_diff; pass only diff (or the matching alias).")
+    return diff or alias or "seams"
+
+
+def _note_diff_small_changes(before: str, after: str) -> list | None:
+    """Myers' edit frontier for sparse character changes, without quadratic runs.
+
+    The small-edit path is O(length * edit distance), including repeated text
+    that makes character SequenceMatcher quadratic. After 128 edit steps the
+    caller uses lexical alignment for wholesale replacement material instead;
+    this is a display algorithm switch, never a refused/truncated input.
+    """
+    if not before or not after:
+        return [(0, len(before), 0, len(after))] if before or after else []
+    frontier = {1: 0}
+    trace = []
+    for distance in range(129):
+        trace.append(frontier.copy())
+        for diagonal in range(-distance, distance + 1, 2):
+            down = diagonal == -distance or (
+                diagonal != distance and frontier[diagonal - 1] < frontier[diagonal + 1]
+            )
+            x = frontier[diagonal + 1] if down else frontier[diagonal - 1] + 1
+            y = x - diagonal
+            while x < len(before) and y < len(after) and before[x] == after[y]:
+                x += 1
+                y += 1
+            frontier[diagonal] = x
+            if x < len(before) or y < len(after):
+                continue
+            changes = []
+            for step in range(distance, 0, -1):
+                previous = trace[step]
+                diagonal = x - y
+                down = diagonal == -step or (
+                    diagonal != step and previous[diagonal - 1] < previous[diagonal + 1]
+                )
+                previous_diagonal = diagonal + 1 if down else diagonal - 1
+                px = previous[previous_diagonal]
+                py = px - previous_diagonal
+                changes.append((px, px if down else px + 1, py, py + 1 if down else py))
+                x, y = px, py
+            changes.reverse()
+            merged = []
+            for i1, i2, j1, j2 in changes:
+                if merged and i1 == merged[-1][1] and j1 == merged[-1][3]:
+                    merged[-1] = (merged[-1][0], i2, merged[-1][2], j2)
+                else:
+                    merged.append((i1, i2, j1, j2))
+            return merged
+    return None
+
+
+def _note_diff_change_spans(before: str, after: str) -> tuple[list, list]:
+    """Character seam windows, with lexical alignment for wholesale new prose."""
+    prefix = 0
+    while prefix < min(len(before), len(after)) and before[prefix] == after[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min(len(before), len(after)) - prefix
+        and before[len(before) - suffix - 1] == after[len(after) - suffix - 1]
+    ):
+        suffix += 1
+    old_end, new_end = len(before) - suffix, len(after) - suffix
+    old_middle, new_middle = before[prefix:old_end], after[prefix:new_end]
+    changes = _note_diff_small_changes(old_middle, new_middle)
+    if changes is None:
+        # Match words/punctuation, not every repeated character of a paragraph.
+        # Entire unmatched long tokens remain one changed span: only their
+        # boundaries are useful seam evidence, not their newly generated bulk.
+        old_tokens = list(re.finditer(r"\w+|\W", old_middle))
+        new_tokens = list(re.finditer(r"\w+|\W", new_middle))
+        old_offsets = [match.start() for match in old_tokens] + [len(old_middle)]
+        new_offsets = [match.start() for match in new_tokens] + [len(new_middle)]
+        changes = [
+            (old_offsets[i1], old_offsets[i2], new_offsets[j1], new_offsets[j2])
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                None, [match.group() for match in old_tokens], [match.group() for match in new_tokens],
+            ).get_opcodes() if tag != "equal"
+        ]
+    old_spans = [(prefix + i1, prefix + i2) for i1, i2, _, _ in changes]
+    new_spans = [(prefix + j1, prefix + j2) for _, _, j1, j2 in changes]
+    # A newline-only change still has a seam at the end of the visible line.
+    return old_spans or [(len(before), len(before))], new_spans or [(len(after), len(after))]
+
+
+def _collapse_note_diff_line(text: str, spans: list, width: int = 128) -> str:
+    """Merge change-centred windows, retaining edges and marking every cut.
+
+    A change longer than the budget shows its two boundaries, not its bulk.
+    Multiple distant changes keep multiple windows; overlapping windows merge.
+    """
+    if len(text) <= width:
+        return text
+    windows = []
+    for start, end in spans:
+        if end - start >= width:
+            # Keep unchanged text OUTSIDE a long replacement too: those
+            # transition characters are precisely what a seam must verify.
+            budget = width // 2
+            ranges = []
+            for boundary in (start, end):
+                left = max(0, min(boundary - budget // 2, len(text) - budget))
+                ranges.append((left, left + budget))
+        else:
+            margin = (width - (end - start)) // 2
+            left = max(0, min(start - margin, len(text) - width))
+            ranges = [(left, min(len(text), left + width))]
+        windows.extend(ranges)
+    merged: list[list[int]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return (
+        ("…" if merged[0][0] else "")
+        + "…".join(text[start:end] for start, end in merged)
+        + ("…" if merged[-1][1] < len(text) else "")
+    )
+
+
+def _note_diff_seam_lines(before: str, after: str, *, collapse: bool) -> tuple[list[str], int, int]:
+    """Project line opcodes to one context line and two lines at each block edge."""
+    old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    groups = list(difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(1))
+    if not groups:
+        return [], 0, 0
+    rows = ["--- note (before)", "+++ note (after)"]
+    added = removed = 0
+
+    def _range(start, stop):
+        length = stop - start
+        return str(start + 1) if length == 1 else f"{start if length == 0 else start + 1},{length}"
+
+    def _line(prefix, raw, spans):
+        text = raw[:-1] if raw.endswith("\n") else raw
+        rows.append(prefix + (_collapse_note_diff_line(text, spans) if collapse else text))
+        if prefix != " " and not raw.endswith(("\n", "\r")):
+            rows.append("\\ No newline at end of note")
+
+    for group in groups:
+        plus = sum(j2 - j1 for tag, _, _, j1, j2 in group if tag != "equal")
+        minus = sum(i2 - i1 for tag, i1, i2, _, _ in group if tag != "equal")
+        added += plus
+        removed += minus
+        rows.append(
+            f"@@ -{_range(group[0][1], group[-1][2])} "
+            f"+{_range(group[0][3], group[-1][4])} @@ (+{plus} / -{minus})"
+        )
+        for ordinal, (tag, i1, i2, j1, j2) in enumerate(group):
+            if tag == "equal":
+                for i in range(i1, i2):
+                    text = old[i].removesuffix("\n")
+                    spans = []
+                    if ordinal > 0 and i == i1:  # immediately after a change
+                        spans.append((0, 0))
+                    if ordinal < len(group) - 1 and i == i2 - 1:  # immediately before
+                        spans.append((len(text), len(text)))
+                    _line(" ", old[i], spans or [(0, 0)])
+                continue
+            old_block, new_block = old[i1:i2], new[j1:j2]
+            for prefix, block, other in (("-", old_block, new_block), ("+", new_block, old_block)):
+                for i, raw in enumerate(block):
+                    if len(block) > 4 and i == 2:
+                        rows.append(f"... {len(block) - 4} {prefix} lines elided")
+                    if i >= 2 and i < len(block) - 2:
+                        continue
+                    # Pair head with head and tail with tail when block lengths differ.
+                    peer = i if i < 2 else len(other) - (len(block) - i)
+                    counterpart = other[peer] if 0 <= peer < len(other) else ""
+                    spans, _ = _note_diff_change_spans(raw.removesuffix("\n"), counterpart.removesuffix("\n")) if collapse else ([], [])
+                    _line(prefix, raw, spans)
+    return rows, added, removed
+
+
 # @beacon[
 #   id=server@_render_note_unified_diff,
-#   role=_render_note_unified_diff(before, after, context_lines) | _render_note_unified_diff(before, after, context_lines=3),
+#   role=_render_note_unified_diff(before, after, mode, context_lines),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=THE one note-diff renderer behind every note-edit report (search/replace and whole-note — the public default since [ap:4JSBO5]). Stdlib difflib only; line-oriented. Size-guarded by the ONE shared head+tail clamp (snippet_view.clamp_span_to_head_tail — the same arithmetic the read guard uses) at DEFAULT_NOTE_MAX_LINES: past the threshold the middle is elided behind ONE row naming the omitted diff-line region, the hidden hunk count and the whole-diff totals (+added / -removed); an EMPTY before-note renders the one line 'note was empty; N lines written' instead of a wall of + lines. Pure; no I/O; no second clamp and no second diff renderer exist.,
+#   comment=ONE pure note-diff renderer for single/multi search-replace and whole-note/file reports. Public seams defaults show one context line and first/last two lines of each removed/added block with counted middle elisions and change-centred 128-character windows; seams_full keeps whole seam lines; full retains the existing unified diff and empty-before summary; none builds no diff. Every nonempty mode retains the shared 400-line head/tail clamp and true whole-diff +/- totals. No I/O or extra readback.,
 # ]
-def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
-    """Render a unified diff of two semantic (GUI-visible) note bodies.
+def _render_note_unified_diff(
+    before: str, after: str, *, mode: str = "full", context_lines: int = 3,
+) -> str:
+    """Render the selected view of ONE aggregate live-before -> submitted-after diff.
 
-    THE single diff primitive for search/replace and whole-note reports.
-    Stdlib difflib only -- zero new dependency. Line-oriented (natural for
-    Markdown). ONE aggregate before->after diff for the whole batch.
-    splitlines(keepends=True) keeps real line endings, and any chunk lacking
-    a trailing newline (a final line without one) gets one appended before
-    joining -- so a changed final line can never concatenate its
-    -before/+after chunks.
-
-    Size guard ([ap:4JSBO5]): a default-on diff must not flood the agent.
-    Past ``DEFAULT_NOTE_MAX_LINES`` diff lines (the read guard's shared
-    constant) the middle is elided behind ONE row -- head + tail through the
-    ONE shared ``clamp_span_to_head_tail`` arithmetic -- naming the omitted
-    diff-line region, how many of the diff's ``@@`` hunks it hid, and the
-    whole-diff totals (``+added / -removed``). An EMPTY ``before`` note
-    renders ``note was empty; N lines written`` instead of a diff that would
-    be nothing but ``+`` lines. Search/replace reports cannot reach the
-    empty-before branch (a non-empty search never matches an empty note),
-    so the line is exclusive to whole-note replacements in practice.
+    Seams show one unchanged line either side, and the first/last two lines of
+    each old/new block (counting elided middle lines). Only seams collapses long
+    lines around character changes. Full preserves the historical format,
+    including the empty-before summary. All views use the ONE shared head/tail
+    clamp at DEFAULT_NOTE_MAX_LINES, with actual additions/removals even when
+    seam projection already hid changed lines. None returns no diff at all.
     """
-    if before == "":
-        return f"note was empty; {len(after.splitlines())} lines written"
-    diff = "".join(
-        chunk if chunk.endswith("\n") else chunk + "\n"
-        for chunk in difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile="note (before)",
-            tofile="note (after)",
-            n=context_lines,
+    if mode not in _NOTE_DIFF_MODES:
+        raise ValueError("unknown note diff mode")
+    if mode == "none" or before == after:
+        return ""
+    if mode == "full":
+        if before == "":
+            return f"note was empty; {len(after.splitlines())} lines written"
+        diff = "".join(
+            chunk if chunk.endswith("\n") else chunk + "\n"
+            for chunk in difflib.unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile="note (before)", tofile="note (after)", n=context_lines,
+            )
         )
-    )
-    diff_lines = diff.splitlines()
+        diff_lines = diff.splitlines()
+        added = sum(1 for line in diff_lines[2:] if line.startswith("+"))
+        removed = sum(1 for line in diff_lines[2:] if line.startswith("-"))
+    else:
+        diff_lines, added, removed = _note_diff_seam_lines(before, after, collapse=mode == "seams")
+        diff = "\n".join(diff_lines) + "\n" if diff_lines else ""
     if len(diff_lines) <= DEFAULT_NOTE_MAX_LINES:
         return diff
     head_end, tail_start, elided_start, elided_end, elided_count = (
@@ -14062,14 +14247,6 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
     ]
     hidden_hunks = sum(
         1 for number in hunk_lines if elided_start <= number <= elided_end
-    )
-    added = sum(
-        1 for line in diff_lines
-        if line.startswith("+") and not line.startswith("+++")
-    )
-    removed = sum(
-        1 for line in diff_lines
-        if line.startswith("-") and not line.startswith("---")
     )
     elision_row = (
         f"... {elided_count} diff lines not shown ({elided_start}-{elided_end}); "
@@ -14342,34 +14519,34 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
         "LF, CR all normalized to LF for matching, and the final submitted note "
         "is always pure LF, including the replacement text).\n\n"
-        "WHOLE-NOTE DIFF (default on): a whole-note replacement (note= or "
-        "note_file=) applies normally and returns the raw metadata-plus-diff "
-        "report BY DEFAULT -- every full replacement shows what changed. "
-        "return_diff=false opts back out to the metadata-only acknowledgement; "
-        "explicit return_diff=true requires a note operation (name/layout-only "
-        "requests are rejected). Empty note clears it. One live "
-        "snapshot is shared with name composition; inline text is not normalized. "
-        "Identical replacements still invoke update (no_op=false, note_changed=false). "
-        "Search/replace reports are unaffected by either flag value. The diff is "
-        "size-guarded: past 400 diff lines it shows head + tail with one elision "
-        "row (the omitted region, the hidden @@ hunks, and the totals "
-        "+added / -removed); an empty old note renders one line "
-        "'note was empty; N lines written' instead of a full-additions diff.\n\n"
-        "RESPONSE ACK (name/layout edits, or whole-note edits with "
-        "return_diff=false): the acknowledgement is a small detail object with "
+        "NOTE DIFF MODES (all note writes: single search/replace, note_edits, "
+        "note, note_file): diff='seams' is the default. Each changed old/new block "
+        "shows one line before, its first two and last two lines, and one line "
+        "after; the middle is elided with a count. Long seam lines collapse to "
+        "~128-character windows around each change, with ellipses at cuts; "
+        "several distant changes keep several windows. diff='seams_full' keeps "
+        "the same seams and middle elisions but shows their lines whole. "
+        "diff='full' keeps the historical unified diff (an empty old note gives "
+        "'note was empty; N lines written'); diff='none' returns the JSON header "
+        "only, including note_chars and the search/replace match ledger. "
+        "return_diff=true/false is an alias for full/none, including search/replace; "
+        "conflicting alias/enum values fail. Every nonempty diff mode retains "
+        "the 400-line head/tail size guard, omitted hunks and true +/- totals. "
+        "Empty note clears it; identical replacements still invoke update "
+        "(no_op=false, note_changed=false). One memoized live snapshot is shared "
+        "with name composition; no extra readback.\n\n"
+        "RESPONSE ACK (name/layout edits): the acknowledgement is a small detail object with "
         "the node's id/name/timestamps/layout metadata -- the note BODY and the "
         "children list are absent from it, so returning an entire long Markdown "
         "note after a tiny edit never happens (we do not return a whole file "
         "just because we made a small edit in it). Use workflowy_read_node "
-        "to read the note. When the call wrote a note, the ack adds "
-        "note_written=true, note_chars and note_lines -- the note's size is "
-        "stated, so no 'note': null can read like the note was cleared "
+        "to read the note. No 'note': null can read like the note was cleared "
         "(the old note=null meant 'omitted from this response', never "
         "'the stored note was cleared').\n\n"
         "SEARCH-AND-REPLACE DIFF REPORT (note_search/note_replace single edit OR "
         "note_edits multi-edit): these modes return ONE raw text document, not a "
         "JSON tool result. A small pretty-printed JSON metadata object appears at "
-        "the top and ENDS; after a blank line, the unified diff is appended as "
+        "the top and ENDS; after a blank line, the selected diff is appended as "
         "literal raw text (not JSON-escaped and not stored in a 'diff' field). "
         "The metadata includes a compact edit_results ledger ({ordinal, matched, "
         "index}); exact matches add nothing, space-equivalent matches add "
@@ -14386,7 +14563,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 #   role=⚡ edit_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Public edit surface (legacy workflowy_edit_node + consolidated node.edit). Thin wrapper over _node_edit_core with NO internal channels: every name edit runs the protected-name policy (_compose_protected_name) -- supplied trailing #tags or an added/changed leading [ap:] handle are loud ProtectedNameViolations; existing tags/AP-ID auto-preserve. [ap:4JSBO5]: the whole-note diff default is resolved HERE (return_diff tri-state: omitted + note -> true) so internal narrow channels never build diffs, and the public plain-update ack is converted HERE from the core's redacted WorkFlowyNode into the [ap:PHO4BG] small dict -- node fields minus note/children (and the model_dump mirrors no/ch), plus note_written/note_chars/note_lines when a note was written; never a "note": null.,
+#   comment=Public edit surface resolves diff=seams for EVERY note write here; seams_full/full/none and the return_diff Boolean alias share one header/report contract. Internal narrow channels remain on _node_edit_core with no implicit report. Protected-name policy preserves AP-ID tags and leading emoji; plain name/layout acknowledgements exclude note/children. No extra readback or mutation path.,
 # ]
 async def _node_edit_impl(
     node_id: str,
@@ -14399,6 +14576,7 @@ async def _node_edit_impl(
     _completed: bool | None = None,
     *,
     replace_all: bool = False,
+    diff: Literal["seams", "seams_full", "full", "none"] | None = None,
     return_diff: bool | None = None,
     replace_emoji: bool = False,
 ) -> WorkFlowyNode | str | dict[str, Any]:
@@ -14421,27 +14599,18 @@ async def _node_edit_impl(
             (its run replaces the existing one; its absence clears the run).
             An identical existing AP-ID may be repeated unchanged.
         note: New note/description (optional); empty string clears it.
-        return_diff: Tri-state on the PUBLIC surface (None by default).
-            None (omitted): a whole-note replacement (``note`` / ``note_file``
-            -- the family edge loads the file into ``note``) returns its
-            size-guarded unified-diff report BY DEFAULT; every other request
-            shape gets the metadata-only acknowledgement. Explicit false
-            opts the whole-note edit back out. Explicit true keeps its
-            existing loud validation (it requires a note operation;
-            name/layout-only requests are rejected). The default is resolved
-            HERE and never inside _node_edit_core: internal narrow channels
-            (promote / extract / touch / the Dock and AP-ID writers) pass
-            whole notes and must not start building diffs. The old note is
-            decoded from the ONE memoized live snapshot shared with name
-            composition. Incoming semantic text is not decoded or normalized.
-            Search/replace reports are unchanged for either flag value.
-            Identical replacement still invokes update and reports
-            no_op=false, note_changed=false. The diff itself is size-guarded
-            (see _render_note_unified_diff): past the shared 400-line guard
-            it shows head + tail with one elision row (omitted region, hidden
-            hunks, +added / -removed totals); an empty old note renders
-            "note was empty; N lines written" instead of a full-additions
-            diff.
+        diff: One report mode for ALL public note writes: seams (default)
+            shows one context line and first/last two lines of each changed
+            block, counted middle elisions and ~128-character change windows;
+            seams_full keeps those seam lines whole; full keeps the historical
+            unified diff; none returns only the metadata header, including
+            note_chars and the search/replace match ledger when applicable.
+            Every nonempty mode retains the shared 400-line size guard.
+            The default is resolved HERE, never for internal narrow channels.
+            Before text comes from ONE memoized live snapshot shared with name
+            composition; after text is submitted semantic text, not a readback.
+        return_diff: Boolean alias: true = full, false = none, including
+            search/replace. Conflicting diff/return_diff values fail loudly.
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, decodes one layer of HTML entities (wire →
             semantic, the GUI-visible form), replaces the first occurrence by
@@ -14517,28 +14686,21 @@ async def _node_edit_impl(
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
-        Plain-update mode (name / layout_mode edits, or whole-note
-            note= with return_diff=false): a small acknowledgement dict with
+        Plain-update mode (name / layout_mode edits): a small acknowledgement dict with
             the node's metadata (id/name/timestamps/layout) minus the note
-            and children fields -- never the note body. When the call wrote
-            a note it adds note_written=true, note_chars and note_lines
-            (the sizes of the written note). No "note": null appears: the
+            and children fields -- never the note body. No "note": null appears: the
             field is simply absent (it used to mean 'omitted from this
             response', never 'the stored note was cleared'). Use
             workflowy_read_node to read the note.
-        Whole-note replacement without an explicit return_diff=false: the
-            raw report format below (the diff is the default receipt), with
-            success/no_op/note_changed/node_id only (no search ledger).
+        Whole-note replacement: the raw report format below, with
+            success/no_op/note_changed/node_id and note sizes (no search ledger).
             Before is live decoded text; after is the submitted semantic
             note, not a new readback. Identical text still invokes update,
-            so no_op=false. The diff is size-guarded: past 400 lines, head
-            + tail with one elision row naming the omitted region, the
-            hidden hunk count and the totals (+added / -removed); an empty
-            old note renders "note was empty; N lines written" instead.
+            so no_op=false. The selected diff is size-guarded past 400 lines.
         Search-and-replace modes (note_search/note_replace single edit, OR
             note_edits multi-edit): ONE raw text document. A small pretty-
             printed JSON metadata object appears at the top and ENDS; after a
-            blank line, the unified diff (note (before) -> note (after)) is
+            blank line, the selected diff (note (before) -> note (after)) is
             appended as literal raw text -- never JSON-escaped and never stored
             as a 'diff' field. The metadata contains success/no-op counts plus
             a compact edit_results ledger ({ordinal, matched, index}); default
@@ -14548,17 +14710,15 @@ async def _node_edit_impl(
             JSON-escaped invisible Unicode for an exact retry. Full search /
             replace strings are not otherwise echoed. When the note did not
             change,
-            the result contains metadata only. no_op=true means no API write.
+            the result contains metadata only, as with diff=none for every
+            note write. no_op=true means no API write.
     """
-    # [4JSBO5] PUBLIC DIFF DEFAULT, resolved here and never inside
-    # _node_edit_core: a whole-note replacement (note, or note_file as
-    # already loaded into note by the family edge) reports its size-guarded
-    # unified diff by default; explicit false opts out; explicit true keeps
-    # the core's existing loud validation for note-less requests. Internal
-    # narrow-channel callers go through _node_edit_core directly and are
-    # untouched.
-    if return_diff is None:
-        return_diff = note is not None
+    # Public default only: internal whole-note writers must not build reports.
+    mode = _resolve_note_diff_mode(diff, return_diff)
+    if note is None and note_search is None and note_edits is None:
+        if return_diff is True or (diff is not None and mode != "none"):
+            raise ValueError("diff requires note or note search/replace; it is inapplicable to name/layout-only requests.")
+        mode = None
     result = await _node_edit_core(
         node_id,
         name=name,
@@ -14569,26 +14729,19 @@ async def _node_edit_impl(
         layout_mode=layout_mode,
         _completed=_completed,
         replace_all=replace_all,
-        return_diff=return_diff,
+        diff=mode,
         _replace_leading_emoji=replace_emoji,
     )
     if isinstance(result, WorkFlowyNode):
         # [ap:PHO4BG] PUBLIC ACK ONLY: the plain-update path returns a small
         # dict -- the node's fields minus the note body and the children
-        # (and their model_dump compatibility mirrors "no"/"ch"), plus
-        # note_written/note_chars/note_lines when this call wrote a note --
+        # (and their model_dump compatibility mirrors "no"/"ch") --
         # so nothing in the acknowledgement can read like the note was
         # cleared. Internal callers keep the core's redacted
         # WorkFlowyNode return untouched.
         ack = result.model_dump(exclude={"note", "children"})
         ack.pop("no", None)
         ack.pop("ch", None)
-        if note is not None:
-            from .note_lines import split_note_lines
-
-            ack["note_written"] = True
-            ack["note_chars"] = len(note)
-            ack["note_lines"] = len(split_note_lines(note))
         return ack
     return result
 
@@ -14608,7 +14761,7 @@ _NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
 #   kind=ast,
-#   comment=One exact-node typed region spans the memoized live read through update return; protected-name composition preserves AP tags and leading emoji with narrow Dock ID emoji and touch channels; note edits/diffs share that same snapshot and covered nested callers reuse _current_node without another fetch or execution repin.,
+#   comment=One exact-node typed region spans the memoized live read through update return; public note reports select seams/seams_full/full/none over that same snapshot with compact match ledger and note sizes, while internal whole-note channels have no implicit report. Protected-name composition preserves AP tags and leading emoji; covered nested callers reuse _current_node without another fetch or execution repin.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -14622,6 +14775,7 @@ async def _node_edit_core(
     *,
     replace_all: bool = False,
     return_diff: bool = False,
+    diff: Literal["seams", "seams_full", "full", "none"] | None = None,
     _tag_transform=None,
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
@@ -14636,15 +14790,15 @@ async def _node_edit_core(
     entry may explicitly override it, including false. All flags are checked
     before live reads, and only the pure per-entry text transform changes:
     existing identity, snapshot, mutation and reporting rails are retained.
-    return_diff opts whole-note replacements into the SAME report format;
-    their before text comes from the memoized live snapshot, canonically
-    decoded without newline normalization. The after text is the submitted
-    semantic note, not an additional readback. Identical input still reaches
-    update_node. The public wrapper resolves the [ap:4JSBO5] default
-    (omitted + whole-note -> true) BEFORE calling, so a return_diff=true
-    report here is an explicit caller choice or the resolved public default;
-    raw reports are size-guarded by the ONE shared clamp inside
-    _render_note_unified_diff (head + tail + one elision row past 400 lines).
+    diff selects the SAME report format for every note write, including a
+    metadata-only header for none. The public wrapper resolves its seams
+    default BEFORE calling; internal whole-note callers with neither diff
+    nor return_diff still return their original redacted node. The internal
+    return_diff Boolean retains its historical full-diff opt-in. Before text
+    comes from the memoized live snapshot, canonically decoded without newline
+    normalization for whole-note input; after is submitted semantic text, not
+    a readback. Identical input still reaches update_node. Every nonempty
+    mode uses the ONE shared size clamp inside _render_note_unified_diff.
 
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
@@ -14695,6 +14849,7 @@ async def _node_edit_core(
         or _completed is not None
         or replace_all
         or return_diff
+        or diff is not None
         or _tag_transform is not None
         or _assign_ap_core is not None
         or _remove_ap_id
@@ -14703,13 +14858,15 @@ async def _node_edit_core(
         raise ValueError(
             "_touch is the dedicated anchor.point.touch channel (a content-"
             "preserving modifiedAt advance) and never combines with name, note, "
-            "note search/replace, layout_mode, _completed, return_diff, "
+            "note search/replace, layout_mode, _completed, diff, return_diff, "
             "replace_all, or another protected-region channel."
         )
     if not isinstance(return_diff, bool):
         raise ValueError("return_diff must be a boolean")
-    if return_diff and note is None and note_search is None and note_edits is None:
-        raise ValueError("return_diff=true requires note or note search/replace; it is inapplicable to name/layout-only requests.")
+    if diff is not None:
+        _resolve_note_diff_mode(diff, True if return_diff else None)
+    if (return_diff or diff is not None) and note is None and note_search is None and note_edits is None:
+        raise ValueError("diff/return_diff requires note or note search/replace; it is inapplicable to name/layout-only requests.")
     if not isinstance(replace_all, bool):
         raise ValueError("replace_all must be a boolean")
     if replace_all and note_search is None and note_edits is None:
@@ -14849,7 +15006,7 @@ async def _node_edit_core(
     client = get_client()
 
     # ONE live snapshot per write (protected-name policy): note operations
-    # needing old text (search/replace or return_diff) AND name composition
+    # needing old text (a public note report or search/replace) AND name composition
     # below BOTH draw from this single memoized fetch -- a combined name+note
     # edit costs ONE read
     # + ONE write, never two reads. An internal caller that already holds a
@@ -14897,15 +15054,18 @@ async def _node_edit_core(
             else:
                 _tag_transform = _touch_identity_tag_transform
 
-        # Note report state: search/replace always reports; whole-note replacement
-        # reports only with return_diff. note_before is live semantic text; the
+        # Public note writes always report, including a header for diff=none.
+        # Internal whole-note channels do not implicitly build reports. The
+        # before note is live semantic text; the
         # compact per-entry ledger remains exclusive to search/replace.
         search_replace_used = note_search is not None or normalized_edits is not None
+        report_note = search_replace_used or return_diff or diff is not None
+        diff_mode = diff if diff is not None else "full"
         note_before: str | None = None
         edit_results: list[dict] = []
         edits_applied = 0
 
-        if return_diff and not search_replace_used:
+        if report_note and not search_replace_used:
             # Whole-note input is already semantic (file input was loaded at the
             # family edge). Decode ONLY the old wire note, sharing this snapshot
             # with protected-name composition. Do not normalize either string for
@@ -15002,6 +15162,7 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": len(edit_results),
                         "edit_results": edit_results,
+                        "note_chars": len(working_note),
                     }
                     _noop_serialization = _mutation_serialization_field()
                     if _noop_serialization is not None:
@@ -15032,6 +15193,7 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": 1,
                         "edit_results": edit_results,
+                        "note_chars": len(working_note),
                     }
                     _noop_serialization_single = _mutation_serialization_field()
                     if _noop_serialization_single is not None:
@@ -15085,8 +15247,8 @@ async def _node_edit_core(
             node = await client.update_node(node_id, request)
             if _rate_limiter:
                 _rate_limiter.on_success()
-            if search_replace_used or return_diff:
-                # The existing report contract also serves opt-in whole-note
+            if report_note:
+                # The same selected-report contract serves all public whole-note
                 # replacements, without inventing search/replace ledger rows.
                 # Identical replacement still invoked update_node: no_op is false,
                 # independently of note_changed and the (possibly empty) diff.
@@ -15096,6 +15258,7 @@ async def _node_edit_core(
                     "no_op": False,
                     "note_changed": note_changed,
                     "node_id": node_id,
+                    "note_chars": len(note if note is not None else note_before),
                 }
                 if search_replace_used:
                     metadata.update({
@@ -15111,8 +15274,11 @@ async def _node_edit_core(
                 _serialization = _mutation_serialization_field()
                 if _serialization is not None:
                     metadata["serialization"] = _serialization
-                diff = _render_note_unified_diff(note_before, note) if note_changed else ""
-                return _render_note_edit_report(metadata, diff)
+                rendered_diff = (
+                    _render_note_unified_diff(note_before, note, mode=diff_mode)
+                    if note_changed and diff_mode != "none" else ""
+                )
+                return _render_note_edit_report(metadata, rendered_diff)
             if _touch:
                 # The touch caller verifies byte preservation (name, note, position,
                 # completion) against its pre-write snapshot: hand back the server's
@@ -31496,10 +31662,10 @@ async def _node_search_impl(
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family. Thin handlers re-front lifecycle primitives, node-as-a-file read/search, and AP-aware leading-emoji mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.,
+#   comment=Assembly point for the consolidated public Node family and its schemas/descriptions. Thin handlers re-front lifecycle read/search and AP-aware emoji primitives; every note edit exposes seams/seams_full/full/none with the Boolean return_diff alias, and append/prepend resolve inline text or one host-aware text_file before the unchanged concat core. File provenance stays in the acknowledgement or raw report header; effects/admission and mutation rails are unchanged.,
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build the public ``node`` family registry."""
+    """Build the public node registry, including uniform note modes and file sources."""
 
     registry = OperationRegistry(
         "node",
@@ -31520,7 +31686,8 @@ def build_node_registry() -> OperationRegistry:
             "leading emoji run and the trailing tags automatically — you need not "
             "pass an emoji; replace_emoji=true hands the emoji run to the supplied "
             "text. A note too big for one call is written in parts: capture, then "
-            "node.append_note, one part per call (node.prepend_note adds before "
+            "node.append_note, one part per call, inline or via text_file "
+            "(node.prepend_note adds before "
             "the existing note)."
             + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
@@ -31633,6 +31800,7 @@ def build_node_registry() -> OperationRegistry:
         # new writer, identity resolver, cache publication or capture path.
         note = params.get("note")
         note_file = params.get("note_file")
+        _resolve_note_diff_mode(params.get("diff"), params.get("return_diff"))
         _note_file_path_record = None
         if note_file is not None:
             conflicts = [
@@ -31670,14 +31838,21 @@ def build_node_registry() -> OperationRegistry:
                 note_edits=params.get("note_edits"),
                 layout_mode=params.get("layout_mode"),
                 replace_all=params.get("replace_all", False),
-                # [4JSBO5]: the tri-state passes through; the impl resolves
-                # the public whole-note default (omitted + note -> true).
+                # Public mode/alias resolution stays in the impl, not the
+                # internal core used by capture/extract/touch writers.
+                diff=params.get("diff"),
                 return_diff=params.get("return_diff"),
                 replace_emoji=params.get("replace_emoji", False),
             )
         except ProtectedNameViolation as exc:
             return _error("edit", exc)
         if isinstance(result, str):
+            if _note_file_path_record is not None:
+                # Raw reports keep path provenance in their JSON header too;
+                # the diff suffix is retained byte-for-byte, never reparsed.
+                metadata, end = json.JSONDecoder().raw_decode(result)
+                metadata["path_record"] = _note_file_path_record
+                return json.dumps(metadata, ensure_ascii=False, indent=2) + result[end:]
             return result
         _edit_ack = make_mutation_ack(
             operation="node.edit",
@@ -31733,31 +31908,106 @@ def build_node_registry() -> OperationRegistry:
             warnings=_result_warnings(result),
         )
 
+    def _note_text_source(
+        params: dict[str, Any], *, verb: str
+    ) -> "tuple[str | None, dict | None, dict | None]":
+        """Resolve the ONE text source of node.append_note / node.prepend_note.
+
+        Exactly one of inline ``text`` / non-null ``text_file``. A file source
+        is read through the ONE host-aware strict-UTF-8 / universal-newline
+        reader (the same reader node.edit's ``note_file`` uses) AFTER dispatch
+        admission and BEFORE any client I/O; a both/neither combination
+        refuses with zero file or live I/O. Returns ``(text, path_record,
+        refusal)``: ``text`` is None only when ``refusal`` is set, and at most
+        one of ``path_record`` / ``refusal`` is ever set.
+        """
+
+        def _refuse(message: str) -> dict:
+            return make_error(
+                family="node",
+                operation=f"node.{verb}",
+                code="invalid_parameter_combination",
+                message=message,
+                operation_spec=registry.resolve(verb),
+            )
+
+        text = params.get("text")
+        text_file = params.get("text_file")
+        if text_file is None:
+            if text is None:
+                return None, None, _refuse(
+                    f"node.{verb} needs the part to add: pass exactly one of "
+                    "text (inline) or text_file (an absolute path on the MCP "
+                    "server host)."
+                )
+            return text, None, None
+        if text is not None:
+            return None, None, _refuse(
+                "text_file supplies the part to add and cannot be combined "
+                "with non-null text. Pass exactly one of text / text_file."
+            )
+        try:
+            _resolution, file_text = read_tool_text_file(
+                text_file, param="text_file", context=f"node.{verb}"
+            )
+        except ToolPathError as e:
+            # §6.7: the same surface class as node.edit's note_file reader.
+            raise NetworkError(str(e)) from e
+        except UnicodeDecodeError as e:
+            raise NetworkError(
+                f"node.{verb} text_file {text_file!r} is not valid UTF-8 text "
+                f"({e}). Convert the file to UTF-8 and retry -- the note is "
+                "ingested verbatim, so a binary / replacement-char fallback "
+                "is never silently substituted."
+            ) from e
+        except OSError as e:
+            raise NetworkError(
+                f"node.{verb} text_file {text_file!r} could not be read: {e}"
+            ) from e
+        return file_text, _resolution.as_dict(), None
+
     async def _append_note(params: dict[str, Any]) -> dict:
+        text, _text_file_path_record, _refusal = _note_text_source(
+            params, verb="append_note"
+        )
+        if _refusal is not None:
+            return _refusal
         result = await _node_append_note_impl(
             params["node_handle"],
-            params["text"],
+            text,
             separator=params.get("separator", "\n"),
         )
-        return make_mutation_ack(
+        ack = make_mutation_ack(
             operation="node.append_note",
             result=result,
             changed=True,
             warnings=_result_warnings(result),
         )
+        if _text_file_path_record is not None:
+            # §6.6: the ONE path_record key (uniform top-level).
+            ack["path_record"] = _text_file_path_record
+        return ack
 
     async def _prepend_note(params: dict[str, Any]) -> dict:
+        text, _text_file_path_record, _refusal = _note_text_source(
+            params, verb="prepend_note"
+        )
+        if _refusal is not None:
+            return _refusal
         result = await _node_prepend_note_impl(
             params["node_handle"],
-            params["text"],
+            text,
             separator=params.get("separator", "\n"),
         )
-        return make_mutation_ack(
+        ack = make_mutation_ack(
             operation="node.prepend_note",
             result=result,
             changed=True,
             warnings=_result_warnings(result),
         )
+        if _text_file_path_record is not None:
+            ack["path_record"] = _text_file_path_record
+        return ack
 
     async def _etch(params: dict[str, Any]) -> dict:
         return await _node_etch_impl(
@@ -32027,7 +32277,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file. A whole-note replacement (note/note_file) returns its size-guarded unified diff BY DEFAULT (return_diff=false opts out; past 400 diff lines: head+tail with one elision row naming the omitted hunks and the +/- totals). Name updates preserve the AP-ID, the leading emoji run and trailing tags automatically (you need not pass an emoji; replace_emoji=true opts out of the emoji preservation); supplied tags or a new/changed AP-ID error loudly.",
+            summary="Edit one Workflowy node or Anchor Point note. Every note write (search/replace, note_edits, note, note_file) uses diff: 'seams' (default: block edges, counted middle elisions, ~128-character change windows), 'seams_full' (whole seam lines), 'full' (unified diff), or 'none' (header only, including match ledger and note_chars). return_diff=true/false aliases full/none. Long diffs retain the 400-line head/tail size guard. Search/replace supports replace_all globally or per entry (default false); note_file replaces the whole note from an absolute UTF-8 file. Name updates preserve AP-ID, leading emoji and trailing tags automatically; supplied tags or a new/changed AP-ID error loudly; replace_emoji=true replaces or clears the leading emoji run.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -32073,22 +32323,33 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                     "note": string_or_null,
+                    "diff": {
+                        "type": "string", "enum": list(_NOTE_DIFF_MODES), "default": "seams",
+                        "description": (
+                            "Report mode for EVERY note write: note_search/note_replace, note_edits, "
+                            "note and note_file. seams (default) shows one context line before/after "
+                            "each changed old/new block, its first two and last two lines, and a "
+                            "counted elision of the middle; long seam lines collapse to ~128 characters "
+                            "around each change with smart ellipses (multiple changes keep multiple "
+                            "windows). seams_full keeps those seams with whole lines. full keeps the "
+                            "historical unified diff; an empty old note reports 'note was empty; N lines "
+                            "written'. none returns only the JSON metadata header, including note_chars "
+                            "and edit_results matched/index when using search/replace. All nonempty "
+                            "modes remain size-guarded past 400 lines: head + tail, one omitted-region "
+                            "row, hidden hunk count and true +/- totals. This applies the update, not a "
+                            "dry run; before is the one memoized live snapshot, after is submitted text, "
+                            "not an extra readback. Identical replacements still invoke update, "
+                            "no_op=false/note_changed=false. Inline newlines are not normalized; "
+                            "note_file retains strict UTF-8/LF reading."
+                        ),
+                    },
                     "return_diff": {
                         "type": "boolean",
                         "description": (
-                            "Whole-note replacements (note/note_file) return their size-guarded raw "
-                            "JSON-metadata-plus-unified-diff report BY DEFAULT, after applying the "
-                            "update (not a dry run); explicit false opts back out to the metadata-only "
-                            "acknowledgement, and explicit true on a name/layout-only request is "
-                            "rejected. Search/replace always returns its existing report regardless of "
-                            "this flag. The report's diff is size-guarded: past 400 diff lines it shows "
-                            "head + tail with ONE elision row naming the omitted diff-line region, the "
-                            "hidden @@ hunks and the totals (+added / -removed); an empty old note "
-                            "renders 'note was empty; N lines written' instead of a full-additions "
-                            "diff. Empty note/file clears the note. One memoized live snapshot shared "
-                            "with name composition; no extra verification read. Identical replacements "
-                            "still invoke update: no_op=false, note_changed=false, empty diff. Inline "
-                            "text is not normalized; note_file retains its existing UTF-8/LF reader."
+                            "Boolean alias for diff on EVERY note write, including search/replace: "
+                            "true = full, false = none (header only, keeping match results and note_chars). "
+                            "Omit both parameters for seams. A matching enum/alias pair is accepted; "
+                            "conflicting values are rejected. True requires a note operation."
                         ),
                     },
                     "note_file": {
@@ -32154,13 +32415,15 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw diff report for search/replace; replace-all entries add replace_all=true and replacement_count (zero on miss); index remains the first match's pre-entry index. edits_applied/edits_noop count entries, not occurrences. Default first-match report unchanged. A whole-note note/note_file replacement uses the same raw report BY DEFAULT: JSON metadata (success, no_op, note_changed, node_id) followed by a blank line and the unified diff, not a JSON diff field; no search ledger. Diff compares the live canonically decoded old note to the submitted semantic replacement, not a new readback. The diff is size-guarded past 400 lines: head + tail with ONE elision row naming the omitted diff-line region, the hidden @@ hunks and the totals (+added / -removed); an empty old note renders 'note was empty; N lines written'. return_diff=false opts out. no_op=false even for identical replacements (update still invoked). Otherwise a standardized mutation acknowledgement whose detail is a small dict: the node's metadata minus the note body and children, plus note_written/note_chars/note_lines when a note was written; no file-content echo or subtree replacement."},
+            returns={"description": "All note writes return ONE raw text report: JSON metadata (success, no_op, note_changed, node_id, note_chars), then a blank line and the selected diff, never a JSON diff field. diff=none / return_diff=false returns only that header for every write kind. Search/replace keeps edits_requested/edits_applied/edits_noop and compact edit_results (ordinal, matched, index; replace-all adds replacement_count; Unicode-space matches add tier; misses may add near_miss). Whole-note writes have no fabricated search ledger. note_file also includes path_record in the header. seams (default) shows one context line plus first/last two lines per changed old/new block, counted middle elisions and ~128-character change windows; seams_full shows the same seam lines whole; full is the historical unified diff, including 'note was empty; N lines written' for an empty before note. Every nonempty mode is size-guarded past 400 lines: head + tail, omitted region, hidden hunks and true +/- totals. Identical replacements still invoke update (no_op=false, note_changed=false); a search miss alone does not write. Before comes from one decoded live snapshot, after is submitted text, not a readback. Name/layout-only writes retain their small standard mutation acknowledgement without note/children bodies."},
             examples=(
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body."}}},
-                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body.", "return_diff": False}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body.", "diff": "none"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md"}}},
-                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md", "return_diff": False}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md", "diff": "none"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "diff": "seams_full"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "diff": "full"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "replace_all": True}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "replace_all": True, "note_edits": [{"search": "old", "replace": "new"}, {"search": "first", "replace": "one", "replace_all": False}]}}},
             ),
@@ -32296,7 +32559,8 @@ def build_node_registry() -> OperationRegistry:
                 "concatenation with the explicit separator (default newline), no "
                 "search and no sentinel: a note too big for one call is written in "
                 "parts (point.capture the first part, then append_note one part per "
-                "call). Empty text is a loud error; the AP-ID, title and trailing "
+                "call), inline or from an absolute UTF-8 file (text_file=...). "
+                "Empty text/file is a loud error; the AP-ID, title and trailing "
                 "tags are untouched; the new size is returned so growth is visible "
                 "without a re-read."
             ),
@@ -32307,11 +32571,25 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle_property,
                     "text": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "The part to add. Must be non-empty -- an empty "
                             "append would silently do nothing. Written verbatim "
-                            "(byte-exact on the semantic note)."
+                            "(byte-exact on the semantic note). Pass exactly one "
+                            "of text / text_file."
+                        ),
+                    },
+                    "text_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Read the part to add from this file instead of "
+                            "inline text (pass exactly one of text / "
+                            "text_file). " + _TOOL_PATH_HOST_RULE + " The same "
+                            "strict UTF-8 and CRLF/CR-to-LF reader as "
+                            "edit(note_file=...): the file's content is appended "
+                            "verbatim, and an empty file is the same loud "
+                            "non-empty error as empty inline text. Any file "
+                            "error fails before the note is read or written."
                         ),
                     },
                     "separator": {
@@ -32326,19 +32604,22 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                 },
-                "required": ["node_handle", "text"],
+                "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
                     "Mutation acknowledgement whose detail carries node_id, "
                     "position, note_chars, note_lines and added_chars (the "
-                    "growth, separator included) -- no diff, no note body."
+                    "growth, separator included) -- no diff, no note body. A "
+                    "text_file source adds the top-level path_record echo "
+                    "(requested/resolved/translated/host)."
                 )
             },
             examples=(
                 {"call": {"verb": "append_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Second part of the document."}}},
                 {"call": {"verb": "append_note", "params": {"node_handle": "UUID", "text": "Part 3", "separator": "\n\n"}}},
+                {"call": {"verb": "append_note", "params": {"node_handle": "UUID", "text_file": "C:/notes/part4.md"}}},
             ),
             related=("node.prepend_note", "node.edit", "anchor.point.capture"),
             handler=_append_note,
@@ -32354,7 +32635,8 @@ def build_node_registry() -> OperationRegistry:
             summary=(
                 "Prepend text BEFORE the node's existing note -- exact byte-level "
                 "concatenation with the explicit separator (default newline), no "
-                "search and no sentinel. Empty text is a loud error; the AP-ID, "
+                "search and no sentinel, inline or from an absolute UTF-8 file "
+                "(text_file=...). Empty text/file is a loud error; the AP-ID, "
                 "title and trailing tags are untouched; the new size is returned "
                 "so growth is visible without a re-read."
             ),
@@ -32365,11 +32647,25 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle_property,
                     "text": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "The part to add. Must be non-empty -- an empty "
                             "prepend would silently do nothing. Written verbatim "
-                            "(byte-exact on the semantic note)."
+                            "(byte-exact on the semantic note). Pass exactly one "
+                            "of text / text_file."
+                        ),
+                    },
+                    "text_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Read the part to add from this file instead of "
+                            "inline text (pass exactly one of text / "
+                            "text_file). " + _TOOL_PATH_HOST_RULE + " The same "
+                            "strict UTF-8 and CRLF/CR-to-LF reader as "
+                            "edit(note_file=...): the file's content is "
+                            "prepended verbatim, and an empty file is the same "
+                            "loud non-empty error as empty inline text. Any file "
+                            "error fails before the note is read or written."
                         ),
                     },
                     "separator": {
@@ -32384,19 +32680,22 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                 },
-                "required": ["node_handle", "text"],
+                "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
                     "Mutation acknowledgement whose detail carries node_id, "
                     "position, note_chars, note_lines and added_chars (the "
-                    "growth, separator included) -- no diff, no note body."
+                    "growth, separator included) -- no diff, no note body. A "
+                    "text_file source adds the top-level path_record echo "
+                    "(requested/resolved/translated/host)."
                 )
             },
             examples=(
                 {"call": {"verb": "prepend_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Header line."}}},
                 {"call": {"verb": "prepend_note", "params": {"node_handle": "UUID", "text": "Preamble", "separator": "\n\n"}}},
+                {"call": {"verb": "prepend_note", "params": {"node_handle": "UUID", "text_file": "C:/notes/preamble.md"}}},
             ),
             related=("node.append_note", "node.edit", "anchor.point.capture"),
             handler=_prepend_note,

@@ -839,9 +839,8 @@ def test_node_edit_note_file_reads_through_resolver_record_on_ack(monkeypatch, h
     client = _edit_setup(monkeypatch, tmp_path)
     f = tmp_path / "replacement.md"
     f.write_text("new note", encoding="utf-8")
-    # return_diff=false keeps this on the ack path ([ap:4JSBO5] made the
-    # unflagged whole-note default the diff report, which carries no ack keys).
-    result = _edit_dispatch({"note_file": str(f), "return_diff": False})
+    # File provenance survives in the uniform header-only report too.
+    result = json.loads(_edit_dispatch({"note_file": str(f), "return_diff": False}))
     assert result["success"] is True
     assert result["path_record"] == {
         "requested": str(f), "resolved": str(f),
@@ -860,9 +859,7 @@ def test_node_edit_note_file_translating_host_open_spy(monkeypatch, host, tmp_pa
         monkeypatch, tpr, texts={"E:\\notes\\replacement.md": "translated body"}
     )
     monkeypatch.setattr(os.path, "isfile", lambda p: True)
-    # return_diff=false keeps this on the ack path ([ap:4JSBO5] made the
-    # unflagged whole-note default the diff report, which carries no ack keys).
-    result = _edit_dispatch({"note_file": "/mnt/e/notes/replacement.md", "return_diff": False})
+    result = json.loads(_edit_dispatch({"note_file": "/mnt/e/notes/replacement.md", "return_diff": False}))
     assert result["success"] is True
     assert result["path_record"] == {
         "requested": "/mnt/e/notes/replacement.md",

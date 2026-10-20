@@ -238,4 +238,4 @@ def test_registry_discloses_both_levels_and_reports():
     for example in full["examples"]:
         validate_params(registry.resolve("edit"), example["call"]["params"])
     tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "node")
-    assert "replace_all globally or per note_edits entry" in tool.description
+    assert "replace_all globally or per entry" in tool.description

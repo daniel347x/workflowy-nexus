@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from functools import wraps
 from pathlib import Path
@@ -334,6 +335,11 @@ async def _seam_witness(case, tmp_path, monkeypatch):
     probe.outer = frozenset(_expected_outer(case, ids))
     try:
         result = await _run_interactive_seam(case, client, ids)
+        if case == "node.edit":
+            # diff=none / return_diff=false now returns the uniform JSON
+            # header, not a node acknowledgement. The footprint proof below
+            # still observes every actual GET/update send independently.
+            result = json.loads(result)
         assert isinstance(result, dict) and result.get("success") is True, result
         assert probe.sends, "the real front never reached a fake HTTP send"
         assert probe.violations == [], f"interactive footprint was uncovered: {probe.violations}"

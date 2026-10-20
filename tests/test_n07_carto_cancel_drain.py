@@ -99,7 +99,8 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
                     read = await env.server._node_read_impl(env.ids["outside"])
                 assert read and not task.done()
                 edit = await real_note_edit(env, "outside", marker)
-                assert edit["id"] == env.ids["outside"] and env.probe.nodes[env.ids["outside"]]["note"] == marker
+                edit = json.loads(edit)  # return_diff=false is the header-only report
+                assert edit["node_id"] == env.ids["outside"] and env.probe.nodes[env.ids["outside"]]["note"] == marker
                 assert not task.done(), "peer progress depended on releasing the failed job's phase"
             finally:
                 disk_release.set()

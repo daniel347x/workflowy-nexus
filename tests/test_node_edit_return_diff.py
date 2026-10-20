@@ -115,11 +115,15 @@ def test_whole_note_report_uses_live_snapshot_and_existing_formatters(monkeypatc
     result = dispatch(return_diff=True, **params)
     meta, diff = parse_report(result)
     changed = (before or "") != expected
-    assert meta == {"success": True, "no_op": False, "note_changed": changed, "node_id": ROOT}
+    if source == "note_file":
+        assert meta.pop("path_record")["requested"] == params["note_file"]
+    else:
+        assert "path_record" not in meta
+    assert meta == {"success": True, "no_op": False, "note_changed": changed, "node_id": ROOT, "note_chars": len(expected)}
     assert diff == expected_diff
     report_formatter.assert_called_once_with(meta, diff)
     if changed:
-        diff_formatter.assert_called_once_with(before or "", expected)
+        diff_formatter.assert_called_once_with(before or "", expected, mode="full")
     else:
         diff_formatter.assert_not_called()
     decoder.assert_called_once_with(current.note or "")
@@ -151,7 +155,9 @@ def test_whole_note_diff_is_the_public_default(monkeypatch, tmp_path, source, af
     assert isinstance(result, str)
     meta, diff = parse_report(result)
     changed = "old note" != expected
-    assert meta == {"success": True, "no_op": False, "note_changed": changed, "node_id": ROOT}
+    if source == "note_file":
+        assert meta.pop("path_record")["requested"] == params["note_file"]
+    assert meta == {"success": True, "no_op": False, "note_changed": changed, "node_id": ROOT, "note_chars": len(expected)}
     if changed:
         assert diff
     else:
@@ -163,32 +169,21 @@ def test_whole_note_diff_is_the_public_default(monkeypatch, tmp_path, source, af
 
 @pytest.mark.parametrize("source", ["note", "note_file"])
 @pytest.mark.parametrize("after", ["new", "old note", ""])
-def test_explicit_false_opts_out_to_the_pho4bg_ack_and_no_new_get(monkeypatch, tmp_path, source, after):
-    # return_diff=false is the explicit opt-out: metadata-only acknowledgement,
-    # no extra live GET — and the [ap:PHO4BG] ack dict carries note_written /
-    # note_chars / note_lines instead of any "note": null.
+def test_explicit_false_returns_only_the_uniform_header(monkeypatch, tmp_path, source, after):
+    # Alias false = none on every note write: no diff rendering or body echo.
+    # One live snapshot still supplies truthful note_changed metadata.
     client, _, _ = setup(monkeypatch, tmp_path, "old note")
     params, expected = note_input(tmp_path, source, after)
-    implicit = dispatch(**{**params, "return_diff": False})
-    # Host-aware file paths ([ap:1T7JZ0]): the ack key-set is EXTENDED by
-    # exactly one admitted key — path_record — when a note_file was consumed;
-    # every other source keeps the established key-set (9.5(e) update).
-    expected_keys = {"success", "operation", "changed", "warnings", "detail"}
+    meta, diff = parse_report(dispatch(**{**params, "return_diff": False}))
+    expected_keys = {"success", "no_op", "note_changed", "node_id", "note_chars"}
     if source == "note_file":
         expected_keys.add("path_record")
-    assert set(implicit) == expected_keys
-    assert implicit["success"] and implicit["changed"]
-    detail = implicit["detail"]
-    assert isinstance(detail, dict)
-    assert detail["id"] == ROOT
-    # PHO4BG: the note body and children (and their model_dump mirrors) are
-    # absent from the acknowledgement, never null.
-    for absent in ("note", "children", "no", "ch"):
-        assert absent not in detail
-    assert detail["note_written"] is True
-    assert detail["note_chars"] == len(expected)
-    assert detail["note_lines"] == len(expected.splitlines())
-    client.get_node.assert_not_awaited()
+    assert set(meta) == expected_keys
+    assert meta["success"] and not meta["no_op"]
+    assert meta["note_changed"] == ("old note" != expected)
+    assert meta["node_id"] == ROOT and meta["note_chars"] == len(expected)
+    assert diff == ""
+    client.get_node.assert_awaited_once_with(ROOT)
     assert client.update_node.await_count == 1
     assert client.update_node.await_args.args[1].note == expected
 
@@ -227,7 +222,7 @@ def test_canonical_auto_link_decode_is_old_side_only(monkeypatch, tmp_path):
     before = "https://example.test/?x=1&y=2 &lt;"
     client.get_node.return_value = WorkFlowyNode(id=ROOT, name=NAME, note=wire)
     result = dispatch(note=before, return_diff=True)
-    assert parse_report(result) == ({"success": True, "no_op": False, "note_changed": False, "node_id": ROOT}, "")
+    assert parse_report(result) == ({"success": True, "no_op": False, "note_changed": False, "node_id": ROOT, "note_chars": len(before)}, "")
     assert client.update_node.await_args.args[1].note == before
 
 
@@ -373,7 +368,7 @@ def test_failures_keep_original_exception_recovery_and_never_return_success_diff
     {"replace_all": True, "note_edits": [{"search": "x", "replace": "y"}, {"search": "y", "replace": "z", "replace_all": False}]},
     {"note_edits": [{"search": "absent"}]},
 ])
-def test_search_replace_reports_and_requests_are_byte_identical_for_all_flag_values(monkeypatch, tmp_path, params):
+def test_search_replace_modes_change_only_the_diff_not_header_or_requests(monkeypatch, tmp_path, params):
     client, _, _ = setup(monkeypatch, tmp_path, "x x")
     reports, requests, counts = [], [], []
     for flag in ({}, {"return_diff": False}, {"return_diff": True}):
@@ -383,7 +378,9 @@ def test_search_replace_reports_and_requests_are_byte_identical_for_all_flag_val
         requests.append([call.args[1].model_dump() for call in client.update_node.await_args_list])
         counts.append((client.get_node.await_count, client.update_node.await_count))
     assert isinstance(reports[0], str)
-    assert reports[0] == reports[1] == reports[2]
+    headers = [parse_report(report)[0] for report in reports]
+    assert headers[0] == headers[1] == headers[2]
+    assert parse_report(reports[1])[1] == ""  # explicit false suppresses search diffs too
     assert requests[0] == requests[1] == requests[2]
     assert counts[0] == counts[1] == counts[2]
     assert counts[0][0] == 1 and counts[0][1] <= 1
@@ -418,7 +415,7 @@ def test_large_diff_is_clamped_with_one_elision_row_naming_hunks_and_totals(monk
     removed = sum(1 for line in raw_lines if line.startswith("-") and not line.startswith("---"))
 
     client, _, _ = setup(monkeypatch, tmp_path, before)
-    result = dispatch(note=after)  # default-on: no return_diff flag
+    result = dispatch(note=after, diff="full")  # full retains the existing clamp exactly
     _, diff = parse_report(result)
     lines = diff.splitlines()
     tail_const = server.DEFAULT_NOTE_MAX_LINES // 4
@@ -443,15 +440,16 @@ def test_registry_summary_schema_and_examples_disclose_diff():
     registry = server.build_node_registry()
     spec = registry.resolve("edit")
     full = registry.describe_full("edit")
-    flag = full["params_schema"]["properties"]["return_diff"]
+    properties = full["params_schema"]["properties"]
+    flag = properties["return_diff"]
     assert flag["type"] == "boolean"
-    # [ap:4JSBO5]: the default is conditional (whole-note replacements only),
-    # so no literal "default" value is published — the description carries it.
     assert "default" not in flag
-    assert "BY DEFAULT" in flag["description"]
-    assert "explicit false opts back out" in flag["description"]
-    assert "size-guarded" in flag["description"]
-    assert "note was empty" in flag["description"]
+    assert "true = full, false = none" in flag["description"]
+    mode = properties["diff"]
+    assert mode["default"] == "seams"
+    assert mode["enum"] == ["seams", "seams_full", "full", "none"]
+    assert "EVERY note write" in mode["description"]
+    assert "size-guarded" in mode["description"]
     assert "size-guarded" in full["returns"]["description"]
     assert "note was empty" in full["returns"]["description"]
     assert "no output-size cap" not in full["returns"]["description"]
@@ -462,13 +460,13 @@ def test_registry_summary_schema_and_examples_disclose_diff():
         params = example["call"]["params"]
         validate_params(spec, params)
         note_source = set(params) & {"note", "note_file"}
-        if params.get("return_diff") is False and note_source:
+        if params.get("diff") == "none" and note_source:
             opt_out_sources.update(note_source)
-        if "return_diff" not in params and note_source:
+        if "return_diff" not in params and "diff" not in params and note_source:
             default_sources.update(note_source)
     # Both whole-note sources appear once WITHOUT the flag (the default-on
     # receipt) and once with the explicit opt-out.
     assert default_sources == {"note", "note_file"}
     assert opt_out_sources == {"note", "note_file"}
     tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "node")
-    assert "size-guarded unified diff BY DEFAULT" in tool.description
+    assert "'seams' (default" in tool.description
