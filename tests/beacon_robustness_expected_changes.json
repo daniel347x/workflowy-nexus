@@ -2,6 +2,7 @@
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
+    {"test":"test_forest_only_span_omission_keeps_node_identity_and_verbatim_unknown_metadata","case":"U08-E/phase7-warning-payload","old_result":"phase7 silently skips source span and loses metadata not understood by the note field planner","new_result":"omission warning includes node identity and complete verbatim source note as well as parsed fields and owning path","clause":"U08 §6.4 / §6.6"},
     {"test":"test_occurrences_use_the_selectors_path_identity_not_raw_title_spelling","case":"U08-A/normalized-twins","old_result":"raw-spelling counters can choose ordinal1 twice for paths the selector normalizes equally","new_result":"all-heading counts use U03's path identity, so case/decoration-equivalent paths retain ordinal2/3","clause":"U08 §6.1 / A05"},
     {"test":"test_mgp_id_byte_table_changes_only_duplicate_id_value","case":"U08-A/lf","old_result":"bare phase7.5 chooses first and renames later to --dup2","new_result":"bare call read-only; identical byte-local rename only through explicit assign_ids","clause":"U08 §6.3"},
     {"test":"test_mgp_id_byte_table_changes_only_duplicate_id_value","case":"U08-A/crlf","old_result":"bare call auto-renames","new_result":"explicit selected rename preserves all other CRLF bytes","clause":"U08 §6.3 / A06"},

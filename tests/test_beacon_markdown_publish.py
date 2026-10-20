@@ -117,6 +117,41 @@ def test_success_has_one_atomic_replacement_and_exact_clean_bytes(tmp_path, monk
     assert stat.S_IMODE(path.stat().st_mode) == 0o744
 
 
+def test_crash_immediately_after_atomic_replace_leaves_the_whole_new_document(tmp_path, monkeypatch):
+    path = tmp_path / "document.md"
+    path.write_bytes(b"# Old\n")
+    result = prepared(path)
+    replace = beacon_edits.os.replace
+    def replace_then_crash(*a, **kw):
+        replace(*a, **kw)
+        raise SimulatedCrash("after replace")
+    with monkeypatch.context() as patch:
+        patch.setattr(beacon_edits.os, "replace", replace_then_crash)
+        with pytest.raises(SimulatedCrash):
+            mdr.publish_generated_markdown_beacons(result["publication_plan"])
+    assert path.read_bytes() == result["final_bytes"]
+    assert not list(tmp_path.glob(".beacon_atomic_*"))
+    other = tmp_path / "other.md"
+    other.write_bytes(b"# Old\n")
+    assert mdr.publish_generated_markdown_beacons(prepared(other)["publication_plan"])["success"]
+
+
+def test_forest_only_span_omission_keeps_node_identity_and_verbatim_unknown_metadata(tmp_path):
+    path = tmp_path / "document.md"
+    path.write_bytes(b"# Good\n")
+    note = "\n".join(["BEACON (MD SPAN)", "id: source-span", "kind: span", "slice_labels: span",
+                       "start_snippet: opaque snippet", "future_field: opaque original", "---", "SPAN TEXT:", "body"])
+    span = {"id": "span-node", "name": "Span #span", "note": note}
+    forest = {"children": [heading("Good #good", "good", children=[span])]}
+    results, warnings = mdr.reapply_markdown_ast_beacons(str(path), forest)
+    assert results[0]["success"]
+    omission, = [w["omission"] for w in warnings if w.get("type") == "beacon_omission"]
+    assert omission["node_id"] == "span-node" and omission["id"] == "source-span"
+    assert omission["original_metadata"]["source_note"] == note
+    assert omission["owning_heading"]["md_path"] == ["# Good"]
+    assert attachments(path.read_bytes())[0][0]["id"] == "good"
+
+
 def test_compatibility_adapter_reads_once_publishes_once_and_returns_failed_headings(tmp_path, monkeypatch):
     path = tmp_path / "document.md"
     path.write_bytes(b"# Good\n\n# Other\n")

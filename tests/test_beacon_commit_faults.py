@@ -243,7 +243,7 @@ def test_process_death_leaves_old_or_whole_new_source(tmp_path, point):
 # the unwired server helper is not an owned reachable beacon publication path.
 OWNED_PATH_WRITE_INVENTORY = {
     ("beacon_edits.py", "commit_beacon_edit_plan"): (3, "the sole binary publisher"),
-    ("src/workflowy_mcp/markdown_generate_pipeline.py", "run_markdown_generate_pipeline"): (1, "protected phase-6 publication; outstanding U08/U09/J"),
+    ("src/workflowy_mcp/markdown_generate_pipeline.py", "run_markdown_generate_pipeline"): (1, "protected phase-6 early publication; U08 component ready, J R5 outstanding"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_job_payload"): (1, "job JSON, not source"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_append_log"): (1, "job log, not source"),
     ("nexus_map_codebase.py", "<module>"): (1, "__main__ CLI JSON output, not daemon source publication"),

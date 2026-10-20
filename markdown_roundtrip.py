@@ -577,7 +577,7 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any], *, with_identi
 
     Default callers retain the legacy (name, rebuilt_note, md_path) tuples.
     ``with_identity`` returns every heading, tagged or not, with node identity,
-    source records and occurrence. Order matches ``nexus_to_tokens``' stable
+    source records, verbatim original note and occurrence. Order matches ``nexus_to_tokens``' stable
     priority walk, not a depth/path sort. Cached paths are evidence only; the
     generated target always uses the current ancestor chain.
     """
@@ -643,6 +643,7 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any], *, with_identi
                               "occurrence": counts[key], "node_id": node.get("id") or node.get("uuid"),
                               "tagged": _name_has_trailing_tags(raw_name),
                               "source_md_path": source_path, "source_occurrence": source_counts[source_key],
+                              "source_note": str(note),
                               "source_records": parse_beacon_note_metadata(note)})
 
         for child in sorted((c for c in node.get("children") or [] if isinstance(c, dict)),
@@ -735,6 +736,7 @@ def _markdown_span_sources(root):
             rows.append({"node_id": node.get("id") or node.get("uuid"), "name": node.get("name"),
                          "source_md_path": _extract_md_path_lines_from_note(node.get("note")) or path,
                          "source_occurrence": None,
+                         "source_note": str(node.get("note") or ""),
                          "source_records": parse_beacon_note_metadata(node.get("note")), "span": True})
             return
         for child in sorted((c for c in node.get("children") or [] if isinstance(c, dict)),
@@ -748,7 +750,7 @@ def _markdown_span_sources(root):
 
 
 def _markdown_block_position(block, index, source):
-    """Heading-relative evidence excludes metadata length and absolute line drift."""
+    """Heading-relative location distinguishes actual attachment from containment."""
     anchor = block.get("anchor") or next((a for a in reversed(index["anchors"])
                                          if a["line"] < block["record"]["line"]), None)
     path = source._extract_md_path_from_note(anchor["node"].get("note")) if anchor else None
@@ -761,6 +763,12 @@ def _markdown_block_position(block, index, source):
             "intervening_prose_lines": list(block["gap"]["prose_lines"])}
 
 
+# @beacon[
+#   id=markdown-generation@_markdown_generation_omissions,
+#   slice_labels=beacon-writeback,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Accounts for source beacons with original scanner fields raw metadata and verbatim node notes; matches physical heading plus occurrence rather than equal id alone and returns unsupported span omissions and prose-relative AST relocation rows with manual actions; no relocation policy or IO.,
+# ]
 def _markdown_generation_omissions(previous, final, root, headings, outcomes):
     """Account for source records individually, never correlate solely by equal id.
 
@@ -813,6 +821,7 @@ def _markdown_generation_omissions(previous, final, root, headings, outcomes):
             record["wrapper_range"][0] if record.get("wrapper_range") else record["opener_range"][0]:
             record["wrapper_range"][1] if record.get("wrapper_range") else record["read_end"]].hex(),
                     "record": record, "note_record": entry["metadata"] if entry else None,
+                    "source_note": heading.get("source_note"),
                     "paired_closes": [{"record": r, "raw_bytes_hex": previous.raw_bytes[
                         r["wrapper_range"][0] if r.get("wrapper_range") else r["opener_range"][0]:
                         r["wrapper_range"][1] if r.get("wrapper_range") else r["read_end"]].hex()}
@@ -856,7 +865,7 @@ def _markdown_generation_omissions(previous, final, root, headings, outcomes):
                      "file": previous.canonical_path, "id": metadata.get("id"),
                      "kind": metadata.get("kind"), "effective_kind": "span" if heading.get("span") else "ast",
                      "owning_heading": {"md_path": heading["source_md_path"], "occurrence": heading["source_occurrence"]},
-                     "original_metadata": {"note_record": metadata},
+                     "original_metadata": {"note_record": metadata, "source_note": heading.get("source_note")},
                      "reason": "reverse_markdown_span_not_supported" if heading.get("span") else
                      "heading_tags_removed" if not heading.get("tagged") else "heading_not_rehydrated",
                      "available_actions": actions})
@@ -1025,6 +1034,12 @@ def _normalize_generated_markdown_eof(text):
     return _markdown_eof_preparation(source_snapshot_from_bytes(text.encode("utf-8"), "generated.md"))["final_bytes"].decode("utf-8")
 
 
+# @beacon[
+#   id=markdown-generation@_plan_markdown_duplicate_resolution,
+#   slice_labels=beacon-writeback,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Pure phase-7.5 authority returns U05 current duplicate choices without renaming and delegates only a caller-selected finding resolution to U06's paired byte plan; projects chosen physical opener counts without an automatic keeper.,
+# ]
 def _plan_markdown_duplicate_resolution(snapshot, selected_resolution=None):
     """U05 current choices, optionally ONE explicit U06 request; never a keeper policy.
 
