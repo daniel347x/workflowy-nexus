@@ -199,7 +199,8 @@ def _install_launch_mocks(
 
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: str(jobs_root))
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (account, {}))
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=jobs_root, account=account, client=client)
     # The status view under test scans this directory.
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs_root))
 
@@ -227,13 +228,7 @@ def _install_launch_mocks(
 
     monkeypatch.setattr(server, "_carto_select_snapshot", _freshness)
 
-    spawned: list[dict] = []
-
-    async def _fake_spawn(**kwargs):
-        spawned.append(kwargs)
-        return {"success": True, "pid": 4242}
-
-    monkeypatch.setattr(gov, "_spawn_governed_worker", _fake_spawn)
+    spawned = fixture.calls
 
     finalize_calls: list[str] = []
     real_finalize = gov.finalize_claim_async
@@ -628,7 +623,7 @@ def _install_bulk_apply_scaffolding(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (ACCOUNT_A, {}))
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: ACCOUNT_A)
     monkeypatch.setattr(
         server, "_build_bulk_visible_root_from_payload", lambda _payload: {"id": "file"}
     )
@@ -646,11 +641,11 @@ def _install_bulk_apply_scaffolding(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", _no_refresh)
-    monkeypatch.setattr(
-        server,
-        "get_client",
-        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
-    )
+    from n07_job_harness import install_legacy_task_fixture
+    install_legacy_task_fixture(monkeypatch, jobs=jobs, account=ACCOUNT_A)
+    monkeypatch.setattr(server, "_collect_bulk_visible_apply_groups", lambda *args, **kwargs: (
+        {"file": {"file_node": {"id": "file"}, "nodes": [{"id": "candidate"}]}}, [], 0,
+    ))
 
     bulk_calls: list[tuple] = []
 
@@ -802,7 +797,7 @@ async def test_bulk_apply_clean_run_keeps_clean_shapes(tmp_path, monkeypatch):
     fx = _install_bulk_apply_scaffolding(tmp_path, monkeypatch)
 
     # The clean path runs the (spied) bulk operation to completion.
-    async def _clean_bulk(job_file, root_node, mode):
+    async def _clean_bulk(job_file, root_node, mode, **kwargs):
         payload = json.loads(Path(job_file).read_text(encoding="utf-8"))
         payload["status"] = "completed"
         payload["error"] = None

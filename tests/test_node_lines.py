@@ -64,7 +64,7 @@ def test_read_live_window_and_handle_grammar(monkeypatch, handle):
     result = dispatch("read", {"node_handle": handle, "offset": 98, "limit": 3, "with_line_numbers": True})
     assert result == " 99 | line 99\n100 | line 100\n101 | line 101"
     client.get_node.assert_awaited_once_with(ROOT)
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     client.update_node.assert_not_awaited()
     assert current_operation_cache(required=False) is None
 
@@ -136,7 +136,7 @@ def test_search_single_live_decoding_and_merged_context(monkeypatch, handle):
         "\n\nPagination: offset=0; returned_matches=2; returned_occurrences=3; has_more=false; next_offset=null."
     )
     client.get_node.assert_awaited_once_with(ROOT)
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
 
 
 @pytest.mark.parametrize("query,extra,expected_lines", [
@@ -195,7 +195,7 @@ def test_search_subtree_pinned_read_only_hides_completed_by_default(monkeypatch)
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_search_subtree_include_completed_restores_completed(monkeypatch):
@@ -344,7 +344,7 @@ def test_cache_publication_during_resolution_cannot_change_search_generation(mon
     assert ("hit ROOT" in result) is (offset == 0)
     assert "hit C" in result
     assert "NEW GENERATION" not in result
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_search_registry_contract_and_exact_unpack(monkeypatch):
@@ -456,7 +456,8 @@ def test_page_through_more_than_200_live_matches(monkeypatch, query, extra):
         offset = next_offset
     assert sizes == [200, 200, 51]
     assert numbers == list(range(2, 903, 2))
-    assert client.get_node.await_count == client._adopt_coherence_head.await_count == 3
+    assert client.get_node.await_count == 3
+    assert client._adopt_coherence_head.await_count == 0
     assert client._cache_view_publisher.capture() is view
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
@@ -506,7 +507,7 @@ def test_subtree_page_global_order_end_and_no_publication(monkeypatch, include_c
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_offset_applies_after_name_filter_without_pruning_children(monkeypatch):
@@ -769,7 +770,8 @@ def test_each_page_reads_live_source_again_without_retaining_snapshot(monkeypatc
     second = dispatch("search", {**params, "offset": 1})
     assert "2 | hit A" in second
     assert page_metadata(second) == (1, 1, True, 2)
-    assert client.get_node.await_count == client._adopt_coherence_head.await_count == 2
+    assert client.get_node.await_count == 2
+    assert client._adopt_coherence_head.await_count == 0
     assert current_operation_cache(required=False) is None
 
 
@@ -790,7 +792,7 @@ def test_each_subtree_page_adopts_current_view_without_retaining_prior_view(monk
     second = dispatch("search", {**params, "offset": 1})
     assert "1 | hit NEW A" in second
     assert page_metadata(second) == (1, 1, True, 2)
-    assert client._adopt_coherence_head.await_count == 2
+    assert client._adopt_coherence_head.await_count == 0
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     assert current_operation_cache(required=False) is None

@@ -1,21 +1,16 @@
 # @beacon[
 #   id=package-loading@main-module-bootstrap,
 #   role=__main__.py import-and-run bootstrap,
-#   slice_labels=nexus-loading-flow,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=Package entrypoint for `python -m workflowy_mcp` / `workflowy-mcp`: parse --transport (stdio default | http daemon), import the FastMCP app from server.py and run it,
+#   comment=Package entrypoint: resolve shim by default or explicit full stdio/HTTP; the shim branch returns before WSL refusal and heavy server import.,
 # ]
-"""Main entry point for WorkFlowy MCP Server.
+"""Package entry for Workflowy MCP: the stdio shim by default.
 
-Two transports, one server:
+workflowy-mcp and python -m workflowy_mcp use the same selection: shim by default, --transport stdio for the guarded full stdio server, or --transport http for the guarded HTTP daemon. WORKFLOWY_MCP_TRANSPORT supplies the selector when the CLI omits it. workflowy-mcp-shim remains an explicit proxy entry.
 
-* ``workflowy-mcp``                      -> stdio (default; unchanged behaviour)
-* ``workflowy-mcp --transport http``     -> the single Streamable-HTTP **daemon**
-  (also selectable via ``WORKFLOWY_MCP_TRANSPORT=http``); see ``daemon.py``.
-
-stdio-only hosts should launch ``workflowy-mcp-shim`` (``shim.py``) instead,
-which finds-or-boots the daemon and proxies to it.
+Only full transports refuse WSL before importing the app. The shim never imports server.py; WSL shims attach to the native-host daemon without locally spawning it.
 """
 
 from __future__ import annotations
@@ -27,15 +22,15 @@ import sys
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="workflowy-mcp",
-        description="NEXUS Workflowy MCP server (stdio by default; --transport http runs the single daemon).",
+        description="NEXUS Workflowy MCP: stdio shim by default; explicit stdio or http starts a guarded full server.",
     )
     parser.add_argument(
         "--transport",
-        choices=["stdio", "http"],
+        metavar="TRANSPORT",
         default=None,
-        help="stdio (default) or http (Streamable-HTTP daemon). Env: WORKFLOWY_MCP_TRANSPORT.",
+        help="shim (default), stdio (guarded full server), or http (Streamable-HTTP daemon). CLI overrides WORKFLOWY_MCP_TRANSPORT; unknown values warn and use shim.",
     )
-    parser.add_argument("--host", default=None, help="HTTP bind host (env WORKFLOWY_MCP_HTTP_HOST, default 0.0.0.0).")
+    parser.add_argument("--host", default=None, help="HTTP bind host; also the shim dial fallback unless WORKFLOWY_MCP_HTTP_DIAL_HOST is set (default 0.0.0.0).")
     parser.add_argument("--port", type=int, default=None, help="HTTP port (env WORKFLOWY_MCP_HTTP_PORT, default 8766).")
     parser.add_argument("--path", default=None, help="HTTP path (env WORKFLOWY_MCP_HTTP_PATH, default /mcp).")
     return parser.parse_args(argv)
@@ -46,10 +41,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 #   role=main,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Exact package entrypoint reached by `python -m workflowy_mcp`: stdio unless --transport http / WORKFLOWY_MCP_TRANSPORT=http selects the daemon,
+#   comment=Delegates once to shim.main or enters the existing guarded full app after WSL refusal; package and console share this dispatch.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Run the MCP server over stdio (default) or as the HTTP daemon."""
+    """Dispatch to the existing shim by default; refuse WSL before either full-server import."""
     import os
 
     from workflowy_mcp import daemon as _daemon
@@ -64,6 +59,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.path is not None:
         os.environ[_daemon.HTTP_PATH_ENV_VAR] = args.path
     transport = _daemon.resolve_transport(args.transport)
+
+    if transport == "shim":
+        from workflowy_mcp import shim as _shim
+
+        _shim.main()
+        return
+
+    from workflowy_mcp.server_bootstrap import refuse_wsl_server
+
+    refuse_wsl_server("full server")
 
     # Import here (not at module top) so `--help` and argument errors never
     # pay for building the whole FastMCP app.

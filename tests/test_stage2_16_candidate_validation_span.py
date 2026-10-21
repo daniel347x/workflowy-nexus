@@ -33,10 +33,16 @@ from functools import wraps
 from pathlib import Path
 
 import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 from coherence_harness import (
     ACCOUNT_A,
     NOW,
     make_coherence_root,
+    seed_publication_record,
+    s02_append,
+    s02_fetch,
+    s02_make_export,
+    RecordedSleep,
     s02_node,
     touch,
     wait_for_file,
@@ -50,14 +56,10 @@ from stage2_harness import (
 
 import workflowy_mcp.coherence.epoch_publisher as epoch_publisher
 from workflowy_mcp.coherence import (
-    REFRESH_CUT_SCHEMA_VERSION,
-    RefreshCutToken,
-    RefreshPublicationClaim,
-    new_claim_id,
     new_epoch_id,
     publish_epoch,
     read_manifest,
-    write_refresh_claim,
+    run_full_refresh,
 )
 from workflowy_mcp.coherence.errors import (
     CoherenceSchemaError,
@@ -89,40 +91,18 @@ def _snapshot_dir(tmp_path: Path) -> Path:
 
 
 def _plant_full_refresh_claim(paths, *, target_epoch_id: str | None = None):
-    """Write one active full-refresh claim whose persisted cut matches the
+    """Seed one active full-refresh record whose in-memory cut matches the
     current manifest (the A5.2 self-defense guards require it)."""
 
-    manifest = read_manifest(paths, required=True)
-    cut = RefreshCutToken(
-        schema_version=REFRESH_CUT_SCHEMA_VERSION,
-        account_scope_id=ACCOUNT_A,
-        epoch_number=manifest.epoch_number,
-        epoch_id=manifest.epoch_id,
-        journal_head_seq=manifest.journal_head_seq,
-        hard_barrier_generation=0,
-        external_dirt_generation=0,
-        captured_at=NOW,
-    )
-    claim = RefreshPublicationClaim(
-        schema_version=1,
-        account_scope_id=ACCOUNT_A,
-        claim_id=new_claim_id(),
-        owner_pid=os.getpid(),
-        owner_pid_create_time=1.0,
-        refresh_kind="system",
+    return seed_publication_record(
+        paths,
         status="publishing",
-        cut_token=cut,
         requested_hard_generation=0,
         requested_external_generation=0,
-        target_epoch_number=manifest.epoch_number + 1,
         target_epoch_id=target_epoch_id or new_epoch_id(),
         started_at=NOW,
         updated_at=NOW,
-        result=None,
-        candidate_snapshot_path=None,
     )
-    write_refresh_claim(paths, claim)
-    return claim
 
 
 def _write_candidate(paths, snapshot_dir: Path, claim, *, nodes, incorporated: int = 0):
@@ -413,121 +393,71 @@ async def test_in_lock_span_dwarfs_outside_read_span(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Real two-process publisher-contention latency proof
+# In-process publisher/appender contention latency proof
 # ---------------------------------------------------------------------------
 
-_PUBLISHER_ACTOR = (
-    "import asyncio, os, sys, time\n"
-    "sys.path.insert(0, sys.argv[2] + '/tests')\n"
-    "from contextlib import asynccontextmanager\n"
-    "from pathlib import Path\n"
-    "root = Path(sys.argv[1])\n"
-    'os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(root)\n'
-    "from coherence_harness import (\n"
-    "    ACCOUNT_A, RecordedSleep, make_coherence_root, s02_fetch, s02_make_export,\n"
-    "    s02_node, touch, wait_for_file,\n"
-    ")\n"
-    "from stage2_harness import write_result\n"
-    "from workflowy_mcp.coherence import run_full_refresh\n"
-    "import workflowy_mcp.coherence.epoch_publisher as epoch_publisher\n"
-    + """
-paths = make_coherence_root(root / "w", ACCOUNT_A)
-touch(root / "pid_publisher", str(os.getpid()))
+@async_test
+async def test_real_two_process_publisher_contention(tmp_path, monkeypatch):
+    """Historical name: two tasks rendezvous after proof, before actual lock.
 
-state = {"held": False, "in_lock": 0.0, "candidate_opens_under_lock": 0}
-real_lock = epoch_publisher.coherence_lock_async
-
-
-@asynccontextmanager
-async def _timed_lock(paths_arg):
-    global state
-    start = time.perf_counter()
-    state["held"] = True
-    try:
-        async with real_lock(paths_arg):
-            yield
-    finally:
-        state["held"] = False
-        state["in_lock"] += time.perf_counter() - start
-
-
-epoch_publisher.coherence_lock_async = _timed_lock
-
-from pathlib import Path as _P
-_real_open = _P.open
-
-
-def _open(self, *args, **kwargs):
-    if state["held"] and "snapshot" in str(self):
-        state["candidate_opens_under_lock"] += 1
-    return _real_open(self, *args, **kwargs)
-
-
-_P.open = _open
-
-nodes = [s02_node(f"n{i}", name=f"node-{i}", note="x" * 240) for i in range(200_000)]
-outcome = asyncio.run(run_full_refresh(
-    paths=paths,
-    fetch=s02_fetch(s02_make_export(nodes)),
-    refresh_kind="system",
-    settle_seconds=0.0,
-    snapshot_dir=str(root / "snap"),
-    sleep=RecordedSleep(),
-    poll_seconds=0.05,
-))
-write_result(root / "publisher_result.json", {
-    "published": outcome is not None and outcome.status == "published",
-    "epoch_number": None if outcome is None else outcome.epoch_number,
-    "in_lock_seconds": state["in_lock"],
-    "candidate_opens_under_lock": state["candidate_opens_under_lock"],
-})
-touch(root / "publisher_done")
-"""
-)
-
-_APPENDER_ACTOR = (
-    "import os, sys, time\n"
-    "sys.path.insert(0, sys.argv[2] + '/tests')\n"
-    "from pathlib import Path\n"
-    "root = Path(sys.argv[1])\n"
-    'os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(root)\n'
-    "from coherence_harness import (\n"
-    "    ACCOUNT_A, make_coherence_root, s02_append, touch, wait_for_file,\n"
-    ")\n"
-    "from stage2_harness import write_result\n"
-    + """
-paths = make_coherence_root(root / "w", ACCOUNT_A)
-touch(root / "pid_appender", str(os.getpid()))
-elapsed = []
-for _ in range(6):
-    start = time.perf_counter()
-    s02_append(paths)
-    elapsed.append(time.perf_counter() - start)
-write_result(root / "appender_result.json", {
-    "appended": len(elapsed),
-    "max_elapsed": max(elapsed),
-})
-touch(root / "appender_done")
-"""
-)
-
-
-def test_real_two_process_publisher_contention(tmp_path):
-    """REAL_MULTIPROCESS latency/regression proof: a large-candidate
-    publisher (real subprocess) races a journal appender (real
-    subprocess).  Both succeed; the publisher's own in-lock window
-    (measured INSIDE the actor) stays a tiny fraction of its outside
-    reparse, and ZERO candidate reads occur under its coherence mutex."""
+    Six real appends, original span/latency bounds and zero candidate opens
+    under the coherence mutex remain the oracles; only PID geometry retires.
+    """
     root = tmp_path / "share"
     root.mkdir(parents=True)
-    touch(root / "pid_parent", str(os.getpid()))
+    paths = make_coherence_root(root / "w", ACCOUNT_A)
+    proof_ready, first_append = asyncio.Event(), asyncio.Event()
+    state = {"held": False, "in_lock": 0.0, "candidate_opens_under_lock": 0}
+    real_lock = epoch_publisher.coherence_lock_async
+    real_open = Path.open
 
-    publisher = launch_actor(_PUBLISHER_ACTOR, str(root), str(REPO))
-    assert wait_for_file(root / "pid_publisher", timeout=60)
-    appender = launch_actor(_APPENDER_ACTOR, str(root), str(REPO))
+    @asynccontextmanager
+    async def timed_lock(paths_arg):
+        # publish_epoch has finished its outside proof at this exact seam.
+        proof_ready.set()
+        await first_append.wait()
+        start = time.perf_counter()
+        state["held"] = True
+        try:
+            async with real_lock(paths_arg):
+                yield
+        finally:
+            state["held"] = False
+            state["in_lock"] += time.perf_counter() - start
+
+    def counted_open(path, *args, **kwargs):
+        if state["held"] and "snapshot" in str(path):
+            state["candidate_opens_under_lock"] += 1
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(epoch_publisher, "coherence_lock_async", timed_lock)
+    monkeypatch.setattr(Path, "open", counted_open)
+
+    async def append_six():
+        await proof_ready.wait()
+        elapsed = []
+        for _ in range(6):
+            start = time.perf_counter()
+            s02_append(paths)
+            elapsed.append(time.perf_counter() - start)
+            first_append.set()
+            await asyncio.sleep(0)
+        return {"appended": len(elapsed), "max_elapsed": max(elapsed)}
+
+    nodes = [s02_node(f"n{i}", name=f"node-{i}", note="x" * 240) for i in range(200_000)]
+    publisher = asyncio.create_task(run_full_refresh(
+        paths=paths, fetch=s02_fetch(s02_make_export(nodes)), refresh_kind="system",
+        settle_seconds=0.0, snapshot_dir=str(root / "snap"), sleep=RecordedSleep(), poll_seconds=0.05,
+    ))
+    appender = asyncio.create_task(append_six())
     try:
-        pub = read_result(root / "publisher_result.json", timeout=300)
-        app = read_result(root / "appender_result.json", timeout=120)
+        outcome, app = await asyncio.wait_for(asyncio.gather(publisher, appender), 300)
+        pub = {
+            "published": outcome is not None and outcome.status == "published",
+            "epoch_number": None if outcome is None else outcome.epoch_number,
+            "in_lock_seconds": state["in_lock"],
+            "candidate_opens_under_lock": state["candidate_opens_under_lock"],
+        }
 
         assert pub["published"] is True
         assert pub["epoch_number"] == 1
@@ -544,9 +474,7 @@ def test_real_two_process_publisher_contention(tmp_path):
         assert app["appended"] == 6
         assert app["max_elapsed"] < 2.0
 
-        pids = collect_distinct_pids(root, ["parent", "publisher", "appender"])
-        assert len(set(pids.values())) == 3
     finally:
-        touch(root / "test_done")
-        finish_actor(publisher, label="large-candidate publisher")
-        finish_actor(appender, label="journal appender")
+        from workflowy_mcp.coherence import refresh_authority as ra
+        await asyncio.gather(publisher, appender, return_exceptions=True)
+        ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)

@@ -189,10 +189,16 @@ async def _publish_base_via_refresh(client, tmp_path: Path, nodes):
 
 @async_test
 async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monkeypatch):
-    """§13.1: selection comes from the manifest even when a newer
-    unreferenced timestamped file exists."""
+    """§13.1/N07: select the daemon's live view, never a newer disk file."""
+    from coherence_harness import publish_fixture_head
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("live-basis selection bootstrapped a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
+    publish_fixture_head(client, client._coherence_paths())
     # A lexically NEWER unreferenced legacy file must never be selected.
     newer = snapshot_dir / "99999999-999999-999999_pid1_nodes_export_snapshot.json"
     newer.write_text(
@@ -224,14 +230,21 @@ async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monke
     assert ids == {"base-node"}
     assert selection["snapshot_lineage"]["epoch_number"] == 1
     assert selection["freshness_disposition"] == "performed"
+    assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
 
 
 @async_test
 async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
-    """§8/§13.1: toggle ON + usable manifest base → skipped freshness, but the
-    selection is still the manifest lineage."""
+    """§8/§13.1/N07: skip only freshness; borrow the live manifest-linked view."""
+    from coherence_harness import publish_fixture_head
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("skipped live basis loaded a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
+    publish_fixture_head(client, client._coherence_paths())
     monkeypatch.setattr(server, "get_client", lambda: client)
     server._set_cache_refresh_skip(True, 60.0)
     try:
@@ -245,6 +258,7 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
         assert selection["freshness_disposition"] == "skipped"
         assert set(selection["cache_by_id"]) == {"base-node"}
         assert selection["snapshot_lineage"]
+        assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
     finally:
         server._set_cache_refresh_skip(False, 0.0)
 
@@ -253,6 +267,12 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
 async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monkeypatch):
     """§8: toggle ON but NO usable manifest base → the preflight refresh is
     required anyway (the toggle never suppresses into emptiness)."""
+    from coherence_harness import publish_fixture_head
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("required live basis loaded a worker snapshot")
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     # No manifest base exists (bootstrap state).
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -287,6 +307,7 @@ async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monke
             expected_epoch_id=manifest.epoch_id,
             expected_head_seq=manifest.journal_head_seq,
         )
+        publish_fixture_head(client, paths)
 
     monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", fake_request)
     monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", fake_quiescent)
@@ -296,6 +317,7 @@ async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monke
         assert calls == ["request"]
         assert selection["freshness_disposition"] == "performed"
         assert set(selection["cache_by_id"]) == {"after-refresh"}
+        assert selection["cache_by_id"] is client._cache_view_publisher.capture().nodes_by_id
     finally:
         server._set_cache_refresh_skip(False, 0.0)
 
@@ -353,7 +375,12 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
     )
 
     async def freshness():
-        return {"snapshot_path": snapshot_path, "freshness_disposition": "performed"}
+        return {"snapshot_path": snapshot_path, "freshness_disposition": "performed",
+                "snapshot_lineage": {"account_scope_id": ACCOUNT_A, "epoch_number": 1,
+                                     "epoch_id": "f" * 32, "incorporated_through_seq": 7}}
+
+    async def capture_task(spec):
+        return {"success": True, "pid": 4242, "detached": False}
 
     await gov.launch_carto_refresh_job(
         root_uuid="file",
@@ -363,6 +390,7 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
             tmp_path / "repo" / "a.py", "file", {"file": {"id": "file"}}, kind="file"
         ),
         jobs_root=jobs_root,
+        schedule_job=capture_task,
         worker_script=worker,
         env={},
         freshness_callback=freshness,
@@ -449,17 +477,32 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
             "snapshot_path": str(tmp_path / "gesture.json"),
             "payload": {"nodes_export": {"nodes": []}},
             "nodes": [],
-            "cache_by_id": {"root": {"id": "root"}},
+            "cache_by_id": {
+                "root": {"id": "root", "note": f"Root: {tmp_path}"},
+                "f1": {"id": "f1", "parent_id": "root", "note": "Path: a.md"},
+                "f2": {"id": "f2", "parent_id": "root", "note": "Path: b.md"},
+            },
             "freshness_disposition": "gesture_performed",
             "snapshot_lineage": {"epoch_id": "f" * 32},
         }
 
-    async def fake_launch(root_uuid, *, selected_snapshot=None):
-        launched.append({"root_uuid": root_uuid, "selected_snapshot": selected_snapshot})
-        return {"success": True}
+    async def capture_task(spec):
+        launched.append({"root_uuid": spec.root_uuid, "selected_snapshot": dict(spec.selection_metadata)})
+        return {"success": True, "pid": 12345}
+
+    async def no_launch_dirt(*args, **kwargs):
+        return None
+
+    async def admit(**kwargs):
+        return {"claim": {"claim_id": "fixture-claim"}, "claim_path": str(tmp_path / "claim.json")}
 
     monkeypatch.setattr(server, "_carto_select_snapshot", fake_select)
-    monkeypatch.setattr(server, "_start_carto_markdown_generate_job", fake_launch)
+    monkeypatch.setattr(server, "_schedule_carto_job", capture_task)
+    monkeypatch.setattr(server, "_require_carto_launch_admission", no_launch_dirt)
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: "a" * 32)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(server, "_carto_admission_coherence_kwargs", lambda **kwargs: {})
+    monkeypatch.setattr(server, "admit_carto_job", admit)
 
     # S03-B: the bulk F12+3 WS front wraps the handler in a
     # cache_operation_boundary; install a boundary-capable client double.
@@ -502,7 +545,7 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
         {"node_id": "root", "walk_mode": "visible", "visible_tree": visible_tree}, ws
     )
     assert len(selections) == 1  # exactly ONE gesture-level selection
-    assert len(launched) == 2
+    assert len(launched) == 2, json.dumps(ws.messages)
     for child in launched:
         assert child["selected_snapshot"] is not None
         assert child["selected_snapshot"].get("snapshot_lineage") == {"epoch_id": "f" * 32}
@@ -511,44 +554,34 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
 
 
 @async_test
-async def test_phase8_inherited_child_never_refreshes(tmp_path):
-    """§13.4: the phase-8 inherited child performs ZERO freshness requests."""
-    jobs_root = tmp_path / "jobs"
-    snapshot_dir = tmp_path / "snapshots"
-    snapshot_dir.mkdir(parents=True)
-    worker = tmp_path / "worker.py"
-    worker.write_text("# worker\n", encoding="utf-8")
-    snapshot_path = write_snapshot_candidate(
-        snapshot_dir / "20260101-000000-000000_pid1_nodes_export_snapshot.json",
-        {"nodes": [s02_node("a")]},
-        account_scope_id=ACCOUNT_A,
-        epoch_number=1,
-        epoch_id="f" * 32,
-        incorporated_through_seq=0,
-        publication_kind="full_refresh",
-    )
-
-    async def forbidden_freshness():
-        raise AssertionError("phase-8 child must never request freshness")
-
-    await gov.launch_carto_refresh_job(
-        root_uuid="file",
-        mode="file",
-        account_scope_id=ACCOUNT_A,
-        footprint_factory=lambda _selection: gov.compute_footprint(
-            tmp_path / "repo" / "a.py", "file", {"file": {"id": "file"}}, kind="file"
-        ),
-        jobs_root=jobs_root,
-        worker_script=worker,
-        env={},
-        freshness_callback=None,
-        inherited_snapshot_path=snapshot_path,
-        popen_factory=lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("stop after admission")
-        ),
-    )
-    job_files = list(jobs_root.glob("*.json"))
-    assert job_files
-    payload = json.loads(job_files[0].read_text(encoding="utf-8"))
-    assert payload.get("freshness_disposition") == "inherited_parent"
-    assert payload.get("snapshot_lineage", {}).get("epoch_id") == "f" * 32
+async def test_phase8_inline_inherits_parent_without_refresh(tmp_path, monkeypatch):
+    """N07 §9.4: parent pin/task/claim, ZERO new freshness or child artifact."""
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable, make_coherence_root
+    from workflowy_mcp.carto_job_runtime import CartoJobControl, CartoJobContext, carto_job_scope
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.markdown_generate_pipeline import _run_phase8_refresh_inline
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    seen = []
+    async def refresh(**kwargs):
+        seen.append((asyncio.current_task(), current_operation_cache(), kwargs))
+        return {"success": True}
+    client = make_boundary_capable(SimpleNamespace(_coherence_paths=lambda: paths,
+                                                  refresh_file_node_beacons=refresh), nodes=[s02_node("file")])
+    def forbidden(*args, **kwargs):
+        raise AssertionError("inline phase8 requested freshness, a child or file bootstrap")
+    monkeypatch.setattr(server, "_carto_select_snapshot", forbidden)
+    monkeypatch.setattr(gov, "launch_carto_refresh_job", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    control = CartoJobControl(task=asyncio.current_task())
+    context = CartoJobContext(tmp_path / "parent.json", tmp_path, None, control, claim_id="parent-claim")
+    with carto_job_scope(context):
+        async with cache_operation_boundary(client, "parent-markdown") as parent:
+            result = await _run_phase8_refresh_inline(client, job_context=context, root_uuid="file")
+            assert seen == [(asyncio.current_task(), parent, {"file_node_id": "file", "dry_run": False,
+                "cancel_callback": control.user_cancel_requested, "carto_claim_id": "parent-claim"})]
+            assert current_operation_cache() is parent
+    assert result["execution"] == "inline" and result["status"] == "completed"
+    assert control.may_have_workflowy_effects is True
+    assert not list(tmp_path.glob("*.json"))
+    assert "post_refresh_job_id" not in result and "continuation_live" not in result

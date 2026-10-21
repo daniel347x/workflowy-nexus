@@ -170,46 +170,6 @@ class _ClockStep:
         assert self._injected, "the scenario never stamped its live holder"
 
 
-@LINUX_ONLY
-@pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
-def test_l2_refresh_successor_serializes_survives_clock_step(tmp_path, monkeypatch, step):
-    """The newer-generation successor lock under a ±1 s btime step: the live
-    active publisher is NEVER recovered as dead; exactly one successor."""
-    import test_coherence_s02_refresh_claim as s02
-
-    injection = _ClockStep(monkeypatch, step)
-    original = s02._fake_claim
-
-    def stamping_fake_claim(*args, **kwargs):
-        claim = original(*args, **kwargs)  # the live owner is stamped...
-        injection.inject()  # ...then the clock steps
-        return claim
-
-    monkeypatch.setattr(s02, "_fake_claim", stamping_fake_claim)
-    s02.test_newer_generation_serializes_exactly_one_successor(tmp_path)
-    injection.assert_used()
-
-
-@LINUX_ONLY
-@pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
-def test_l2_compat_patch_gate_survives_clock_step(tmp_path, monkeypatch, step):
-    """The compat-patch dedupe-forbiddance lock under a ±1 s btime step: the
-    live full-refresh owner still gates the compat patch (RefreshClaimError)."""
-    import test_coherence_s02_refresh_claim as s02
-
-    injection = _ClockStep(monkeypatch, step)
-    original = s02._fake_claim
-
-    def stamping_fake_claim(*args, **kwargs):
-        claim = original(*args, **kwargs)
-        injection.inject()
-        return claim
-
-    monkeypatch.setattr(s02, "_fake_claim", stamping_fake_claim)
-    s02.test_compat_patch_never_dedupes_with_full_refresh(tmp_path)
-    injection.assert_used()
-
-
 # ---------------------------------------------------------------------------
 # L3 — death, reuse and boot mismatch still classify dead end-to-end
 # ---------------------------------------------------------------------------
@@ -246,38 +206,6 @@ def _prove_q3_owner_reaping(root, owner):
         with pytest.raises(AssertionError):
             _q3_owner_reaping_witness(root / "neutralized", owner)
     _q3_owner_reaping_witness(root / "restored", owner)
-
-
-def test_l3_genuinely_dead_refresh_owner_recovers_through_real_flow(tmp_path):
-    from coherence_harness import RecordedSleep, make_coherence_root, s02_fetch, s02_make_export
-    from test_coherence_s02_refresh_claim import _fake_claim
-    from workflowy_mcp.coherence import read_manifest, run_full_refresh
-
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    dead = dead_identity()
-    _fake_claim(
-        paths,
-        status="downloading",
-        owner_pid=dead.pid,
-        owner_pid_create_time=dead.create_time,
-        owner_start_ticks=dead.start_ticks,
-        owner_boot_id=dead.boot_id,
-    )
-    calls: list[int] = []
-    outcome = asyncio.run(
-        run_full_refresh(
-            paths=paths,
-            fetch=s02_fetch(s02_make_export([]), calls),
-            settle_seconds=0,
-            snapshot_dir=tmp_path / "snapshots",
-            sleep=RecordedSleep(),
-            poll_seconds=0.02,
-        )
-    )
-    assert outcome.status == "published"
-    assert outcome.successor_refresh_performed is True
-    assert calls == [1]
-    assert read_manifest(paths, required=True).epoch_number == 1
 
 
 def test_l3_pid_reuse_is_dead_end_to_end(tmp_path):
@@ -395,34 +323,6 @@ def test_l5_platform_identity_probe_stable_and_shaped():
 # ---------------------------------------------------------------------------
 # L6 — refusal, never fabrication
 # ---------------------------------------------------------------------------
-
-
-def test_l6_identity_failure_refuses_refresh_claim_before_persist(tmp_path, monkeypatch):
-    """Identity-reader failure at acquisition -> RefreshClaimError BEFORE any
-    claim persists (extends test_coherence_s02_refresh_claim.py's A3 lock)."""
-    from coherence_harness import RecordedSleep, make_coherence_root, s02_fetch, s02_make_export
-    from workflowy_mcp.coherence import read_refresh_claim, run_full_refresh
-    from workflowy_mcp.coherence.errors import RefreshClaimError
-
-    def _failing_identity():
-        raise gov.ProcessIdentityError("identity unavailable")
-
-    monkeypatch.setattr(gov, "current_process_identity", _failing_identity)
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    calls: list[int] = []
-    with pytest.raises(RefreshClaimError):
-        asyncio.run(
-            run_full_refresh(
-                paths=paths,
-                fetch=s02_fetch(s02_make_export([]), calls),
-                settle_seconds=0,
-                snapshot_dir=tmp_path / "snapshots",
-                sleep=RecordedSleep(),
-                poll_seconds=0.02,
-            )
-        )
-    assert calls == []
-    assert read_refresh_claim(paths) is None
 
 
 # ---------------------------------------------------------------------------

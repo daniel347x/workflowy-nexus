@@ -50,6 +50,16 @@ BASES = ["wfy-ns"]
 LOCAL_WORDS = ["local"]
 FAV_WORDS = ["fav"]
 DEP_WORDS = ["deprecated"]
+REGION_DOCK = "dddddddd-1111-4111-8111-111111111111"
+REGION_PARENT = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.fixture(autouse=True)
+def _region_boundaries(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    legacy_region_fronts(monkeypatch, tmp_path,
+        nodes=[{"id": key, "parent_id": None} for key in (REGION_DOCK, REGION_PARENT)],
+        entries=("_anchor_dock_update_impl", "_anchor_dock_create_impl"))
 
 
 # ---------------------------------------------------------------------------
@@ -929,26 +939,26 @@ def _update_env(monkeypatch, live_name, reply=None, bases=("wfy-ns", "mealplan-d
     monkeypatch.setattr(server, "_resolve_note_session_config", _config)
 
     async def _resolve(value, **_kw):
-        return value
+        return REGION_DOCK if value == "D" else value
 
     monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
     monkeypatch.setattr(
         server, "_anchor_cache_by_id",
-        lambda: {"D": {"id": "D", "name": live_name}},
+        lambda: {REGION_DOCK: {"id": REGION_DOCK, "name": live_name}},
     )
     monkeypatch.setattr(
         server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"}
     )
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve_mutator(node_id, *, label, required=True):
+    async def _resolve_mutator(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve_mutator)
 
     client = MagicMock()
-    client.get_node = AsyncMock(return_value=WorkFlowyNode(id="D", name=live_name))
-    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    client.get_node = AsyncMock(return_value=WorkFlowyNode(id=REGION_DOCK, name=live_name))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id=REGION_DOCK))
     monkeypatch.setattr(server, "get_client", lambda: client)
     return client
 
@@ -1235,7 +1245,11 @@ def test_dock_create_impl_resolves_configured_favorite_word(monkeypatch):
             seen.update(kwargs)
             return {"success": True, "nodes_created": 1, "root_node_ids": ["N"]}
 
-    monkeypatch.setattr(server, "get_client", lambda: _Client())
+    client = _Client()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    async def _resolve_parent(value, **_kw):
+        return REGION_PARENT
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve_parent)
     asyncio.run(server._anchor_dock_create_impl(
         "Topic", "desc", local=True, favorite=True,
     ))

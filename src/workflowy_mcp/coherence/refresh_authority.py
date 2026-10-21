@@ -1,11 +1,11 @@
 """Refresh authority (S02 §7/§9/§10/§12).
 
-The machine-wide, account-scoped orchestration for every authoritative
+The in-process, account-scoped orchestration for every authoritative
 ``/nodes-export`` refresh and every transitional narrow-patch publication:
 
-- ONE fixed-path refresh-publication claim per account serializes/dedupes
-  all full refreshes machine-wide: a request whose required generations are
-  covered by the ACTIVE claim's cut JOINS it (one download, both callers
+- ONE in-memory publication record per account serializes/dedupes
+  all full refreshes in-process: a request whose required generations are
+  covered by the ACTIVE record's cut JOINS it (one download, both callers
   succeed); a request requiring a newer generation waits for the active
   publisher and then acquires exactly one successor; ``compat_patch``
   publications never dedupe — they serialize fully.
@@ -30,17 +30,20 @@ import asyncio
 import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
-from .. import carto_job_governance as gov
 from .canonical_node import IngestionProfile, _dewhiten_text, canonicalize_nodes_export
 from .durable_io import DurableFileOps
 from .effects import ApplicationMode, SemanticEffect, apply_semantic_effects
 from .epoch_publisher import publish_epoch
 from .errors import (
     CoherenceError,
+    CoherenceAccountMismatchError,
+    CoherenceSchemaError,
     CoherenceStateMissingError,
+    ManifestConflictError,
     RefreshClaimError,
 )
 from .journal_store import (
@@ -48,32 +51,37 @@ from .journal_store import (
     _validate_committed_range,
     retire_incorporated_journal_records,
 )
-from .paths import CoherencePaths, coherence_lock_async
+from .paths import (
+    CoherencePaths,
+    _resolve_physical_normalized,
+    coherence_lock_async,
+    validate_account_scope_id,
+)
 from .schema import (
     COMPAT_PATCH_KIND,
-    REFRESH_CUT_SCHEMA_VERSION,
+    FULL_REFRESH_KINDS,
+    REFRESH_CLAIM_STATUSES,
+    REFRESH_CLAIM_TERMINAL_STATUSES,
     REFRESH_KINDS,
     CoherenceManifest,
     DirtyBarrierState,
     ExternalDirtState,
     RefreshCutToken,
-    RefreshPublicationClaim,
-    claim_with_updates,
+    _require_timestamp,
     initialize_manifest_if_absent,
     new_bootstrap_manifest,
     new_claim_id,
     new_epoch_id,
     read_external_dirt,
     read_manifest,
-    read_refresh_claim,
     utc_now,
-    write_refresh_claim,
 )
 from .snapshot_store import (
     load_manifest_base_envelope,
     materialize_current_payload,
     materialize_payload_with_records,
     new_snapshot_candidate_path,
+    normalize_snapshot_path,
     read_journal_records,
     select_legacy_bootstrap_candidate,
     write_snapshot_candidate,
@@ -147,33 +155,152 @@ class RefreshOutcome:
 # ---------------------------------------------------------------------------
 
 
-def _owner_identity() -> "gov.ProcessIdentity":
-    """Clock-independent owner identity via the ONE audited authority (H2/A3).
+# @beacon[
+#   id=coherence@publication-record,
+#   slice_labels=mci-epoch-authority,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Private in-process publication record: exact-token serialization and initiation-cut coverage, with no owner identity or persistence.,
+# ]
+@dataclass(frozen=True)
+class _PublicationRecord:
+    """One account's current publication and its immutable initiation cut."""
 
-    ``gov.current_process_identity`` raises on identity-read failure — there
-    is NO fallback identity.  A fabricated identity (e.g. zeroed stable
-    fields) would later be classified as a dead owner, letting another
-    process recover/replace a LIVE owner's claim, so acquisition must fail
-    instead of persisting one.
-    """
+    account_scope_id: str
+    claim_id: str
+    refresh_kind: str
+    status: str
+    cut_token: RefreshCutToken | None
+    requested_hard_generation: int
+    requested_external_generation: int
+    target_epoch_number: int | None
+    target_epoch_id: str | None
+    started_at: str
+    updated_at: str
+    result: dict[str, Any] | None
+    candidate_snapshot_path: str | None = None
+    basis_head_seq: int | None = None
 
-    try:
-        identity = gov.current_process_identity()
-    except Exception as exc:  # noqa: BLE001 - refuse; never fabricate identity
-        raise RefreshClaimError(
-            "refresh owner identity unavailable; refusing to persist a claim"
-        ) from exc
-    if not (
-        isinstance(identity.pid, int)
-        and identity.pid > 0
-        and identity.create_time is not None
-        and identity.create_time > 0
-        and identity.start_ticks is not None
-    ):
-        raise RefreshClaimError(
-            "refresh owner identity malformed; refusing to persist a claim"
+    def __post_init__(self) -> None:
+        validate_account_scope_id(self.account_scope_id)
+        if not isinstance(self.claim_id, str) or not self.claim_id:
+            raise CoherenceSchemaError("refresh claim: claim_id must be a nonempty string")
+        if self.refresh_kind not in REFRESH_KINDS:
+            raise CoherenceSchemaError(
+                f"refresh claim: refresh_kind must be one of {sorted(REFRESH_KINDS)}"
+            )
+        if self.status not in REFRESH_CLAIM_STATUSES:
+            raise CoherenceSchemaError(
+                f"refresh claim: status must be one of {sorted(REFRESH_CLAIM_STATUSES)}"
+            )
+        if self.cut_token is not None and not isinstance(self.cut_token, RefreshCutToken):
+            raise CoherenceSchemaError("refresh claim: cut_token must be a RefreshCutToken or null")
+        if self.cut_token is not None and self.cut_token.account_scope_id != self.account_scope_id:
+            raise CoherenceAccountMismatchError(
+                "refresh claim: cut_token account does not match claim account",
+                account_scope_id=self.account_scope_id,
+            )
+        for key in ("requested_hard_generation", "requested_external_generation"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise CoherenceSchemaError(
+                    f"refresh claim: {key} must be a non-negative integer"
+                )
+        if self.target_epoch_number is not None and (
+            isinstance(self.target_epoch_number, bool)
+            or not isinstance(self.target_epoch_number, int)
+            or self.target_epoch_number < 0
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: target_epoch_number must be a non-negative integer or null"
+            )
+        if self.target_epoch_id is not None and (
+            not isinstance(self.target_epoch_id, str) or not self.target_epoch_id
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: target_epoch_id must be a nonempty string or null"
+            )
+        _require_timestamp(self.started_at, "started_at", "refresh claim")
+        _require_timestamp(self.updated_at, "updated_at", "refresh claim")
+        if self.result is not None and not isinstance(self.result, dict):
+            raise CoherenceSchemaError("refresh claim: result must be an object or null")
+        if self.candidate_snapshot_path is not None and not isinstance(
+            self.candidate_snapshot_path, str
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: candidate_snapshot_path must be a string or null"
+            )
+        if self.basis_head_seq is not None and (
+            isinstance(self.basis_head_seq, bool)
+            or not isinstance(self.basis_head_seq, int)
+            or self.basis_head_seq < 0
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: basis_head_seq must be a non-negative integer or null"
+            )
+        if self.refresh_kind == "checkpoint" and self.basis_head_seq is None:
+            raise CoherenceSchemaError(
+                "refresh claim: a checkpoint claim must carry basis_head_seq "
+                "(the journal head captured at acquisition)"
+            )
+        if self.refresh_kind != "checkpoint" and self.basis_head_seq is not None:
+            raise CoherenceSchemaError(
+                f"refresh claim: basis_head_seq is forbidden on a "
+                f"{self.refresh_kind!r} claim (checkpoint-only field)"
+            )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in REFRESH_CLAIM_TERMINAL_STATUSES
+
+
+_PUBLICATION_RECORDS: dict[str, _PublicationRecord] = {}
+
+
+def _publication_key(paths: CoherencePaths) -> str:
+    return os.path.normcase(os.fspath(paths.account_root))
+
+
+def _read_publication_record(paths: CoherencePaths) -> _PublicationRecord | None:
+    return _PUBLICATION_RECORDS.get(_publication_key(paths))
+
+
+def _store_publication_record(
+    paths: CoherencePaths,
+    record: _PublicationRecord,
+    *,
+    expected_claim_id: str | None = None,
+) -> _PublicationRecord:
+    """Replace the account slot while the caller holds the coherence mutex."""
+
+    if record.account_scope_id != paths.account_root.name:
+        raise CoherenceAccountMismatchError(
+            "refresh claim account does not match the coherence paths account root",
+            account_scope_id=record.account_scope_id,
         )
-    return identity
+    if expected_claim_id is not None:
+        current = _read_publication_record(paths)
+        if current is None or current.claim_id != expected_claim_id:
+            raise ManifestConflictError(
+                "refresh claim token changed underneath writer",
+                account_scope_id=record.account_scope_id,
+            )
+    _PUBLICATION_RECORDS[_publication_key(paths)] = record
+    return record
+
+
+def _active_candidate_snapshot_paths(jobs_root: str | os.PathLike[str]) -> frozenset[str]:
+    """Copy active candidate strings on-loop; the collector sees no registry."""
+
+    coherence_root = os.path.normcase(
+        os.fspath(_resolve_physical_normalized(Path(jobs_root) / ".coherence"))
+    )
+    return frozenset(
+        normalize_snapshot_path(record.candidate_snapshot_path)
+        for account_root, record in _PUBLICATION_RECORDS.items()
+        if account_root.startswith(coherence_root + os.sep)
+        and not record.is_terminal
+        and record.candidate_snapshot_path
+    )
 
 
 def _check_cancel(cancel_check: Callable[[], Any] | None) -> None:
@@ -306,66 +433,26 @@ def bootstrap_coherence_from_legacy(
 
 async def _write_claim_status(
     paths: CoherencePaths,
-    claim: RefreshPublicationClaim,
+    claim: _PublicationRecord,
     status: str,
     *,
     fs_ops: DurableFileOps | None = None,
     **changes: Any,
-) -> RefreshPublicationClaim:
+) -> _PublicationRecord:
     """Exact-token phase/result write under the coherence mutex."""
 
     async with coherence_lock_async(paths):
-        updated = claim_with_updates(claim, status=status, **changes)
-        return write_refresh_claim(
-            paths, updated, expected_claim_id=claim.claim_id, fs_ops=fs_ops
-        )
-
-
-def _recover_dead_owner_locked(
-    paths: CoherencePaths,
-    claim: RefreshPublicationClaim,
-    manifest: CoherenceManifest,
-    *,
-    fs_ops: DurableFileOps | None = None,
-) -> RefreshPublicationClaim:
-    """Dead-owner recovery (S02 §5.3): refresh performs no Workflowy
-    mutation, so an active dead owner is deterministically recoverable.
-
-    If the manifest already names the claim's target epoch, the publication
-    completed — classify ``completed``.  Otherwise mark ``failed`` and allow
-    a successor.  Diagnostics are preserved in the claim result.
-    """
-
-    if claim.target_epoch_id and manifest.epoch_id == claim.target_epoch_id:
-        recovered = claim_with_updates(
-            claim,
-            status="completed",
-            result={
-                "recovered_dead_owner": True,
-                "epoch_number": manifest.epoch_number,
-                "epoch_id": manifest.epoch_id,
-                "detail": "manifest names the claim target epoch; publication completed",
-            },
-        )
-    else:
-        recovered = claim_with_updates(
-            claim,
-            status="failed",
-            result={
-                "recovered_dead_owner": True,
-                "error": "refresh owner died before epoch publication",
-                "last_status": claim.status,
-            },
-        )
-    return write_refresh_claim(
-        paths, recovered, expected_claim_id=claim.claim_id, fs_ops=fs_ops
-    )
+        if isinstance(changes.get("result"), dict):
+            changes["result"] = dict(changes["result"])
+        changes.setdefault("updated_at", utc_now())
+        updated = replace(claim, status=status, **changes)
+        return _store_publication_record(paths, updated, expected_claim_id=claim.claim_id)
 
 
 @dataclass(frozen=True)
 class _Acquisition:
     decision: str  # "owner" | "joined"
-    claim: RefreshPublicationClaim
+    claim: _PublicationRecord
     req_hard: int
     req_external: int
     successor: bool
@@ -398,7 +485,6 @@ async def _acquire_or_join(
         if time.monotonic() > deadline:
             raise RefreshClaimError(
                 "timed out waiting for the active refresh publication",
-                path=paths.refresh_publication_path,
             )
         manifest = _ensure_manifest(paths, snapshot_dir=snapshot_dir)
         async with coherence_lock_async(paths):
@@ -407,15 +493,12 @@ async def _acquire_or_join(
             dirt = read_external_dirt(paths)
             assert dirt is not None
             req_hard, req_external = _required_generations(manifest, dirt)
-            claim = read_refresh_claim(paths)
+            claim = _read_publication_record(paths)
 
             if claim is None or claim.is_terminal:
-                # Acquire: mint the claim with its cut in ONE mutex-held write.
-                # Capture the hard-barrier and external-dirt generations here;
-                # new cuts retain the inert lease-id field's empty default.
-                owner_identity = _owner_identity()
+                # Acquire: capture the initiation cut in ONE mutex-held store,
+                # before settle/fetch. Compat/checkpoint clear no generations.
                 cut = RefreshCutToken(
-                    schema_version=REFRESH_CUT_SCHEMA_VERSION,
                     account_scope_id=manifest.account_scope_id,
                     epoch_number=manifest.epoch_number,
                     epoch_id=manifest.epoch_id,
@@ -423,16 +506,11 @@ async def _acquire_or_join(
                     hard_barrier_generation=manifest.dirty_status.generation,
                     external_dirt_generation=dirt.generation,
                     captured_at=utc_now(),
-                )
+                ) if refresh_kind in FULL_REFRESH_KINDS else None
                 now = utc_now()
-                new_claim = RefreshPublicationClaim(
-                    schema_version=1,
+                new_claim = _PublicationRecord(
                     account_scope_id=manifest.account_scope_id,
                     claim_id=new_claim_id(),
-                    owner_pid=owner_identity.pid,
-                    owner_pid_create_time=float(owner_identity.create_time),
-                    owner_start_ticks=owner_identity.start_ticks,
-                    owner_boot_id=owner_identity.boot_id,
                     refresh_kind=refresh_kind,
                     status="claimed",
                     cut_token=cut,
@@ -445,25 +523,15 @@ async def _acquire_or_join(
                     result=None,
                     candidate_snapshot_path=None,
                 )
-                write_refresh_claim(paths, new_claim, fs_ops=fs_ops)
+                _store_publication_record(paths, new_claim)
                 return _Acquisition("owner", new_claim, req_hard, req_external, successor)
-
-            # Active claim: clock-independent owner-incarnation identity is
-            # lifecycle authority; unknown liveness is treated as alive.
-            liveness = gov.classify_owner_liveness(
-                gov.StoredOwnerIdentity.from_refresh_claim(claim)
-            )
-            if liveness == "dead":
-                _recover_dead_owner_locked(paths, claim, manifest, fs_ops=fs_ops)
-                successor = True
-                continue
 
             if (require_new_fetch or refresh_kind == COMPAT_PATCH_KIND
                     or claim.refresh_kind == COMPAT_PATCH_KIND):
                 # A final-completion request never joins an older publisher,
                 # whatever its cut covers. Wait outside locks, then own fetch.
                 pass
-            elif _cut_covers(claim.cut_token, req_hard, req_external):
+            elif claim.refresh_kind in FULL_REFRESH_KINDS and _cut_covers(claim.cut_token, req_hard, req_external):
                 return _Acquisition("joined", claim, req_hard, req_external, successor)
         # Outside the mutex: bounded local sleep, then re-evaluate.
         successor = True
@@ -479,7 +547,7 @@ async def _acquire_or_join(
 #   id=coherence@refresh-authority,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
-#   comment=Single full-refresh authority: ordinary covered joins; final require_new_fetch requests serialize behind any publisher then own a fresh fetch, materialize and publish through the existing epoch path.,
+#   comment=One in-process full-refresh authority: covered joins share one fetch; require_new_fetch waits for its own successor; initiation cuts and exact-token publication retain INV-6.,
 # ]
 async def run_full_refresh(
     *,
@@ -495,7 +563,7 @@ async def run_full_refresh(
     fs_ops: DurableFileOps | None = None,
     require_new_fetch: bool = False,
 ) -> RefreshOutcome:
-    """Run (or join) the machine-wide authoritative full refresh."""
+    """Run (or join) the in-process authoritative full refresh."""
 
     if refresh_kind == COMPAT_PATCH_KIND:
         raise RefreshClaimError("run_full_refresh does not accept compat_patch")
@@ -539,7 +607,7 @@ async def run_full_refresh(
 async def _join_refresh(
     paths: CoherencePaths,
     *,
-    joined: RefreshPublicationClaim,
+    joined: _PublicationRecord,
     fetch: Callable[[], Awaitable[Mapping[str, Any]]],
     refresh_kind: str,
     settle_seconds: float,
@@ -560,24 +628,16 @@ async def _join_refresh(
         if time.monotonic() > deadline:
             raise RefreshClaimError(
                 "timed out joining the active refresh publication",
-                path=paths.refresh_publication_path,
             )
-        current = read_refresh_claim(paths)
+        current = _read_publication_record(paths)
         terminal = current is not None and current.claim_id == claim_id and current.is_terminal
         if not terminal:
             if current is None or current.claim_id != claim_id:
                 # Token replaced: re-evaluate coverage rather than assuming
                 # failure (§5.3) — re-enter the acquisition loop.
                 break
-            liveness = gov.classify_owner_liveness(
-                gov.StoredOwnerIdentity.from_refresh_claim(current)
-            )
-            if liveness != "dead":
-                await sleep(poll_seconds)
-                continue
-            # Dead owner: fall through and re-enter acquisition, which
-            # recovers the dead owner and lets this caller proceed.
-            break
+            await sleep(poll_seconds)
+            continue
         assert current is not None
         if current.status == "completed":
             # Winner completed: adopt the new lineage locally (real adoption).
@@ -631,7 +691,7 @@ async def _join_refresh(
 async def _own_full_refresh(
     paths: CoherencePaths,
     *,
-    claim: RefreshPublicationClaim,
+    claim: _PublicationRecord,
     fetch: Callable[[], Awaitable[Mapping[str, Any]]],
     settle_seconds: float,
     snapshot_dir: str | os.PathLike[str],
@@ -642,7 +702,7 @@ async def _own_full_refresh(
     """The owning full refresh: settle → fetch → materialize → publish."""
 
     try:
-        # 1. Cut is ALREADY captured+persisted inside the claim.  Mark
+        # 1. Cut is ALREADY captured in the memory record. Mark
         # settling, wait the configurable delay, and only then fetch — any
         # signal arriving during the delay post-dates the cut and survives.
         claim = await _write_claim_status(paths, claim, "settling", fs_ops=fs_ops)
@@ -779,7 +839,7 @@ async def _own_full_refresh(
 
 async def _terminalize_failed(
     paths: CoherencePaths,
-    claim: RefreshPublicationClaim,
+    claim: _PublicationRecord,
     exc: BaseException,
     *,
     fs_ops: DurableFileOps | None,
@@ -799,7 +859,7 @@ async def _terminalize_failed(
             },
             fs_ops=fs_ops,
         )
-    except Exception:  # noqa: BLE001 — dead-owner recovery reclassifies later
+    except Exception:  # noqa: BLE001 — never mask the primary error
         pass
 
 
@@ -812,7 +872,7 @@ async def _terminalize_failed(
 #   id=coherence@compat-patch,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
-#   comment=S02 transitional mini epoch publication: same claim authority as full refresh (never deduped), materialize active base + journal through the captured head, all-or-none narrow name/note patches via the S01 effect reducer, publish E+1 clearing NO barrier/dirt generations, fail closed with refresh_required.,
+#   comment=S02 transitional mini epoch publication: same in-memory publication authority as full refresh (never deduped), materialize active base + journal through the captured head, all-or-none narrow name/note patches via the S01 effect reducer, publish E+1 clearing NO barrier/dirt generations, fail closed with refresh_required.,
 # ]
 async def run_compat_patch(
     *,

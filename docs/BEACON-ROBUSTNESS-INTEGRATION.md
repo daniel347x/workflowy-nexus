@@ -7,7 +7,9 @@ components and the allowed front edits. R1–R7 below are NOT wired into the
 protected bodies on this branch. J runs outside this program, at the separately
 authorized rebase, before merge. Dan may instead rule J into this program after
 MCI's wave lands; that is his call. No runtime marker, gate or warning enforces
-this build boundary.
+this build boundary. Main `9fbf777` has since been merged into this branch by
+an ordinary merge (no rebase); that merge applied only the allowed seams below
+and left R1–R7 unjoined.
 
 J applies R1–R7 to main's shape as re-measured at the rebase, each as one thin
 component call plus output propagation. It retargets the joined witnesses in
@@ -109,11 +111,15 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 
 | Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
 |---|---|---|
-| acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate; actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
+| acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
 ## Rebase coordinates and byte hashes
 
-Measured main: **`6df6b70cf4c98f402a57411fa12060f7ea845b8b`**. Branch coordinates
+Measured main: **`6df6b70cf4c98f402a57411fa12060f7ea845b8b`**. Re-measured when
+main `9fbf77753a35c0ebaceea98efa51f67534b22f7e` was merged into this branch:
+every main-column body hash below is unchanged, and every protected body in the
+merged tree equals it (merged ranges: the `merged` versions in
+`tests/beacon_robustness_u09_manifest.json`). Branch coordinates
 are the U09 W source shape (protected bytes unchanged from `d8da543` and
 `a345dc7`). Hash is SHA-256 of exact UTF-8 full source lines from the first body
 statement through `end_lineno`, including indentation/newline, excluding the
@@ -144,16 +150,17 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 
 | Seam | Branch base → U09 range/body hash | Main range/body hash and action |
 |---|---|---|
-| srv._bulk_apply_per_file_inner_loop | 11942–12097 `773dea6d63b7a62601326788e8e0f1a070619a059e3bd39d6ead6b1f09dc6e23` → 11942–12097 `16d7813e243dead472a40e3109b5dacfea9846f8e41968da94d7eb209221003e` | 12570–12723 `db444211b739be78723d3932318c354e0935c0e3f8bc8fcabb01bfcf8dd9ed8d`; main c8f1699 changed candidate preparation to `run_carto_cpu`, added keyword-only `flush_artifacts`/`log_result`, and `_bulk_result_log_text`. Reapply ONLY additive result projection immediately after `client.update_beacon_from_node`, before result logging; keep main callbacks/artifact order. |
-| srv.update_beacon_from_node (legacy tool, NOT acn protected method) | 44427–44471 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4` → 44428–44479 `0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f` | 45250–45294 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4`; same original body. Keep lease/rate limiter/finally; copy U06 post-writer `project_sync_result` call only. |
+| srv._bulk_apply_per_file_inner_loop | 11942–12097 `773dea6d63b7a62601326788e8e0f1a070619a059e3bd39d6ead6b1f09dc6e23` → 11942–12097 `16d7813e243dead472a40e3109b5dacfea9846f8e41968da94d7eb209221003e` | 12570–12723 `db444211b739be78723d3932318c354e0935c0e3f8bc8fcabb01bfcf8dd9ed8d`; main c8f1699 changed candidate preparation to `run_carto_cpu`, added keyword-only `flush_artifacts`/`log_result`, and `_bulk_result_log_text`. Reapply ONLY additive result projection immediately after `client.update_beacon_from_node`, before result logging; keep main callbacks/artifact order. Applied at the merge of `9fbf777`. |
+| srv.update_beacon_from_node (legacy tool, NOT acn protected method) | 44427–44471 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4` → 44428–44479 `0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f` | 45250–45294 `25b1c95411e3409f323a09bc0dfff2e1ae1347fcc91c1e56e93e2b2317b2d9d4`; same original body. Keep lease/rate limiter/finally; copy U06 post-writer `project_sync_result` call only. Auto-merged at the merge of `9fbf777`: the merged body is the U09 hash above. |
 | acn._detect_duplicate_source_beacon_ids, TRANSFERRED R2/R3 | 5382–5427, unchanged `494b3e18bb8c28c75553b5c233ba81d97a72eb0830f8f0d4aa65b7e65bedb833` | 5654–5699, same body/hash. Sole protected caller drops observation before detector; transfer rationale and exact delegation above. |
 
-U06 `_compute_beacon_write_plan`: **CONFLICT EXPECTED**, not a new R row. After
-main's existing `mutation = ...plan_beacon_node_mutation(...)`, add U06's
-`project_snapshot_evidence(snapshot, language, selection, mutation,
-requested_tags=requested_canon)` and carry `evidence=evidence` on failure/noop/
-actionable returns. Never reread to avoid this conflict. Retain main's later
-dependencies/build-hook changes when rebasing packaging, not one side wholesale.
+U06 `_compute_beacon_write_plan` (acn, module level), not a new R row: main's
+body equals `a345dc7`'s (body SHA-256 `da64ffa77d9813c8…`), so the branch's
+U06 body merges cleanly and is kept **whole**; on any textual conflict keep the
+branch's entire body, never main's side, and re-verify by hash (BR-27). At the
+merge of main `9fbf777` it auto-merged; the merged body SHA-256 is the branch's
+`5fdd0d3db7759fe6…`. Retain main's later dependencies/build-hook changes when
+merging packaging, not one side wholesale.
 
 BR-07 informational: MCI rewrote both server Markdown materializers on main to write through `_write_generated_markdown(operation="write")`; post-merge attention, with the Ledger row remaining the authority; no U09 code change.
 

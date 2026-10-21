@@ -1,94 +1,58 @@
-"""U01 — same-node mutation sequencing: the in-process, per-node-keyed serializer.
+"""One process-local typed-region ownership plane (N05).
 
-Spec [ap:XKQQUO] rev 2 (LOCKED). Three concurrent ``node.edit`` calls on one
-note all returned success while two writes were silently lost ([ap:4HOBDR]):
-every note mutation is a read-modify-write, and two overlapping windows mean
-the later write was computed from a stale read. This module is the fix RECON
-selected ([ap:FUWYU2]): a small, deliberately boring keyed-lock registry —
-NO persistence, NO epochs, NO claims, NO lease plane, NO second coherence
-kingdom (I5). It rides the existing per-call operation-boundary lifetime and
-vanishes at process exit.
+Complete canonical sets are checked and installed synchronously. Ownership
+may span network/governor waits, but registry bookkeeping never awaits or
+performs I/O. Short contention waits on registered Events with conflict-FIFO
+precedence and ONE lengthenable acquisition deadline; long-lived holders and
+observed CARTO claims refuse with advice, never expire or kill ownership.
 
-The contract, in one paragraph: each mutating tool call acquires the exact
-resolved UUID key(s) of the node(s) it is about to read-modify-write, AFTER
-handle resolution and BEFORE its first live content read, and holds them
-through the return of its final write (the uniform seam rule, spec §6.2; the
-per-verb key table is §6.3 — the seams live in server.py / api_client_core.py,
-never here). A second call touching the same node waits its turn and SAYS SO
-(``serialization: {waited_seconds, waited_on}`` on its result — the §6.7
-honesty field, built from this module's per-task wait record). A call touching
-disjoint nodes never waits at all (I2 — there is no global lock here). Waiting
-is bounded by ``mutation_lock_acquire_timeout_seconds`` (default 60 s); on
-expiry the call fails typed (``mutation_serialization_timeout`` with
-``retry_after``) — refuse, never queue (I3). Hangs are impossible by
-construction (I4): multi-key acquisitions always take keys in sorted order,
-nested acquisitions of keys the calling task already holds are no-op grants
-(the ``MUTATION_LOCK_STATE`` ContextVar held-set), a NEW-operation spawn
-starts with an empty held set (``create_isolated_context_task`` clears it),
-and the bounded wait converts any residual wait-for cycle into a loud error.
+The sole production door is mutation_region_locks: ADOPT is the existing
+operation boundary, then LOCK and view-identity/full-holder REVALIDATE. One
+replacement grant is permitted under the original budget. First admission
+may finalize execution's view; later/nested admissions use proof-only views.
+Nested callers are the closed covered-or-fresh inventory in N05 §7.3 and its
+HG2R5B/VA5ZZO extensions, not arbitrary upgrades of unrelated existing nodes.
 
-Design notes (spec §6.4–§6.6):
-
-* **Registry.** ``_LOCKS`` maps node UUID -> ``_KeyEntry`` (one
-  ``asyncio.Lock`` + a waiter refcount + the current holder). All registry
-  mutation (lookup-or-create + waiter increment; release + idle check +
-  delete) happens in SYNCHRONOUS segments between awaits — the single event
-  loop makes those segments atomic, so there is no guard lock (the pinned
-  invariant: no ``await`` inside any registry-mutation segment).
-* **Idle GC.** An entry with no holder and zero waiters is deleted, so the
-  registry never grows without bound. A waiter's reference is counted
-  synchronously BEFORE it awaits, so a release-then-delete check can never
-  strand a waiter on a deleted lock.
-* **Bounded wait — no task spawn.** ``asyncio.wait_for(entry.lock.acquire(),
-  remaining)`` runs the acquire inline in the calling task (Python 3.12+; on
-  3.10/3.11 wait_for wraps it in an asyncio-internal task with the same
-  cancellation routing). On deadline or external cancellation the
-  CancelledError lands inside ``Lock.acquire``, whose own cancellation path
-  on every supported interpreter (>=3.10) leaves the lock UNHELD for this
-  caller: a queued-not-granted acquire simply dequeues; a granted-then-
-  cancelled one passes the grant on (``if not self._locked:
-  self._wake_up_first()``), so no phantom holder and no lost wake-up. The
-  holder mark is set in the same task step as the successful return (no
-  await between), so ``locked() with holder None`` is never observable for
-  a live grant.
-* **Fairness.** ``asyncio.Lock`` wakes waiters FIFO; no scheduling policy is
-  added here.
-* **Re-entrancy.** ``MUTATION_LOCK_STATE`` holds the calling task's state
-  (held-key set + wait events). ``asyncio.create_task`` copies the context
-  by reference, so a same-operation subtask shares the parent's state —
-  intended inheritance. A NEW operation spawns through
-  ``create_isolated_context_task`` (coherence/operation_cache.py), which
-  clears this ContextVar alongside the cache snapshot: a background job must
-  never inherit its submitter's held set.
-
-Public surface (spec §5 — stable for later units; nothing else here is
-public): ``mutation_node_locks`` · ``MutationSerializationTimeoutError`` ·
-``held_mutation_lock_keys`` · ``registry_held_keys`` · ``MUTATION_LOCK_STATE``.
-The CUT-1 CARTO admission hook in ``admit_carto_job_locked`` consumes
-``registry_held_keys()``.
+mutation_node_locks is only the exact-node compatibility delegate. Typed
+readers report actual held regions, never waiters; old UUID-key readers are
+diagnostics, not ownership proofs. MUTATION_LOCK_STATE shares one logical
+operation's hold references and successful wait accounting. New-operation
+spawns clear it alongside the cache snapshot. No lock file, PID, TTL, task
+spawn, polling loop, per-key lock, second registry or durable phase exists.
+The interim CARTO memo only observes existing claims until N07/CUT-2B.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
-from collections.abc import AsyncIterator
+import logging
+import math
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
+from .coherence.cache_view import CacheView, CacheViewPublisher
+from .coherence.errors import CacheViewError
+from .coherence.operation_cache import (
+    OperationCacheSnapshot, _authority_identity, current_operation_cache, establish_admission_snapshot,
+    rebase_during_admission,
+)
 from .models.config import ServerConfig
+from .mutation_lease_governance import (
+    MutationRegion, MutationRegionError, ReservedMutationParent,
+    build_region_exact_node,
+    normalize_mutation_regions, region_display_key, regions_intersect,
+)
 
+LOGGER = logging.getLogger(__name__)
 __all__ = [
-    "MUTATION_LOCK_STATE",
-    "MutationSerializationTimeoutError",
-    "held_mutation_lock_keys",
-    "mutation_node_locks",
-    "registry_held_keys",
+    "MUTATION_LOCK_STATE", "MutationRegionGrant", "RegistryMutationRegions",
+    "MutationSerializationTimeoutError", "MutationSerializationConflictError",
+    "mutation_region_locks", "mutation_node_locks", "held_mutation_lock_regions",
+    "registry_held_regions", "held_mutation_lock_keys", "registry_held_keys",
 ]
-
-#: The acquire-budget default, read from the ONE source of truth (the
-#: ServerConfig field default) so this module and the config model can never
-#: drift. Runtime value: ``get_server_config().mutation_lock_acquire_timeout_seconds``.
 _DEFAULT_ACQUIRE_TIMEOUT_SECONDS = float(
     ServerConfig.model_fields["mutation_lock_acquire_timeout_seconds"].default
 )
@@ -96,35 +60,16 @@ _DEFAULT_ACQUIRE_TIMEOUT_SECONDS = float(
 
 # @beacon[
 #   id=mutation-locks@timeout-error,
-#   slice_labels=mutation-serialization,
+#   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=U01 bounded-wait refusal (I3/P4, spec §5/§6.6). code=mutation_serialization_timeout is the family error vocabulary string — _mcp_exception_mapper turns it into the standard make_error envelope (extra: retry_after, contended_keys uuid8 prefixes, timeout_seconds); retry_after is 2 × the write governor's pacing interval. Refuse, never queue: nothing waits longer than the knob.,
+#   comment=Unchanged typed timeout envelope and message for the one total region-acquisition budget; retry_after remains twice the governor interval and contended keys are diagnostic displays; ownership is never expired.,
 # ]
 class MutationSerializationTimeoutError(RuntimeError):
-    """The typed bounded-wait refusal: the acquire budget was exhausted.
-
-    Attributes (spec §5):
-      ``code``            — ``"mutation_serialization_timeout"`` (the declared
-                            domain error code of every affected mutation verb).
-      ``retry_after``     — seconds; 2 × the write governor's interval.
-      ``contended_keys``  — 8-char UUID prefixes of the key(s) that could not
-                            be acquired inside the budget.
-      ``timeout_seconds`` — the knob value that bounded this acquisition.
-
-    A ``RuntimeError`` so every existing broad ``except Exception`` ledger /
-    job runner keeps treating it as a loud failure; the MCP surface comes from
-    the exception mapper's dedicated branch, never a bespoke dict.
-    """
+    """The existing typed bounded-wait refusal, never a hold-duration limit."""
 
     code = "mutation_serialization_timeout"
 
-    def __init__(
-        self,
-        *,
-        retry_after: float,
-        contended_keys: list[str],
-        timeout_seconds: float,
-    ) -> None:
+    def __init__(self, *, retry_after: float, contended_keys: list[str], timeout_seconds: float) -> None:
         self.retry_after = float(retry_after)
         self.contended_keys = [str(key) for key in contended_keys]
         self.timeout_seconds = float(timeout_seconds)
@@ -136,293 +81,515 @@ class MutationSerializationTimeoutError(RuntimeError):
         )
 
 
+class MutationSerializationConflictError(RuntimeError):
+    """Immediate pre-send refusal against declared long ownership/claims."""
+
+    code = "mutation_serialization_conflict"
+
+    def __init__(
+        self, message: str, *, retry_after: float, contended_keys: list[str],
+        holder_kind: str, holder_id: str, reason: str,
+    ) -> None:
+        self.retry_after = float(retry_after)
+        self.contended_keys = sorted(set(contended_keys))
+        self.holder_kind, self.holder_id, self.reason = holder_kind, holder_id, reason
+        super().__init__(message)
+
+
+@dataclass(eq=False)
 class _TaskLockState:
-    """Per-task lock state — the value of :data:`MUTATION_LOCK_STATE`.
+    """References to this logical operation's actual entries, not a second set."""
 
-    Members (consumed by the spec §6.7 honesty seams through the public
-    ContextVar; this class itself is private):
+    operation_id: str
+    owner: Any
+    client: Any
+    holds: list[_RegionHold] = field(default_factory=list)
+    waits: list[tuple[str, float]] = field(default_factory=list)
+    execution_finalized: bool = False
+    depth: int = 0
 
-    * ``held``  — the set of keys this task-context currently holds (the
-      re-entrancy authority: an acquisition whose keys are all held is a
-      no-op grant).
-    * ``waits`` — one ``(key, seconds)`` event per CONTENDED acquisition that
-      succeeded, in acquisition order, for the task's lifetime (the
-      operation). Timed-out acquisitions record nothing (they report through
-      the typed refusal instead).
-    * ``serialization(since)`` — builds the §6.7 ack field from the events at
-      index ``since`` onward (batch seams snapshot ``len(waits)`` around each
-      item for per-item attribution); ``None`` when there are none, so the
-      uncontended wire shape stays byte-identical (§10).
-    """
-
-    __slots__ = ("held", "waits")
-
-    def __init__(self) -> None:
-        self.held: set[str] = set()
-        self.waits: list[tuple[str, float]] = []
+    @property
+    def held(self) -> frozenset[str]:
+        return frozenset(r.key for h in self.holds if not h.released for r in h.regions if _real_graph_region(r))
 
     def serialization(self, since: int = 0) -> dict[str, Any] | None:
-        """The ``serialization: {waited_seconds, waited_on}`` field, or None."""
         events = self.waits[since:]
         if not events:
             return None
         return {
             "waited_seconds": round(sum(seconds for _, seconds in events), 3),
-            "waited_on": sorted({key[:8] for key, _ in events}),
+            "waited_on": sorted({key for key, _ in events}),
         }
 
 
 # @beacon[
 #   id=mutation-locks@state-contextvar,
-#   slice_labels=mutation-serialization,
+#   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=U01 re-entrancy ContextVar (spec §5/§6.5). Per-task state (held-key set + wait events), created on first acquisition; default None so a NEW-operation spawn cleared to None starts empty. create_isolated_context_task (coherence/operation_cache.py) MUST clear it alongside the cache snapshot — the one permitted external write (A6). asyncio.create_task copies the context by reference: a same-operation subtask shares the parent's state object (intended inheritance).,
+#   comment=Logical-operation state references actual typed holds and successful wait events; operation-id/cache authority prevent borrowing a foreign owner and isolated new-operation spawns clear this ContextVar beside the cache snapshot.,
 # ]
 MUTATION_LOCK_STATE: contextvars.ContextVar[_TaskLockState | None] = contextvars.ContextVar(
-    "MUTATION_LOCK_STATE", default=None
+    "MUTATION_LOCK_STATE", default=None,
 )
 
 
-class _KeyEntry:
-    """One registry entry: the node's lock + waiter refcount + current holder.
+@dataclass(eq=False)
+class _RegionHold:
+    token: object
+    state: _TaskLockState
+    regions: tuple[MutationRegion, ...]
+    client: Any
+    hold_mode: Literal["short", "long_lived"]
+    expected_release_at: float | None
+    released: bool = False
 
-    ``waiters`` counts registered acquirers (incremented SYNCHRONOUSLY before
-    the await, decremented after it settles — success, timeout, or
-    cancellation). ``holder`` is the owning task state, marked in the same
-    task step as the successful acquire return and cleared in the same
-    synchronous segment as the release.
+
+@dataclass(eq=False)
+class _RegionWaiter:
+    ticket: int
+    state: _TaskLockState
+    regions: tuple[MutationRegion, ...]
+    snapshot: OperationCacheSnapshot
+    deadline: float
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    waits: list[tuple[str, float]] = field(default_factory=list)
+    blockers: tuple[str, ...] = ()
+
+
+@dataclass
+class _RegionRegistry:
+    holders: dict[object, _RegionHold] = field(default_factory=dict)
+    waiters: list[_RegionWaiter] = field(default_factory=list)
+    next_ticket: int = 0
+
+
+_LOCKS = _RegionRegistry()
+
+
+@dataclass(frozen=True)
+class RegistryMutationRegions:
+    regions: tuple[MutationRegion, ...]
+    view: CacheView | None
+    authority_consistent: bool
+
+
+@dataclass(frozen=True)
+class _RegionAcquireResult:
+    hold: _RegionHold | None
+    regions: tuple[MutationRegion, ...]
+    snapshot: OperationCacheSnapshot
+    waits: tuple[tuple[str, float], ...] = ()
+
+
+class MutationRegionGrant:
+    """Read-only receipt; the orchestrator's context finally owns release.
+
+    No public owner/token injection or release-by-key API. A covered grant
+    has no token and cannot remove an outer hold. N07/N08 retain this context
+    through their own job or SENT→JOURNALED lifetime.
     """
 
-    __slots__ = ("holder", "lock", "waiters")
+    __slots__ = ("_hold", "_state", "_regions", "_snapshot", "_mode", "_waits", "_active")
 
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.waiters = 0
-        self.holder: _TaskLockState | None = None
+        raise TypeError("MutationRegionGrant is issued only by mutation_region_locks")
 
+    @property
+    def token(self) -> object | None:
+        return self._hold.token if self._hold is not None else None
 
-#: The keyed registry (spec §6.4). PRIVATE to this module — no other module
-#: reads or writes it (the sole imports elsewhere are the public names above;
-#: spec §14 PERMITTED DIRECT-STATE INTERNALS).
-_LOCKS: dict[str, _KeyEntry] = {}
+    @property
+    def regions(self) -> tuple[MutationRegion, ...]:
+        return self._regions
+
+    @property
+    def snapshot(self) -> OperationCacheSnapshot:
+        return self._snapshot
+
+    @property
+    def hold_mode(self) -> str:
+        return self._mode
+
+    @property
+    def waited_seconds(self) -> float:
+        return round(sum(seconds for _, seconds in self._waits), 3)
+
+    @property
+    def waited_on(self) -> list[str]:
+        return sorted({key for key, _ in self._waits})
+
+    @property
+    def is_active(self) -> bool:
+        return self._active and (self._hold is None or not self._hold.released)
 
 
 def _acquire_timeout_seconds() -> float:
-    """The bounded-wait knob (config; default mirrors the ServerConfig field)."""
     try:
         from .config import get_server_config
-
         return float(get_server_config().mutation_lock_acquire_timeout_seconds)
-    except Exception:  # noqa: BLE001 — a lock helper must never die on config
+    except Exception:
         return _DEFAULT_ACQUIRE_TIMEOUT_SECONDS
 
 
 def _governor_interval_seconds() -> float:
-    """The write governor's pacing interval (retry_after sizing, spec §6.6)."""
     try:
         from .config import get_server_config
-
         return float(get_server_config().write_governor.interval_seconds)
-    except Exception:  # noqa: BLE001
+    except Exception:
         from .carto_write_governor import DEFAULT_WRITE_INTERVAL_SECONDS
-
         return float(DEFAULT_WRITE_INTERVAL_SECONDS)
 
 
-def _gc_entry(key: str, entry: _KeyEntry) -> None:
-    """Delete an idle entry (no holder, zero waiters). Synchronous segment."""
-    if entry.holder is None and not entry.lock.locked() and entry.waiters == 0:
-        if _LOCKS.get(key) is entry:
-            del _LOCKS[key]
-
-
-def _release_key(key: str, state: _TaskLockState) -> None:
-    """Release ONE held key for ``state`` and GC the entry when idle.
-
-    Synchronous segment; releases exactly what the grant acquired (never keys
-    the task already held from an outer scope — spec §6.4).
-    """
-    state.held.discard(key)
-    entry = _LOCKS.get(key)
-    if entry is None:
-        return
-    if entry.holder is state and entry.lock.locked():
-        entry.holder = None
-        entry.lock.release()
-    _gc_entry(key, entry)
-
-
-async def _bounded_acquire(
-    entry: _KeyEntry,
-    key: str,
-    state: _TaskLockState,
-    deadline: float,
-    loop: asyncio.AbstractEventLoop,
-    timeout_seconds: float,
-) -> None:
-    """Acquire one CONTENDED key under the deadline; mark the holder.
-
-    No task spawn: ``asyncio.wait_for`` runs the acquire inline in this task
-    (3.12+) or in an asyncio-internal task (3.10/3.11) — either way the
-    deadline/cancellation lands inside ``Lock.acquire``, whose cancellation
-    path on every supported interpreter leaves the lock unheld for this
-    caller and passes a granted-then-cancelled lock on to the next waiter
-    (no phantom holder, no lost wake-up; see the module docstring). On ANY
-    failure path this acquisition holds nothing for ``key`` — the grant
-    unwinding in :func:`mutation_node_locks` releases the keys it already
-    took. Refuse, never queue (I3): the deadline bounds the WHOLE
-    acquisition, so no call waits longer than the knob across several keys.
-    """
-    remaining = max(deadline - loop.time(), 0.0)
+def _long_lived_retry_after_seconds() -> float:
+    default = float(ServerConfig.model_fields["mutation_lock_long_lived_retry_after_seconds"].default)
     try:
-        await asyncio.wait_for(entry.lock.acquire(), timeout=remaining)
+        from .config import get_server_config
+        advice = float(get_server_config().mutation_lock_long_lived_retry_after_seconds)
+        return advice if math.isfinite(advice) and advice > 0 else default
+    except Exception:
+        return default
+
+
+def _real_graph_region(region: MutationRegion) -> bool:
+    return region.kind != "ap_core" and not isinstance(region.key, ReservedMutationParent)
+
+
+def _identity(regions: Iterable[MutationRegion]) -> tuple:
+    return tuple((r.kind, r.key) for r in regions)
+
+
+def _regions_cover_request(held, requested, *, cache_by_id) -> bool:
+    """Identical identity or real subtree coverage, never mere intersection."""
+    for requested_region in requested:
+        if any(h.kind == requested_region.kind and h.key == requested_region.key for h in held):
+            continue
+        if _real_graph_region(requested_region) and any(
+            h.kind == "subtree" and regions_intersect(h, requested_region, cache_by_id=cache_by_id)
+            # A requested subtree is covered only in the containing direction.
+            and (requested_region.kind != "subtree" or h.root_uuid in _current_chain(requested_region, cache_by_id))
+            for h in held
+        ):
+            continue
+        return False
+    return True
+
+
+def _current_chain(region, view):
+    from .mutation_lease_governance import rehydrate_ancestor_chain
+    return rehydrate_ancestor_chain(region.key, view)
+
+
+def _scan_region_blockers(regions, *, snapshot, state, exclude_token=None, waiter=None) -> tuple[str, ...]:
+    """Scan every actual other holder/claim on this proof view.
+
+    Complete current chains are reused only in this call's local memo. Every
+    decision and every advanced-view rescan starts empty; no topology state
+    survives a scan or authorizes a later decision (75JCT1 / N05 §6.1).
+    """
+    chain_memo: dict[str, tuple[str, ...]] = {}
+    blockers: set[str] = set()
+    for token, hold in _LOCKS.holders.items():
+        if token is exclude_token or hold.state is state:
+            continue
+        overlaps = [r for r in regions if any(
+            regions_intersect(r, other, cache_by_id=snapshot.nodes_by_id, _chain_memo=chain_memo) for other in hold.regions
+        )]
+        if not overlaps:
+            continue
+        keys = sorted({region_display_key(r) for r in overlaps})
+        if hold.hold_mode == "long_lived":
+            remaining = (hold.expected_release_at or 0) - asyncio.get_running_loop().time()
+            advice = remaining if remaining > 0 else _long_lived_retry_after_seconds()
+            holder_id = hold.state.operation_id
+            raise MutationSerializationConflictError(
+                f"Mutation region is held by long-lived operation '{holder_id}'; no write was attempted. "
+                f"Retry after about {advice:g}s; the holder may still be running.",
+                retry_after=advice, contended_keys=keys, holder_kind="long_lived",
+                holder_id=holder_id, reason="long_lived_holder",
+            )
+        blockers.update(keys)
+    return tuple(sorted(blockers))
+
+
+def _wake_region_waiters() -> None:
+    for waiter in _LOCKS.waiters:
+        waiter.event.set()
+
+
+def _release_region_hold(token, state) -> None:
+    hold = _LOCKS.holders.get(token)
+    if hold is None or hold.token is not token or hold.state is not state:
+        return
+    hold.released = True
+    del _LOCKS.holders[token]
+    state.holds.remove(hold)
+    _wake_region_waiters()
+
+
+async def _wait_for_region_change(waiter, *, deadline, timeout_seconds) -> None:
+    remaining = deadline - asyncio.get_running_loop().time()
+    try:
+        await asyncio.wait_for(waiter.event.wait(), timeout=max(remaining, 0.0))
     except (asyncio.TimeoutError, TimeoutError):
         raise MutationSerializationTimeoutError(
-            retry_after=2.0 * _governor_interval_seconds(),
-            contended_keys=[key[:8]],
+            retry_after=2 * _governor_interval_seconds(), contended_keys=list(waiter.blockers),
             timeout_seconds=timeout_seconds,
         ) from None
-    entry.holder = state
 
 
-class _Grant:
-    """The acquisition receipt yielded by :func:`mutation_node_locks` (spec §5).
+# @beacon[
+#   id=mutation-locks@acquire-region-set,
+#   role=_acquire_region_set: sole raw all-or-none acquisition primitive,
+#   slice_labels=mutation-serialization,mci-lock-plane,
+#   kind=ast,
+#   comment=Refreshes the injected ownership proof before every blocker decision including wakes; scans complete typed sets and installs one opaque token synchronously under the original ticket Event and deadline; conflict-FIFO permits disjoint work and pending tickets never obstruct the closed nested fresh-root completion edges.,
+# ]
+async def _acquire_region_set(
+    regions, *, snapshot, state, deadline, timeout_seconds, hold_mode, expected_release_at,
+    refresh_proof,
+) -> _RegionAcquireResult:
+    waiter = None
+    try:
+        while True:
+            regions, snapshot = await refresh_proof(regions, snapshot)
+            if waiter is not None:
+                waiter.regions, waiter.snapshot = regions, snapshot
+            held = tuple(r for h in state.holds for r in h.regions)
+            additions = tuple(r for r in regions if not _regions_cover_request(held, (r,), cache_by_id=snapshot.nodes_by_id))
+            blockers = set(_scan_region_blockers(regions, snapshot=snapshot, state=state, waiter=waiter))
+            # The caller inventory authorizes only covered or fresh nested
+            # additions. Never wait behind tickets which may depend on us.
+            if additions and not state.holds:
+                for earlier in _LOCKS.waiters:
+                    if earlier is waiter:
+                        break
+                    try:
+                        blockers.update(region_display_key(r) for r in regions if any(
+                            regions_intersect(r, pending, cache_by_id=snapshot.nodes_by_id)
+                            for pending in earlier.regions
+                        ))
+                    except MutationRegionError:
+                        # A pending request is not ownership. Wake it to prove
+                        # its own topology, never refuse unrelated work for it.
+                        earlier.event.set()
+            if not blockers:
+                hold = None
+                if additions:
+                    hold = _RegionHold(object(), state, additions, state.client, hold_mode, expected_release_at)
+                    _LOCKS.holders[hold.token] = hold
+                    state.holds.append(hold)
+                return _RegionAcquireResult(hold, regions, snapshot, tuple(waiter.waits) if waiter else ())
+            if waiter is None:
+                waiter = _RegionWaiter(_LOCKS.next_ticket, state, regions, snapshot, deadline)
+                _LOCKS.next_ticket += 1
+                _LOCKS.waiters.append(waiter)
+            waiter.blockers = tuple(sorted(blockers))
+            waiter.event.clear()
+            started = asyncio.get_running_loop().time()
+            await _wait_for_region_change(waiter, deadline=deadline, timeout_seconds=timeout_seconds)
+            elapsed = max(asyncio.get_running_loop().time() - started, 0.0)
+            waiter.waits.extend((key, elapsed if index == 0 else 0.0) for index, key in enumerate(waiter.blockers))
+    finally:
+        if waiter is not None:
+            _LOCKS.waiters.remove(waiter)
+            _wake_region_waiters()
 
-    ``waited_seconds`` / ``waited_on`` describe THIS acquisition only (the
-    task-cumulative record for the §6.7 result fields lives on
-    :data:`MUTATION_LOCK_STATE`). A no-op grant (every key already held by
-    this task) reports zero and releases nothing on exit.
-    """
 
-    __slots__ = ("acquired", "state", "waited_on", "waited_seconds")
+def _public_region_error(exc: MutationRegionError) -> MutationRegionError:
+    advice = 2 * _governor_interval_seconds()
+    if exc.reason == "unresolvable_region":
+        region = exc.region
+        display = region_display_key(region) if isinstance(region, MutationRegion) else str(region or "unknown")[:8]
+        message = (
+            f"Cannot place mutation region '{display}' in the current cache view; no write was attempted. "
+            f"Run system.cache.refresh, then retry after {advice:g}s. Refusing unproved containment "
+            "prevents one MCP writer silently overwriting another."
+        )
+    elif exc.reason == "unstable_topology":
+        message = (
+            "Mutation topology changed again during admission; no write was attempted. "
+            f"Re-read the target and retry after {advice:g}s. Refusing a stale region prevents "
+            "one MCP writer silently overwriting another."
+        )
+    else:
+        message = (
+            f"Cannot acquire a typed mutation region ({exc}); no write was attempted. Resolve "
+            "non-special handles to full UUIDs and retry. Refusing an unproved region prevents "
+            "one MCP writer silently overwriting another."
+        )
+    return MutationRegionError(message, reason=exc.reason, retry_after=advice, region=exc.region)
 
-    def __init__(
-        self,
-        acquired: list[str] | None = None,
-        state: _TaskLockState | None = None,
-        events: list[tuple[str, float]] | None = None,
-    ) -> None:
-        self.acquired: list[str] = list(acquired or ())
-        self.state = state
-        events = events or []
-        self.waited_seconds: float = round(sum(seconds for _, seconds in events), 3)
-        self.waited_on: list[str] = sorted({key[:8] for key, _ in events})
+
+# @beacon[
+#   id=mutation-locks@mutation-region-locks,
+#   role=mutation_region_locks: sole production ADOPT LOCK REVALIDATE door,
+#   slice_labels=mutation-serialization,mci-lock-plane,
+#   kind=ast,
+#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget; CARTO jobs use this same plane and no reverse claim consult remains; only first execution admission installs and finally releases exact additions.,
+# ]
+@asynccontextmanager
+async def mutation_region_locks(
+    *, client, operation_label: str,
+    region_factory: Callable[[OperationCacheSnapshot], Iterable[MutationRegion]],
+    hold_mode: Literal["short", "long_lived"] = "short",
+    expected_duration_seconds: float | None = None,
+) -> AsyncIterator[MutationRegionGrant]:
+    boundary = current_operation_cache(required=True)
+    publisher = _authority_identity(client)
+    if boundary.owner is not publisher or not isinstance(publisher, CacheViewPublisher):
+        raise CacheViewError("typed-region acquisition requires this client's existing operation boundary")
+    state = MUTATION_LOCK_STATE.get()
+    if state is None or state.operation_id != boundary.operation_id or state.owner is not boundary.owner:
+        state = _TaskLockState(boundary.operation_id, boundary.owner, client)
+        MUTATION_LOCK_STATE.set(state)
+    token = None
+    events = []
+    try:
+        if hold_mode not in ("short", "long_lived"):
+            raise MutationRegionError("mutation region: hold_mode must be short or long_lived")
+        expected_release_at = None
+        if hold_mode == "long_lived" and expected_duration_seconds is None:
+            LOGGER.warning("Long-lived mutation hold has no duration estimate; using configured retry advice, never expiring ownership.")
+        if expected_duration_seconds is not None:
+            try:
+                estimate = float(expected_duration_seconds)
+                if not math.isfinite(estimate) or estimate <= 0 or isinstance(expected_duration_seconds, bool):
+                    raise ValueError("invalid estimate")
+                expected_release_at = asyncio.get_running_loop().time() + estimate
+            except (ValueError, TypeError, OverflowError):
+                LOGGER.warning("Invalid mutation hold-duration estimate; using configured retry advice, never expiring ownership.")
+        async def refresh_proof(regions, proof):
+            # Proof-only capture, not execution adoption/repinning. In the
+            # unchanged case this coroutine neither suspends nor performs I/O.
+            if publisher.capture() is proof.view:
+                return regions, proof
+            fresh = await rebase_during_admission(client, operation_label, install=False)
+            return normalize_mutation_regions(region_factory(fresh)), fresh
+
+        initial = await establish_admission_snapshot(client, operation_label)
+        if state.depth or state.execution_finalized:
+            initial = await rebase_during_admission(client, operation_label, install=False)
+        regions, initial = await refresh_proof(None, initial)
+        if regions is None:
+            regions = normalize_mutation_regions(region_factory(initial))
+        timeout_seconds = _acquire_timeout_seconds()
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        proof = initial
+        for attempt in range(2):
+            result = await _acquire_region_set(
+                regions, snapshot=proof, state=state, deadline=deadline,
+                timeout_seconds=timeout_seconds, hold_mode=hold_mode,
+                expected_release_at=expected_release_at,
+                refresh_proof=refresh_proof,
+            )
+            regions, proof = result.regions, result.snapshot
+            token = result.hold.token if result.hold is not None else None
+            events.extend(result.waits)
+            if publisher.capture() is proof.view:
+                break
+            fresh = await rebase_during_admission(client, operation_label, install=False)
+            requested = normalize_mutation_regions(region_factory(fresh))
+            try:
+                blockers = _scan_region_blockers(requested, snapshot=fresh, state=state, exclude_token=token)
+                conflict = bool(blockers)
+            except MutationSerializationConflictError:
+                conflict = True
+            changed = _identity(requested) != _identity(regions)
+            if not changed and not conflict:
+                proof, regions = fresh, requested
+                if result.hold is not None:
+                    # Preserve exact additions, not the whole covered request.
+                    keys = set(_identity(result.hold.regions))
+                    result.hold.regions = tuple(r for r in requested if (r.kind, r.key) in keys)
+                break
+            if token is not None:
+                _release_region_hold(token, state)
+                token = None
+            if attempt:
+                raise MutationRegionError("second relevant topology advance", reason="unstable_topology")
+            proof, regions = fresh, requested
+        if not state.depth and not state.execution_finalized:
+            if current_operation_cache().view is not proof.view:
+                await rebase_during_admission(client, operation_label, snapshot=proof, install=True)
+            state.execution_finalized = True
+        state.waits.extend(events)
+        grant = object.__new__(MutationRegionGrant)
+        grant._state = state
+        grant._hold, grant._regions, grant._snapshot = result.hold, regions, proof
+        grant._mode, grant._waits, grant._active = hold_mode, tuple(events), True
+    except BaseException as exc:
+        if token is not None:
+            _release_region_hold(token, state)
+        if isinstance(exc, MutationRegionError):
+            raise _public_region_error(exc) from exc
+        raise
+    state.depth += 1
+    try:
+        yield grant
+    finally:
+        grant._active = False
+        state.depth -= 1
+        if token is not None:
+            _release_region_hold(token, state)
 
 
 # @beacon[
 #   id=mutation-locks@acquire,
-#   slice_labels=mutation-serialization,
+#   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=U01 THE acquisition seam (spec §5/§6.2/§6.4). async with mutation_node_locks(*uuids): dedupes+sorts the exact resolved node UUIDs, skips keys the calling task already holds (ContextVar re-entrancy — nested impls no-op), registers each waiter synchronously before awaiting (a release-then-delete can never strand one), waits under the bounded budget (mutation_lock_acquire_timeout_seconds, refuse-never-queue), records contention on the task wait record (the §6.7 honesty source), and releases EXACTLY the keys this grant acquired in its finally — cancellation-safe at both kill points (mid-wait: nothing held, waiter unregistered; mid-hold: released). Uncontended acquisition is a synchronous fast path (O(1) dict work, no loop yield — §10 latency).,
+#   comment=Exact-node compatibility delegate only: resolves no handles and owns no registry or wait logic; requires the same existing client boundary and enters the single typed-region orchestrator.,
 # ]
 @asynccontextmanager
-async def mutation_node_locks(*uuids: str) -> AsyncIterator[_Grant]:
-    """Hold the given node keys for the calling task across its RMW window.
+async def mutation_node_locks(*uuids: str, client, operation_label: str = "mutation_node_locks") -> AsyncIterator[MutationRegionGrant]:
+    async with mutation_region_locks(
+        client=client, operation_label=operation_label,
+        region_factory=lambda snapshot: tuple(build_region_exact_node(key, cache_by_id=snapshot.nodes_by_id) for key in uuids),
+    ) as grant:
+        yield grant
 
-    Usage (the spec §6.3 seams): after handles are resolved to exact UUIDs
-    and BEFORE the first live content read, through the final write::
 
-        async with mutation_node_locks(node_id):
-            current = await client.get_node(node_id)   # live read
-            ...compose...
-            await client.update_node(node_id, request)  # final write
-
-    Keys are deduped and sorted (multi-key acquisitions always happen in
-    sorted-UUID order — I4); blank values are ignored (call sites exclude
-    non-node destinations per the §6.3 table). Raises
-    :class:`MutationSerializationTimeoutError` when the budget expires;
-    propagates ``CancelledError`` holding nothing.
-    """
-    keys = sorted({str(uuid) for uuid in uuids if str(uuid or "").strip()})
+def held_mutation_lock_regions() -> tuple[MutationRegion, ...]:
     state = MUTATION_LOCK_STATE.get()
     if state is None:
-        state = _TaskLockState()
-        MUTATION_LOCK_STATE.set(state)
+        return ()
+    unique = {(r.kind, r.key): r for hold in state.holds for r in hold.regions}
+    return tuple(sorted(unique.values(), key=lambda r: r.sort_key()))
 
-    new_keys = [key for key in keys if key not in state.held]
-    if not new_keys:
-        # Re-entrant no-op grant (spec §6.5): every key is already held by
-        # this task-context; exit releases NOTHING.
-        yield _Grant()
-        return
 
-    loop = asyncio.get_running_loop()
-    timeout_seconds = _acquire_timeout_seconds()
-    deadline = loop.time() + timeout_seconds
-    acquired: list[str] = []
-    events: list[tuple[str, float]] = []
-    try:
-        for key in new_keys:
-            # --- synchronous registry segment (no await) -------------------
-            entry = _LOCKS.get(key)
-            if entry is None:
-                entry = _KeyEntry()
-                _LOCKS[key] = entry
-            entry.waiters += 1
-            # ---------------------------------------------------------------
-            contended = False
-            started = loop.time()
-            try:
-                if not entry.lock.locked() and entry.waiters == 1:
-                    # Uncontended fast path: the lock is free and this call is
-                    # the only registered waiter, so Lock.acquire()'s own fast
-                    # branch completes WITHOUT yielding (§10: O(1) dict work).
-                    await entry.lock.acquire()
-                    entry.holder = state
-                else:
-                    contended = True
-                    await _bounded_acquire(
-                        entry, key, state, deadline, loop, timeout_seconds
-                    )
-            finally:
-                # --- synchronous registry segment (no await) ---------------
-                entry.waiters -= 1
-                _gc_entry(key, entry)
-            acquired.append(key)
-            state.held.add(key)
-            if contended:
-                waited = max(loop.time() - started, 0.0)
-                events.append((key, waited))
-                state.waits.append((key, waited))
-    except BaseException:
-        # Any failure (timeout, cancellation, unexpected) releases everything
-        # THIS acquisition took, then re-raises (spec §6.4).
-        for key in reversed(acquired):
-            _release_key(key, state)
-        raise
-
-    try:
-        yield _Grant(acquired, state, events)
-    finally:
-        for key in reversed(acquired):
-            _release_key(key, state)
+# @beacon[
+#   id=mutation-locks@registry-held-regions,
+#   role=registry_held_regions: immutable actual-holder observation,
+#   slice_labels=mutation-serialization,mci-lock-plane,
+#   kind=ast,
+#   comment=Deduplicates typed held identities without rejecting historical chain differences; real graph owners must share one cache publisher whose current view is captured once synchronously; pending requests never appear.,
+# ]
+def registry_held_regions() -> RegistryMutationRegions:
+    unique = {(r.kind, r.key): r for hold in _LOCKS.holders.values() for r in hold.regions}
+    regions = tuple(sorted(unique.values(), key=lambda r: r.sort_key()))
+    authorities = {hold.state.owner for hold in _LOCKS.holders.values() if any(_real_graph_region(r) for r in hold.regions)}
+    if not authorities:
+        return RegistryMutationRegions(regions, None, True)
+    if len(authorities) != 1 or not all(isinstance(owner, CacheViewPublisher) for owner in authorities):
+        return RegistryMutationRegions(regions, None, False)
+    return RegistryMutationRegions(regions, next(iter(authorities)).capture(), True)
 
 
 # @beacon[
 #   id=mutation-locks@held-keys,
-#   slice_labels=mutation-serialization,
+#   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=U01 diagnostics (spec §5): the CALLING task's currently held keys — its re-entrancy set (tests + diagnostics). Empty when the task holds none / has no state yet.,
+#   comment=Read-only diagnostic UUID projection of this logical owner's actual holds; omits AP/special identities and never proves ownership or reports pending requests.,
 # ]
 def held_mutation_lock_keys() -> frozenset[str]:
-    """The calling task's currently held keys (empty when it holds none)."""
     state = MUTATION_LOCK_STATE.get()
-    return frozenset(state.held) if state is not None else frozenset()
+    return state.held if state is not None else frozenset()
 
 
 # @beacon[
 #   id=mutation-locks@registry-held-keys,
-#   slice_labels=mutation-serialization,
+#   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Process-local synchronous snapshot of EVERY key actually held by ANY task. CUT-1 admit_carto_job_locked consults it once against the current view; this is admission-time protection, not a lifetime hold. Tests assert inner nested acquisitions take no key the outer did not already hold.,
+#   comment=Direct diagnostic UUID projection of actual typed registry entries without a view capture; neither production drain nor CARTO admission uses it and AP/special-only holds are deliberately absent.,
 # ]
 def registry_held_keys() -> frozenset[str]:
-    """Every key currently held by any task in this process.
-
-    Synchronous snapshot; the holder mark is set/cleared in the same task
-    step / synchronous segment as the lock's grant/release, so this never
-    reports a phantom holder. CUT-1 admit_carto_job_locked consults this
-    process-local snapshot synchronously at admission; it is not a lifetime
-    hold and does not report waiting keys.
-    """
-    return frozenset(key for key, entry in _LOCKS.items() if entry.holder is not None)
+    return frozenset(r.key for hold in _LOCKS.holders.values() for r in hold.regions if _real_graph_region(r))

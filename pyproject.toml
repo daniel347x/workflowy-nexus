@@ -36,7 +36,7 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = [
-    # MCP framework. Pinned to 3.0.0+ because src/workflowy_mcp/transforms.py
+    # MCP framework. N06 negotiation/middleware needs 4.0.5+; transforms.py
     # uses the fastmcp.server.transforms.Transform API (added in FastMCP 3.x)
     # to attach a Claude-Desktop-Windows compatibility shim that strips
     # `outputSchema` from tool definitions before serialization. See the bug
@@ -44,8 +44,10 @@ dependencies = [
     # JSON-Schema validator failure that this works around. On FastMCP 2.x
     # the shim silently no-ops (so the install still runs), but Claude
     # Desktop on Windows would then show "0 tools available" — hence the
-    # 3.0+ pin to make the working configuration the only configuration.
-    "fastmcp>=3.0.0",
+    # 4.0.5+ floor also retains that transform compatibility.
+    "fastmcp>=4.0.5",
+    # PEP 440 ordering of installed release identities (N06).
+    "packaging>=24.0",
     # HTTP client for the Workflowy REST API
     "httpx>=0.25.0",
     # Data models + settings loader
@@ -106,6 +108,7 @@ dev = [
     "ruff>=0.1.0",
     "python-dotenv>=1.0.0",  # Optional .env loading; gated behind WORKFLOWY_DEV_MODE
     "pytest-xdist>=3.8.0",
+    "hatchling",  # Actual offline wheel/sdist hook tests (N06).
 ]
 
 [project.urls]
@@ -113,16 +116,12 @@ Homepage = "https://github.com/daniel347x/workflowy-nexus"
 Repository = "https://github.com/daniel347x/workflowy-nexus"
 Issues = "https://github.com/daniel347x/workflowy-nexus/issues"
 
-# Importable as: python -m workflowy_mcp
-# (Existing MCP host JSON configs using "python", "-m", "workflowy_mcp" work unchanged.)
+# Package and console entry share the shim default; explicit full transports remain available.
 [project.scripts]
-# Full server. stdio by default; `workflowy-mcp --transport http` (or
-# WORKFLOWY_MCP_TRANSPORT=http) runs it as the single Streamable-HTTP DAEMON
-# that every client on the machine attaches to (see src/workflowy_mcp/daemon.py).
+# Default stdio SHIM; --transport stdio selects the guarded full stdio server.
+# --transport http (or WORKFLOWY_MCP_TRANSPORT=http) selects the guarded HTTP daemon.
 workflowy-mcp = "workflowy_mcp.__main__:main"
-# stdio SHIM for hosts that only speak stdio (TypingMind connector, Claude
-# Desktop): finds-or-boots the daemon, then proxies stdio <-> HTTP to it.
-# Host JSON blobs change by one word: workflowy-mcp -> workflowy-mcp-shim.
+# Explicit stdio SHIM alias; existing workflowy-mcp host blobs now need no command change.
 workflowy-mcp-shim = "workflowy_mcp.shim:main"
 # Singleton GLIMPSE broker (Stage 1+): owns ws://127.0.0.1:8765 so the one
 # browser extension and the many MCP servers all connect to it as clients,
@@ -190,6 +189,7 @@ packages = ["src/workflowy_mcp"]
 
 [tool.hatch.build.targets.sdist]
 include = [
+    "hatch_build.py",
     "src/workflowy_mcp/**/*.py",
     "nexus_map_codebase.py",
     "beacon_obtain_code_snippet.py",
@@ -205,6 +205,9 @@ include = [
     "README.md",
     "LICENSE",
 ]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 # ---------------------------------------------------------------------------
 # Tooling configuration (kept for parity with the source fork; not required

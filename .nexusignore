@@ -26,3 +26,9 @@ katex
 .runs.codenomad
 .codenomad
 .oc_shared
+# test-run receipts and logs (gitignored; rotated by scripts/run_tests.py, so never map them)
+.runs
+.last_run.json
+.last_run.log
+# corrupted-file backups left by old Stage-2 repairs
+*.stage2-corrupted-*

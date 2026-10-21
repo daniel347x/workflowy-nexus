@@ -468,7 +468,7 @@ def test_cr02_equal_marker_offer_still_preserves_cow_chain(tmp_path, monkeypatch
 def _install_markdown_launch_mocks(monkeypatch, tmp_path: Path, captured: list):
     from workflowy_mcp import server
 
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: ("0" * 32, {}))
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: "0" * 32)
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: str(tmp_path))
 
@@ -494,14 +494,14 @@ def _install_markdown_launch_mocks(monkeypatch, tmp_path: Path, captured: list):
 
     async def _admit(**kwargs):
         captured.append(kwargs["job_payload"])
-        return {"deduplicated": False, "claim": {"claim_id": "claim-1"}}
+        return {"deduplicated": False, "claim": {"claim_id": "claim-1"}, "claim_path": "fixture-only.lock.json"}
 
     monkeypatch.setattr(server, "admit_carto_job", _admit)
 
-    async def _spawn(**kwargs):
+    async def _schedule(spec):
         return {"success": True, "pid": 4242}
 
-    monkeypatch.setattr(server, "_spawn_governed_worker", _spawn)
+    monkeypatch.setattr(server, "_schedule_carto_job", _schedule)
     return server
 
 
@@ -556,7 +556,9 @@ async def test_cr01_selected_snapshot_branch_carries_envelope_lineage(
     )
 
     result = await server._start_carto_markdown_generate_job(
-        "root-uuid", selected_snapshot={"snapshot_path": str(envelope)}
+        "root-uuid", selected_snapshot={"snapshot_path": str(envelope),
+            "snapshot_lineage": {"account_scope_id": "0" * 32, "epoch_number": 4,
+                                 "epoch_id": "a" * 32, "incorporated_through_seq": 2}}
     )
     assert result["success"] is True
     (payload,) = captured

@@ -856,10 +856,12 @@ def test_r2_spawn_nested_under_registered_function_is_clean() -> None:
     src = """
 import asyncio
 
-async def websocket_handler(coro):
-    async def runner(inner_coro):
-        asyncio.create_task(inner_coro)
-    return runner(coro)
+async def _dispatch_ws_work(coro):
+    async def dispatch(outer_coro):
+        async def runner(inner_coro):
+            asyncio.create_task(inner_coro)
+        return runner(outer_coro)
+    return dispatch(coro)
 """
     violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
     assert "unclassified_spawn" not in _kinds(violations)

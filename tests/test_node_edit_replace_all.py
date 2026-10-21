@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope
 from workflowy_mcp import server
 from workflowy_mcp.client import api_client_nexus as nx
 from workflowy_mcp.coherence.operation_cache import current_operation_cache
@@ -25,6 +26,7 @@ def setup(monkeypatch, tmp_path, note):
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[
         {"id": ROOT, "name": NAME, "note": "STALE CACHE NOTE", "parent_id": None},
     ])
+    isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=ROOT, name=NAME, note=html.escape(note))
     client.get_node = AsyncMock(return_value=current)
     client.update_node = AsyncMock(return_value=WorkFlowyNode(id=ROOT, name=NAME, note="updated"))
@@ -118,7 +120,7 @@ def test_global_single_replace_all_one_live_read_one_update(monkeypatch, tmp_pat
     assert client.update_node.await_args.args[1].note == "new &lt;\nnew &lt;"
     assert current.note == html.escape("old &lt;\nold &lt;")
     client.create_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     assert view.nodes_export == before and client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None
 
@@ -236,4 +238,4 @@ def test_registry_discloses_both_levels_and_reports():
     for example in full["examples"]:
         validate_params(registry.resolve("edit"), example["call"]["params"])
     tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "node")
-    assert "replace_all globally or per note_edits entry" in tool.description
+    assert "replace_all globally or per entry" in tool.description

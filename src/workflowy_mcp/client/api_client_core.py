@@ -53,7 +53,8 @@ from ..models.errors import AccountWriteBlockedError
 # primitives below own their whole live-read → compose → write window under
 # the {node} key — the client-primitive seam (NOT the transport: update_node
 # itself stays unlocked; the read it must serialize with lives above it).
-from ..mutation_locks import mutation_node_locks
+from ..mutation_locks import mutation_region_locks
+from ..mutation_lease_governance import build_region_exact_node
 
 # Rate limit protection: delay between API operations (seconds)
 # Workflowy's rate limits are generous but undefined.
@@ -738,11 +739,11 @@ class WorkFlowyClientCore:
         )
 
     async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:
-        """S03 §7.1 operation-boundary adoption adapter.
+        """Retained dead-worker adoption adapter until CUT-2B.
 
         Adopts the manifest epoch/head into this process's publisher (fast
-        path is a no-op when the current view already matches).  Called
-        exactly once per cache-backed operation boundary.
+        path is a no-op when the current view already matches). Daemon
+        operation boundaries capture their publisher-current view instead.
         """
 
         from ..coherence.adoption import adopt_manifest_head
@@ -927,6 +928,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic,
     #   slice_labels=mci-epoch-seams,
     #   kind=ast,
+    #   comment=Synchronous manifest-aware GC consumes an immutable active-candidate projection; manifest and retained CARTO job protection and age/count policy are unchanged.,
     # ]
     def _gc_nodes_export_snapshots_diagnostic(
         self,
@@ -936,12 +938,12 @@ class WorkFlowyClientCore:
         """Manifest-aware snapshot GC with a diagnostic return (S02 §11.2).
 
         Protected (never deleted, regardless of age): every account
-        manifest's referenced active base, any candidate named by an active
-        refresh-publication claim, and any snapshot named by an active CARTO
-        job.  A malformed/unreadable manifest or claim aborts the sweep
+        manifest's referenced active base, active memory candidates, and any
+        snapshot named by an active CARTO job. A malformed/unreadable manifest
+        aborts the sweep
         conservatively (nothing is deleted).  Unreferenced candidates remain
         subject to the ordinary max-count/min-age rules.  GC never edits
-        manifests, journals, claims, or external dirt.
+        manifests, journals, job claims, or external dirt.
         """
         result: dict[str, Any] = {
             "deleted": [],
@@ -970,13 +972,17 @@ class WorkFlowyClientCore:
 
         # Manifest-aware protected set (all accounts under this jobs root).
         try:
+            from ..coherence.refresh_authority import _active_candidate_snapshot_paths
             from ..coherence.snapshot_store import (
                 collect_protected_snapshot_paths,
                 normalize_snapshot_path,
             )
 
             protected_paths, gc_diag = collect_protected_snapshot_paths(
-                self._write_governor.paths.jobs_root
+                self._write_governor.paths.jobs_root,
+                active_candidate_paths=_active_candidate_snapshot_paths(
+                    self._write_governor.paths.jobs_root
+                ),
             )
             if gc_diag.get("abort"):
                 result["aborted"] = True
@@ -1541,10 +1547,12 @@ class WorkFlowyClientCore:
         await self.close()
 
     def set_operation_cancel_callback(self, callback: Any | None) -> None:
-        """Install a process-local cooperative cancel probe for retry waits.
+        """Retained process-local probe for legacy detached-worker retry waits.
 
-        Detached CARTO workers set this to their job-JSON status reader. Ordinary
-        MCP/API calls leave it unset, preserving existing retry behavior.
+        Since N07 daemon Cartographer tasks never call this shared setter:
+        their owning task uses operation_cancel_scope with its own user probe.
+        Legacy worker primitives still set their job-JSON reader here; ordinary
+        MCP/API calls leave it unset, preserving the existing retry behavior.
         """
         self._operation_cancel_callback = callback
 
@@ -2217,7 +2225,7 @@ class WorkFlowyClientCore:
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
     #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,mci-epoch-seams,
     #   kind=ast,
-    #   comment=Transitional narrow name/note epoch publication: one indexed S2 materialization plus sparse strict reduction, then explicit transfer of the owned result into local lineage adoption. Existing compat claim, all-or-none semantics, barrier/dirt non-clearing, archive guard and refresh_required taxonomy remain unchanged.,
+    #   comment=Transitional narrow name/note epoch publication: one indexed S2 materialization plus sparse strict reduction, then explicit transfer of the owned result into local lineage publication. Existing compat in-memory record, all-or-none semantics, barrier/dirt non-clearing, archive guard and refresh_required taxonomy remain unchanged.,
     # ]
     async def patch_nodes_export_snapshot_on_disk(
         self,
@@ -2226,7 +2234,7 @@ class WorkFlowyClientCore:
         """Transitional mini epoch publication for narrow patches (S02 §12).
 
         The legacy lineage-blind patcher is gone.  This bridge acquires the
-        same epoch-publication claim as a full refresh (``compat_patch``
+        same in-memory publication authority as a full refresh (``compat_patch``
         kind, never deduped), materializes the active manifest base PLUS the
         journal through the captured head, applies the validated narrow
         name/note patches all-or-none through the S01 effect reducer, and
@@ -2234,7 +2242,7 @@ class WorkFlowyClientCore:
         external-dirt generations.  Fail-closed: any failure returns a
         structured ``refresh_required`` result so the still-active transition
         terminal-refresh healer repairs lineage.
-        The owned materialized result is explicitly transferred at local adoption.
+        The owned materialized result is explicitly transferred at local lineage publication.
 
         ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
         dicts.  Does NOT call the Workflowy API.
@@ -2267,7 +2275,7 @@ class WorkFlowyClientCore:
                 "refresh_required": True,
             }
 
-        # Surrender the owned materialized lineage to local adoption (H3-f).
+        # Surrender the owned materialized lineage to local lineage publication (H3-f).
         details = dict(outcome.details or {})
         self._publish_lineage_view(
             outcome.nodes_export,
@@ -2450,7 +2458,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
-    #   comment=Own or join the existing full-refresh authority, replay through indexed S2, and explicitly transfer the materialized result to local adoption; require_new_fetch and final publication receipt semantics are preserved.,
+    #   comment=Own or join the existing full-refresh authority, replay through indexed S2, and explicitly transfer the materialized result to local lineage publication; require_new_fetch and final publication receipt semantics are preserved.,
     # ]
     async def refresh_nodes_export_cache(
         self,
@@ -2465,9 +2473,9 @@ class WorkFlowyClientCore:
         S02: this is the coherence refresh-authority path.  The download is
         canonicalized and replayed through one captured contiguous journal
         head, published as a new manifest epoch by the single epoch
-        publisher, and only THEN adopted locally from the fully materialized
+        publisher, and only THEN published locally from the fully materialized
         result — never an eager pre-publication assignment.
-        Local adoption consumes the owned materialization without copying it.
+        Local lineage publication consumes the owned materialization without copying it.
         """
         from ..coherence.refresh_authority import run_full_refresh
         from .api_client_etch import fetch_nodes_export_uncached
@@ -3047,7 +3055,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_add_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Append one or more #tags to the trailing tag region of a node's NAME field. Idempotent (skips tags already present at the trailing end). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
+    #   comment=Append trailing name tags under one exact-node typed region before the live GET through update return; idempotent and note/beacon preserving; batch purge merge WS and fresh capture tags inherit this same plane per item.,
     # ]
     async def workflowy_add_tag(
         self,
@@ -3055,7 +3063,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         tag: "str | list[str]",
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Append one or more ``#tags`` to the trailing tag region of a node's NAME.
+        """Append trailing name tags with exact-node ownership across live RMW.
 
         Idempotency semantics:
           - Tags already present in the trailing tag region are SKIPPED
@@ -3133,7 +3141,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.add",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge, so update_node's single encode re-encodes exactly once
@@ -3203,7 +3214,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_remove_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Remove one or more #tags from the trailing tag region of a node's NAME field. Idempotent (silently no-op on tags that aren't present). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
+    #   comment=Remove trailing name tags under one exact-node typed region spanning live read compose and update return; missing tags no-op and all note/beacon bytes stay untouched; inherited fronts acquire per item.,
     # ]
     async def workflowy_remove_tag(
         self,
@@ -3211,7 +3222,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         tag: "str | list[str]",
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Remove one or more ``#tags`` from the trailing tag region of a node's NAME.
+        """Remove trailing name tags with exact-node ownership across live RMW.
 
         Idempotency semantics:
           - Tags not present in the trailing tag region are SILENTLY
@@ -3276,7 +3287,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.remove",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge; see _semantic_name_for_tag_merge.
@@ -3345,7 +3359,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.workflowy_rename_tag,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a node's NAME field, for THIS node only (not a document-wide rename). Idempotent + sanity-checked: no-op when old absent or old==new; collapses multiple old occurrences to one; when new already present, just removes old (never duplicates new); preserves position of the first old occurrence and byte-for-byte base text. Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff are inherited.,
+    #   comment=Rename one trailing name tag under an exact-node typed region before live GET through update return; preserve base and note bytes and first-occurrence position while collapsing duplicates; inherited fronts acquire per item.,
     # ]
     async def workflowy_rename_tag(
         self,
@@ -3354,7 +3368,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         new_tag: str,
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Rename a single ``#tag`` (``old_tag`` -> ``new_tag``) on ONE node.
+        """Rename a trailing name tag with exact-node ownership across live RMW.
 
         This is the per-node sibling of :meth:`workflowy_add_tag` and
         :meth:`workflowy_remove_tag`. It renames the tag in the trailing
@@ -3430,7 +3444,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.rename",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge; see _semantic_name_for_tag_merge.

@@ -90,6 +90,14 @@ class OperationValidationError(ValueError):
         self.message = message
 
 
+class _SearchLiteralValidationError(OperationValidationError):
+    """Self-contained literal-flag error; dispatch returns it without a doc dump."""
+
+    def __init__(self, spec: OperationSpec, code: str, message: str) -> None:
+        super().__init__(code, message)
+        self.spec = spec
+
+
 def _deep_freeze(value: Any) -> Any:
     """Deep-copy and freeze registry metadata against caller mutation."""
 
@@ -905,7 +913,6 @@ _TOLERATED_KEY_SLIPS: Mapping[str, tuple[str, ...]] = _deep_freeze(
         "headings": ("headings_only",),
         "markdown": ("as_markdown",),
         "path": ("file_path",),
-        "diff": ("return_diff",),
         "recurse": ("recursive",),
         "operation": ("operations",),
         "max": ("max_matches", "max_name_chars", "max_chars"),
@@ -944,6 +951,71 @@ def _apply_tolerated_key_slips(
                 f"different values; pass only {intended!r}",
             )
         normalized[intended] = normalized.pop(slip)
+    return normalized
+
+
+# @beacon[
+#   id=mcp-api@search-literal-grace,
+#   role=ƒ _apply_search_literal(spec, params),
+#   slice_labels=nexus--mcp-api,node-ops,slices,
+#   kind=ast,
+#   comment=Unadvertised fixed-string flag normalization at the shared parameter seam: literal=true preserves the grep default or lowers smart search to an escaped regex consumed by the existing predicate span and render-spec paths; false only drops the flag. Boolean/type and explicit-regex conflicts fail before admission with short typed errors and no operation-document attachment. Published schemas and unrelated verbs stay unchanged.,
+# ]
+def _apply_search_literal(
+    spec: OperationSpec, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Absorb the familiar grep flag without changing any search defaults.
+
+    Like tolerated key slips, this grace is deliberately not published. Only
+    query-taking search schemas with an existing mode selector participate;
+    a real property/alias called literal would retain its own meaning.
+
+    Node/Anchor grep is already fixed-string by default. Sift/render_search
+    is NOT: smart mode tokenizes spaces, OR, negations, quotes and globs. Lower
+    its fixed-string request to the existing escaped-regex representation so
+    node selection, line spans, modal pushes and saved-spec reprojection all
+    consume exactly the same query, without a second matcher or wire mode.
+    False means opt out of this grace, not implicitly enable regex. Explicit
+    regex plus true is contradictory; the short error is the whole remedy.
+    """
+    if "literal" not in params:
+        return params
+    properties = spec.params_schema.get("properties") or {}
+    if (
+        "query" not in properties
+        or "literal" in properties
+        or "literal" in spec.param_aliases
+        or not ("is_regex" in properties or "query_mode" in properties)
+    ):
+        return params
+
+    normalized = dict(params)
+    literal = normalized.pop("literal")
+    if not isinstance(literal, bool):
+        raise _SearchLiteralValidationError(
+            spec, "invalid_parameter_type", "parameter 'literal' must be boolean"
+        )
+    if not literal:
+        return normalized
+
+    mode_key = "is_regex" if "is_regex" in properties else "query_mode"
+    mode = normalized.get(mode_key)
+    if (mode_key == "is_regex" and mode is True) or (
+        mode_key == "query_mode" and mode == "regex"
+    ):
+        choice = "true" if mode_key == "is_regex" else "'regex'"
+        raise _SearchLiteralValidationError(
+            spec, "invalid_parameter_combination",
+            f"literal=true conflicts with {mode_key}={choice}; choose one search mode.",
+        )
+    # Leave invalid canonical values intact for the ordinary schema validator.
+    if (
+        mode_key == "query_mode"
+        and normalized.get(mode_key, "smart") == "smart"
+        and isinstance(normalized.get("query"), str)
+    ):
+        normalized["query"] = re.escape(normalized["query"])
+        normalized["query_mode"] = "regex"
     return normalized
 
 
@@ -1065,7 +1137,7 @@ def stub_empty_text_result(result: Any) -> Any:
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections. 9a ([ap:G2UALX]): _invoke applies the ONE pure empty-output stub (stub_empty_text_result / EMPTY_RESULT_STUB) to the raw handler result BEFORE the finalizer -- a whitespace-only bare-string body becomes the literal '(empty)' (dicts untouched), so a prepended advisory or correction line can never hide a blank body from the stub; the legacy profile applies the same helper at its single wrapper seam. Archive Reads U1: an optional injected operation_invoker(spec, normalized_params, _invoke) runs exactly where _invoke() runs today (inside the cache boundary for cache_backed specs, outside otherwise); absent, behaviour is byte-identical.,
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The _dispatch_operation_core owns validation including unadvertised search-literal normalization before admission, cache boundaries, handlers and advisory/exception hooks. Explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope, except typed literal-flag errors whose short remedy is returned without a doc dump; successes and unknown verbs pass through. No new cache transport mutation or job path. The core resets handle-correction echo state before each handler invocation and applies the ONE empty-output stub to the raw handler result before the finalizer so advisory/echo lines cannot hide a blank body. The optional injected archive operation_invoker runs where _invoke runs inside the existing cache boundary; absent behavior is unchanged.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
@@ -1082,7 +1154,10 @@ async def dispatch_operation(
 ) -> Any:
     """Dispatch once, then attach exact operation documentation to failures.
 
-    Only an explicit top-level ``success is False`` qualifies. No error-text
+    Only an explicit top-level ``success is False`` qualifies. Typed search
+    literal-flag errors are the narrow exception: their short remedy is returned
+    directly, without the operation document that prompted this grace. All
+    other validation/handler failures retain the ordinary attachment. No error-text
     parsing or reinterpretation of partial mutations, raw strings, or job
     status records. The core retains ALL execution and coherence ordering;
     this response-only step runs after that invocation has finished.
@@ -1099,15 +1174,21 @@ async def dispatch_operation(
     ``cache_backed`` specs, outside it otherwise.  Absent: byte-identical
     behaviour.  The kernel stays client/server independent (injected).
     """
-    result = await _dispatch_operation_core(
-        registry, verb, params,
-        error_logger=error_logger,
-        operation_boundary=operation_boundary,
-        mutation_admission=mutation_admission,
-        exception_mapper=exception_mapper,
-        result_finalizer=result_finalizer,
-        operation_invoker=operation_invoker,
-    )
+    try:
+        result = await _dispatch_operation_core(
+            registry, verb, params,
+            error_logger=error_logger,
+            operation_boundary=operation_boundary,
+            mutation_admission=mutation_admission,
+            exception_mapper=exception_mapper,
+            result_finalizer=result_finalizer,
+            operation_invoker=operation_invoker,
+        )
+    except _SearchLiteralValidationError as exc:
+        return make_error(
+            family=registry.family, operation=exc.spec.canonical_name,
+            code=exc.code, message=exc.message, operation_spec=exc.spec,
+        )
     if not isinstance(result, dict) or result.get("success") is not False:
         return result
     if not isinstance(verb, str):
@@ -1136,6 +1217,10 @@ async def _dispatch_operation_core(
     ) = None,
 ) -> Any:
     """Normalize, validate, resolve, and invoke one registered operation.
+
+    Search literal-flag normalization follows ordinary aliases/key slips and
+    precedes canonical validation/admission. Its typed self-contained errors
+    bubble only to dispatch_operation for a short, document-free response.
 
     S03 §7.1/§7.2: ``operation_boundary`` is an injected async-context-
     manager factory (called with the canonical operation name) supplied by
@@ -1223,7 +1308,10 @@ async def _dispatch_operation_core(
         normalized_params = _apply_param_aliases(spec, normalized_params)
         normalized_params = _apply_harmless_param_drop(spec, normalized_params)
         normalized_params = _apply_tolerated_key_slips(spec, normalized_params)
+        normalized_params = _apply_search_literal(spec, normalized_params)
         validate_params(spec, normalized_params)
+    except _SearchLiteralValidationError:
+        raise
     except OperationValidationError as exc:
         return make_error(
             family=registry.family,

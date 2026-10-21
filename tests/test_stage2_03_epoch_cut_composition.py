@@ -60,7 +60,6 @@ from workflowy_mcp import mutation_lease_governance as mlg  # noqa: F401 — par
 from workflowy_mcp.coherence import (
     materialize_current_payload,
     read_manifest,
-    read_refresh_claim,
     run_checkpoint_rotation,
 )
 from workflowy_mcp.coherence.paths import journal_record_filename
@@ -180,6 +179,11 @@ if os.environ.get("STAGE2_NEUTRALIZE_CUT"):
     ep.read_manifest = _downgraded
 
 async def fetch():
+    from workflowy_mcp.coherence.refresh_authority import _read_publication_record
+    claim = _read_publication_record(paths)
+    assert claim is not None and not claim.is_terminal and claim.cut_token is not None
+    assert claim.cut_token.hard_barrier_generation == 1
+    touch(root / "cut_ready")
     assert wait_for_file(root / "release_fetch", timeout=120)
     return {"nodes": [s02_node("a")]}
 
@@ -202,6 +206,7 @@ write_result(root / "refresh_result.json", {
 #   role=test_refresh_appender_barrier_folded_record_and_surviving_barrier,
 #   slice_labels=mci-harness-tests,
 #   kind=ast,
+#   comment=Refresh actor observes its memory cut before fetch; the separate journal appender folds into the new base and the later barrier survives publication.,
 # ]
 def test_refresh_appender_barrier_folded_record_and_surviving_barrier(tmp_path):
     """PAIR-003/PAIR-017 (folded): the append lands BEFORE the incorporation
@@ -217,19 +222,8 @@ def test_refresh_appender_barrier_folded_record_and_surviving_barrier(tmp_path):
     appender = launch_actor(_APPENDER_ONCE, str(root), str(REPO), "cut_ready", "inflight")
     barrier = launch_actor(_BARRIER_RAISER, str(root), str(REPO))
     try:
-        # Detect the persisted cut deterministically: claim active with a
-        # cut token at generation 1.
-        for _ in range(600):
-            claim = read_refresh_claim(paths)
-            if claim is not None and not claim.is_terminal and claim.cut_token is not None:
-                break
-            import time as _t
-
-            _t.sleep(0.05)
-        else:
-            raise AssertionError("refresh claim with persisted cut never became active")
-        assert claim.cut_token.hard_barrier_generation == 1
-        touch(root / "cut_ready")
+        # The refresh actor itself validates its in-memory initiation cut.
+        assert wait_for_file(root / "cut_ready", timeout=30)
 
         # The append lands (folded), then the post-cut barrier (gen 2).
         assert wait_for_file(root / "append_done", timeout=120)

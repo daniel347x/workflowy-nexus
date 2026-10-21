@@ -8,21 +8,23 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from test_cut_2a_publication import _publication_records_cleanup
 
 from coherence_harness import (
     ACCOUNT_A,
     NOW,
     s02_node,
+    seed_publication_record,
 )
 
 from workflowy_mcp.coherence import (
     CoherenceManifest,
-    RefreshPublicationClaim,
-    new_claim_id,
     read_manifest,
-    write_refresh_claim,
 )
-from workflowy_mcp.coherence.refresh_authority import bootstrap_coherence_from_legacy
+from workflowy_mcp.coherence.refresh_authority import (
+    _active_candidate_snapshot_paths,
+    bootstrap_coherence_from_legacy,
+)
 from workflowy_mcp.coherence.snapshot_store import (
     collect_protected_snapshot_paths,
     normalize_snapshot_path,
@@ -457,15 +459,9 @@ def test_gc_protects_active_claim_candidate_and_active_job_snapshot(tmp_path, mo
         snapshot_dir, "20260103-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
     )
     manifest = read_manifest(paths, required=True)
-    claim = RefreshPublicationClaim(
-        schema_version=1,
-        account_scope_id=paths.account_root.name,
-        claim_id=new_claim_id(),
-        owner_pid=os.getpid(),
-        owner_pid_create_time=1.0,
-        refresh_kind="system",
+    seed_publication_record(
+        paths,
         status="publishing",
-        cut_token=None,
         requested_hard_generation=0,
         requested_external_generation=0,
         target_epoch_number=manifest.epoch_number + 1,
@@ -475,7 +471,6 @@ def test_gc_protects_active_claim_candidate_and_active_job_snapshot(tmp_path, mo
         result=None,
         candidate_snapshot_path=normalize_snapshot_path(candidate),
     )
-    write_refresh_claim(paths, claim)
     # Active CARTO job naming a snapshot (the lexically newest name).
     job_snapshot = _make_snapshot_file(
         snapshot_dir, "20260104-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
@@ -542,45 +537,6 @@ def test_gc_aborts_on_parseable_but_schema_invalid_manifest(tmp_path, monkeypatc
     assert base and Path(base).exists()
 
 
-def test_gc_aborts_on_parseable_but_invalid_claim(tmp_path, monkeypatch):
-    """A4: a parseable but schema-invalid active claim aborts GC too."""
-    client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
-    _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
-    manifest = read_manifest(paths, required=True)
-    claim = RefreshPublicationClaim(
-        schema_version=1,
-        account_scope_id=paths.account_root.name,
-        claim_id=new_claim_id(),
-        owner_pid=os.getpid(),
-        owner_pid_create_time=1.0,
-        refresh_kind="system",
-        status="publishing",
-        cut_token=None,
-        requested_hard_generation=0,
-        requested_external_generation=0,
-        target_epoch_number=manifest.epoch_number + 1,
-        target_epoch_id="e" * 32,
-        started_at=NOW,
-        updated_at=NOW,
-        result=None,
-    )
-    payload = claim.to_dict()
-    payload["status"] = "bogus-status"  # parseable, schema-invalid
-    paths.refresh_publication_path.write_text(json.dumps(payload), encoding="utf-8")
-    victim = _make_snapshot_file(
-        snapshot_dir, "20260102-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
-    )
-    for index in range(3, 5):
-        _make_snapshot_file(
-            snapshot_dir, f"2026010{index}-000000-000000_pid1_nodes_export_snapshot.json",
-            age_seconds=90000,
-        )
-    result = client._gc_nodes_export_snapshots_diagnostic(max_keep=1, min_age_seconds=1)
-    assert result["aborted"] is True
-    assert result["deleted"] == []
-    assert victim.exists()
-
-
 def test_gc_collects_unreferenced_candidates_by_age_and_count(tmp_path, monkeypatch):
     client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
     _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
@@ -605,6 +561,10 @@ def test_gc_collects_unreferenced_candidates_by_age_and_count(tmp_path, monkeypa
 def test_collect_protected_snapshot_paths_never_edits_state(tmp_path, monkeypatch):
     client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
     base = _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
-    protected, diagnostics = collect_protected_snapshot_paths(jobs_root)
+    before = {path: path.read_bytes() for path in jobs_root.rglob("*.json")}
+    protected, diagnostics = collect_protected_snapshot_paths(
+        jobs_root, active_candidate_paths=_active_candidate_snapshot_paths(jobs_root),
+    )
+    assert {path: path.read_bytes() for path in jobs_root.rglob("*.json")} == before
     assert diagnostics["abort"] is False
     assert normalize_snapshot_path(base) in protected

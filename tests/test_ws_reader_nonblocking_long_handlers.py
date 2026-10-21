@@ -696,14 +696,14 @@ def test_websocket_handler_task_dispatches_every_long_handler(monkeypatch, actio
 
 def test_websocket_handler_bare_spawns_the_envelope_owners_and_lifted_handlers():
     """CHANGE-DETECTING AST census: the five bare-spawn handlers each occur
-    exactly once inside websocket_handler, as the sole argument of
+    exactly once inside _dispatch_ws_work, as the sole argument of
     create_isolated_context_task(...)."""
     import ast
 
     bare_expected = set(BARE_SPAWNS.values()) | {
         h for h, _ in LIFTED_SPAWNS.values()
     }
-    source = inspect.getsource(srv.websocket_handler)
+    source = inspect.getsource(srv._dispatch_ws_work)
     tree = ast.parse(source)
     bare: dict[str, int] = {}
     for node in ast.walk(tree):

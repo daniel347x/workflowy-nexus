@@ -649,27 +649,29 @@ def _is_terminal_job_status(status: Any) -> bool:
 #   role=collect_protected_snapshot_paths,
 #   slice_labels=mci-epoch-snapshot,
 #   kind=ast,
+#   comment=Protects manifest bases, an immutable active-candidate projection and retained CARTO job bases; never reads publication-ownership files or edits state.,
 # ]
 def collect_protected_snapshot_paths(
     jobs_root: str | os.PathLike[str],
+    *,
+    active_candidate_paths: frozenset[str],
 ) -> tuple[set[str], dict[str, Any]]:
     """Compute the set of snapshot paths GC must never delete.
 
     Protects:
     - every account manifest's referenced active base (regardless of age);
-    - any candidate named by an ACTIVE refresh-publication claim;
+    - active memory candidates supplied as an immutable projection;
     - any snapshot named by an active (non-terminal) CARTO job.
 
-    A malformed/unreadable manifest or claim makes the whole computation
+    A malformed/unreadable manifest makes the whole computation
     conservative: ``diagnostics["abort"]`` is True and callers must delete
-    NOTHING.  GC never edits manifests, journals, claims, or external dirt.
+    NOTHING. GC never edits manifests, journals, job claims, or external dirt.
     """
 
-    protected: set[str] = set()
+    protected: set[str] = set(active_candidate_paths)
     diagnostics: dict[str, Any] = {
         "abort": False,
         "manifests_read": 0,
-        "claims_read": 0,
         "jobs_read": 0,
         "errors": [],
     }
@@ -681,7 +683,7 @@ def collect_protected_snapshot_paths(
     # keys, account-vs-directory mismatch) abort conservatively exactly like
     # unparseable ones, so a relocated/renamed field can never cause a live
     # base to be garbage-collected.
-    from .schema import CoherenceManifest, RefreshPublicationClaim
+    from .schema import CoherenceManifest
 
     if coherence_root.exists():
         for account_dir in sorted(coherence_root.iterdir()):
@@ -710,33 +712,6 @@ def collect_protected_snapshot_paths(
             except Exception as exc:  # noqa: BLE001 — conservative no-delete
                 diagnostics["abort"] = True
                 diagnostics["errors"].append(f"manifest unreadable: {manifest_path}: {exc}")
-
-            # 2. Active refresh-publication claim candidates (strict).
-            claim_path = account_dir / "refresh_publication.json"
-            if claim_path.exists():
-                try:
-                    with claim_path.open("r", encoding="utf-8") as handle:
-                        payload = json.load(handle)
-                    if not isinstance(payload, Mapping):
-                        raise CoherenceSchemaError(
-                            "refresh claim: top-level JSON must be an object",
-                            path=claim_path,
-                        )
-                    claim = RefreshPublicationClaim.from_dict(payload, path=claim_path)
-                    if claim.account_scope_id != account_dir.name:
-                        raise CoherenceAccountMismatchError(
-                            "refresh claim account does not match its account directory",
-                            path=claim_path,
-                            account_scope_id=claim.account_scope_id,
-                        )
-                    if not claim.is_terminal and claim.candidate_snapshot_path:
-                        protected.add(
-                            normalize_snapshot_path(claim.candidate_snapshot_path)
-                        )
-                    diagnostics["claims_read"] += 1
-                except Exception as exc:  # noqa: BLE001 — conservative no-delete
-                    diagnostics["abort"] = True
-                    diagnostics["errors"].append(f"claim unreadable: {claim_path}: {exc}")
 
     # 3. Active CARTO job selected snapshots.
     try:

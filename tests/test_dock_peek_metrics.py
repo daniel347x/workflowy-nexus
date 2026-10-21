@@ -166,7 +166,7 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     assert X not in by_id and H not in by_id
     builder.assert_called_once()
     config.assert_awaited_once()
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
@@ -258,7 +258,7 @@ def test_snapshot_publication_elsewhere_cannot_change_metrics_or_traversal(monke
     result = dispatch(detail="full", recursive=True, include_completed=True)
     assert result["root_metrics"]["descendant_count"] == 8
     assert len(result["rows"]) == 6
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_public_schema_and_examples_disclose_boundaries_metrics_and_no_paging():

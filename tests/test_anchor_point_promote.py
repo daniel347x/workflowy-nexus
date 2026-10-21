@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope, publish_fixture_nodes
 from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 from workflowy_mcp.models.node import WorkFlowyNode
@@ -145,7 +146,7 @@ class FakeServer:
         self.counter += 1
         return f"{self.counter:08x}-c0c0-4c0c-8c0c-c0c0c0c0c0c0"
 
-    async def workflowy_etch(self, parent_id, nodes):
+    async def workflowy_etch(self, parent_id, nodes, *, fresh_root_hold=None):
         if self.etch_raise:
             raise RuntimeError("simulated ETCH transport failure")
         stats = {"created": 0, "errors": [], "roots": []}
@@ -175,6 +176,7 @@ class FakeServer:
                     create(uuid, item["children"], False)
 
         create(parent_id, nodes, True)
+        publish_fixture_nodes(self.client, ({"id": key, **value} for key, value in self.state.items()))
         return {
             "success": not stats["errors"], "nodes_created": stats["created"],
             "root_node_ids": stats["roots"], "api_calls": stats["created"], "retries": 0,
@@ -198,7 +200,9 @@ def setup(monkeypatch, tmp_path, *, nodes=None):
     paths = make_coherence_root(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=nodes)
+    isolate_claim_scope(client, tmp_path)
     fake = FakeServer(nodes)
+    fake.client = client
     for name in ("get_node", "update_node", "move_node", "workflowy_etch", "list_nodes", "complete_node"):
         setattr(client, name, AsyncMock(side_effect=getattr(fake, name)))
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -801,11 +805,11 @@ def test_registry_describe_examples_and_top_level_description():
     for token in ("promoted|skipped|failed|not_run", "mapped_node_refused", "promote_cycle_refused",
                   "write_outcome_unknown", "copy_incomplete", "disk is truth", "never a new live dispatch"):
         assert token in spec.returns["description"], token
-    # U01 (spec [ap:XKQQUO] §5/DoD 4): the bounded-wait refusal code is declared
-    # on every affected mutation verb — the ONE vocabulary addition.
+    # U01 added the timeout code; N05 ([ap:4UUBNV] §6.8) adds the conflict
+    # and region codes on every affected mutation verb ([ap:ZU7ZWM]).
     assert set(spec.domain_error_codes) == {
         "duplicate_handles", "invalid_parameter_value", "promote_cycle_refused",
-        "mutation_serialization_timeout",
+        "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error",
     }
     index = "\n".join(registry.index_lines())
     assert "point.promote — Batch move-with-provenance" in index

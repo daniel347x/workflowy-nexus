@@ -24,11 +24,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
+from test_mutation_regions_n05_fences import legacy_region_fronts
+
+
+@pytest.fixture(autouse=True)
+def _region_boundary(monkeypatch, tmp_path):
+    legacy_region_fronts(monkeypatch, tmp_path,
+        nodes=[{"id": "11111111-1111-4111-8111-111111111111", "parent_id": None}],
+        entries=("_node_edit_core", "_node_note_concat_impl"))
 
 
 def _fake_node(name="Title", note=""):
     """A real WorkFlowyNode so model_copy/model_dump behave genuinely."""
-    return WorkFlowyNode(id="uuid-1", name=name, note=note)
+    return WorkFlowyNode(id="11111111-1111-4111-8111-111111111111", name=name, note=note)
 
 
 def _patch_boundary(monkeypatch, client):
@@ -36,7 +44,7 @@ def _patch_boundary(monkeypatch, client):
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -61,12 +69,12 @@ def test_append_joins_with_default_newline(monkeypatch):
     client, _ = _note_client(note="first part")
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_append_note_impl("uuid-1", "second part"))
+    result = asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "second part"))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "first part\nsecond part"
     assert result["success"] is True
-    assert result["node_id"] == "uuid-1"
+    assert result["node_id"] == "11111111-1111-4111-8111-111111111111"
     assert result["position"] == "append"
     assert result["note_chars"] == len("first part\nsecond part")
     assert result["note_lines"] == 2
@@ -77,7 +85,7 @@ def test_prepend_puts_text_before_existing_note(monkeypatch):
     client, _ = _note_client(note="existing")
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_prepend_note_impl("uuid-1", "header"))
+    result = asyncio.run(server._node_prepend_note_impl("11111111-1111-4111-8111-111111111111", "header"))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "header\nexisting"
@@ -89,12 +97,12 @@ def test_separator_is_explicit_and_exact(monkeypatch):
     client, _ = _note_client(note="A")
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_append_note_impl("uuid-1", "B", separator="\n\n"))
+    asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "B", separator="\n\n"))
     assert client.update_node.call_args[0][1].note == "A\n\nB"
 
     client2, _ = _note_client(note="A")
     _patch_boundary(monkeypatch, client2)
-    asyncio.run(server._node_append_note_impl("uuid-1", "C", separator=""))
+    asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "C", separator=""))
     assert client2.update_node.call_args[0][1].note == "AC"
 
 
@@ -102,7 +110,7 @@ def test_empty_existing_note_takes_no_separator(monkeypatch):
     client, _ = _note_client(note="")
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_append_note_impl("uuid-1", "first"))
+    result = asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "first"))
 
     # Nothing to separate: no phantom leading newline on an empty note.
     assert client.update_node.call_args[0][1].note == "first"
@@ -110,7 +118,7 @@ def test_empty_existing_note_takes_no_separator(monkeypatch):
 
     client2, _ = _note_client(note="")
     _patch_boundary(monkeypatch, client2)
-    asyncio.run(server._node_prepend_note_impl("uuid-1", "first"))
+    asyncio.run(server._node_prepend_note_impl("11111111-1111-4111-8111-111111111111", "first"))
     assert client2.update_node.call_args[0][1].note == "first"
 
 
@@ -118,7 +126,7 @@ def test_text_is_written_verbatim_no_stripping(monkeypatch):
     client, _ = _note_client(note="keep")
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_append_note_impl("uuid-1", "  spaced  "))
+    asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "  spaced  "))
     assert client.update_node.call_args[0][1].note == "keep\n  spaced  "
 
 
@@ -130,9 +138,9 @@ def test_empty_text_is_a_loud_error_before_any_io(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     with pytest.raises(ValueError, match="non-empty"):
-        asyncio.run(server._node_append_note_impl("uuid-1", ""))
+        asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", ""))
     with pytest.raises(ValueError, match="non-empty"):
-        asyncio.run(server._node_prepend_note_impl("uuid-1", ""))
+        asyncio.run(server._node_prepend_note_impl("11111111-1111-4111-8111-111111111111", ""))
     # Zero mutation, zero reads: validation fails before resolution and I/O.
     client.get_node.assert_not_called()
     client.update_node.assert_not_called()
@@ -142,7 +150,7 @@ def test_non_string_text_is_a_loud_error(monkeypatch):
     client, _ = _note_client(note="A")
     _patch_boundary(monkeypatch, client)
     with pytest.raises(ValueError, match="non-empty"):
-        asyncio.run(server._node_append_note_impl("uuid-1", None))
+        asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", None))
     client.update_node.assert_not_called()
 
 
@@ -150,7 +158,7 @@ def test_separator_must_be_a_string(monkeypatch):
     client, _ = _note_client(note="A")
     _patch_boundary(monkeypatch, client)
     with pytest.raises(ValueError, match="separator"):
-        asyncio.run(server._node_append_note_impl("uuid-1", "B", separator=123))
+        asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "B", separator=123))
     client.update_node.assert_not_called()
 
 
@@ -168,7 +176,7 @@ def test_wire_decode_and_newline_normalization_before_concat(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_append_note_impl("uuid-1", "tail"))
+    asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "tail"))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "alpha & beta\nsecond\nthird\ntail"
@@ -179,7 +187,7 @@ def test_one_live_read_one_write_name_and_tags_untouched(monkeypatch):
     client, current = _note_client(note="body", name="My Title #tag-a #tag-b")
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_append_note_impl("uuid-1", "more"))
+    asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", "more"))
 
     # ONE live GET (the note read) and ONE write; the write carries ONLY the
     # note -- name (title + trailing tags) and layout ride as None, so the
@@ -222,7 +230,7 @@ def test_large_note_built_in_parts_reads_back_in_order(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     for part in parts[1:]:
-        result = asyncio.run(server._node_append_note_impl("uuid-1", part))
+        result = asyncio.run(server._node_append_note_impl("11111111-1111-4111-8111-111111111111", part))
 
     expected = "\n".join(parts)
     assert client.note == expected

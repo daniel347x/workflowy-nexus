@@ -108,7 +108,7 @@
     {
       "file": "src/workflowy_mcp/weave_worker.py",
       "symbols": [
-        "main (Gate c — §10 detached-worker manifest bootstrap, post-A3 single-adoption ordering: exact claim adoption FIRST → startup cancellation → client init → job-basis lineage VALIDATION retained (job-premise integrity) → pin_worker_operation_cache (the pin's internal capture_operation_cache performs the SINGLE current manifest-head adoption: base + contiguous journal through head; the job-basis snapshot remains preparation/diagnostic lineage per §10.2) → persistent worker operation snapshot → mutation work; mismatch/gap/corruption fails before mutation with existing job-failure + claim finalization; no /nodes-export call; no newest-timestamp search)",
+        "main (Gate c — §10 detached-worker manifest bootstrap, post-A3 single-adoption ordering: exact claim adoption FIRST → startup cancellation → client init → job-basis lineage VALIDATION retained (job-premise integrity) → pin_worker_operation_cache (the pin's own _adopt_coherence_head call performs the SINGLE current manifest-head adoption before its adoption-free capture: base + contiguous journal through head; the job-basis snapshot remains preparation/diagnostic lineage per §10.2) → persistent worker operation snapshot → mutation work; mismatch/gap/corruption fails before mutation with existing job-failure + claim finalization; no /nodes-export call; no newest-timestamp search)",
         "_resolve_carto_file_relpath_for_progress (worker progress path resolver: uses the worker operation snapshot — disposition recorded)"
       ],
       "disposition": "modified",

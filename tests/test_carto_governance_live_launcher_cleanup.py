@@ -483,6 +483,10 @@ def _cleanup_failure() -> gov.GovernanceCleanupError:
             return cleanup
 
 
+async def _unexpected_schedule(spec):
+    raise AssertionError("admission failure unexpectedly reached task scheduling")
+
+
 def test_public_refresh_launcher_preserves_cleanup_required_plain_and_prepared(
     tmp_path, monkeypatch
 ):
@@ -502,6 +506,7 @@ def test_public_refresh_launcher_preserves_cleanup_required_plain_and_prepared(
             "account_scope_id": ACCOUNT,
             "footprint_factory": lambda _selection: _footprint(tmp_path),
             "jobs_root": tmp_path / ("prepared-jobs" if prepared else "plain-jobs"),
+            "schedule_job": _unexpected_schedule,
             "worker_script": worker,
             "env": {},
             "freshness_callback": lambda: snapshot,
@@ -569,6 +574,7 @@ def test_public_plain_launch_preserves_existing_cleanup_supervisor(tmp_path, mon
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: _footprint(tmp_path),
             jobs_root=jobs,
+            schedule_job=_unexpected_schedule,
             worker_script=worker,
             env={},
             freshness_callback=lambda: snapshot,
@@ -607,6 +613,7 @@ def test_public_refresh_launcher_keeps_unrelated_generic_failure_kinds(tmp_path,
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: _footprint(tmp_path),
             jobs_root=tmp_path / "plain-jobs",
+            schedule_job=_unexpected_schedule,
             worker_script=worker,
             env={},
             freshness_callback=lambda: snapshot,
@@ -617,6 +624,7 @@ def test_public_refresh_launcher_keeps_unrelated_generic_failure_kinds(tmp_path,
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: _footprint(tmp_path),
             jobs_root=tmp_path / "prepared-jobs",
+            schedule_job=_unexpected_schedule,
             worker_script=worker,
             env={},
             freshness_callback=lambda: snapshot,
@@ -644,7 +652,7 @@ def test_server_and_legacy_refresh_wrappers_preserve_cleanup_payload(tmp_path, m
         return dict(payload)
 
     monkeypatch.setattr(server, "launch_carto_refresh_job", fake_launch)
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (ACCOUNT, {}))
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: ACCOUNT)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: tmp_path / "jobs")
 
     async def _noop_gate(paths, *, operation):

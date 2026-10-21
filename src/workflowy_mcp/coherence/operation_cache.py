@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -158,41 +159,29 @@ def _snapshot_for_view(
 #   role=capture_operation_cache,
 #   slice_labels=mci-cache-boundary,
 #   kind=ast,
+#   comment=Pins the publisher-current welded view and dirty set without journal adoption; an unpopulated view retains the existing refresh-required refusal.,
 # ]
 async def capture_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
-    """Adopt the manifest head once and pin one immutable snapshot (§7.1).
+    """Capture one immutable publisher-current snapshot without journal adoption.
 
     Seal item 8: an operation boundary is a CACHE-BACKED contract — the
-    unpopulated sentinel (no adopted cache) is never converted into an
+    unpopulated sentinel (no populated cache) is never converted into an
     empty-vault snapshot, which downstream consumers would misread as an
     authoritative zero-node vault.  The refusal uses the actionable
     refresh-required dialect, creates no snapshot, and sets no ContextVar.
     """
 
-    result = await client._adopt_coherence_head(cancel_check=cancel_check)
-    view = result.view
+    view, dirty = client._capture_view_and_dirty()
+    dirty_ids = frozenset(dirty)
     if is_unpopulated_view(view):
         raise CoherenceStateMissingError(
             "nodes-export cache lineage is not populated (bootstrap state); "
             "run an explicit cache refresh (system.cache.refresh) before "
             "cache-backed operations",
         )
-    # B1.1: weld the pinned view to the legacy dirty-ID bookkeeping under
-    # ONE publisher-synchronized read when the client provides the hook.
-    # The welded view is the publisher's CURRENT at capture time — never
-    # older than the adoption result (the publisher is monotonic), possibly
-    # a newer same-generation local COW successor, which is the correct
-    # cumulative local state for this operation to pin.
-    dirty_ids: frozenset = frozenset()
-    welded = getattr(client, "_capture_view_and_dirty", None)
-    if callable(welded):
-        welded_view, welded_dirty = welded()
-        if not is_unpopulated_view(welded_view):
-            view = welded_view
-            dirty_ids = frozenset(welded_dirty)
-    # S04 §7.6: capture the coherence boundary status AT this adoption
+    # S04 §7.6: capture the coherence boundary status AT this local capture
     # boundary (lock-free, complete-or-old) through the client's optional
     # hook.  Clients without the hook (coherence-internal test doubles,
     # harness fixtures) capture None — the read advisory then no-ops.
@@ -213,7 +202,7 @@ async def capture_operation_cache(
 
 
 # ---------------------------------------------------------------------------
-# Dormant admission-phase seams (§12.4) — zero production calls; retained for N05
+# Admission proof seams — only the typed-region orchestrator may call them
 # ---------------------------------------------------------------------------
 
 
@@ -222,24 +211,47 @@ async def capture_operation_cache(
 #   role=establish_admission_snapshot,
 #   slice_labels=mci-cache-rebase,
 #   kind=ast,
+#   comment=Returns the existing same-authority operation boundary without adoption or suspension; the typed-region orchestrator is the sole production caller.,
 # ]
 async def establish_admission_snapshot(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
-    """S05 §12.4: capture + SET the task-local snapshot WITHOUT a reset hook.
+    """Reuse the existing same-authority boundary, without another adoption.
 
-    Dormant with zero production calls after CUT-1; retained for N05 to
-    decide reuse or deletion. This seam leaves the snapshot active rather
-    than resetting it on boundary exit. A snapshot for the SAME cache
-    authority is returned unchanged, with no second adoption.
+    Region admission is not a second boundary. ``cancel_check`` is retained
+    for the stable seam signature; unchanged-view admission does not run it.
     """
 
     existing = _OPERATION_CACHE_SNAPSHOT.get()
     if existing is not None and existing.owner is _authority_identity(client):
         return existing
-    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
-    _OPERATION_CACHE_SNAPSHOT.set(snapshot)
-    return snapshot
+    raise CacheViewError("typed-region admission requires an existing same-authority operation boundary")
+
+
+def _capture_current_admission_snapshot(
+    client: Any, basis: OperationCacheSnapshot,
+) -> OperationCacheSnapshot:
+    """Capture publisher-current topology without adoption or a cache copy.
+
+    Boundary status, operation identity and archive context belong to the
+    existing boundary, not to a new live manifest/barrier read.
+    """
+    if basis.owner is not _authority_identity(client):
+        raise CacheViewError("admission proof belongs to a different cache authority")
+    welded = getattr(client, "_capture_view_and_dirty", None)
+    if callable(welded):
+        view, dirty_ids = welded()
+    else:
+        publisher = _authority_identity(client)
+        if not isinstance(publisher, CacheViewPublisher):
+            raise CacheViewError("admission proof requires a cache publisher")
+        view, dirty_ids = publisher.capture(), frozenset()
+    if is_unpopulated_view(view):
+        raise CoherenceStateMissingError("admission view is unpopulated; run system.cache.refresh before retrying")
+    return replace(
+        basis, view=view, nodes_export=view.nodes_export, nodes_by_id=view.nodes_by_id,
+        dirty_ids=frozenset(dirty_ids),
+    )
 
 
 # @beacon[
@@ -247,38 +259,38 @@ async def establish_admission_snapshot(
 #   role=rebase_during_admission,
 #   slice_labels=mci-cache-rebase,
 #   kind=ast,
+#   comment=Captures publisher-current proof topology or installs the exact already-proved snapshot; nested and later per-item admissions are proof-only without repinning execution or re-adopting.,
 # ]
 async def rebase_during_admission(
-    client: Any, label: str, *, cancel_check: Any = None
+    client: Any, label: str, *, snapshot: OperationCacheSnapshot | None = None,
+    install: bool = True, cancel_check: Any = None,
 ) -> OperationCacheSnapshot:
-    """S05 §12.4 / W2: the ONE narrow admission-phase rebase seam (A1/A1b).
+    """Rebase ownership proof without silently importing execution content.
 
-    Dormant with zero production calls after CUT-1; retained for N05 to
-    decide reuse or deletion, not a general mid-operation adoption API.
-    Re-adopts the manifest head ONCE and replaces the active task-local
-    admission snapshot with a same-operation-id snapshot carrying the fresh
-    view, dirty set, owner, captured boundary status and archive context.
+    The first top-level region admission may install its exact proved view.
+    Nested/later admissions request ``install=False``. Supplied proofs are
+    validated and reused byte-for-byte, never recaptured after validation.
     """
 
-    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
-    if snapshot is None:
+    basis = _OPERATION_CACHE_SNAPSHOT.get()
+    if basis is None or basis.owner is not _authority_identity(client):
         raise CacheViewError(
             "rebase_during_admission requires an active admission-phase "
             "operation snapshot in this task"
         )
-    fresh = await capture_operation_cache(client, label, cancel_check=cancel_check)
-    rebased = OperationCacheSnapshot(
-        operation_id=snapshot.operation_id,
-        label=snapshot.label,
-        view=fresh.view,
-        nodes_export=fresh.nodes_export,
-        nodes_by_id=fresh.nodes_by_id,
-        dirty_ids=fresh.dirty_ids,
-        owner=snapshot.owner,
-        boundary_status=fresh.boundary_status,
-        archive=snapshot.archive,
-    )
-    _OPERATION_CACHE_SNAPSHOT.set(rebased)
+    if snapshot is None:
+        if cancel_check is not None:
+            checked = cancel_check()
+            if inspect.isawaitable(checked):
+                await checked
+        # A yielding cancellation check always precedes the fresh capture.
+        rebased = _capture_current_admission_snapshot(client, basis)
+    else:
+        if snapshot.operation_id != basis.operation_id or snapshot.owner is not basis.owner:
+            raise CacheViewError("admission snapshot is not a proof for this operation/cache authority")
+        rebased = snapshot
+    if install:
+        _OPERATION_CACHE_SNAPSHOT.set(rebased)
     return rebased
 
 
@@ -286,13 +298,13 @@ async def rebase_during_admission(
 #   id=coherence@operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1). The admission-phase seams establish_admission_snapshot / rebase_during_admission are dormant with zero production calls after CUT-1, retained for N05.,
+#   comment=One welded local capture per cache-backed boundary with nested reuse and cancellation-safe reset; the typed-region orchestrator may finalize the first execution admission then uses proof-only snapshots for nested and later per-item admissions; isolated new operations clear both ContextVars and the existing COW bridge retains read-your-writes.,
 # ]
 @asynccontextmanager
 async def cache_operation_boundary(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> AsyncIterator[OperationCacheSnapshot]:
-    """The ONE adoption boundary per cache-backed operation (§7.3).
+    """The ONE capture boundary per cache-backed operation.
 
     A nested boundary reuses the current task-local snapshot unchanged (no
     second manifest check).  Cancellation before capture leaves no
@@ -401,7 +413,7 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 #   id=coherence@pin-worker-operation-cache,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03-B Gate (c) worker-scope pin (§7.1 bullet 3): capture + pin the operation snapshot for a process-lifetime worker/job scope (detached CARTO/MARKDOWN workers) where the process IS the operation and no nested reset exists; interactive/async operations use cache_operation_boundary (automatic reset) instead.,
+#   comment=Retained dead-worker lifetime pin for CUT-2B: adopts once in its own body, then captures without adoption and never resets; daemon jobs use cache_operation_boundary.,
 # ]
 async def pin_worker_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
@@ -414,6 +426,7 @@ async def pin_worker_operation_cache(
     and async operations must use :func:`cache_operation_boundary` instead.
     """
 
+    await client._adopt_coherence_head()
     snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
     _OPERATION_CACHE_SNAPSHOT.set(snapshot)
     return snapshot

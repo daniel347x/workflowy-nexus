@@ -241,9 +241,11 @@ def test_process_death_leaves_old_or_whole_new_source(tmp_path, point):
 # Counts include temp creation and publication, not just open-w. U08's Markdown
 # CLI now delegates to the publisher. Protected phase 6 remains J's R5 join;
 # the unwired server helper is not an owned reachable beacon publication path.
+# Main's MCI wave routes phase 6 and both server Markdown materializers through
+# the one _write_generated_markdown(operation="write") dispatcher (BR-07).
 OWNED_PATH_WRITE_INVENTORY = {
     ("beacon_edits.py", "commit_beacon_edit_plan"): (3, "the sole binary publisher"),
-    ("src/workflowy_mcp/markdown_generate_pipeline.py", "run_markdown_generate_pipeline"): (1, "protected phase-6 early publication; U08 component ready, J R5 outstanding"),
+    ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_generated_markdown"): (1, "protected phase-6 early publication (U08 component ready, J R5 outstanding) and both server Markdown materializers outside U02 §14 (BR-07), one dispatcher"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_job_payload"): (1, "job JSON, not source"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_append_log"): (1, "job log, not source"),
     ("nexus_map_codebase.py", "<module>"): (1, "__main__ CLI JSON output, not daemon source publication"),
@@ -251,8 +253,8 @@ OWNED_PATH_WRITE_INVENTORY = {
 }
 
 # Inventory 2: exact, unchanged OUT-OF-SCOPE server writers. Decision 435XPX,
-# Ledger BR-07: keep these separate from the owned-path allowlist. In particular
-# the two materializers really write source; they are not log-file exceptions.
+# Ledger BR-07: keep these separate from the owned-path allowlist. The two
+# materializers really write source, now through the dispatcher in Inventory 1.
 OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
     ("src/workflowy_mcp/server.py", "<module>"): (1, "startup log append"),
     ("src/workflowy_mcp/server.py", "_set_cache_refresh_skip"): (1, "cache deadline file"),
@@ -261,13 +263,11 @@ OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
     ("src/workflowy_mcp/server.py", "_append_carto_job_log"): (1, "job log append"),
     ("src/workflowy_mcp/server.py", "validate_secret_code"): (1, "secret file, not source"),
     ("src/workflowy_mcp/server.py", "_node_read_impl"): (1, "note-export artifact publication"),
-    ("src/workflowy_mcp/server.py", "_handle_materialize_markdown_file.prepare"): (1, "Markdown materialization source writer outside U02 §14; BR-07"),
-    ("src/workflowy_mcp/server.py", "_handle_bulk_materialize_markdown.prepare"): (1, "bulk Markdown materialization source writer outside U02 §14; BR-07"),
 }
 
 # The kit has NO source filesystem front: its source writes use the generated
 # publisher. These three pre-existing outputs are the catalog/slice artifacts,
-# not source mutation exceptions and not part of the nine server exceptions.
+# not source mutation exceptions and not part of the seven server exceptions.
 KIT_MAP_ARTIFACT_WRITE_INVENTORY = {
     ("agent-kit/.claude/skills/code-map/scripts/code_map.py", "write_catalog"): (1, "generated label catalog"),
     ("agent-kit/.claude/skills/code-map/scripts/code_map.py", "_slice_write"): (1, "generated Markdown slice"),

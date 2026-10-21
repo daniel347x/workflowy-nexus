@@ -714,8 +714,159 @@ def _request_builder_method(node: ast.AST, assignments: dict[str, ast.AST]) -> s
 
 
 def _mutating_http_calls(source: str, filename: str = "<source>") -> list[tuple[str, int, str]]:
+    """One account-write door plus V8EI9P's exact local restart registration.
+
+    This is a source registration, not receiver-type inference: an HTTP-looking
+    alias/escape is not made safe by a variable name. The one local exception
+    pins its owner, configured origin, path, auth, redirect policy and closed
+    GET/POST call sites together. It never grants another account-write lane.
+    """
     tree = ast.parse(source, filename=filename)
     violations: list[tuple[str, int, str]] = []
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+    def owner(node: ast.AST) -> tuple[str, ...]:
+        names = []
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.append(node.name)
+        return tuple(reversed(names))
+
+    def shape(node: ast.AST) -> str:
+        return ast.dump(node, include_attributes=False)
+
+    def expression(text: str) -> str:
+        return shape(ast.parse(text, mode="eval").body)
+
+    getter_names, builtin_modules = {"getattr"}, {"builtins"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            builtin_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "builtins")
+        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
+            getter_names.update(alias.asname or alias.name for alias in node.names if alias.name == "getattr")
+
+    def is_getter(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in getter_names) or (
+            isinstance(node, ast.Attribute) and node.attr == "getattr"
+            and isinstance(node.value, ast.Name) and node.value.id in builtin_modules
+        )
+
+    # Close simple imported/module/callable aliases before counting calls.
+    changed = True
+    while changed:
+        before = len(getter_names), len(builtin_modules)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if is_getter(node.value):
+                    getter_names.add(node.targets[0].id)
+                elif isinstance(node.value, ast.Name) and node.value.id in builtin_modules:
+                    builtin_modules.add(node.targets[0].id)
+        changed = before != (len(getter_names), len(builtin_modules))
+
+    called_names = {(owner(node), node.func.id) for node in ast.walk(tree)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    changed = True
+    while changed:
+        before = len(called_names)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, ast.Name) and (owner(node), node.targets[0].id) in called_names):
+                called_names.add((owner(node), node.value.id))
+        changed = before != len(called_names)
+
+    shim_file = filename.replace("\\", "/").endswith("/src/workflowy_mcp/shim.py")
+    local_call = None
+    if shim_file:
+        controls = [node for node in ast.walk(tree)
+                    if isinstance(node, ast.AsyncFunctionDef)
+                    and (*owner(node), node.name) == ("AttachState", "control")]
+        if len(controls) == 1:
+            control = controls[0]
+            direct_calls = [node for node in ast.walk(control)
+                            if isinstance(node, ast.Call) and owner(node) == ("AttachState", "control")
+                            and isinstance(node.func, ast.Attribute) and node.func.attr == "request"]
+            # These assignments and the context manager are the complete
+            # credential/origin path, not a peer-reported restart URL.
+            required = {
+                "parsed": expression("urlsplit(self.url)"),
+                "url": expression('urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/_nexus/restart", "", ""))'),
+            }
+            assignments = {name: [] for name in required}
+            for node in ast.walk(control):
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in required:
+                    assignments[node.targets[0].id].append(shape(node.value))
+            stores = {name: sum(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == name
+                                for node in ast.walk(control)) for name in ("parsed", "url", "method", "client")}
+            clients = [node for node in ast.walk(control) if isinstance(node, ast.AsyncWith)
+                       and len(node.items) == 1 and isinstance(node.items[0].optional_vars, ast.Name)
+                       and node.items[0].optional_vars.id == "client"]
+            expected_client = expression('httpx.AsyncClient(timeout=remaining, follow_redirects=False, headers={"Authorization": f"Bearer {self.token}"})')
+            control_refs = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "control"]
+            closed_methods = bool(control_refs) and all(
+                owner(node) == ("AttachState", "restart_or_join")
+                and isinstance(node.value, ast.Name) and node.value.id == "self"
+                and isinstance(parents.get(node), ast.Call) and parents[node].func is node
+                and bool(parents[node].args) and _literal_method(parents[node].args[0]) in {"GET", "POST"}
+                for node in control_refs
+            )
+            constructors = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name) and node.func.id == "AttachState"]
+            main_urls = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                         and owner(node) == ("main",) and len(node.targets) == 1
+                         and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "url"]
+            own_config = (
+                len(constructors) == 1 and owner(constructors[0]) == ("main",)
+                and len(constructors[0].args) == 2
+                and shape(constructors[0].args[0]) == expression("url")
+                and shape(constructors[0].args[1]) == expression("daemon.shared_token()")
+                and len(main_urls) == 1 and shape(main_urls[0].value) == expression("daemon.daemon_url()")
+                and not any(isinstance(node, ast.Attribute) and node.attr == "url" and not isinstance(node.ctx, ast.Load)
+                            for node in ast.walk(tree))
+                and not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr"
+                            and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "url"
+                            for node in ast.walk(tree))
+            )
+            if (len(direct_calls) == 1 and closed_methods and own_config
+                    and all(assignments[name] == [expected] for name, expected in required.items())
+                    and stores == {"parsed": 1, "url": 1, "method": 0, "client": 1}
+                    and len(clients) == 1 and shape(clients[0].items[0].context_expr) == expected_client):
+                candidate = direct_calls[0]
+                if (shape(candidate) == expression('client.request(method, url, json=body if method == "POST" else None, params=params)')
+                        and candidate in set(ast.walk(clients[0]))):
+                    local_call = candidate
+        if local_call is None:
+            violations.append((filename, 0, "invalid_local_restart_registration"))
+
+    def authority(node: ast.AST) -> bool:
+        # Preserve the existing synthetic one-authority fixture; runtime code
+        # cannot acquire authority merely by copying that function's name.
+        return owner(node)[-1:] == ("_send_workflowy_write",) and (
+            filename == "<source>" or filename.replace("\\", "/").endswith("/src/workflowy_mcp/client/api_client_core.py")
+        )
+
+    for node in ast.walk(tree):
+        if authority(node):
+            continue
+        if isinstance(node, ast.Attribute) and node.attr in {"post", "delete", "put", "patch", "request", "control"}:
+            parent = parents.get(node)
+            if (node.attr == "request" and isinstance(parent, ast.Attribute)
+                    and parent.value is node and parent.attr == "url"):
+                continue  # Response.request.url is diagnostic data, not a callable escape.
+            if not isinstance(parent, ast.Call) or parent.func is not node:
+                violations.append((filename, node.lineno, "escaped_" + node.attr))
+            elif node.attr == "control" and not (shim_file and local_call is not None and owner(node) == ("AttachState", "restart_or_join")):
+                violations.append((filename, node.lineno, "unregistered_control"))
+        elif isinstance(node, ast.Call) and is_getter(node.func) and len(node.args) > 1:
+            attribute = node.args[1]
+            parent = parents.get(node)
+            invoked = isinstance(parent, ast.Call) and parent.func is node
+            if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
+                invoked |= (owner(parent), parent.targets[0].id) in called_names
+            if (isinstance(attribute, ast.Constant) and attribute.value in {"post", "delete", "put", "patch", "request", "control"}) or (
+                invoked and not (isinstance(attribute, ast.Constant) and isinstance(attribute.value, str))
+            ):
+                violations.append((filename, node.lineno, "getattr_transport"))
     function_nodes = [
         node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
@@ -738,6 +889,8 @@ def _mutating_http_calls(source: str, filename: str = "<source>") -> list[tuple[
                 assignments[node.target.id] = node.value
         for node in ast.walk(function):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if owner(node)[-1:] != (function.name,):
                 continue
             attr = node.func.attr
             receiver_name = ""
@@ -763,7 +916,7 @@ def _mutating_http_calls(source: str, filename: str = "<source>") -> list[tuple[
             elif attr == "send" and node.args:
                 method = _request_builder_method(node.args[0], assignments)
                 mutating = method in _MUTATING_METHODS or method == "UNKNOWN"
-            if mutating and function.name != "_send_workflowy_write":
+            if mutating and not authority(node) and node is not local_call:
                 violations.append((filename, node.lineno, attr))
     return violations
 
@@ -861,3 +1014,37 @@ async def _send_workflowy_write(client, method):
     return await client.request(method, '/nodes')
 """
     assert _mutating_http_calls(source) == []
+
+
+def test_static_fence_local_restart_exception_is_exact_and_sensitive():
+    """V8EI9P registers a local control request, never a second write authority."""
+    path = REPO_ROOT / "src/workflowy_mcp/shim.py"
+    source = path.read_text(encoding="utf-8")
+    assert _mutating_http_calls(source, str(path)) == []
+    call = 'response = await client.request(method, url, json=body if method == "POST" else None, params=params)'
+    faults = {
+        "other_function": source + "\nasync def other(client):\n    await client.post('/nodes')\n",
+        "duplicate_control_call": source.replace(call, call + "\n                await client.request(method, url)"),
+        "duplicate_control_definition": source + "\nclass AttachState:\n    async def control(self, client):\n        await client.post('/nodes')\n",
+        "callable_alias": source.replace(call, 'send = client.request\n                response = await send(method, url)'),
+        "getattr": source.replace(call, 'response = await getattr(client, "request")(method, url)'),
+        "wrapper": source.replace(call, 'response = await wrapper(client, method, url)') + "\nasync def wrapper(client, method, url):\n    return await client.request(method, url)\n",
+        "other_path": source.replace('"/_nexus/restart"', '"/nodes"'),
+        "other_origin": source.replace('urlsplit(self.url)', 'urlsplit("https://workflowy.com/api/v1")'),
+        "peer_origin": source.replace('urlsplit(self.url)', 'urlsplit(body["url"])'),
+        "redirects": source.replace('follow_redirects=False', 'follow_redirects=True'),
+        "no_bearer": source.replace('{"Authorization": f"Bearer {self.token}"}', '{}'),
+        "other_method": source.replace('self.control("POST"', 'self.control("DELETE"'),
+        "unknown_method": source.replace('self.control("POST"', 'self.control(method'),
+        "escaped_control": source + "\nasync def other(state):\n    send = state.control\n    return await send('POST')\n",
+        "getattr_alias": source + "\nasync def other(client):\n    lookup = getattr\n    return await lookup(client, 'request')('POST', '/nodes')\n",
+        "getattr_import_alias": source + "\nfrom builtins import getattr as lookup\nasync def other(client):\n    return await lookup(client, 'post')('/nodes')\n",
+        "dynamic_control_lookup": source + "\nasync def other(state, name):\n    return await getattr(state, name)('POST')\n",
+        "getattr_module_alias": source + "\nimport builtins as b\nasync def other(client):\n    lookup = b.getattr\n    return await lookup(client, 'request')('POST', '/nodes')\n",
+        "getattr_alias_chain": source + "\nasync def other(client):\n    lookup = getattr\n    again = lookup\n    return await again(client, 'post')('/nodes')\n",
+        "dynamic_bound_control_lookup": source + "\nasync def other(state, name):\n    call = getattr(state, name)\n    again = call\n    return await again('POST')\n",
+    }
+    for fault, planted in faults.items():
+        assert planted != source, fault
+        assert _mutating_http_calls(planted, str(path)), fault
+    assert _mutating_http_calls(source, str(path).replace("shim.py", "other.py"))

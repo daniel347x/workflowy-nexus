@@ -31,6 +31,7 @@ from ..beacon_snippet import (
     resolved_snippet_errors, mark_snippet_error, snippet_note_identity,
     snippet_target, snippet_metadata_projection,
 )
+from ..carto_job_runtime import current_carto_job_context, run_carto_cpu
 from ..models import (
     APIResponseError,
     NetworkError,
@@ -76,6 +77,7 @@ from .api_client_etch import (
     WorkFlowyClientEtch,
     _log_to_file_helper,
     _current_weave_context,
+    weave_log_scope,
     export_nodes_impl,
     bulk_export_to_file_impl,
 )
@@ -6339,6 +6341,1274 @@ def repository_view_entry_display(
 def repository_view_heading_kind(heading: str) -> str | None:
     word = heading.split(" ", 1)[0] if heading else ""
     return word or None
+
+
+# @beacon[
+#   id=carto-runtime@resolve-refresh-root,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Pure bounded ancestor selector for FILE refresh execution and job-region proof; selects the first Path-bearing ancestor with legacy note/parent aliases and cycle or missing fallback; materialization and temporary overrides keep their original target and directory routing stays in the existing refresher.,
+# ]
+def _resolve_carto_refresh_root(
+    nodes_by_id: Mapping[str, Mapping[str, Any]], requested_root: str, *,
+    source_regime: str, source_path_override: str | None,
+) -> str:
+    """Return the effective full UUID without a cache walk, disk probe or I/O.
+
+    Callers supply already-resolved UUIDs. Preserve the existing first
+    ``Path:``-bearing ancestor rule, including compact export aliases and
+    requested-root fallback on a missing parent or a cycle. A materialized
+    target must be protected before preparation installs its own header;
+    never redirect that target into an older enclosing mapped FILE.
+    Directory classification/rerouting remains in the execution primitive.
+    """
+    requested_root = str(requested_root)
+    if source_regime in {"temp_override", "persistent_new"} or (source_path_override or "").strip():
+        return requested_root
+    current_id: str | None = requested_root
+    visited_ids: set[str] = set()
+    while current_id and current_id not in visited_ids:
+        visited_ids.add(current_id)
+        node = nodes_by_id.get(current_id)
+        if not node:
+            break
+        note = node.get("note") or node.get("no") or ""
+        if isinstance(note, str) and "Path:" in note:
+            return current_id
+        parent_id = node.get("parent_id") or node.get("parentId")
+        current_id = str(parent_id) if parent_id else None
+    return requested_root
+
+
+def _prepare_carto_file_tree(flat_nodes):
+    """Data-only hierarchy construction; the unchanged builder uses no client."""
+    return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
+
+
+def _carto_list_node_values(nodes):
+    """Serialize exclusively returned list-node values, never a client or cache."""
+    return [node.model_dump() for node in nodes]
+
+
+# @beacon[
+#   id=carto-runtime@prepare-source-file,
+#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   kind=ast,
+#   comment=Data-only source phase for the N07 file pipeline: lazily imports the existing parser and sequentially performs only real-run claimed C0 alias and duplicate hygiene then parsing and an owned children copy; known nonfatal normalization diagnostics return as data and no live cancel callback client or cache enters this worker.,
+# ]
+def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
+    """Prepare owned parse data; the task observes cancellation around the join.
+
+    ``claimed`` is the existing opaque claim ID, not a new admission proof.
+    The caller must hold the job's complete grant before this disk phase.
+    No thread reads or stops the owning task: a user request is observed only
+    after the exact data future finishes, as required by N07's CPU contract.
+    """
+    import copy
+    try:
+        cartographer = _import_cartographer_module()
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"Failed to import nexus_map_codebase in incremental scaffold: {e}") from e
+
+    messages = []
+    if (not dry_run and claimed and str(path).lower().endswith((".md", ".markdown"))
+            and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")):
+        # This callback appends to this worker's owned data list, never to a
+        # live task/client. Cancellation cannot interrupt an in-flight disk phase.
+        cartographer.repair_markdown_c0_controls_on_disk(
+            path, claim_id=str(claimed), log_callback=messages.append,
+        )
+    try:
+        if not dry_run and claimed and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file"):
+            result = cartographer.normalize_beacon_comment_field_aliases_in_file(path)
+            if isinstance(result, dict) and result.get("changed"):
+                messages.append("refresh_file_node_beacons: normalized beacon key alias "
+                                f"comments= -> comment= in {path}")
+    except Exception as e:  # noqa: BLE001
+        messages.append("refresh_file_node_beacons: comment-field alias normalization failed "
+                        f"for {path}: {e}")
+    try:
+        if not dry_run and claimed and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file"):
+            result = cartographer.normalize_duplicate_ast_beacons_in_file(path)
+            if isinstance(result, dict) and result.get("changed"):
+                messages.append("refresh_file_node_beacons: normalized duplicate AST beacons "
+                                f"in {path}: {result}")
+    except Exception as e:  # noqa: BLE001
+        messages.append("refresh_file_node_beacons: duplicate AST beacon normalization failed "
+                        f"for {path}: {e}")
+    try:
+        file_map = cartographer.map_codebase(path, repo_root=repo_root)
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"Cartographer map_codebase failed for {path} (incremental scaffold): {e}") from e
+    return {"file_map": file_map, "new_children": copy.deepcopy(file_map.get("children") or []),
+            "messages": messages}
+
+
+def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, source_path_override):
+    """Classify the exported FILE and disk path on explicit immutable data."""
+    # PRE-REFRESH ETHER DUPLICATE DIAGNOSTIC (not user-facing).
+    try:
+        duplicates = _detect_duplicate_ether_beacon_ids(flat_nodes)
+        for beacon_id, rows in duplicates.items():
+            message = (
+                f"Pre-refresh Workflowy subtree contains duplicate beacon id {beacon_id!r} "
+                f"claimed by {len(rows)} nodes. This is diagnostic only; "
+                f"user-facing duplicate-id warnings are based on the current disk parse."
+            )
+            _log_to_file_helper(f"DIAGNOSTIC: {message} matches={rows}", "reconcile")
+            log_event(f"DIAGNOSTIC: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: pre-refresh duplicate-beacon-id diagnostic failed "
+            f"for file_node_id={file_node_id}: {exc}", "BEACON",
+        )
+    file_node = next((node for node in flat_nodes if str(node.get("id")) == str(file_node_id)), None)
+    if not file_node:
+        raise NetworkError(f"File node {file_node_id} not present in exported subtree (incremental scaffold)")
+    note_text = str(file_node.get("note") or "")
+    eligible_file_header_refresh = False
+    pending_path_segment = None
+    if source_path_override:
+        source_path, repo_root_abs = source_path_override, None
+        log_event(
+            "refresh_file_node_beacons (incremental): using source_path_override "
+            f"={source_path!r} for node {file_node_id} (no Path: header expected)", "BEACON",
+        )
+    else:
+        source_path = parse_path_or_root_from_note(note_text)
+        dummy_saved_path = None
+        if not source_path:
+            dummy_saved_path = _extract_dummy_path_from_metadata_block(note_text)
+            if dummy_saved_path:
+                source_path, repo_root_abs = dummy_saved_path, None
+                log_event(
+                    "refresh_file_node_beacons (incremental): using F12+4 dummy-block "
+                    f"absolute Path: {source_path!r} for node {file_node_id} "
+                    "(saved-generated-file regime; no portability rewrite)", "BEACON",
+                )
+        if not source_path:
+            raise NetworkError(f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map")
+        if not dummy_saved_path:
+            if not nodes_by_id_cache:
+                raise NetworkError(
+                    "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
+                    f"for file_node_id={file_node_id}"
+                )
+            try:
+                resolved_path = resolve_cartographer_path_from_node(
+                    node_id=str(file_node_id), nodes_by_id=nodes_by_id_cache,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise NetworkError(
+                    "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
+                    f"for file_node_id={file_node_id}: {exc}"
+                ) from exc
+            source_path = str(resolved_path.get("abs_path") or "")
+            repo_root_abs = resolved_path.get("root_abs")
+            header = _extract_path_header_from_note(note_text)
+            eligible_file_header_refresh = (header[0] if header else None) == "Path"
+            if repo_root_abs and eligible_file_header_refresh:
+                segment = os.path.basename(str(source_path).rstrip("\\/"))
+                if segment:
+                    pending_path_segment = segment
+    if not os.path.exists(source_path):
+        raise NetworkError(
+            "Cartographer source path does not exist on disk after resolution: "
+            f"{source_path!r} (file_node_id={file_node_id}). "
+            "Refusing to run F12 refresh to avoid destructive deletes."
+        )
+    return {"file_node": file_node, "note_text": note_text,
+            "source_path": source_path, "repo_root_abs": repo_root_abs,
+            "eligible_file_header_refresh": eligible_file_header_refresh,
+            "pending_path_segment": pending_path_segment,
+            "is_directory": os.path.isdir(source_path)}
+
+
+# @beacon[
+#   id=carto-runtime@plan-file-refresh,
+#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   kind=ast,
+#   comment=Runs FILE header comparisons parse-sentinel matching duplicate diagnostics and identity seeding on owned data; yields each existing diagnostic write before later seeding so the owning loop retains original send and failure order; returns the exact source plan without a client or callback.,
+# ]
+def _plan_carto_file_refresh(parsed, ether_tree, metadata):
+    """Sequential data planner; fulfill each diagnostic yield before resuming.
+
+    The yield preserves earlier diagnostic writes if later seeding fails. No
+    client or write callback enters the frame, including on no-op/dry runs.
+    """
+    cartographer = _import_cartographer_module()
+    file_map, new_children = parsed["file_map"], parsed["new_children"]
+    file_node_id, file_node = metadata["file_node_id"], metadata["file_node"]
+    note_text, source_path = metadata["note_text"], metadata["source_path"]
+    repo_root_abs = metadata["repo_root_abs"]
+    eligible_file_header_refresh = metadata["eligible_file_header_refresh"]
+    pending_path_segment = metadata["pending_path_segment"]
+    diagnostic_parent_id, dry_run = metadata["diagnostic_parent_id"], metadata["dry_run"]
+    nodes_by_id_cache, flat_nodes = metadata["nodes_by_id_cache"], metadata["flat_nodes"]
+    refresh_warnings = []
+    ether_root = None
+    if ether_tree and len(ether_tree) == 1:
+        ether_root = ether_tree[0]
+    else:
+        for candidate in ether_tree or []:
+            if str(candidate.get("id")) == str(file_node_id):
+                ether_root = candidate
+                break
+    if ether_root is None:
+        ether_root = {"id": str(file_node_id), "name": file_node.get("name"),
+                      "note": note_text, "children": []}
+    pending_file_note = None
+    merged_file_note = None
+    if eligible_file_header_refresh:
+        fresh_map_note = str(file_map.get("note") or "")
+        match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", fresh_map_note, re.MULTILINE)
+        if match is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        merged_file_note = _merge_file_note_header(note_text, int(match.group(1)), pending_path_segment)
+        if merged_file_note is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: FILE header merge refused the existing note "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        if merged_file_note != note_text:
+            pending_file_note = merged_file_note
+    if diagnostic_parent_id and new_children:
+        parse_error_nodes, kept_children = [], []
+        for child in new_children:
+            if _is_cartographer_parse_error_sentinel(str(child.get("name") or "")):
+                parse_error_nodes.append(child)
+            else:
+                kept_children.append(child)
+        if parse_error_nodes:
+            new_children = kept_children
+            if not dry_run:
+                for pe in parse_error_nodes:
+                    raw_note = str(pe.get("note") or "")
+                    diag_name = f"🚨 Parse error: {os.path.basename(source_path)}"
+                    diag_note = f"File: {source_path}\n---\n{raw_note}".rstrip()
+                    existing_id = None
+                    if nodes_by_id_cache:
+                        target_parent, needle = str(diagnostic_parent_id), f"File: {source_path}"
+                        for node in nodes_by_id_cache.values():
+                            if str(node.get("parent_id") or node.get("parentId")) != target_parent:
+                                continue
+                            if "parse error" not in str(node.get("name") or "").casefold():
+                                continue
+                            if needle in str(node.get("note") or node.get("no") or ""):
+                                existing_id = str(node.get("id"))
+                                break
+                    yield {"existing_id": existing_id, "diag_name": diag_name, "diag_note": diag_note}
+    source_root = {"name": file_node.get("name") or "",
+                   "note": merged_file_note if merged_file_note is not None else note_text,
+                   "children": new_children}
+    try:
+        display_path = None
+        try:
+            if repo_root_abs and hasattr(cartographer, "_portable_relpath"):
+                display_path = cartographer._portable_relpath(source_path, str(repo_root_abs))
+        except Exception:
+            display_path = None
+        if not display_path:
+            display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
+        for beacon_id, rows in _detect_duplicate_source_beacon_ids(source_root).items():
+            message = (
+                f"Duplicate beacon id {beacon_id!r} appears {len(rows)} times in "
+                f"the current disk parse of {display_path}. F12 identity-matches "
+                f"by beacon id, so a within-file duplicate makes the match ambiguous "
+                f"and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). "
+                f"Fix: give each @beacon block in that file a unique id, then F12 again."
+            )
+            refresh_warnings.append({"type": "duplicate_source_beacon_id", "severity": "warning",
+                                     "file_node_id": str(file_node_id), "file": display_path,
+                                     "source_path": str(source_path), "beacon_id": beacon_id,
+                                     "matches": rows, "message": message})
+            _log_to_file_helper(f"WARNING: {message} matches={rows}", "reconcile")
+            log_event(f"WARNING: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: source duplicate-beacon-id detection failed "
+            f"for file_node_id={file_node_id} path={source_path!r}: {exc}", "BEACON",
+        )
+    try:
+        if hasattr(cartographer, "reconcile_trees_cartographer"):
+            cartographer.reconcile_trees_cartographer(source_root, ether_root)
+        else:
+            cartographer.reconcile_trees(source_root, ether_root)
+    except Exception as exc:  # noqa: BLE001
+        raise NetworkError(f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {exc}") from exc
+    carto_identity_seed_report = {}
+    try:
+        seed_report = source_root.get("_carto_identity_seed_report")
+        if isinstance(seed_report, dict):
+            carto_identity_seed_report = seed_report
+            if seed_report.get("ambiguous_count") or seed_report.get("preserve_count") or seed_report.get("error"):
+                rows = seed_report.get("ambiguous") if isinstance(seed_report.get("ambiguous"), list) else []
+                keys = [str(row.get("key")) for row in rows if isinstance(row, dict) and row.get("key")]
+                display_keys = ", ".join(keys[:5])
+                if len(keys) > 5:
+                    display_keys += f", ...(+{len(keys) - 5} more)"
+                if not display_keys:
+                    display_keys = "-"
+                message = (
+                    "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
+                    f"seeded={seed_report.get('seeded_count', 0)} "
+                    f"ambiguous={seed_report.get('ambiguous_count', 0)} "
+                    f"preserve={seed_report.get('preserve_count', 0)} "
+                    f"ambiguous_keys={display_keys} "
+                    f"error={seed_report.get('error')!r}"
+                )
+                refresh_warnings.append({"type": "cartographer_identity_seed_report", "severity": "warning",
+                                         "file_node_id": str(file_node_id), "source_path": str(source_path),
+                                         "message": message, "report": seed_report})
+                _log_to_file_helper(f"WARNING: {message}", "reconcile")
+                log_event(f"WARNING: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: failed to read Cartographer identity seed report "
+            f"for file_node_id={file_node_id}: {exc}", "BEACON",
+        )
+    original_ids_seen = {str(node.get("id")) for node in flat_nodes if node.get("id")}
+    explicitly_preserved_ids = set()
+    try:
+        for node_id in carto_identity_seed_report.get("preserve_ids", []) or []:
+            if node_id:
+                explicitly_preserved_ids.add(str(node_id))
+    except Exception:
+        pass
+    source_json = {"export_root_id": str(file_node_id), "export_root_name": file_node.get("name"),
+                   "export_root_children_status": "complete", "nodes": source_root.get("children") or [],
+                   "original_ids_seen": sorted(original_ids_seen),
+                   "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
+                   "carto_identity_seed_report": carto_identity_seed_report}
+    return {"source_json": source_json, "pending_file_note": pending_file_note, "warnings": refresh_warnings}
+
+
+def _advance_carto_file_plan(plan):
+    """One joined data advance; never expose StopIteration through a Future."""
+    try:
+        return False, next(plan)
+    except StopIteration as done:
+        return True, done.value
+
+
+def _log_carto_source_messages(messages):
+    for message in messages:
+        log_event(message, "BEACON")
+
+
+# @beacon[
+#   id=carto-runtime@file-artifact,
+#   slice_labels=ra-carto-jobs,ra-reconcile,ra-logging,
+#   kind=ast,
+#   comment=Serializes ordered FILE source journal log and atomic FILE or folder progress snapshots off-loop from explicit paths and owned values; returns acknowledged retry counters as data and preserves best-effort diagnostic failures without a client publisher registry or mutable task context.,
+# ]
+def _write_carto_file_artifact(kind, values):
+    """One synchronous job-local disk phase; the owning task joins each call."""
+    import datetime
+    import json
+    from pathlib import Path
+    if kind == "source":
+        source_json_path = None
+        try:
+            job_dir = values["job_dir"]
+            directory = (os.path.join(job_dir, "file_refresh") if job_dir and os.path.isdir(job_dir)
+                         else str(get_cartographer_file_refresh_dir()))
+            os.makedirs(directory, exist_ok=True)
+            short_id = str(values["file_node_id"]).replace("-", "")[:8]
+            timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            source_json_path = os.path.join(
+                directory, f"{timestamp}_file_refresh_{short_id}_{os.path.basename(values['source_path'])}.json",
+            )
+            with open(source_json_path, "w", encoding="utf-8") as stream:
+                json.dump(values["source_json"], stream, indent=2, ensure_ascii=False)
+            _log_to_file_helper(f"refresh_file_node_beacons incremental source_json written: {source_json_path}", "reconcile")
+        except Exception as exc:  # noqa: BLE001
+            source_json_path = None
+            _log_to_file_helper(f"refresh_file_node_beacons incremental: failed to write source_json file: {exc}", "reconcile")
+        if source_json_path:
+            directory = os.path.dirname(source_json_path)
+            stem = os.path.splitext(os.path.basename(source_json_path))[0]
+            debug_path = os.path.join(directory, f"{stem}.reconcile_debug.log" if "cartographer_file_refresh" in os.path.normcase(directory) else "reconcile_debug.log")
+        else:
+            from ..config import get_runtime_subdir
+            debug_path = str(get_runtime_subdir("logs") / "reconcile_debug.log")
+        return {"source_json_path": source_json_path, "debug_path": debug_path}
+    if kind == "progress":
+        pending, retry_counts = values["pending"], values["retry_counts"]
+        acknowledged = {}
+        counts = {}
+        try:
+            with open(values["path"], encoding="utf-8") as stream:
+                job = json.load(stream)
+            progress = job.get("progress") or {}
+            job["progress"] = progress
+            if values["phase"]:
+                progress["current_phase"] = values["phase"]
+            for key, amount in pending.items():
+                if not amount:
+                    continue
+                try:
+                    current = int(progress.get(key) or 0)
+                    retry = retry_counts.get(key)
+                    target = current + int(amount) if retry is None else retry[1] + int(amount) - retry[0]
+                    progress[key] = max(current, target)
+                    retry_counts[key] = (int(amount), target)
+                except Exception:
+                    continue
+                acknowledged[key] = amount
+            job["updated_at"] = datetime.datetime.utcnow().isoformat()
+            from ..config import merge_write_carto_job_status
+            if not merge_write_carto_job_status(values["path"], job):
+                acknowledged = {}
+            for key in pending:
+                counts[key] = progress.get(key, 0)
+        except Exception:
+            acknowledged = {}
+        return {"acknowledged": acknowledged, "retry_counts": retry_counts, "counts": counts}
+    if kind == "log":
+        from .carto_reconcile_cpu import CartoDiagnosticSink
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return CartoDiagnosticSink(debug_path=Path(values["path"])).append_batch((("log", values["message"], timestamp),))
+    if kind == "folder-summary":
+        try:
+            with open(values["path"], encoding="utf-8") as stream:
+                job = json.load(stream)
+            job.setdefault("result_summary", {}).update(values["summary"])
+            job.setdefault("progress", {}).update(values["progress"])
+            if values.get("stopping"):
+                job["status"] = "cancelling"
+            job["updated_at"] = datetime.datetime.utcnow().isoformat()
+            from ..config import merge_write_carto_job_status
+            return merge_write_carto_job_status(values["path"], job)
+        except Exception:
+            return False
+    if kind == "journal-open":
+        try:
+            path = values["source_json_path"].replace(".json", ".weave_journal.json")
+            journal = {"json_file": values["source_json_path"],
+                       "last_run_started_at": datetime.datetime.now().isoformat(),
+                       "last_run_completed": False, "phase": "before_reconcile", "entries": []}
+            with open(path, "w", encoding="utf-8") as stream:
+                json.dump(journal, stream, indent=2, ensure_ascii=False)
+            return path
+        except Exception:
+            return None
+    if kind in {"journal-entry", "journal-finish"}:
+        try:
+            with open(values["path"], encoding="utf-8") as stream:
+                journal = json.load(stream)
+            if kind == "journal-entry":
+                entry = dict(values["entry"])
+                entry.setdefault("timestamp", datetime.datetime.now().isoformat())
+                journal.setdefault("entries", []).append(entry)
+            else:
+                journal["last_run_completed"] = values["completed"]
+                journal["phase"] = "completed" if values["completed"] else "error"
+                if not values["completed"]:
+                    journal["last_run_error"] = values["error"]
+            with open(values["path"], "w", encoding="utf-8") as stream:
+                json.dump(journal, stream, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+        return None
+    raise ValueError(f"Unknown FILE artifact phase: {kind}")
+
+
+def _carto_folder_path_header(note):
+    lines = note.splitlines()
+    first_line = lines[0].strip() if lines else ""
+    token = first_line.split(None, 1)[0] if first_line else ""
+    return (first_line.split(":", 1)[1].strip() or None) if token in ("Path:", "Root:") else None
+
+
+def _carto_folder_node(node):
+    return str(node.get("name") or "").strip().startswith("📂")
+
+
+def _segment_from_node_name_for_path(raw_name: str) -> str:
+    """Best-effort single segment; retain the complete H cosmetic-strip body."""
+    s = (raw_name or "").strip()
+    while s and (not s[0].isalnum()) and s[0] not in "._/\\-_":
+        s = s[1:].lstrip()
+    _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+    for _i, _ch in enumerate(s):
+        if _ch == "#" or _ch in _cosmetic_marker_cps:
+            s = s[:_i].rstrip()
+            break
+    return s
+
+    # H's unreachable suffix tail is retained, not replaced with a new dummy
+    # constant reference: the cosmetic-site census and its vocabulary STAY.
+    tokens = s.split()
+    if tokens:
+        cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+        cut = len(tokens)
+        for i in range(len(tokens) - 1, -1, -1):
+            t = str(tokens[i])
+            if t.startswith("#"):
+                cut = i
+                continue
+            if t and t[0] in cosmetic_prefixes:
+                cut = i
+                continue
+            break
+        tokens = tokens[:cut]
+    s2 = " ".join(tokens).strip() if tokens else s.strip()
+    if "#" in s2:
+        s2 = s2.split("#", 1)[0].rstrip()
+    return s2
+
+
+# @beacon[
+#   id=carto-runtime@plan-folder-groups,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Classifies immutable folder exports validates the disk root and plans ordered segment migrations and existing or strictly deletable FILE groups off-loop; yielded migration writes and their original exception boundaries stay in the owning task before later collection and threshold decisions.,
+# ]
+def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dry_run):
+    """Data generator; a migration's loop result/exception precedes later work."""
+    node_by_id, parent_of, children_by_parent = {}, {}, {}
+    for node in flat_nodes:
+        node_id = node.get("id")
+        if not node_id:
+            continue
+        node_id = str(node_id)
+        node_by_id[node_id] = node
+        parent = node.get("parent_id") or node.get("parentId")
+        if parent:
+            parent_of[node_id] = str(parent)
+    for node in flat_nodes:
+        if not node.get("id"):
+            continue
+        parent = node.get("parent_id") or node.get("parentId")
+        if parent:
+            children_by_parent.setdefault(str(parent), []).append(node)
+    root_node = node_by_id.get(str(folder_node_id))
+    root_note = str(root_node.get("note") or "") if root_node else ""
+    root_path = _carto_folder_path_header(root_note) if root_note else None
+    repo_root_abs = None
+    if root_path:
+        try:
+            resolved = resolve_cartographer_path_from_node(
+                node_id=str(folder_node_id), nodes_by_id=nodes_by_id_global or node_by_id,
+            )
+            root_path = str(resolved.get("abs_path") or root_path)
+            repo_root_abs = str(resolved.get("root_abs") or "") or None
+        except Exception:
+            root_path = normalize_cartographer_path(root_path) or root_path
+    if not root_path:
+        raise NetworkError(
+            "Cartographer folder refresh REFUSED (root-validity guard): no Root:/Path: "
+            f"header resolved to a root directory for folder_node_id={folder_node_id}. "
+            "Refusing to run the folder refresh: without a resolved root every mapped "
+            "FILE node would count as missing and be deleted. Fix the folder's "
+            "Root:/Path: header (typo, moved repo, unmounted drive) and retry."
+        )
+    if not os.path.isdir(root_path):
+        raise NetworkError(
+            "Cartographer folder refresh REFUSED (root-validity guard): resolved root "
+            f'Path="{root_path}" does not exist, is not a directory, or is unmounted '
+            f"(folder_node_id={folder_node_id}). Refusing to run the folder refresh: "
+            "reconciling against a missing root would delete every mapped FILE node in "
+            "this subtree. Fix the root path (typo, moved repo, unmounted drive) and retry."
+        )
+    if not dry_run and repo_root_abs:
+        repo_root_base = os.path.basename(str(repo_root_abs).rstrip("\\/"))
+        for node in flat_nodes:
+            if not node.get("id"):
+                continue
+            node_id = str(node["id"])
+            note = node.get("note") or node.get("no") or ""
+            if not isinstance(note, str) or not note.strip():
+                continue
+            header = _extract_path_header_from_note(note)
+            if not header or header[0] != "Path":
+                continue
+            raw_value = _cleanse_cartographer_path_value(header[1]) or ""
+            legacy = (_looks_absolute_path(raw_value) or "/" in raw_value or "\\" in raw_value
+                      or (repo_root_base and raw_value == repo_root_base and node_id != str(folder_node_id)))
+            if not raw_value or not legacy:
+                continue
+            if repo_root_base and raw_value == repo_root_base and node_id != str(folder_node_id):
+                segment = _segment_from_node_name_for_path(str(node.get("name") or ""))
+                if segment and segment != repo_root_base:
+                    new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
+                    if new_note != note:
+                        log_event("refresh_folder_cartographer_sync: segment migration (poison-repair) "
+                                  f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                        # In H this poison-repair update was outside the
+                        # best-effort resolver try: its failure propagates.
+                        yield {"node_id": node_id, "note": new_note}
+                else:
+                    log_event("refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
+                              f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                continue
+            try:
+                resolved = resolve_cartographer_path_from_node(node_id=node_id, nodes_by_id=nodes_by_id_global or node_by_id)
+                abs_path = str(resolved.get("abs_path") or "")
+                if not abs_path:
+                    continue
+                root_norm = os.path.normcase(os.path.normpath(str(repo_root_abs)))
+                if os.path.commonpath([os.path.normcase(os.path.normpath(abs_path)), root_norm]) != root_norm:
+                    continue
+                segment = os.path.basename(abs_path.rstrip("\\/"))
+                if not segment:
+                    continue
+                if repo_root_base and segment == repo_root_base and node_id != str(folder_node_id):
+                    log_event("refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
+                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} resolved={resolved!r}", "CARTO_PATH")
+                    continue
+                new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
+                if new_note != note:
+                    log_event("refresh_folder_cartographer_sync: segment migration rewrite "
+                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} seg={segment!r} fallback={resolved.get('fallback_used')!r}", "CARTO_PATH")
+                    yield {"node_id": node_id, "note": new_note}
+            except Exception as exc:  # noqa: BLE001
+                log_event("refresh_folder_cartographer_sync: segment migration failed for node "
+                          f"node_id={node_id}: {exc}", "CARTO_PATH")
+    present_files, present_paths_raw, missing_paths, refresh_errors, file_nodes_info = set(), {}, [], [], []
+    for node in flat_nodes:
+        if not node.get("id"):
+            continue
+        node_id = str(node["id"])
+        note = node.get("note") or node.get("no") or ""
+        if not isinstance(note, str) or _carto_folder_node(node):
+            continue
+        source_header = _carto_folder_path_header(note)
+        if not source_header:
+            continue
+        try:
+            resolved = resolve_cartographer_path_from_node(node_id=node_id, nodes_by_id=nodes_by_id_global or node_by_id)
+            source_path = str(resolved.get("abs_path") or "")
+        except Exception as exc:  # noqa: BLE001
+            source_path = None
+            message = ("refresh_folder_cartographer_sync: failed to resolve Path:/Root: to absolute path "
+                       f"for node_id={node_id} Path={source_header!r}: {exc}")
+            log_event(message, "BEACON")
+            refresh_errors.append(message)
+        if source_path and os.path.isdir(source_path):
+            log_event("refresh_folder_cartographer_sync: skipping directory node during FILE scan "
+                      f'node_id={node_id} Path="{source_header}" abs="{source_path}"', "BEACON")
+            continue
+        canonical = os.path.normcase(os.path.normpath(source_path or source_header))
+        exists = bool(source_path) and os.path.isfile(source_path)
+        if not exists:
+            missing_paths.append(source_header)
+            header = _extract_path_header_from_note(note)
+            kind = header[0] if header else ""
+            value = (_cleanse_cartographer_path_value(header[1] if header else source_header) or source_header or "").strip()
+            base = os.path.basename(value.rstrip("\\/"))
+            safe_delete = (bool(source_path) and kind == "Path" and value not in {".", "..", "..."}
+                           and bool(base) and base not in {".", "..", "..."} and base in str(node.get("name") or ""))
+            if safe_delete:
+                file_nodes_info.append((node_id, source_path, False))
+                log_event("refresh_folder_cartographer_sync: queued missing FILE node for deletion "
+                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+            else:
+                log_event("refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
+                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+            continue
+        present_files.add(canonical)
+        present_paths_raw.setdefault(canonical, source_header)
+        log_event("refresh_folder_cartographer_sync: FILE present on disk "
+                  f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+        file_nodes_info.append((node_id, source_path, True))
+    return {"node_by_id": node_by_id, "parent_of": parent_of, "children_by_parent": children_by_parent,
+            "root_path": root_path, "repo_root_abs": repo_root_abs, "file_nodes_info": file_nodes_info,
+            "present_files": present_files, "present_paths": sorted(present_paths_raw.values()),
+            "missing_paths": missing_paths, "refresh_errors": refresh_errors,
+            "missing_count": sum(1 for _, _, exists in file_nodes_info if not exists),
+            "total_existing_files": sum(1 for _, _, exists in file_nodes_info if exists),
+            "existing_file_nodes": [entry for entry in file_nodes_info if entry[2]],
+            "missing_file_nodes": [entry for entry in file_nodes_info if not entry[2]]}
+
+
+def _advance_carto_folder_groups(plan, error=None):
+    try:
+        return False, plan.throw(error) if error is not None else next(plan)
+    except StopIteration as done:
+        return True, done.value
+
+
+class _CartoFolderDiskState:
+    """Exclusively owned disk/ignore data; no client, task, cache or callbacks.
+
+    Constructed and used only inside sequential run_carto_cpu calls. The loop
+    retains this opaque working-state reference, never invokes its methods.
+    """
+    def __init__(self, root_path, repo_root_abs):
+        self.root_path = root_path
+        self.base_repo_root = str(repo_root_abs) if repo_root_abs and os.path.isdir(str(repo_root_abs)) else None
+        self.base_folder_root = str(root_path) if root_path and os.path.isdir(str(root_path)) else None
+        self.segment_patterns, self.path_patterns, self.ignore_sources = [], [], []
+        self.ignore_mtimes = {}
+        self.watch_enabled = False
+        self.enabled = False
+        self.reload_tick = 0
+        self.disk_files = {}
+        self.ignored_disk_files = 0
+        self.walk = None
+        self.walk_row = None
+        self.disk_scan_performed = False
+        self.import_available = False
+        self.include_exts = None
+        self.ignore_debug_miss_emitted = 0
+        self.os_walk_debug_emitted = 0
+        start = self.base_folder_root or self.base_repo_root
+        try:
+            if start and os.path.isdir(start):
+                self.watch_enabled = True
+                self._load_nexusignore_patterns(start, self.base_repo_root)
+                self.enabled = bool(self.segment_patterns or self.path_patterns)
+                if self.ignore_sources:
+                    log_event("refresh_folder_cartographer_sync: loaded .nexusignore v2 (watch_enabled=True) "
+                              f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}", "BEACON")
+                try:
+                    log_event("refresh_folder_cartographer_sync: nexusignore debug (loaded patterns) "
+                              f"base_folder_root={self.base_folder_root!r} base_repo_root={self.base_repo_root!r} "
+                              f"sources={self.ignore_sources!r} seg_count={len(self.segment_patterns)} path_count={len(self.path_patterns)}", "BEACON")
+                except Exception as exc:  # noqa: BLE001
+                    log_event(f"refresh_folder_cartographer_sync: nexusignore debug emit failed: {type(exc).__name__}: {exc}", "BEACON")
+        except Exception as exc:  # noqa: BLE001
+            log_event("refresh_folder_cartographer_sync: failed to discover .nexusignore patterns (fail-open): "
+                      f"{type(exc).__name__}: {exc}", "BEACON")
+            self.enabled = self.watch_enabled = False
+        try:
+            base = self.base_folder_root or self.base_repo_root
+            def test_one(path):
+                if not path:
+                    return "(none)"
+                try:
+                    ignored, reason = self.is_ignored_path(path)
+                    return f"ignored={ignored} reason={reason}"
+                except Exception as exc:
+                    return f"error={type(exc).__name__}: {exc}"
+            log_event("refresh_folder_cartographer_sync: nexusignore debug (tests) "
+                      f"test_.venv={test_one(os.path.join(base, '.venv') if base else None)} "
+                      f"test_node_modules={test_one(os.path.join(base, 'node_modules') if base else None)}", "BEACON")
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"refresh_folder_cartographer_sync: nexusignore debug tests emit failed: {type(exc).__name__}: {exc}", "BEACON")
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
+    #   role=_CartoFolderDiskState._discover_nexusignore_sources,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Discovers ordered ancestor ignore-file paths inside the exclusively owned off-loop folder disk phase; never reads a task client or cache.,
+    # ]
+    def _discover_nexusignore_sources(self, start_dir, stop_dir):
+        """Ordered inclusive ancestor discovery on this worker's paths only."""
+        sources, visited = [], set()
+        current = os.path.normpath(start_dir)
+        stop = os.path.normcase(os.path.normpath(stop_dir)) if stop_dir else None
+        while current and current not in visited:
+            visited.add(current)
+            path = os.path.join(current, ".nexusignore")
+            if os.path.isfile(path):
+                sources.append(path)
+            if stop and os.path.normcase(current) == stop:
+                break
+            parent = os.path.dirname(current)
+            if not parent or parent == current:
+                break
+            current = parent
+        return sources
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._read_ignore_lines_best_effort-w6p1,
+    #   role=_CartoFolderDiskState._read_ignore_lines_best_effort,
+    #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
+    #   kind=ast,
+    #   comment=Retains ordered BOM UTF-8 and UTF-16 decoding attempts for ignore files off-loop; decoding failure remains diagnostic-only.,
+    # ]
+    def _read_ignore_lines_best_effort(self, path):
+        """Retain the common BOM/UTF encodings and diagnostic-only failures."""
+        last_error = None
+        for encoding in ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                with open(path, encoding=encoding) as stream:
+                    return stream.read().splitlines(), encoding
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+        if last_error is not None:
+            log_event("refresh_folder_cartographer_sync: failed to decode .nexusignore with common encodings "
+                      f"file={path!r}: {type(last_error).__name__}: {last_error}", "BEACON")
+        return [], None
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._load_nexusignore_patterns-7m1p,
+    #   role=_CartoFolderDiskState._load_nexusignore_patterns,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Reads and deduplicates segment versus slash patterns in owned folder disk state off-loop and records the existing source-mtime observations; no shared job state.,
+    # ]
+    def _load_nexusignore_patterns(self, start_dir, stop_dir):
+        """Replace owned pattern/source/mtime data with the same ordered parse."""
+        segments, paths = [], []
+        sources = self._discover_nexusignore_sources(start_dir, stop_dir)
+        for path in sources:
+            try:
+                lines, encoding = self._read_ignore_lines_best_effort(path)
+                if encoding:
+                    log_event(f"refresh_folder_cartographer_sync: read .nexusignore file={path!r} encoding={encoding}", "BEACON")
+                for raw in lines:
+                    pattern = str(raw).strip().lstrip("\ufeff")
+                    if not pattern or pattern.startswith("#"):
+                        continue
+                    pattern = pattern.replace("\\", "/")
+                    (paths if "/" in pattern else segments).append(pattern)
+            except Exception as exc:  # noqa: BLE001
+                log_event("refresh_folder_cartographer_sync: failed to read .nexusignore "
+                          f"file={path!r}: {type(exc).__name__}: {exc}", "BEACON")
+        self.segment_patterns, self.path_patterns = list(dict.fromkeys(segments)), list(dict.fromkeys(paths))
+        self.ignore_sources, self.ignore_mtimes = sources, {}
+        for path in sources:
+            try:
+                self.ignore_mtimes[path] = os.path.getmtime(path) if os.path.exists(path) else None
+            except Exception:
+                self.ignore_mtimes[path] = None
+
+    def maybe_reload_nexusignore(self, *, force=False):
+        """Retain per-call mtime and every-25-call source rediscovery off-loop."""
+        if not self.watch_enabled:
+            return
+        self.reload_tick += 1
+        changed = False
+        for path in list(self.ignore_sources):
+            try:
+                mtime = os.path.getmtime(path) if os.path.exists(path) else None
+            except Exception:
+                mtime = None
+            if self.ignore_mtimes.get(path) != mtime:
+                changed = True
+                break
+        start = self.base_folder_root or self.base_repo_root
+        sources_changed = False
+        if force or self.reload_tick % 25 == 0:
+            try:
+                if start and os.path.isdir(start):
+                    sources_changed = self._discover_nexusignore_sources(start, self.base_repo_root) != self.ignore_sources
+            except Exception:
+                pass
+        if not changed and not sources_changed:
+            return
+        try:
+            if start and os.path.isdir(start):
+                self._load_nexusignore_patterns(start, self.base_repo_root)
+                self.enabled = bool(self.segment_patterns or self.path_patterns)
+                log_event("refresh_folder_cartographer_sync: reloaded .nexusignore v2 patterns "
+                          f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}", "BEACON")
+        except Exception as exc:  # noqa: BLE001
+            log_event("refresh_folder_cartographer_sync: .nexusignore reload failed (keeping prior patterns): "
+                      f"{type(exc).__name__}: {exc}", "BEACON")
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
+    #   role=_CartoFolderDiskState._safe_relpath,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Computes the unchanged in-tree commonpath relpath check on owned disk-phase inputs off-loop.,
+    # ]
+    def _safe_relpath(self, path, base):
+        """Keep the commonpath in-tree guard and forward-slash relative path."""
+        try:
+            if os.path.commonpath([os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(base))]) != os.path.normcase(os.path.normpath(base)):
+                return None
+            return os.path.relpath(path, base).replace("\\", "/")
+        except Exception:
+            return None
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._match_segment-2f4q,
+    #   role=_CartoFolderDiskState._match_segment,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
+    #   kind=ast,
+    #   comment=Matches existing no-slash ignore patterns in the off-loop owned disk state; __pycache__ remains unconditional.,
+    # ]
+    def _match_segment(self, segment):
+        """Keep unconditional __pycache__ and first matching segment pattern."""
+        import fnmatch
+        if segment == "__pycache__":
+            return "__pycache__"
+        return next((pattern for pattern in self.segment_patterns if fnmatch.fnmatch(segment, pattern)), None)
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync._match_path-5h8n,
+    #   role=_CartoFolderDiskState._match_path,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
+    #   kind=ast,
+    #   comment=Retains anchored and unanchored slash-pattern matching off-loop without changing pattern precedence or reason strings.,
+    # ]
+    def _match_path(self, relative, pattern):
+        """Keep anchored/unanchored slash matching, without changing precedence."""
+        import fnmatch
+        relative = relative.lstrip("./")
+        if pattern.startswith("/"):
+            return fnmatch.fnmatch(relative, pattern.lstrip("/"))
+        return fnmatch.fnmatch(relative, pattern) or fnmatch.fnmatch(relative, f"*/{pattern}")
+
+    # @beacon[
+    #   id=auto-beacon@refresh_folder_cartographer_sync.is_ignored_path-0r7k,
+    #   role=_CartoFolderDiskState.is_ignored_path,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Returns the original segment-before-path ignore decision and reason from owned off-loop disk state; explicit task probes never enter this matcher.,
+    # ]
+    def is_ignored_path(self, path):
+        """Return H's ignored/reason pair from worker-owned patterns and paths."""
+        base = os.path.basename(path)
+        if base == ".nexusignore":
+            return True, "path:.nexusignore"
+        if base == "__pycache__":
+            return True, "segment:__pycache__"
+        if not self.enabled:
+            return False, ""
+        relatives = []
+        for label, root in (("repo_root", self.base_repo_root), ("folder_root", self.base_folder_root)):
+            if not root or (label == "folder_root" and root == self.base_repo_root):
+                continue
+            relative = self._safe_relpath(path, root)
+            if relative is not None:
+                relatives.append((label, relative))
+                if os.path.isdir(path) and not relative.endswith("/"):
+                    relatives.append((label, relative + "/"))
+        for label, relative in relatives:
+            for segment in [item for item in relative.split("/") if item and item != "."]:
+                pattern = self._match_segment(segment)
+                if pattern is not None:
+                    return True, f"segment:{pattern} base={label} rel={relative}"
+        for label, relative in relatives:
+            for pattern in self.path_patterns:
+                if self._match_path(relative, pattern):
+                    return True, f"path:{pattern} base={label} rel={relative}"
+        if (base in {".venv", "node_modules", "site-packages"} and self.ignore_debug_miss_emitted < 10
+                and any(pattern in self.segment_patterns for pattern in {".venv", "node_modules", "site-packages"})):
+            self.ignore_debug_miss_emitted += 1
+            try:
+                log_event("refresh_folder_cartographer_sync: nexusignore debug (MISS) "
+                          f"abs={path!r} base_name={base!r} base_repo_root={self.base_repo_root!r} "
+                          f"base_folder_root={self.base_folder_root!r} rels={relatives!r} "
+                          f"seg_has_venv={'.venv' in self.segment_patterns} seg_has_node_modules={'node_modules' in self.segment_patterns} "
+                          f"seg_has_site_packages={'site-packages' in self.segment_patterns}", "BEACON")
+            except Exception as exc:  # noqa: BLE001
+                log_event(f"refresh_folder_cartographer_sync: nexusignore debug (MISS) emit failed: {type(exc).__name__}: {exc}", "BEACON")
+        return False, ""
+
+
+# @beacon[
+#   id=carto-runtime@scan-folder-disk,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Owns ignore reload whitelist and one ordered filesystem-walk decision off-loop on private disk state; separates next-row from processing so real cancel probes remain on-loop before that row is consumed and closes the exact iterator through a joined phase.,
+# ]
+def _scan_carto_folder_disk(operation, state=None, **values):
+    if operation == "initialize":
+        return _CartoFolderDiskState(values["root_path"], values["repo_root_abs"])
+    if operation == "existing":
+        try:
+            state.maybe_reload_nexusignore()
+        except Exception:
+            pass
+        try:
+            return state.is_ignored_path(values["source_path"])
+        except Exception:
+            return False, ""
+    if operation == "start":
+        try:
+            _import_cartographer_module()
+            state.import_available = True
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"refresh_folder_cartographer_sync: failed to import nexus_map_codebase: {exc}", "BEACON")
+        try:
+            project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+            path = os.path.join(project_root, "Components", "cartographer_whitelist.txt")
+            if os.path.isfile(path):
+                extensions = set()
+                with open(path, encoding="utf-8") as stream:
+                    for raw in stream:
+                        text = raw.strip()
+                        if text and not text.startswith("#"):
+                            extensions.add((text if text.startswith(".") else "." + text).lower())
+                if extensions:
+                    state.include_exts = extensions
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"refresh_folder_cartographer_sync: failed to load Cartographer whitelist: {exc}", "BEACON")
+        try:
+            state.maybe_reload_nexusignore(force=True)
+        except Exception:
+            pass
+        state.walk = os.walk(state.root_path)
+        return None
+    if operation == "next":
+        try:
+            state.walk_row = next(state.walk)
+            return True
+        except StopIteration:
+            state.disk_scan_performed = True
+            return False
+    if operation == "row":
+        directory, directories, files = state.walk_row
+        try:
+            state.maybe_reload_nexusignore()
+        except Exception:
+            pass
+        if state.os_walk_debug_emitted < 3 and ".venv" in directories:
+            state.os_walk_debug_emitted += 1
+            try:
+                path = os.path.join(directory, ".venv")
+                try:
+                    ignored, reason = state.is_ignored_path(path)
+                except Exception as exc:
+                    ignored, reason = False, f"error={type(exc).__name__}: {exc}"
+                log_event("refresh_folder_cartographer_sync: nexusignore debug (os.walk) "
+                          f"dirpath={directory!r} has_.venv=True ignored={ignored} reason={reason}", "BEACON")
+            except Exception:
+                pass
+        kept = []
+        for name in list(directories):
+            try:
+                ignored, _ = state.is_ignored_path(os.path.join(directory, name))
+            except Exception:
+                ignored = False
+            if not ignored:
+                kept.append(name)
+        directories[:] = kept
+        for name in files:
+            if name == ".nexusignore":
+                continue
+            path = os.path.join(directory, name)
+            try:
+                ignored, reason = state.is_ignored_path(path)
+            except Exception:
+                ignored, reason = False, ""
+            if ignored:
+                state.ignored_disk_files += 1
+                log_event("refresh_folder_cartographer_sync: disk scan skip ignored file "
+                          f'abs="{path}" reason="{reason}"', "BEACON")
+                continue
+            extension = os.path.splitext(name)[1].lower()
+            if state.include_exts and extension not in state.include_exts:
+                continue
+            state.disk_files[os.path.normcase(os.path.normpath(path))] = path
+        return None
+    if operation == "close":
+        if state.walk is not None:
+            close = getattr(state.walk, "close", None)
+            if close is not None:
+                close()
+            state.walk = None
+        state.walk_row = None
+        return None
+    if operation == "summary":
+        return {"disk_scan_performed": values.get("performed", state.disk_scan_performed), "disk_files": state.disk_files,
+                "ignore_sources": list(state.ignore_sources), "ignored_disk_files": state.ignored_disk_files,
+                "import_available": state.import_available}
+    raise ValueError(f"Unknown folder disk operation: {operation}")
+
+
+def _compute_folder_relpath(nid, node_by_id, parent_of, folder_node_id):
+    segments, visited_ids = [], set()
+    current = nid
+    while current and current not in visited_ids:
+        visited_ids.add(current)
+        if current == str(folder_node_id):
+            break
+        node_local = node_by_id.get(current)
+        if not node_local:
+            return None
+        if _carto_folder_node(node_local):
+            folder_seg = None
+            note_here = node_local.get("note") or node_local.get("no") or ""
+            if isinstance(note_here, str) and note_here.strip():
+                header_here = _extract_path_header_from_note(note_here)
+                if header_here and header_here[0] == "Path":
+                    raw_val_here = _cleanse_cartographer_path_value(header_here[1]) or ""
+                    if (raw_val_here and not _looks_absolute_path(raw_val_here)
+                            and "/" not in raw_val_here and "\\" not in raw_val_here and ":" not in raw_val_here):
+                        folder_seg = raw_val_here
+            if not folder_seg:
+                raw_name = str(node_local.get("name") or "")
+                txt = raw_name
+                while txt and not txt[0].isalnum():
+                    txt = txt[1:]
+                base = txt.strip() or raw_name.strip()
+                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+                _cut_base = base
+                for _i, _ch in enumerate(_cut_base):
+                    if _ch == "#" or _ch in _cosmetic_marker_cps:
+                        _cut_base = _cut_base[:_i].rstrip()
+                        break
+                folder_seg = _cut_base
+            if folder_seg:
+                segments.append(folder_seg)
+        parent_id_local = parent_of.get(current)
+        if not parent_id_local:
+            return None
+        current = parent_id_local
+    segments.reverse()
+    return os.path.join(*segments) if segments else ""
+
+
+def _plan_carto_folder_creation(disk_files, present_files, node_by_id, parent_of, folder_node_id, root_path):
+    only_on_disk = set(disk_files) - present_files
+    folders = {"": str(folder_node_id)}
+    for node_id, node in node_by_id.items():
+        if _carto_folder_node(node):
+            relative = _compute_folder_relpath(node_id, node_by_id, parent_of, folder_node_id)
+            if relative is not None and relative not in folders:
+                folders[relative] = node_id
+    candidates = []
+    for key in sorted(only_on_disk):
+        path = disk_files.get(key)
+        if not path:
+            continue
+        try:
+            relative = os.path.relpath(path, root_path)
+        except ValueError:
+            continue
+        parts = [part for part in relative.split(os.sep) if part]
+        if parts:
+            candidates.append((path, parts[:-1]))
+    return {"only_on_disk": only_on_disk, "folders": folders, "candidates": candidates}
+
+
+def _format_carto_folder_note(folder_path, root_path):
+    try:
+        return _import_cartographer_module().format_file_note(folder_path, line_count=None, sha1=None, repo_root=root_path)
+    except Exception:
+        return f"Path: {folder_path}"
+
+
+def _carto_folder_child_exists(children, file_path):
+    target = os.path.basename(str(file_path).rstrip("\\/"))
+    if target:
+        for child in children:
+            if _carto_folder_node(child):
+                continue
+            name, note = str(child.get("name") or ""), child.get("note") or child.get("no") or ""
+            if isinstance(note, str):
+                header = _extract_path_header_from_note(note)
+                if header and header[0] == "Path" and (_cleanse_cartographer_path_value(header[1]) or "") == target:
+                    return True
+            if target in name:
+                return True
+    return False
+
+
+def _carto_creation_values(node):
+    return {"name": str(node.get("name") or "").strip() or "...", "note": node.get("note"),
+            "layout_mode": (node.get("data") or {}).get("layoutMode"), "children": node.get("children") or []}
+
+
+def _merge_carto_folder_warnings(warnings, more):
+    return warnings + more
+
+
+def _carto_folder_display_path(file_id, nodes_by_id):
+    try:
+        relative, _ = resolve_cartographer_file_relpath(file_node_id=str(file_id), nodes_by_id=nodes_by_id)
+        return relative
+    except Exception as exc:  # noqa: BLE001
+        log_event(f"_resolve_carto_file_relpath_for_progress: could not resolve relpath for {file_id}: {exc}", "CARTO")
+        return None
+
+
+def _carto_folder_segment_values(current_rel, segment, root_path, folders):
+    relative = segment if not current_rel else os.path.join(current_rel, segment)
+    folder_id = folders.get(relative)
+    return {"relative": relative, "folder_id": folder_id,
+            "name": f"📂 {segment}",
+            "note": None if folder_id else _format_carto_folder_note(os.path.join(root_path, relative), root_path)}
+
+
+def _index_carto_export_nodes(all_nodes):
+    return {str(node.get("id")): node for node in all_nodes if node.get("id")}
+
+
+# @beacon[
+#   id=carto-runtime@apply-beacon-from-node-data,
+#   slice_labels=ra-carto-jobs,ra-reconcile,beacon-writeback,
+#   kind=ast,
+#   comment=Runs the unchanged disk-only beacon resolver language helper and Markdown sibling ordinal on explicit snapshot data off-loop; virtual-group unsupported helper and failure normalization stay unchanged and no client Workflowy send cache patch or cancellation setter enters this phase.,
+# ]
+def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note):
+    """Data/disk half of update_beacon_from_node; never holds a client."""
+    wf_node = nodes_by_id.get(str(node_id))
+    if not wf_node:
+        raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
+
+    cached_note = wf_node.get("note")
+    if cached_note is None:
+        cached_note = wf_node.get("no")
+    virtual_note = str(note if note is not None else (cached_note if cached_note is not None else ""))
+    if _is_carto_virtual_group_note(virtual_note):
+        return {
+            "success": True, "changed": False, "noop": True,
+            "reason": "virtual_group_noop", "node_id": str(node_id),
+            "message": "This is a Cartographer virtual group. Edit the @carto-group marker in source to rename or remove it.",
+        }
+
+    _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+    if not _target.get("success"):
+        raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
+    file_node = _target["file_node"]
+    source_path = _target["source_path"]
+    ext = _target["ext"]
+    cartographer = _target["cartographer"]
+    helper = (
+        getattr(cartographer, _BEACON_LANGUAGE_HELPER_NAME[_target["language"]], None)
+        if _target["language"] else None
+    )
+    if helper is None:
+        return {"success": False, "reason": "unsupported_extension", "source_path": source_path,
+                "node_id": node_id, "ext": ext}
+    log_event(
+        f"update_beacon_from_node dispatch (node_id={node_id}, "
+        f"source_path={source_path!r}, ext={ext}, name={name!r})", "BEACON",
+    )
+
+    # Option C is unchanged: only Markdown accepts the current snapshot's
+    # priority-ordered same-name sibling ordinal; other helpers get no keyword.
+    try:
+        if ext in {".md", ".markdown"}:
+            md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
+            result = helper(source_path, name, note, occurrence=md_occurrence)
+        else:
+            result = helper(source_path, name, note)
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"update_beacon_from_node: helper failed for {source_path!r}: {e}") from e
+    if not isinstance(result, dict):
+        result = {"raw_result": result}
+    operation = result.get("operation")
+    if result.get("error") or operation in {None, "noop"}:
+        result["success"] = False
+    else:
+        result.setdefault("success", True)
+    result.setdefault("node_id", node_id)
+    result.setdefault("source_path", source_path)
+    log_event(
+        "update_beacon_from_node helper_result "
+        f"(op={result.get('operation')}, "
+        f"lang={result.get('language')}, "
+        f"beacon_id={result.get('beacon_id')!r}, "
+        f"ast_qualname={result.get('ast_qualname')!r}, "
+        f"tags={result.get('tags')})", "BEACON",
+    )
+    try:
+        op = result.get("operation")
+        lang = result.get("language") or "unknown"
+        beacon_id_from_helper = result.get("beacon_id")
+        base_name_logged = result.get("base_name") or name
+        log_event(
+            f"update_beacon_from_node done (op={op}, lang={lang}, node_id={node_id}, "
+            f"name={base_name_logged!r}, beacon_id={beacon_id_from_helper!r})", "BEACON",
+        )
+    except Exception:
+        pass  # Logging must never interfere with tool behavior, as in H.
+    return result
 
 
 
@@ -12951,7 +14221,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). THREE payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap_CORE]' filename handle is canonicalized to '[ap:CORE]') XOR `content` (a raw string -- write_file-parity -- with REQUIRED `name`; normalized at the edge via _node_payload_from_content into ONE node: name = NAME verbatim, content = NOTE verbatim; a trailing #tag in name is ALLOWED since it is directly authored). OPTIONAL `name` with note_file: overrides the stem as the node name (stem-derived tag-region check + AP-ID transform SKIPPED).,
+    #   comment=Guarded nodes/note_file/content capture keeps placement XOR naming provenance and fresh-root tag policy; the optional default-None fresh_root_hold is forwarded unchanged to ETCH's recursion hook and this intermediate method acquires nothing itself.,
     # ]
     async def add_to_anchor(
         self,
@@ -12964,8 +14234,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         name: str | None = None,
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
+        fresh_root_hold=None,
     ) -> dict[str, Any]:
         """Etch node(s) under an anchor, guarded against bad placement.
+
+        ``fresh_root_hold`` is a default-None pure pass-through to ETCH's
+        fresh top-level recursion hook; this wrapper acquires nothing itself.
 
         Thin guarded wrapper over ``workflowy_etch``. It classifies
         ``parent_uuid`` against the Cartographer file/folder map (live, via the
@@ -13140,7 +14414,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             _parsed_forest if isinstance(_parsed_forest, list) else None
         )
 
-        result = await self.workflowy_etch(parent_uuid, nodes)
+        result = await self.workflowy_etch(
+            parent_uuid, nodes,
+            **({"fresh_root_hold": fresh_root_hold} if fresh_root_hold is not None else {}),
+        )
         if isinstance(result, dict) and _note_file_meta is not None:
             # I5/§5: the ONE path_record is a uniform TOP-LEVEL key on every
             # ack that consumed a path; `_source.note_file` keeps exactly its
@@ -15504,7 +16781,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True. FILE-NOTE HEADER FRESHNESS (Dan 2026): after a successful map_codebase, an ordinary eligible FILE root receives exactly ONE note-only header update BEFORE the child reconcile — the fresh LINE COUNT merged into the existing note by _merge_file_note_header (owned header only, suffix preserved, legacy Source-SHA1 dropped, deferred portability Path-segment migration rides the same merged write); source_path_override splits, saved MD_PATH dummy blocks, Root:/directory targets and dry runs never touch the note, and a missing/invalid fresh count fails the refresh loudly.,
+    #   comment=Shared per-file F12+1 primitive joins facts hierarchy source planning list-model serialization and ordered task-local artifacts on its same-authority immutable view; original list sends remain on-loop then their exclusively returned values serialize off-loop. Paths-only sink and weave scope reset in finally. U5 root validity rerouting threshold force and eligible preserved-suffix header-count rules stay unchanged.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -15527,6 +16804,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           to apply an incremental plan for this FILE node (no full rebuild).
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
+        - Joins data-only facts, hierarchy, source hygiene/parse and sequential
+          planning phases. Diagnostic sends remain in this task before any
+          later identity-seeding failure; no client or cancel callback enters
+          those workers. Ordered artifact/progress writes and the paths-only
+          diagnostic sink are joined before return; task scopes reset on errors.
 
         If the incremental pipeline fails for any reason, the failure is raised
         with probe metadata and traceback so the owning CARTO job becomes visibly
@@ -15587,52 +16869,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 use_cache=True,
                 force_refresh=False,
             )
-            all_nodes_cache = raw_cache.get("nodes", []) or []
-            nodes_by_id_cache: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_cache if n.get("id")
-            }
+            from ..coherence.operation_cache import current_operation_cache
+            snapshot = current_operation_cache(required=False)
+            if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+                nodes_by_id_cache = snapshot.view.nodes_by_id
+            else:
+                nodes_by_id_cache = await run_carto_cpu(
+                    "file:index", _index_carto_export_nodes, raw_cache.get("nodes", []) or [],
+                )
         except Exception:
             nodes_by_id_cache = {}
 
-        if (
-            (not source_path_override)
-            and nodes_by_id_cache
-            and str(file_node_id) in nodes_by_id_cache
-        ):
-            current_id: str | None = str(file_node_id)
-            visited_ids: set[str] = set()
-            resolved_file_node_id: str | None = None
-
-            while current_id and current_id not in visited_ids:
-                visited_ids.add(current_id)
-                node = nodes_by_id_cache.get(current_id)
-                if not node:
-                    break
-
-                n_note = node.get("note") or node.get("no") or ""
-                if isinstance(n_note, str) and "Path:" in n_note:
-                    # This is the enclosing FILE node created by Cartographer.
-                    resolved_file_node_id = current_id
-                    break
-
-                parent_id_val = node.get("parent_id") or node.get("parentId")
-                current_id = str(parent_id_val) if parent_id_val else None
-
-            if resolved_file_node_id and resolved_file_node_id != file_node_id:
-                log_event(
-                    "refresh_file_node_beacons (incremental): resolved descendant UUID "
-                    f"{file_node_id} → FILE node {resolved_file_node_id}",
-                    "BEACON",
-                )
-                file_node_id = resolved_file_node_id
-                resolved_from_descendant = True
+        resolved_file_node_id = _resolve_carto_refresh_root(
+            nodes_by_id_cache, file_node_id,
+            source_regime="temp_override" if source_path_override else "standard",
+            source_path_override=source_path_override,
+        )
+        if resolved_file_node_id != str(file_node_id):
+            log_event(
+                "refresh_file_node_beacons (incremental): resolved descendant UUID "
+                f"{file_node_id} → FILE node {resolved_file_node_id}",
+                "BEACON",
+            )
+            file_node_id = resolved_file_node_id
+            resolved_from_descendant = True
 
         try:
-            import importlib
-            import json as json_module
-            import copy
-            import datetime
-
             # 1) Export the FILE subtree to discover current structure and Path
             try:
                 raw = await export_nodes_impl(self, file_node_id)
@@ -15647,167 +16909,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"File node {file_node_id} not found or has empty subtree (incremental scaffold)",
                 )
 
-            # PRE-REFRESH ETHER DUPLICATE DIAGNOSTIC (not user-facing).
-            # This scans the EXISTING Workflowy FILE subtree. That is useful
-            # instrumentation for reconcile ambiguity, but it is NOT the right
-            # state to surface as a CARTO warning: F12+1 is disk -> Workflowy,
-            # so the pre-refresh Workflowy export can lag the disk by one run
-            # (miss a just-created disk duplicate, then falsely report it after
-            # disk has been fixed). User-facing duplicate-id warnings are emitted
-            # below from the freshly parsed disk-derived source tree instead.
-            try:
-                _dup_beacons = _detect_duplicate_ether_beacon_ids(flat_nodes)
-                for _bid, _rows in _dup_beacons.items():
-                    _dmsg = (
-                        f"Pre-refresh Workflowy subtree contains duplicate beacon id {_bid!r} "
-                        f"claimed by {len(_rows)} nodes. This is diagnostic only; "
-                        f"user-facing duplicate-id warnings are based on the current disk parse."
-                    )
-                    _log_to_file_helper(f"DIAGNOSTIC: {_dmsg} matches={_rows}", "reconcile")
-                    log_event(f"DIAGNOSTIC: {_dmsg}", "BEACON")
-            except Exception as _dup_e:  # noqa: BLE001
-                # Detection is best-effort; never let it break the refresh.
-                log_event(
-                    f"refresh_file_node_beacons: pre-refresh duplicate-beacon-id diagnostic failed "
-                    f"for file_node_id={file_node_id}: {_dup_e}",
-                    "BEACON",
-                )
-
-            file_node: dict[str, Any] | None = None
-            for n in flat_nodes:
-                if str(n.get("id")) == str(file_node_id):
-                    file_node = n
-                    break
-
-            if not file_node:
-                raise NetworkError(
-                    f"File node {file_node_id} not present in exported subtree (incremental scaffold)",
-                )
-
-            note_text = str(file_node.get("note") or "")
-
-            # FILE-NOTE HEADER FRESHNESS (Dan 2026) eligibility, captured while
-            # the note/header is classified below. True ONLY for an ordinary
-            # FILE: a strict line-0 ``Path:`` header reached WITHOUT
-            # source_path_override (F12+4 temporary split) and WITHOUT the
-            # saved MD_PATH dummy block, and not rerouted to the folder sync.
-            # ``pending_path_segment`` carries the deferred portability segment
-            # migration for _merge_file_note_header (one preserved-suffix note
-            # write before reconcile, replacing the old lossy whole-note
-            # rewrite). Special targets never set eligibility and keep their
-            # existing untouched-note behavior.
-            eligible_file_header_refresh = False
-            pending_path_segment: str | None = None
-
-            if source_path_override:
-                # TEMPORARY-FILE OVERRIDE PATH (F12+4 markdown-inside-markdown).
-                # The node has no Path:/Root: header; use the explicit throwaway
-                # .md path verbatim. No portability rewrite (the file is deleted
-                # right after this reconcile), no enclosing-file resolution.
-                source_path = source_path_override
-                repo_root_abs = None
-                log_event(
-                    "refresh_file_node_beacons (incremental): using source_path_override "
-                    f"={source_path!r} for node {file_node_id} (no Path: header expected)",
-                    "BEACON",
-                )
-            else:
-                source_path = parse_path_or_root_from_note(note_text)
-
-                # F12+4 "saved generated file" regime (Dan, 2026): a node that
-                # lives INSIDE a mapped Markdown file and was materialized with
-                # "keep the generated .md" carries a DUMMY metadata block whose
-                # body holds an ABSOLUTE Path: line (see
-                # _extract_dummy_path_from_metadata_block). parse_path_or_root_
-                # from_note returns None for it (its first line is 'MD_PATH:',
-                # not 'Path:'), so we fall back to the isolated dummy-block
-                # reader. When found, we use the absolute path VERBATIM and skip
-                # the ancestor-chain resolution + portable-Path rewrite entirely
-                # (this node is NOT a portable descendant FILE node; its
-                # ancestors are headings of the primary file, not folder roots).
-                # A later F12+3 on the primary file strips this dummy block, so
-                # it never leaks to disk.
-                dummy_saved_path: str | None = None
-                if not source_path:
-                    dummy_saved_path = _extract_dummy_path_from_metadata_block(note_text)
-                    if dummy_saved_path:
-                        source_path = dummy_saved_path
-                        repo_root_abs = None
-                        log_event(
-                            "refresh_file_node_beacons (incremental): using F12+4 dummy-block "
-                            f"absolute Path: {source_path!r} for node {file_node_id} "
-                            "(saved-generated-file regime; no portability rewrite)",
-                            "BEACON",
-                        )
-
-                if not source_path:
-                    raise NetworkError(
-                        f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map",
-                    )
-
-                # F12+4 dummy-block path is already ABSOLUTE and resolved: skip
-                # the ancestor-chain resolution AND the portable-Path rewrite
-                # entirely. (Rewriting would corrupt the dummy block; resolving
-                # via ancestors would walk into the enclosing Markdown file's
-                # heading chain, which has no folder Root.) Only the ordinary
-                # Path:/Root: header case runs the resolution + rewrite below.
-                if not dummy_saved_path:
-                    # Resolve possibly-relative Path:/Root: values via ancestor chain.
-                    if not nodes_by_id_cache:
-                        raise NetworkError(
-                            "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
-                            f"for file_node_id={file_node_id}"
-                        )
-
-                    try:
-                        resolved_path = resolve_cartographer_path_from_node(
-                            node_id=str(file_node_id),
-                            nodes_by_id=nodes_by_id_cache,
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        raise NetworkError(
-                            "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
-                            f"for file_node_id={file_node_id}: {e}"
-                        ) from e
-
-                    source_path = str(resolved_path.get("abs_path") or "")
-                    repo_root_abs = resolved_path.get("root_abs")
-
-                    # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
-                    # into a Path: ... line (especially "Path: ."). Root must stay absolute.
-                    header = _extract_path_header_from_note(note_text)
-                    header_kind = header[0] if header else None
-
-                    # FILE-NOTE HEADER FRESHNESS (Dan 2026): an ordinary FILE
-                    # (strict line-0 Path:) is eligible for the owned-header
-                    # merge below. The segments-mode portability migration is
-                    # DEFERRED into that merge (one preserved-suffix note write
-                    # before the child reconcile) instead of the old lossy
-                    # _rewrite_note_path_or_root_header whole-note split/join,
-                    # which discarded the note's terminal-newline shape and any
-                    # suffix. Root: headers and directory targets stay exempt.
-                    eligible_file_header_refresh = header_kind == "Path"
-                    if repo_root_abs and eligible_file_header_refresh:
-                        # Segments mode: descendants under a Root store only their own segment
-                        # (folder name or filename). This is the global default for portability.
-                        seg = os.path.basename(str(source_path).rstrip("\\/"))
-                        if seg:
-                            pending_path_segment = seg
-
-            # FAIL CLOSED: if the path does not exist, do NOT proceed.
-            # Proceeding with a non-existent path can yield an empty Cartographer tree,
-            # and then reconcile_tree would delete all structural nodes under the FILE.
-            if not os.path.exists(source_path):
-                raise NetworkError(
-                    "Cartographer source path does not exist on disk after resolution: "
-                    f"{source_path!r} (file_node_id={file_node_id}). "
-                    "Refusing to run F12 refresh to avoid destructive deletes."
-                )
+            facts = await run_carto_cpu(
+                "file:facts", _prepare_carto_file_facts, flat_nodes, str(file_node_id),
+                nodes_by_id_cache, source_path_override,
+            )
+            source_path, repo_root_abs = facts["source_path"], facts["repo_root_abs"]
 
             # NEW: directory-aware routing – if Path/Root points to a directory,
             # delegate to the FOLDER-level Cartographer sync instead of the
             # per-file incremental pipeline.
-            if os.path.isdir(source_path):
+            if facts["is_directory"]:
                 log_event(
                     "refresh_file_node_beacons: Path/Root points to directory; "
                     f"routing to refresh_folder_cartographer_sync for node {file_node_id}",
@@ -15825,401 +16936,53 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
                 return folder_result
 
-            # 2) Build an in-memory hierarchy for the existing Workflowy subtree
-            hierarchical_tree = self._build_hierarchy(flat_nodes, True)
-            ether_root: dict[str, Any] | None = None
-            if hierarchical_tree and len(hierarchical_tree) == 1:
-                ether_root = hierarchical_tree[0]
-            else:
-                for cand in hierarchical_tree or []:
-                    if str(cand.get("id")) == str(file_node_id):
-                        ether_root = cand
+            # Only data enters these joined phases. A diagnostic write is
+            # fulfilled here before advancing into any later seeding work.
+            hierarchical_tree = await run_carto_cpu("file:hierarchy", _prepare_carto_file_tree, flat_nodes)
+            parsed = await run_carto_cpu(
+                "file:source", _prepare_carto_source_file, source_path, repo_root_abs,
+                dry_run=dry_run, claimed=carto_claim_id,
+            )
+            await run_carto_cpu("file:source-diagnostics", _log_carto_source_messages, parsed["messages"])
+            metadata = {**facts, "file_node_id": str(file_node_id),
+                        "diagnostic_parent_id": diagnostic_parent_id, "dry_run": dry_run,
+                        "nodes_by_id_cache": nodes_by_id_cache, "flat_nodes": flat_nodes}
+            file_plan = _plan_carto_file_refresh(parsed, hierarchical_tree, metadata)
+            try:
+                while True:
+                    done, item = await run_carto_cpu("file:plan", _advance_carto_file_plan, file_plan)
+                    if done:
                         break
-            if ether_root is None:
-                # Fall back to a minimal shell with just the file node stats.
-                ether_root = {
-                    "id": str(file_node_id),
-                    "name": file_node.get("name"),
-                    "note": note_text,
-                    "children": [],
-                }
-
-            # 3) Import Cartographer and build a fresh per-file map
-            client_dir = os.path.dirname(os.path.abspath(__file__))
-            wf_mcp_dir = os.path.dirname(client_dir)
-            mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-            project_root = os.path.dirname(mcp_servers_dir)
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-
-            try:
-                cartographer = importlib.import_module("nexus_map_codebase")
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"Failed to import nexus_map_codebase in incremental scaffold: {e}",
-                ) from e
-
-            # Persistent C0 repair is explicit, atomic, and claim-gated. Pure
-            # parser/snippet/dry-run callers never enter this branch.
-            if (
-                not dry_run
-                and carto_claim_id
-                and str(source_path).lower().endswith((".md", ".markdown"))
-                and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")
-            ):
-                cartographer.repair_markdown_c0_controls_on_disk(
-                    source_path,
-                    claim_id=str(carto_claim_id),
-                    cancel_check=cancel_callback,
-                    log_callback=lambda message: log_event(message, "BEACON"),
-                )
-
-            # Optional claimed-reconcile hygiene pass: normalize legacy `comments=`
-            # key aliases to canonical `comment=` inside beacon metadata. Like C0
-            # repair above, this persistent mutation is forbidden for dry runs and
-            # for callers that do not own a CARTO claim.
-            try:
-                if (
-                    not dry_run
-                    and carto_claim_id
-                    and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file")
-                ):
-                    norm_comment_res = cartographer.normalize_beacon_comment_field_aliases_in_file(source_path)  # type: ignore[attr-defined]
-                    if isinstance(norm_comment_res, dict) and norm_comment_res.get("changed"):
+                    try:
+                        if item["existing_id"]:
+                            await self.update_node(item["existing_id"], NodeUpdateRequest(
+                                name=item["diag_name"], note=item["diag_note"], layoutMode=None,
+                            ))
+                        else:
+                            await self.create_node(NodeCreateRequest(
+                                name=item["diag_name"], parent_id=str(diagnostic_parent_id),
+                                note=item["diag_note"], layoutMode=None, position="top",
+                            ), _internal_call=True)
+                    except Exception as e:  # noqa: BLE001
                         log_event(
-                            "refresh_file_node_beacons: normalized beacon key alias "
-                            f"comments= -> comment= in {source_path}",
-                            "BEACON",
+                            "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
+                            f"for {source_path}: {e}", "BEACON",
                         )
-            except Exception as e:  # noqa: BLE001
-                # Fail-open: never let normalization issues block refresh.
-                log_event(
-                    "refresh_file_node_beacons: comment-field alias normalization failed "
-                    f"for {source_path}: {e}",
-                    "BEACON",
-                )
+            finally:
+                await run_carto_cpu("file:plan-close", file_plan.close)
+            source_json = item["source_json"]
+            pending_file_note = item["pending_file_note"]
+            refresh_warnings = item["warnings"]
 
-            # Optional claimed-reconcile hygiene pass: normalize duplicate AST
-            # beacons introduced by manual/agent edits (edit_file) so the
-            # Cartographer map is deterministic and does not accumulate duplicate
-            # metadata blocks over time. This is subject to the same dry-run and
-            # owning-claim gate as every persistent source hygiene mutation above.
-            try:
-                if (
-                    not dry_run
-                    and carto_claim_id
-                    and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file")
-                ):
-                    norm_res = cartographer.normalize_duplicate_ast_beacons_in_file(source_path)  # type: ignore[attr-defined]
-                    if isinstance(norm_res, dict) and norm_res.get("changed"):
-                        log_event(
-                            "refresh_file_node_beacons: normalized duplicate AST beacons "
-                            f"in {source_path}: {norm_res}",
-                            "BEACON",
-                        )
-            except Exception as e:  # noqa: BLE001
-                # Fail-open: never let normalization issues block refresh.
-                log_event(
-                    "refresh_file_node_beacons: duplicate AST beacon normalization failed "
-                    f"for {source_path}: {e}",
-                    "BEACON",
-                )
-
-            try:
-                # Pass repo_root when available so Cartographer emits relative Path: notes.
-                file_map = cartographer.map_codebase(  # type: ignore[attr-defined]
-                    source_path,
-                    repo_root=repo_root_abs,
-                )
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"Cartographer map_codebase failed for {source_path} (incremental scaffold): {e}",
-                ) from e
-
-            new_children = copy.deepcopy(file_map.get("children") or [])
-
-            # FILE-NOTE HEADER FRESHNESS (Dan 2026): map_codebase produced a
-            # fresh FILE header in file_map["note"] — but the old pipeline
-            # dropped it here (only ``children`` is copied, and the reconcile
-            # payload carries the FILE UUID solely as export_root_id metadata),
-            # so the FILE node's LINE COUNT stayed stale forever. For an
-            # ordinary eligible FILE, merge the fresh count into the existing
-            # note now; the single actual note write happens just before the
-            # child reconcile. Missing/unreadable fresh count, or a refused
-            # merge, fails the refresh LOUDLY: a stale header under a claimed
-            # success is exactly the bug this fixes.
-            pending_file_note: str | None = None
-            merged_file_note: str | None = None
-            if eligible_file_header_refresh:
-                fresh_map_note = str(file_map.get("note") or "")
-                _fresh_count_match = re.search(
-                    r"^LINE COUNT:\s*(\d+)\s*$",
-                    fresh_map_note,
-                    re.MULTILINE,
-                )
-                if _fresh_count_match is None:
-                    raise NetworkError(
-                        "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
-                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
-                    )
-                merged_file_note = _merge_file_note_header(
-                    note_text,
-                    int(_fresh_count_match.group(1)),
-                    pending_path_segment,
-                )
-                if merged_file_note is None:
-                    raise NetworkError(
-                        "refresh_file_node_beacons: FILE header merge refused the existing note "
-                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
-                    )
-                if merged_file_note != note_text:
-                    pending_file_note = merged_file_note
-
-            # If we're running as part of a FOLDER-level refresh, promote parse-error
-            # diagnostics to the folder root instead of leaving them buried under the
-            # FILE node.
-            #
-            # We detect this via the narrow Cartographer parse-error sentinel
-            # predicate (_is_cartographer_parse_error_sentinel: ⚠️ + explicit
-            # 'Parse Error' denotation) — never a broad emoji whitelist.
-            if diagnostic_parent_id and new_children:
-                parse_error_nodes: list[dict[str, Any]] = []
-                kept_children: list[dict[str, Any]] = []
-
-                for child in new_children:
-                    cname = str(child.get("name") or "")
-                    # Recognize Cartographer parse-error sentinel nodes by their
-                    # exact diagnostic name shape.
-                    if _is_cartographer_parse_error_sentinel(cname):
-                        parse_error_nodes.append(child)
-                    else:
-                        kept_children.append(child)
-
-                # Remove parse-error nodes from the FILE subtree when we're promoting.
-                if parse_error_nodes:
-                    new_children = kept_children
-
-                    if not dry_run:
-                        for pe in parse_error_nodes:
-                            raw_note = str(pe.get("note") or "")
-                            base = os.path.basename(source_path)
-                            diag_name = f"🚨 Parse error: {base}"
-                            diag_note = f"File: {source_path}\n---\n{raw_note}".rstrip()
-
-                            # Avoid spamming duplicates: if a matching diagnostic already
-                            # exists under the folder root, update it in place.
-                            existing_id: str | None = None
-                            if nodes_by_id_cache:
-                                target_parent = str(diagnostic_parent_id)
-                                needle = f"File: {source_path}"
-                                for n_local in nodes_by_id_cache.values():
-                                    pid_local = n_local.get("parent_id") or n_local.get("parentId")
-                                    if str(pid_local) != target_parent:
-                                        continue
-                                    nn = str(n_local.get("name") or "")
-                                    if "parse error" not in nn.casefold():
-                                        continue
-                                    nnote = str(n_local.get("note") or n_local.get("no") or "")
-                                    if needle in nnote:
-                                        existing_id = str(n_local.get("id"))
-                                        break
-
-                            try:
-                                if existing_id:
-                                    await self.update_node(
-                                        existing_id,
-                                        NodeUpdateRequest(name=diag_name, note=diag_note, layoutMode=None),
-                                    )
-                                else:
-                                    await self.create_node(
-                                        NodeCreateRequest(
-                                            name=diag_name,
-                                            parent_id=str(diagnostic_parent_id),
-                                            note=diag_note,
-                                            layoutMode=None,
-                                            position="top",
-                                        ),
-                                        _internal_call=True,
-                                    )
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
-                                    f"for {source_path}: {e}",
-                                    "BEACON",
-                                )
-
-            # 4) Seed IDs into the Cartographer tree by matching existing
-            # Workflowy children by name via reconcile_trees.
-            # FILE-NOTE HEADER FRESHNESS: the seeded root note reflects the
-            # merged candidate for preparation/debug consistency — the ACTUAL
-            # write is the single note-only update below.
-            source_root = {
-                "name": file_node.get("name") or "",
-                "note": merged_file_note if merged_file_note is not None else note_text,
-                "children": new_children,
-            }
-
-            # CURRENT-DISK DUPLICATE-BEACON-ID DETECTION (user-facing warning).
-            # Run this against the freshly parsed source tree, NOT the
-            # pre-refresh Workflowy export. This makes the warning describe the
-            # file as it exists on disk for THIS F12+1 run: no one-run lag, no
-            # stale false-positive after the user fixes the file.
-            try:
-                _display_path = None
-                try:
-                    if repo_root_abs and hasattr(cartographer, "_portable_relpath"):
-                        _display_path = cartographer._portable_relpath(source_path, str(repo_root_abs))  # type: ignore[attr-defined]
-                except Exception:
-                    _display_path = None
-                if not _display_path:
-                    _display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
-
-                _source_dup_beacons = _detect_duplicate_source_beacon_ids(source_root)
-                for _bid, _rows in _source_dup_beacons.items():
-                    _wmsg = (
-                        f"Duplicate beacon id {_bid!r} appears {len(_rows)} times in "
-                        f"the current disk parse of {_display_path}. F12 identity-matches "
-                        f"by beacon id, so a within-file duplicate makes the match ambiguous "
-                        f"and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). "
-                        f"Fix: give each @beacon block in that file a unique id, then F12 again."
-                    )
-                    refresh_warnings.append(
-                        {
-                            "type": "duplicate_source_beacon_id",
-                            "severity": "warning",
-                            "file_node_id": str(file_node_id),
-                            "file": _display_path,
-                            "source_path": str(source_path),
-                            "beacon_id": _bid,
-                            "matches": _rows,
-                            "message": _wmsg,
-                        }
-                    )
-                    _log_to_file_helper(f"WARNING: {_wmsg} matches={_rows}", "reconcile")
-                    log_event(f"WARNING: {_wmsg}", "BEACON")
-            except Exception as _source_dup_e:  # noqa: BLE001
-                log_event(
-                    "refresh_file_node_beacons: source duplicate-beacon-id detection failed "
-                    f"for file_node_id={file_node_id} path={source_path!r}: {_source_dup_e}",
-                    "BEACON",
-                )
-
-            try:
-                # Prefer the Cartographer-aware reconciliation when available.
-                if hasattr(cartographer, "reconcile_trees_cartographer"):
-                    cartographer.reconcile_trees_cartographer(  # type: ignore[attr-defined]
-                        source_root,
-                        ether_root,
-                    )
-                else:
-                    cartographer.reconcile_trees(source_root, ether_root)  # type: ignore[attr-defined]
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {e}",
-                ) from e
-
-            carto_identity_seed_report: dict[str, Any] = {}
-            try:
-                _seed_report = source_root.get("_carto_identity_seed_report")
-                if isinstance(_seed_report, dict):
-                    carto_identity_seed_report = _seed_report
-                    if _seed_report.get("ambiguous_count") or _seed_report.get("preserve_count") or _seed_report.get("error"):
-                        _ambiguous_rows = _seed_report.get("ambiguous") if isinstance(_seed_report.get("ambiguous"), list) else []
-                        _ambiguous_keys = [str(r.get("key")) for r in _ambiguous_rows if isinstance(r, dict) and r.get("key")]
-                        _ambiguous_keys_display = ", ".join(_ambiguous_keys[:5])
-                        if len(_ambiguous_keys) > 5:
-                            _ambiguous_keys_display += f", ...(+{len(_ambiguous_keys) - 5} more)"
-                        if not _ambiguous_keys_display:
-                            _ambiguous_keys_display = "-"
-                        _wmsg = (
-                            "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
-                            f"seeded={_seed_report.get('seeded_count', 0)} "
-                            f"ambiguous={_seed_report.get('ambiguous_count', 0)} "
-                            f"preserve={_seed_report.get('preserve_count', 0)} "
-                            f"ambiguous_keys={_ambiguous_keys_display} "
-                            f"error={_seed_report.get('error')!r}"
-                        )
-                        refresh_warnings.append(
-                            {
-                                "type": "cartographer_identity_seed_report",
-                                "severity": "warning",
-                                "file_node_id": str(file_node_id),
-                                "source_path": str(source_path),
-                                "message": _wmsg,
-                                "report": _seed_report,
-                            }
-                        )
-                        _log_to_file_helper(f"WARNING: {_wmsg}", "reconcile")
-                        log_event(f"WARNING: {_wmsg}", "BEACON")
-            except Exception as _seed_e:  # noqa: BLE001
-                log_event(
-                    "refresh_file_node_beacons: failed to read Cartographer identity seed report "
-                    f"for file_node_id={file_node_id}: {_seed_e}",
-                    "BEACON",
-                )
-
-            # 5) Build a per-file source_json shaped for reconcile_tree
-            original_ids_seen: set[str] = set()
-            for n in flat_nodes:
-                nid = n.get("id")
-                if nid:
-                    original_ids_seen.add(str(nid))
-
-            # Identity-seeding ambiguity protection: IDs the Cartographer
-            # identity seeder could not match unambiguously (plus their
-            # ancestors, handled by reconcile_tree) are never deleted.
-            explicitly_preserved_ids: set[str] = set()
-            try:
-                for _pid in carto_identity_seed_report.get("preserve_ids", []) or []:
-                    if _pid:
-                        explicitly_preserved_ids.add(str(_pid))
-            except Exception:
-                pass
-
-            source_json: dict[str, Any] = {
-                "export_root_id": str(file_node_id),
-                "export_root_name": file_node.get("name"),
-                "export_root_children_status": "complete",
-                "nodes": source_root.get("children") or [],
-                "original_ids_seen": sorted(original_ids_seen),
-                "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
-                "carto_identity_seed_report": carto_identity_seed_report,
-            }
-
-            # 6) Persist JSON for inspection.
-            #
-            # For CARTO_REFRESH jobs running under weave_worker.py we route per-file
-            # artifacts into a job-specific directory to keep all logs/journals
-            # together under the job_id folder. Otherwise we fall back to the
-            # global temp/cartographer_file_refresh directory.
-            source_json_path: str | None = None
-            try:
-                job_dir_env = os.getenv("CARTO_JOB_DIR")
-                if job_dir_env and os.path.isdir(job_dir_env):
-                    file_refresh_dir = os.path.join(job_dir_env, "file_refresh")
-                else:
-                    file_refresh_dir = str(get_cartographer_file_refresh_dir())
-                os.makedirs(file_refresh_dir, exist_ok=True)
-
-                short_id = str(file_node_id).replace("-", "")[:8]
-                base_name = os.path.basename(source_path)
-                timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-                source_json_path = os.path.join(
-                    file_refresh_dir,
-                    f"{timestamp}_file_refresh_{short_id}_{base_name}.json",
-                )
-                with open(source_json_path, "w", encoding="utf-8") as f:
-                    json_module.dump(source_json, f, indent=2, ensure_ascii=False)
-                _log_to_file_helper(
-                    f"refresh_file_node_beacons incremental source_json written: {source_json_path}",
-                    "reconcile",
-                )
-            except Exception as e:  # noqa: BLE001
-                source_json_path = None
-                _log_to_file_helper(
-                    f"refresh_file_node_beacons incremental: failed to write source_json file: {e}",
-                    "reconcile",
-                )
+            # Task paths are explicit; a nonjob caller uses the ordinary default,
+            # never another task's process environment. The owned source is not
+            # consumed by reconcile until this exact serialization has joined.
+            file_context = current_carto_job_context()
+            artifact_paths = await run_carto_cpu("file:source-artifact", _write_carto_file_artifact, "source", {
+                "job_dir": str(file_context.job_dir) if file_context is not None else None,
+                "file_node_id": str(file_node_id), "source_path": source_path, "source_json": source_json,
+            })
+            source_json_path = artifact_paths["source_json_path"]
 
             # 7) Call reconcile_tree to compute and optionally apply an incremental
             # plan for this FILE node. This uses the same reconciliation engine as
@@ -16235,9 +16998,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "nodes_moved": 0,
             }
 
-            # Best-effort job progress for CARTO_REFRESH (drives UUID widget status text).
-            # The detached weave_worker sets CARTO_JOB_FILE in the environment.
-            carto_job_file = os.getenv("CARTO_JOB_FILE")
+            # Progress belongs to this task. No process-global job-file reader.
+            carto_job_file = str(file_context.job_file) if file_context is not None else None
             _carto_pending = {
                 "nodes_created": 0,
                 "nodes_updated": 0,
@@ -16252,9 +17014,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   role=refresh_file_node_beacons _carto_flush_progress,
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=ast,
-            #   comment=Atomically merge apply-phase progress through the config status authority; retain buffered counters until acknowledged (best-effort).,
+            #   comment=Snapshots per-task apply counters on-loop and joins their atomic status merge off-loop; retains buffered increments and retry targets until acknowledged and never lets a writer outlive this task.,
             # ]
-            def _carto_flush_progress(*, force: bool = False, phase: str | None = None) -> None:
+            async def _carto_flush_progress(*, force: bool = False, phase: str | None = None) -> None:
                 nonlocal _carto_ops
                 if not carto_job_file:
                     return
@@ -16274,51 +17036,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if (not force) and (not phase) and all(int(v or 0) == 0 for v in _carto_pending.values()):
                     return
 
-                try:
-                    with open(carto_job_file, "r", encoding="utf-8") as jf:
-                        job_local = json_module.load(jf)
-                except Exception:
-                    return
-
-                try:
-                    progress_local = job_local.get("progress") or {}
-                    job_local["progress"] = progress_local
-
+                result = await run_carto_cpu("file:progress", _write_carto_file_artifact, "progress", {
+                    "path": carto_job_file, "pending": dict(_carto_pending),
+                    "retry_counts": dict(_carto_retry_counts), "phase": phase,
+                })
+                _carto_retry_counts.update(result["retry_counts"])
+                for k, v in result["acknowledged"].items():
+                    _carto_pending[k] -= v
+                    _carto_retry_counts.pop(k, None)
+                context = current_carto_job_context()
+                if context is not None:
+                    context.progress.update(result["counts"])
                     if phase:
-                        progress_local["current_phase"] = phase
+                        context.progress["current_phase"] = phase
 
-                    acknowledged = {}
-                    for k, v in list(_carto_pending.items()):
-                        if not v:
-                            continue
-                        try:
-                            current = int(progress_local.get(k) or 0)
-                            retry = _carto_retry_counts.get(k)
-                            target = current + int(v) if retry is None else retry[1] + int(v) - retry[0]
-                            progress_local[k] = max(current, target)
-                            _carto_retry_counts[k] = (int(v), target)
-                        except Exception:
-                            # Fail-open: ignore malformed counters
-                            continue
-                        acknowledged[k] = v
-
-                    job_local["updated_at"] = datetime.datetime.utcnow().isoformat()
-
-                    from ..config import merge_write_carto_job_status
-
-                    if merge_write_carto_job_status(carto_job_file, job_local):
-                        for k, v in acknowledged.items():
-                            _carto_pending[k] -= v
-                            _carto_retry_counts.pop(k, None)
-                except Exception:
-                    # Never let progress writing affect refresh behavior.
-                    return
+            async def file_log(message):
+                await run_carto_cpu("file:log", _write_carto_file_artifact, "log", {
+                    "path": artifact_paths["debug_path"], "message": message,
+                })
 
             async def list_wrapper(parent_uuid: str) -> list[dict[str, Any]]:
                 request = NodeListRequest(parentId=parent_uuid)
                 nodes, _ = await self.list_nodes(request)
                 stats["api_calls"] += 1
-                return [n.model_dump() for n in nodes]
+                return await run_carto_cpu("file:list-values", _carto_list_node_values, nodes)
 
             async def create_wrapper(parent_uuid: str, data: dict) -> str:
                 # Respect _position_hint if present (used by warning nodes to force top placement)
@@ -16332,10 +17073,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     layoutMode=(data.get("data") or {}).get("layoutMode"),
                     position=position,
                 )
-                _log_to_file_helper(f"F12 CREATE: {data.get('name')}", "reconcile")
+                await file_log(f"F12 CREATE: {data.get('name')}")
                 if not dry_run:
                     try:
-                        _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
+                        await _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
                     except Exception:
                         pass
                 node = await self.create_node(
@@ -16347,7 +17088,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 stats["nodes_created"] += 1
                 if not dry_run:
                     _carto_pending["nodes_created"] += 1
-                    _carto_flush_progress(phase="apply_reconcile")
+                    await _carto_flush_progress(phase="apply_reconcile")
                 return node.id
 
             async def update_wrapper(node_uuid: str, data: dict) -> None:
@@ -16358,35 +17099,35 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     note=data.get("note"),
                     layoutMode=(data.get("data") or {}).get("layoutMode"),
                 )
-                _log_to_file_helper(f"F12 UPDATE: {node_uuid}", "reconcile")
+                await file_log(f"F12 UPDATE: {node_uuid}")
                 await self.update_node(node_uuid, req)
                 stats["api_calls"] += 1
                 stats["nodes_updated"] += 1
                 if not dry_run:
                     _carto_pending["nodes_updated"] += 1
-                    _carto_flush_progress(phase="apply_reconcile")
+                    await _carto_flush_progress(phase="apply_reconcile")
 
             async def delete_wrapper(node_uuid: str) -> None:
-                _log_to_file_helper(f"F12 DELETE: {node_uuid}", "reconcile")
+                await file_log(f"F12 DELETE: {node_uuid}")
                 await self.delete_node(node_uuid)
                 stats["api_calls"] += 1
                 stats["nodes_deleted"] += 1
                 if not dry_run:
                     _carto_pending["nodes_deleted"] += 1
-                    _carto_flush_progress(phase="apply_reconcile")
+                    await _carto_flush_progress(phase="apply_reconcile")
 
             async def move_wrapper(node_uuid: str, new_parent: str, position: str = "top") -> None:
-                _log_to_file_helper(f"F12 MOVE: {node_uuid}", "reconcile")
+                await file_log(f"F12 MOVE: {node_uuid}")
                 await self.move_node(node_uuid, new_parent, position)
                 stats["api_calls"] += 1
                 stats["nodes_moved"] += 1
                 if not dry_run:
                     _carto_pending["nodes_moved"] += 1
-                    _carto_flush_progress(phase="apply_reconcile")
+                    await _carto_flush_progress(phase="apply_reconcile")
 
             async def export_wrapper(node_uuid: str) -> dict:
                 # Use the same bulk export helper as the rest of the client.
-                _log_to_file_helper(f"F12 EXPORT: {node_uuid}", "reconcile")
+                await file_log(f"F12 EXPORT: {node_uuid}")
                 data = await export_nodes_impl(self, node_uuid)
                 stats["api_calls"] += 1
                 return data
@@ -16429,50 +17170,36 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # 7) Execute incremental reconcile_tree with per-file journal + debug log
             # Set tag-specific debug log context so reconcile_debug.log is written
             # next to the per-file source_json when available.
-            prev_weave_json_file = _current_weave_context.get("json_file")
+            weave_scope = weave_log_scope(source_json_path or _current_weave_context.get())
             f12_journal_path: str | None = None
-            f12_journal: dict[str, Any] | None = None
             log_weave_entry_fn: Callable[[dict[str, Any]], None] | None = None
 
             if not dry_run and source_json_path:
-                f12_journal_path = source_json_path.replace(".json", ".weave_journal.json")
-                try:
-                    f12_journal = {
-                        "json_file": source_json_path,
-                        "last_run_started_at": datetime.datetime.now().isoformat(),
-                        "last_run_completed": False,
-                        "phase": "before_reconcile",
-                        "entries": [],
-                    }
-                    with open(f12_journal_path, "w", encoding="utf-8") as jf:
-                        json_module.dump(f12_journal, jf, indent=2, ensure_ascii=False)
-                except Exception:
-                    f12_journal = None
-                    f12_journal_path = None
+                f12_journal_path = await run_carto_cpu("file:journal-open", _write_carto_file_artifact,
+                                                      "journal-open", {"source_json_path": source_json_path})
 
                 # @beacon[
                 #   id=weave-journal@refresh_file_node_beacons.log_weave_entry_fn,
                 #   role=refresh_file_node_beacons.log_weave_entry_fn,
                 #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,ra-bulk-visible-apply,
                 #   kind=ast,
-                #   comment=Per-node F12 journal entry writer. Appends timestamped entries to <source_json>.weave_journal.json under cartographer_file_refresh/. PRIMARY DIAGNOSTIC TARGET for F12+3 timeout investigation: first-entry vs last-entry timestamp delta tells you whether the per-node reconcile loop itself was slow or finished fast (and the timeout is downstream WebSocket/quiescence).,
+                #   comment=Retains the synchronous best-effort journal callback only for nonjob callers; real daemon FILE work installs a paths-only CartoDiagnosticSink and joins each ordered diagnostic batch off-loop under its own task and grant.,
                 # ]
                 def log_weave_entry_fn(entry: dict[str, Any]) -> None:
-                    if f12_journal is None or f12_journal_path is None:
+                    if f12_journal_path is None:
                         return
-                    try:
-                        e = dict(entry)
-                        e.setdefault("timestamp", datetime.datetime.now().isoformat())
-                        f12_journal.setdefault("entries", []).append(e)
-                        with open(f12_journal_path, "w", encoding="utf-8") as jf2:
-                            json_module.dump(f12_journal, jf2, indent=2, ensure_ascii=False)
-                    except Exception:
-                        # Journal failures must never break F12 behavior
-                        pass
+                    _write_carto_file_artifact("journal-entry", {"path": f12_journal_path, "entry": entry})
 
+            from pathlib import Path
+            from .carto_reconcile_cpu import CartoDiagnosticSink
+            previous_sink = file_context.diagnostic_sink if file_context is not None else None
+            if file_context is not None:
+                file_context.diagnostic_sink = CartoDiagnosticSink(
+                    debug_path=Path(artifact_paths["debug_path"]),
+                    journal_path=Path(f12_journal_path) if f12_journal_path else None,
+                )
+            weave_scope.__enter__()
             try:
-                if source_json_path:
-                    _current_weave_context["json_file"] = source_json_path
 
                 # @beacon[
                 #   id=carto-cancel@refresh_file_node_beacons.reconcile_tree_cancel_callback,
@@ -16523,31 +17250,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # @beacon-close[
                 #   id=carto-cancel@refresh_file_node_beacons.reconcile_tree_cancel_callback,
                 # ]
-                if f12_journal and f12_journal_path:
-                    try:
-                        f12_journal["last_run_completed"] = True
-                        f12_journal["phase"] = "completed"
-                        with open(f12_journal_path, "w", encoding="utf-8") as jf:
-                            json_module.dump(f12_journal, jf, indent=2, ensure_ascii=False)
-                    except Exception:
-                        pass
+                if f12_journal_path:
+                    await run_carto_cpu("file:journal-finish", _write_carto_file_artifact, "journal-finish", {
+                        "path": f12_journal_path, "completed": True,
+                    })
             except Exception as e:  # noqa: BLE001
-                if f12_journal and f12_journal_path:
-                    try:
-                        f12_journal["last_run_completed"] = False
-                        f12_journal["last_run_error"] = str(e)
-                        f12_journal["phase"] = "error"
-                        with open(f12_journal_path, "w", encoding="utf-8") as jf:
-                            json_module.dump(f12_journal, jf, indent=2, ensure_ascii=False)
-                    except Exception:
-                        pass
-                _log_to_file_helper(
-                    f"refresh_file_node_beacons incremental: reconcile_tree failed: {e}",
-                    "reconcile",
-                )
+                if f12_journal_path:
+                    await run_carto_cpu("file:journal-finish", _write_carto_file_artifact, "journal-finish", {
+                        "path": f12_journal_path, "completed": False, "error": str(e),
+                    })
+                await file_log(f"refresh_file_node_beacons incremental: reconcile_tree failed: {e}")
                 raise
             finally:
-                _current_weave_context["json_file"] = prev_weave_json_file
+                weave_scope.__exit__(None, None, None)
+                if file_context is not None:
+                    file_context.diagnostic_sink = previous_sink
 
             incremental_probe = {
                 "success": True,
@@ -16628,7 +17345,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # ids) so the folder aggregator + weave_worker can escalate the
             # CARTO job to completed_with_warnings for the widget status bar.
             if refresh_warnings:
-                result["warnings"] = list(refresh_warnings)
+                result["warnings"] = refresh_warnings
                 result["warning_count"] = len(refresh_warnings)
 
             result["_incremental_probe"] = incremental_probe
@@ -16651,6 +17368,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
     #   slice_labels=ra-reconcile,nexus-path-resolution-logic,nexus--tags,beacon-writeback,
     #   kind=ast,
+    #   comment=Captures the validated loop snapshot then joins the data-only disk beacon phase on the default executor; keeps existing disk-only semantics and never installs a shared client cancel callback or publishes Workflowy cache state.,
     # ]
     async def update_beacon_from_node(
         self,
@@ -16670,9 +17388,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This low-level primitive is literally disk-only. It performs no
         /nodes-export cache patch and no automatic Workflowy reconciliation;
-        the owning boundary decides whether a claimed refresh follows.
+        the owning boundary decides whether a claimed refresh follows. After
+        the loop snapshot checks the resolver/language/ordinal work is joined
+        off-loop with only explicit immutable/owned data, never this client.
         """
-        logger = _ClientLogger()
         log_event(
             f"update_beacon_from_node start (node_id={node_id})",
             "BEACON",
@@ -16680,136 +17399,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 1) Load /nodes-export snapshot and locate the target node.
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        all_nodes = raw.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes if n.get("id")
-        }
-        wf_node = nodes_by_id.get(str(node_id))
-        if not wf_node:
-            raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
-
-        cached_note = wf_node.get("note")
-        if cached_note is None:
-            cached_note = wf_node.get("no")
-        virtual_note = str(
-            note if note is not None else (cached_note if cached_note is not None else "")
-        )
-        if _is_carto_virtual_group_note(virtual_note):
-            return {
-                "success": True,
-                "changed": False,
-                "noop": True,
-                "reason": "virtual_group_noop",
-                "node_id": str(node_id),
-                "message": (
-                    "This is a Cartographer virtual group. Edit the @carto-group marker "
-                    "in source to rename or remove it."
-                ),
-            }
-
-        # 2-3) Shared target resolution (ONE path-resolution implementation,
-        # factored for the Lightning Rod beacon mutation plan seam; identical
-        # semantics to the historic inline walk + Path:/Root: resolution +
-        # cartographer import + ext dispatch). Failures keep their historic
-        # NetworkError surface.
-        _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
-        if not _target.get("success"):
-            raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
-
-        file_node = _target["file_node"]
-        source_path = _target["source_path"]
-        ext = _target["ext"]
-        cartographer = _target["cartographer"]
-        helper = (
-            getattr(cartographer, _BEACON_LANGUAGE_HELPER_NAME[_target["language"]], None)
-            if _target["language"]
-            else None
-        )
-
-        if helper is None:
-            return {
-                "success": False,
-                "reason": "unsupported_extension",
-                "source_path": source_path,
-                "node_id": node_id,
-                "ext": ext,
-            }
-
-        log_event(
-            f"update_beacon_from_node dispatch (node_id={node_id}, "
-            f"source_path={source_path!r}, ext={ext}, name={name!r})",
-            "BEACON",
-        )
-
-        # Option C duplicate-sibling disambiguation (Dan June 2026): for
-        # Markdown, the node's MD_PATH chain may be shared by N>1 sibling
-        # headings under the same parent (e.g. two '## Dump Bay' under one
-        # Curation Capsule). Compute THIS node's 1-based ordinal among
-        # same-name siblings (cache 'priority' order == disk document order)
-        # and pass it to the Markdown helper so the on-disk beacon anchors to
-        # the correct duplicate instead of fail-closing. None for unique
-        # headings (the common case) leaves behaviour unchanged. Only the
-        # Markdown helper accepts 'occurrence'; other language helpers do not.
-        try:
-            if ext in {".md", ".markdown"}:
-                md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
-                result = helper(source_path, name, note, occurrence=md_occurrence)  # type: ignore[misc]
-            else:
-                result = helper(source_path, name, note)  # type: ignore[misc]
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(
-                f"update_beacon_from_node: helper failed for {source_path!r}: {e}",
-            ) from e
-
-        if not isinstance(result, dict):
-            result = {"raw_result": result}
-
-        # Fail closed on helper failures/no-ops (Dan, May 2026).
-        # Language helpers historically returned dicts with an "error" field
-        # (or operation="noop") without setting success=False. Treating those
-        # as success is dangerous in F12+2: the caller then refreshes the FILE
-        # from disk even though no beacon was written, which can push the
-        # disk-derived untagged state back into Workflowy and delete the user's
-        # newly typed tag. A helper must report a real disk-side beacon op to
-        # count as success here.
-        operation = result.get("operation")
-        if result.get("error") or operation in {None, "noop"}:
-            result["success"] = False
+        from ..coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=False)
+        if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+            nodes_by_id = snapshot.nodes_by_id
         else:
-            result.setdefault("success", True)
-        result.setdefault("node_id", node_id)
-        result.setdefault("source_path", source_path)
-
-        log_event(
-            "update_beacon_from_node helper_result "
-            f"(op={result.get('operation')}, "
-            f"lang={result.get('language')}, "
-            f"beacon_id={result.get('beacon_id')!r}, "
-            f"ast_qualname={result.get('ast_qualname')!r}, "
-            f"tags={result.get('tags')})",
-            "BEACON",
-        )
-
-        # Cache name/note patching was intentionally deleted: this primitive is disk-only.
-
-        # Emit a concise summary log for this beacon operation.
-        try:
-            op = result.get("operation")
-            lang = result.get("language") or "unknown"
-            beacon_id_from_helper = result.get("beacon_id")
-            base_name_logged = result.get("base_name") or name
-            log_event(
-                f"update_beacon_from_node done (op={op}, lang={lang}, node_id={node_id}, "
-                f"name={base_name_logged!r}, beacon_id={beacon_id_from_helper!r})",
-                "BEACON",
-            )
-        except Exception:
-            # Logging must never interfere with tool behavior.
-            pass
-
-        # Automatic FILE reconciliation was intentionally deleted.
-        # The caller owns any subsequent governed refresh.
-        return result
+            # Retained boundary-less/fake-export primitive callers: build their
+            # already-returned rows off-loop too, never scan them in this task.
+            nodes_by_id = await run_carto_cpu("beacon:index", _index_carto_export_nodes, raw.get("nodes", []) or [])
+        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,
@@ -16907,7 +17505,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder-subtree F12+1 sync implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError before any write when no Root:/Path: resolved or the resolved root is missing/not a directory/unmounted; fires on dry_run too; there is NO force bypass for an invalid root. (2a) FILE-node delete threshold — after the FILE-scan collection loop and before the per-file refresh loop and the deletion sweep, a missing_count above governance.carto_folder_file_delete_threshold refuses with zero writes unless the run carries an explicit per-run force. The per-file refreshes inside the 2a loop pass force through to refresh_file_node_beacons. force is explicit per-run and never defaults True.,
+    #   comment=Folder-subtree F12+1 sync joins owned topology migration ignore reload disk walk and create planning under its existing complete grant; sends and task-local progress or relpath state stay on-loop and restart stops only at complete group heads with real counters retained. Original root-validity threshold force dry-run and ignore rules remain; data workers never receive a client cache publisher or cancel callback.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -16935,6 +17533,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This is effectively a "direct Cartographer sync" for the subtree
         rooted at folder_node_id.
+
+        Topology, ignore reloads, walk decisions, source parsing and creation
+        comparisons are sequential joined data phases. All sends retain this
+        task's original pin/whole-job grant; task-local progress and relpath
+        memoization replace process environment/shared-client state. Restart
+        observations occur at complete group heads, never inside a FILE send.
         """
         logger = _ClientLogger()
         log_event(
@@ -16948,10 +17552,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raw_global = await export_nodes_impl(
                 self, node_id=None, use_cache=True, force_refresh=False
             )
-            all_nodes_global = raw_global.get("nodes", []) or []
-            nodes_by_id_global: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_global if n.get("id")
-            }
+            from ..coherence.operation_cache import current_operation_cache
+            snapshot = current_operation_cache(required=False)
+            if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+                nodes_by_id_global = snapshot.view.nodes_by_id
+            else:
+                nodes_by_id_global = await run_carto_cpu("folder:index", _index_carto_export_nodes, raw_global.get("nodes", []) or [])
         except Exception:
             nodes_by_id_global = {}
 
@@ -16968,400 +17574,36 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "error": f"Folder node {folder_node_id} not found or has empty subtree",
             }
 
-        # Index nodes and parents
-        node_by_id: dict[str, dict[str, Any]] = {}
-        parent_of: dict[str, str] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            node_by_id[s_nid] = n
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                parent_of[s_nid] = str(pid)
-
-        # Children index for immediate child lookups (used by folder creation).
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        root_node = node_by_id.get(str(folder_node_id))
-        note_text_root = str(root_node.get("note") or "") if root_node else ""
-
-        def _parse_path_from_note(note_str: str) -> str | None:
-            # A node is only a Path/Root node when the VERY FIRST LINE of its
-            # note has, as its first whitespace-delimited token, exactly
-            # "Path:" or "Root:". Cartographer always writes that header as the
-            # first note line, so scanning only the first line (and requiring
-            # the leading token) prevents prose/context-comment lines deeper in
-            # an AST node's note (e.g. "Root: value (or, as a fallback...)")
-            # from being misclassified as a FILE node with a bogus path.
-            lines = note_str.splitlines()
-            first_line = lines[0].strip() if lines else ""
-            token = first_line.split(None, 1)[0] if first_line else ""
-            if token in ("Path:", "Root:"):
-                return first_line.split(":", 1)[1].strip() or None
-            return None
-
-        def _is_folder_node(node: dict[str, Any]) -> bool:
-            name = str(node.get("name") or "").strip()
-            return name.startswith("📂")
-
-        def _canonical_path(path: str) -> str:
-            return os.path.normcase(os.path.normpath(path))
-
-        # Root Path: (may be None or a directory path)
-        root_path = _parse_path_from_note(note_text_root) if note_text_root else None
-
-        # Resolve possibly-relative Path:/Root: values via ancestor chain.
-        # If this fails (e.g. cache missing), fall back to the legacy normalize helper.
-        repo_root_abs: str | None = None
-        if root_path:
-            try:
-                resolved_root = resolve_cartographer_path_from_node(
-                    node_id=str(folder_node_id),
-                    nodes_by_id=(nodes_by_id_global or node_by_id),
-                )
-                root_path = str(resolved_root.get("abs_path") or root_path)
-                repo_root_abs = str(resolved_root.get("root_abs") or "") or None
-            except Exception:
-                root_path = normalize_cartographer_path(root_path) or root_path
-
-        # U5 GUARD 1 — FAIL-CLOSED root validity (spec [ap:HFYAG2] §6).
-        # This block used to LOG the invalid root and then continue with
-        # root_path=None: every mapped FILE then failed path resolution and
-        # the 2b sweep deleted the whole subtree (the 93-node XY2N10 loss).
-        # Refuse before any write instead — before the FILE-scan collection
-        # loop, the per-file refresh loop, the sweep and the create phase.
-        # Fires on dry_run too, matching the file-level guard's idiom in
-        # refresh_file_node_beacons. There is NO force bypass: an invalid
-        # root has nothing to sync against, so forcing would only guarantee
-        # the mass deletion this guard exists to prevent.
-        if not root_path:
-            raise NetworkError(
-                "Cartographer folder refresh REFUSED (root-validity guard): no Root:/Path: "
-                f"header resolved to a root directory for folder_node_id={folder_node_id}. "
-                "Refusing to run the folder refresh: without a resolved root every mapped "
-                "FILE node would count as missing and be deleted. Fix the folder's "
-                "Root:/Path: header (typo, moved repo, unmounted drive) and retry."
-            )
-        if not os.path.isdir(root_path):
-            raise NetworkError(
-                "Cartographer folder refresh REFUSED (root-validity guard): resolved root "
-                f'Path="{root_path}" does not exist, is not a directory, or is unmounted '
-                f"(folder_node_id={folder_node_id}). Refusing to run the folder refresh: "
-                "reconciling against a missing root would delete every mapped FILE node in "
-                "this subtree. Fix the root path (typo, moved repo, unmounted drive) and retry."
-            )
-
-        # Segments mode migration:
-        # If this folder sync is operating under a Root (repo_root_abs present),
-        # then any descendant nodes that still have absolute paths or multi-segment
-        # relative paths are legacy. Best-effort rewrite them to single-segment
-        # Path: headers (folder name / filename) BEFORE any create/delete logic.
-        #
-        # Guardrails:
-        # - Never touch Root: headers.
-        # - Only rewrite when we can resolve abs_path and it is under repo_root_abs.
-        if (not dry_run) and repo_root_abs:
-            repo_root_base = (
-                os.path.basename(str(repo_root_abs).rstrip("\\/")) if repo_root_abs else ""
-            )
-
-            def _segment_from_node_name_for_path(raw_name: str) -> str:
-                """Best-effort: derive a single-segment Path value from a Cartographer node name.
-
-                Supports cosmetic suffixes in names:
-                - trailing #tags
-                - trailing cosmetic marker emoji tokens (CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS)
-
-                We strip from the RIGHT: once we encounter a #tag or a cosmetic emoji token,
-                we drop that token and everything to its right.
-                """
-                s = (raw_name or "").strip()
-
-                # Strip leading emoji/bullets/decoration.
-                while s and (not s[0].isalnum()) and s[0] not in "._/\\-_":
-                    s = s[1:].lstrip()
-
-                # STRICT suffix cutoff for cosmetic markers in names.
-                # When deriving filesystem segments from node names, treat any suffix that
-                # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
-                # We truncate at the FIRST occurrence (character-wise), not just at the end.
-                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-                for _i, _ch in enumerate(s):
-                    if _ch == "#" or _ch in _cosmetic_marker_cps:
-                        s = s[:_i].rstrip()
-                        break
-                return s
-
-                tokens = s.split()
-                if tokens:
-                    cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-
-                    cut = len(tokens)
-                    for i in range(len(tokens) - 1, -1, -1):
-                        t = str(tokens[i])
-                        if t.startswith("#"):
-                            cut = i
-                            continue
-                        if t and t[0] in cosmetic_prefixes:
-                            cut = i
-                            continue
-                        break
-
-                    tokens = tokens[:cut]
-
-                s2 = " ".join(tokens).strip() if tokens else s.strip()
-
-                # Final safety: if any inline '#' remains, drop everything after the first '#'.
-                if "#" in s2:
-                    s2 = s2.split("#", 1)[0].rstrip()
-
-                return s2
-
-            for n in flat_nodes:
-                nid = n.get("id")
-                if not nid:
-                    continue
-                s_nid = str(nid)
-                note_str = n.get("note") or n.get("no") or ""
-                if not isinstance(note_str, str) or not note_str.strip():
-                    continue
-                header = _extract_path_header_from_note(note_str)
-                if not header:
-                    continue
-                kind, raw_val = header
-                if kind != "Path":
-                    continue
-
-                raw_val = _cleanse_cartographer_path_value(raw_val) or ""
-
-                # Only rewrite legacy-looking values.
-                #
-                # NOTE: In segments-mode, we normally expect *all* Path: values to be
-                # single-segment. However, a prior bug may have rewritten some descendant
-                # nodes to the repo-root basename (e.g. Path: typingmind_mcp_connector),
-                # which then breaks path resolution and snippet tools.
-                is_legacy = (
-                    _looks_absolute_path(raw_val)
-                    or ("/" in raw_val or "\\" in raw_val)
-                    or (
-                        repo_root_base
-                        and raw_val == repo_root_base
-                        and s_nid != str(folder_node_id)
-                    )
-                )
-                if (not raw_val) or (not is_legacy):
-                    continue
-
-                # SAFETY FAST-PATH: if a descendant node's Path is literally the repo basename,
-                # do NOT rely on resolver output (which may collapse to repo root). Instead,
-                # derive the intended segment from the node's name (📂 folder or 🟨 file).
-                if repo_root_base and raw_val == repo_root_base and s_nid != str(folder_node_id):
-                    seg_guess = _segment_from_node_name_for_path(str(n.get("name") or ""))
-                    if seg_guess and seg_guess != repo_root_base:
-                        new_note = _rewrite_note_path_or_root_header(
-                            note_str, seg_guess, prefer="Path"
-                        )
-                        if new_note != note_str:
-                            log_event(
-                                "refresh_folder_cartographer_sync: segment migration (poison-repair) "
-                                f"node_id={s_nid} raw_val={raw_val!r} seg_guess={seg_guess!r}",
-                                "CARTO_PATH",
-                            )
-                            await self.update_node(
-                                s_nid,
-                                NodeUpdateRequest(name=None, note=new_note, layoutMode=None),
-                            )
-                    else:
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
-                            f"node_id={s_nid} raw_val={raw_val!r} seg_guess={seg_guess!r}",
-                            "CARTO_PATH",
-                        )
-                    continue
-
+        # Pure topology/migration work advances off-loop; each original update
+        # is still awaited here, with its exception thrown into the same H try.
+        folder_plan = _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, str(folder_node_id), dry_run)
+        plan_error = None
+        try:
+            while True:
+                done, item = await run_carto_cpu("folder:plan", _advance_carto_folder_groups, folder_plan, plan_error)
+                plan_error = None
+                if done:
+                    break
                 try:
-                    resolved = resolve_cartographer_path_from_node(
-                        node_id=s_nid,
-                        nodes_by_id=(nodes_by_id_global or node_by_id),
-                    )
-                    abs_path = str(resolved.get("abs_path") or "")
-                    if not abs_path:
-                        continue
-                    # Only rewrite in-repo nodes.
-                    root_norm = os.path.normcase(os.path.normpath(str(repo_root_abs)))
-                    abs_norm = os.path.normcase(os.path.normpath(abs_path))
-                    if os.path.commonpath([abs_norm, root_norm]) != root_norm:
-                        continue
-
-                    seg = os.path.basename(abs_path.rstrip("\\/"))
-                    if not seg:
-                        continue
-
-                    # GUARDRAIL: refuse to rewrite a descendant to the repo basename.
-                    if repo_root_base and seg == repo_root_base and s_nid != str(folder_node_id):
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
-                            f"node_id={s_nid} raw_val={raw_val!r} abs_path={abs_path!r} resolved={resolved!r}",
-                            "CARTO_PATH",
-                        )
-                        continue
-
-                    new_note = _rewrite_note_path_or_root_header(note_str, seg, prefer="Path")
-                    if new_note != note_str:
-                        log_event(
-                            "refresh_folder_cartographer_sync: segment migration rewrite "
-                            f"node_id={s_nid} raw_val={raw_val!r} abs_path={abs_path!r} seg={seg!r} fallback={resolved.get('fallback_used')!r}",
-                            "CARTO_PATH",
-                        )
-                        await self.update_node(
-                            s_nid,
-                            NodeUpdateRequest(name=None, note=new_note, layoutMode=None),
-                        )
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        "refresh_folder_cartographer_sync: segment migration failed for node "
-                        f"node_id={s_nid}: {e}",
-                        "CARTO_PATH",
-                    )
-
-        # 2) Find descendant FILE nodes and refresh them via refresh_file_node_beacons
-        present_files: set[str] = set()
-        present_paths_raw: dict[str, str] = {}
-        missing_paths: list[str] = []
+                    await self.update_node(item["node_id"], NodeUpdateRequest(name=None, note=item["note"], layoutMode=None))
+                except Exception as exc:  # noqa: BLE001
+                    plan_error = exc
+        finally:
+            await run_carto_cpu("folder:plan-close", folder_plan.close)
+        plan = item
+        node_by_id, parent_of = plan["node_by_id"], plan["parent_of"]
+        children_by_parent = plan["children_by_parent"]
+        root_path, repo_root_abs = plan["root_path"], plan["repo_root_abs"]
+        present_files, missing_paths = plan["present_files"], plan["missing_paths"]
+        file_nodes_info = plan["file_nodes_info"]
         refreshed_count = 0
-        refresh_errors: list[str] = []
+        refresh_errors = plan["refresh_errors"]
         # Aggregated non-fatal per-file WARNINGS (e.g. intra-file duplicate
         # beacon ids from refresh_file_node_beacons). Propagated into the folder
         # result so the weave_worker can escalate the CARTO job to
         # completed_with_warnings for the widget status bar.
         refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
-
-        # Collect file nodes first so per-file refresh runs over a stable list.
-        file_nodes_info: list[tuple[str, str, bool]] = []  # (node_id, source_path, exists_on_disk)
-
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            note = n.get("note") or n.get("no") or ""
-            if not isinstance(note, str):
-                continue
-
-            # Legacy heuristic: folders are usually marked by 📂. Keep it, but do NOT rely on it.
-            # We also classify by resolved on-disk path below.
-            if _is_folder_node(n):
-                continue
-
-            source_path_header = _parse_path_from_note(str(note))
-            if not source_path_header:
-                continue
-
-            # Resolve possibly-relative Path:/Root: values via ancestor chain.
-            source_path_abs: str | None = None
-            try:
-                resolved_file = resolve_cartographer_path_from_node(
-                    node_id=str(s_nid),
-                    nodes_by_id=(nodes_by_id_global or node_by_id),
-                )
-                source_path_abs = str(resolved_file.get("abs_path") or "")
-            except Exception as e:  # noqa: BLE001
-                source_path_abs = None
-                msg = (
-                    "refresh_folder_cartographer_sync: failed to resolve Path:/Root: to absolute path "
-                    f"for node_id={s_nid} Path={source_path_header!r}: {e}"
-                )
-                log_event(msg, "BEACON")
-                refresh_errors.append(msg)
-
-            # Guardrail: if the resolved path is a directory, this is a folder-ish node
-            # (including Cartographer roots like Path: "."). Never treat it as a FILE.
-            if source_path_abs and os.path.isdir(source_path_abs):
-                log_event(
-                    "refresh_folder_cartographer_sync: skipping directory node during FILE scan "
-                    f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}"',
-                    "BEACON",
-                )
-                continue
-
-            canonical = _canonical_path(source_path_abs or source_path_header)
-            exists = bool(source_path_abs) and os.path.isfile(source_path_abs)
-            if not exists:
-                missing_paths.append(source_path_header)
-
-                # Missing FILE nodes are normal during a disk-authoritative
-                # folder refresh: temp/backup files may have been mapped into
-                # Workflowy and later deleted from disk.  The deletion pass
-                # below is responsible for pruning those zombie FILE subtrees.
-                #
-                # Be conservative, though.  Some documentation/prose notes in a
-                # Cartographer subtree contain example "Path:"/"Root:" lines
-                # (e.g. "Path: ..." or explanatory Root text).  Those should
-                # remain report-only in missing_paths, not become deletion
-                # candidates.  A deletable missing FILE must:
-                #   - have a real Path: header (never Root:),
-                #   - have resolved to an absolute candidate path,
-                #   - not use obvious placeholder path values, and
-                #   - have a node name that mentions the path basename.
-                header_info = _extract_path_header_from_note(str(note))
-                header_kind = header_info[0] if header_info else ""
-                header_value = (
-                    _cleanse_cartographer_path_value(
-                        header_info[1] if header_info else source_path_header
-                    )
-                    or source_path_header
-                    or ""
-                ).strip()
-                header_base = os.path.basename(header_value.rstrip("\\/"))
-                node_name_for_match = str(n.get("name") or "")
-                safe_delete_missing_file_node = (
-                    bool(source_path_abs)
-                    and header_kind == "Path"
-                    and header_value not in {".", "..", "..."}
-                    and bool(header_base)
-                    and header_base not in {".", "..", "..."}
-                    and header_base in node_name_for_match
-                )
-
-                if safe_delete_missing_file_node:
-                    file_nodes_info.append((s_nid, source_path_abs, False))
-                    log_event(
-                        "refresh_folder_cartographer_sync: queued missing FILE node for deletion "
-                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                        "BEACON",
-                    )
-                else:
-                    log_event(
-                        "refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
-                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                        "BEACON",
-                    )
-                continue
-
-            present_files.add(canonical)
-            # Prefer first-seen raw path for reporting (the note header, which may be relative)
-            present_paths_raw.setdefault(canonical, source_path_header)
-            log_event(
-                "refresh_folder_cartographer_sync: FILE present on disk "
-                f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
-                "BEACON",
-            )
-
-            # Record this FILE node for later per-file refresh (NO deletion)
-            # NOTE: for existing FILE nodes that exist_on_disk=True, we always
-            # have a resolved absolute path. Store that absolute path so
-            # .nexusignore path-pattern logic can be applied reliably.
-            file_nodes_info.append((s_nid, source_path_abs, True))
 
         # U5 GUARD 2a — FAIL-CLOSED FILE-node delete threshold (spec
         # [ap:HFYAG2] §6).  The collection loop is complete: file_nodes_info
@@ -17373,7 +17615,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # conservatism above is untouched; this guards the count of nodes
         # that passed it.  force is explicit per-run, never defaulted;
         # dry_run plans without refusing (the real run refuses).
-        missing_count = sum(1 for _nid, _p, _exists in file_nodes_info if not _exists)
+        missing_count = plan["missing_count"]
         if not dry_run and not force:
             try:
                 _folder_governance = get_server_config().governance
@@ -17399,7 +17641,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
         # Compute total number of existing FILE nodes for optional job progress reporting.
-        total_existing_files = sum(1 for _nid, _path, _exists in file_nodes_info if _exists)
+        total_existing_files = plan["total_existing_files"]
         completed_files = 0
 
         if progress_callback is not None and total_existing_files > 0:
@@ -17412,479 +17654,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "BEACON",
                 )
 
-        # 2a) .nexusignore v2 (path-aware + per-file recheck)
-        #
-        # Applies to BOTH:
-        # - Existing mapped FILE refresh loop (so mid-run ignore tweaks can take effect)
-        # - Disk-create filesystem scan (os.walk)
-        #
-        # Semantics:
-        # - Segment patterns (no slash) match ANY path segment (like "node_modules")
-        # - Path patterns (contain / or \\) match relpaths (gitignore-ish)
-        # - Base path preference:
-        #     1) repo_root_abs (when available)
-        #     2) root_path (folder root)
-        # - Fail-open: if ignore discovery/matching fails, we DO NOT ignore.
-        # - Stale warning OK: ignored existing files are skipped and left as-is in WF.
-        import fnmatch
-
-        segment_patterns: list[str] = []
-        path_patterns: list[str] = []
-        ignore_sources: list[str] = []
-        ignore_mtimes: dict[str, float | None] = {}
-
-        # Bases for slash-pattern matching.
-        base_repo_root = (
-            str(repo_root_abs) if (repo_root_abs and os.path.isdir(str(repo_root_abs))) else None
-        )
-        base_folder_root = str(root_path) if (root_path and os.path.isdir(str(root_path))) else None
-
-        # Debug flags (keep logs bounded).
-        _ignore_debug_emitted = False
-        _ignore_debug_tests_emitted = False
-        _ignore_debug_miss_emitted = 0
-        _os_walk_debug_emitted = 0
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
-        #   role=refresh_folder_cartographer_sync._discover_nexusignore_sources,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: discover ignore sources via ancestor walk,
-        # ]
-        def _discover_nexusignore_sources(*, start_dir: str, stop_dir: str | None) -> list[str]:
-            """Return ordered list of .nexusignore files found from start_dir → ancestors.
-
-            stop_dir is inclusive when provided.
-            """
-            sources_out: list[str] = []
-            cur = os.path.normpath(start_dir)
-            stop_norm = os.path.normcase(os.path.normpath(stop_dir)) if stop_dir else None
-
-            visited: set[str] = set()
-            while cur and cur not in visited:
-                visited.add(cur)
-
-                ig_path = os.path.join(cur, ".nexusignore")
-                if os.path.isfile(ig_path):
-                    sources_out.append(ig_path)
-
-                if stop_norm and os.path.normcase(cur) == stop_norm:
-                    break
-
-                parent = os.path.dirname(cur)
-                if not parent or parent == cur:
-                    break
-                cur = parent
-
-            return sources_out
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync._load_nexusignore_patterns-7m1p,
-        #   role=refresh_folder_cartographer_sync._load_nexusignore_patterns,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: parse patterns into segment vs path pattern lists,
-        # ]
-        def _load_nexusignore_patterns(*, start_dir: str, stop_dir: str | None) -> None:
-            """(Re)load .nexusignore into segment_patterns/path_patterns, updating sources+mtimes."""
-            nonlocal segment_patterns, path_patterns, ignore_sources, ignore_mtimes
-
-            seg_out: list[str] = []
-            path_out: list[str] = []
-
-            sources = _discover_nexusignore_sources(start_dir=start_dir, stop_dir=stop_dir)
-
-            # @beacon[
-            #   id=auto-beacon@refresh_folder_cartographer_sync._read_ignore_lines_best_effort-w6p1,
-            #   role=refresh_folder_cartographer_sync._read_ignore_lines_best_effort,
-            #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
-            #   kind=ast,
-            #   comment=.nexusignore helper: read ignore file lines with BOM/UTF-16 tolerance,
-            # ]
-            def _read_ignore_lines_best_effort(path: str) -> tuple[list[str], str | None]:
-                """Read ignore file lines, best-effort across common encodings.
-
-                Rationale: a surprising number of Windows-created dotfiles end up as
-                UTF-16 (or with a BOM). If we fail to read, ignore filtering silently
-                degrades and huge dependency trees (e.g. .venv/site-packages) get mapped.
-                """
-                encodings = [
-                    "utf-8-sig",  # handles UTF-8 BOM
-                    "utf-8",
-                    "utf-16",
-                    "utf-16-le",
-                    "utf-16-be",
-                ]
-                last_exc: Exception | None = None
-                for enc in encodings:
-                    try:
-                        with open(path, "r", encoding=enc) as f:
-                            return (f.read().splitlines(), enc)
-                    except Exception as e:  # noqa: BLE001
-                        last_exc = e
-                        continue
-
-                if last_exc is not None:
-                    log_event(
-                        "refresh_folder_cartographer_sync: failed to decode .nexusignore with common encodings "
-                        f"file={path!r}: {type(last_exc).__name__}: {last_exc}",
-                        "BEACON",
-                    )
-                return ([], None)
-
-            for ig_path in sources:
-                try:
-                    lines, enc_used = _read_ignore_lines_best_effort(ig_path)
-                    if enc_used:
-                        log_event(
-                            f"refresh_folder_cartographer_sync: read .nexusignore file={ig_path!r} encoding={enc_used}",
-                            "BEACON",
-                        )
-
-                    for raw in lines:
-                        stripped = str(raw).strip().lstrip("\ufeff")
-                        if not stripped or stripped.startswith("#"):
-                            continue
-
-                        # Normalize Windows slashes.
-                        normalized = stripped.replace("\\", "/")
-
-                        # Classify:
-                        # - if it contains '/', treat as a path pattern
-                        # - else treat as a segment pattern
-                        if "/" in normalized:
-                            path_out.append(normalized)
-                        else:
-                            seg_out.append(normalized)
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        "refresh_folder_cartographer_sync: failed to read .nexusignore "
-                        f"file={ig_path!r}: {type(e).__name__}: {e}",
-                        "BEACON",
-                    )
-
-            # De-dupe while preserving order.
-            def _dedupe(seq: list[str]) -> list[str]:
-                seen: set[str] = set()
-                out: list[str] = []
-                for x in seq:
-                    if x not in seen:
-                        seen.add(x)
-                        out.append(x)
-                return out
-
-            segment_patterns = _dedupe(seg_out)
-            path_patterns = _dedupe(path_out)
-            ignore_sources = sources
-
-            ignore_mtimes = {}
-            for p in ignore_sources:
-                try:
-                    ignore_mtimes[p] = os.path.getmtime(p) if os.path.exists(p) else None
-                except Exception:
-                    ignore_mtimes[p] = None
-
-        # Initial load (best-effort).
-        _ignore_enabled = False
-        _ignore_watch_enabled = False
-        try:
-            # Choose ignore discovery start_dir:
-            # Prefer folder root; fallback to repo root.
-            start_dir_for_ignore: str | None = base_folder_root or base_repo_root
-            if start_dir_for_ignore and os.path.isdir(start_dir_for_ignore):
-                _ignore_watch_enabled = True
-                _load_nexusignore_patterns(
-                    start_dir=start_dir_for_ignore,
-                    stop_dir=base_repo_root,
-                )
-                _ignore_enabled = bool(segment_patterns or path_patterns)
-                if ignore_sources:
-                    log_event(
-                        "refresh_folder_cartographer_sync: loaded .nexusignore v2 (watch_enabled=True) "
-                        f"segment={segment_patterns!r} path={path_patterns!r} sources={ignore_sources!r}",
-                        "BEACON",
-                    )
-
-                # Debug: emit one concise summary that makes it obvious whether
-                # ignores are being discovered/parsed correctly. (No per-path tests
-                # here, since is_ignored_path is defined later.)
-                if not _ignore_debug_emitted:
-                    _ignore_debug_emitted = True
-                    try:
-                        log_event(
-                            "refresh_folder_cartographer_sync: nexusignore debug (loaded patterns) "
-                            f"base_folder_root={base_folder_root!r} base_repo_root={base_repo_root!r} "
-                            f"sources={ignore_sources!r} seg_count={len(segment_patterns)} path_count={len(path_patterns)}",
-                            "BEACON",
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            "refresh_folder_cartographer_sync: nexusignore debug emit failed: "
-                            f"{type(e).__name__}: {e}",
-                            "BEACON",
-                        )
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                "refresh_folder_cartographer_sync: failed to discover .nexusignore patterns (fail-open): "
-                f"{type(e).__name__}: {e}",
-                "BEACON",
-            )
-            _ignore_enabled = False
-            _ignore_watch_enabled = False
-
-        _ignore_reload_tick = 0
-
-        def maybe_reload_nexusignore(*, force: bool = False) -> None:
-            """Best-effort reload to allow mid-run edits to take effect.
-
-            Strategy:
-            - Check mtimes every call (cheap)
-            - Re-discover sources periodically (to detect newly created .nexusignore files)
-            """
-            nonlocal _ignore_reload_tick, _ignore_enabled, _ignore_watch_enabled
-            if not _ignore_watch_enabled:
-                return
-
-            _ignore_reload_tick += 1
-            do_source_redisco = force or (_ignore_reload_tick % 25 == 0)
-
-            # 1) mtime-based reload for known sources
-            mtime_changed = False
-            for p in list(ignore_sources):
-                try:
-                    cur_mtime = os.path.getmtime(p) if os.path.exists(p) else None
-                except Exception:
-                    cur_mtime = None
-                if ignore_mtimes.get(p) != cur_mtime:
-                    mtime_changed = True
-                    break
-
-            # 2) Optional: re-discover sources to detect new/remove ignore files
-            sources_changed = False
-            if do_source_redisco:
-                try:
-                    start_dir_for_ignore: str | None = base_folder_root or base_repo_root
-                    if start_dir_for_ignore and os.path.isdir(start_dir_for_ignore):
-                        new_sources = _discover_nexusignore_sources(
-                            start_dir=start_dir_for_ignore,
-                            stop_dir=base_repo_root,
-                        )
-                        if new_sources != ignore_sources:
-                            sources_changed = True
-                except Exception:
-                    sources_changed = False
-
-            if not (mtime_changed or sources_changed):
-                return
-
-            try:
-                start_dir_for_ignore = base_folder_root or base_repo_root
-                if start_dir_for_ignore and os.path.isdir(start_dir_for_ignore):
-                    _load_nexusignore_patterns(
-                        start_dir=start_dir_for_ignore,
-                        stop_dir=base_repo_root,
-                    )
-                    _ignore_enabled = bool(segment_patterns or path_patterns)
-                    log_event(
-                        "refresh_folder_cartographer_sync: reloaded .nexusignore v2 patterns "
-                        f"segment={segment_patterns!r} path={path_patterns!r} sources={ignore_sources!r}",
-                        "BEACON",
-                    )
-            except Exception as e:  # noqa: BLE001
-                # Fail-open: keep prior patterns.
-                log_event(
-                    "refresh_folder_cartographer_sync: .nexusignore reload failed (keeping prior patterns): "
-                    f"{type(e).__name__}: {e}",
-                    "BEACON",
-                )
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
-        #   role=refresh_folder_cartographer_sync._safe_relpath,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: safe relpath + in-tree guard (commonpath),
-        # ]
-        def _safe_relpath(abs_path: str, base: str) -> str | None:
-            """Return abs_path relative to base if abs_path is under base; else None."""
-            try:
-                abs_norm = os.path.normcase(os.path.normpath(abs_path))
-                base_norm = os.path.normcase(os.path.normpath(base))
-                if os.path.commonpath([abs_norm, base_norm]) != base_norm:
-                    return None
-                rel = os.path.relpath(abs_path, base)
-                return rel.replace("\\", "/")
-            except Exception:
-                return None
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync._match_segment-2f4q,
-        #   role=refresh_folder_cartographer_sync._match_segment,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: segment (no-slash) pattern match,
-        # ]
-        def _match_segment(seg: str) -> str | None:
-            if seg == "__pycache__":
-                return "__pycache__"
-            for pat in segment_patterns:
-                if fnmatch.fnmatch(seg, pat):
-                    return pat
-            return None
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync._match_path-5h8n,
-        #   role=refresh_folder_cartographer_sync._match_path,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: slash-pattern (relpath) match (anchored + unanchored),
-        # ]
-        def _match_path(rel: str, pat: str) -> bool:
-            # Normalize leading ./
-            rel2 = rel.lstrip("./")
-            if pat.startswith("/"):
-                # anchored to base
-                anchored = pat.lstrip("/")
-                return fnmatch.fnmatch(rel2, anchored)
-            # unanchored: allow match anywhere
-            return fnmatch.fnmatch(rel2, pat) or fnmatch.fnmatch(rel2, f"*/{pat}")
-
-        # @beacon[
-        #   id=auto-beacon@refresh_folder_cartographer_sync.is_ignored_path-0r7k,
-        #   role=refresh_folder_cartographer_sync.is_ignored_path,
-        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=.nexusignore v2 helper: unified ignore decision + reason string,
-        # ]
-        def is_ignored_path(abs_path: str) -> tuple[bool, str]:
-            """Return (ignored, reason)."""
-            nonlocal _ignore_debug_miss_emitted
-
-            # Always ignore some junk regardless of .nexusignore contents.
-            try:
-                base = os.path.basename(abs_path)
-                if base == ".nexusignore":
-                    return (True, "path:.nexusignore")
-                if base == "__pycache__":
-                    return (True, "segment:__pycache__")
-            except Exception:
-                pass
-
-            if not _ignore_enabled:
-                return (False, "")
-
-            # Collect relpaths under candidate bases.
-            rels: list[tuple[str, str]] = []  # (base_label, rel)
-            if base_repo_root:
-                rel_repo = _safe_relpath(abs_path, base_repo_root)
-                if rel_repo is not None:
-                    rels.append(("repo_root", rel_repo))
-                    # If directory, also test trailing slash so patterns like "data/**" can prune.
-                    if os.path.isdir(abs_path) and not rel_repo.endswith("/"):
-                        rels.append(("repo_root", rel_repo + "/"))
-            if base_folder_root and base_folder_root != base_repo_root:
-                rel_folder = _safe_relpath(abs_path, base_folder_root)
-                if rel_folder is not None:
-                    rels.append(("folder_root", rel_folder))
-                    if os.path.isdir(abs_path) and not rel_folder.endswith("/"):
-                        rels.append(("folder_root", rel_folder + "/"))
-
-            # Segment patterns: match any segment in any available rel.
-            for base_label, rel in rels:
-                for seg in [s for s in rel.split("/") if s and s != "."]:
-                    pat = _match_segment(seg)
-                    if pat is not None:
-                        return (True, f"segment:{pat} base={base_label} rel={rel}")
-
-            # Path patterns: match relpath (repo-root preferred, but we test both when available)
-            for base_label, rel in rels:
-                for pat in path_patterns:
-                    if _match_path(rel, pat):
-                        return (True, f"path:{pat} base={base_label} rel={rel}")
-
-            # Debug: if we *expected* .venv/node_modules/site-packages to be ignored
-            # (because a segment pattern exists), but we got no match, emit a bounded
-            # diagnostic including relpath calculations.
-            try:
-                base_name_dbg = os.path.basename(abs_path)
-            except Exception:
-                base_name_dbg = ""
-
-            if (
-                base_name_dbg in {".venv", "node_modules", "site-packages"}
-                and _ignore_debug_miss_emitted < 10
-                and any(p in segment_patterns for p in {".venv", "node_modules", "site-packages"})
-            ):
-                _ignore_debug_miss_emitted += 1
-                try:
-                    rel_repo_dbg = (
-                        _safe_relpath(abs_path, base_repo_root) if base_repo_root else None
-                    )
-                    rel_folder_dbg = (
-                        _safe_relpath(abs_path, base_folder_root) if base_folder_root else None
-                    )
-                    rels_dbg: list[tuple[str, str]] = []
-                    if rel_repo_dbg is not None:
-                        rels_dbg.append(("repo_root", rel_repo_dbg))
-                    if rel_folder_dbg is not None:
-                        rels_dbg.append(("folder_root", rel_folder_dbg))
-
-                    log_event(
-                        "refresh_folder_cartographer_sync: nexusignore debug (MISS) "
-                        f"abs={abs_path!r} base_name={base_name_dbg!r} base_repo_root={base_repo_root!r} "
-                        f"base_folder_root={base_folder_root!r} rels={rels_dbg!r} "
-                        f"seg_has_venv={'.venv' in segment_patterns} seg_has_node_modules={'node_modules' in segment_patterns} "
-                        f"seg_has_site_packages={'site-packages' in segment_patterns}",
-                        "BEACON",
-                    )
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        "refresh_folder_cartographer_sync: nexusignore debug (MISS) emit failed: "
-                        f"{type(e).__name__}: {e}",
-                        "BEACON",
-                    )
-
-            return (False, "")
-
+        # The disk phase owns all ignore sources/patterns/mtime state. No live
+        # callbacks or client enter it; every per-file recheck is joined.
+        disk_state = await run_carto_cpu("folder:ignore-initialize", _scan_carto_folder_disk, "initialize",
+                                        root_path=root_path, repo_root_abs=repo_root_abs)
         ignored_existing_files = 0
         ignored_disk_files = 0
+        new_files_created = 0
+        new_folders_created = 0
+        folder_context = current_carto_job_context()
 
-        # Debug: after is_ignored_path is defined, test a couple of canonical
-        # ignores so we can diagnose cases where .venv/node_modules are still
-        # being mapped despite .nexusignore.
-        if not _ignore_debug_tests_emitted:
-            _ignore_debug_tests_emitted = True
+        async def folder_boundary(phase, *, restart_boundary=False, current_file=None):
+            if folder_context is None:
+                return
+            summary = {"files_refreshed": refreshed_count, "files_deleted": files_deleted,
+                       "new_files_created": new_files_created, "new_folders_created": new_folders_created,
+                       "errors": refresh_errors, "warnings": refresh_warnings}
+            progress = {"completed_files": completed_files, "total_files": total_existing_files,
+                        "current_phase": phase}
+            if current_file:
+                progress["current_file"] = current_file
+                if current_file not in folder_context.relpath_memo:
+                    folder_context.relpath_memo[current_file] = await run_carto_cpu(
+                        "folder:display-path", _carto_folder_display_path, current_file, nodes_by_id_global or node_by_id,
+                    )
+                if folder_context.relpath_memo[current_file]:
+                    progress["current_file_relpath"] = folder_context.relpath_memo[current_file]
+            folder_context.progress.update(progress)
+            await run_carto_cpu("folder:group-progress", _write_carto_file_artifact, "folder-summary", {
+                "path": str(folder_context.job_file), "summary": summary, "progress": progress,
+            })
             try:
-                test_base = base_folder_root or base_repo_root
-                test_abs = os.path.join(test_base, ".venv") if test_base else None
-                test_abs2 = os.path.join(test_base, "node_modules") if test_base else None
-
-                def _test_one(p: str | None) -> str:
-                    if not p:
-                        return "(none)"
-                    try:
-                        ign, reason = is_ignored_path(p)
-                        return f"ignored={ign} reason={reason}"
-                    except Exception as e:  # noqa: BLE001
-                        return f"error={type(e).__name__}: {e}"
-
-                log_event(
-                    "refresh_folder_cartographer_sync: nexusignore debug (tests) "
-                    f"test_.venv={_test_one(test_abs)} test_node_modules={_test_one(test_abs2)}",
-                    "BEACON",
-                )
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    "refresh_folder_cartographer_sync: nexusignore debug tests emit failed: "
-                    f"{type(e).__name__}: {e}",
-                    "BEACON",
-                )
+                folder_context.job_control.checkpoint(phase, restart_boundary=restart_boundary)
+            except asyncio.CancelledError:
+                # Observation belongs to this loop task. An abandoned request
+                # before that checkpoint never becomes a sticky stop; once
+                # observed, write real counters before the common exit.
+                await run_carto_cpu("folder:stopping-progress", _write_carto_file_artifact, "folder-summary", {
+                    "path": str(folder_context.job_file), "summary": summary, "progress": progress, "stopping": True,
+                })
+                raise
 
         # Now perform per-file refresh only when the file exists on disk
-        for s_nid, source_path, exists in file_nodes_info:
-            if not exists:
-                continue
+        for s_nid, source_path, exists in plan["existing_file_nodes"]:
+            await folder_boundary("folder:file-head", restart_boundary=True, current_file=s_nid)
 
             # Best-effort cancellation hook for long-running folder jobs (e.g. CARTO_REFRESH)
             # @beacon[
@@ -17912,17 +17725,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   id=carto-cancel@refresh_folder_cartographer_sync.per_file_cancel_check,
             # ]
 
-            # Re-check .nexusignore before each expensive per-file refresh so
-            # mid-run edits can take effect.
-            try:
-                maybe_reload_nexusignore()
-            except Exception:
-                pass
-
-            try:
-                ignored, ignore_reason = is_ignored_path(str(source_path))
-            except Exception:
-                ignored, ignore_reason = (False, "")
+            ignored, ignore_reason = await run_carto_cpu("folder:ignore-existing", _scan_carto_folder_disk,
+                                                         "existing", disk_state, source_path=str(source_path))
 
             if ignored:
                 ignored_existing_files += 1
@@ -17972,6 +17776,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     diagnostic_parent_id=str(folder_node_id),
                     carto_claim_id=carto_claim_id,
                     force=force,
+                    **({"cancel_callback": folder_context.job_control.user_cancel_requested} if folder_context is not None else {}),
                 )
                 if isinstance(result, dict) and result.get("success"):
                     refreshed_count += 1
@@ -17979,7 +17784,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # ids, etc.) so the folder result can escalate the job.
                     _file_warnings = result.get("warnings")
                     if isinstance(_file_warnings, list) and _file_warnings:
-                        refresh_warnings.extend(_file_warnings)
+                        refresh_warnings = await run_carto_cpu("folder:file-warnings", _merge_carto_folder_warnings, refresh_warnings, _file_warnings)
                     log_event(
                         "refresh_folder_cartographer_sync: per-file refresh success "
                         f'node_id={s_nid} Path="{source_path}" stats='
@@ -18020,18 +17825,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
                             "BEACON",
                         )
+            await folder_boundary("folder:file-complete")
 
         # 2b) Delete FILE nodes whose source file no longer exists on disk
         if not dry_run:
-            missing_count = sum(1 for _nid, _path, _exists in file_nodes_info if not _exists)
+            missing_count = plan["missing_count"]
             log_event(
                 "refresh_folder_cartographer_sync: starting deletion pass for "
                 f"{missing_count} missing FILE nodes (folder_node_id={folder_node_id})",
                 "BEACON",
             )
-            for s_nid, source_path, exists in file_nodes_info:
-                if exists:
-                    continue
+            for s_nid, source_path, exists in plan["missing_file_nodes"]:
+                await folder_boundary("folder:delete-head", restart_boundary=True)
 
                 try:
                     deleted_ok = await self.delete_node(s_nid)
@@ -18063,67 +17868,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         new_files_created = 0
         new_folders_created = 0
 
-        cartographer = None
-        project_root: str | None = None
-
         if not dry_run and root_path:
-            # Determine project_root and import nexus_map_codebase
+            await folder_boundary("folder:disk-scan", restart_boundary=True)
+            walk_succeeded = False
             try:
-                import importlib
-
-                client_dir = os.path.dirname(os.path.abspath(__file__))
-                wf_mcp_dir = os.path.dirname(client_dir)
-                mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-                project_root = os.path.dirname(mcp_servers_dir)
-                if project_root not in sys.path:
-                    sys.path.insert(0, project_root)
-                cartographer = importlib.import_module("nexus_map_codebase")
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    f"refresh_folder_cartographer_sync: failed to import nexus_map_codebase: {e}",
-                    "BEACON",
-                )
-                cartographer = None
-
-            # Load Cartographer whitelist (optional)
-            include_exts: set[str] | None = None
-            if project_root is not None:
-                try:
-                    wl_path = os.path.join(project_root, "Components", "cartographer_whitelist.txt")
-                    if os.path.isfile(wl_path):
-                        exts: set[str] = set()
-                        with open(wl_path, "r", encoding="utf-8") as wf:
-                            for line in wf:
-                                line = line.strip()
-                                if not line or line.startswith("#"):
-                                    continue
-                                if not line.startswith("."):
-                                    line = "." + line
-                                exts.add(line.lower())
-                        if exts:
-                            include_exts = exts
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        f"refresh_folder_cartographer_sync: failed to load Cartographer whitelist: {e}",
-                        "BEACON",
-                    )
-                    include_exts = None
-
-            # .nexusignore patterns are loaded earlier (for BOTH existing-file refresh
-            # and disk scan). Force a reload check before starting os.walk so that
-            # mid-run edits to .nexusignore are picked up.
-            try:
-                maybe_reload_nexusignore(force=True)
-            except Exception:
-                pass
-
-            # Walk filesystem under root_path and collect files matching whitelist and .nexusignore
-            try:
-                for dirpath, dirnames, filenames in os.walk(root_path):
-                    # Best-effort cancellation while scanning filesystem.
+                await run_carto_cpu("folder:walk-start", _scan_carto_folder_disk, "start", disk_state)
+                while await run_carto_cpu("folder:walk-next", _scan_carto_folder_disk, "next", disk_state):
+                    # The row is not pruned or consumed until this loop probe.
                     # @beacon[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.os_walk_cancel_check,
-                    #   role=refresh_folder_cartographer_sync cancellation check inside os.walk,
+                    #   role=refresh_folder_cartographer_sync loop-side cancellation before consuming a disk row,
                     #   slice_labels=ra-carto-jobs,
                     #   kind=span,
                     # ]
@@ -18144,157 +17898,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # @beacon-close[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.os_walk_cancel_check,
                     # ]
-
-                    # Re-check ignore rules periodically during the disk scan.
-                    # (Best-effort; fail-open)
-                    try:
-                        maybe_reload_nexusignore()
-                    except Exception:
-                        pass
-
-                    # Debug: show whether the top-level '.venv' directory is being
-                    # recognized as ignored (log only a couple times).
-                    if _os_walk_debug_emitted < 3:
-                        try:
-                            if ".venv" in dirnames:
-                                _os_walk_debug_emitted += 1
-                                abs_venv = os.path.join(dirpath, ".venv")
-                                try:
-                                    ign, rsn = is_ignored_path(abs_venv)
-                                except Exception as e:  # noqa: BLE001
-                                    ign, rsn = (False, f"error={type(e).__name__}: {e}")
-                                log_event(
-                                    "refresh_folder_cartographer_sync: nexusignore debug (os.walk) "
-                                    f"dirpath={dirpath!r} has_.venv=True ignored={ign} reason={rsn}",
-                                    "BEACON",
-                                )
-                        except Exception:
-                            pass
-
-                    # Prune ignored subdirectories so os.walk does not descend into them.
-                    pruned: list[str] = []
-                    for d in list(dirnames):
-                        abs_d = os.path.join(dirpath, d)
-                        try:
-                            ignored, _reason = is_ignored_path(abs_d)
-                        except Exception:
-                            ignored, _reason = (False, "")
-                        if ignored:
-                            continue
-                        pruned.append(d)
-                    dirnames[:] = pruned
-
-                    for fname in filenames:
-                        if fname == ".nexusignore":
-                            continue
-
-                        full_path = os.path.join(dirpath, fname)
-                        try:
-                            ignored, reason = is_ignored_path(full_path)
-                        except Exception:
-                            ignored, reason = (False, "")
-
-                        if ignored:
-                            ignored_disk_files += 1
-                            log_event(
-                                "refresh_folder_cartographer_sync: disk scan skip ignored file "
-                                f"abs=\"{full_path}\" reason=\"{reason}\"",
-                                "BEACON",
-                            )
-                            continue
-                        _base, ext = os.path.splitext(fname)
-                        ext = ext.lower()
-                        if include_exts and ext not in include_exts:
-                            continue
-                        full_path = os.path.join(dirpath, fname)
-                        key = _canonical_path(full_path)
-                        disk_files_norm[key] = full_path
-                disk_scan_performed = True
+                    await run_carto_cpu("folder:walk-row", _scan_carto_folder_disk, "row", disk_state)
+                walk_succeeded = True
             except Exception as e:  # noqa: BLE001
                 log_event(
                     f"refresh_folder_cartographer_sync: os.walk failed under {root_path}: {e}",
                     "BEACON",
                 )
+            finally:
+                await run_carto_cpu("folder:walk-close", _scan_carto_folder_disk, "close", disk_state)
+            disk_summary = await run_carto_cpu("folder:walk-summary", _scan_carto_folder_disk, "summary", disk_state, performed=walk_succeeded)
+            disk_scan_performed, disk_files_norm = disk_summary["disk_scan_performed"], disk_summary["disk_files"]
+            ignored_disk_files = disk_summary["ignored_disk_files"]
+            if disk_scan_performed and disk_summary["import_available"]:
+                creation = await run_carto_cpu("folder:creation-index", _plan_carto_folder_creation,
+                    disk_files_norm, present_files, node_by_id, parent_of, str(folder_node_id), root_path)
+                only_on_disk_keys, folder_node_by_relpath = creation["only_on_disk"], creation["folders"]
 
-            if disk_scan_performed and cartographer is not None:
-                # Compute set difference: files on disk that are not represented as FILE nodes
-                disk_keys = set(disk_files_norm.keys())
-                only_on_disk_keys = disk_keys - present_files
-
-                # Build mapping from relative folder paths to Workflowy folder node IDs
-                folder_node_by_relpath: dict[str, str] = {"": str(folder_node_id)}
-
-                def _compute_folder_relpath(nid: str) -> str | None:
-                    segments: list[str] = []
-                    current = nid
-                    visited_ids: set[str] = set()
-
-                    while current and current not in visited_ids:
-                        visited_ids.add(current)
-                        if current == str(folder_node_id):
-                            break
-                        node_local = node_by_id.get(current)
-                        if not node_local:
-                            return None
-                        if _is_folder_node(node_local):
-                            folder_seg: str | None = None
-
-                            # Prefer Path: header when it is a clean single segment.
-                            # This allows cosmetic name edits while keeping folder mapping stable.
-                            note_here = node_local.get("note") or node_local.get("no") or ""
-                            if isinstance(note_here, str) and note_here.strip():
-                                header_here = _extract_path_header_from_note(note_here)
-                                if header_here and header_here[0] == "Path":
-                                    raw_val_here = _cleanse_cartographer_path_value(header_here[1]) or ""
-                                    if (
-                                        raw_val_here
-                                        and (not _looks_absolute_path(raw_val_here))
-                                        and ("/" not in raw_val_here and "\\" not in raw_val_here)
-                                        and (":" not in raw_val_here)
-                                    ):
-                                        folder_seg = raw_val_here
-
-                            if not folder_seg:
-                                raw_name = str(node_local.get("name") or "")
-                                txt = raw_name
-                                # Strip leading emoji/bullets
-                                while txt and not txt[0].isalnum():
-                                    txt = txt[1:]
-                                base = txt.strip() or raw_name.strip()
-
-                                # STRICT suffix cutoff for cosmetic markers in names.
-                                # When deriving filesystem segments from node names, treat any suffix that
-                                # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
-                                # We truncate at the FIRST occurrence (character-wise), not just at the end.
-                                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-                                _cut_base = base
-                                for _i, _ch in enumerate(_cut_base):
-                                    if _ch == "#" or _ch in _cosmetic_marker_cps:
-                                        _cut_base = _cut_base[:_i].rstrip()
-                                        break
-                                folder_seg = _cut_base
-
-                            if folder_seg:
-                                segments.append(folder_seg)
-                        parent_id_local = parent_of.get(current)
-                        if not parent_id_local:
-                            return None
-                        current = parent_id_local
-                    segments.reverse()
-                    if not segments:
-                        return ""
-                    return os.path.join(*segments)
-
-                for nid, node_local in node_by_id.items():
-                    if not _is_folder_node(node_local):
-                        continue
-                    rel = _compute_folder_relpath(nid)
-                    if rel is not None and rel not in folder_node_by_relpath:
-                        folder_node_by_relpath[rel] = nid
-
-                # Best-effort CARTO_REFRESH progress for long disk-create phase.
-                # The detached weave_worker sets CARTO_JOB_FILE in the environment.
-                carto_job_file = os.getenv("CARTO_JOB_FILE")
+                folder_context = current_carto_job_context()
+                carto_job_file = str(folder_context.job_file) if folder_context is not None else None
                 _carto_pending_nodes_created = 0
                 _carto_bump_counter = 0
                 _carto_retry_created: tuple[int, int] | None = None
@@ -18304,13 +17926,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 #   role=refresh_folder_cartographer_sync _carto_bump,
                 #   slice_labels=ra-carto-jobs,
                 #   kind=ast,
-                #   comment=Throttled atomic disk-create progress merge; acknowledge buffered increments only after config's guarded write succeeds.,
+                #   comment=Retains the existing throttled per-task disk-create counters and retry targets while joining their atomic status merge off-loop; no environment reader shared client setter or detached writer.,
                 # ]
-                def _carto_bump(*, nodes_created: int = 0, phase: str | None = None, force: bool = False) -> None:
+                async def _carto_bump(*, nodes_created: int = 0, phase: str | None = None, force: bool = False) -> None:
                     """Best-effort update of CARTO job JSON progress.
 
                     Kept intentionally lightweight + throttled, since disk-create can
-                    generate thousands of nodes.
+                    generate thousands of nodes. Counters stay loop-owned; the
+                    existing atomic write and retry target are joined off-loop.
                     """
                     nonlocal _carto_pending_nodes_created, _carto_bump_counter, _carto_retry_created
                     if not carto_job_file:
@@ -18329,38 +17952,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if (not force) and (not phase) and (not _carto_pending_nodes_created):
                         return
 
-                    try:
-                        import json as json_module
-                        import datetime as _datetime
-
-                        with open(carto_job_file, "r", encoding="utf-8") as jf:
-                            job_local = json_module.load(jf)
-
-                        progress_local = job_local.get("progress") or {}
-                        job_local["progress"] = progress_local
-
-                        if phase:
-                            progress_local["current_phase"] = phase
-
-                        if _carto_pending_nodes_created:
-                            current = int(progress_local.get("nodes_created") or 0)
-                            retry = _carto_retry_created
-                            target = (current + _carto_pending_nodes_created if retry is None else
-                                      retry[1] + _carto_pending_nodes_created - retry[0])
-                            progress_local["nodes_created"] = max(current, target)
-                            _carto_retry_created = (_carto_pending_nodes_created, target)
-
-                        job_local["updated_at"] = _datetime.datetime.utcnow().isoformat()
-                        from ..config import merge_write_carto_job_status
-
-                        if merge_write_carto_job_status(carto_job_file, job_local):
-                            _carto_pending_nodes_created = 0
-                            _carto_retry_created = None
-                    except Exception:
-                        return
+                    result = await run_carto_cpu("folder:create-progress", _write_carto_file_artifact, "progress", {
+                        "path": carto_job_file, "pending": {"nodes_created": _carto_pending_nodes_created},
+                        "retry_counts": {"nodes_created": _carto_retry_created} if _carto_retry_created is not None else {},
+                        "phase": phase,
+                    })
+                    _carto_retry_created = result["retry_counts"].get("nodes_created")
+                    if "nodes_created" in result["acknowledged"]:
+                        _carto_pending_nodes_created -= result["acknowledged"]["nodes_created"]
+                        _carto_retry_created = None
+                    if folder_context is not None:
+                        folder_context.progress.update(result["counts"])
 
                 async def _create_subtree(parent_uuid: str, node: dict[str, Any]) -> None:
                     nonlocal new_files_created
+                    if folder_context is not None:
+                        folder_context.job_control.checkpoint("folder:create-node")
 
                     # Cancellation: node creation can be the longest phase of a folder refresh.
                     # Check cancellation on *every* node create so the user can stop a huge
@@ -18389,31 +17996,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     #   id=carto-cancel@refresh_folder_cartographer_sync.create_subtree_cancel_check,
                     # ]
 
-                    name = str(node.get("name") or "").strip() or "..."
-                    note = node.get("note")
-                    data = node.get("data") or {}
-                    layout_mode = data.get("layoutMode")
+                    values = await run_carto_cpu("folder:create-values", _carto_creation_values, node)
 
                     req = NodeCreateRequest(
-                        name=name,
+                        name=values["name"],
                         parent_id=parent_uuid,
-                        note=note,
-                        layoutMode=layout_mode,
+                        note=values["note"],
+                        layoutMode=values["layout_mode"],
                         position="bottom",
                     )
                     wf_node = await self.create_node(req, _internal_call=True)
                     # Disk-create can take a long time; bump job progress so the UUID widget can
                     # show that we're actively creating nodes.
                     if not dry_run:
-                        _carto_bump(nodes_created=1, phase="disk_create")
+                        await _carto_bump(nodes_created=1, phase="disk_create")
 
-                    for child in node.get("children") or []:
+                    for child in values["children"]:
                         await _create_subtree(wf_node.id, child)
 
                 # Create missing FILE nodes and any required intermediate FOLDER nodes
                 if not dry_run:
-                    _carto_bump(phase="disk_create", force=True)
-                for key in sorted(only_on_disk_keys):
+                    await _carto_bump(phase="disk_create", force=True)
+                for file_path, dir_parts in creation["candidates"]:
+                    await folder_boundary("folder:create-file-head", restart_boundary=True)
                     # @beacon[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.disk_create_cancel_check,
                     #   role=refresh_folder_cartographer_sync cancel check inside disk-create loop,
@@ -18438,19 +18043,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     #   id=carto-cancel@refresh_folder_cartographer_sync.disk_create_cancel_check,
                     # ]
 
-                    file_path = disk_files_norm.get(key)
-                    if not file_path:
-                        continue
-                    try:
-                        rel_path = os.path.relpath(file_path, root_path)
-                    except ValueError:
-                        # On Windows, relpath may fail if drives differ; skip in that case
-                        continue
-                    parts = [p for p in rel_path.split(os.sep) if p]
-                    if not parts:
-                        continue
-                    dir_parts = parts[:-1]
-
                     parent_uuid = str(folder_node_id)
                     current_rel = ""
                     for seg in dir_parts:
@@ -18469,23 +18061,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     "BEACON",
                                 )
 
-                        next_rel = seg if not current_rel else os.path.join(current_rel, seg)
-                        folder_uuid = folder_node_by_relpath.get(next_rel)
+                        values = await run_carto_cpu("folder:segment-plan", _carto_folder_segment_values,
+                                                     current_rel, seg, root_path, folder_node_by_relpath)
+                        next_rel, folder_uuid = values["relative"], values["folder_id"]
                         if not folder_uuid:
-                            folder_path = os.path.join(root_path, next_rel)
-                            try:
-                                folder_note = cartographer.format_file_note(  # type: ignore[attr-defined]
-                                    folder_path,
-                                    line_count=None,
-                                    sha1=None,
-                                    repo_root=root_path,
-                                )
-                            except Exception:
-                                folder_note = f"Path: {folder_path}"
                             req = NodeCreateRequest(
-                                name=f"📂 {seg}",
+                                name=values["name"],
                                 parent_id=parent_uuid,
-                                note=folder_note,
+                                note=values["note"],
                                 layoutMode=None,
                                 position="bottom",
                             )
@@ -18518,29 +18101,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     #
                     # This is intentionally name/header based (not resolver based) so we can
                     # fail-closed even if path resolution has edge cases.
-                    target_seg = os.path.basename(str(file_path).rstrip("\\/"))
-                    if target_seg:
-                        existing_children = children_by_parent.get(str(parent_uuid), [])
-                        already_present = False
-                        for ch in existing_children:
-                            if _is_folder_node(ch):
-                                continue
-                            ch_name = str(ch.get("name") or "")
-                            ch_note = ch.get("note") or ch.get("no") or ""
-                            if isinstance(ch_note, str):
-                                ch_header = _extract_path_header_from_note(ch_note)
-                                if ch_header and ch_header[0] == "Path":
-                                    ch_val = _cleanse_cartographer_path_value(ch_header[1]) or ""
-                                    if ch_val == target_seg:
-                                        already_present = True
-                                        break
-                            # Fallback: name contains basename (e.g. "🟨 api_client_core.py")
-                            if target_seg in ch_name:
-                                already_present = True
-                                break
-
-                        if already_present:
-                            continue
+                    if await run_carto_cpu("folder:duplicate-child", _carto_folder_child_exists,
+                                           children_by_parent.get(str(parent_uuid), []), file_path):
+                        continue
 
                     # Now create the FILE subtree under parent_uuid using Cartographer
                     if cancel_callback is not None:
@@ -18559,10 +18122,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             )
 
                     try:
-                        file_map = cartographer.map_codebase(  # type: ignore[attr-defined]
-                            file_path,
-                            repo_root=root_path,
-                        )
+                        # H's new-file branch parsed without persistent claimed
+                        # hygiene; reuse the source phase with that same gate.
+                        parsed = await run_carto_cpu("folder:new-source", _prepare_carto_source_file,
+                                                     file_path, root_path, dry_run=False, claimed=None)
+                        file_map = parsed["file_map"]
                     except Exception as e:  # noqa: BLE001
                         log_event(
                             f"refresh_folder_cartographer_sync: map_codebase failed for {file_path}: {e}",
@@ -18572,6 +18136,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                     await _create_subtree(parent_uuid, file_map)
                     new_files_created += 1
+                    await folder_boundary("folder:create-file-complete")
 
                 # Mark nodes-export cache dirty for the folder subtree
                 try:
@@ -18579,6 +18144,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 except Exception:
                     pass
 
+        await folder_boundary("folder:complete")
+        ignore_summary = await run_carto_cpu("folder:ignore-summary", _scan_carto_folder_disk, "summary", disk_state)
         log_event(
             "refresh_folder_cartographer_sync complete for "
             f"{folder_node_id} (refreshed_files={refreshed_count}, "
@@ -18602,11 +18169,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "total_existing_files": total_existing_files,
             "ignored_existing_files": ignored_existing_files,
             "ignored_disk_files": ignored_disk_files,
-            "nexusignore_sources": list(ignore_sources),
+            "nexusignore_sources": ignore_summary["ignore_sources"],
             "refresh_errors": refresh_errors,
             "warnings": refresh_warnings,
             "warning_count": len(refresh_warnings),
-            "present_paths": sorted(present_paths_raw.values()),
+            "present_paths": plan["present_paths"],
             "missing_paths": missing_paths,
             "disk_scan_performed": disk_scan_performed,
             "disk_root": root_path if disk_scan_performed else None,

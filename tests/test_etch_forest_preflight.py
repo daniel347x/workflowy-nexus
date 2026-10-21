@@ -316,7 +316,7 @@ def _patch_edit_boundary(monkeypatch):
     monkeypatch.setattr(server, "get_client", lambda: _Client())
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -351,7 +351,7 @@ def test_note_edits_unknown_key_in_second_item_rejects_whole_batch(monkeypatch):
     assert calls == []
 
 
-def test_note_edits_legal_grammar_still_accepted_including_omitted_replace(monkeypatch):
+def test_note_edits_legal_grammar_still_accepted_including_omitted_replace(monkeypatch, tmp_path):
     """Omitted replace == deletion remains the contract; only unknown keys are new errors."""
     seen: dict = {}
 
@@ -363,17 +363,24 @@ def test_note_edits_legal_grammar_still_accepted_including_omitted_replace(monke
             seen["note"] = request.note
             return WorkFlowyNode(id=node_id, name="T", note=request.note)
 
-    monkeypatch.setattr(server, "get_client", lambda: _Client())
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import isolate_claim_scope
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "11111111-1111-4111-8111-111111111111"
+    client = make_boundary_capable(_Client(), nodes=[{"id": key, "parent_id": None}])
+    isolate_claim_scope(client, tmp_path)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=(), entries=("_node_edit_core",))
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
     monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
 
     _run(server.edit_node(
-        "uuid-1",
+        key,
         note_edits=[{"search": "alpha ", "replace": "ALPHA "}, {"search": " gamma"}],
     ))
     assert seen["note"] == "ALPHA beta"

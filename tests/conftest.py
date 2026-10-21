@@ -44,6 +44,9 @@ def pytest_configure(config):  # noqa: ARG001 - pytest hook signature
     """
 
     os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
+    # Full-server tests may run under WSL; this skips only the platform refusal,
+    # never the process-lifetime account writer guard.
+    os.environ["WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER"] = "1"
     # CF-A01 (Waypoint A Stage2-15): opt-in test-mode deep-freeze of every
     # published CacheView payload, session-wide.  The env var sets the
     # import-time default in every subprocess actor (harness launchers
@@ -98,6 +101,7 @@ def _isolate_test_runtime_dirs():
     os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
     yield
     os.environ.pop("WORKFLOWY_MCP_TEST_RUNTIME_DIR", None)
+    os.environ.pop("WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER", None)
     # S02 forward-ledger item 10c: remove the per-run isolated runtime tree at
     # session teardown (KB-scale residue otherwise accumulates per run).
     import shutil

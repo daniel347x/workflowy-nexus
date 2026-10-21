@@ -28,6 +28,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -1305,11 +1306,158 @@ def write_claim(
     validated = validate_claim(claim)
     path = claim_path_for(validated, jobs_root)
     atomic_writer(path, validated)
+    invalidate_interactive_carto_claims(jobs_root)
     return path
 
 
 def read_claim(path: str | os.PathLike[str]) -> dict[str, Any]:
     return validate_claim(_read_json(Path(path)))
+
+
+@dataclass(frozen=True)
+class _InteractiveClaimSnapshot:
+    """Complete read-only observation, never ownership or a liveness proof."""
+
+    claims: tuple[Mapping[str, Any], ...]
+    stamp: tuple[int, int, int] | None
+
+
+_INTERACTIVE_CLAIM_CACHE: dict[str, _InteractiveClaimSnapshot] = {}
+
+
+def _interactive_claim_paths(jobs_root=None) -> tuple[str, GovernancePaths]:
+    # Lexically canonical absolute paths require no filesystem probes. The
+    # actual root is the client's existing governor authority, not a guess.
+    root = Path(os.path.normcase(os.path.abspath(get_jobs_root(jobs_root))))
+    return str(root), governance_paths(root)
+
+
+def _claim_directory_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns
+
+
+def _project_interactive_claim(payload: Any, path: Path) -> Mapping[str, Any]:
+    """Narrow footprint projection, independent of job-kind/schema metadata."""
+    from .mutation_lease_governance import MutationRegionError, _validate_uuid_text
+
+    problem = None
+    if not isinstance(payload, Mapping):
+        problem = "unreadable_or_non_object"
+    else:
+        account = payload.get("account_scope_id")
+        try:
+            root = _validate_uuid_text(payload.get("root_uuid"), "claim root_uuid")
+        except MutationRegionError:
+            problem = "unusable_root"
+        if not isinstance(account, str) or not _HEX_32_RE.fullmatch(account):
+            problem = "unusable_account"
+    if problem is not None:
+        return MappingProxyType({"_path": str(path), "_problem": problem})
+    return MappingProxyType({
+        "account_scope_id": account, "root_uuid": root,
+        "claim_id": str(payload.get("claim_id") or path.stem),
+        "job_id": str(payload.get("job_id") or path.stem), "_path": str(path),
+    })
+
+
+def _warn_interactive_claim_problems(claims: tuple[Mapping[str, Any], ...]) -> None:
+    for claim in claims:
+        if "_problem" in claim:
+            LOGGER.warning(
+                "Unclassifiable Cartographer claim artifact skipped by the interactive "
+                "region test: %s; Cartographer admission still refuses it until it is "
+                "inspected or removed.", claim["_path"],
+            )
+
+
+# @beacon[
+#   id=carto-governance@read-interactive-claims,
+#   role=read_interactive_carto_claims: interim read-only overlap observation,
+#   slice_labels=mci-lease-carto,mci-lock-plane,
+#   kind=ast,
+#   comment=Retained legacy claim observer and direct-cost test surface for CUT-2B; interactive typed acquisition no longer consumes it. Original stamp memo sorted footprints warm one-stat cost and once-per-observation debris warnings remain unchanged and this memo never owns a claim.,
+# ]
+def read_interactive_carto_claims(jobs_root=None) -> tuple[Mapping[str, Any], ...]:
+    """Observe live claims without a sweep, mutex, job scan or status oracle.
+
+    A changing directory is observed once, not retried. That observation is
+    returned but not cached as stable; forked-worker read-to-send races remain
+    an explicit interim limitation until N07. This memo never owns a claim.
+    """
+    key, paths = _interactive_claim_paths(jobs_root)
+    try:
+        stamp = _claim_directory_stamp(paths.claims_dir)
+    except OSError:
+        claims = (_project_interactive_claim(None, paths.claims_dir),)
+        _warn_interactive_claim_problems(claims)
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+        return claims
+    existing = _INTERACTIVE_CLAIM_CACHE.get(key)
+    if existing is not None and existing.stamp == stamp:
+        return existing.claims
+    observed = []
+    if stamp is not None:
+        for path in sorted(paths.claims_dir.glob("*.lock.json")):
+            try:
+                payload = _read_json(path)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                payload = None
+            observed.append(_project_interactive_claim(payload, path))
+    claims = tuple(observed)
+    _warn_interactive_claim_problems(claims)
+    try:
+        unchanged = _claim_directory_stamp(paths.claims_dir) == stamp
+    except OSError:
+        unchanged = False
+    if unchanged:
+        _INTERACTIVE_CLAIM_CACHE[key] = _InteractiveClaimSnapshot(claims, stamp)
+    else:
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+    return claims
+
+
+def invalidate_interactive_carto_claims(jobs_root=None) -> None:
+    key, _paths = _interactive_claim_paths(jobs_root)
+    _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+
+
+def publish_interactive_carto_claims(sweep: SweepResult, *, jobs_root=None) -> None:
+    """Publish only the existing event-loop sweep's claim projection.
+
+    Known unclassifiable claim paths are projected too: an unknown schema or
+    job label may still carry a usable footprint. No Q3/tombstone broadening,
+    directory enumeration or additional sweep is performed here.
+    """
+    key, paths = _interactive_claim_paths(jobs_root)
+    observed = [
+        _project_interactive_claim(claim, claim_path_for(claim, paths.jobs_root))
+        for claim in sweep.live_claims
+    ]
+    for artifact in sorted(set(sweep.unclassifiable_artifacts)):
+        path = Path(os.path.normcase(os.path.abspath(artifact)))
+        if path.parent != paths.claims_dir or not path.name.endswith(".lock.json"):
+            continue
+        try:
+            payload = _read_json(path)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            payload = None
+        observed.append(_project_interactive_claim(payload, path))
+    claims = tuple(observed)
+    _warn_interactive_claim_problems(claims)
+    try:
+        stamp = _claim_directory_stamp(paths.claims_dir)
+    except OSError:
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+    else:
+        _INTERACTIVE_CLAIM_CACHE[key] = _InteractiveClaimSnapshot(claims, stamp)
 
 
 def build_tombstone_from_claim(
@@ -1597,17 +1745,6 @@ class StoredOwnerIdentity:
             boot_id=claim.get("pid_boot_id"),
         )
 
-    @classmethod
-    def from_refresh_claim(cls, claim: Any) -> StoredOwnerIdentity:
-        """Read the stored owner identity off a ``RefreshPublicationClaim``."""
-
-        return cls(
-            pid=claim.owner_pid,
-            pid_create_time=claim.owner_pid_create_time,
-            start_ticks=claim.owner_start_ticks,
-            boot_id=claim.owner_boot_id,
-        )
-
 
 # @beacon[
 #   id=carto-governance@pid-liveness,
@@ -1850,6 +1987,7 @@ def _finalize_claim_locked_outcome(
             "no claim or tombstone was changed."
         )
         report(message)
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", (), message)
     if len(matches) != 1 or unreadable:
         artifact_paths = tuple([str(path) for path, _claim in matches] + unreadable)
@@ -1870,6 +2008,7 @@ def _finalize_claim_locked_outcome(
     try:
         current = read_claim(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not re-read '{claim_path}': {exc}"
@@ -1899,6 +2038,7 @@ def _finalize_claim_locked_outcome(
         # be released on the stale snapshot's authority.
         latest = read_claim(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not re-read before delete '{claim_path}': {exc}"
@@ -1915,11 +2055,13 @@ def _finalize_claim_locked_outcome(
     try:
         remover(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not delete '{claim_path}': {exc}"
         report(message, error=True)
         return CleanupAttemptResult("blocked", artifact_paths, message)
+    invalidate_interactive_carto_claims(jobs_root)
     return CleanupAttemptResult("released", artifact_paths)
 
 
@@ -2381,9 +2523,14 @@ async def finalize_cancelled_job_claim_async(
     *,
     jobs_root: str | os.PathLike[str] | None = None,
     allow_legacy_cancelled: bool = False,
+    restart_boundary_stop: bool = False,
     diagnostic: Callable[[str], Any] | None = None,
 ) -> str:
-    """Persist cancellation, then use async bounded claim finalization."""
+    """Persist cancellation before claim release; an observed restart boundary needs no user sentinel.
+
+    The default path retains the existing sentinel/legacy/failed semantics.
+    Only the server's observed safe-group stop supplies restart_boundary_stop.
+    """
 
     path = Path(job_file)
     root = governance_paths(jobs_root or path.parent).jobs_root
@@ -2396,7 +2543,7 @@ async def finalize_cancelled_job_claim_async(
     legacy_cancelled = (
         allow_legacy_cancelled and str(job.get("status") or "").strip().lower() == "cancelled"
     )
-    if sentinel_present or legacy_cancelled:
+    if restart_boundary_stop or sentinel_present or legacy_cancelled:
         status = "cancelled"
     else:
         status = "failed"
@@ -2421,11 +2568,28 @@ def _exact_job_file_in_cmdline(cmdline: Sequence[Any], job_file: Path) -> bool:
     )
 
 
+def _write_task_cancellation_request(path, root, job, requested_by):
+    """Same sentinel/status ordering, with only immutable identity data off-loop."""
+    create_cancellation_sentinel(str(job.get("id") or Path(path).stem), requested_by, root)
+    try:
+        cancelling = _read_job_payload(path)
+    except Exception:
+        cancelling = {}
+    progress = {**(cancelling.get("progress") if isinstance(cancelling.get("progress"), Mapping) else {}),
+                **(job.get("progress") if isinstance(job.get("progress"), Mapping) else {})}
+    cancelling.update(job)
+    if progress:
+        cancelling["progress"] = progress
+    cancelling["status"] = "cancelling"
+    cancelling["updated_at"] = utc_now_iso()
+    merge_write_carto_job_status(path, cancelling)
+
+
 # @beacon[
 #   id=carto-governance@cancellation-controller,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Shared sentinel-first CARTO cancellation controller for MCP and WebSocket fronts: cancelling persistence, cooperative claim/PID poll, mandatory post-poll ownership reread, launcher kill refusal, exact detached PID argv verification, terminate-to-kill escalation, and shared-sweep forced-death reap.,
+#   comment=Sentinel-first cancellation uses actual task completion and an immutable loop identity before JSON or PID authority; joined request artifacts preserve real task progress even when JSON is missing or malformed, then deliver the cooperative loop request. The retained foreign-worker identity and process-control algorithm stays unchanged.,
 # ]
 async def cancel_carto_job(
     job_file: str | os.PathLike[str],
@@ -2433,6 +2597,8 @@ async def cancel_carto_job(
     requested_by: str,
     jobs_root: str | os.PathLike[str] | None = None,
     task_cancel: Callable[[], Any] | None = None,
+    task_done: Callable[[], bool] | None = None,
+    task_job: Mapping[str, Any] | None = None,
     cooperative_timeout_seconds: float = 5.0,
     poll_interval_seconds: float = 0.1,
     terminate_wait_seconds: float = 2.0,
@@ -2447,9 +2613,11 @@ async def cancel_carto_job(
 
     path = Path(job_file)
     root = governance_paths(jobs_root or path.parent).jobs_root
-    job = _read_job_payload(path)
+    job = dict(task_job) if task_done is not None and task_job is not None else _read_job_payload(path)
     job_id = str(job.get("id") or path.stem)
-    if is_carto_job_terminal(job.get("status")):
+    if task_done is not None and task_done():
+        return {"success": True, "job_id": job_id, "outcome": "already_terminal"}
+    if task_done is None and is_carto_job_terminal(job.get("status")):
         return {"success": True, "job_id": job_id, "outcome": "already_terminal"}
 
     paths = governance_paths(root)
@@ -2465,11 +2633,16 @@ async def cancel_carto_job(
                 diagnostic,
             )
 
-    create_cancellation_sentinel(job_id, requested_by, root)
-    cancelling = dict(job)
-    cancelling["status"] = "cancelling"
-    cancelling["updated_at"] = utc_now_iso()
-    merge_write_carto_job_status(path, cancelling)
+    if task_done is not None:
+        from .carto_job_runtime import run_carto_cpu
+        await run_carto_cpu("cancel-task-request", _write_task_cancellation_request,
+                            path, root, job, requested_by)
+    else:
+        create_cancellation_sentinel(job_id, requested_by, root)
+        cancelling = dict(job)
+        cancelling["status"] = "cancelling"
+        cancelling["updated_at"] = utc_now_iso()
+        merge_write_carto_job_status(path, cancelling)
 
     # Authority and presentation are durable before any in-process delivery.
     if task_cancel is not None:
@@ -2481,6 +2654,18 @@ async def cancel_carto_job(
             )
 
     deadline = monotonic_fn() + max(0.0, float(cooperative_timeout_seconds))
+    if task_done is not None:
+        while not task_done():
+            if monotonic_fn() >= deadline:
+                return {
+                    "success": True, "job_id": job_id, "outcome": "kill_refused_in_process_job",
+                    "status": "cancelling", "cancellation_requested": True,
+                    "message": "Cancellation requested; the daemon task will stop at its next safe point. No process was killed. Poll system.job.status.",
+                }
+            awaited = sleep_fn(float(poll_interval_seconds))
+            if inspect.isawaitable(awaited):
+                await awaited
+        return {"success": True, "job_id": job_id, "outcome": "cooperative"}
     while True:
         candidates = _claim_candidates_for_job(paths, job_id)
         if not candidates:
@@ -3488,7 +3673,9 @@ def _job_ack_from_claim(
         "success": True,
         "job_id": claim["job_id"],
         "pid": payload.get("pid", claim.get("pid")),
-        "detached": claim.get("job_type") != "CARTO_BULK_APPLY",
+        "detached": (False if payload.get("execution_model") == "daemon_task" else
+                     claim.get("execution_owner") == "detached_worker" or
+                     claim.get("job_type") != "CARTO_BULK_APPLY"),
         "deduplicated": bool(deduplicated),
         "root_uuid": claim["root_uuid"],
         "job_file": str(job_path) if job_path is not None else None,
@@ -3619,7 +3806,7 @@ def _validated_continuation_parent(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
-#   comment=Cartographer admission with one synchronous held-node-lock consult against the current view; head-currency, claim/Q3 overlap and cooldown gates remain.,
+#   comment=One synchronous typed held-region consult against the current view; selected CARTO claim conflicts read the existing tolerant long-lived advice accessor before that consult while typed conflicts retain the caller supplied advice; head-currency Q3 overlap and cooldown gates remain.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -3644,9 +3831,9 @@ def admit_carto_job_locked(
 ) -> dict[str, Any]:
     """Run the complete admission decision while admission.mutex is held.
 
-    CUT-1: one synchronous consult of the process-local held-node-lock
-    snapshot rehydrates every key against the caller's current adopted view.
-    This is admission-time protection only, with no lifetime hold. The kept
+    One synchronous typed held-region consult rehydrates every real key
+    against the holders' single publisher-current view, not an older caller
+    pin. This remains an admission decision, with no job lifetime hold. The kept
     head-currency gate refuses a footprint whose topology basis predates the
     current manifest head (the caller then adopts + re-derives + retries).
     """
@@ -3720,19 +3907,33 @@ def admit_carto_job_locked(
                 "disk-authoritative refresh may overwrite current Workflowy edits. "
                 "Verify after terminal and retry; use F12+2 Bulk Apply for several nodes."
             )
-        raise AdmissionRefusal("overlap_conflict", message, conflict=dict(active))
+        advice = None
+        if active.get("job_id"):
+            from .mutation_locks import _long_lived_retry_after_seconds
 
-    # Admission-time only; continuation co-claims do not exempt held keys.
-    from .mutation_locks import registry_held_keys
+            advice = _long_lived_retry_after_seconds()
+            message += (
+                f" Retry after about {advice:g}s; check system.job.status because the job may still be running."
+            )
+        raise AdmissionRefusal("overlap_conflict", message, retry_after=advice, conflict=dict(active))
 
-    held = registry_held_keys()
-    if held:
+    # One synchronous typed consult; continuation co-claims never exempt it.
+    from .mutation_locks import registry_held_regions
+
+    held = registry_held_regions()
+    if held.regions:
         from .mutation_lease_governance import (
             MutationRegionError,
-            build_region_exact_node,
+            ReservedMutationParent,
             mutation_regions_intersect_carto_claim,
+            rehydrate_ancestor_chain,
+            region_display_key,
         )
 
+        regions = tuple(r for r in held.regions if r.kind != "ap_core" and not isinstance(r.key, ReservedMutationParent))
+    else:
+        regions = ()
+    if regions:
         if live_mutation_lease_view is None:
             raise AdmissionRefusal(
                 "governance_state_unclassifiable",
@@ -3740,16 +3941,28 @@ def admit_carto_job_locked(
                 "for chain rehydration; refusing to admit on unproved topology. "
                 "Retry with a current admission view.",
             )
-        regions = []
-        for key in sorted(held):
+        if not held.authority_consistent or held.view is None:
+            raise AdmissionRefusal(
+                "governance_state_unclassifiable",
+                "Held mutation regions have no single current cache authority; retry with the daemon's current admission view.",
+            )
+        current_view = held.view.nodes_by_id
+        candidate_display = normalized_footprint.get("path") or normalized_footprint["root_uuid"]
+        for region in regions:
+            key, display = region.key, region_display_key(region)
             try:
-                regions.append(build_region_exact_node(key, cache_by_id=live_mutation_lease_view))
+                rehydrate_ancestor_chain(key, current_view)
             except MutationRegionError:
+                message = (
+                    f"Held mutation lock '{display}' cannot be placed in the current "
+                    f"admission view for CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                    if region.kind == "exact_node" else
+                    f"Held mutation region '{region.kind}:{display}' cannot be placed in the current admission view "
+                    f"for CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                )
                 raise AdmissionRefusal(
                     "overlap_conflict",
-                    f"Held mutation lock '{key[:8]}' cannot be placed in the current "
-                    f"admission view for CARTO candidate '{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
-                    "retry shortly (refuse, never queue).",
+                    message,
                     retry_after=float(mutation_lease_retry_after_seconds),
                     conflict={
                         "owner_kind": "mutation_lock", "node_id": key, "region": None,
@@ -3757,17 +3970,21 @@ def admit_carto_job_locked(
                     },
                 )
         region = mutation_regions_intersect_carto_claim(
-            regions, candidate, cache_by_id=live_mutation_lease_view
+            regions, candidate, cache_by_id=current_view
         )
         if region is not None:
+            display = region_display_key(region)
+            message = (
+                f"Active mutation lock '{display}' overlaps CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                if region.kind == "exact_node" else
+                f"Active mutation region '{region.kind}:{display}' overlaps CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+            )
             raise AdmissionRefusal(
                 "overlap_conflict",
-                f"Active mutation lock '{region.node_uuid[:8]}' overlaps CARTO candidate "
-                f"'{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
-                "retry shortly (refuse, never queue).",
+                message,
                 retry_after=float(mutation_lease_retry_after_seconds),
                 conflict={
-                    "owner_kind": "mutation_lock", "node_id": region.node_uuid,
+                    "owner_kind": "mutation_lock", "node_id": region.key,
                     "region": region.to_dict(),
                 },
             )
@@ -3873,7 +4090,7 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
     paths = governance_paths(kwargs.get("jobs_root"))
     mutex_wait = float(kwargs.pop("mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS))
     cancel_check = kwargs.pop("cancel_check", None)
-    # S05 (A1c): the caller-supplied adoption hook — adopts the manifest head
+    # S05 (A1c): the caller-supplied recapture hook — captures the current local view
     # and returns {"view": nodes_by_id, "basis_sequence": int,
     # "basis_epoch_id": str}.  On a head-stale refusal the wrapper ITSELF
     # re-derives the footprint from the fresh view via compute_footprint over
@@ -3900,7 +4117,7 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
                     and adopt_fn is not None
                     and attempt < max_attempts
                 ):
-                    # admission.mutex is released: adopt + re-derive + retry once.
+                    # admission.mutex is released: recapture + re-derive + retry once.
                     refreshed = adopt_fn()
                     if inspect.isawaitable(refreshed):
                         refreshed = await refreshed
@@ -4446,7 +4663,7 @@ def _isolated_task_factory(coro: Any) -> Any:
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff; the prepared task terminalizes a coherence hard-stop refusal as typed coherence_barrier_active diagnostics + exact-token finalize with zero preparation side effects and no worker spawn (S04 Remediation Chain 2).,
+#   comment=Shared refresh admission freshness and ack authority; preserves negative exact-intent PRE versus task-owned B0 and frozen preparation gates while every admitted execution uses the mandatory daemon scheduler. Legacy worker arguments are inert and no snapshot is loaded or writer process spawned here.,
 # ]
 async def launch_carto_refresh_job(
     *,
@@ -4455,8 +4672,9 @@ async def launch_carto_refresh_job(
     account_scope_id: str,
     footprint_factory: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     jobs_root: str | os.PathLike[str],
-    worker_script: str | os.PathLike[str],
-    env: Mapping[str, str],
+    schedule_job: Callable[[Any], Any],
+    worker_script: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
     launcher: str = "system",
     extra_job_fields: Mapping[str, Any] | None = None,
     parent_job_id: str | None = None,
@@ -4471,8 +4689,8 @@ async def launch_carto_refresh_job(
     inherited_snapshot_path: str | os.PathLike[str] | None = None,
     freshness_disposition: str | None = None,
     initial_footprint: Mapping[str, Any] | None = None,
-    popen_factory: Callable[..., Any] = subprocess.Popen,
-    task_factory: Callable[[Any], Any] = _isolated_task_factory,
+    popen_factory: Callable[..., Any] | None = None,
+    task_factory: Callable[[Any], Any] | None = None,
     cancel_scope_factory: Callable[[Callable[[], Any]], Any] | None = None,
     task_observer: Callable[[str, Any], Any] | None = None,
     now_epoch: float | None = None,
@@ -4480,8 +4698,14 @@ async def launch_carto_refresh_job(
     footprint_basis_epoch_id: str | None = None,
     live_mutation_lease_view: Mapping[str, Any] | None = None,
     adopt_fn: Callable[[], Any] | None = None,
+    mutation_lease_retry_after_seconds: float = 1.0,
 ) -> dict[str, Any]:
-    """Admit and launch one CARTO_REFRESH worker; prepared work returns immediately."""
+    """Admit once and delegate the complete lifetime to the required scheduler.
+
+    worker_script/env/Popen/task/cancel-scope/observer members are retained,
+    unused legacy signature only. None of them selects an execution route.
+    """
+    from .carto_job_runtime import CartoJobSpec, _freeze_job_payload, run_carto_cpu
 
     if mode not in {"file", "folder"}:
         return {"success": False, "error_kind": "invalid_mode", "error": f"Invalid mode {mode!r}."}
@@ -4509,14 +4733,6 @@ async def launch_carto_refresh_job(
     prefix = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d-%H%M%S")
     job_file = jobs / f"{prefix}_{job_id}.json"
     log_file = jobs / f"{prefix}_{job_id}.log"
-    worker_path = Path(worker_script)
-    if not worker_path.exists():
-        return {
-            "success": False,
-            "error_kind": "worker_missing",
-            "error": f"weave_worker.py not found: {worker_path}",
-        }
-
     job_payload: dict[str, Any] = {
         "id": job_id,
         "type": "CARTO_REFRESH",
@@ -4524,11 +4740,13 @@ async def launch_carto_refresh_job(
         "root_uuid": str(root_uuid),
         "created_at": utc_now_iso(now),
         "updated_at": utc_now_iso(now),
+        "execution_model": "daemon_task",
+        "execution_owner": "launcher",
+        "detached": False,
         "cache_refresh_required": True,
         "freshness_disposition": freshness_disposition,
         "snapshot_path": str(inherited_snapshot_path) if inherited_snapshot_path else None,
-        # S02 §13: the manifest lineage of the selected snapshot, recorded so
-        # the detached worker validates the exact lineage it loads.
+        # Manifest base diagnostics only; the task pins its own live view.
         "snapshot_lineage": None,
         "preparation_input_digest": str(preparation_input_digest or ""),
         "source_regime": source_regime,
@@ -4536,7 +4754,7 @@ async def launch_carto_refresh_job(
             "total_files": 1 if mode == "file" else 0,
             "completed_files": 0,
             "current_file": None,
-            "current_phase": "preparing" if prepared else "spawning",
+            "current_phase": "preparing" if prepared else "waiting",
         },
         "result_summary": {"files_refreshed": 0, "files_deleted": 0, "errors": []},
         "error": None,
@@ -4547,9 +4765,6 @@ async def launch_carto_refresh_job(
             job_payload[key] = value
 
     async def obtain_freshness() -> Mapping[str, Any]:
-        if inherited_snapshot_path is not None:
-            usable = load_usable_nodes_export_snapshot(inherited_snapshot_path)
-            return {**usable, "freshness_disposition": "inherited_parent"}
         if freshness_callback is None:
             raise RuntimeError("No freshness authority was supplied for this launch.")
         selected = freshness_callback()
@@ -4557,18 +4772,17 @@ async def launch_carto_refresh_job(
             selected = await selected
         if not isinstance(selected, Mapping) or not selected.get("snapshot_path"):
             raise RuntimeError("Freshness authority did not select a usable snapshot.")
-        usable = load_usable_nodes_export_snapshot(str(selected["snapshot_path"]))
         return {
-            **usable,
             **dict(selected),
             "freshness_disposition": str(
                 selected.get("freshness_disposition")
-                or ("performed" if not prepared else "performed")
+                or ("inherited_parent" if inherited_snapshot_path else "performed")
             ),
         }
 
-    if not prepared:
-        try:
+    selection: Mapping[str, Any] = {}
+    try:
+        if not prepared:
             early = await negative_exact_intent_gate(
                 dedupe_key=dedupe_key,
                 jobs_root=jobs,
@@ -4580,78 +4794,30 @@ async def launch_carto_refresh_job(
             job_payload["freshness_disposition"] = selection["freshness_disposition"]
             job_payload["snapshot_path"] = selection["snapshot_path"]
             job_payload["snapshot_lineage"] = selection.get("snapshot_lineage")
-            admission = await admit_carto_job(
-                job_file=job_file,
-                job_payload=job_payload,
-                job_type="CARTO_REFRESH",
-                dedupe_key=dedupe_key,
-                account_scope_id=account_scope_id,
-                footprint=footprint,
-                launcher=launcher,
-                parent_job_id=parent_job_id,
-                prepared=False,
-                jobs_root=jobs,
-                footprint_basis_sequence=footprint_basis_sequence,
-                footprint_basis_epoch_id=footprint_basis_epoch_id,
-                live_mutation_lease_view=live_mutation_lease_view,
-                adopt_fn=adopt_fn,
-            )
-        except AdmissionRefusal as exc:
-            return exc.to_result()
-        except GovernanceCleanupError as exc:
-            return _governance_cleanup_launch_result(
-                exc,
-                root_uuid=root_uuid,
-                mode=mode,
-            )
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                raise
-            return {"success": False, "error_kind": "launch_preflight_failed", "error": str(exc)}
-        if admission.get("deduplicated"):
-            return admission
-        claim = admission["claim"]
-        spawned = await _spawn_governed_worker(
-            claim=claim,
-            job_file=job_file,
-            log_file=log_file,
-            jobs_root=jobs,
-            worker_script=worker_path,
-            worker_mode="carto_refresh",
-            env=env,
-            popen_factory=popen_factory,
-        )
-        if not spawned.get("success"):
-            return spawned
-        return {
-            **_job_ack_from_claim(claim, governance_paths(jobs), deduplicated=False),
-            "pid": spawned["pid"],
-            "mode": "carto_refresh",
-            "freshness_disposition": selection["freshness_disposition"],
-        }
-
-    if initial_footprint is None:
-        return {
-            "success": False,
-            "error_kind": "footprint_unresolvable",
-            "error": "Prepared launch requires a pre-B0 footprint.",
-        }
-    try:
+            job_payload["live_basis_lineage"] = selection.get("live_basis_lineage")
+        elif initial_footprint is None:
+            return {"success": False, "error_kind": "footprint_unresolvable",
+                    "error": "Prepared launch requires a pre-B0 footprint."}
+        else:
+            footprint = initial_footprint
         admission = await admit_carto_job(
             job_file=job_file,
             job_payload=job_payload,
             job_type="CARTO_REFRESH",
             dedupe_key=dedupe_key,
             account_scope_id=account_scope_id,
-            footprint=initial_footprint,
+            footprint=footprint,
             launcher=launcher,
             parent_job_id=parent_job_id,
+            # All daemon tasks start at preparing, never the worker spawning
+            # vocabulary. The common scheduler owns the running transition.
             prepared=True,
             jobs_root=jobs,
             footprint_basis_sequence=footprint_basis_sequence,
             footprint_basis_epoch_id=footprint_basis_epoch_id,
             live_mutation_lease_view=live_mutation_lease_view,
             adopt_fn=adopt_fn,
+            mutation_lease_retry_after_seconds=mutation_lease_retry_after_seconds,
         )
     except AdmissionRefusal as exc:
         return exc.to_result()
@@ -4664,149 +4830,37 @@ async def launch_carto_refresh_job(
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
-        return {"success": False, "error_kind": "admission_failed", "error": str(exc)}
+        return {"success": False,
+                "error_kind": "admission_failed" if prepared else "launch_preflight_failed",
+                "error": str(exc)}
     if admission.get("deduplicated"):
         return admission
     claim = admission["claim"]
 
-    async def prepared_runner() -> None:
-        def cancel_check() -> bool:
-            return carto_cancel_requested(job_file)
-
-        scope = cancel_scope_factory(cancel_check) if cancel_scope_factory else nullcontext()
-        try:
-            with scope:
-                if cancel_check():
-                    raise asyncio.CancelledError("Prepared CARTO cancellation requested before B0")
-                selection = await obtain_freshness()
-                if cancel_check():
-                    raise asyncio.CancelledError("Prepared CARTO cancellation requested after B0")
-                _merge_job_identity(
-                    job_file,
-                    {
-                        "freshness_disposition": selection["freshness_disposition"],
-                        "snapshot_path": selection["snapshot_path"],
-                        "snapshot_lineage": selection.get("snapshot_lineage"),
-                    },
-                )
-                prepared_payload = dict(frozen_payload or {})
-                prepared_payload["_job_file"] = str(job_file)
-                prepared_payload["_claim_id"] = str(claim["claim_id"])
-                value = preparation(prepared_payload, selection)
-                if inspect.isawaitable(value):
-                    value = await value
-                gate = dict(preparation_gate(value) if preparation_gate else {"proceed": True})
-                if not gate.get("proceed"):
-                    status = str(gate.get("status") or "failed")
-                    _persist_terminal_job(
-                        job_file,
-                        status,
-                        gate.get("error"),
-                        result_summary=gate.get("result_summary") or {"preparation": value},
-                    )
-                    try:
-                        await finalize_claim_async(str(claim["claim_id"]), jobs)
-                    except GovernanceCleanupError as cleanup_error:
-                        _persist_governance_cleanup_failure(job_file, cleanup_error)
-                    return
-                spawned = await _spawn_governed_worker(
-                    claim=claim,
-                    job_file=job_file,
-                    log_file=log_file,
-                    jobs_root=jobs,
-                    worker_script=worker_path,
-                    worker_mode="carto_refresh",
-                    env=env,
-                    popen_factory=popen_factory,
-                )
-                if not spawned.get("success"):
-                    return
-        except BaseException as exc:
-            if isinstance(exc, asyncio.CancelledError) or cancel_check():
-                try:
-                    await finalize_cancelled_job_claim_async(
-                        job_file,
-                        str(claim["claim_id"]),
-                        jobs_root=jobs,
-                        diagnostic=lambda message: LOGGER.warning(message),
-                    )
-                except GovernanceCleanupError as cleanup_error:
-                    _persist_governance_cleanup_failure(
-                        job_file,
-                        cleanup_error,
-                        primary_error=exc,
-                    )
-            else:
-                # S04 Remediation Chain 2 (work-order item 2): a coherence
-                # hard-stop refusal from the prepared task's execution-side
-                # recheck persists TYPED coherence_barrier_active job
-                # diagnostics (mirroring the detached worker's recheck
-                # shape); zero preparation disk/API/cache mutation occurred
-                # and the worker is never spawned.  Lazy import: this module
-                # must stay import-clean of the coherence package (circular
-                # via coherence.durable_io -> this module).
-                from .coherence.errors import CoherenceBarrierActiveError
-
-                if isinstance(exc, CoherenceBarrierActiveError):
-                    # S04 Remediation Chain 5 (work-order item 1): persist
-                    # the standard refusal_extra() payload alongside the
-                    # typed code so system.job.status exposes the recovery
-                    # contract for this execution-side refusal too.
-                    _persist_terminal_job(
-                        job_file,
-                        "failed",
-                        f"coherence_barrier_active: {exc}",
-                        error_kind="coherence_barrier_active",
-                        error_extra=exc.refusal_extra(),
-                    )
-                else:
-                    _persist_terminal_job(job_file, "failed", str(exc))
-                try:
-                    await finalize_claim_async(str(claim["claim_id"]), jobs)
-                except GovernanceCleanupError as cleanup_error:
-                    _persist_governance_cleanup_failure(
-                        job_file,
-                        cleanup_error,
-                        primary_error=exc,
-                    )
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-
-    try:
-        task = task_factory(prepared_runner())
-        if task_observer is not None:
-            task_observer(job_id, task)
-    except BaseException as exc:
-        scheduling_error = f"Prepared task scheduling failed: {exc}"
-        _persist_terminal_job(job_file, "failed", scheduling_error)
-        try:
-            await finalize_claim_async(str(claim["claim_id"]), jobs)
-        except GovernanceCleanupError as cleanup_error:
-            combined = _persist_governance_cleanup_failure(
-                job_file,
-                cleanup_error,
-                primary_error=scheduling_error,
-            )
-            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                raise
-            return {
-                "success": False,
-                "error_kind": "governance_cleanup_required",
-                "error": combined,
-                "blocking_artifacts": list(cleanup_error.artifact_paths),
-            }
-        if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-            raise
-        return {"success": False, "error_kind": "scheduling_failed", "error": str(exc)}
-
-    ack = _job_ack_from_claim(claim, governance_paths(jobs), deduplicated=False)
-    ack.update(
-        {
-            "mode": "carto_refresh",
-            "preparing": True,
-            "note": "Prepared CARTO_REFRESH admitted; background freshness and preparation scheduled.",
-        }
+    # Payload freezing can scale with a GUI preparation; keep it off the loop.
+    intent = await run_carto_cpu("refresh-intent", _freeze_job_payload, frozen_payload or {})
+    spec = CartoJobSpec(
+        job_id=job_id, job_file=job_file, log_file=log_file,
+        job_type="CARTO_REFRESH", mode=mode, root_uuid=str(root_uuid),
+        claim_id=str(claim["claim_id"]), claim_path=admission["claim_path"],
+        account_scope_id=account_scope_id, source_regime=source_regime,
+        source_path_override=str(override) if override is not None else None,
+        delete_temp_file_after=delete_after, force=bool((extra_job_fields or {}).get("force")),
+        selection_metadata={key: value for key, value in selection.items() if key not in {"cache_by_id", "nodes"}},
+        selection_nodes_by_id=selection.get("cache_by_id"),
+        preparation_payload=intent, preparation=preparation,
+        preparation_gate=preparation_gate, freshness_callback=obtain_freshness if prepared else None,
     )
+    scheduled = await schedule_job(spec)
+    if not scheduled.get("success"):
+        return scheduled
+    ack = _job_ack_from_claim(claim, governance_paths(jobs), deduplicated=False)
+    ack.update(pid=scheduled["pid"], detached=False, mode="carto_refresh",
+               freshness_disposition=selection.get("freshness_disposition"),
+               note=("Prepared CARTO_REFRESH admitted; background freshness and preparation scheduled."
+                     if prepared else "Governed CARTO_REFRESH daemon task queued."))
+    if prepared:
+        ack["preparing"] = True
     return ack
 
 

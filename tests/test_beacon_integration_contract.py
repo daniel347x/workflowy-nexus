@@ -378,6 +378,8 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
     assert {r["file"] for r in manifest["u09_symbols"]} == {
         "nexus_map_codebase.py", "src/workflowy_mcp/beacon_refresh_support.py", "src/workflowy_mcp/server.py"}
     integration = (root / "docs/BEACON-ROBUSTNESS-INTEGRATION.md").read_text()
+    # "worktree" is the certified branch record; "merged" is this tree after
+    # main merged in. Until J joins R1-R7, every protected body is main's.
     for row in manifest["protected"]:
         versions = row["versions"]
         assert versions["a345dc7"].get("body_sha256") == versions["worktree"].get("body_sha256")
@@ -385,8 +387,10 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
         for version in ("worktree", "main"):
             if versions[version]["present"]:
                 assert versions[version]["body_sha256"] in integration
-        current = versions["worktree"]
+        current = versions["merged"]
+        assert current["present"] == versions["main"]["present"], row["key"]
         if current["present"]:
+            assert current["body_sha256"] == versions["main"]["body_sha256"], row["key"]
             lines = (root / row["file"]).read_text(encoding="utf-8").splitlines(keepends=True)
             a, b = current["range"]
             assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == current["sha256"]

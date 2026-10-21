@@ -73,6 +73,55 @@ per-node live GET, source-node mutation, cache publication, persistent metrics
 cache, governor/claim change, or browser transport change. Headings-only and
 Dock rendering are intentionally untouched.
 
+## One full server per account
+
+Every full HTTP or stdio server takes one nonblocking OS writer lock before
+client, recovery, broker connection or service work and keeps it until process
+death. Its sole path is `<jobs_root>/.coherence/<32-hex account>/writer.lock`;
+the scope uses the existing normalized API URL/key hash, never the HTTP port.
+Use the same configured jobs root for all full entries of an account. Moving
+that root is an offline relocation of the whole artifact set. A regenerated
+API key produces a different scope; there is no cross-key account discovery.
+The file may remain after exit: ownership is the OS lock, not file existence.
+Do not delete it or run a second full server on another port.
+
+```text
+FATAL: another Workflowy full server already holds '{lock_path}'. This process will not serve. Use workflowy-mcp-shim or connect to the existing daemon.
+FATAL: cannot acquire the Workflowy writer guard at '{lock_path}' ({exception_type}). This process will not serve. Check access to this configured jobs directory; do not delete writer.lock.
+```
+
+Those entry failures exit 75 (busy) and 74 (unavailable), respectively.
+Full servers and the GLIMPSE broker refuse WSL with exit 2: run them on
+Windows and use `workflowy-mcp-shim` or an HTTP client from WSL. Native Linux,
+macOS and Windows remain supported, including Windows executables launched
+from a WSL shell. The test-only override is not a deployment flag and never
+skips the writer guard. `workflowy-mcp` with no transport selector runs the stdio shim by default. Existing host command and env blocks need no change. `python -m workflowy_mcp` has the same behavior; `workflowy-mcp-shim` remains an explicit shim entry. Use `--transport stdio` (or `WORKFLOWY_MCP_TRANSPORT=stdio`) for the maintained guarded full stdio server, or `--transport http` (or env `http`) for the daemon. `--transport shim` explicitly selects the default; unknown selector values warn and use the shim.
+
+A newly installed, replacement-capable native shim compares installed identity
+in the existing attach negotiation and automatically drains/replaces an older
+daemon from that shim's own installation. Admitted work finishes; long bulk
+jobs stop only at a safe file-group boundary. The drain bound is at least an
+hour and can only be lengthened: expiry cancels the restart attempt, not work,
+and the old daemon resumes serving. Older or unorderable shims warn and attach.
+An editable/dirty source identity cannot order same-version source releases.
+A Linux-process WSL shim, or a shim with different/missing host/OS affinity,
+warns and keeps forwarding; it never stops or locally spawns that peer. Use the
+Windows-side shim to upgrade a Windows daemon. A running old shim never fetches
+latest. There is no in-process full-server fallback and no forwarded-call replay.
+
+During a pause, new calls get typed `restarting`, `outcome:not_sent`, and
+`retry_after` (30 seconds while draining, 1 while exiting), with zero handler
+effects. An unsuccessful automatic upgrade is a typed `restart_failed` for that
+attach/call: after `drain_timeout`, retry the same upgraded shim once active work
+finishes; after `control_failed`, retry that attach (the old daemon still serves).
+After `exit_timeout` or `spawn_failed`, start the same upgraded installation on
+the daemon's native host with `workflowy-mcp --transport http` and check its log;
+never delete writer.lock or clear the uv cache as a restart remedy. With no reachable daemon, a native shim dialing loopback keeps its existing cold-start recovery regardless of any previously observed peer. A Linux-process WSL shim or a shim dialing a non-loopback destination returns `daemon_unavailable` and never launches a local full server for that destination. Start the native-host shim there, or use the local loopback destination for a local daemon. Reachable destinations still forward; no DNS or interface discovery is performed.
+If a connection ends after forwarding, `upstream_outcome_unknown` is not retryable:
+"The connection ended after this call was forwarded; its outcome is unknown and
+the shim did not resend it. Read back the affected state before deciding whether
+to issue a new call."
+
 ## Claude Code large tool results
 
 Every published tool in both registration profiles declares
@@ -84,8 +133,11 @@ execution, results, or the server's existing read guards. Claude Code's native
 larger reads need explicit windows or artifacts.
 
 Deployment requires the pushed daemon code and a fresh client tool catalog.
-At an idle boundary, stop the connector/shim before the daemon and broker,
-clear the Windows uv cache, and restart the connector. Because `tools/list`
+Install/start the new native shim; N06 drains and replaces an older daemon
+automatically. The first pre-handshake activation is coordinated on Windows with
+Dan, upgrading shim and daemon together without a cache clear. Cache clearing is
+separate maintenance and still requires all users of that archive to have exited.
+Because `tools/list`
 changes, refresh/restart catalog-caching clients (including OpenCode when idle)
 and use a new Claude process. Verify every listed tool's serialized `_meta`,
 then test a real 200–350 KB `node.read` with `max_lines: 0`: inspect the actual
@@ -180,11 +232,11 @@ when the replacement contains the search string. Later entries still see the
 results of earlier entries. Empty searches remain errors; omitted/null
 replacement still means deletion.
 
-The ordinary JSON-metadata-plus-diff report is retained. Entries using
+The JSON-metadata-plus-selected-diff report is retained. Entries using
 replace-all add `replace_all: true` and `replacement_count` (zero on a miss).
 `index` remains the first match's index in that entry's input text;
 `edits_applied` and `edits_noop` still count entries, not occurrences. Default
-first-match reports are unchanged. A miss remains a note no-op, and an
+first-match ledgers are unchanged. A miss remains a note no-op, and an
 explicit accompanying name/layout change still behaves as before.
 
 This remains **one live read and at most one update through the existing
@@ -215,9 +267,9 @@ is no replacement-character fallback or partial file import.
 
 A non-null `note_file` cannot combine with non-null `note`, `note_search`,
 `note_replace` or `note_edits`, or enabled `replace_all`. Omitted/null
-`note_file` leaves the existing inline edit behavior unchanged. By default,
-the ordinary metadata-only acknowledgement is returned, without echoing the
-imported document; opt into a diff with `return_diff: true` (below).
+`note_file` leaves the existing inline edit behavior unchanged. The same
+four diff modes below apply to inline and file input; the default shows only
+the seams, not the imported document's bulk.
 
 Read the existing note before replacing it. This has exactly the same
 whole-note overwrite semantics as `note=`: it does not merge concurrent edits
@@ -228,30 +280,68 @@ The file is loaded at the family edge after normal admission, then the
 existing `_node_edit_impl` / `_node_edit_core` path owns the update. No new
 mutation transport, claim path, cache write, AP-ID allocation or UI change.
 
-## Optional diff for whole-note replacement
+## Append or prepend note text from a file
 
-Add top-level **`return_diff: true`** to `node.edit` with either `note` or
-`note_file`. This **applies the replacement**, then reports it; it is not a dry run.
+`node.append_note` and `node.prepend_note` accept the same file source as
+`node.edit(note_file=...)`, under the parameter name **`text_file`**:
 
 ```json
-{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note":"# Updated\n\nNew body.","return_diff":true}}
-{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_file":"C:/notes/replacement.md","return_diff":true}}
+{"verb":"append_note","params":{"node_handle":"[ap:K7M2QF]","text_file":"C:/notes/part4.md"}}
 ```
 
-The existing raw report format is reused: a pretty-printed JSON metadata
-object (`success`, `no_op`, `note_changed`, `node_id`), followed by a blank
-line and the literal unified diff (`note (before)` / `note (after)`). The diff
-is not JSON-escaped or placed in a `diff` field; whole-note replacements do
-not fabricate search/replace ledger entries. An unchanged note returns just
-the report metadata. **Identical replacements still invoke the update**:
-`no_op: false`, `note_changed: false`. Empty diff does not mean zero writes.
-Both `note: ""` and an empty file remain valid note-clearing operations.
+Pass **exactly one** of inline `text` / non-null `text_file`: combining them,
+or passing neither, is refused before any file is opened and before the note
+is read. `text_file` is a non-blank **absolute path on the MCP server host**,
+read with the same strict UTF-8 / CRLF-to-LF reader as `note_file`; missing,
+relative, directory and invalid-UTF-8 inputs fail with no note read or write,
+and an empty file is the same loud empty-text error as empty inline text.
+The acknowledgement carries the top-level `path_record`
+(requested/resolved/translated/host); concatenation, separator and returned
+sizes behave exactly as with inline text.
 
-Omitted or false preserves the existing whole-note acknowledgement and read
-behavior. The flag must be Boolean (null, numbers and strings are rejected).
-True is inapplicable to name/layout-only requests. Existing search/replace
-modes always return their original diff reports, regardless of either flag
-value; `replace_all` and per-entry overrides are unchanged.
+## Four diff modes for every note edit
+
+`node.edit` uses the same top-level **`diff`** mode for single search/replace,
+`note_edits`, whole-note `note`, and `note_file`. This **applies the edit**,
+then reports it; it is not a dry run.
+
+```json
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_search":"old","note_replace":"new"}}
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_file":"C:/notes/replacement.md","diff":"seams_full"}}
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note":"# Updated\n\nNew body.","diff":"none"}}
+```
+
+- **`seams` (default):** for each changed old/new block, show the line before,
+  its first two and last two lines, and the line after. Elide the middle with
+  a line count. Long seam lines collapse to roughly 128 characters around
+  each change, with ellipses at cuts; distant changes retain separate windows.
+  Context faces the changed block: the preceding line's end and following
+  line's start. Hunk headers carry full `+added / -removed` counts.
+- **`seams_full`:** the same seams and counted middle elisions, but seam
+  lines are shown whole.
+- **`full`:** the historical unified diff, including the one-line
+  `note was empty; N lines written` summary for an empty old note.
+- **`none`:** only the JSON metadata header, for every note-write kind.
+
+`return_diff: true` / `false` remains an alias for `full` / `none`, including
+search/replace. Omit both parameters for `seams`; matching enum/alias pairs
+are accepted, conflicting pairs fail. `diff` is a string enum, not the old
+tolerated Boolean spelling of `return_diff`. A nonempty diff mode requires
+a note operation; name/layout-only edits retain their small acknowledgement.
+
+Every note edit returns one raw text report: pretty-printed JSON metadata
+(`success`, `no_op`, `note_changed`, `node_id`, `note_chars`), followed by a
+blank line and the selected diff when present. The diff is not JSON-escaped
+or placed in a `diff` field. Search/replace keeps `edits_applied`,
+`edits_noop`, and compact `edit_results` (`ordinal`, `matched`, `index`, plus
+existing matching diagnostics); whole-note writes fabricate no search ledger.
+File-backed reports also keep `path_record` in that header. `none` still
+uses the one live snapshot for truthful `note_changed`; it skips diff rendering.
+
+An unchanged note returns just metadata. **Identical matched/replacement
+edits still invoke the update**: `no_op: false`, `note_changed: false`.
+Empty diff does not mean zero writes. Both `note: ""` and an empty file remain
+valid note-clearing operations; a search miss alone remains a zero-write no-op.
 
 The before text comes from the edit core's **one memoized live-node snapshot**,
 not the cache, decoded through the canonical note decoder. A combined name
@@ -263,10 +353,11 @@ downstream verification, coherence admission, cache publication, identity and
 failure/recovery paths remain unchanged. This is not a concurrent-edit merge
 or CAS: read live and avoid simultaneous edits to the same note.
 
-**Existing size-limit gap:** raw note-edit diff reports have no output-size
-cap, handshake or file-output fallback in this path. A wholesale rewrite can
-return much of both documents. Nothing is silently truncated; leave the flag
-false for very large replacements when a diff is not needed.
+**Size guard:** all nonempty diff modes retain the shared 400-line head/tail
+guard. One additional elision row names the omitted diff-line region, hidden
+hunks, and true whole-diff addition/removal totals (including lines already
+hidden by seam projection). `seams_full` and `full` intentionally retain
+whole lines; use `seams` for bounded paragraph windows or `none` for no diff.
 
 ## Node-as-a-file: line windows and note grep
 
@@ -330,7 +421,7 @@ Repeat the same search with the returned `next_offset` to continue past 200:
 continuation. One extra matching line determines `has_more`; there is no full
 scan merely to count a total. Deep offsets rescan the preceding matches.
 Paging is **stateless**, not a frozen multi-call snapshot: each call performs
-the ordinary live read or operation-cache adoption. Changes to note text,
+the ordinary live read or operation-cache capture. Changes to note text,
 titles or tree order between pages can cause repeats or omissions. Keep the
 scope/query/filter stable and restart from offset 0 if the source changes;
 no cursor, snapshot lease or cross-request cache alias is retained.
@@ -346,7 +437,7 @@ are display-only: do not paste them into `node.edit` replacement text.
 - Single-node windowing/grep uses the existing live read and canonical decoder
   exactly once; it does **not** take note contents from the cache.
 - Subtree grep uses `current_operation_cache().view`, after the standard
-  `cache_operation_boundary` adoption. Canonical cache notes are already
+  `cache_operation_boundary` capture. Canonical cache notes are already
   semantic and are **not decoded again**. There is no per-descendant API read,
   implicit refresh, cache mutation, journal publication, or new claim path.
   Existing ingestion-profile differences (including the documented nested-
@@ -601,5 +692,6 @@ may be removed by F12+1. Keep durable commentary/captures outside mapped
 source regions (or in supported disk-backed workflows). The developer vault
 was verified to contain no salvageable subtrees, so no migration was
 required. The detached WEAVE `enchanted`/`direct` worker modes and the JEWEL
-UUID write-back machinery were removed in the same pass; the governed CARTO
-worker supports exactly `carto_refresh` and `markdown_generate`.
+UUID write-back machinery were removed in that earlier pass. Cartographer
+refresh, Markdown generation (with inline phase 8), and bulk apply now run as
+daemon tasks; the unused `weave_worker` process entry remains only until CUT-2B.

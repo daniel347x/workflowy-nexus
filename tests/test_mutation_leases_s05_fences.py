@@ -28,7 +28,8 @@ _HOLD_MODES _RELEASE_DISPOSITIONS _HEX_32_RE _REFERENCE_COLLECTION_MUTEX_TIMEOUT
 LEASE_OWNER_DIED_AFTER_SEND MUTATION_LEASE_SCHEMA_VERSION MUTATION_LEASE_PHASES
 _apply_barrier_required_equivalence _refresh_claim_lease_token_coverage
 """.split())
-KEEP = set("""LOGGER _REGION_KINDS _REGION_KIND_ORDER _PERSISTED_CORE_RE MutationRegionError
+KEEP = set("""LOGGER _REGION_KINDS _REGION_KIND_ORDER _PERSISTED_CORE_RE _UUID_TEXT_RE MutationRegionError
+ReservedMutationParent _lookup_region_node _RegionLookupView mutation_parent_identity region_display_key
 _validate_uuid_text normalize_ap_core rehydrate_ancestor_chain MutationRegion build_region_exact_node
 build_region_child_set build_region_subtree build_region_ap_core normalize_mutation_regions _chain_for
 regions_intersect regions_conflict_details mutation_regions_intersect_carto_claim _COVERAGE_WARNED_KEYS
@@ -157,15 +158,20 @@ def _retired_offenders_in(pairs, *, tests=False):
 
 
 def _offenders_in(pairs, names=SEAMS):
-    """Absolute zero-call fence, including aliases and calls in operation_cache."""
+    """Only N05's named orchestrator may call W4, including import aliases."""
     offenders = []
     for rel, text in pairs:
         tree = ast.parse(text)
         aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                    for a in n.names if a.name in names}
+        allowed = set()
+        if rel == "workflowy_mcp/mutation_locks.py" and names == SEAMS:
+            for definition in tree.body:
+                if isinstance(definition, ast.AsyncFunctionDef) and definition.name == "mutation_region_locks":
+                    allowed.update(ast.walk(definition))
         for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
             name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
-            if name in names | aliases:
+            if name in names | aliases and call not in allowed:
                 offenders.append(f"{rel}:{call.lineno} ({name})")
     return offenders
 
@@ -175,21 +181,88 @@ def _offenders_for(names=SEAMS):
 
 
 def _held_consult_offenders(pairs):
+    """One admission consult plus N06's exact read-only typed-region observer.
+
+    Bounded static closure: imports, simple callable aliases, module attributes
+    and constant getattr are followed. A reference escaping direct invocation
+    (or the observer's one registration) is not quietly assumed harmless.
+    Admission-only two-file fixtures retain their original meaning; whenever
+    server.py is in the scope its one observer and registration are required.
+    """
+    pairs = list(pairs)
     definitions, calls, escapes = [], [], []
+    readers = {"registry_held_keys", "registry_held_regions"}
+    observer_name = "_node_locks_drain_busy"
+    observer_definitions, registrations = [], []
+    admission = ("workflowy_mcp/carto_job_governance.py", "admit_carto_job_locked")
+    observer = ("workflowy_mcp/server.py", observer_name)
+    has_server = any(rel == observer[0] for rel, _ in pairs)
     for rel, text in pairs:
         tree = ast.parse(text)
-        aliases = {"registry_held_keys"} | {
-            a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
-            for a in n.names if a.name == "registry_held_keys"
-        }
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        module = rel.removesuffix(".py").replace("/", ".")
+        aliases = {name: name for name in readers | {observer_name}}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for item in node.names:
+                    aliases[item.asname or item.name.split(".")[0]] = item.name if item.asname else item.name.split(".")[0]
+            elif isinstance(node, ast.ImportFrom):
+                prefix = node.module or ""
+                if node.level:
+                    package = module.split(".")[:-node.level]
+                    prefix = ".".join([*package, *([prefix] if prefix else [])])
+                for item in node.names:
+                    aliases[item.asname or item.name] = (prefix + "." + item.name).strip(".")
+
+        def target(node):
+            if isinstance(node, ast.Name):
+                return aliases.get(node.id, node.id)
+            if isinstance(node, ast.Attribute):
+                return target(node.value) + "." + node.attr
+            if isinstance(node, ast.Call):
+                callee = target(node.func)
+                if callee == "getattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    return target(node.args[0]) + "." + node.args[1].value
+                if callee in {"__import__", "importlib.import_module"} and node.args and isinstance(node.args[0], ast.Constant):
+                    return str(node.args[0].value)
+            return "<dynamic>"
+
+        def terminal(node):
+            return target(node).rsplit(".", 1)[-1]
+
+        # Resolve alias assignments without mistaking the RESULT of a reader
+        # call for another callable. Only actual callable references propagate.
+        for _ in range(len(list(ast.walk(tree))) + 1):
+            changed = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and (
+                    terminal(node.value) in readers | {observer_name}
+                    or target(node.value) in {"getattr", "__import__", "importlib.import_module", "workflowy_mcp.mutation_locks", "workflowy_mcp.server"}
+                ):
+                    for lhs in node.targets:
+                        if isinstance(lhs, ast.Name) and lhs.id not in aliases:
+                            aliases[lhs.id] = target(node.value)
+                            changed = True
+            if not changed:
+                break
+
+        allowed_observer_refs = set()
 
         class Visitor(ast.NodeVisitor):
             def __init__(self):
                 self.stack = []
 
             def visit_FunctionDef(self, n):
-                if n.name == "registry_held_keys":
-                    definitions.append((rel, n.name))
+                if n.name in readers:
+                    definitions.append((rel, ".".join([*self.stack, n.name])))
+                if n.name == observer_name:
+                    origin = (rel, ".".join([*self.stack, n.name]))
+                    observer_definitions.append(origin)
+                    expected = ast.parse("def probe():\n    return bool(registry_held_regions().regions)\n").body[0]
+                    if (origin != observer or isinstance(n, ast.AsyncFunctionDef) or n.decorator_list
+                            or n.args.args or n.args.posonlyargs or n.args.kwonlyargs or n.args.vararg or n.args.kwarg
+                            or [ast.dump(v) for v in n.body] != [ast.dump(v) for v in expected.body]):
+                        escapes.append("observer is not the single read-only bool reader")
                 if n.name == "admit_carto_job_locked" and (
                     isinstance(n, ast.AsyncFunctionDef) or any(isinstance(x, (ast.Await, ast.Yield, ast.YieldFrom)) for x in ast.walk(n))
                 ):
@@ -200,26 +273,71 @@ def _held_consult_offenders(pairs):
 
             visit_AsyncFunctionDef = visit_FunctionDef
 
+            def visit_ClassDef(self, n):
+                self.stack.append(n.name)
+                self.generic_visit(n)
+                self.stack.pop()
+
             def visit_Lambda(self, n):
                 self.stack.append("<lambda>")
                 self.generic_visit(n)
                 self.stack.pop()
 
             def visit_Call(self, n):
-                name = n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", "")
-                if name in aliases:
-                    calls.append((rel, self.stack[-1] if self.stack else "<module>"))
+                name = terminal(n.func)
+                origin = (rel, ".".join(self.stack) if self.stack else "<module>")
+                if (target(n.func) == "getattr" and n.args and target(n.args[0]) == "workflowy_mcp.mutation_locks"
+                        and (len(n.args) < 2 or not isinstance(n.args[1], ast.Constant) or not isinstance(n.args[1].value, str))):
+                    escapes.append("unresolved held-state lookup")
+                if name in readers:
+                    calls.append((name, origin))
+                    if target(n.func) != "workflowy_mcp.mutation_locks." + name:
+                        escapes.append("foreign or unresolved held-state reader")
                 if name in {"to_thread", "run_in_executor"} and any(
-                    _symbol_names(x) & aliases for arg in n.args for x in ast.walk(arg)
+                    terminal(x) in readers | {observer_name} for arg in n.args for x in ast.walk(arg)
                 ):
                     escapes.append("off-thread consult")
+                if name == "register_drain_probe" and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "node_locks":
+                    registrations.append(origin)
+                    if (origin != (observer[0], "lifespan") or len(n.args) != 2 or n.keywords
+                            or not isinstance(n.args[1], ast.Name) or n.args[1].id != observer_name
+                            or not isinstance(n.func, ast.Attribute) or not isinstance(n.func.value, ast.Name) or n.func.value.id != "controller"):
+                        escapes.append("observer registration is not the named lifespan drain probe")
+                    else:
+                        allowed_observer_refs.add(n.args[1])
                 self.generic_visit(n)
 
         Visitor().visit(tree)
-    if definitions != [("workflowy_mcp/mutation_locks.py", "registry_held_keys")]:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Name, ast.Attribute, ast.Call)):
+                continue
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                continue
+            name = terminal(node)
+            if name not in readers | {observer_name}:
+                continue
+            parent = parents.get(node)
+            if name == observer_name:
+                if node not in allowed_observer_refs:
+                    escapes.append("observer escapes its one registered read-only use")
+            elif isinstance(parent, ast.Call) and parent.func is node:
+                # A direct call is counted above; it must not be awaited.
+                ancestor = parent
+                while ancestor in parents and not isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    if isinstance(ancestor, ast.Await):
+                        escapes.append("awaited consult")
+                    ancestor = parents[ancestor]
+            elif isinstance(parent, ast.Assign) and parent.value is node:
+                pass  # Its eventual aliases are followed, not exempted callers.
+            else:
+                escapes.append("held reader escapes direct synchronous invocation")
+    if sorted(definitions) != [("workflowy_mcp/mutation_locks.py", name) for name in sorted(readers)]:
         escapes.append(f"definitions: {definitions}")
-    if calls != [("workflowy_mcp/carto_job_governance.py", "admit_carto_job_locked")]:
+    expected_calls = [("registry_held_regions", admission), *([("registry_held_regions", observer)] if has_server else [])]
+    if sorted(calls) != sorted(expected_calls):
         escapes.append(f"call origins: {calls}")
+    if has_server and (observer_definitions != [observer] or registrations != [(observer[0], "lifespan")]):
+        escapes.append(f"observer definitions/registrations: {observer_definitions}/{registrations}")
     return escapes
 
 
@@ -289,7 +407,7 @@ def test_retired_structural_surface_n1_n7():
         if rel.startswith("workflowy_mcp/coherence/"):
             assert not re.search("mutation_lease_governance|skip_if_lease_token_covered|req_lease_ids", text), rel
     assert not any("mutation_lease" in n or "MutationLease" in str(f.alias) for n, f in GovernanceConfiguration.model_fields.items())
-    assert S02_ARTIFACTS == ("record", "manifest", "claim", "dirt", "candidate")
+    assert S02_ARTIFACTS == ("record", "manifest", "dirt", "candidate")
     assert S02_PHASES == ("temp_write", "fsynced", "replace", "unlink")
 
 

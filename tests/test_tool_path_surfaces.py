@@ -802,6 +802,8 @@ def _edit_setup(monkeypatch, tmp_path):
         nodes=[{"id": EDIT_ROOT, "name": EDIT_NAME, "note": "old note",
                 "parent_id": None, "priority": 10}],
     )
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=EDIT_ROOT, name=EDIT_NAME, note="old note")
     client.get_node = AsyncMock(return_value=current)
 
@@ -837,9 +839,8 @@ def test_node_edit_note_file_reads_through_resolver_record_on_ack(monkeypatch, h
     client = _edit_setup(monkeypatch, tmp_path)
     f = tmp_path / "replacement.md"
     f.write_text("new note", encoding="utf-8")
-    # return_diff=false keeps this on the ack path ([ap:4JSBO5] made the
-    # unflagged whole-note default the diff report, which carries no ack keys).
-    result = _edit_dispatch({"note_file": str(f), "return_diff": False})
+    # File provenance survives in the uniform header-only report too.
+    result = json.loads(_edit_dispatch({"note_file": str(f), "return_diff": False}))
     assert result["success"] is True
     assert result["path_record"] == {
         "requested": str(f), "resolved": str(f),
@@ -858,9 +859,7 @@ def test_node_edit_note_file_translating_host_open_spy(monkeypatch, host, tmp_pa
         monkeypatch, tpr, texts={"E:\\notes\\replacement.md": "translated body"}
     )
     monkeypatch.setattr(os.path, "isfile", lambda p: True)
-    # return_diff=false keeps this on the ack path ([ap:4JSBO5] made the
-    # unflagged whole-note default the diff report, which carries no ack keys).
-    result = _edit_dispatch({"note_file": "/mnt/e/notes/replacement.md", "return_diff": False})
+    result = json.loads(_edit_dispatch({"note_file": "/mnt/e/notes/replacement.md", "return_diff": False}))
     assert result["success"] is True
     assert result["path_record"] == {
         "requested": "/mnt/e/notes/replacement.md",
@@ -905,8 +904,16 @@ def test_capture_ack_record_top_level_and_source_echoes_requested(monkeypatch, h
     f = tmp_path / "My note.md"
     f.write_text("body text", encoding="utf-8")
     client = _CaptureClient()
+    from n05_region_harness import isolate_claim_scope
+    key = "22222222-2222-4222-8222-222222222222"
+    make_boundary_capable(client, nodes=[{"id": key, "parent_id": None}])
+    isolate_claim_scope(client, tmp_path)
     monkeypatch.setattr(server, "get_client", lambda: client)
-    result = _run(server._anchor_point_capture_impl("P", note_file=str(f)))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", AsyncMock(return_value=key))
+    async def capture():
+        async with cache_operation_boundary(client, "capture-path-fixture"):
+            return await server._anchor_point_capture_impl("P", note_file=str(f))
+    result = _run(capture())
     assert result["success"] is True
     # §6.6: the ack gains the ONE top-level path_record...
     assert result["path_record"] == {
@@ -939,7 +946,7 @@ def test_capture_note_file_refusal_is_a_loud_network_error(monkeypatch, host):
 ETCH_PARENT = "11111111-2222-4333-8444-555555555555"
 
 
-def _install_etch_stub(monkeypatch, seen: list):
+def _install_etch_stub(monkeypatch, seen: list, tmp_path):
     """Stub client for the etch impls; returns the client so tests can wrap
     their direct impl calls in a cache_operation_boundary (the impls resolve
     the parent handle through the cache, which requires an active snapshot)."""
@@ -947,8 +954,10 @@ def _install_etch_stub(monkeypatch, seen: list):
         object.__new__(server.WorkFlowyClient),
         nodes=[{"id": ETCH_PARENT, "name": "Parent", "note": "", "parent_id": None}],
     )
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
 
-    async def fake_etch(parent_id, nodes, nodes_file=None):
+    async def fake_etch(parent_id, nodes, nodes_file=None, *, fresh_root_hold=None):
         seen.append({"parent_id": parent_id, "nodes": nodes, "nodes_file": nodes_file})
         return {
             "success": True, "nodes_created": 1, "root_node_ids": ["r1"],
@@ -964,7 +973,7 @@ def _install_etch_stub(monkeypatch, seen: list):
 def test_etch_sync_nodes_file_routes_through_the_resolver(monkeypatch, host, tmp_path):
     host("linux")
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
     reader = Mock(wraps=tpr.read_tool_text_file)
     monkeypatch.setattr(server, "read_tool_text_file", reader)
     f = tmp_path / "nodes.json"
@@ -991,7 +1000,7 @@ def test_etch_sync_nodes_file_routes_through_the_resolver(monkeypatch, host, tmp
 def test_etch_sync_string_fallback_routes_through_the_resolver(monkeypatch, host, tmp_path):
     host("linux")
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
     f = tmp_path / "payload.json"
     f.write_text('[{"name": "FB"}]', encoding="utf-8")
 
@@ -1007,13 +1016,13 @@ def test_etch_sync_string_fallback_routes_through_the_resolver(monkeypatch, host
 
 
 @pytest.mark.parametrize("host_name", HOSTS)
-def test_etch_inline_json_string_never_leaks_a_refusal(monkeypatch, host, host_name):
+def test_etch_inline_json_string_never_leaks_a_refusal(monkeypatch, host, host_name, tmp_path):
     """§9.2(b): an inline JSON `nodes` string still flows to the client under
     EVERY simulated host — the fallback's ToolPathError means 'not a path'
     and falls through to JSON parsing silently (§13 row 5)."""
     host(host_name)
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
 
     async def scenario():
         async with cache_operation_boundary(client, "test-etch"):
@@ -1032,7 +1041,7 @@ def test_etch_windows_tmp_json_string_never_probes_the_raw_path(monkeypatch, hos
     fallback is skipped silently."""
     host("windows")
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
     exists_calls: list = []
     real_exists = os.path.exists
     monkeypatch.setattr(
@@ -1053,12 +1062,12 @@ def test_etch_windows_tmp_json_string_never_probes_the_raw_path(monkeypatch, hos
     assert list(tmp_path.rglob("*")) == []
 
 
-def test_etch_sync_refusal_surfaces_in_the_established_errors_dict(monkeypatch, host):
+def test_etch_sync_refusal_surfaces_in_the_established_errors_dict(monkeypatch, host, tmp_path):
     """§6.7: the sync etch refusal lands in {success: false, errors: [...]}
     with the teaching message, and the client is never reached."""
     host("windows")
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
 
     async def scenario():
         async with cache_operation_boundary(client, "test-etch"):
@@ -1089,6 +1098,8 @@ def test_etch_async_translating_host_forwards_resolved_and_envelope_carries_reco
         object.__new__(WorkFlowyClientNexus),
         nodes=[{"id": ETCH_PARENT, "name": "Parent", "note": "", "parent_id": None}],
     )
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
     client._coherence_paths = lambda: paths
     created: list = []
 
@@ -1133,11 +1144,11 @@ def test_etch_async_translating_host_forwards_resolved_and_envelope_carries_reco
 
 
 def test_etch_async_refusal_is_the_established_error_dict_and_enqueues_nothing(
-    monkeypatch, host
+    monkeypatch, host, tmp_path
 ):
     host("windows")
     seen: list = []
-    client = _install_etch_stub(monkeypatch, seen)
+    client = _install_etch_stub(monkeypatch, seen, tmp_path)
     jobs_before = len(server._jobs)
 
     async def scenario():

@@ -144,6 +144,31 @@ def _install_lens_snapshot(monkeypatch, cache):
 _SUBTREE_LENS = {"kind": "subtree", "root_handle": "R", "descend": "all"}
 
 
+@pytest.mark.parametrize("tier", ["context", "headings"])
+@pytest.mark.parametrize("query", [
+    "invoice OR receipt", "report -draft", 'a"b', r"C:\tmp\file",
+    "inv*2026", "token?", "[ap:K7M2QF]", "(unfinished", "alpha  beta",
+])
+def test_literal_search_is_fixed_string_on_both_scopes_and_tiers(cache, monkeypatch, tier, query):
+    """Do not silently accept literal=true while still tokenizing smart syntax.
+
+    Escaped-regex lowering must reach BOTH the node predicate and line-span
+    matcher; the same normalized selection can also round-trip via render_spec.
+    """
+    cache["A1"].update(name="Literal match", note=f"prefix {query} suffix {query.upper()}")
+    cache["B1"].update(name="Decoy", note="invoice\nreceipt\nreport\ndraft\ninvXYZ2026\ntokenZ\nalpha beta")
+    _install_lens_snapshot(monkeypatch, cache)
+    params = {"query": query, "literal": True, "tier": tier, "context_lines": 0} if tier == "context" else {"query": query, "literal": True, "tier": tier}
+    rs = asyncio.run(dispatch_operation(server.build_lightning_rod_registry(), "render_search", {"root_handle": "R", **params}))
+    sf = asyncio.run(dispatch_operation(server.build_slice_group_registry(), "sift", {"lens": dict(_SUBTREE_LENS), **params}))
+    assert isinstance(rs, str) and isinstance(sf, str)
+    assert _without_source_line(rs) == _without_source_line(sf)
+    assert "Literal match" in rs and "Decoy" not in rs
+    if tier == "context":
+        assert f"1 | prefix {query} suffix {query.upper()}" in rs
+        assert "returned_occurrences=2" in rs
+
+
 # --------------------------------------------------------------------------
 # The two scopes agree: same grammar, same rows.
 # --------------------------------------------------------------------------

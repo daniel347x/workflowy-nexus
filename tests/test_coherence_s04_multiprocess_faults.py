@@ -107,9 +107,9 @@ from workflowy_mcp.coherence import (
     append_journal_transaction,
     parse_journal_record_filename,
     read_manifest,
-    read_refresh_claim,
     run_checkpoint_rotation,
 )
+from test_cut_2a_publication import _publication_records_cleanup
 
 _KILL_CHECKPOINT_DRIVER = r"""
 import asyncio
@@ -200,9 +200,6 @@ def main() -> None:
     else:
         times = 1
         point = seam
-        if seam.startswith("claim_replace:"):
-            point, _, raw = seam.partition(":")
-            times = int(raw)
         fs_ops = s02_exit_ops(point, times=times)
     asyncio.run(
         run_checkpoint_rotation(
@@ -386,43 +383,6 @@ def test_kill_during_basis_capture_or_replay_matches_pre_write_outcome(tmp_path,
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1
     assert manifest.base_incorporated_through_seq == 3
-
-
-def test_kill_after_publish_before_terminal_recovers_completed(tmp_path):
-    root = tmp_path / "kill"
-    root.mkdir()
-    completed = run_subprocess(
-        _KILL_CHECKPOINT_DRIVER,
-        "claim_replace:3",  # the post-publish 'completed' terminal write
-        str(root),
-        str(Path.cwd()),
-        timeout=120.0,
-    )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-    manifest = read_manifest(paths, required=True)
-    # The NEW epoch is already wholly authoritative (publish completed).
-    assert manifest.epoch_number == 1
-    assert manifest.base_incorporated_through_seq == 3
-    claim = read_refresh_claim(paths)
-    assert claim is not None and not claim.is_terminal  # terminal write never ran
-    # Dead-owner recovery classifies by manifest target identity: completed.
-    from coherence_harness import s04_producer
-
-    from workflowy_mcp.coherence import SemanticEffect, seal_verified_journal_transaction
-
-    seal_verified_journal_transaction(
-        paths,
-        operation_kind="test",
-        effects=[SemanticEffect.tombstone(["post-kill"])],
-        producer=s04_producer(),
-    )
-    result = _rotate(paths, root, threshold=1)
-    assert result.status == "published", result.warnings
-    recovered = read_refresh_claim(paths)
-    assert recovered is not None and recovered.is_terminal
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 2
 
 
 def test_kill_mid_retirement_partial_residue_retired_by_next_maintenance(tmp_path):

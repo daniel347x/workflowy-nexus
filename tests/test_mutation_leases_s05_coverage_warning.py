@@ -276,3 +276,12 @@ def test_create_caller_inventory_attached():
                 if "create_node(" in line:
                     callers.append(f"{py.relative_to(repo)}:{lineno}:{line}")
     assert callers, "create_node caller inventory must be non-empty"
+    # N07's decision generator carries data requests only; the same ordered
+    # CREATE callback now executes in the async loop-side driver. Enumerate
+    # that edge explicitly, rather than exempting a moved implementation.
+    reconcile = [row for row in callers if row.startswith(
+        "src/workflowy_mcp/client/workflowy_move_reconcile.py:")]
+    assert len(reconcile) == 1
+    assert "response = await create_node(*request.args, **request.kwargs)" in reconcile[0]
+    assert not any(row.startswith("src/workflowy_mcp/client/carto_reconcile_cpu.py:")
+                   for row in callers)

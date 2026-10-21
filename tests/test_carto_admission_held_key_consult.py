@@ -5,14 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 from mutation_lease_harness import (
     ACCOUNT_A, append_tx, async_test, cache_of, effects_create,
     live_identity, make_lease_env, node,
 )
 
 from workflowy_mcp import carto_job_governance as gov
+from n05_region_harness import node_uuid
+from workflowy_mcp.coherence.cache_view import CacheView
+from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
 from workflowy_mcp.coherence.admission import (
     barrier_refusal_extra, require_coherence_mutation_admission,
 )
@@ -30,8 +36,36 @@ _CACHE = cache_of(
 )
 
 
+def _u(label):
+    if label == "a_missing":
+        return "00000000-0000-0000-0000-000000000001"
+    if label == "z_missing":
+        return "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    return node_uuid(label)
+
+
+_REGION_CACHE = cache_of(
+    (_u("vault"), None), (_u("repo"), _u("vault")), (_u("file"), _u("repo")),
+    (_u("f1"), _u("file")), (_u("g"), _u("vault")), (_u("p"), _u("g")),
+)
+
+
+def _region_env(root, *, extra=()):
+    env = make_lease_env(root, ACCOUNT_A, nodes=[*_REGION_CACHE.values(), *extra])
+    env.client._write_governor = SimpleNamespace(paths=SimpleNamespace(jobs_root=env.jobs_root, account_scope_id=env.account))
+    return env
+
+
+@asynccontextmanager
+async def _hold(env, *keys):
+    from workflowy_mcp.mutation_locks import mutation_node_locks
+    async with cache_operation_boundary(env.client, "held-consult-fixture"):
+        async with mutation_node_locks(*keys, client=env.client):
+            yield
+
+
 def _admit_kwargs(env, root_uuid="g", **overrides):
-    footprint = gov.compute_footprint(None, root_uuid, _CACHE, kind="file")
+    footprint = gov.compute_footprint(None, root_uuid, _REGION_CACHE if root_uuid in _REGION_CACHE else _CACHE, kind="file")
     payload = {"id": "job-candidate", "type": "CARTO_REFRESH"}
     kwargs = {
         "job_file": env.jobs_root / "job-candidate.json",
@@ -54,7 +88,7 @@ def _write_claim(env, root_uuid="file", **overrides):
     kwargs = {
         "job_id": "job-x", "job_type": "CARTO_REFRESH", "dedupe_key": "c" * 64,
         "account_scope_id": env.account,
-        "footprint": gov.compute_footprint(None, root_uuid, _CACHE, kind="file"),
+        "footprint": gov.compute_footprint(None, root_uuid, _REGION_CACHE if root_uuid in _REGION_CACHE else _CACHE, kind="file"),
         "launcher": "agent", "parent_job_id": None,
         "launcher_pid": identity.pid, "pid": identity.pid,
         "pid_create_time": identity.create_time, "pid_start_ticks": identity.start_ticks,
@@ -171,7 +205,9 @@ _BASE_SUCCESS = {
 _BASE_ADMISSION = {
     "success": _BASE_SUCCESS,
     "active": {
-        "success": False, "error_kind": "overlap_conflict", "error": "Active owner 'job-x' overlaps 'file'.",
+        # N07 CF12 / [ap:BKP1Q5]: other branches and full equality stay frozen.
+        "success": False, "error_kind": "overlap_conflict", "retry_after": 60.0,
+        "error": "Active owner 'job-x' overlaps 'file'. Retry after about 60s; check system.job.status because the job may still be running.",
         "conflict": {**_BASE_CLAIM, "job_id": "job-x", "dedupe_key": "c" * 64,
                      "handoff_state": "running", "spawn_started_at": None},
     },
@@ -250,29 +286,44 @@ async def test_boundary_status_retired_fields_are_absent(tmp_path):
 async def _assert_holder_refuses(root, key="file", candidate="file"):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(root, ACCOUNT_A, nodes=_CACHE.values())
-    async with mutation_node_locks(key):
+    env = _region_env(root)
+    key, candidate = _u(key), _u(candidate)
+    async with _hold(env, key):
         with pytest.raises(gov.AdmissionRefusal) as info:
-            gov.admit_carto_job_locked(**_admit_kwargs(env, candidate, live_mutation_lease_view=_CACHE))
+            gov.admit_carto_job_locked(**_admit_kwargs(env, candidate, live_mutation_lease_view=_REGION_CACHE))
         assert info.value.to_result() == {
             "success": False, "error_kind": "overlap_conflict",
             "error": f"Active mutation lock '{key[:8]}' overlaps CARTO candidate '{candidate}'; retry shortly (refuse, never queue).",
             "retry_after": 1.0,
             "conflict": {"owner_kind": "mutation_lock", "node_id": key,
                          "region": {"kind": "exact_node", "node_uuid": key,
-                                    "ancestor_chain": [key, "repo", "vault"] if key == "file" else ["f1", "file", "repo", "vault"]}},
+                                     "ancestor_chain": [key, _u("repo"), _u("vault")] if key == _u("file") else [_u("f1"), _u("file"), _u("repo"), _u("vault")]}},
         }
         assert not (env.jobs_root / "job-candidate.json").exists()
         assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
 
 
 @async_test
-async def test_t1_same_task_root_holder_refuses(tmp_path):
+async def test_t1_same_task_root_holder_refuses(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_holder_refuses(tmp_path)
 
 
 @async_test
-async def test_t2_descendant_holder_refuses(tmp_path):
+async def test_t2_descendant_holder_refuses(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_holder_refuses(tmp_path, "f1")
 
 
@@ -280,19 +331,21 @@ async def test_t2_descendant_holder_refuses(tmp_path):
 async def test_t3_unrelated_holder_admits(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    async with mutation_node_locks("p"):
-        result = gov.admit_carto_job_locked(**_admit_kwargs(env, "file", live_mutation_lease_view=_CACHE))
+    env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    async with _hold(env, _u("p")):
+        result = gov.admit_carto_job_locked(**_admit_kwargs(env, _u("file"), live_mutation_lease_view=_REGION_CACHE))
     assert result["success"] is True
-    assert gov.read_claim(result["claim_path"])["root_uuid"] == "file"
+    assert gov.read_claim(result["claim_path"])["root_uuid"] == _u("file")
 
 
 @async_test
 async def test_t5_no_view_with_holder_refuses(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    async with mutation_node_locks("file"):
+    env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    async with _hold(env, _u("file")):
         with pytest.raises(gov.AdmissionRefusal) as info:
             gov.admit_carto_job_locked(**_admit_kwargs(env))
     assert info.value.to_result() == {
@@ -314,23 +367,28 @@ def test_empty_registry_without_view_admits(tmp_path):
 async def test_t6_unplaceable_keys_build_before_overlap_scan(tmp_path, bad):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    view = dict(_CACHE)
+    # Acquire from a valid view, then publish the W8 fault. The typed plane
+    # correctly refuses to acquire a key which was already unplaceable.
+    env = _region_env(tmp_path, extra=[{"id": _u(k), "parent_id": _u("vault")} for k in ("a_missing", "z_missing")])
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    view = dict(_REGION_CACHE)
     if bad == "parent":
-        view["z_missing"] = {"id": "z_missing", "parent_id": "absent"}
+        view[_u("z_missing")] = {"id": _u("z_missing"), "parent_id": _u("absent")}
     elif bad == "cycle":
-        view["z_missing"] = {"id": "z_missing", "parent_id": "z_missing"}
-    keys = ["file", "z_missing"]
-    expected_key = "z_missing"
+        view[_u("z_missing")] = {"id": _u("z_missing"), "parent_id": _u("z_missing")}
+    keys = [_u("file"), _u("z_missing")]
+    expected_key = _u("z_missing")
     if bad == "sorted":
-        keys += ["a_missing"]
-        expected_key = "a_missing"
-    async with mutation_node_locks(*keys):
+        keys += [_u("a_missing")]
+        expected_key = _u("a_missing")
+    async with _hold(env, *keys):
+        old = env.publisher.capture()
+        env.publisher.publish(CacheView.build(epoch_number=old.epoch_number, epoch_id=old.epoch_id, adopted_sequence=old.adopted_sequence, nodes_export={"nodes": list(view.values())}, account_scope_id=env.account))
         with pytest.raises(gov.AdmissionRefusal) as info:
-            gov.admit_carto_job_locked(**_admit_kwargs(env, "file", live_mutation_lease_view=view))
+            gov.admit_carto_job_locked(**_admit_kwargs(env, _u("file"), live_mutation_lease_view=view))
     assert info.value.to_result() == {
         "success": False, "error_kind": "overlap_conflict", "retry_after": 1.0,
-        "error": f"Held mutation lock '{expected_key[:8]}' cannot be placed in the current admission view for CARTO candidate 'file'; retry shortly (refuse, never queue).",
+        "error": f"Held mutation lock '{expected_key[:8]}' cannot be placed in the current admission view for CARTO candidate '{_u('file')}'; retry shortly (refuse, never queue).",
         "conflict": {"owner_kind": "mutation_lock", "node_id": expected_key, "region": None,
                      "reason": "held_key_not_in_admission_view"},
     }
@@ -339,15 +397,19 @@ async def test_t6_unplaceable_keys_build_before_overlap_scan(tmp_path, bad):
 
 
 @async_test
-async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path):
+async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path, monkeypatch):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    parent = _write_claim(env, job_id="parent-job", job_type="CARTO_MARKDOWN_GENERATE")
-    async with mutation_node_locks("file"):
+    env = _region_env(tmp_path)
+    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    parent = _write_claim(env, root_uuid=_u("file"), job_id="parent-job", job_type="CARTO_MARKDOWN_GENERATE")
+    # This retained witness isolates the forward co-claim rule; the new
+    # reverse direction has its own real-claim refusal witnesses.
+    monkeypatch.setattr(gov, "read_interactive_carto_claims", lambda jobs_root=None: ())
+    async with _hold(env, _u("file")):
         with pytest.raises(gov.AdmissionRefusal) as info:
             gov.admit_carto_job_locked(**_admit_kwargs(
-                env, "file", parent_job_id="parent-job", live_mutation_lease_view=_CACHE,
+                env, _u("file"), parent_job_id="parent-job", live_mutation_lease_view=_REGION_CACHE,
             ))
     assert info.value.details["conflict"]["owner_kind"] == "mutation_lock"
     assert info.value.details["retry_after"] == 1.0
@@ -358,11 +420,11 @@ async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path):
 async def _assert_two_task_refusal_then_retry(root):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
-    env = make_lease_env(root, ACCOUNT_A, nodes=_CACHE.values())
+    env = _region_env(root)
     held, release = asyncio.Event(), asyncio.Event()
 
     async def holder():
-        async with mutation_node_locks("f1"):
+        async with _hold(env, _u("f1")):
             held.set()
             await release.wait()
 
@@ -370,23 +432,30 @@ async def _assert_two_task_refusal_then_retry(root):
     await held.wait()
     try:
         with pytest.raises(gov.AdmissionRefusal) as info:
-            await gov.admit_carto_job(**_admit_kwargs(env, "repo", live_mutation_lease_view=_CACHE))
+            await gov.admit_carto_job(**_admit_kwargs(env, _u("repo"), live_mutation_lease_view=_REGION_CACHE))
         assert info.value.kind == "overlap_conflict"
         assert info.value.details["retry_after"] == 1.0
         assert info.value.details["conflict"] == {
-            "owner_kind": "mutation_lock", "node_id": "f1",
-            "region": {"kind": "exact_node", "node_uuid": "f1", "ancestor_chain": ["f1", "file", "repo", "vault"]},
+            "owner_kind": "mutation_lock", "node_id": _u("f1"),
+            "region": {"kind": "exact_node", "node_uuid": _u("f1"), "ancestor_chain": [_u("f1"), _u("file"), _u("repo"), _u("vault")]},
         }
         assert not (env.jobs_root / "job-candidate.json").exists()
         assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
     finally:
         release.set()
         await task
-    assert (await gov.admit_carto_job(**_admit_kwargs(env, "repo", live_mutation_lease_view=_CACHE)))["success"] is True
+    assert (await gov.admit_carto_job(**_admit_kwargs(env, _u("repo"), live_mutation_lease_view=_REGION_CACHE)))["success"] is True
 
 
 @async_test
-async def test_t8_two_tasks_release_then_retry(tmp_path):
+async def test_t8_two_tasks_release_then_retry(tmp_path, monkeypatch):
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     await _assert_two_task_refusal_then_retry(tmp_path)
 
 
@@ -394,9 +463,16 @@ async def test_t8_two_tasks_release_then_retry(tmp_path):
 async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypatch):
     from workflowy_mcp import mutation_locks
 
+    real_hold = _hold
+    @asynccontextmanager
+    async def populated_hold(env, *keys):
+        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        async with real_hold(env, *keys):
+            yield
+    monkeypatch.setitem(globals(), "_hold", populated_hold)
     for label, witness in (("t1", _assert_holder_refuses), ("t8", _assert_two_task_refusal_then_retry)):
         with monkeypatch.context() as patch:
-            patch.setattr(mutation_locks, "registry_held_keys", lambda: frozenset())
+            patch.setattr(mutation_locks, "registry_held_regions", lambda: mutation_locks.RegistryMutationRegions((), None, True))
             with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
                 await witness(tmp_path / (label + "-neutralized"))
         await witness(tmp_path / (label + "-restored"))
@@ -404,63 +480,66 @@ async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypa
 
 @async_test
 async def test_t10_base_shaped_files_and_inert_residue(tmp_path):
-    from test_coherence_s02_refresh_claim import _fake_claim
-    from workflowy_mcp.coherence import read_manifest, read_refresh_claim, run_full_refresh
-    from workflowy_mcp.coherence.schema import CoherenceManifest, RefreshPublicationClaim
+    from coherence_harness import s04_write_base_snapshot
+    from workflowy_mcp.coherence import read_manifest, run_full_refresh
+    from workflowy_mcp.coherence.schema import CoherenceManifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    _fake_claim(env.paths, status="completed")
-    # BASE-shaped isolated files, with explicit persisted empty fields.
+    # BASE-shaped raw legacy input; the retired key is never emitted again.
     manifest_payload = json.loads(env.paths.manifest_path.read_text())
-    claim_payload = json.loads(env.paths.refresh_publication_path.read_text())
-    assert manifest_payload["covered_barrier_required_lease_ids"] == []
-    assert claim_payload["cut_token"]["barrier_required_lease_ids"] == []
+    legacy_base = s04_write_base_snapshot(
+        env.paths, env.snapshot_dir, list(_CACHE.values()), epoch_number=737, epoch_id="7" * 32,
+    )
+    manifest_payload.update(
+        epoch_number=737, epoch_id="7" * 32, previous_epoch_id="6" * 32,
+        base_snapshot_path=str(legacy_base), coherence_mode="transition",
+    )
+    manifest_payload["covered_barrier_required_lease_ids"] = []
+    env.paths.manifest_path.write_text(json.dumps(manifest_payload))
     assert CoherenceManifest.from_dict(manifest_payload) == read_manifest(env.paths)
-    assert RefreshPublicationClaim.from_dict(claim_payload) == read_refresh_claim(env.paths)
+    assert "covered_barrier_required_lease_ids" not in CoherenceManifest.from_dict(manifest_payload).to_dict()
 
     async def fetch():
         return {"nodes": list(_CACHE.values())}
 
     outcome = await run_full_refresh(paths=env.paths, fetch=fetch, settle_seconds=0, snapshot_dir=env.snapshot_dir)
     assert outcome.status == "published"
-    assert json.loads(env.paths.manifest_path.read_text())["covered_barrier_required_lease_ids"] == []
-    new_claim = json.loads(env.paths.refresh_publication_path.read_text())
-    assert new_claim["cut_token"]["barrier_required_lease_ids"] == []
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
     assert json.loads(env.paths.manifest_path.read_text())["schema_version"] == 1
-    assert new_claim["cut_token"]["schema_version"] == 2
 
 
 @async_test
 async def test_t10_nonempty_parser_and_compat_carry_are_preserved(tmp_path):
-    """Nonempty parser/compat-patch preservation, not full-refresh behavior."""
+    """Nonempty legacy receipt is discarded; compat writes omit it."""
     from workflowy_mcp.coherence import read_manifest, run_compat_patch
-    from workflowy_mcp.coherence.schema import CoherenceManifest, manifest_with_updates, write_manifest
+    from workflowy_mcp.coherence.schema import CoherenceManifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     old = read_manifest(env.paths)
-    write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
-                   expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
-    assert CoherenceManifest.from_dict(read_manifest(env.paths).to_dict()).covered_barrier_required_lease_ids == ("1" * 32,)
+    payload = old.to_dict()
+    payload["covered_barrier_required_lease_ids"] = ["1" * 32]
+    env.paths.manifest_path.write_text(json.dumps(payload))
+    assert "covered_barrier_required_lease_ids" not in CoherenceManifest.from_dict(payload).to_dict()
     await run_compat_patch(paths=env.paths, patches=[{"id": "file", "name": "renamed"}], snapshot_dir=env.snapshot_dir)
-    assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
 
 
 @async_test
 async def test_p7_full_refresh_carries_nonempty_inert_field(tmp_path):
-    """P7 new-behavior witness: BASE overwrites this synthetic receipt."""
+    """Historical name: full refresh omits arbitrary obsolete input."""
     from workflowy_mcp.coherence import read_manifest, run_full_refresh
-    from workflowy_mcp.coherence.schema import manifest_with_updates, write_manifest
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     old = read_manifest(env.paths)
-    write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
-                   expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
+    payload = old.to_dict()
+    payload["covered_barrier_required_lease_ids"] = ["1" * 32]
+    env.paths.manifest_path.write_text(json.dumps(payload))
 
     async def fetch():
         return {"nodes": list(_CACHE.values())}
 
     await run_full_refresh(paths=env.paths, fetch=fetch, settle_seconds=0, snapshot_dir=env.snapshot_dir)
-    assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
+    assert "covered_barrier_required_lease_ids" not in json.loads(env.paths.manifest_path.read_text())
 
 
 @async_test
@@ -569,17 +648,59 @@ subprocess.Popen([sys.executable, "-c", code, str(root)])
     assert not _retired_offenders_in([("tests/fence.py", 'prohibited = "mark_mutation_sent(None)"')], tests=True)
     assert _retired_offenders_in([("workflowy_mcp/rogue.py", "_HEX_32_RE = None")])
     assert not _retired_offenders_in([("workflowy_mcp/carto_job_governance.py", "_HEX_32_RE = None")])
-    lock_def = ("workflowy_mcp/mutation_locks.py", "def registry_held_keys(): return frozenset()")
-    prefix = "from .mutation_locks import registry_held_keys\n"
-    valid = prefix + "def admit_carto_job_locked():\n    held = registry_held_keys()\n    return held\n"
+    lock_def = ("workflowy_mcp/mutation_locks.py", "def registry_held_keys(): return frozenset()\ndef registry_held_regions(): return ()")
+    prefix = "from .mutation_locks import registry_held_regions\n"
+    valid = prefix + "def admit_carto_job_locked():\n    held = registry_held_regions()\n    return held\n"
     assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", valid)]) == []
     for shape in (
         prefix + "def admit_carto_job_locked(): return None",
-        valid + "\ndef elsewhere(): return registry_held_keys()",
+        valid + "\ndef elsewhere(): return registry_held_regions()",
         valid.replace("admit_carto_job_locked", "elsewhere"),
-        prefix + "async def admit_carto_job_locked(): return await asyncio.to_thread(registry_held_keys)",
-        prefix + "def admit_carto_job_locked(): return asyncio.to_thread(lambda: registry_held_keys())",
+        prefix + "async def admit_carto_job_locked(): return await asyncio.to_thread(registry_held_regions)",
+        prefix + "def admit_carto_job_locked(): return asyncio.to_thread(lambda: registry_held_regions())",
     ):
         assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", shape)])
+    # JZO30P / N07 CF37: the second READ is only the named synchronous typed
+    # drain observer, registered once by lifespan; never a second admission gate.
+    observer_source = "from .mutation_locks import registry_held_regions\n" + '''
+def _node_locks_drain_busy() -> bool:
+    return bool(registry_held_regions().regions)
+
+async def lifespan(app):
+    controller.register_drain_probe("node_locks", _node_locks_drain_busy)
+'''
+    registered = [lock_def, ("workflowy_mcp/carto_job_governance.py", valid),
+                  ("workflowy_mcp/server.py", observer_source)]
+    assert _held_consult_offenders(registered) == []
+    extra_callers = (
+        "def elsewhere(): return registry_held_keys()",
+        "from .mutation_locks import registry_held_keys as read_held\ndef elsewhere(): return read_held()",
+        "from . import mutation_locks as locks\ndef elsewhere(): return locks.registry_held_keys()",
+        'from . import mutation_locks as locks\nread_held = getattr(locks, "registry_held_keys")\ndef elsewhere(): return read_held()',
+        'from . import mutation_locks as locks\nlookup = getattr\nread_held = lookup(locks, "registry_held_keys")\ndef elsewhere(): return read_held()',
+        'import importlib\nlocks = importlib.import_module("workflowy_mcp.mutation_locks")\ndef elsewhere(): return getattr(locks, "registry_held_keys")()',
+        'from . import mutation_locks as locks\ndef elsewhere(field): return getattr(locks, field)()',
+        'def elsewhere(): return getattr(__import__("workflowy_mcp.mutation_locks", fromlist=["registry_held_keys"]), "registry_held_keys")()',
+        "def elsewhere(): return asyncio.to_thread(registry_held_keys)",
+        "async def elsewhere(): return await registry_held_keys()",
+        "def decide_admission(): return _node_locks_drain_busy()",
+        "from .server import _node_locks_drain_busy as busy\ndef decide_admission(): return busy()",
+    )
+    for extra in extra_callers:
+        assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", observer_source + "\n" + extra)])
+        typed = extra.replace("registry_held_keys", "registry_held_regions")
+        assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", observer_source + "\n" + typed)])
+    for changed in (
+        observer_source.replace('return bool(registry_held_regions().regions)', 'return False'),
+        observer_source.replace('return bool(registry_held_regions().regions)', 'region = mutation_node_locks("node")\n    return bool(registry_held_regions().regions)'),
+        observer_source.replace('def _node_locks_drain_busy()', 'async def _node_locks_drain_busy()').replace('registry_held_regions().regions)', 'await registry_held_regions().regions)'),
+        observer_source + '\ndef _node_locks_drain_busy():\n    return bool(registry_held_regions().regions)\n',
+        observer_source.replace('registry_held_regions', 'registry_held_keys').replace('().regions', '()'),
+        observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'pass'),
+        observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'controller.register_drain_probe("node_locks", _node_locks_drain_busy)\n    controller.register_drain_probe("node_locks", _node_locks_drain_busy)'),
+    ):
+        assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", changed)])
+    second_admission = valid.replace("    return held", "    second = registry_held_regions()\n    return held")
+    assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", second_admission), registered[2]])
     assert _retired_offenders_in(_source_pairs()) == []
     assert _held_consult_offenders(_source_pairs()) == []

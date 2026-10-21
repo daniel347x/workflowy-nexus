@@ -2039,9 +2039,13 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 #   role=⚡ run_broker(): bind the singleton port and serve forever,
 #   slice_labels=nexus--broker,
 #   kind=ast,
+#   comment=Refuses WSL before token or log work, then binds the configured broker listener and routes authenticated peers.,
 # ]
 async def run_broker() -> None:
-    """Bind 127.0.0.1:8765 and route between browser endpoints and MCP clients."""
+    """Refuse WSL before startup, then route browser endpoints and MCP clients."""
+    from .server_bootstrap import refuse_wsl_server
+
+    refuse_wsl_server("GLIMPSE broker")
     if websockets is None:
         _log("FATAL: 'websockets' library not installed. pip install websockets")
         raise SystemExit(2)
@@ -2155,9 +2159,10 @@ async def run_broker() -> None:
 #   role=main(): console-script entry point for workflowy-glimpse-broker,
 #   slice_labels=nexus--broker,nexus-loading-flow,
 #   kind=ast,
+#   comment=Console and module entry use run_broker's shared early WSL refusal before starting the broker.,
 # ]
 def main() -> None:
-    """Console-script entry point: ``workflowy-glimpse-broker``."""
+    """Run ``workflowy-glimpse-broker`` through its WSL-checked startup."""
     try:
         asyncio.run(run_broker())
     except KeyboardInterrupt:

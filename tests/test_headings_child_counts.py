@@ -197,6 +197,8 @@ def test_public_family_paths_disclose_hidden_descendants(monkeypatch, family, ve
 @pytest.mark.parametrize("completed", [False, True])
 def test_completion_ack_is_compact_counts_source_children_and_calls_existing_mutator(monkeypatch, tmp_path, completed):
     client = setup(monkeypatch)
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
     paths = make_coherence_root(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     returned = WorkFlowyNode(id=R, name="Root #wfy-ns", note="GIANT BODY" * 100_000,

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope
 from workflowy_mcp import server
 from workflowy_mcp.coherence.admission import mutation_admission_class
 from workflowy_mcp.coherence.errors import CacheViewError
@@ -52,6 +53,7 @@ def setup(monkeypatch, tmp_path, note=NOTE):
         {"id": SOURCE, "name": NAME, "note": "stale", "parent_id": None, "completed": True},
         {"id": PARENT, "name": "[ap:DEST] Destination", "parent_id": None},
     ])
+    isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=SOURCE, name=NAME, note=html.escape(note))
     client.get_node = AsyncMock(return_value=current)
     events = []
@@ -88,7 +90,7 @@ def test_single_extract_real_read_edit_core_and_metadata_preservation(monkeypatc
     assert result["extracted"]["line_count"] == 3 and result["extracted"]["uuid"] == NEW
     assert result["partial_failure"] is None
     client.get_node.assert_awaited_once_with(SOURCE)
-    client._adopt_coherence_head.assert_awaited_once()
+    client._adopt_coherence_head.assert_not_awaited()
     assert current_operation_cache(required=False) is None
 
 

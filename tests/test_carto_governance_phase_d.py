@@ -721,6 +721,8 @@ def test_completed_with_warnings_transition_triggers_terminal_cache_refresh(fina
         assert not requested
         assert gov.merge_write_carto_job_status(path, {
             **payload, "status": "completed_with_warnings", "warnings": [{"message": "phase warning"}]})
+        from test_carto_final_cache_publication import notify_job_exit
+        notify_job_exit(path, {**payload, "status": "completed_with_warnings", "warnings": [{"message": "phase warning"}]})
         await server._refresh_carto_job_tracker_once()
         assert requested and "warned" in requested[0]["reason"]
         assert requested[0]["require_new_fetch"] is True
@@ -884,10 +886,18 @@ def test_live_claim_pins_job_json_and_live_tombstone_survives_history_clear(tmp_
 def test_refresh_claim_and_q3_lease_lifecycles_remain_separate(tmp_path):
     paths = gov.governance_paths(tmp_path / "jobs")
     assert paths.leases_dir.name == ".q3_leases"
-    assert (paths.jobs_root / ".refresh_claims") != paths.leases_dir
     source = inspect.getsource(server._gc_carto_jobs)
-    assert ".refresh_claims" in source
+    server_source = inspect.getsource(server)
+    for name in ("_carto_refresh_claims_dir", "_carto_final_record_path",
+                 "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged"):
+        assert name not in server_source
+    assert ".refresh_claims" not in server_source
     assert "leases_dir" not in source
+    for adapter in (server._claim_carto_terminal_refresh_jobs, server._observe_carto_final_obligations,
+                    server._finish_carto_final_batch_locked):
+        authority = inspect.getsource(adapter)
+        assert "_carto_final_obligations" in authority
+        assert "_carto_final_record_path" not in authority and "os_lock(" not in authority
 
 
 def test_shared_sweep_wiring_and_no_kill_in_watcher_or_startup():
@@ -912,11 +922,12 @@ def test_both_public_cancel_fronts_share_the_controller():
     # never hand-roll the cancellation itself).
     websocket_source = inspect.getsource(server._handle_carto_cancel_job)
     pump_source = inspect.getsource(server.websocket_handler)
+    dispatch_source = inspect.getsource(server._dispatch_ws_work)
     assert "cancel_carto_job(" in system_source
     assert "_system_job_cancel_impl(" in websocket_source
     assert 'carto_job["status"] = "cancelled"' not in websocket_source
     assert 'carto_job["status"] = "cancelled"' not in pump_source
-    assert "_handle_carto_cancel_job(" in pump_source
+    assert "_handle_carto_cancel_job(" in dispatch_source
 
 
 def test_worker_startup_adoption_cancel_and_sentinel_checker_contracts_are_textual():

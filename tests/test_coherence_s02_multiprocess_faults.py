@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 
 import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 from coherence_harness import (
     ACCOUNT_A,
     RecordedSleep,
@@ -54,90 +55,55 @@ def _jobs_root(paths) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Two real processes, same account, covered generations → ONE fetch
+# Two daemon tasks, same account, covered generations → ONE fetch
 # ---------------------------------------------------------------------------
 
 
-def test_two_processes_concurrent_refresh_one_fetch(tmp_path):
+@async_test
+async def test_two_processes_concurrent_refresh_one_fetch(tmp_path, monkeypatch):
+    """Historical name: owner and covered joiner share one memory record."""
+    from workflowy_mcp.coherence import refresh_authority as ra
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    jobs_root = _jobs_root(paths)
     snapshot_dir = _snapshot_dir(tmp_path)
-    go_file = tmp_path / "go"
-    marker = tmp_path / "fetch-count.txt"
-    claim_path = paths.refresh_publication_path
-
-    code_template = """
-import asyncio, sys, time
-from pathlib import Path
-sys.path.insert(0, {tests_dir!r})
-from workflowy_mcp.coherence import coherence_paths, run_full_refresh
-
-account, jobs_root, snapshot_dir, go_file, marker, result_file, mode = sys.argv[1:8]
-paths = coherence_paths(account, jobs_root=jobs_root)
-
-async def fetch():
-    with open(marker, "a", encoding="utf-8") as handle:
-        handle.write("x")
-    if mode == "owner":
-        deadline = time.monotonic() + 20
-        while not Path(go_file).exists():
-            if time.monotonic() > deadline:
-                raise RuntimeError("timeout waiting for go")
-            await asyncio.sleep(0.05)
-    if mode == "joiner":
+    holding, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fetches = []
+    real_join = ra._join_refresh
+    async def observe_join(*args, **kwargs):
+        joined.set()
+        return await real_join(*args, **kwargs)
+    monkeypatch.setattr(ra, "_join_refresh", observe_join)
+    async def owner_fetch():
+        fetches.append("x")
+        holding.set()
+        await release.wait()
+        return {"nodes": [{"id": "n1", "name": "one"}]}
+    async def joiner_fetch():
+        fetches.append("x")
         raise AssertionError("joiner must never fetch")
-    return {"nodes": [{"id": "n1", "name": "one"}]}
-
-async def main():
-    outcome = await run_full_refresh(
-        paths=paths, fetch=fetch, settle_seconds=0,
-        snapshot_dir=snapshot_dir, poll_seconds=0.05,
-    )
-    Path(result_file).write_text(outcome.status, encoding="utf-8")
-
-asyncio.run(main())
-""".replace("{tests_dir!r}", repr(str(TESTS_DIR)))
-
-    owner = subprocess.Popen(
-        [sys.executable, "-c", code_template, ACCOUNT_A, jobs_root, str(snapshot_dir),
-         str(go_file), str(marker), str(tmp_path / "owner.out"), "owner"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    owner = asyncio.create_task(run_full_refresh(
+        paths=paths, fetch=owner_fetch, settle_seconds=0, snapshot_dir=snapshot_dir, poll_seconds=0.05,
+    ))
+    joiner = None
     try:
-        # Wait until the owner holds the claim and is inside its fetch.
-        assert wait_for_file(claim_path, timeout=10)
-        assert wait_for_file(marker, timeout=10)
-        joiner = subprocess.Popen(
-            [sys.executable, "-c", code_template, ACCOUNT_A, jobs_root, str(snapshot_dir),
-             str(go_file), str(marker), str(tmp_path / "joiner.out"), "joiner"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        try:
-            time.sleep(1.0)  # let the joiner join and start polling
-            touch(go_file)
-            o_out, o_err = owner.communicate(timeout=30)
-            j_out, j_err = joiner.communicate(timeout=30)
-        except BaseException:
-            joiner.kill()
-            joiner.communicate(timeout=10)
-            raise
-    except BaseException:
-        owner.kill()
-        owner.communicate(timeout=10)
-        raise
-
-    assert owner.returncode == 0, o_err
-    assert joiner.returncode == 0, j_err
-    assert (tmp_path / "owner.out").read_text() == "published"
-    assert (tmp_path / "joiner.out").read_text() == "joined"
-    # Exactly ONE download across both processes.
-    assert marker.read_text(encoding="utf-8") == "x"
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 1
+        await asyncio.wait_for(holding.wait(), 10)
+        joiner = asyncio.create_task(run_full_refresh(
+            paths=paths, fetch=joiner_fetch, settle_seconds=0, snapshot_dir=snapshot_dir, poll_seconds=0.05,
+        ))
+        await asyncio.wait_for(joined.wait(), 10)
+        release.set()
+        o_result, j_result = await asyncio.gather(owner, joiner)
+        assert o_result.status == "published"
+        assert j_result.status == "joined"
+        assert fetches == ["x"]
+        assert read_manifest(paths, required=True).epoch_number == 1
+    finally:
+        release.set()
+        await asyncio.gather(*(task for task in (owner, joiner) if task is not None), return_exceptions=True)
+        ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
 
 
 # ---------------------------------------------------------------------------
-# Subprocess crash matrix (§14.3) — dead-owner recovery + lineage integrity
+# Subprocess crash matrix (§14.3) — fresh ownership memory + lineage integrity
 # ---------------------------------------------------------------------------
 
 
@@ -168,9 +134,8 @@ asyncio.run(run_full_refresh(
         ("candidate_temp_write", 1, False),  # before candidate durability
         ("manifest_temp_write", 1, False),  # candidate durable, manifest not published
         ("manifest_replace", 1, False),  # manifest publication interrupted
-        ("claim_replace", 6, True),  # published; terminal claim write never landed
     ],
-    ids=["before_candidate", "before_manifest_write", "at_manifest_replace", "before_claim_terminal"],
+    ids=["before_candidate", "before_manifest_write", "at_manifest_replace"],
 )
 def test_dead_owner_crash_recovers_and_succeeds(tmp_path, fault_point, times, expect_published):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
@@ -182,7 +147,7 @@ def test_dead_owner_crash_recovers_and_succeeds(tmp_path, fault_point, times, ex
         timeout=60,
     )
     assert result.returncode == 42, result.stderr
-    # The owner is dead; its claim is recoverable.  A fresh refresh succeeds.
+    # The child exited; its ownership memory is gone. A fresh refresh succeeds.
     outcome = asyncio.run(
         run_full_refresh(
             paths=paths,
@@ -197,7 +162,7 @@ def test_dead_owner_crash_recovers_and_succeeds(tmp_path, fault_point, times, ex
     manifest = read_manifest(paths, required=True)
     if expect_published:
         # The crashed owner DID publish its epoch before dying; the successor
-        # recovery classified that, and our new refresh advanced past it.
+        # manifest survived, and our new refresh advanced past it.
         assert manifest.epoch_number == 2
     else:
         # The crashed owner never published; our refresh is the first epoch.

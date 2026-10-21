@@ -123,6 +123,11 @@ from .config import (
     get_windsurf_exe_candidates,
     setup_logging,
 )
+from . import server_bootstrap, daemon_lifecycle
+from .carto_job_runtime import (
+    CartoJobContext, CartoJobControl, CartoJobSpec, CartoFinalObligation, carto_job_scope,
+    current_carto_job_context, run_carto_cpu,
+)
 from .models import (
     NetworkError,
     NodeCreateRequest,
@@ -185,14 +190,19 @@ from .lightning_rod_search import (
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
 
-# U01 same-node mutation sequencing (spec [ap:XKQQUO]): the per-node keyed
-# lock helper acquired at every §6.3 mutating seam, the typed bounded-wait
-# refusal mapped by _mcp_exception_mapper, and the per-task lock-state
-# ContextVar whose wait record feeds the §6.7 `serialization` honesty field.
+# N05: one typed-region door for interactive write windows; the retained key
+# reader is ONLY N06's pure drain observer. Wait accounting keeps U01's wire shape.
 from .mutation_locks import (
     MUTATION_LOCK_STATE,
     MutationSerializationTimeoutError,
-    mutation_node_locks,
+    MutationSerializationConflictError,
+    mutation_region_locks,
+    registry_held_regions,
+)
+from .mutation_lease_governance import (
+    MutationRegion, MutationRegionError, ReservedMutationParent,
+    build_region_ap_core, build_region_child_set, build_region_exact_node,
+    build_region_subtree, mutation_parent_identity, normalize_ap_core,
 )
 
 # Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
@@ -457,13 +467,23 @@ _last_ws_close_reason: dict | None = None
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=span,
 #   show_span=true,
-#   comment=Module-level dict tracking in-memory asyncio jobs (ETCH, NEXUS, CARTO_BULK_APPLY). Populated by _start_background_job, scanned by mcp_job_status. RELEVANT TO F12+3 TIMEOUT INVESTIGATION: when 'MCP died' is observed, one diagnostic question is whether the foreground asyncio task representing _run_carto_bulk_visible_apply_job is still alive in this dict but stuck awaiting a downstream call — inspect via mcp_job_status. Detached CARTO_REFRESH workers do NOT live here; they're tracked via JSON files under cartographer_jobs/.,
+#   comment=Generic ETCH/NEXUS jobs use _jobs; every current Cartographer family instead has its actual task and cooperative control in the adjacent dedicated tables. Operation associations are diagnostics not ownership authority; retained legacy detached JSON rows never stand in for a current task or its completion.,
 # ]
 _jobs: dict[str, dict[str, Any]] = {}
-# Claimed in-process CARTO tasks are tracked separately from generic jobs so
-# both public cancellation fronts can deliver task.cancel only after the
-# sentinel and cancelling presentation have been persisted.
+# Every current Cartographer family is tracked separately from generic jobs.
+# Both cancellation fronts request its cooperative control flag; neither calls
+# Task.cancel. The actual task completion is authoritative, never status or PID.
 _carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
+# Controls belong to those actual tasks; operation association is diagnostic
+# only. Neither table is consulted to acquire or authorize a typed region.
+_carto_job_controls: dict[str, CartoJobControl] = {}
+_carto_operation_jobs: dict[str, str] = {}
+# W12 read-but-not-durably-marked rows remain truthful until this daemon exits.
+# Immutable status data only; neither task nor graph ownership is inferred here.
+_carto_startup_failed_jobs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+# Restart-only safe-boundary requests for all registered Cartographer tasks. This
+# is not the user cancellation sentinel, job registry, or region authority.
+_inprocess_restart_stops: dict[asyncio.Task[Any], dict[str, Any]] = {}
 # @beacon-close[
 #   id=server@_jobs-registry,
 # ]
@@ -484,11 +504,12 @@ _nodes_export_refresh_pending_new_fetch: bool = False
 _nodes_export_refresh_pending_final_batches: dict[str, list[dict[str, Any]]] = {}
 _nodes_export_refresh_idle_event.set()
 
-# Detached CARTO job watcher / quiescence tracking.
-# IMPORTANT: this does NOT serialize detached CARTO jobs. Multiple async F12
-# folder/file jobs may run in parallel. The watcher only aggregates their
-# terminal completion so the server can request exactly one final async
-# /nodes-export cache refresh after the active detached set drains.
+# Current task terminal-refresh responsibility is loop memory, not history.
+# The existing watcher tick supplies retry notifications in
+# serving AND draining states. No job execution is serialized by this table.
+_carto_final_obligations: dict[str, CartoFinalObligation] = {}
+_carto_final_delivery_task: asyncio.Task | None = None
+_carto_final_retry_event: asyncio.Event = asyncio.Event()
 _carto_jobs_watch_task: asyncio.Task | None = None
 _carto_jobs_lock: asyncio.Lock = asyncio.Lock()
 _carto_jobs_tracker_initialized: bool = False
@@ -517,7 +538,7 @@ def get_client() -> WorkFlowyClient:
 #   id=coherence@ws-cache-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=S03 §7.2 WS-front classification decorator: a browser-initiated WS handler carrying @_ws_cache_boundary(label) is a cache-backed operation front — its whole body runs inside ONE journal-adoption operation boundary (one manifest head end-to-end). Cache-free WS actions carry no decorator and are recorded in tests/coherence_s03b_registry.json.,
+#   comment=WS cache fronts retain ONE journal-adoption boundary; lifecycle operation accounting surrounds adoption through final reset and reuses the admitted task token. No active full-server controller means unchanged pass-through.,
 # ]
 def _ws_cache_boundary(label: str):
     """Classify a browser-initiated WS handler as a cache-backed operation front.
@@ -528,6 +549,8 @@ def _ws_cache_boundary(label: str):
     isolated-context task; inline handlers establish it when the pump
     awaits them (the pump itself holds no boundary).  Cache-free WS
     actions are classified in the S03-B registry and carry no decorator.
+    Lifecycle accounting surrounds that same boundary, including final reset;
+    it adds no cache adoption, lock plane or second logical operation.
     """
 
     def _wrap(fn):
@@ -537,7 +560,7 @@ def _ws_cache_boundary(label: str):
         async def _inner(*args, **kwargs):
             from .coherence.operation_cache import cache_operation_boundary
 
-            async with cache_operation_boundary(get_client(), label):
+            async with daemon_lifecycle.operation_accounting(label), cache_operation_boundary(get_client(), label):
                 return await fn(*args, **kwargs)
 
         return _inner
@@ -1015,7 +1038,17 @@ def _nodes_export_refresh_task_done(task):
     # BaseException handoff cannot run in that case).
     if _nodes_export_refresh_task is task:
         from .coherence.operation_cache import create_isolated_context_task
-        create_isolated_context_task(_recover_nodes_export_refresh_task(task))
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None:
+            # L150HD: this known refresh action's real continuation spawn is
+            # one helper deeper. Its parent is still registered in this done
+            # callback; reserve recovery before that registration is released.
+            controller.spawn_admitted_child(
+                "nodes-export-refresh-finalization", _recover_nodes_export_refresh_task(task),
+                continuation_of=task,
+            )
+        else:
+            create_isolated_context_task(_recover_nodes_export_refresh_task(task))
 
 
 # @beacon[
@@ -1047,7 +1080,7 @@ async def _recover_nodes_export_refresh_task(task):
 #   role=⚡ _request_nodes_export_cache_refresh_async(reason: str),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
-#   comment=Coalesce reasons, fresh-fetch demand and fixed final obligations at one iteration cutoff; return scheduling/skip acknowledgment, never publication success.,
+#   comment=Coalesce reasons fresh-fetch demand and fixed final obligations at one cutoff; retain the actual refresh and its recovery handoff for drain through publication/finalization; acknowledgment is not publication success.,
 # ]
 async def _request_nodes_export_cache_refresh_async(
     reason: str,
@@ -1071,6 +1104,9 @@ async def _request_nodes_export_cache_refresh_async(
     The actual download/publish work is delegated to the account-scoped
     coherence refresh authority via the worker + client; this coordinator
     remains the event-loop scheduling/coalescing frontend only.
+    An active daemon controller retains the actual worker through its final
+    obligations; the done-callback recovery handoff is registered before that
+    lifetime is released. No controller means the original scheduling path.
     """
     global _nodes_export_refresh_task
     global _nodes_export_refresh_state
@@ -1160,6 +1196,9 @@ async def _request_nodes_export_cache_refresh_async(
             _nodes_export_refresh_idle_event.set()
             raise
         _nodes_export_refresh_task.add_done_callback(_nodes_export_refresh_task_done)
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None:
+            controller.track_background_task(_nodes_export_refresh_task, "nodes-export-refresh")
 
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
@@ -1334,9 +1373,9 @@ def _read_carto_heartbeat_diagnostic(
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=One admission-mutex serialized inventory; public readable rows remain a list, internal observations retain uncertainty and incarnation provenance.,
+#   comment=Off-loop serialized history inventory merges an immutable loop projection for daemon tasks; current task truth bypasses PID and heartbeat classification while legacy rows retain their original classifier and provenance.,
 # ]
-def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False):
+def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None):
     """Read one conservative inventory off-loop; no status/publication writes."""
     base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
     paths = governance_paths(base_dir)
@@ -1345,18 +1384,13 @@ def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory:
     except Exception:
         timeout = 10
     with os_lock(paths.admission_mutex, timeout_seconds=timeout):
-        inventory = _scan_carto_job_inventory_locked(base_dir)
+        inventory = (_scan_carto_job_inventory_locked(base_dir, live_projection=live_projection)
+                     if live_projection else _scan_carto_job_inventory_locked(base_dir))
     return inventory if include_inventory else inventory["rows"]
 
 
-def _scan_carto_job_inventory_locked(base_dir):
-    """Scan detached CARTO job JSON files for status/progress snapshots.
-
-    The JSON files are the machine-readable contract for detached CARTO jobs.
-    Human-readable .log files remain for debugging only and are intentionally
-    not parsed by the coordinator. Additive heartbeat identity/mtime diagnostics
-    are merged for widget triage but never influence lifecycle classification.
-    """
+def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
+    """Data-only history merge; loop-owned tasks arrive as immutable values."""
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
@@ -1371,15 +1405,31 @@ def _scan_carto_job_inventory_locked(base_dir):
         uncertain.append(f"job inventory: {exc}")
         job_paths = []
 
+    from .carto_job_runtime import _thaw_job_data
+    projected = {str(value["path"]): value for value in (live_projection or {}).values()
+                 if Path(value["path"]).parent == base_dir}
+    known_paths = {str(path) for path in job_paths}
+    job_paths.extend(Path(path) for path, value in projected.items() if path not in known_paths and (
+        not is_carto_job_terminal(value.get("status")) or value.get("status_write_error")
+        or value.get("terminal_projection_error")))
     for job_path in job_paths:
+        overlay = projected.get(str(job_path))
         try:
             with job_path.open("r", encoding="utf-8") as jf:
                 job = json_module.load(jf)
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
         except Exception as exc:
-            uncertain.append(f"{job_path}: {exc}")
-            continue
+            if overlay is None:
+                uncertain.append(f"{job_path}: {exc}")
+                continue
+            job = {}
+        if overlay is not None:
+            values = _thaw_job_data(overlay)
+            if "progress" in values:
+                values["progress"] = {**(job.get("progress") if isinstance(job.get("progress"), Mapping) else {}),
+                                      **values["progress"]}
+            job.update(values)
 
         job_type = job.get("type")
         if not isinstance(job_type, str) or not job_type:
@@ -1404,18 +1454,27 @@ def _scan_carto_job_inventory_locked(base_dir):
         except Exception:
             start_grace = 30.0
             spawn_grace = 60.0
+        daemon_task = job.get("execution_model") == "daemon_task"
         try:
-            liveness_view = inspect_carto_job_liveness(
-                job, job_path, jobs_root=base_dir,
-                start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
-            )
+            if daemon_task:
+                # W12 handles old nonterminal rows before launches. A direct
+                # history read cannot manufacture a live task from the PID.
+                if overlay is None and not is_carto_job_terminal(job.get("status")):
+                    job.update(_carto_abandoned_status(job))
+                liveness_view = {"status": job.get("status"), "error": job.get("error"),
+                                 "owner_pid": job.get("pid")}
+            else:
+                liveness_view = inspect_carto_job_liveness(
+                    job, job_path, jobs_root=base_dir,
+                    start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
+                )
         except Exception as exc:
             uncertain.append(f"{job_path}: liveness classification failed: {exc}")
             continue
         status = liveness_view["status"]
         error = liveness_view.get("error")
         pid = liveness_view.get("owner_pid")
-        detached_flag = bool(job.get("detached", True))
+        detached_flag = False if daemon_task else bool(job.get("detached", True))
         if liveness_view.get("diagnostic"):
             log_event(str(liveness_view["diagnostic"]), "CARTO")
             uncertain.append(f"{job_path}: {liveness_view['diagnostic']}")
@@ -1468,7 +1527,7 @@ def _scan_carto_job_inventory_locked(base_dir):
             warning_count = len(warnings_list)
 
         jid = job.get("id") or job_path.stem
-        heartbeat = _read_carto_heartbeat_diagnostic(
+        heartbeat = None if daemon_task else _read_carto_heartbeat_diagnostic(
             base_dir=base_dir,
             job=job,
             job_type=job_type,
@@ -1495,6 +1554,8 @@ def _scan_carto_job_inventory_locked(base_dir):
             "warning_count": warning_count,
             "heartbeat": heartbeat,
         }
+        if daemon_task:
+            row["execution_model"] = "daemon_task"
         # S04 Remediation Chain 5 (work-order item 1): forward the typed
         # refusal contract so system.job.status can machine-read it.  The
         # execution-side refusal paths (prepared task, detached worker,
@@ -1543,6 +1604,135 @@ def _scan_carto_job_inventory_locked(base_dir):
     return inventory
 
 
+def _carto_abandoned_status(job):
+    """W12's exact presentation, never a resumed task or a new obligation."""
+    return {"status": "failed", "error_kind": "daemon_restarted", "error": (
+        "The previous daemon ended before this job completed. The job was not resumed; "
+        "refresh the cache and re-run if needed."
+    ), "error_extra": {"job_id": job.get("id"), "restart_reason": "previous_daemon_ended",
+                        "may_have_workflowy_effects": bool(job.get("cache_refresh_required", True))},
+            "detached": False, "execution_model": "daemon_task"}
+
+
+def _read_and_mark_abandoned_carto_tasks(base):
+    """Joined disk-only W12 pass; every read/write failure is warning data."""
+    from .carto_job_runtime import _freeze_job_data
+    records, warnings = {}, []
+    directory = Path(base)
+    try:
+        paths = tuple(directory.iterdir())
+    except Exception as exc:
+        return MappingProxyType({}), [(None, str(directory), str(exc))]
+    for path in paths:
+        if not path.name.endswith(".json"):
+            continue
+        job_id = None
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                job = json.load(handle)
+            if not isinstance(job, dict):
+                raise ValueError("job record is not an object")
+            job_id = job.get("id")
+            if job.get("execution_model") != "daemon_task" or is_carto_job_terminal(job.get("status")):
+                continue
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("daemon task has no job identity")
+            job.update(_carto_abandoned_status(job))
+            job["path"] = str(path)
+            # Keep the view even when the existing terminal-safe writer cannot
+            # persist it. A future start will try the same mark, never resume.
+            records[job_id] = _freeze_job_data(job)
+            if not merge_write_carto_job_status(path, job):
+                raise OSError("could not persist daemon_restarted status")
+        except Exception as exc:
+            warnings.append((job_id, str(path), str(exc)))
+    return MappingProxyType(records), warnings
+
+
+# @beacon[
+#   id=carto-runtime@mark-abandoned-tasks,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Before scheduling jobs joins the W12 persisted failed mark for prior daemon tasks; read or write failures warn and serving continues with immutable startup status memory. Legacy adopted workers and terminal history are never rewritten and no job is resumed.,
+# ]
+async def _mark_abandoned_carto_tasks_at_startup():
+    global _carto_startup_failed_jobs
+    base = _get_carto_jobs_base_dir()
+    try:
+        records, warnings = await run_carto_cpu("startup-job-mark", _read_and_mark_abandoned_carto_tasks, base)
+    except Exception as exc:
+        records, warnings = MappingProxyType({}), [(None, str(base), str(exc))]
+    _carto_startup_failed_jobs = records
+    for job_id, path, error in warnings:
+        log_event(f"WARNING: Cartographer startup mark job={job_id or 'unknown'} path={path}: {error}", "CARTO")
+
+
+# @beacon[
+#   id=carto-runtime@live-job-projection,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Captures fixed-size current task status scalar progress and terminal diagnostics on-loop as immutable scan input; an early terminal or missing JSON cannot hide live work and no task control or registry enters a scanning thread.,
+# ]
+def _carto_live_job_projection():
+    projected = dict(_carto_startup_failed_jobs)
+    for job_id, obligation in _carto_final_obligations.items():
+        if obligation.terminal_proof is not None:
+            projected[job_id] = obligation.terminal_proof["job_status"]
+    for job_id, task in _carto_inprocess_tasks.items():
+        control = _carto_job_controls.get(job_id)
+        if control is None or not control.presentation:
+            continue
+        value = dict(control.presentation)
+        if task.done() and control.terminal_result is not None:
+            value.update(control.terminal_result)
+        else:
+            value["status"] = ("cancelling" if control.user_requested or control.restart_state["observed"]
+                               else control.presentation_status)
+            value["cache_refresh_required"] = control.may_have_workflowy_effects
+            value["progress"] = MappingProxyType({key: control.progress[key] for key in (
+                "nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted", "files_refreshed",
+                "api_calls", "current_phase", "current_file", "files_done", "files_total",
+            ) if key in control.progress})
+        projected[job_id] = MappingProxyType(value)
+    return MappingProxyType(projected)
+
+
+async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=False):
+    projection = _carto_live_job_projection()
+    kwargs = {"include_inventory": True} if include_inventory else {}
+    if projection:
+        kwargs["live_projection"] = projection
+    return await run_carto_cpu("job-inventory", _scan_carto_job_files,
+                               *((base_dir_str,) if base_dir_str is not None else ()), **kwargs)
+
+
+# @beacon[
+#   id=carto-runtime@project-job-status,
+#   slice_labels=ra-carto-jobs,ra-logging,
+#   kind=ast,
+#   comment=Projects exclusively returned scanner rows and fixed-scalar generic snapshots off-loop through the unchanged bounded status view or last-id-wins detail lookup; no task handle control table client or publisher enters presentation work.,
+# ]
+def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status="active", kind=None, limit=50):
+    """Data-only list sorting/counting/byte-budget work and full-detail indexing."""
+    if job_id is None:
+        from .job_status_view import summarize_job_inventory
+        return summarize_job_inventory(in_memory_jobs, carto_jobs, status=status, kind=kind, limit=limit)
+    carto_map = {job["job_id"]: job for job in carto_jobs}
+    if job_id in carto_map:
+        merged = dict(carto_map[job_id])
+        merged["success"] = True
+        return merged
+    return {"success": False, "error": f"Unknown job_id: {job_id}"}
+
+
+def _project_carto_widget_reply(jobs, hidden_statuses, *, error=None):
+    """Preserve widget filtering, field order and JSON defaults on owned data."""
+    if error is not None:
+        return json.dumps({"action": "carto_list_jobs_result", "success": False, "error": error})
+    visible = [job for job in jobs if str(job.get("status") or "unknown").lower() not in hidden_statuses]
+    return json.dumps({"action": "carto_list_jobs_result", "success": True, "jobs": visible})
+
+
 def _carto_job_incarnation(job, job_path):
     """Stable launch identity, never progress/update timestamps."""
     claim_id = job.get("claim_id")
@@ -1574,9 +1764,13 @@ def _delete_carto_job_json_if_unclaimed_locked(
     job_path: Path,
     job: Mapping[str, Any],
     diagnostic,
+    protected_ids=frozenset(),
+    protected_paths=frozenset(),
 ) -> bool:
     """Delete one terminal job JSON while ``admission.mutex`` is held."""
 
+    if str(job.get("id") or job_path.stem) in protected_ids or str(job_path) in protected_paths:
+        return False
     sweep = sweep_region_governance_locked(
         paths.jobs_root,
         cooldown_seconds=config.admission.cooldown_seconds,
@@ -1596,8 +1790,6 @@ def _delete_carto_job_json_if_unclaimed_locked(
         current_job = gov._read_json(job_path)
         if not is_carto_job_terminal(current_job.get("status")):
             return False
-        if not _carto_final_cleanup_permitted_locked(paths.jobs_root, job_path, current_job):
-            return False
     except Exception:
         return False
     cleanup_carto_auxiliary_artifacts_locked(
@@ -1613,59 +1805,11 @@ def _delete_carto_job_json_if_unclaimed_locked(
     return True
 
 
-def _carto_final_cleanup_permitted_locked(base, job_path, job):
-    from . import carto_job_governance as gov
-    jid = job.get("id") or job_path.stem
-    record_path = _carto_final_record_path(base, jid)
-    try:
-        record = gov._read_json(record_path) if record_path.exists() else None
-    except Exception:
-        return False
-    if record is None:
-        return not _carto_job_requires_cache_refresh(job)
-    return (_carto_final_disposition_valid(record)
-            and record.get("job_id") == jid and record.get("path") == str(job_path)
-            and record.get("incarnation") == _carto_job_incarnation(job, job_path))
-
-
-# @beacon[
-#   id=carto-jobs@final-marker-retention,
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
-#   kind=ast,
-#   comment=Admission-mutex cleanup of discharged orphan final-obligation records only; unfinished and retained-row receipts stay pinned for recovery/deduplication.,
-# ]
-def _delete_carto_final_marker_if_discharged(base, marker):
-    """Conditional marker cleanup under the SAME admission mutex as receipts."""
-    from . import carto_job_governance as gov
-    config = get_server_config()
-    paths = governance_paths(base)
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        record = gov._read_json(marker)
-        if not _carto_final_disposition_valid(record):
-            return False
-        sweep = sweep_region_governance_locked(
-            paths.jobs_root, cooldown_seconds=config.admission.cooldown_seconds,
-            start_grace_seconds=config.admission.start_grace_seconds,
-            spawn_grace_seconds=config.admission.spawn_grace_seconds)
-        if sweep.unclassifiable_artifacts or any(c["job_id"] == record["job_id"] for c in sweep.live_claims):
-            return False
-        job_path = Path(record["path"])
-        if job_path.exists():
-            job = gov._read_json(job_path)
-            if not is_carto_job_terminal(job.get("status")) or not _carto_final_cleanup_permitted_locked(base, job_path, job):
-                return False
-            # Keep the receipt while its history row survives, including
-            # warning/failed age-GC exemptions. Otherwise the next startup
-            # would recreate debt for the very incarnation just discharged.
-            return False
-        marker.unlink(missing_ok=True)
-        return True
-
-
 def _delete_carto_job_json_if_unclaimed(
     base_path: Path,
     job_path: Path,
     job: Mapping[str, Any],
+    *, protected_ids=frozenset(), protected_paths=frozenset(),
 ) -> bool:
     """Synchronous terminal-job deletion for non-async maintenance callers."""
 
@@ -1685,6 +1829,8 @@ def _delete_carto_job_json_if_unclaimed(
             job_path=job_path,
             job=job,
             diagnostic=diagnostic,
+            protected_ids=protected_ids,
+            protected_paths=protected_paths,
         )
 
 
@@ -1780,9 +1926,43 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Manual known-terminal history cleanup, additionally pinned by unfinished final-publication responsibility and live region claims. Only valid published/skipped exact-incarnation records permit removal; marker deletion uses the same admission mutex.,
+#   comment=Joins history reads, captures immutable active and pending memory protection, then joins cleanup; terminal/live-claim predicates and lifetime identities survive history deletion.,
 # ]
 async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
+    base = base_dir_str or _get_carto_jobs_base_dir()
+    candidates = await run_carto_cpu("clear-history-inventory", _read_carto_history_candidates, base)
+    protected = _carto_gc_protection()
+    return await run_carto_cpu("clear-job-history", _clear_carto_job_history_data,
+                               base, protected_ids=protected, protected_paths=_carto_gc_paths(protected), candidates=candidates)
+
+
+def _carto_gc_protection():
+    """Loop capture AFTER candidate reads; no task or mutable table enters GC."""
+    return frozenset(_carto_inprocess_tasks) | frozenset(
+        job_id for job_id, record in _carto_final_obligations.items()
+        if record.state in {"observing", "pending", "reserved"})
+
+
+def _read_carto_history_candidates(base):
+    rows, errors = [], []
+    for path in Path(base).glob("*.json"):
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                job = json.load(handle)
+            rows.append((path, job))
+        except Exception as exc:
+            errors.append(f"{path}: unreadable/corrupt ({exc})")
+    return {"rows": rows, "errors": errors}
+
+
+def _carto_gc_paths(protected_ids):
+    # The admitted path is diagnostic identity, not a new ownership registry.
+    # A forged JSON id must not evade protection for its actual live task file.
+    return frozenset(record.path for job_id, record in _carto_final_obligations.items()
+                     if job_id in protected_ids)
+
+
+def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_paths, candidates):
     """Delete every TERMINAL CARTO job's artifacts, preserving all others.
 
     Deletion is DENY-BY-DEFAULT: a job is removed only when
@@ -1804,17 +1984,7 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     them on demand once dealt with. Both are terminal, so both are eligible
     here.)
 
-    Also sweeps orphaned per-job terminal-refresh claim files under
-    ``.refresh_claims/`` (``<job_id>.claim.json``). Historically this manual
-    path shared a blind spot with Phase 1 of ``_gc_carto_jobs``: both scan
-    ``base_path.glob("*.json")`` and filter on a ``CARTO_*`` ``type`` field,
-    which a claim file (in a subdirectory, with no ``type`` key) never
-    matches — so claim files accumulated without bound between the ~hourly GC
-    sweeps and were never touched by the widget's "Clear job history" button.
-    Final-obligation records now retain observing/pending/reserved work and
-    publication/skip receipts. Only a valid completed disposition can be
-    removed, under admission.mutex, after its history row is removed too.
-    Legacy, missing and malformed records never authorize deletion.
+    Only the immutable loop projection supplies unfinished responsibility.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -1825,25 +1995,13 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
         "deleted_jobs": 0,
         "deleted_artifacts": 0,
         "skipped_active_jobs": 0,
-        "deleted_claims": 0,
-        "errors": [],
+        "errors": list(candidates["errors"]),
     }
 
     if not base_path.exists():
         return result
 
-    # Track the ids of jobs we PRESERVE (still non-terminal) so their claim
-    # files are not swept out from under an in-flight terminal refresh below.
-    preserved_job_ids: set[str] = set()
-
-    for job_path in base_path.glob("*.json"):
-        try:
-            with job_path.open("r", encoding="utf-8") as jf:
-                job = json_module.load(jf)
-        except Exception as e:  # noqa: BLE001
-            result["errors"].append(f"{job_path}: unreadable/corrupt ({e})")
-            continue
-
+    for job_path, job in candidates["rows"]:
         if not str(job.get("type") or "").startswith("CARTO_"):
             continue
 
@@ -1851,12 +2009,9 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
         # in-flight / unrecognized / blank status (see is_carto_job_terminal).
         if not is_carto_job_terminal(job.get("status")):
             result["skipped_active_jobs"] += 1
-            jid = str(job.get("id") or job_path.stem).strip()
-            if jid:
-                preserved_job_ids.add(jid)
             continue
 
-        if not await _delete_carto_job_json_if_unclaimed_async(base_path, job_path, job):
+        if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
             result["skipped_active_jobs"] += 1
             continue
 
@@ -1865,39 +2020,10 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
         result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
         result["errors"].extend(deleted_info.get("errors") or [])
 
-    # Sweep orphaned terminal-refresh claim files under .refresh_claims/.
-    # Mirror the path resolution used by _carto_refresh_claims_dir (a subdir
-    # of base_path) WITHOUT creating it, so a manual clear never conjures the
-    # directory just to scan it. Delete any <job_id>.claim.json whose job is
-    # not currently active AND its exact responsibility is discharged. An
-    # orphaned reservation remains recovery evidence, not garbage.
-    try:
-        claims_dir = base_path / ".refresh_claims"
-        if claims_dir.exists():
-            for claim_path in claims_dir.glob("*.claim.json"):
-                try:
-                    if not claim_path.is_file():
-                        continue
-                    # Filename is "<job_id>.claim.json"; strip the .claim.json
-                    # suffix to recover the owning job id.
-                    claim_job_id = claim_path.name[: -len(".claim.json")].strip()
-                    if claim_job_id and claim_job_id in preserved_job_ids:
-                        continue
-                    if not await asyncio.to_thread(_delete_carto_final_marker_if_discharged, base_path, claim_path):
-                        continue
-                    result["deleted_claims"] += 1
-                    result["deleted_artifacts"] += 1
-                except Exception as e:  # noqa: BLE001
-                    result["errors"].append(f"{claim_path}: claim cleanup failed ({e})")
-                    continue
-    except Exception as e:  # noqa: BLE001
-        # Claim-file cleanup must never break the primary job-history clear.
-        result["errors"].append(f".refresh_claims sweep failed ({e})")
-
     try:
         config = get_server_config()
         paths = governance_paths(base_path)
-        async with async_os_lock(
+        with os_lock(
             paths.admission_mutex,
             timeout_seconds=config.governance.mutex_wait_seconds,
         ):
@@ -1913,62 +2039,22 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
 
 
 # @beacon[
-#   id=cache-refresh@_carto_refresh_claims_dir,
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
-#   kind=ast,
-#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs for config/portability. NOTE: claim files are NOT caught by Phase 1 of _gc_carto_jobs (a non-recursive *.json glob + CARTO_ type filter that a subdir claim file with no type key never matches); they are reaped two ways — age-based by _gc_carto_jobs Phase 3 (mtime sweep of .refresh_claims/*.claim.json), and on-demand by _clear_carto_job_history's manual 'Clear job history' sweep (which deletes every claim whose owning job is not currently active). Claims are tiny idempotency markers, not leases.,
-# ]
-def _carto_refresh_claims_dir() -> str:
-    """Return the directory for per-job terminal-refresh claim files.
-
-    Lives as a `.refresh_claims` subdirectory of the CARTO jobs base dir so it
-    travels with the rest of the CARTO job artifacts (same config/portable
-    resolution, same neighborhood for cleanup).
-    """
-    import os as _os
-    base = _os.path.join(_get_carto_jobs_base_dir(), ".refresh_claims")
-    try:
-        _os.makedirs(base, exist_ok=True)
-    except Exception:  # noqa: BLE001 - best-effort; claim attempts fail-open below
-        pass
-    return base
-
-
-# @beacon[
 #   id=cache-refresh@_claim_carto_terminal_refresh_jobs,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Reserve positively terminal exact incarnations in versioned final-obligation records under admission.mutex. Reservation is recoverable responsibility, never publication success.,
+#   comment=Reserves exact pending task incarnations synchronously in loop memory with one attempt token; no disk marker mutex PID or historical row supplies publication authority.,
 # ]
 def _claim_carto_terminal_refresh_jobs(obligations, *, attempt_token):
-    """Reserve exact pending incarnations; an existing file is NOT success."""
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
+    """No await separates selection from installing the exact reservations."""
     reserved = []
-    identity = gov.current_process_identity()
-    owner = {"pid": identity.pid, "pid_create_time": identity.create_time,
-             "pid_start_ticks": identity.start_ticks, "pid_boot_id": identity.boot_id}
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        for obligation in obligations:
-            path = _carto_final_record_path(base, obligation["job_id"])
-            current = gov._read_json(path)
-            if (current.get("state") != "pending" or
-                    current.get("incarnation") != obligation["incarnation"] or
-                    not _carto_final_proof_valid(current)):
-                continue
-            current = {**current, "state": "reserved", "attempt_token": attempt_token,
-                       "owner": owner}
-            gov.atomic_write_json(path, current)
-            reserved.append(current)
+    for obligation in obligations:
+        current = _carto_final_obligations.get(obligation["job_id"])
+        if (current is None or current.state != "pending" or current.incarnation != obligation["incarnation"]
+                or not _carto_final_proof_valid(current.snapshot())):
+            continue
+        current.state, current.attempt_token = "reserved", attempt_token
+        reserved.append(current.snapshot())
     return reserved
-
-
-def _carto_final_record_path(base, job_id):
-    if not isinstance(job_id, str) or not job_id or "/" in job_id or "\\" in job_id:
-        raise ValueError("invalid final obligation job id")
-    return Path(base) / ".refresh_claims" / f"{job_id}.claim.json"
 
 
 def _carto_final_proof_valid(record):
@@ -1976,8 +2062,8 @@ def _carto_final_proof_valid(record):
     return (record.get("schema_version") == 2 and record.get("relevant") is True
             and isinstance(record.get("incarnation"), str) and bool(record["incarnation"])
             and isinstance(record.get("path"), str) and bool(record["path"])
-            and isinstance(proof, dict) and is_carto_job_terminal(proof.get("status"))
-            and proof.get("kind") in {"persisted_terminal", "governance_recovery"})
+            and isinstance(proof, Mapping) and is_carto_job_terminal(proof.get("status"))
+            and proof.get("kind") in {"persisted_terminal", "governance_recovery", "task_terminal"})
 
 
 def _carto_final_disposition_valid(record):
@@ -1986,13 +2072,13 @@ def _carto_final_disposition_valid(record):
     if record.get("state") == "skipped_policy":
         return record.get("skip_reason") == "cache_refresh_skip_toggle_active"
     receipt = record.get("receipt")
-    return (record.get("state") == "published" and isinstance(receipt, dict)
+    return (record.get("state") == "published" and isinstance(receipt, Mapping)
             and _carto_final_receipt_valid(receipt)
             and receipt["account_scope_id"] == record.get("account_scope_id"))
 
 
 def _carto_final_receipt_valid(receipt):
-    return (isinstance(receipt, dict) and receipt.get("publication_kind") == "full_refresh"
+    return (isinstance(receipt, Mapping) and receipt.get("publication_kind") == "full_refresh"
             and receipt.get("status") == "published" and receipt.get("new_fetch") is True
             and receipt.get("adopted") is True
             and all(isinstance(receipt.get(k), str) and receipt[k] for k in
@@ -2005,99 +2091,15 @@ def _carto_final_receipt_valid(receipt):
 #   id=cache-refresh@observe-final-obligations,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Persist latched relevance and positive terminal evidence; reconcile restart reservations via existing identity authority, never omission or age.,
+#   comment=Projects the loop lifetime table and recovers an interrupted nonlive reservation without file scans PID classification or historical debt; published skipped and irrelevant identities are never reset by observation.,
 # ]
-def _observe_carto_final_obligations(inventory):
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
-    uncertain = list(inventory["uncertain"])
-    observations = inventory["observations"]
-    # The same obligation view retains known identities if both directory
-    # inventories transiently omit their artifacts. Disk remains the durable
-    # record authority; a restart loads it, not this process-local view.
-    records = {jid: dict(record) for jid, record in _carto_final_observed_records.items()}
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        directory = base / ".refresh_claims"
-        record_paths = ([p for p in directory.iterdir() if p.name.endswith(".claim.json")]
-                        if directory.exists() else [])
-        for path in record_paths:
-            jid = path.name[:-len(".claim.json")]
-            try:
-                record = gov._read_json(path)
-                if record.get("schema_version") == 2 and record.get("job_id") == jid:
-                    records[jid] = record
-                elif not any(o["job_id"] == jid for o in observations):
-                    uncertain.append(f"{path}: unproven legacy/malformed obligation")
-            except Exception as exc:
-                if not any(o["job_id"] == jid for o in observations):
-                    uncertain.append(f"{path}: {exc}")
-        for observation in observations:
-            jid = observation["job_id"]
-            if sum(o["job_id"] == jid for o in observations) != 1:
-                continue
-            if any(r.get("path") == observation["path"] and r.get("job_id") != jid
-                   for r in records.values()):
-                # Identity drift in a known file is corrupt observation, not
-                # admission of a second job incarnation at that same path.
-                continue
-            if observation["relevant"] and jid not in records:
-                records[jid] = {"schema_version": 2, "job_id": jid,
-                                "incarnation": observation["incarnation"],
-                                "path": observation["path"], "relevant": True,
-                                "account_scope_id": observation["account_scope_id"],
-                                "state": "observing", "terminal_proof": None}
-        for jid, record in records.items():
-            before = dict(record)
-            matches = [o for o in observations if o["job_id"] == jid or o["path"] == record.get("path")]
-            if len(matches) == 1:
-                observation = matches[0]
-                if (observation["job_id"] != jid or not observation["relevant"] or
-                        observation["incarnation"] != record.get("incarnation")):
-                    record.update(state="uncertain", terminal_proof=None,
-                                  diagnostic="latched identity/relevance changed")
-                elif observation["terminal_proof"] is None:
-                    record.update(state="observing", terminal_proof=None)
-                    record.pop("receipt", None)
-                else:
-                    record["terminal_proof"] = observation["terminal_proof"]
-                    record.pop("diagnostic", None)
-                    if not _carto_final_disposition_valid(record) and record.get("state") != "reserved":
-                        record["state"] = "pending"
-            elif matches:
-                record.update(state="uncertain", terminal_proof=None,
-                              diagnostic="ambiguous job identity")
-            elif not _carto_final_proof_valid(record):
-                record.update(state="uncertain", diagnostic="job omitted without terminal proof")
-
-            if (_carto_final_proof_valid(record) and record.get("state") != "reserved"
-                    and not _carto_final_disposition_valid(record)):
-                record["state"] = "pending"
-
-            if record.get("state") == "reserved":
-                token = record.get("attempt_token")
-                owner = record.get("owner") or {}
-                own = gov.StoredOwnerIdentity.from_claim_dict(owner)
-                current = gov.current_process_identity()
-                same_owner = (own.pid == current.pid and own.start_ticks == current.start_ticks
-                              and own.boot_id == current.boot_id)
-                if (same_owner and token not in _carto_final_live_attempts) or gov.classify_owner_liveness(own) == "dead":
-                    record.update(state="pending", diagnostic="interrupted final attempt recovered")
-                elif token not in _carto_final_live_attempts:
-                    uncertain.append(f"{jid}: live/unknown foreign final reservation")
-            if record.get("state") in {"observing", "uncertain"}:
-                uncertain.append(f"{jid}: {record.get('diagnostic', 'mutation work not terminal')}")
-            path = _carto_final_record_path(base, jid)
-            # Discovery and meaningful changes only, not a full mirror per poll.
-            try:
-                stored = gov._read_json(path)
-            except Exception:
-                stored = None
-            if before != record or stored != record:
-                gov.atomic_write_json(path, record)
-    return {"records": list(records.values()), "uncertain": uncertain,
-            "complete": inventory["complete"]}
+def _observe_carto_final_obligations(inventory=None):
+    """The optional old inventory argument is inert, never a debt source."""
+    for record in _carto_final_obligations.values():
+        if record.state == "reserved" and record.attempt_token not in _carto_final_live_attempts:
+            record.state, record.diagnostic = "pending", "interrupted final attempt recovered"
+    return {"records": [record.snapshot() for record in _carto_final_obligations.values()],
+            "uncertain": [], "complete": True}
 
 
 # @beacon[
@@ -2105,15 +2107,10 @@ def _observe_carto_final_obligations(inventory):
 #   role=⚡ _refresh_carto_job_tracker_once(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Serialize before off-loop scan through conservative durable observation and exact final-batch extraction; only positive stop proofs reserve work, execution receipts discharge it.,
+#   comment=Recovers the actual completed coordinator then reserves pending exit-door responsibilities atomically on-loop; file history cannot create debt or block unrelated terminal healing and only exact qualifying coordinator receipts discharge the batch.,
 # ]
 async def _refresh_carto_job_tracker_once() -> None:
-    """Ordered conservative observation, fixed-batch reservation, then scheduling.
-
-    Neither omission nor a scheduling acknowledgment discharges responsibility.
-    The tracker lock starts BEFORE the off-loop scan and ends after extraction;
-    no publication/network wait holds it.
-    """
+    """Memory selection and reservation, then the existing coordinator handoff."""
     global _carto_jobs_tracker_initialized
     global _carto_job_states
     global _carto_active_cache_jobs
@@ -2128,24 +2125,17 @@ async def _refresh_carto_job_tracker_once() -> None:
         # Reconcile even if the task's done callback could not be scheduled.
         await _recover_nodes_export_refresh_task(task)
     async with _carto_jobs_lock:
-        try:
-            inventory = await asyncio.to_thread(_scan_carto_job_files, include_inventory=True)
-            observed = await asyncio.to_thread(_observe_carto_final_obligations, inventory)
-        except Exception as exc:
-            _carto_jobs_quiescent_event.clear()
-            log_event(f"CARTO final inventory uncertain: {exc}", "CARTO")
-            return
+        observed = _observe_carto_final_obligations()
         records = observed["records"]
-        _carto_final_observed_records = {r["job_id"]: dict(r) for r in records}
         _carto_jobs_tracker_initialized = True
         _carto_job_states = {r["job_id"]: r["state"] for r in records}
-        _carto_active_cache_jobs = {r["job_id"] for r in records if r["state"] in {"observing", "uncertain"}}
+        _carto_active_cache_jobs = ({r["job_id"] for r in records if r["state"] == "observing"}
+                                   | {job_id for job_id, task in _carto_inprocess_tasks.items() if not task.done()})
         _carto_pending_terminal_cache_jobs = {r["job_id"] for r in records if r["state"] in {"pending", "reserved"}}
-        if observed["uncertain"] or not observed["complete"]:
+        if _carto_active_cache_jobs or _carto_pending_terminal_cache_jobs:
             _carto_jobs_quiescent_event.clear()
-            log_event("CARTO final inventory uncertain: " + "; ".join(observed["uncertain"]), "CARTO")
-            return
-        _carto_jobs_quiescent_event.set()
+        else:
+            _carto_jobs_quiescent_event.set()
         if _carto_final_live_attempts or any(r["state"] == "reserved" for r in records):
             return
         pending = [r for r in records if r["state"] == "pending"]
@@ -2153,30 +2143,15 @@ async def _refresh_carto_job_tracker_once() -> None:
             return
         token = uuid.uuid4().hex
         _carto_final_live_attempts.add(token)
-        try:
-            # Shield the handoff: cancellation must not outlive an unobserved
-            # thread that is still writing reservations.
-            reserve_task = asyncio.create_task(asyncio.to_thread(
-                _claim_carto_terminal_refresh_jobs, pending, attempt_token=token))
-            try:
-                reserved = await asyncio.shield(reserve_task)
-            except asyncio.CancelledError:
-                reserved = await reserve_task
-                await _finish_carto_final_batch(reserved, token, error="reservation cancelled")
-                raise
-        except BaseException:
-            # A partial reservation write is recoverable on the next scan;
-            # no live work exists once this token leaves the set.
-            _carto_final_live_attempts.discard(token)
-            raise
+        reserved = _claim_carto_terminal_refresh_jobs(pending, attempt_token=token)
     if not reserved:
         _carto_final_live_attempts.discard(token)
         return
     handed_off = False
     try:
         request_task = asyncio.create_task(_request_nodes_export_cache_refresh_async(
-            reason="Detached CARTO jobs completed: " + ", ".join(r["job_id"] for r in reserved),
-            source="carto:detached-drain",
+            reason="Cartographer daemon jobs completed: " + ", ".join(r["job_id"] for r in reserved),
+            source="carto:inprocess-drain",
             refresh_kind="system", toggle_eligible=True, require_new_fetch=True,
             final_obligations=reserved, attempt_token=token,
         ))
@@ -2206,65 +2181,155 @@ async def _refresh_carto_job_tracker_once() -> None:
 #   id=cache-refresh@final-batch-receipt,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Exact token/incarnation final obligation transition under admission.mutex; unmatched callbacks release neither durable responsibility nor the live attempt; publication requires new-fetch receipt and adoption.,
+#   comment=Exact job incarnation and attempt-token transition in loop memory; stale or foreign completions cannot discharge responsibility or release another live token and publication requires the original full new-fetch adopted same-account receipt.,
 # ]
 def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skipped=None, error=None):
-    from . import carto_job_governance as gov
-    base = Path(_get_carto_jobs_base_dir())
-    paths = governance_paths(base)
-    config = get_server_config()
     release_attempt = False
-    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
-        for obligation in obligations:
-            try:
-                path = _carto_final_record_path(base, obligation["job_id"])
-                record = gov._read_json(path)
-                if (record.get("state") != "reserved" or record.get("attempt_token") != token
-                        or record.get("incarnation") != obligation["incarnation"]):
-                    continue
-                release_attempt = True
-                qualifies = (_carto_final_proof_valid(record) and _carto_final_receipt_valid(receipt)
-                             and record.get("account_scope_id") in (None, receipt["account_scope_id"]))
-                if qualifies and not error:
-                    record.update(state="published", receipt=receipt,
-                                  account_scope_id=receipt["account_scope_id"])
-                    record.pop("diagnostic", None)
-                elif skipped == "cache_refresh_skip_toggle_active" and _carto_final_proof_valid(record):
-                    record.update(state="skipped_policy", skip_reason=skipped)
-                else:
-                    record.update(state="pending", diagnostic=error or "nonqualifying final execution")
-                gov.atomic_write_json(path, record)
-            except Exception as exc:
-                release_attempt = True
-                # Durable reserved proof remains pending responsibility. A
-                # normal observation recovers the now non-live exact attempt.
-                log_event(f"Final CARTO receipt persistence failed: {exc}", "CARTO")
+    for obligation in obligations:
+        record = _carto_final_obligations.get(obligation["job_id"])
+        if (record is None or record.state != "reserved" or record.attempt_token != token
+                or record.incarnation != obligation["incarnation"]):
+            continue
+        release_attempt = True
+        qualifies = (_carto_final_proof_valid(record.snapshot()) and _carto_final_receipt_valid(receipt)
+                     and record.account_scope_id == receipt["account_scope_id"])
+        if qualifies and not error:
+            record.state, record.receipt, record.diagnostic = "published", MappingProxyType(dict(receipt)), None
+        elif skipped == "cache_refresh_skip_toggle_active" and _carto_final_proof_valid(record.snapshot()):
+            record.state, record.skip_reason, record.diagnostic = "skipped_policy", skipped, None
+        else:
+            record.state, record.diagnostic = "pending", error or "nonqualifying final execution"
+        _carto_job_states[record.job_id] = record.state
+        if record.state in {"published", "skipped_policy"}:
+            _carto_pending_terminal_cache_jobs.discard(record.job_id)
+        else:
+            _carto_pending_terminal_cache_jobs.add(record.job_id)
+    _sync_carto_quiescent_view()
     return release_attempt
 
 
 async def _finish_carto_final_batch(obligations, token, **outcome):
-    release_attempt = True  # storage failure must remain recoverable by normal observation
+    if _finish_carto_final_batch_locked(obligations, token, **outcome):
+        _carto_final_live_attempts.discard(token)
+
+
+def _register_carto_final_obligation(spec):
+    current = _carto_final_obligations.get(spec.job_id)
+    if current is None:
+        _carto_final_obligations[spec.job_id] = CartoFinalObligation(
+            spec.job_id, str(spec.job_file), "claim:" + spec.claim_id, spec.account_scope_id,
+        )
+        _carto_active_cache_jobs.add(spec.job_id)
+        _carto_job_states[spec.job_id] = "observing"
+        _carto_jobs_quiescent_event.clear()
+    elif (current.incarnation, current.path, current.account_scope_id) != (
+        "claim:" + spec.claim_id, str(spec.job_file), spec.account_scope_id,
+    ):
+        log_event(f"Duplicate Cartographer job identity ignored: {spec.job_id}", "CARTO")
+
+
+def _record_carto_task_terminal(spec, control, status_snapshot):
+    """The exit door alone latches proof/relevance, never a scanner or PID."""
+    _register_carto_final_obligation(spec)
+    registered = _carto_job_controls.get(spec.job_id)
+    if registered is not None and registered is not control:
+        log_event(f"Mismatched Cartographer terminal task ignored: {spec.job_id}", "CARTO")
+        return
+    record = _carto_final_obligations[spec.job_id]
+    if (record.incarnation, record.path, record.account_scope_id) != (
+        "claim:" + spec.claim_id, str(spec.job_file), spec.account_scope_id,
+    ) or record.state != "observing":
+        return
+    record.relevant = control.may_have_workflowy_effects
+    record.terminal_proof = MappingProxyType({"kind": "task_terminal", "status": status_snapshot["status"],
+                                              "job_status": status_snapshot})
+    record.state = "pending" if record.relevant else "irrelevant"
+    _carto_job_states[spec.job_id] = record.state
+    if spec.job_id not in _carto_inprocess_tasks:
+        _carto_active_cache_jobs.discard(spec.job_id)
+    if record.relevant:
+        _carto_pending_terminal_cache_jobs.add(spec.job_id)
+    _sync_carto_quiescent_view()
+
+
+def _sync_carto_quiescent_view():
+    # Diagnostic projection only: never an admission/lock/drain bypass.
+    if _carto_active_cache_jobs or _carto_pending_terminal_cache_jobs:
+        _carto_jobs_quiescent_event.clear()
+    else:
+        _carto_jobs_quiescent_event.set()
+
+
+def _carto_has_final_responsibility():
+    return any(record.state in {"pending", "reserved"} for record in _carto_final_obligations.values())
+
+
+# @beacon[
+#   id=carto-runtime@ensure-final-delivery,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Hands terminal memory responsibility to one actual admitted delivery child while the exiting job token is still live; spawn failure leaves pending debt for the serving watcher and never recreates a job or releases responsibility from status files.,
+# ]
+def _ensure_carto_final_delivery():
+    global _carto_final_delivery_task
+    if not _carto_has_final_responsibility():
+        return
+    if _carto_final_delivery_task is not None and not _carto_final_delivery_task.done():
+        return
+    from .coherence.operation_cache import create_isolated_context_task
+    controller = daemon_lifecycle.active_lifecycle()
+    coroutine = _deliver_carto_final_obligations()
     try:
-        task = asyncio.create_task(asyncio.to_thread(
-            _finish_carto_final_batch_locked, obligations, token, **outcome))
-        try:
-            release_attempt = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            release_attempt = await task
-            raise
+        task = (controller.spawn_admitted_child("carto-final-delivery", coroutine)
+                if controller is not None else create_isolated_context_task(coroutine))
+    except BaseException as exc:
+        coroutine.close()
+        log_event(f"Cartographer final delivery could not be scheduled: {exc}", "CARTO")
+        return
+    _carto_final_delivery_task = task
+    def done(finished):
+        if not finished.cancelled():
+            finished.exception()
+    task.add_done_callback(done)
+    if controller is not None:
+        controller.track_background_task(task, "carto-final-delivery")
+
+
+# @beacon[
+#   id=carto-runtime@deliver-final-obligations,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Retains an actual accounted task until terminal obligations are published skipped or irrelevant; attempts use the existing coordinator and failures wait for the existing watcher tick Event in serving or drain with no new timer backoff or graph grant.,
+# ]
+async def _deliver_carto_final_obligations():
+    global _carto_final_delivery_task
+    try:
+        while _carto_has_final_responsibility():
+            # A watcher tick DURING an attempt remains set for the next pass.
+            _carto_final_retry_event.clear()
+            try:
+                await _refresh_carto_job_tracker_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(f"Cartographer final delivery attempt failed: {exc}", "CARTO")
+            if _carto_has_final_responsibility():
+                await _carto_final_retry_event.wait()
     finally:
-        if release_attempt:
-            _carto_final_live_attempts.discard(token)
+        if _carto_final_delivery_task is asyncio.current_task():
+            _carto_final_delivery_task = None
 
 
 # @beacon[
 #   id=carto-governance@server-sweep-triggers,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Watcher and startup trigger adapter for the single A1 governance sweep; supplies configured grace/cooldown values, loud diagnostics, and claim-aware terminal/orphan auxiliary cleanup without introducing a parallel lifecycle loop.,
+#   comment=Watcher and startup adapter for the existing governance sweep; publishes its claim-footprint observation within the same locked span for interactive region tests and retains configured grace/cooldown diagnostics and auxiliary cleanup without another scan or lifecycle loop.,
 # ]
 async def _sweep_carto_governance(trigger: str) -> None:
-    """Invoke the one substantive governance sweep for a named server trigger."""
+    """Run the existing sweep and publish its interim claim observation."""
+
+    from .carto_job_governance import publish_interactive_carto_claims
 
     config = get_server_config()
 
@@ -2276,13 +2341,14 @@ async def _sweep_carto_governance(trigger: str) -> None:
         paths.admission_mutex,
         timeout_seconds=config.governance.mutex_wait_seconds,
     ):
-        sweep_region_governance_locked(
+        sweep = sweep_region_governance_locked(
             paths.jobs_root,
             cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
             spawn_grace_seconds=config.admission.spawn_grace_seconds,
             diagnostic=diagnostic,
         )
+        publish_interactive_carto_claims(sweep, jobs_root=paths.jobs_root)
         cleanup_carto_auxiliary_artifacts_locked(
             paths.jobs_root,
             orphan_grace_seconds=config.admission.orphan_grace_seconds,
@@ -2295,12 +2361,6 @@ async def _sweep_carto_governance(trigger: str) -> None:
 # ]
 
 
-# @beacon[
-#   id=cache-refresh@_carto_jobs_watcher_loop,
-#   role=⚡ _carto_jobs_watcher_loop(),
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
-#   kind=ast,
-# ]
 _CARTO_JOB_GC_INTERVAL_S = 600.0
 _carto_job_gc_last_started = float("-inf")
 _carto_job_gc_task: asyncio.Task | None = None
@@ -2336,23 +2396,43 @@ def _maybe_start_carto_job_gc() -> bool:
 async def _run_carto_job_gc_pass() -> None:
     """One GC pass off the event loop; failures are logged, never raised."""
     try:
-        await asyncio.to_thread(_gc_carto_jobs, _get_carto_jobs_base_dir())
+        base = _get_carto_jobs_base_dir()
+        candidates = await run_carto_cpu("gc-history-inventory", _read_carto_history_candidates, base)
+        protected = _carto_gc_protection()
+        await run_carto_cpu("job-history-gc", _gc_carto_jobs, base, protected_ids=protected,
+                            protected_paths=_carto_gc_paths(protected), candidates=candidates)
     except Exception as e:  # noqa: BLE001
         log_event(f"CARTO job GC pass failed: {e}", "CARTO")
 
 
+# @beacon[
+#   id=cache-refresh@_carto_jobs_watcher_loop,
+#   role=⚡ _carto_jobs_watcher_loop(),
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
+#   kind=ast,
+#   comment=The existing one-second tick notifies final delivery in serving and draining states; drain starts no sweep or GC while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps the retained governance sweep and history GC without using files as task completion authority.,
+# ]
 async def _carto_jobs_watcher_loop() -> None:
-    """Poll detached CARTO job JSON state and aggregate completion events."""
+    """Notify delivery on the existing cadence; never start maintenance at EXITING."""
     while True:
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None and controller.phase == "exiting":
+            return
+        _carto_final_retry_event.set()
+        if controller is not None and controller.phase == "draining":
+            await asyncio.sleep(1.0)
+            continue
         try:
-            await _sweep_carto_governance("watcher sweep")
-            await _refresh_carto_job_tracker_once()
-            _maybe_start_carto_job_gc()
+            async with daemon_lifecycle.operation_accounting("carto-watcher-maintenance"):
+                await _sweep_carto_governance("watcher sweep")
+                await _refresh_carto_job_tracker_once()
+                _ensure_carto_final_delivery()
+                _maybe_start_carto_job_gc()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             log_event(
-                f"Detached CARTO job watcher loop error: {e}",
+                f"Cartographer job watcher loop error: {e}",
                 "CARTO",
             )
         await asyncio.sleep(1.0)
@@ -3150,10 +3230,11 @@ async def _maybe_create_ast_beacon_from_tags(
 #   role=⚡ _handle_refresh_file_node(data, websocket),
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
+#   comment=Classifies FILE versus AST and freezes preparation bytes; AST claim geometry is its containing FILE before B0 and the common daemon task holds that complete subtree through preparation refresh and finalization.,
 # ]
 @_ws_cache_boundary("ws:refresh_file_node")
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
-    """Classify FILE versus AST first, then run the §18 L1/L3 governed flow."""
+    """Classify L1/L3, claim the real FILE, then schedule one whole-life task."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
     if not node_id:
         await websocket.send(
@@ -3170,7 +3251,7 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     # U5: the F12+1 popup's confirmed override row is the ONLY sender of
     # force:true; an absent/falsy key means a normal guarded run (older
     # extensions never send it).  Forwarded into the job JSON via
-    # extra_job_fields, read back by the detached worker.
+    # extra_job_fields, read back by the common daemon task.
     _force_fields = {"force": True} if data.get("force") else None
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes() or []
@@ -3260,8 +3341,12 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
             )
         )
         return
+    from .client.api_client_nexus import _resolve_carto_refresh_root
     initial_footprint = compute_footprint(
-        str(target["source_path"]), node_id, cache_by_id, kind="file"
+        str(target["source_path"]), _resolve_carto_refresh_root(
+            cache_by_id, node_id, source_regime="standard", source_path_override=None,
+        ),
+        cache_by_id, kind="file",
     )
     frozen_payload = {"node_id": node_id, "name": frozen_name, "note": frozen_note}
     digest = derive_preparation_input_digest("ast_beacon_write", node_id, frozen_name, frozen_note)
@@ -3343,12 +3428,13 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
 #   role=⚡ _handle_refresh_folder_node(data, websocket),
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
+#   comment=Normalizes every FOLDER action to the common claimed daemon task; legacy carto_async values never select inline request-body work or a worker process and the confirmed per-run force flag is retained.,
 # ]
 @_ws_cache_boundary("ws:refresh_folder_node")
 async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FOLDER subtree.
 
-    Every request launches a detached CARTO_REFRESH folder job. Legacy
+    Every request launches a CARTO_REFRESH daemon task. Legacy
     false/missing ``carto_async`` values are normalized rather than treated as
     permission to reconcile inline.
     """
@@ -3367,15 +3453,15 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
         return
 
     # Phase 0 compatibility normalization: every FOLDER action launches the
-    # detached worker, even for old clients that omit or clear carto_async.
+    # daemon task, even for old clients that omit or clear carto_async.
     if not data.get("carto_async"):
         log_event(
             f"_handle_refresh_folder_node: normalizing legacy carto_async={data.get('carto_async')!r} "
-            f"to detached FOLDER refresh for {node_id}",
+            f"to daemon-task FOLDER refresh for {node_id}",
             "WS_HANDLER",
         )
     # U5: forward the popup's confirmed override row only (absent = normal
-    # guarded run); the detached worker reads force from the job JSON.
+    # guarded run); the daemon task reads force from the job JSON.
     _force_fields = {"force": True} if data.get("force") else None
     async_result = await _start_carto_refresh_job(
         root_uuid=str(node_id),
@@ -3606,41 +3692,25 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
 #   role=⚡ _handle_generate_markdown_file(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Resolves the enclosing Markdown FILE and returns the common task acknowledgement after the existing PRE selection and admission; all Markdown phases and phase8 share the same daemon task client view claim and whole-FILE grant.,
 # ]
 @_ws_cache_boundary("ws:generate_markdown_file")
 async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to generate/regenerate Markdown on disk from a subtree.
 
-    THIN LAUNCHER (May 2026 redesign; governed 2026):
-        Launches a detached weave_worker.py subprocess in `markdown_generate`
-        mode through the governed MARKDOWN_GENERATE launch authority. Returns
-        immediately with a job_id; the actual 8-phase pipeline runs in
-        the worker process and reports progress via cartographer_jobs/
-        JSON files (which the GLIMPSE widget polls).
-
-        Why this design: see Workflowy doc node
-            "4 CARTO BACKGROUND WORKERS & CACHE QUIESCENCE"
-        Specifically the section " History: why F12+3 was originally broken".
-
-        The previous implementation ran the entire 8-phase pipeline inline
-        in the MCP server's WebSocket event loop, which blocked all other
-        MCP traffic (chat tool calls, F9, etc.) for 5-10 minutes per F12+3
-        invocation and triggered "MCP server returned no results" errors
-        in TypingMind after 60s.
-
-    Freshness + admission (2026 governance):
-        The governed launcher owns the required pre-admission /nodes-export
-        FRESHNESS read (PRE; the widget's skip toggle skips only that read)
-        and takes a whole-life region claim before spawn. Overlap safety is
-        owned by claim admission -- there is NO machine-wide CARTO quiescence
-        gate, and the detached worker never self-refreshes the snapshot.
+    The governed MARKDOWN_GENERATE launcher returns a job_id after PRE
+    freshness and claim admission. The daemon task holds the actual FILE
+    through regeneration, inline phase 8 and finalization; CPU/disk phases
+    run off-loop while progress remains in the same widget row. No worker
+    process or independently admitted phase-8 child is launched. The skip
+    toggle skips only the freshness read, never ownership or the usable view.
     """
     node_id = data.get("node_id")
     if not node_id:
         return
 
     try:
-        # PRE freshness, exact-intent gate, footprint, admission, and spawn are
+        # PRE freshness, exact-intent gate, footprint, admission, and scheduling are
         # transport-neutral inside the governed MARKDOWN_GENERATE launcher.
         # ZOOM-SAFE FILE RESOLUTION (generic, applies to EVERY single-F12+3
         # dispatch path). The client may send the UUID of a descendant heading
@@ -3672,7 +3742,7 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
                 "WS_HANDLER",
             )
 
-        # Launch detached worker subprocess. Returns immediately with job_id.
+        # Schedule the daemon task. Returns immediately with job_id.
         async_result = await _start_carto_markdown_generate_job(root_uuid=target_uuid)
 
         log_event(
@@ -3882,44 +3952,13 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 
 
 # @beacon[
-#   id=carto-rev-mat@_handle_materialize_markdown_file,
-#   role=⚡ _handle_materialize_markdown_file(data, websocket),
+#   id=carto-runtime@single-materialize-plan,
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
+#   comment=Plans the existing single-node materialization on captured cache rows and plain gesture data off-loop; preserves ancestor overlay child refusal metadata stripping target resolution and collision naming without a client or graph effect.,
 # ]
-@_ws_cache_boundary("ws:materialize_markdown_file")
-async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
-    """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
-    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
-    if not node_id:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "error": "No node_id provided in materialize_markdown_file payload",
-                }
-            )
-        )
-        return
-    node_id = str(node_id)
-    keep_generated_file = bool(data.get("keep_generated_file"))
-    discard_generated_file = bool(data.get("discard_generated_file"))
-    if keep_generated_file and discard_generated_file:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "keep_generated_file and discard_generated_file cannot both be true.",
-                }
-            )
-        )
-        return
-
-    client = get_client()
-    all_nodes = client._get_nodes_export_cache_nodes() or []
+def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file, discard_generated_file):
+    """Owned intent only; the unchanged getter, proof and admissions stay on-loop."""
     cache_by_id = {
         str(node["id"]): dict(node)
         for node in all_nodes
@@ -3943,17 +3982,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     if any(
         str(node.get("parent_id") or node.get("parentId") or "") == node_id for node in all_nodes
     ):
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "Refusing to materialize a node that has children.",
-                }
-            )
-        )
-        return
+        return {"error": "Refusing to materialize a node that has children."}
 
     cached = cache_by_id.get(node_id)
     if "node_name" in data:
@@ -3967,30 +3996,10 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     elif cached is not None:
         frozen_note = str(cached.get("note") or cached.get("no") or "")
     else:
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "node_note was omitted and could not be resolved once before digest.",
-                }
-            )
-        )
-        return
+        return {"error": "node_note was omitted and could not be resolved once before digest."}
     body = _strip_leading_cartographer_metadata_block(frozen_note)
     if not body.strip():
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": "No Markdown body remains after stripping Cartographer metadata.",
-                }
-            )
-        )
-        return
+        return {"error": "No Markdown body remains after stripping Cartographer metadata."}
     note_to_write = _inject_leading_text_heading_if_needed(body)
 
     from .client.api_client_nexus import (
@@ -4006,30 +4015,10 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
             default_folder=(data.get("default_markdown_folder") or None),
         )
     except Exception as exc:  # noqa: BLE001
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": str(exc),
-                }
-            )
-        )
-        return
+        return {"error": str(exc)}
     target_dir = str(target.get("target_dir") or "")
     if not target_dir or not os.path.isdir(target_dir):
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "materialize_markdown_file_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": f"Resolved target directory does not exist: {target_dir!r}",
-                }
-            )
-        )
-        return
+        return {"error": f"Resolved target directory does not exist: {target_dir!r}"}
 
     node_stem = os.path.splitext(_sanitize_markdown_filename(frozen_name))[0]
     filebase = find_filebase_from_ancestors(node_id=node_id, nodes_by_id=cache_by_id)
@@ -4070,8 +4059,57 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         new_note = f"Path: {path_value}"
         extra = {}
 
+    return {"cache_by_id": cache_by_id, "frozen_note": frozen_note, "note_to_write": note_to_write,
+            "abs_path": abs_path, "new_note": new_note, "source_regime": source_regime,
+            "footprint_path": footprint_path, "extra": extra, "filebase": filebase,
+            "is_temporary": is_temporary}
+
+
+# @beacon[
+#   id=carto-rev-mat@_handle_materialize_markdown_file,
+#   role=⚡ _handle_materialize_markdown_file(data, websocket),
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
+#   kind=ast,
+#   comment=Captures cache rows on-loop then joins single-node materialization planning digest and reply data work; admission and graph effects stay in the owning task whose original-target grant covers joined disk output before note and cache updates.,
+# ]
+@_ws_cache_boundary("ws:materialize_markdown_file")
+async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
+    """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
+    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
+    if not node_id:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result", "success": False,
+            "error": "No node_id provided in materialize_markdown_file payload",
+        }))
+        return
+    node_id = str(node_id)
+    keep_generated_file = bool(data.get("keep_generated_file"))
+    discard_generated_file = bool(data.get("discard_generated_file"))
+    if keep_generated_file and discard_generated_file:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result", "success": False, "node_id": node_id,
+            "error": "keep_generated_file and discard_generated_file cannot both be true.",
+        }))
+        return
+
+    client = get_client()
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    plan = await run_carto_cpu("materialize:plan", _plan_carto_single_materialize,
+                               all_nodes, data, node_id, keep_generated_file, discard_generated_file)
+    if "error" in plan:
+        await websocket.send(await run_carto_cpu("materialize:reply", json.dumps, {
+            "action": "materialize_markdown_file_result", "success": False,
+            "node_id": node_id, "error": plan["error"],
+        }))
+        return
+    cache_by_id, frozen_note, note_to_write = plan["cache_by_id"], plan["frozen_note"], plan["note_to_write"]
+    abs_path, new_note, source_regime = plan["abs_path"], plan["new_note"], plan["source_regime"]
+    footprint_path, extra, filebase = plan["footprint_path"], plan["extra"], plan["filebase"]
+    is_temporary = plan["is_temporary"]
+    if discard_generated_file:
+        keep_generated_file = False
     initial_footprint = compute_footprint(footprint_path, node_id, cache_by_id, kind="file")
-    digest = derive_preparation_input_digest(
+    digest = await run_carto_cpu("materialize:digest", derive_preparation_input_digest,
         "materialize",
         node_id,
         frozen_note,
@@ -4094,10 +4132,11 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         ):
             path = str(payload["abs_path"])
             text = str(payload["note_to_write"])
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(text)
-                if not text.endswith("\n"):
-                    handle.write("\n")
+            from .markdown_generate_pipeline import _write_generated_markdown
+            await run_carto_cpu("materialize-write", _write_generated_markdown, path, text, ensure_newline=True)
+            context = current_carto_job_context()
+            if context is not None:
+                context.job_control.may_have_workflowy_effects = True
             await client.update_node(
                 node_id=str(payload["node_id"]),
                 request=NodeUpdateRequest(note=str(payload["new_note"])),
@@ -4144,7 +4183,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         "filebase": filebase,
         **(result if isinstance(result, dict) else {"success": False, "error": str(result)}),
     }
-    await websocket.send(json.dumps(response))
+    await websocket.send(await run_carto_cpu("materialize:reply", json.dumps, response))
 
 
 # @beacon[
@@ -4690,7 +4729,7 @@ def _collect_bulk_f12p3_markdown_file_nodes(
 #   role=⚡ _handle_bulk_generate_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk F12+3 execution handler (action=bulk_generate_markdown). Performs ONE gesture-level /nodes-export freshness read (L9 GESTURE) before any cache walk or child launch, builds the tree (walk_mode='visible' -> client visible_tree payload; 'all' -> cache subtree via _build_cache_subtree_for_bulk_materialize), runs _collect_bulk_f12p3_markdown_file_nodes to gather every Markdown FILE node, then fires ONE INDEPENDENT detached _start_carto_markdown_generate_job per file (N widget status lines, no parent coordinator -- per Dan). Every child consumes the one shared gesture snapshot and admits/claims its own region independently; this handler does not block.,
+#   comment=Bulk F12+3 retains one gesture selection then joins cache-tree collection and aggregate reply serialization off-loop; independent daemon tasks consume the shared live basis and own FILE grants through inline phase8 without a worker or second freshness request.,
 # ]
 @_ws_cache_boundary("ws:bulk_generate_markdown")
 async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
@@ -4758,11 +4797,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
             return
 
     # --- Collect Markdown FILE nodes --------------------------------------
-    md_files = _collect_bulk_f12p3_markdown_file_nodes(
-        root=walk_root,
-        child_getter=lambda n: n.get("children") or [],
-        note_getter=lambda n: n.get("note") or n.get("no") or "",
-    )
+    md_files = await run_carto_cpu("bulk-markdown:collect", _collect_carto_bulk_nodes, walk_root, "markdown")
     if not md_files:
         await websocket.send(
             json.dumps(
@@ -4779,7 +4814,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         )
         return
 
-    # --- Fire one INDEPENDENT detached F12+3 job per Markdown file ----------
+    # --- Admit one independent daemon task per Markdown file ---------------
     launched = 0
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -4818,7 +4853,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         "WS_HANDLER",
     )
     await websocket.send(
-        json.dumps(
+        await run_carto_cpu("bulk-markdown:reply", _serialize_carto_bulk_reply,
             {
                 "action": "bulk_generate_markdown_result",
                 "success": True,
@@ -8201,6 +8236,19 @@ def _collect_bulk_materialize_leaves(
     return leaves
 
 
+def _collect_carto_bulk_nodes(root, kind):
+    """Invoke the unchanged collectors with data-only getters created in the worker."""
+    if kind == "markdown":
+        return _collect_bulk_f12p3_markdown_file_nodes(
+            root=root, child_getter=lambda node: node.get("children") or [],
+            note_getter=lambda node: node.get("note") or node.get("no") or "",
+        )
+    return _collect_bulk_materialize_leaves(
+        root=root, child_getter=lambda node: node.get("children") or [],
+        note_getter=lambda node: node.get("note") or node.get("no") or "",
+    )
+
+
 # @carto-group id=server-group-2 label="Server group two"
 
 # @beacon[
@@ -8208,7 +8256,7 @@ def _collect_bulk_materialize_leaves(
 #   role=⚡ _build_cache_subtree_for_bulk_materialize(root_uuid),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
-#   comment=Bulk F12+4 (mode B, recurse-all-incl-hidden) tree source: build a nested {id,name,note,children[]} subtree rooted at root_uuid directly from the /nodes-export cache, ignoring Workflowy expansion state entirely (like F12+3's synthetic-tree path). Returns the root node dict, or None if root not in cache.,
+#   comment=Bulk Markdown and materialize all-mode tree source; captures rows through the unchanged loop-side cache getter then joins pure ID parent indexing and nested projection off-loop. Aliases document order missing roots and original depth64 behavior are unchanged and no client enters the worker.,
 # ]
 async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str, Any] | None:
     """Build a nested subtree from the /nodes-export cache for the bulk walk.
@@ -8221,6 +8269,11 @@ async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str,
     """
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes()
+    return await run_carto_cpu("bulk-cache:tree", _build_carto_cache_subtree, all_nodes, root_uuid)
+
+
+def _build_carto_cache_subtree(all_nodes, root_uuid):
+    """The original owned tree/index projection; no implicit cache or loop capability."""
     nodes_by_id: dict[str, dict[str, Any]] = {}
     children_by_parent: dict[str, list[dict[str, Any]]] = {}
     for n in all_nodes:
@@ -8247,6 +8300,63 @@ async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str,
         }
 
     return _build(root, 0)
+
+
+# @beacon[
+#   id=carto-runtime@materialize-intent-index,
+#   slice_labels=ra-carto-jobs,carto-rev-markdown-materialize,
+#   kind=ast,
+#   comment=Builds the original bulk materialization cache index and overlays owned visible name/note values off-loop; preserves cached parent aliases and fills only missing parents without changing the real job-region proof or touching a client publisher registry or send.,
+# ]
+def _build_carto_materialize_index(all_nodes, walk_root):
+    cache_by_id = {
+        str(node["id"]): dict(node)
+        for node in all_nodes
+        if isinstance(node, dict) and node.get("id")
+    }
+
+    def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
+        if not node.get("id"):
+            return
+        nid = str(node["id"])
+        merged = dict(cache_by_id.get(nid) or {"id": nid})
+        for key in ("name", "note"):
+            if key in node:
+                merged[key] = node.get(key)
+        if parent and not (merged.get("parent_id") or merged.get("parentId")):
+            merged["parent_id"] = parent
+        cache_by_id[nid] = merged
+        for child in node.get("children") or []:
+            if isinstance(child, Mapping):
+                overlay(child, nid)
+
+    overlay(walk_root)
+    return cache_by_id
+
+
+def _carto_materialize_target(node_id, cache_by_id, default_folder):
+    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
+    try:
+        target = resolve_new_markdown_dir_from_ancestors(
+            node_id=node_id, nodes_by_id=cache_by_id, default_folder=default_folder,
+        )
+    except Exception as exc:
+        return {"error": str(exc)}
+    target_dir = str(target.get("target_dir") or "")
+    return {"target": target, "target_dir": target_dir,
+            "exists": bool(target_dir) and os.path.isdir(target_dir)}
+
+
+def _carto_materialize_note_values(raw_note):
+    body = _strip_leading_cartographer_metadata_block(raw_note)
+    present = bool(body.strip())
+    return present, _inject_leading_text_heading_if_needed(body) if present else ""
+
+
+def _serialize_carto_bulk_reply(payload, *, materialize=False):
+    if materialize:
+        payload = {**payload, "errors": [row for row in payload["results"] if not row.get("success")]}
+    return json.dumps(payload)
 
 
 # @beacon[
@@ -8323,7 +8433,7 @@ def _assign_collision_safe_md_filenames(
 #   role=⚡ _handle_bulk_materialize_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk F12+4 execution handler (action=bulk_materialize_markdown). Builds the tree (mode='visible' -> client visible_tree payload; mode='all' -> cache subtree), runs _collect_bulk_materialize_leaves, assigns collision-safe filenames across the whole in-memory set FIRST (single accumulating process, race-free), then for EACH qualifying leaf writes the metadata-stripped note to its .md, sets the node note (Path: header for persist, dummy MD_PATH: block for in-md-file persist, or clears for temp), patches the snapshot, and fires an INDEPENDENT detached F12+1 job per leaf (N status lines, no parent coordinator -- per Dan).,
+#   comment=Bulk materialization joins tree leaf index target filename note/digest and aggregate reply data phases off-loop around independent admissions; unchanged original-target grants cover joined output then loop note/cache effects and refresh without a worker or parent coordinator.,
 # ]
 @_ws_cache_boundary("ws:bulk_materialize_markdown")
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
@@ -8380,11 +8490,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
             )
             return
 
-    leaves = _collect_bulk_materialize_leaves(
-        root=walk_root,
-        child_getter=lambda node: node.get("children") or [],
-        note_getter=lambda node: node.get("note") or node.get("no") or "",
-    )
+    leaves = await run_carto_cpu("bulk-materialize:collect", _collect_carto_bulk_nodes, walk_root, "materialize")
     if not leaves:
         await websocket.send(
             json.dumps(
@@ -8402,54 +8508,28 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         return
 
     all_nodes = client._get_nodes_export_cache_nodes() or []
-    cache_by_id = {
-        str(node["id"]): dict(node)
-        for node in all_nodes
-        if isinstance(node, dict) and node.get("id")
-    }
-
-    def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
-        if not node.get("id"):
-            return
-        nid = str(node["id"])
-        merged = dict(cache_by_id.get(nid) or {"id": nid})
-        for key in ("name", "note"):
-            if key in node:
-                merged[key] = node.get(key)
-        if parent and not (merged.get("parent_id") or merged.get("parentId")):
-            merged["parent_id"] = parent
-        cache_by_id[nid] = merged
-        for child in node.get("children") or []:
-            if isinstance(child, Mapping):
-                overlay(child, nid)
-
-    overlay(walk_root)
+    cache_by_id = await run_carto_cpu("bulk-materialize:index", _build_carto_materialize_index, all_nodes, walk_root)
 
     from .client.api_client_nexus import (
         _F12P4_DUMMY_BLOCK_COMMENT,
-        resolve_new_markdown_dir_from_ancestors,
     )
 
-    try:
-        target = resolve_new_markdown_dir_from_ancestors(
-            node_id=str(leaves[0]["id"]),
-            nodes_by_id=cache_by_id,
-            default_folder=(data.get("default_markdown_folder") or None),
-        )
-    except Exception as exc:  # noqa: BLE001
+    target_result = await run_carto_cpu("bulk-materialize:target", _carto_materialize_target,
+        str(leaves[0]["id"]), cache_by_id, data.get("default_markdown_folder") or None)
+    if "error" in target_result:
         await websocket.send(
             json.dumps(
                 {
                     "action": "bulk_materialize_markdown_result",
                     "success": False,
                     "node_id": node_id,
-                    "error": str(exc),
+                    "error": target_result["error"],
                 }
             )
         )
         return
-    target_dir = str(target.get("target_dir") or "")
-    if not target_dir or not os.path.isdir(target_dir):
+    target, target_dir = target_result["target"], target_result["target_dir"]
+    if not target_result["exists"]:
         await websocket.send(
             json.dumps(
                 {
@@ -8461,7 +8541,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
             )
         )
         return
-    _assign_collision_safe_md_filenames(
+    await run_carto_cpu("bulk-materialize:names", _assign_collision_safe_md_filenames,
         leaves=leaves,
         target_dir=target_dir,
         nodes_by_id=cache_by_id,
@@ -8476,13 +8556,12 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         abs_path = str(leaf["abs_path"])
         filename = str(leaf["filename"])
         raw_note = str(leaf.get("note") or "")
-        body = _strip_leading_cartographer_metadata_block(raw_note)
-        if not body.strip():
+        has_body, note_to_write = await run_carto_cpu("bulk-materialize:note", _carto_materialize_note_values, raw_note)
+        if not has_body:
             results.append(
                 {"id": lid, "success": False, "error": "empty body after metadata strip"}
             )
             continue
-        note_to_write = _inject_leading_text_heading_if_needed(body)
         if is_temporary:
             source_regime = "temp_override"
             footprint_path = None
@@ -8508,7 +8587,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         except Exception as exc:  # noqa: BLE001
             results.append({"id": lid, "success": False, "error": str(exc)})
             continue
-        digest = derive_preparation_input_digest(
+        digest = await run_carto_cpu("bulk-materialize:digest", derive_preparation_input_digest,
             "materialize", lid, raw_note, persist_files, abs_path, new_note
         )
 
@@ -8522,10 +8601,11 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
             ):
                 path = str(payload["abs_path"])
                 text = str(payload["note_to_write"])
-                with open(path, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                    if not text.endswith("\n"):
-                        handle.write("\n")
+                from .markdown_generate_pipeline import _write_generated_markdown
+                await run_carto_cpu("materialize-write", _write_generated_markdown, path, text, ensure_newline=True)
+                context = current_carto_job_context()
+                if context is not None:
+                    context.job_control.may_have_workflowy_effects = True
                 await client.update_node(
                     node_id=str(payload["node_id"]),
                     request=NodeUpdateRequest(note=str(payload["new_note"])),
@@ -8579,7 +8659,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         results.append(entry)
 
     await websocket.send(
-        json.dumps(
+        await run_carto_cpu("bulk-materialize:reply", _serialize_carto_bulk_reply,
             {
                 "action": "bulk_materialize_markdown_result",
                 "success": True,
@@ -8590,8 +8670,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
                 "leaf_count": len(leaves),
                 "launched": launched,
                 "results": results,
-                "errors": [row for row in results if not row.get("success")],
-            }
+            }, materialize=True,
         )
     )
 
@@ -8661,6 +8740,7 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
 #   role=websocket_handler,
 #   slice_labels=ra-carto-jobs,beacon-writeback,
 #   kind=ast,
+#   comment=Bulk popup ingress reads the daemon governor account identity then retains exact negative admission one freshness selection and cache-derived collection before the common task scheduler; no credential environment or worker bootstrap is constructed.,
 # ]
 @_ws_cache_boundary("ws:bulk_apply_visible_nodes")
 async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> None:
@@ -8682,7 +8762,7 @@ async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> N
 
         # L10 PRE: exact negative gate before one forced freshness;
         # no CARTO-global quiescence wait remains.
-        account_scope_id, _env = _carto_account_scope_and_env()
+        account_scope_id = _carto_account_scope()
         bulk_dedupe = derive_dedupe_key(
             account_scope_id=account_scope_id,
             job_type="CARTO_BULK_APPLY",
@@ -8832,7 +8912,8 @@ def _carto_list_jobs_poll(websocket) -> bool:
     Spawns ``_handle_carto_list_jobs`` unless a scan is already running or
     one started less than ``_CARTO_LIST_JOBS_MIN_SPACING_S`` ago; returns
     whether it spawned.  All state changes happen synchronously on the event
-    loop thread, so no lock is needed.
+    loop thread, so no lock is needed. An active lifecycle reserves the real
+    child through its send/finally; without one the original spawn is unchanged.
     """
     global _carto_list_jobs_in_flight, _carto_list_jobs_last_started
 
@@ -8845,7 +8926,11 @@ def _carto_list_jobs_poll(websocket) -> bool:
 
     _carto_list_jobs_in_flight = True
     _carto_list_jobs_last_started = now
-    create_isolated_context_task(_handle_carto_list_jobs(websocket))
+    controller = daemon_lifecycle.active_lifecycle()
+    if controller is None:
+        create_isolated_context_task(_handle_carto_list_jobs(websocket))
+    else:
+        controller.spawn_admitted_child("ws:carto_list_jobs:poll", _handle_carto_list_jobs(websocket))
     return True
 
 
@@ -8854,7 +8939,7 @@ def _carto_list_jobs_poll(websocket) -> bool:
 #   role=⚡ _handle_carto_list_jobs(websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=WebSocket handler for the widget's once-a-second CARTO jobs poll (action=carto_list_jobs), spawned by the pump through _carto_list_jobs_poll (single-flight + 0.5 s spacing: the reply is untargeted, so the broker broadcasts it to every tab and a coalesced poll loses nothing). Scans the job JSONs in a worker thread (asyncio.to_thread(_scan_carto_job_files)) so the pump never stalls, and sends only the rows the widget shows (drops exactly completed/cancelled, the widget's own filter). APPLY-Timeout fix: the old inline clause (0.25 s scan + multi-MB send per poll per tab) backlogged the pump until APPLY's nested config read timed out. Cache-free (tests/coherence_s03b_registry.json); same carto_list_jobs_result wire shapes and error log line as before,
+#   comment=Answers the coalesced widget poll by capturing loop task truth then joining history scan visible filtering and JSON serialization off-loop on owned data; the actual send and single-flight reset remain loop-side with unchanged reply shapes and legacy diagnostics, never PID liveness authority for daemon tasks.,
 # ]
 async def _handle_carto_list_jobs(websocket) -> None:
     """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
@@ -8862,37 +8947,19 @@ async def _handle_carto_list_jobs(websocket) -> None:
 
     try:
         try:
-            jobs = await asyncio.to_thread(_scan_carto_job_files)
-            visible = [
-                job
-                for job in jobs
-                if str(job.get("status") or "unknown").lower()
-                not in _CARTO_LIST_JOBS_HIDDEN_STATUSES
-            ]
-            await websocket.send(
-                json.dumps(
-                    {
-                        "action": "carto_list_jobs_result",
-                        "success": True,
-                        "jobs": visible,
-                    }
-                )
-            )
+            jobs = await _scan_carto_job_files_async()
+            reply = await run_carto_cpu("job-widget-reply", _project_carto_widget_reply,
+                                        jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES)
+            await websocket.send(reply)
         except Exception as e:
             log_event(
                 f"carto_list_jobs handler error: {e}",
                 "WS_HANDLER",
             )
             try:
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "action": "carto_list_jobs_result",
-                            "success": False,
-                            "error": str(e),
-                        }
-                    )
-                )
+                reply = await run_carto_cpu("job-widget-error", _project_carto_widget_reply,
+                                            (), _CARTO_LIST_JOBS_HIDDEN_STATUSES, error=str(e))
+                await websocket.send(reply)
             except Exception:
                 # Best-effort only; do not crash the task on error reporting
                 pass
@@ -9003,35 +9070,605 @@ async def _handle_carto_cancel_job(data: dict[str, Any], websocket) -> None:
             pass
 
 
+_WS_WORK_ACTIONS = frozenset({
+    "resolve_uuid_path", "list_anchors_for_widget", "refresh_nodes_export_cache",
+    "set_cache_refresh_skip", "save_nodes_export_cache", "open_node_in_windsurf",
+    "refresh_file_node", "refresh_folder_node", "bulk_apply_visible_nodes",
+    "generate_markdown_file", "materialize_markdown_file", "classify_bulk_materialize",
+    "bulk_materialize_markdown", "classify_bulk_f12p3", "bulk_generate_markdown",
+    "render_markdown_modal", "compile_slice_search", "f8_expansion_plan",
+    "render_slice_modal", "render_slice_row", "render_lightning_dom_capture",
+    "mutate_node_tags", "merge_slice_groups", "anchor_dock_update",
+    "carto_list_jobs", "carto_clear_job_history", "carto_cancel_job",
+})
+
+
+# @beacon[
+#   id=daemon-lifecycle@dispatch-ws-work,
+#   role=_dispatch_ws_work: the one admitted WebSocket work-dispatch body,
+#   slice_labels=nexus-loading-flow,nexus--daemon,live-dom,nexus--broker,
+#   kind=ast,
+#   comment=Reserves before dispatch and shields inline work; independently spawned handlers use the existing isolated-context helper through the controller handoff; drain refusals preserve correlation and reply-action exceptions without blocking Direction-A traffic.,
+# ]
+async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
+    """Dispatch known work once; retain inline bodies and independent child publication."""
+    action = data.get("action")
+    controller = daemon_lifecycle.active_lifecycle()
+    try:
+        token = controller.admit_work(f"ws:{action}") if controller is not None else None
+    except daemon_lifecycle.RestartingError as exc:
+        result_action = "uuid_path_result" if action == "resolve_uuid_path" else f"{action}_result"
+        if action == "render_slice_row":
+            spec = data.get("render_spec")
+            focus = spec.get("focus") if isinstance(spec, dict) else None
+            if isinstance(focus, dict) and str(focus.get("mode") or "") == "rows":
+                result_action = "render_slice_modal_result"
+        await websocket.send(json.dumps({
+            "action": result_action, "success": False,
+            "error": str(exc), "error_code": "restarting",
+            **{key: value for key, value in exc.error.items() if key not in {"code", "message"}},
+            **{key: data[key] for key in ("request_id", "endpoint_id", "node_id", "target_uuid") if key in data},
+        }))
+        return
+
+    async def dispatch() -> None:
+        from .coherence.operation_cache import create_isolated_context_task
+
+        if controller is not None:
+            from functools import partial
+            # Bind the label once; each independent child is reserved
+            # while this dispatch's token is live. Without a controller
+            # the existing isolated-task seam is unchanged.
+            create_isolated_context_task = partial(controller.spawn_admitted_child, f"ws:{action}")
+
+        # Handle UUID path resolution requests (UUID Navigator + F2/F3
+        # hotkeys). TASK-dispatched (U1 ancestor-chain verb): the shared
+        # ancestor_path core renders dock.peek-vocabulary markers, whose
+        # Dock vocabulary the handler reads via a nested
+        # get_extension_settings Direction-A read — an inline await
+        # would deadlock this pump exactly like list_anchors_for_widget
+        # / compile_slice_search. The handler owns its shaped,
+        # correlated reply frames (and its @_ws_cache_boundary
+        # establishes the operation boundary inside the task), so the
+        # bare create_isolated_context_task form is the right spawn —
+        # the compile_slice_search precedent, not _spawn_ws_result_handler's
+        # generic failure frame.
+        if action == 'resolve_uuid_path':
+            target_uuid = data.get('target_uuid') or data.get('uuid')
+            format_mode = data.get('format', 'f3')  # Default to compact f3 mode
+            create_isolated_context_task(
+                _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
+            )
+            return
+
+        # UUID Explorer anchor-list convenience button. TASK-dispatched
+        # because it delegates to list_anchors(), which does a nested
+        # get_extension_settings Direction-A read; inline await would
+        # deadlock this pump exactly like compile_slice_search.
+        if action == 'list_anchors_for_widget':
+            create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
+            return
+
+        # Explicit cache refresh request from GLIMPSE client.
+        if action == 'refresh_nodes_export_cache':
+            try:
+                # S02 §8: widget/manual refreshes IGNORE the skip toggle.
+                await _request_nodes_export_cache_refresh_async(
+                    reason="manual websocket cache refresh",
+                    source="websocket:refresh_button",
+                    refresh_kind="widget",
+                )
+            except Exception as e:
+                log_event(
+                    f"Failed to schedule /nodes-export cache refresh from WebSocket request: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "action": "refresh_nodes_export_cache_result",
+                                "success": False,
+                                "error": str(e),
+                                "async_triggered": True,
+                            }
+                        )
+                    )
+                except Exception:
+                    # Best-effort only; don't crash handler
+                    pass
+            return
+
+        # Cache-refresh skip toggle: enable/disable bypass of pre+post
+        # cache refreshes for a bounded window (default 60s). Used to
+        # avoid serializing parallel F12+1 ops on non-overlapping files.
+        # State is persisted to a SHARED on-disk file (see
+        # _CACHE_REFRESH_SKIP_FILENAME / _set_cache_refresh_skip) so it
+        # is global across all MCP servers under broker routing.
+        if action == 'set_cache_refresh_skip':
+            try:
+                enabled = bool(data.get('enabled'))
+                duration_seconds = float(data.get('duration_seconds') or 60.0)
+                # Clamp duration to a sane range (1s to 1h).
+                if duration_seconds < 1.0:
+                    duration_seconds = 1.0
+                if duration_seconds > 3600.0:
+                    duration_seconds = 3600.0
+
+                # Persist to the SHARED on-disk deadline file so the
+                # toggle is global across all MCP servers (the broker
+                # may route this set on one server while the F12 work
+                # later runs on the primary). See module note on
+                # _CACHE_REFRESH_SKIP_FILENAME (Glitch 1 fix).
+                _set_cache_refresh_skip(enabled, duration_seconds)
+                if enabled:
+                    log_event(
+                        f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s (shared on-disk)",
+                        "CACHE_SYNC",
+                    )
+                else:
+                    log_event(
+                        "\u2705 Cache-refresh skip toggle DISABLED (shared on-disk)",
+                        "CACHE_SYNC",
+                    )
+
+                await websocket.send(json.dumps({
+                    "action": "set_cache_refresh_skip_result",
+                    "success": True,
+                    "enabled": enabled,
+                    "duration_seconds": duration_seconds if enabled else 0.0,
+                    "remaining_seconds": _cache_refresh_remaining_seconds(),
+                }))
+            except Exception as e:
+                log_event(
+                    f"set_cache_refresh_skip handler error: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "set_cache_refresh_skip_result",
+                        "success": False,
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # Explicit cache snapshot save request from GLIMPSE client (no API calls).
+        # S02 §11.1 (H5 adopted default): the surface is STRUCTURALLY
+        # REFUSED in transition mode — the client method returns the
+        # structured refusal and this handler propagates it verbatim.
+        if action == 'save_nodes_export_cache':
+            try:
+                client = get_client()
+                result = await client.save_nodes_export_cache()
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "action": "save_nodes_export_cache_result",
+                            **result,
+                        }
+                    )
+                )
+                if result.get("success"):
+                    log_event(
+                        f"Saved /nodes-export cache snapshot via WebSocket request: {result.get('snapshot_path')}",
+                        "WS_HANDLER",
+                    )
+                elif result.get("error_kind") == "disabled_in_transition":
+                    log_event(
+                        "save_nodes_export_cache refused (S02 transition): publication is "
+                        "owned by the coherence refresh authority",
+                        "WS_HANDLER",
+                    )
+                else:
+                    log_event(
+                        f"save_nodes_export_cache reported failure: {result.get('error')}",
+                        "WS_HANDLER",
+                    )
+            except Exception as e:
+                log_event(
+                    f"Failed to save /nodes-export cache snapshot from WebSocket request: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "action": "save_nodes_export_cache_result",
+                                "success": False,
+                                "error": str(e),
+                            }
+                        )
+                    )
+                except Exception:
+                    # Best-effort only; don't crash handler
+                    pass
+            return
+
+        # F10-driven: open associated code file in WindSurf from the hovered node.
+        # TASK-DISPATCHED (U4, not inline): the handler awaits
+        # beacon_get_code_snippet and can fall into a
+        # refresh_file_node_beacons(dry_run=True) resolution — long
+        # enough that the inline await froze every other tab<->daemon
+        # frame. The spawn helper carries this clause's failure-frame
+        # semantics ({action, success:false, node_id, error}).
+        if action == 'open_node_in_windsurf':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_open_node_in_windsurf, data, websocket,
+                    result_action="open_node_in_windsurf_result",
+                )
+            )
+            return
+
+        # F12-driven: refresh Cartographer FILE node in Workflowy from source.
+        # TASK-DISPATCHED (not inline): the handler awaits nodes-export
+        # cache quiescence (a whole /nodes-export download) via
+        # _start_carto_refresh_job, and an inline await here froze every
+        # other tab<->daemon frame for the download's duration. The spawn
+        # helper carries the inline clause's failure-frame semantics.
+        if action == 'refresh_file_node':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_refresh_file_node, data, websocket,
+                    result_action="refresh_file_node_result",
+                )
+            )
+            return
+
+        # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync).
+        # TASK-DISPATCHED (not inline) for the same reason as
+        # refresh_file_node above (the quiescence await in the chain).
+        if action == 'refresh_folder_node':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_refresh_folder_node, data, websocket,
+                    result_action="refresh_folder_node_result",
+                )
+            )
+            return
+
+        # F12 popup: batch-apply Workflowy metadata (tags/comment/role)
+        # to eligible AST / beacon nodes under a FILE or FOLDER root, then
+        # refresh each touched file once.
+        #
+        # Cache-first source-of-truth (Dan, 2026-04-30):
+        # We deliberately IGNORE any visible_tree payload sent by the
+        # Chrome extension and instead force a cache refresh and
+        # synthesize the tree from /nodes-export. This eliminates the
+        # scroll/expansion-state confounding variable: the bulk apply
+        # operates on the entire FILE/FOLDER subtree as it exists in
+        # Workflowy, regardless of what the user has expanded in the
+        # GUI. The Chrome extension may continue to send a payload for
+        # backwards compatibility but it is no longer used.
+        #
+        # TASK-DISPATCHED (U4, not inline): the handler awaits ONE
+        # forced /nodes-export freshness read (_carto_select_snapshot:
+        # refresh request + quiescence wait — the original freeze
+        # class) before the governed bulk-job launch, so an inline
+        # await froze every other tab<->daemon frame for the whole
+        # download. The handler owns its complete failure envelope
+        # (whole-body try/except + guarded bulk_apply_visible_nodes_result
+        # frames), so the bare compile_slice_search-precedent spawn is
+        # semantics-preserving.
+        if action == "bulk_apply_visible_nodes":
+            create_isolated_context_task(
+                _handle_bulk_apply_visible_nodes(data, websocket)
+            )
+            return
+
+        # F12+3 single: TASK-DISPATCHED (U4, not inline) — the governed
+        # MARKDOWN_GENERATE launcher owns a PRE /nodes-export freshness
+        # read + admission before the detached spawn (the original
+        # freeze class). The handler owns its complete failure envelope
+        # (whole-body try/except + guarded generate_markdown_file_result
+        # frames), so the bare compile_slice_search-precedent spawn is
+        # semantics-preserving; the former inline net (log-only) could
+        # only fire on a leak the handler's envelope cannot produce.
+        if action == "generate_markdown_file":
+            create_isolated_context_task(
+                _handle_generate_markdown_file(data, websocket)
+            )
+            return
+
+        # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
+        # on-disk Markdown FILE node, then auto-run F12+1 to map it.
+        # TASK-DISPATCHED (U4, not inline): the handler's chain includes
+        # the auto-F12+1 launch (freshness + admission awaits — the
+        # original freeze class) plus disk writes. Its envelope is
+        # SEGMENTED (escapes are possible), so the spawn helper carries
+        # this clause's generic failure frame verbatim.
+        if action == "materialize_markdown_file":
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_materialize_markdown_file, data, websocket,
+                    result_action="materialize_markdown_file_result",
+                )
+            )
+            return
+
+        # F12+4 BULK eligibility query: the FIRST server-queried F12
+        # menu-visibility check. The client asks (on popup-open) whether
+        # the F12+4 entry should appear for the hovered node and which
+        # bulk sub-options enable. The server walks the cache ancestor
+        # chain (zoom-proof) + the client's visible/hidden child booleans.
+        if action == 'classify_bulk_materialize':
+            try:
+                await _handle_classify_bulk_materialize(data, websocket)
+            except Exception as e:
+                log_event(f"classify_bulk_materialize handler error: {e}", "WS_HANDLER")
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "classify_bulk_materialize_result",
+                        "success": False,
+                        "node_id": data.get('node_id'),
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # F12+4 BULK execution: explode every qualifying childless
+        # markdown-content leaf under the targeted node. walk_mode
+        # 'visible' uses the client visible_tree payload; 'all' walks
+        # the cache subtree incl. hidden children. Fires N independent
+        # detached F12+1 jobs (one widget status line each).
+        # TASK-DISPATCHED (U4, not inline): N per-leaf disk writes +
+        # N governed F12+1 launches (each with freshness/admission
+        # awaits — the bulk stall the tether names). Segmented
+        # envelope, so the spawn helper carries this clause's generic
+        # failure frame verbatim.
+        if action == 'bulk_materialize_markdown':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_bulk_materialize_markdown, data, websocket,
+                    result_action="bulk_materialize_markdown_result",
+                )
+            )
+            return
+
+        # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
+        # for F12+3 (Markdown regenerate). Decides whether the BULK
+        # F12+3 entry appears for the hovered node. The server walks
+        # the cache ancestor chain (zoom-proof); no child-visibility
+        # input is needed (F12+3 bulk has no availability submenu).
+        if action == 'classify_bulk_f12p3':
+            try:
+                await _handle_classify_bulk_f12p3(data, websocket)
+            except Exception as e:
+                log_event(f"classify_bulk_f12p3 handler error: {e}", "WS_HANDLER")
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "classify_bulk_f12p3_result",
+                        "success": False,
+                        "node_id": data.get('node_id'),
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # F12+3 BULK execution: regenerate every Markdown FILE node
+        # under the targeted node. walk_mode 'visible' uses the client
+        # visible_tree payload; 'all' walks the cache subtree incl.
+        # hidden children. Fires N independent detached F12+3 jobs
+        # (one widget status line each).
+        # TASK-DISPATCHED (U4, not inline): ONE gesture-level
+        # /nodes-export freshness read (L9 GESTURE) plus N governed
+        # F12+3 launches — the bulk stall the tether names. Segmented
+        # envelope (the success tail's send is unguarded), so the
+        # spawn helper carries this clause's generic failure frame
+        # verbatim.
+        if action == 'bulk_generate_markdown':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_bulk_generate_markdown, data, websocket,
+                    result_action="bulk_generate_markdown_result",
+                )
+            )
+            return
+
+        # Docked Markdown modal SERVER render: the browser sends its
+        # visible tree and the server composes the per-row Markdown
+        # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
+        # renders one focus_leaf row's option-Y view. Rides the
+        # request_id correlation rail (client-minted) so the reply
+        # returns to the originating tab.
+        # TASK-DISPATCHED (U4, not inline): the heaviest handler on
+        # this pump — a large snapshot compose ran the whole
+        # tab<->daemon channel into the ground for its duration. The
+        # handler owns its shaped, correlated replies (request_id
+        # rail; whole-body try/except + guarded _reply failure frame
+        # byte-identical to the former inline net), so the bare
+        # compile_slice_search-precedent spawn fits — and its three
+        # SYNCHRONOUS compose_* calls run via asyncio.to_thread
+        # inside the task, so the compose CPU no longer monopolizes
+        # the event loop either (see the handler's NOTE-1 comment).
+        if action == 'render_markdown_modal':
+            create_isolated_context_task(
+                _handle_render_markdown_modal(data, websocket)
+            )
+            return
+
+        # Slice-group copy button: compile the Workflowy membership
+        # search string for a slice group, server-side (single
+        # compiler). This handler does a NESTED Direction-A
+        # get_slice_group_config round-trip back to the originating
+        # tab to read live settings, so it MUST run as a TASK — NOT
+        # inline await — or it would deadlock the websocket_handler
+        # pump (the nested reply can only be enqueued by THIS loop).
+        # This is the first member of the "browser-initiated handler
+        # that calls back to the browser" category (Option A); the
+        # future F8 expansion-plan handler will join it. The handler
+        # owns its own correlated reply (request_id), so fire-and-
+        # forget the task here.
+        if action == 'compile_slice_search':
+            create_isolated_context_task(_handle_compile_slice_search(data, websocket))
+            return
+
+        # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
+        # awaited inline) for the SAME reason as compile_slice_search:
+        # it does a nested Direction-A get_slice_group_config read back
+        # to the originating tab, which awaits a frame the
+        # websocket_handler pump must read+enqueue -- awaiting it inline
+        # would deadlock the single pump. See _handle_f8_expansion_plan.
+        if action == 'f8_expansion_plan':
+            create_isolated_context_task(_handle_f8_expansion_plan(data, websocket))
+            return
+
+        # Apply-slice (Tier 1): render a slice group's docked-modal view
+        # from the CACHE-projected slice (complete by construction, no
+        # virtualized DOM / scroll dependency). TASK-DISPATCHED (NOT
+        # awaited inline) for the SAME reason as compile_slice_search /
+        # f8_expansion_plan: it does a nested Direction-A
+        # get_slice_group_config read back to the originating tab, which
+        # awaits a frame the websocket_handler pump must read+enqueue --
+        # awaiting it inline would deadlock the single pump. See
+        # _handle_render_slice_modal. The handler owns its own correlated
+        # reply (request_id), so fire-and-forget the task here.
+        if action == 'render_slice_modal':
+            create_isolated_context_task(_handle_render_slice_modal(data, websocket))
+            return
+
+        # Apply-slice PER-ROW on-demand render (the SINGLE / above-
+        # threshold path: a tree-view row click when the full snapshot
+        # was not pre-rendered). Reuses the SAME handler -- it detects
+        # row mode from data['row'] / action and renders only that
+        # occurrence (exact-triple-or-stale), replying
+        # render_slice_row_result. Task-dispatched for the same
+        # nested-read deadlock reason as render_slice_modal.
+        if action == 'render_slice_row':
+            create_isolated_context_task(_handle_render_slice_modal(data, websocket))
+            return
+
+        # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
+        # dock is showing an EPHEMERAL captured DOM tree and the user
+        # fired a Lightning Rod with the [Scoped] toggle ON, so the
+        # search is confined to that on-screen forest, NOT the whole
+        # cache root. The frame carries the captured_tree + the opaque
+        # lightning selection; the handler filters the forest with the
+        # SAME singular predicates (build_tag_predicate /
+        # build_search_predicate) via build_selected_subtree_from_forest
+        # and composes through the EXISTING _glimpse_dispatch_dom_capture
+        # machinery (kind='dom_capture' -- an EPHEMERAL, non-durable
+        # artifact that the client's provenance adapter must NEVER
+        # launder into a RenderProjectionSpec). Task-dispatched for
+        # uniformity with the sibling modal handlers (and so a future
+        # nested read cannot deadlock the pump). See
+        # _handle_render_lightning_dom_capture.
+        if action == 'render_lightning_dom_capture':
+            create_isolated_context_task(_handle_render_lightning_dom_capture(data, websocket))
+            return
+
+        # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
+        # wire contract). Browser-initiated correlated request: a
+        # (future) dock UI harvests node handles (UUID/[ap:CORE]) +
+        # add/remove/rename ops and fires this frame; the handler runs
+        # the SAME WorkflowyTagMutationSpec.from_wire grammar core +
+        # _lightning_rod_mutate_tags orchestrator the MCP boundary
+        # uses. TASK-DISPATCHED -- NOT for nested-read deadlock (there
+        # are NO nested Direction-A reads; tag mutation needs NO
+        # postfix/config reads -- a rename to add --expand is just
+        # text) but because a batch runs tens of seconds (~1 op/sec of
+        # get_node+update_node API work) and must not block the pump.
+        # Replies mutate_node_tags_result echoing request_id.
+        if action == 'mutate_node_tags':
+            create_isolated_context_task(_handle_mutate_node_tags(data, websocket))
+            return
+
+        # MergeSliceGroups (the section-9 wire contract). Browser-
+        # initiated correlated request: a (future) dock UI fires this
+        # frame; the handler runs the SAME MergeSliceGroupsSpec.from_wire
+        # grammar core + _merge_slice_groups orchestrator the MCP
+        # boundary uses, persists server-side (A9), and replies
+        # merge_slice_groups_result echoing request_id. TASK-DISPATCHED
+        # because a merge runs tens of seconds of ~1 op/sec mutations
+        # and must not block the pump.
+        if action == 'merge_slice_groups':
+            create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
+            return
+
+        # AnchorDockUpdate (the section-9 wire contract). Browser-
+        # initiated correlated request: the Anchors modal's per-row
+        # star toggle fires this frame; the handler runs the SAME
+        # AnchorDockUpdateSpec.from_wire grammar shell + the ONE
+        # canonical _anchor_dock_update_impl seam the MCP
+        # anchor.dock.update tool uses, and replies
+        # anchor_dock_update_result echoing request_id. TASK-DISPATCHED
+        # -- REQUIRED, not for duration: _anchor_dock_update_impl ->
+        # _resolve_note_session_config issues a nested Direction-A
+        # get_extension_settings read, so an inline await could
+        # deadlock the single websocket pump (the
+        # _handle_list_anchors_for_widget precedent).
+        if action == 'anchor_dock_update':
+            create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
+            return
+
+        # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget).
+        # NEVER inline (APPLY-Timeout fix, [ap:7125X0]): every tab polls
+        # this once a second; _carto_list_jobs_poll coalesces the polls
+        # and spawns ONE off-pump scan whose untargeted reply the broker
+        # broadcasts to every tab, so the pump goes straight back to
+        # reading frames (APPLY's nested config reply included).
+        if action == 'carto_list_jobs':
+            _carto_list_jobs_poll(websocket)
+            return
+
+        # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
+        # Preserves active jobs (queued/running/waiting/pending/cancelling) but
+        # removes failed / completed_with_warnings / completed / cancelled records
+        # plus their logs and per-job folders.
+        # TASK-DISPATCHED (U4, not inline): the sweep's disk I/O grows
+        # with the job history and must not hold the reader loop. The
+        # clause body was lifted VERBATIM into
+        # _handle_carto_clear_job_history (same frames, same guarded
+        # failure send; cache-free — no boundary, as before), so the
+        # bare spawn is semantics-preserving.
+        if action == 'carto_clear_job_history':
+            create_isolated_context_task(
+                _handle_carto_clear_job_history(data, websocket)
+            )
+            return
+
+        # CANCEL a claimed CARTO job through the same sentinel-first
+        # controller used by system.job.cancel.
+        # TASK-DISPATCHED (U4, not inline): the sentinel-first
+        # controller's cooperative claim/PID poll and
+        # terminate-to-kill escalation await well past a frame gap.
+        # The clause body was lifted VERBATIM into
+        # _handle_carto_cancel_job (same missing-job_id refusal, same
+        # result splat, same guarded failure send; cache-free — no
+        # boundary, as before), so the bare spawn is
+        # semantics-preserving.
+        if action == "carto_cancel_job":
+            create_isolated_context_task(
+                _handle_carto_cancel_job(data, websocket)
+            )
+            return
+
+    if controller is None:
+        await dispatch()
+    else:
+        await controller.run_admitted(token, dispatch())
+
+
 # @beacon[
 #   id=auto-beacon@websocket_handler-jsnk,
 #   role=websocket_handler,
 #   slice_labels=live-dom,nexus--broker,
 #   kind=ast,
+#   comment=Pumps handshake ping and Direction-A replies during drain; delegates known work once to the admitted dispatcher and keeps synchronous dirty notifications outside the work gate.,
 # ]
 async def websocket_handler(websocket):
-    """Handle WebSocket connections from Chrome extension.
-    
-    Uses message queue pattern to avoid recv() conflicts.
-    
-    Extension sends requests:
-    {"action": "extract_dom", "node_id": "uuid"}
-    
-    Extension receives responses with DOM tree data.
-    """
+    """Keep reply/control traffic flowing; dispatch admitted work in one helper."""
     global _ws_connection, _ws_message_queue
-
-    # S03 (H5): NEW-operation task spawns run through the isolated-context
-    # helper so a task-dispatched WS handler establishes its own operation
-    # boundary instead of pinning the pump's (absent) snapshot by accident.
-    from .coherence.operation_cache import create_isolated_context_task
 
     log_event(f"WebSocket client connected from {websocket.remote_address}", "WS_HANDLER")
     _ws_connection = websocket
-    _ws_message_queue = _WsRequestIdDemux()  # Fresh request-id demux for this connection
+    _ws_message_queue = _WsRequestIdDemux()
 
     try:
-        # Keep connection alive - wait for messages indefinitely
         async for message in websocket:
             try:
                 data = json.loads(message)
@@ -9039,200 +9676,21 @@ async def websocket_handler(websocket):
                 if action is not None and action != 'carto_list_jobs':
                     log_event(f"WebSocket message received: {action}", "WS_HANDLER")
 
-                # Broker handshake frames: never treat as a GLIMPSE response.
-                # When this handler runs over a broker CLIENT connection, the
-                # first inbound frame is the broker's hello_ack. Consume and
-                # ignore handshake frames explicitly so they are never queued
-                # into _ws_message_queue (where the GLIMPSE match-loop, seeing
-                # no request_id, would otherwise accept one as a legacy frame).
                 if action == 'hello' or data.get('type') in ('hello', 'hello_ack'):
                     continue
 
-                # Handle ping to keep connection alive
                 if action == 'ping':
                     await websocket.send(json.dumps({"action": "pong"}))
                     log_event("Sent pong response", "WS_HANDLER")
                     continue
 
-                # Handle UUID path resolution requests (UUID Navigator + F2/F3
-                # hotkeys). TASK-dispatched (U1 ancestor-chain verb): the shared
-                # ancestor_path core renders dock.peek-vocabulary markers, whose
-                # Dock vocabulary the handler reads via a nested
-                # get_extension_settings Direction-A read — an inline await
-                # would deadlock this pump exactly like list_anchors_for_widget
-                # / compile_slice_search. The handler owns its shaped,
-                # correlated reply frames (and its @_ws_cache_boundary
-                # establishes the operation boundary inside the task), so the
-                # bare create_isolated_context_task form is the right spawn —
-                # the compile_slice_search precedent, not _spawn_ws_result_handler's
-                # generic failure frame.
-                if action == 'resolve_uuid_path':
-                    target_uuid = data.get('target_uuid') or data.get('uuid')
-                    format_mode = data.get('format', 'f3')  # Default to compact f3 mode
-                    create_isolated_context_task(
-                        _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
-                    )
-                    continue
-
-                # UUID Explorer anchor-list convenience button. TASK-dispatched
-                # because it delegates to list_anchors(), which does a nested
-                # get_extension_settings Direction-A read; inline await would
-                # deadlock this pump exactly like compile_slice_search.
-                if action == 'list_anchors_for_widget':
-                    create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
-                    continue
-
-                # Explicit cache refresh request from GLIMPSE client.
-                if action == 'refresh_nodes_export_cache':
-                    try:
-                        # S02 §8: widget/manual refreshes IGNORE the skip toggle.
-                        await _request_nodes_export_cache_refresh_async(
-                            reason="manual websocket cache refresh",
-                            source="websocket:refresh_button",
-                            refresh_kind="widget",
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"Failed to schedule /nodes-export cache refresh from WebSocket request: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "refresh_nodes_export_cache_result",
-                                        "success": False,
-                                        "error": str(e),
-                                        "async_triggered": True,
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; don't crash handler
-                            pass
-                    continue
-
-                # Cache-refresh skip toggle: enable/disable bypass of pre+post
-                # cache refreshes for a bounded window (default 60s). Used to
-                # avoid serializing parallel F12+1 ops on non-overlapping files.
-                # State is persisted to a SHARED on-disk file (see
-                # _CACHE_REFRESH_SKIP_FILENAME / _set_cache_refresh_skip) so it
-                # is global across all MCP servers under broker routing.
-                if action == 'set_cache_refresh_skip':
-                    try:
-                        enabled = bool(data.get('enabled'))
-                        duration_seconds = float(data.get('duration_seconds') or 60.0)
-                        # Clamp duration to a sane range (1s to 1h).
-                        if duration_seconds < 1.0:
-                            duration_seconds = 1.0
-                        if duration_seconds > 3600.0:
-                            duration_seconds = 3600.0
-
-                        # Persist to the SHARED on-disk deadline file so the
-                        # toggle is global across all MCP servers (the broker
-                        # may route this set on one server while the F12 work
-                        # later runs on the primary). See module note on
-                        # _CACHE_REFRESH_SKIP_FILENAME (Glitch 1 fix).
-                        _set_cache_refresh_skip(enabled, duration_seconds)
-                        if enabled:
-                            log_event(
-                                f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s (shared on-disk)",
-                                "CACHE_SYNC",
-                            )
-                        else:
-                            log_event(
-                                "\u2705 Cache-refresh skip toggle DISABLED (shared on-disk)",
-                                "CACHE_SYNC",
-                            )
-
-                        await websocket.send(json.dumps({
-                            "action": "set_cache_refresh_skip_result",
-                            "success": True,
-                            "enabled": enabled,
-                            "duration_seconds": duration_seconds if enabled else 0.0,
-                            "remaining_seconds": _cache_refresh_remaining_seconds(),
-                        }))
-                    except Exception as e:
-                        log_event(
-                            f"set_cache_refresh_skip handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "set_cache_refresh_skip_result",
-                                "success": False,
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # Explicit cache snapshot save request from GLIMPSE client (no API calls).
-                # S02 §11.1 (H5 adopted default): the surface is STRUCTURALLY
-                # REFUSED in transition mode — the client method returns the
-                # structured refusal and this handler propagates it verbatim.
-                if action == 'save_nodes_export_cache':
-                    try:
-                        client = get_client()
-                        result = await client.save_nodes_export_cache()
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "save_nodes_export_cache_result",
-                                    **result,
-                                }
-                            )
-                        )
-                        if result.get("success"):
-                            log_event(
-                                f"Saved /nodes-export cache snapshot via WebSocket request: {result.get('snapshot_path')}",
-                                "WS_HANDLER",
-                            )
-                        elif result.get("error_kind") == "disabled_in_transition":
-                            log_event(
-                                "save_nodes_export_cache refused (S02 transition): publication is "
-                                "owned by the coherence refresh authority",
-                                "WS_HANDLER",
-                            )
-                        else:
-                            log_event(
-                                f"save_nodes_export_cache reported failure: {result.get('error')}",
-                                "WS_HANDLER",
-                            )
-                    except Exception as e:
-                        log_event(
-                            f"Failed to save /nodes-export cache snapshot from WebSocket request: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "save_nodes_export_cache_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; don't crash handler
-                            pass
-                    continue
-
-                # Optional: mutation notifications from Workflowy desktop
-                # (e.g., extension sends notify_node_mutated when a node changes).
+                # Dirty notifications are synchronous bookkeeping, not work.
                 if action == 'notify_node_mutated':
-                    # Preferred payload (v3.9.2+): "nodes" = [{"id": "...", "name": "..."}, ...]
-                    # Legacy payloads: "node_ids" (list[str]) or "node_id" (str).
                     nodes_payload = data.get('nodes') or []
                     node_ids = data.get('node_ids') or data.get('node_id') or []
                     if isinstance(node_ids, str):
                         node_ids = [node_ids]
-
                     named_entries: list[str] = []
-
-                    # If structured nodes are present, trust them and derive both
-                    # IDs and names from that payload for better logging.
                     if isinstance(nodes_payload, list) and nodes_payload:
                         node_ids = []
                         for entry in nodes_payload:
@@ -9248,9 +9706,7 @@ async def websocket_handler(websocket):
                             else:
                                 named_entries.append(str(nid))
                     else:
-                        # Fallback: no structured nodes payload; log bare IDs only.
                         named_entries = [str(nid) for nid in node_ids]
-
                     try:
                         client = get_client()
                         client._mark_nodes_export_dirty(node_ids)
@@ -9259,9 +9715,6 @@ async def websocket_handler(websocket):
                             + ", ".join(named_entries),
                             "WS_HANDLER",
                         )
-                        # NOTE: Cache refresh is LAZY - only triggered when UUID path is
-                        # requested AND the path intersects a dirty ID. This prevents rate
-                        # limiting from eager refreshes.
                     except Exception as e:
                         log_event(
                             f"Failed to mark /nodes-export cache dirty from WebSocket notification: {e}",
@@ -9269,365 +9722,8 @@ async def websocket_handler(websocket):
                         )
                     continue
 
-                # F10-driven: open associated code file in WindSurf from the hovered node.
-                # TASK-DISPATCHED (U4, not inline): the handler awaits
-                # beacon_get_code_snippet and can fall into a
-                # refresh_file_node_beacons(dry_run=True) resolution — long
-                # enough that the inline await froze every other tab<->daemon
-                # frame. The spawn helper carries this clause's failure-frame
-                # semantics ({action, success:false, node_id, error}).
-                if action == 'open_node_in_windsurf':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_open_node_in_windsurf, data, websocket,
-                            result_action="open_node_in_windsurf_result",
-                        )
-                    )
-                    continue
-
-                # F12-driven: refresh Cartographer FILE node in Workflowy from source.
-                # TASK-DISPATCHED (not inline): the handler awaits nodes-export
-                # cache quiescence (a whole /nodes-export download) via
-                # _start_carto_refresh_job, and an inline await here froze every
-                # other tab<->daemon frame for the download's duration. The spawn
-                # helper carries the inline clause's failure-frame semantics.
-                if action == 'refresh_file_node':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_refresh_file_node, data, websocket,
-                            result_action="refresh_file_node_result",
-                        )
-                    )
-                    continue
-
-                # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync).
-                # TASK-DISPATCHED (not inline) for the same reason as
-                # refresh_file_node above (the quiescence await in the chain).
-                if action == 'refresh_folder_node':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_refresh_folder_node, data, websocket,
-                            result_action="refresh_folder_node_result",
-                        )
-                    )
-                    continue
-
-                # F12 popup: batch-apply Workflowy metadata (tags/comment/role)
-                # to eligible AST / beacon nodes under a FILE or FOLDER root, then
-                # refresh each touched file once.
-                #
-                # Cache-first source-of-truth (Dan, 2026-04-30):
-                # We deliberately IGNORE any visible_tree payload sent by the
-                # Chrome extension and instead force a cache refresh and
-                # synthesize the tree from /nodes-export. This eliminates the
-                # scroll/expansion-state confounding variable: the bulk apply
-                # operates on the entire FILE/FOLDER subtree as it exists in
-                # Workflowy, regardless of what the user has expanded in the
-                # GUI. The Chrome extension may continue to send a payload for
-                # backwards compatibility but it is no longer used.
-                #
-                # TASK-DISPATCHED (U4, not inline): the handler awaits ONE
-                # forced /nodes-export freshness read (_carto_select_snapshot:
-                # refresh request + quiescence wait — the original freeze
-                # class) before the governed bulk-job launch, so an inline
-                # await froze every other tab<->daemon frame for the whole
-                # download. The handler owns its complete failure envelope
-                # (whole-body try/except + guarded bulk_apply_visible_nodes_result
-                # frames), so the bare compile_slice_search-precedent spawn is
-                # semantics-preserving.
-                if action == "bulk_apply_visible_nodes":
-                    create_isolated_context_task(
-                        _handle_bulk_apply_visible_nodes(data, websocket)
-                    )
-                    continue
-
-                # F12+3 single: TASK-DISPATCHED (U4, not inline) — the governed
-                # MARKDOWN_GENERATE launcher owns a PRE /nodes-export freshness
-                # read + admission before the detached spawn (the original
-                # freeze class). The handler owns its complete failure envelope
-                # (whole-body try/except + guarded generate_markdown_file_result
-                # frames), so the bare compile_slice_search-precedent spawn is
-                # semantics-preserving; the former inline net (log-only) could
-                # only fire on a leak the handler's envelope cannot produce.
-                if action == "generate_markdown_file":
-                    create_isolated_context_task(
-                        _handle_generate_markdown_file(data, websocket)
-                    )
-                    continue
-
-                # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
-                # on-disk Markdown FILE node, then auto-run F12+1 to map it.
-                # TASK-DISPATCHED (U4, not inline): the handler's chain includes
-                # the auto-F12+1 launch (freshness + admission awaits — the
-                # original freeze class) plus disk writes. Its envelope is
-                # SEGMENTED (escapes are possible), so the spawn helper carries
-                # this clause's generic failure frame verbatim.
-                if action == "materialize_markdown_file":
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_materialize_markdown_file, data, websocket,
-                            result_action="materialize_markdown_file_result",
-                        )
-                    )
-                    continue
-
-                # F12+4 BULK eligibility query: the FIRST server-queried F12
-                # menu-visibility check. The client asks (on popup-open) whether
-                # the F12+4 entry should appear for the hovered node and which
-                # bulk sub-options enable. The server walks the cache ancestor
-                # chain (zoom-proof) + the client's visible/hidden child booleans.
-                if action == 'classify_bulk_materialize':
-                    try:
-                        await _handle_classify_bulk_materialize(data, websocket)
-                    except Exception as e:
-                        log_event(f"classify_bulk_materialize handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "classify_bulk_materialize_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # F12+4 BULK execution: explode every qualifying childless
-                # markdown-content leaf under the targeted node. walk_mode
-                # 'visible' uses the client visible_tree payload; 'all' walks
-                # the cache subtree incl. hidden children. Fires N independent
-                # detached F12+1 jobs (one widget status line each).
-                # TASK-DISPATCHED (U4, not inline): N per-leaf disk writes +
-                # N governed F12+1 launches (each with freshness/admission
-                # awaits — the bulk stall the tether names). Segmented
-                # envelope, so the spawn helper carries this clause's generic
-                # failure frame verbatim.
-                if action == 'bulk_materialize_markdown':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_bulk_materialize_markdown, data, websocket,
-                            result_action="bulk_materialize_markdown_result",
-                        )
-                    )
-                    continue
-
-                # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
-                # for F12+3 (Markdown regenerate). Decides whether the BULK
-                # F12+3 entry appears for the hovered node. The server walks
-                # the cache ancestor chain (zoom-proof); no child-visibility
-                # input is needed (F12+3 bulk has no availability submenu).
-                if action == 'classify_bulk_f12p3':
-                    try:
-                        await _handle_classify_bulk_f12p3(data, websocket)
-                    except Exception as e:
-                        log_event(f"classify_bulk_f12p3 handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "classify_bulk_f12p3_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # F12+3 BULK execution: regenerate every Markdown FILE node
-                # under the targeted node. walk_mode 'visible' uses the client
-                # visible_tree payload; 'all' walks the cache subtree incl.
-                # hidden children. Fires N independent detached F12+3 jobs
-                # (one widget status line each).
-                # TASK-DISPATCHED (U4, not inline): ONE gesture-level
-                # /nodes-export freshness read (L9 GESTURE) plus N governed
-                # F12+3 launches — the bulk stall the tether names. Segmented
-                # envelope (the success tail's send is unguarded), so the
-                # spawn helper carries this clause's generic failure frame
-                # verbatim.
-                if action == 'bulk_generate_markdown':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_bulk_generate_markdown, data, websocket,
-                            result_action="bulk_generate_markdown_result",
-                        )
-                    )
-                    continue
-
-                # Docked Markdown modal SERVER render: the browser sends its
-                # visible tree and the server composes the per-row Markdown
-                # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
-                # renders one focus_leaf row's option-Y view. Rides the
-                # request_id correlation rail (client-minted) so the reply
-                # returns to the originating tab.
-                # TASK-DISPATCHED (U4, not inline): the heaviest handler on
-                # this pump — a large snapshot compose ran the whole
-                # tab<->daemon channel into the ground for its duration. The
-                # handler owns its shaped, correlated replies (request_id
-                # rail; whole-body try/except + guarded _reply failure frame
-                # byte-identical to the former inline net), so the bare
-                # compile_slice_search-precedent spawn fits — and its three
-                # SYNCHRONOUS compose_* calls run via asyncio.to_thread
-                # inside the task, so the compose CPU no longer monopolizes
-                # the event loop either (see the handler's NOTE-1 comment).
-                if action == 'render_markdown_modal':
-                    create_isolated_context_task(
-                        _handle_render_markdown_modal(data, websocket)
-                    )
-                    continue
-
-                # Slice-group copy button: compile the Workflowy membership
-                # search string for a slice group, server-side (single
-                # compiler). This handler does a NESTED Direction-A
-                # get_slice_group_config round-trip back to the originating
-                # tab to read live settings, so it MUST run as a TASK — NOT
-                # inline await — or it would deadlock the websocket_handler
-                # pump (the nested reply can only be enqueued by THIS loop).
-                # This is the first member of the "browser-initiated handler
-                # that calls back to the browser" category (Option A); the
-                # future F8 expansion-plan handler will join it. The handler
-                # owns its own correlated reply (request_id), so fire-and-
-                # forget the task here.
-                if action == 'compile_slice_search':
-                    create_isolated_context_task(_handle_compile_slice_search(data, websocket))
-                    continue
-
-                # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
-                # awaited inline) for the SAME reason as compile_slice_search:
-                # it does a nested Direction-A get_slice_group_config read back
-                # to the originating tab, which awaits a frame the
-                # websocket_handler pump must read+enqueue -- awaiting it inline
-                # would deadlock the single pump. See _handle_f8_expansion_plan.
-                if action == 'f8_expansion_plan':
-                    create_isolated_context_task(_handle_f8_expansion_plan(data, websocket))
-                    continue
-
-                # Apply-slice (Tier 1): render a slice group's docked-modal view
-                # from the CACHE-projected slice (complete by construction, no
-                # virtualized DOM / scroll dependency). TASK-DISPATCHED (NOT
-                # awaited inline) for the SAME reason as compile_slice_search /
-                # f8_expansion_plan: it does a nested Direction-A
-                # get_slice_group_config read back to the originating tab, which
-                # awaits a frame the websocket_handler pump must read+enqueue --
-                # awaiting it inline would deadlock the single pump. See
-                # _handle_render_slice_modal. The handler owns its own correlated
-                # reply (request_id), so fire-and-forget the task here.
-                if action == 'render_slice_modal':
-                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
-                    continue
-
-                # Apply-slice PER-ROW on-demand render (the SINGLE / above-
-                # threshold path: a tree-view row click when the full snapshot
-                # was not pre-rendered). Reuses the SAME handler -- it detects
-                # row mode from data['row'] / action and renders only that
-                # occurrence (exact-triple-or-stale), replying
-                # render_slice_row_result. Task-dispatched for the same
-                # nested-read deadlock reason as render_slice_modal.
-                if action == 'render_slice_row':
-                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
-                    continue
-
-                # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
-                # dock is showing an EPHEMERAL captured DOM tree and the user
-                # fired a Lightning Rod with the [Scoped] toggle ON, so the
-                # search is confined to that on-screen forest, NOT the whole
-                # cache root. The frame carries the captured_tree + the opaque
-                # lightning selection; the handler filters the forest with the
-                # SAME singular predicates (build_tag_predicate /
-                # build_search_predicate) via build_selected_subtree_from_forest
-                # and composes through the EXISTING _glimpse_dispatch_dom_capture
-                # machinery (kind='dom_capture' -- an EPHEMERAL, non-durable
-                # artifact that the client's provenance adapter must NEVER
-                # launder into a RenderProjectionSpec). Task-dispatched for
-                # uniformity with the sibling modal handlers (and so a future
-                # nested read cannot deadlock the pump). See
-                # _handle_render_lightning_dom_capture.
-                if action == 'render_lightning_dom_capture':
-                    create_isolated_context_task(_handle_render_lightning_dom_capture(data, websocket))
-                    continue
-
-                # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
-                # wire contract). Browser-initiated correlated request: a
-                # (future) dock UI harvests node handles (UUID/[ap:CORE]) +
-                # add/remove/rename ops and fires this frame; the handler runs
-                # the SAME WorkflowyTagMutationSpec.from_wire grammar core +
-                # _lightning_rod_mutate_tags orchestrator the MCP boundary
-                # uses. TASK-DISPATCHED -- NOT for nested-read deadlock (there
-                # are NO nested Direction-A reads; tag mutation needs NO
-                # postfix/config reads -- a rename to add --expand is just
-                # text) but because a batch runs tens of seconds (~1 op/sec of
-                # get_node+update_node API work) and must not block the pump.
-                # Replies mutate_node_tags_result echoing request_id.
-                if action == 'mutate_node_tags':
-                    create_isolated_context_task(_handle_mutate_node_tags(data, websocket))
-                    continue
-
-                # MergeSliceGroups (the section-9 wire contract). Browser-
-                # initiated correlated request: a (future) dock UI fires this
-                # frame; the handler runs the SAME MergeSliceGroupsSpec.from_wire
-                # grammar core + _merge_slice_groups orchestrator the MCP
-                # boundary uses, persists server-side (A9), and replies
-                # merge_slice_groups_result echoing request_id. TASK-DISPATCHED
-                # because a merge runs tens of seconds of ~1 op/sec mutations
-                # and must not block the pump.
-                if action == 'merge_slice_groups':
-                    create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
-                    continue
-
-                # AnchorDockUpdate (the section-9 wire contract). Browser-
-                # initiated correlated request: the Anchors modal's per-row
-                # star toggle fires this frame; the handler runs the SAME
-                # AnchorDockUpdateSpec.from_wire grammar shell + the ONE
-                # canonical _anchor_dock_update_impl seam the MCP
-                # anchor.dock.update tool uses, and replies
-                # anchor_dock_update_result echoing request_id. TASK-DISPATCHED
-                # -- REQUIRED, not for duration: _anchor_dock_update_impl ->
-                # _resolve_note_session_config issues a nested Direction-A
-                # get_extension_settings read, so an inline await could
-                # deadlock the single websocket pump (the
-                # _handle_list_anchors_for_widget precedent).
-                if action == 'anchor_dock_update':
-                    create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
-                    continue
-
-                # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget).
-                # NEVER inline (APPLY-Timeout fix, [ap:7125X0]): every tab polls
-                # this once a second; _carto_list_jobs_poll coalesces the polls
-                # and spawns ONE off-pump scan whose untargeted reply the broker
-                # broadcasts to every tab, so the pump goes straight back to
-                # reading frames (APPLY's nested config reply included).
-                if action == 'carto_list_jobs':
-                    _carto_list_jobs_poll(websocket)
-                    continue
-
-                # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
-                # Preserves active jobs (queued/running/waiting/pending/cancelling) but
-                # removes failed / completed_with_warnings / completed / cancelled records
-                # plus their logs and per-job folders.
-                # TASK-DISPATCHED (U4, not inline): the sweep's disk I/O grows
-                # with the job history and must not hold the reader loop. The
-                # clause body was lifted VERBATIM into
-                # _handle_carto_clear_job_history (same frames, same guarded
-                # failure send; cache-free — no boundary, as before), so the
-                # bare spawn is semantics-preserving.
-                if action == 'carto_clear_job_history':
-                    create_isolated_context_task(
-                        _handle_carto_clear_job_history(data, websocket)
-                    )
-                    continue
-
-                # CANCEL a claimed CARTO job through the same sentinel-first
-                # controller used by system.job.cancel.
-                # TASK-DISPATCHED (U4, not inline): the sentinel-first
-                # controller's cooperative claim/PID poll and
-                # terminate-to-kill escalation await well past a frame gap.
-                # The clause body was lifted VERBATIM into
-                # _handle_carto_cancel_job (same missing-job_id refusal, same
-                # result splat, same guarded failure send; cache-free — no
-                # boundary, as before), so the bare spawn is
-                # semantics-preserving.
-                if action == "carto_cancel_job":
-                    create_isolated_context_task(
-                        _handle_carto_cancel_job(data, websocket)
-                    )
+                if isinstance(action, str) and action in _WS_WORK_ACTIONS:
+                    await _dispatch_ws_work(data, websocket)
                     continue
 
                 # Put all other messages in queue for workflowy_glimpse() to consume
@@ -9873,18 +9969,68 @@ async def connect_to_broker():
         backoff = min(backoff_max, backoff * 2)
 
 
+# @beacon[
+#   id=daemon-lifecycle@typed-region-drain-probe,
+#   slice_labels=mci-lock-plane,ra-carto-jobs,nexus--daemon,
+#   kind=ast,
+#   comment=The one registered synchronous read-only region drain observer; every actual typed hold counts including AP-core and special-parent-only holds with no ordinary work token; no admission consult or ownership decision.,
+# ]
+def _node_locks_drain_busy() -> bool:
+    return bool(registry_held_regions().regions)
+
+
+# @beacon[
+#   id=daemon-lifecycle@drain-snapshot,
+#   role=_daemon_drain_snapshot: callbacks over the existing in-process authorities,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Reads actual generic and all-family Cartographer tasks coordinator delivery and maintenance lifetimes plus pending memory responsibility; the terminal handoff has no zero-count drain gap and detached PIDs or old disk markers never supply current task completion.,
+# ]
+def _daemon_drain_snapshot() -> dict[str, bool]:
+    """Observe existing task authorities; registered controller work covers handoffs."""
+    def active(task):
+        return isinstance(task, asyncio.Task) and not task.done()
+    return {
+        "jobs": any(active(job.get("_task")) for job in _jobs.values()),
+        "carto_inprocess": any(active(task) for task in _carto_inprocess_tasks.values()),
+        "nodes_export_refresh": active(_nodes_export_refresh_task),
+        "refresh_finalization": bool(_carto_final_live_attempts),
+        "carto_final_delivery": active(_carto_final_delivery_task) or _carto_has_final_responsibility(),
+        "job_gc": active(_carto_job_gc_task),
+    }
+
+
+# @beacon[
+#   id=daemon-lifecycle@inprocess-boundary-stop,
+#   role=_request_inprocess_restart_stop: request each registered job's safe phase or group stop,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Sets the shared restart-only request for actual registered FILE FOLDER Markdown or bulk tasks; abandonment clears only unobserved requests and never changes the user sentinel cancels a task releases a region or concludes an intent.,
+# ]
+def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Task | None = None) -> None:
+    """Ask for the next safe group boundary; None abandons only unobserved requests."""
+    for owner, state in list(_inprocess_restart_stops.items()):
+        if (task is None or owner is task) and not owner.done() and not state["observed"]:
+            state["restart_id"] = restart_id
+
+
 @asynccontextmanager
 # @beacon[
 #   id=auto-beacon@lifespan-30n8,
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
+#   comment=Refuses WSL and takes the lifetime writer guard before startup; one named read-only lock observer and existing task probes supply the admission controller's drain checks; upgrade teardown joins admitted work before idle transport cleanup and client closure without unlocking.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Manage server lifecycle."""
+    """Guard startup; register one read-only lock observer and join safe upgrade work."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
+
+    server_bootstrap.refuse_wsl_server("full server")
+    config = get_server_config(reload=True)
+    server_bootstrap.acquire_single_writer_guard(config)
 
     # Setup
     log_event("Starting WorkFlowy MCP server", "LIFESPAN")
@@ -9911,8 +10057,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         _carto_final_observed_records.clear()
         _carto_jobs_quiescent_event.set()
 
-    # Load configuration
-    config = get_server_config(reload=True)
+    # Use the configuration already resolved before acquiring the guard.
     configured_profile = normalize_mcp_registration_profile(config.mcp_profile)
     if configured_profile != REGISTRATION_PROFILE:
         raise RuntimeError(
@@ -9949,57 +10094,65 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # pre-governance JSON.  This never kills; verified-dead owners are finalized
     # through the same sweep used by admission and the watcher.
     await _sweep_carto_governance("startup sweep")
+    await _mark_abandoned_carto_tasks_at_startup()
 
     # Start WebSocket server in background task
     from .coherence.operation_cache import create_isolated_context_task
 
-    _ws_server_task = create_isolated_context_task(connect_to_broker())
-    log_event("WebSocket server task created", "LIFESPAN")
+    from .daemon import http_path
 
-    # Start detached CARTO job watcher (aggregates completion -> final cache refresh)
-    _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
-    log_event("Detached CARTO job watcher task created", "LIFESPAN")
-
-    yield
-
-    # Cleanup
-    log_event("Shutting down WorkFlowy MCP server", "LIFESPAN")
-
-    # Cancel detached CARTO job watcher
-    if _carto_jobs_watch_task:
-        _carto_jobs_watch_task.cancel()
+    controller = daemon_lifecycle.DaemonLifecycle(restart_path=http_path().rstrip("/") + "/_nexus/restart")
+    controller.register_drain_probe("node_locks", _node_locks_drain_busy)
+    controller.register_drain_probe("daemon_tasks", lambda: any(_daemon_drain_snapshot().values()))
+    daemon_lifecycle.set_active_lifecycle(controller)
+    try:
+        _ws_server_task = create_isolated_context_task(connect_to_broker())
+        log_event("WebSocket server task created", "LIFESPAN")
+        # Watcher/WS pumps are idle infrastructure, not admitted work. Their
+        # started bodies and independently scheduled continuations ARE counted.
+        _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
+        log_event("Detached CARTO job watcher task created", "LIFESPAN")
+        controller.start()
+        yield
+    finally:
         try:
-            await _carto_jobs_watch_task
-        except asyncio.CancelledError:
-            pass
-        log_event("Detached CARTO job watcher stopped", "LIFESPAN")
+            # Only automatic upgrade enters EXITING. No admitted task, refresh
+            # or finalizer is cancelled by that path; the ordinary cleanup
+            # below is retained for external/non-upgrade shutdowns.
+            if controller.phase == "exiting":
+                await controller.join_work()
+            log_event("Shutting down WorkFlowy MCP server", "LIFESPAN")
+            if _carto_jobs_watch_task:
+                _carto_jobs_watch_task.cancel()
+                try:
+                    await _carto_jobs_watch_task
+                except asyncio.CancelledError:
+                    pass
+                log_event("Detached CARTO job watcher stopped", "LIFESPAN")
 
-    # Final execution belongs to the daemon, not to the watcher task. Stop and
-    # reconcile it BEFORE closing the client or starting another lifespan in
-    # this process; reservations must not survive as a second live attempt.
-    refresh_task = _nodes_export_refresh_task
-    if refresh_task is not None:
-        if not refresh_task.done():
-            refresh_task.cancel()
-        try:
-            await refresh_task
-        except asyncio.CancelledError:
-            pass
-        await _recover_nodes_export_refresh_task(refresh_task)
+            refresh_task = _nodes_export_refresh_task
+            if refresh_task is not None:
+                if not refresh_task.done() and controller.phase != "exiting":
+                    refresh_task.cancel()
+                try:
+                    await refresh_task
+                except asyncio.CancelledError:
+                    pass
+                await _recover_nodes_export_refresh_task(refresh_task)
 
-    # Cancel WebSocket server
-    if _ws_server_task:
-        _ws_server_task.cancel()
-        try:
-            await _ws_server_task
-        except asyncio.CancelledError:
-            pass
-        log_event("WebSocket server stopped", "LIFESPAN")
-
-    if _client:
-        await _client.close()
-        _client = None
-    _rate_limiter = None
+            if _ws_server_task:
+                _ws_server_task.cancel()
+                try:
+                    await _ws_server_task
+                except asyncio.CancelledError:
+                    pass
+                log_event("WebSocket server stopped", "LIFESPAN")
+            if _client:
+                await _client.close()
+                _client = None
+            _rate_limiter = None
+        finally:
+            daemon_lifecycle.set_active_lifecycle(None)
 
 
 # The MCP-spec `instructions` channel: returned ONCE at initialize, outside the
@@ -10046,6 +10199,7 @@ mcp = FastMCP(
     version="1.0.1",
     instructions=_SERVER_INSTRUCTIONS,
     lifespan=lifespan,
+    middleware=[daemon_lifecycle.DaemonLifecycleMiddleware()],
 )
 
 
@@ -10392,12 +10546,19 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 
 
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
+# @beacon[
+#   id=daemon-lifecycle@background-job,
+#   role=_start_background_job: existing in-memory job front and admitted task handoff,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
+#   kind=ast,
+#   comment=Keeps the existing job registry and cache/admission recheck; a live full-server controller reserves an independent child before launch returns and retains its result and finalization through drain.,
+# ]
 async def _start_background_job(
     kind: str,
     payload: dict[str, Any],
     coro_factory: Callable[[str], Awaitable[dict]],
 ) -> dict:
-    # Start a background job and return a lightweight handle.
+    """Launch one existing job; retain its actual task through result/finally for drain."""
     global _job_counter, _jobs
 
     async with _job_lock:
@@ -10427,7 +10588,7 @@ async def _start_background_job(
             # helper for the same reason).
             from .coherence.operation_cache import cache_operation_boundary
 
-            async with cache_operation_boundary(get_client(), f"job:{kind}"):
+            async with daemon_lifecycle.operation_accounting(f"job:{kind}"), cache_operation_boundary(get_client(), f"job:{kind}"):
                 # S04 §7.2/§8.3: async recheck inside the independently
                 # dispatched operation — a barrier raised after queueing
                 # terminates the job with zero mutations (never merely
@@ -10464,8 +10625,12 @@ async def _start_background_job(
 
     from .coherence.operation_cache import create_isolated_context_task
 
-    task = create_isolated_context_task(runner())
+    controller = daemon_lifecycle.active_lifecycle()
+    task = (controller.spawn_admitted_child(f"job:{kind}", runner())
+            if controller is not None else create_isolated_context_task(runner()))
     _jobs[job_id]["_task"] = task
+    if controller is not None:
+        controller.track_background_task(task, f"job:{kind}")
 
     return {
         "success": True,
@@ -10500,8 +10665,9 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
+#   comment=Off-loop best-effort history GC retains clean-exit age and live-claim rules with immutable loop-captured active and pending job protection; no terminal-refresh marker reaper remains.,
 # ]
-def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
+def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
 
     Job GC:
@@ -10524,14 +10690,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         We do *not* attempt to tie these back to a specific job_id; they are
         treated as global F12 artifacts and pruned purely by age.
 
-    Refresh-claim GC:
-        Additionally removes orphaned per-job terminal-refresh claim files
-        under ``<carto_jobs_base>/.refresh_claims/`` (``<job_id>.claim.json``).
-        These are versioned final-obligation records, not attempt-only
-        idempotency markers. Age permits a cleanup check, never proves success.
-        Observing/pending/reserved/legacy/unclassifiable responsibility pins
-        evidence. A valid published/skipped receipt remains while its history
-        row survives (including warning/failed age exemptions).
+    Immutable loop protection pins active/pending/reserved current jobs.
 
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
@@ -10548,14 +10707,9 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         # 1) Job JSON + job-level log under carto_jobs_base
         base_path = Path(carto_jobs_base)
         if base_path.exists():
-            for job_path in base_path.glob("*.json"):
-                try:
-                    with job_path.open("r", encoding="utf-8") as jf:
-                        job = json_module.load(jf)
-                except Exception:  # noqa: BLE001
-                    # Leave unreadable/corrupt jobs for manual inspection.
-                    continue
-
+            if candidates is None:
+                candidates = _read_carto_history_candidates(base_path)
+            for job_path, job in candidates["rows"]:
                 # Only consider CARTO_* jobs; ignore any other JSON artifacts.
                 if not str(job.get("type") or "").startswith("CARTO_"):
                     continue
@@ -10591,7 +10745,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
 
                 # Claim-aware deletion is token/liveness swept and serialized.
                 # A terminal-looking JSON owned by a live claim remains pinned.
-                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job):
+                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
                     continue
 
                 # Determine associated log path, defaulting to <job_id>.log in the same dir.
@@ -10658,36 +10812,6 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                         continue
         except Exception:  # noqa: BLE001
             # F12 GC failures must not affect callers.
-            pass
-
-        # 3) Orphaned terminal-refresh claim files under .refresh_claims/
-        #
-        # These ``<job_id>.claim.json`` markers (see
-        # _claim_carto_terminal_refresh_jobs) are NOT caught by Phase 1: that
-        # sweep uses a non-recursive ``*.json`` glob over carto_jobs_base and
-        # filters on a ``CARTO_*`` ``type`` field, while claim files live in
-        # the ``.refresh_claims`` subdirectory and carry no ``type`` key. The
-        # manual _clear_carto_job_history path shares the same blind spot. So
-        # without this phase completed orphan records accumulate. Age alone
-        # never discharges unfinished responsibility. We mirror the path used by
-        # _carto_refresh_claims_dir (a subdir of carto_jobs_base) WITHOUT
-        # creating it, so GC never makes the directory just to scan it.
-        try:
-            claims_dir = base_path / ".refresh_claims"
-            if claims_dir.exists():
-                for claim_path in claims_dir.glob("*.claim.json"):
-                    try:
-                        if not claim_path.is_file():
-                            continue
-                        mtime = datetime.utcfromtimestamp(claim_path.stat().st_mtime)
-                        if mtime > cutoff:
-                            continue
-                        if not _delete_carto_final_marker_if_discharged(base_path, claim_path):
-                            continue
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception:  # noqa: BLE001
-            # Claim-file GC failures must not affect callers.
             pass
 
     except Exception:  # noqa: BLE001
@@ -10790,10 +10914,52 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
 
 
 # @beacon[
+#   id=carto-runtime@select-live-basis,
+#   slice_labels=ra-carto-jobs,mci-epoch-seams,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Captures the daemon publisher-current welded view and borrows its immutable ID map without snapshot reload or job-basis write; manifest-base lineage and current-view markers remain separate diagnostics.,
+# ]
+async def _carto_select_live_basis(client, freshness_disposition: str) -> dict[str, Any]:
+    """Select one live basis; the eventual job pins only after its own B0.
+
+    The manifest base diagnostic can precede the current view's journal head. Do not
+    invent envelope-only publication_kind/schema fields or describe a live
+    view's later sequence as the incorporated watermark of that base file.
+    No source snapshot is loaded or serialized into another execution cache.
+    """
+    from .coherence.schema import read_manifest
+
+    view, _dirty = client._capture_view_and_dirty()
+    manifest = read_manifest(client._coherence_paths(), required=True)
+    if manifest.base_snapshot_path is None:
+        raise RuntimeError("No manifest base snapshot exists; run a cache refresh first.")
+    if not view.nodes_by_id:
+        raise RuntimeError("The manifest base snapshot contains no usable nodes.")
+    return {
+        "snapshot_path": manifest.base_snapshot_path,
+        "freshness_disposition": freshness_disposition,
+        "cache_by_id": view.nodes_by_id,
+        "snapshot_lineage": {
+            "account_scope_id": manifest.account_scope_id,
+            "epoch_number": manifest.epoch_number,
+            "epoch_id": manifest.epoch_id,
+            "incorporated_through_seq": manifest.base_incorporated_through_seq,
+        },
+        "live_basis_lineage": {
+            "account_scope_id": view.account_scope_id,
+            "epoch_number": view.epoch_number,
+            "epoch_id": view.epoch_id,
+            "adopted_sequence": view.adopted_sequence,
+        },
+    }
+
+
+# @beacon[
 #   id=auto-beacon@_carto_select_snapshot-6qt2,
 #   role=_carto_select_snapshot,
 #   slice_labels=mci-epoch-seams,
 #   kind=ast,
+#   comment=Preserves the existing skip or preflight refresh policy then captures and borrows the daemon live basis; manifest path and lineage are diagnostics and no job snapshot is written or loaded.,
 # ]
 async def _carto_select_snapshot(
     *,
@@ -10801,7 +10967,7 @@ async def _carto_select_snapshot(
     source: str,
     disposition_when_performed: str = "performed",
 ) -> dict[str, Any]:
-    """Force/skip only freshness, then select the manifest-linked snapshot.
+    """Force/skip only freshness, then select the daemon's manifest-linked live view.
 
     S02 (§13.1): selection is manifest-based.  The skip toggle may suppress
     the optional CARTO preflight freshness ONLY when a usable manifest base
@@ -10819,7 +10985,7 @@ async def _carto_select_snapshot(
         if not isinstance(result, dict) or not result.get("success"):
             raise RuntimeError(f"/nodes-export freshness request failed: {result!r}")
         await _await_nodes_export_cache_quiescent(reason)
-    return _select_manifest_linked_snapshot(
+    return await _carto_select_live_basis(
         client,
         freshness_disposition="skipped" if skipped else disposition_when_performed,
     )
@@ -10846,11 +11012,16 @@ def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
     return derive_account_scope_id(base_url, api_key), env
 
 
+def _carto_account_scope() -> str:
+    """Borrow the existing daemon governor's identity, never build worker env."""
+    return get_client()._write_governor.paths.account_scope_id
+
+
 # @beacon[
 #   id=carto-governance@footprint-from-selection,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-coherence,
 #   kind=ast,
-#   comment=Admission footprint derivation for CARTO launches. S03-CR-04: one operation, one generation — when an operation boundary is active the footprint derives from the operation's PINNED view (the same generation that resolved and classified the target), never from the freshness selection's newer cache_by_id; the selection map remains the no-boundary fallback. Job-basis freshness (the selection lineage the worker adopts at current head) is deliberately a separate concern from admission-time topology.,
+#   comment=Admission footprint derivation borrows immutable keyed maps without whole-cache copies; an explicit revalidation proof wins then the operation pin then the freshness selection fallback. Execution selection is separate from this admission topology and the job takes its own post-B0 boundary.,
 # ]
 def _carto_footprint_from_selection(
     *,
@@ -10874,13 +11045,13 @@ def _carto_footprint_from_selection(
     from .coherence.operation_cache import current_operation_cache
 
     if cache_by_id_override is not None:
-        cache_by_id = dict(cache_by_id_override)
+        cache_by_id = cache_by_id_override
     else:
         pinned = current_operation_cache(required=False)
         if pinned is not None and pinned.nodes_by_id:
-            cache_by_id = dict(pinned.nodes_by_id)
+            cache_by_id = pinned.nodes_by_id
         else:
-            cache_by_id = dict(selection.get("cache_by_id") or {})
+            cache_by_id = selection.get("cache_by_id") or {}
     if source_regime == "temp_override":
         return compute_footprint(None, root_uuid, cache_by_id, kind=mode)
     from .client.api_client_nexus import resolve_cartographer_path_from_node
@@ -10902,38 +11073,40 @@ def _carto_admission_coherence_kwargs(
     """Head-currency + held-node-lock view kwargs for CARTO
     admission call sites, derived from the operation's pinned snapshot.
 
-    Returns an empty dict when no operation boundary is active (defensive /
-    launcher-internal paths behave exactly as before, except that held
-    keys with no view refuse that call). The
-    ``adopt_fn`` hook adopts the manifest head and re-derives the
-    footprint from the freshly adopted view so the admission retry never
+    Retry advice is always the existing configured long-lived value, including
+    defensive callers without an operation boundary (whose held keys still
+    refuse without a proof view). The
+    ``adopt_fn`` hook captures the publisher-current welded view and re-derives
+    the footprint from that current local view so the admission retry never
     proceeds on stale topology.
     """
 
     from .coherence.operation_cache import current_operation_cache
+    from .mutation_locks import _long_lived_retry_after_seconds
 
+    advice = _long_lived_retry_after_seconds()
     pinned = current_operation_cache(required=False)
     if pinned is None or not pinned.nodes_by_id:
-        return {}
+        return {"mutation_lease_retry_after_seconds": advice}
     basis_sequence = pinned.view.adopted_sequence
     basis_epoch_id = pinned.view.epoch_id
-    view = dict(pinned.nodes_by_id)
+    view = pinned.nodes_by_id
 
     async def adopt_fn() -> dict[str, Any]:
-        # S05 (A1c): adopt the manifest head and hand the fresh view/markers
+        # S05 (A1c): recapture the current local view and hand its fresh markers
         # to the admission wrapper, which re-derives the candidate footprint
         # itself from the stored canonical path/root/kind (compute_footprint
         # remains the ONE derivation authority; the disk path does not move).
         client = get_client()
-        adoption = await client._adopt_coherence_head()
-        fresh_view = adoption.view
+        fresh_view, _dirty = client._capture_view_and_dirty()
         return {
-            "view": dict(fresh_view.nodes_by_id),
+            "view": fresh_view.nodes_by_id,
             "basis_sequence": fresh_view.adopted_sequence,
             "basis_epoch_id": fresh_view.epoch_id,
         }
 
     return {
+        "mutation_lease_retry_after_seconds": advice,
         "footprint_basis_sequence": basis_sequence,
         "footprint_basis_epoch_id": basis_epoch_id,
         "live_mutation_lease_view": view,
@@ -10942,10 +11115,490 @@ def _carto_admission_coherence_kwargs(
 
 
 # @beacon[
+#   id=carto-runtime@job-regions,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,
+#   kind=ast,
+#   comment=Derives the complete job footprint from the supplied proof using keyed typed builders and the shared effective-FILE selector; bulk freezes membership only and re-proves every actual FILE plus uncovered exact cache-patch target without trusting GUI containment or consulting ownership.,
+# ]
+def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ...]:
+    """Pure proof-time geometry; no cache scan, I/O or ownership observation.
+
+    Empty bulk membership has no graph effects and returns no additions. The
+    runner must skip the nonempty N05 door in that case, not invent an account
+    root. All other families hold one actual subtree through finalization.
+    """
+    from .client.api_client_nexus import _resolve_carto_refresh_root
+    from .mutation_lease_governance import normalize_mutation_regions
+
+    nodes = snapshot.nodes_by_id
+
+    def effective(root):
+        return _resolve_carto_refresh_root(
+            nodes, str(root), source_regime=spec.source_regime,
+            source_path_override=spec.source_path_override,
+        )
+
+    if spec.job_type != "CARTO_BULK_APPLY":
+        root = spec.root_uuid if spec.mode == "folder" else effective(spec.root_uuid)
+        return (build_region_subtree(root, cache_by_id=nodes),)
+
+    subtrees: dict[str, MutationRegion] = {}
+    candidates: dict[str, MutationRegion] = {}
+    for file_id, group in spec.bulk_groups.items():
+        root = effective(file_id)
+        region = build_region_subtree(root, cache_by_id=nodes)
+        subtrees[region.key] = region
+        for candidate in group.get("nodes") or ():
+            node_id = str(candidate["id"])
+            exact = build_region_exact_node(node_id, cache_by_id=nodes)
+            candidates[exact.key] = exact
+            root = effective(node_id)
+            record = nodes.get(root) or {}
+            note = record.get("note") or record.get("no") or ""
+            if isinstance(note, str) and "Path:" in note:
+                region = build_region_subtree(root, cache_by_id=nodes)
+                subtrees[region.key] = region
+
+    # Chains were derived by the typed builders from THIS proof. They are not
+    # retained across acquisitions or copied from GUI/job diagnostic metadata.
+    additions = [*subtrees.values(), *(
+        exact for exact in candidates.values()
+        if not any(root in exact.ancestor_chain for root in subtrees)
+    )]
+    return normalize_mutation_regions(additions) if additions else ()
+
+
+# @beacon[
+#   id=carto-runtime@schedule-job,
+#   slice_labels=ra-carto-jobs,nexus--daemon,
+#   kind=ast,
+#   comment=Creates one isolated daemon child and synchronously registers task control shared restart state boundary callback and exception observer before returning; failed setup uses the same effect-free exit and preserves the existing cleanup-required supervisor payload, never a process fallback.,
+# ]
+async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
+    """Register the actual lifetime before ack; execution cannot run mid-setup."""
+    from .coherence.operation_cache import create_isolated_context_task
+
+    _register_carto_final_obligation(spec)
+    control = CartoJobControl(presentation=MappingProxyType({
+        "id": spec.job_id, "type": spec.job_type, "mode": spec.mode, "root_uuid": spec.root_uuid,
+        "claim_id": spec.claim_id, "account_scope_id": spec.account_scope_id,
+        "path": str(spec.job_file), "logs_path": str(spec.log_file) if spec.log_file else None,
+        "execution_model": "daemon_task", "execution_owner": "launcher", "pid": os.getpid(),
+        "detached": False,
+    }))
+    coroutine = _run_carto_job(spec, control)
+    controller = daemon_lifecycle.active_lifecycle()
+    try:
+        task = (controller.spawn_admitted_child(f"carto:{spec.job_id}", coroutine)
+                if controller is not None else create_isolated_context_task(coroutine))
+    except BaseException as exc:
+        coroutine.close()
+        # This is still the admitted launch caller's accounted lifetime; there
+        # is no task/grant and no body has run. Keep cleanup on this same path.
+        control.task = asyncio.current_task()
+        with carto_job_scope(CartoJobContext(
+            spec.job_file, spec.job_file.parent, spec.log_file, control,
+        )):
+            await _finalize_carto_task(spec, control, {"exception": exc, "scheduling_failed": True})
+        terminal = control.terminal_result or {}
+        return _carto_scheduling_failure_result(spec, terminal, exc)
+
+    control.task = task
+    _carto_inprocess_tasks[spec.job_id] = task
+    _carto_job_controls[spec.job_id] = control
+    _inprocess_restart_stops[task] = control.restart_state
+    def finished(done):
+        # Retrieve even an unexpected runner exception; never an unhandled loop
+        # error. Identity checks cannot unregister a later task with this id.
+        if not done.cancelled():
+            done.exception()
+        if _carto_inprocess_tasks.get(spec.job_id) is done:
+            _carto_inprocess_tasks.pop(spec.job_id)
+            _carto_active_cache_jobs.discard(spec.job_id)
+            _sync_carto_quiescent_view()
+        if _carto_job_controls.get(spec.job_id) is control:
+            _carto_job_controls.pop(spec.job_id)
+        if _inprocess_restart_stops.get(done) is control.restart_state:
+            _inprocess_restart_stops.pop(done)
+    task.add_done_callback(finished)
+    if controller is not None:
+        try:
+            controller.register_job_boundary_stop(
+                spec.job_id,
+                lambda restart_id: _request_inprocess_restart_stop(restart_id, task=task), task,
+            )
+        except BaseException as exc:
+            # No await has run since task creation. The child observes this
+            # setup failure before freshness/adoption/effects, exits through
+            # its own adapter and remains joined/accounted without Task.cancel.
+            control.scheduling_failure = exc
+            await task
+            terminal = control.terminal_result or {}
+            return _carto_scheduling_failure_result(spec, terminal, exc)
+    return {"success": True, "job_id": spec.job_id, "pid": os.getpid(), "detached": False}
+
+
+def _carto_scheduling_failure_result(spec, terminal, exception) -> dict[str, Any]:
+    """Preserve the existing supervisor's actionable cleanup refusal payload."""
+    cleanup_required = terminal.get("governance_cleanup_required", False)
+    result = {"success": False, "job_id": spec.job_id,
+              "error_kind": "governance_cleanup_required" if cleanup_required else terminal.get("error_kind", "scheduling_failed"),
+              "error": terminal.get("error", str(exception))}
+    if cleanup_required:
+        result.update(governance_cleanup_required=True,
+                      blocking_artifacts=list(terminal.get("blocking_artifacts") or ()))
+    return result
+
+
+# @beacon[
+#   id=carto-runtime@run-job,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Owns the exact launcher claim transition then one isolated post-B0 cache boundary and complete long-lived typed grant; hard-barrier checks bracket acquisition and preparation work dispatch and contained exit stay inside the grant; helper cancellation is observed only after a safe return and finalization precedes release.,
+# ]
+async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
+    """Ownership core shared by every job family, never the launcher's pin."""
+    from contextlib import nullcontext
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from .models.errors import OperationCancelledError
+
+    context = CartoJobContext(spec.job_file, spec.job_file.parent, spec.log_file, control, claim_id=spec.claim_id)
+    control.progress = context.progress
+    outcome: dict[str, Any] = {}
+    finalized = False
+    operation_id = None
+    async with daemon_lifecycle.operation_accounting(f"carto:{spec.job_id}"):
+        with carto_job_scope(context), operation_cancel_scope(control.user_cancel_requested):
+            if control.scheduling_failure is not None:
+                await _finalize_carto_task(spec, control, {
+                    "exception": control.scheduling_failure, "scheduling_failed": True,
+                })
+                return
+            try:
+                if spec.claim_path is not None:
+                    await run_carto_cpu("task-running", _write_carto_task_running,
+                                        str(spec.job_file), spec.claim_path, spec.claim_id)
+                # Initial legacy sentinel observation only. Once running, this
+                # task's loop-owned control is the user probe, not file polling.
+                if await run_carto_cpu("initial-cancel", carto_cancel_requested, spec.job_file):
+                    control.request_user_cancel()
+                control.checkpoint("before-freshness", restart_boundary=True)
+                control.presentation_status = "waiting"
+                selection = spec.selection_metadata
+                if spec.freshness_callback is not None:
+                    control.phase = "freshness"
+                    selection = await spec.freshness_callback()
+                    await run_carto_cpu("freshness-diagnostics", _merge_carto_task_status, str(spec.job_file), {
+                        "snapshot_path": selection.get("snapshot_path"),
+                        "snapshot_lineage": selection.get("snapshot_lineage"),
+                        "live_basis_lineage": selection.get("live_basis_lineage"),
+                        "freshness_disposition": selection.get("freshness_disposition"),
+                    })
+                control.checkpoint("after-freshness", restart_boundary=True)
+                async with cache_operation_boundary(get_client(), f"carto:{spec.job_id}"):
+                    operation_id = current_operation_cache().operation_id
+                    _carto_operation_jobs[operation_id] = spec.job_id
+                    operation = (f"carto.prepare:{spec.mode}" if spec.preparation is not None else
+                                 f"carto.refresh:{spec.mode}" if spec.job_type == "CARTO_REFRESH" else
+                                 "carto.markdown_generate" if spec.job_type == "CARTO_MARKDOWN_GENERATE" else
+                                 f"carto-bulk-apply:{spec.job_id}")
+                    control.phase = "admission"
+                    await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
+                    # Frozen empty bulk membership proves there is no graph
+                    # work; do not feed an empty set to N05's nonempty grammar.
+                    empty_bulk = spec.job_type == "CARTO_BULK_APPLY" and not spec.bulk_groups
+                    grant_scope = nullcontext() if empty_bulk else mutation_region_locks(
+                        client=get_client(), operation_label=f"carto:{spec.job_id}",
+                        region_factory=lambda proof: _carto_job_regions(spec, proof),
+                        hold_mode="long_lived", expected_duration_seconds=None,
+                    )
+                    async with grant_scope:
+                        control.presentation_status = "preparing" if spec.preparation is not None else "running"
+                        try:
+                            await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
+                            control.checkpoint("preparation", restart_boundary=True)
+                            if spec.preparation is not None:
+                                import inspect
+                                from .carto_job_runtime import _thaw_job_data
+                                prepared = await run_carto_cpu("preparation-payload", _thaw_job_data, spec.preparation_payload)
+                                prepared.update(_job_file=str(spec.job_file), _claim_id=spec.claim_id)
+                                value = spec.preparation(prepared, selection)
+                                if inspect.isawaitable(value):
+                                    value = await value
+                                control.checkpoint("after-preparation", restart_boundary=True)
+                                gate = spec.preparation_gate(value) if spec.preparation_gate else {"proceed": True}
+                                if not gate.get("proceed"):
+                                    outcome.update(gate)
+                                    outcome.setdefault("status", "failed")
+                                else:
+                                    outcome["result"] = await _execute_carto_job(spec, control)
+                            else:
+                                outcome["result"] = await _execute_carto_job(spec, control)
+                            # Folder/bulk stop only at another group head; a
+                            # completed last group wins normally (N06). FILE
+                            # joins its complete reconcile before observing.
+                            control.checkpoint("body-complete", restart_boundary=(spec.job_type == "CARTO_REFRESH" and spec.mode == "file"))
+                        except BaseException as exc:
+                            if control.user_requested and isinstance(exc, (asyncio.CancelledError, OperationCancelledError)):
+                                control.user_observed = True  # helper returned at a safe stop boundary
+                            outcome["exception"] = exc
+                        finally:
+                            finalized = True
+                            await _finalize_carto_task(spec, control, outcome)
+            except BaseException as exc:
+                if control.user_requested and isinstance(exc, (asyncio.CancelledError, OperationCancelledError)):
+                    control.user_observed = True
+                outcome["exception"] = exc
+            finally:
+                # Freshness/adoption/acquisition can fail before any grant.
+                # They still use the same finalizer exactly once, no effects.
+                if not finalized:
+                    await _finalize_carto_task(spec, control, outcome)
+                if operation_id is not None and _carto_operation_jobs.get(operation_id) == spec.job_id:
+                    _carto_operation_jobs.pop(operation_id)
+
+
+async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> Any:
+    """Dispatch existing work under the caller's complete hold, never repin."""
+    client = get_client()
+    control.presentation_status = "running"
+    if spec.job_type == "CARTO_REFRESH":
+        control.phase = f"{spec.mode}-refresh"
+        control.may_have_workflowy_effects = True
+        if spec.mode == "folder":
+            return await client.refresh_folder_cartographer_sync(
+                folder_node_id=spec.root_uuid, cancel_callback=control.user_cancel_requested,
+                carto_claim_id=spec.claim_id, force=spec.force,
+            )
+        result = await client.refresh_file_node_beacons(
+            file_node_id=spec.root_uuid, dry_run=False,
+            cancel_callback=control.user_cancel_requested, source_path_override=spec.source_path_override,
+            carto_claim_id=spec.claim_id, force=spec.force,
+        )
+        if spec.delete_temp_file_after and spec.source_path_override and isinstance(result, Mapping) and result.get("success"):
+            await run_carto_cpu("temporary-source-cleanup", _delete_carto_temp_source, spec.source_path_override)
+        return result
+    if spec.job_type == "CARTO_MARKDOWN_GENERATE":
+        from .markdown_generate_pipeline import run_markdown_generate_pipeline
+        control.phase = "markdown-generate"
+        return await run_markdown_generate_pipeline(client=client, root_uuid=spec.root_uuid, job_file=str(spec.job_file))
+    if spec.job_type == "CARTO_BULK_APPLY":
+        from .carto_job_runtime import _thaw_job_data
+        control.phase = "bulk-apply"
+        if not spec.bulk_groups:
+            return {"success": True, "message": "No eligible visible AST/beacon nodes found."}
+        root = await run_carto_cpu("bulk-working-tree", _thaw_job_data, spec.visible_tree_payload)
+        groups = await run_carto_cpu("bulk-working-groups", _thaw_job_data, spec.bulk_groups)
+        await _run_carto_bulk_visible_apply_job(
+            str(spec.job_file), root, spec.mode, prepared_groups=groups,
+            grouping_warnings=spec.preparation_payload.get("grouping_warnings") or (),
+            skipped_unchanged=spec.preparation_payload.get("skipped_unchanged") or 0,
+        )
+        return await run_carto_cpu("bulk-result", _read_carto_job_payload, str(spec.job_file))
+    raise ValueError(f"Unsupported Cartographer task type {spec.job_type!r}")
+
+
+def _delete_carto_temp_source(path: str) -> None:
+    """Joined cleanup of the successful job's explicit temporary source only."""
+    Path(path).unlink(missing_ok=True)
+
+
+def _write_carto_task_running(job_file: str, claim_path: str, claim_id: str) -> None:
+    """Existing token-matched launcher running transition, under admission.mutex.
+
+    Data-only disk work; no task/control, cache, HTTP or registry crosses here.
+    This does not adopt a claim or change its existing daemon owner identity.
+    """
+    from .carto_job_governance import GovernanceConflictError, governance_paths, os_lock, read_claim, write_claim
+    paths = governance_paths(Path(job_file).parent)
+    # The entire synchronous disk transaction is joined data work. No await
+    # occurs while admission.mutex is held, on either side of the offload.
+    with os_lock(paths.admission_mutex):
+        current = read_claim(Path(claim_path))
+        if current["claim_id"] != claim_id or current["execution_owner"] != "launcher":
+            raise GovernanceConflictError("Admitted daemon task no longer owns its exact claim token.")
+        current["handoff_state"] = "running"
+        write_claim(current, Path(job_file).parent)
+        _merge_carto_task_status(job_file, {
+            "status": "running", "handoff_state": "running", "execution_owner": "launcher",
+            "execution_model": "daemon_task", "detached": False,
+        })
+
+
+def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
+    """Ordered job-local disk merge using the unchanged status precedence writer."""
+    current = _read_carto_job_payload(job_file) or {}
+    current.update(updates)
+    current["updated_at"] = datetime.utcnow().isoformat()
+    if not merge_write_carto_job_status(job_file, current):
+        raise OSError("Could not persist Cartographer task status")
+
+
+async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture scalar/typed loop diagnostics; never send an exception or control."""
+    exception = outcome.get("exception")
+    if control.cpu_failure is not None:
+        phase, cpu_exception = control.cpu_failure
+        exception = exception or cpu_exception
+    else:
+        phase = control.phase
+    exception_data = None
+    if exception is not None:
+        kind = "scheduling_failed" if outcome.get("scheduling_failed") else "carto_job_exception"
+        typed_extra = {}
+        coherence_prefix = hasattr(exception, "refusal_extra")
+        if coherence_prefix:
+            kind, typed_extra = getattr(exception, "code", "coherence_barrier_active"), exception.refusal_extra()
+        elif isinstance(exception, (MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError)):
+            kind, typed_extra = exception.code, _mutation_refusal_extra(exception)
+        elif isinstance(exception, AdmissionRefusal):
+            kind, typed_extra = exception.kind, exception.details
+        exception_data = {"type": type(exception).__name__, "text": str(exception), "kind": kind,
+                          "extra": typed_extra, "coherence_prefix": coherence_prefix}
+    metadata = {"job_id": spec.job_id, "job_type": spec.job_type, "mode": spec.mode,
+                "root_uuid": spec.root_uuid, "claim_id": spec.claim_id, "pid": os.getpid(), "phase": phase,
+                "may_have_workflowy_effects": control.may_have_workflowy_effects,
+                "stopped": control.user_observed or control.restart_state["observed"],
+                "restart_observed": control.restart_state["observed"], "exception": exception_data,
+                "scheduling_failed": bool(outcome.get("scheduling_failed")), "updated_at": datetime.utcnow().isoformat()}
+    outcome_data = {key: outcome.get(key) for key in ("status", "error", "result_summary")}
+    return await run_carto_cpu("terminal-normalize", _carto_terminal_payload_data, metadata, outcome.get("result"), outcome_data)
+
+
+# @beacon[
+#   id=carto-runtime@terminal-payload-data,
+#   slice_labels=ra-carto-jobs,ra-logging,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Formats owned result diagnostics and summaries off-loop from scalar task metadata and plain typed error fields; preserves failure warning cancellation restart and exact message precedence without an exception traceback client control publisher or registry in the worker.,
+# ]
+def _carto_terminal_payload_data(metadata, result, outcome):
+    """Data-only normalization, including arbitrarily large returned error lists."""
+    exception = metadata["exception"]
+    stopped = metadata["stopped"]
+    result = dict(result) if isinstance(result, Mapping) else {}
+    errors = result.get("refresh_errors") or result.get("errors") or (result.get("result_summary") or {}).get("errors")
+    returned_failure = exception is None and (result.get("success") is False or result.get("status") == "failed" or errors)
+    if returned_failure:
+        exception = {"type": "RuntimeError", "text": str(result.get("error") or errors or "Cartographer work returned failure"),
+                     "kind": "scheduling_failed" if metadata["scheduling_failed"] else "carto_job_exception",
+                     "extra": {}, "coherence_prefix": False}
+        if result.get("error_kind"):
+            exception.update(kind=result["error_kind"], extra=result.get("error_extra") or result.get("coherence_admission") or {})
+    warnings = result.get("warnings") or (result.get("result_summary") or {}).get("warnings")
+    status = ("cancelled" if stopped else "failed" if exception is not None else
+              str(outcome.get("status") or ("completed_with_warnings" if warnings or result.get("completed_with_warnings") else "completed")))
+    extra = {"job_id": metadata["job_id"], "phase": metadata["phase"],
+             "may_have_workflowy_effects": metadata["may_have_workflowy_effects"]}
+    payload = {"id": metadata["job_id"], "type": metadata["job_type"], "mode": metadata["mode"],
+               "root_uuid": metadata["root_uuid"], "claim_id": metadata["claim_id"],
+               "execution_model": "daemon_task", "execution_owner": "launcher",
+               "detached": False, "pid": metadata["pid"], "status": status,
+               "updated_at": metadata["updated_at"],
+               "cache_refresh_required": metadata["may_have_workflowy_effects"],
+               "result_summary": dict(outcome.get("result_summary") or result.get("result_summary") or result),
+               "error": outcome.get("error")}
+    if exception is not None and not stopped:
+        extra["exception_type"] = exception["type"]
+        kind = exception["kind"]
+        extra = {**exception["extra"], **extra}
+        payload.update(error_kind=kind, error_extra=extra, error=(
+            f"Cartographer job {metadata['job_id']} failed during {metadata['phase']}: {exception['type']}: {exception['text']}. "
+            "The daemon is still serving; inspect the job result before retrying."
+        ) if kind in {"carto_job_exception", "scheduling_failed"} else
+            f"coherence_barrier_active: {exception['text']}" if exception["coherence_prefix"] else exception["text"])
+    if metadata["restart_observed"]:
+        payload["result_summary"]["message"] = (
+            "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
+        )
+    return payload
+
+
+# @beacon[
+#   id=carto-runtime@finalize-task,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Joins data-only outcome normalization and contains status or cleanup failures inside the same grant; after exactly one token-safe finalizer it latches immutable terminal proof and hands delivery to an accounted child before release. All exit data futures join without another user-stop checkpoint.,
+# ]
+async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
+    """The one exit adapter; scheduling/acquisition failure needs no grant."""
+    control.finalizing = True
+    stopped = control.user_observed or control.restart_state["observed"]
+    try:
+        payload = await _carto_task_terminal_payload(spec, control, outcome)
+    except BaseException as normalization_error:
+        # Malformed work results are job failures too; normalization cannot
+        # bypass token-safe cleanup or make the runner call it a second time.
+        payload = {"id": spec.job_id, "type": spec.job_type, "root_uuid": spec.root_uuid,
+                   "claim_id": spec.claim_id, "status": "failed", "execution_model": "daemon_task",
+                   "error_kind": "carto_job_exception", "detached": False, "pid": os.getpid(),
+                   "cache_refresh_required": control.may_have_workflowy_effects,
+                   "error": f"Cartographer job {spec.job_id} failed during {control.phase}: {type(normalization_error).__name__}: {normalization_error}. The daemon is still serving; inspect the job result before retrying.",
+                   "error_extra": {"job_id": spec.job_id, "phase": control.phase,
+                                   "exception_type": type(normalization_error).__name__,
+                                   "may_have_workflowy_effects": control.may_have_workflowy_effects}}
+    extra = payload.get("error_extra") or {"job_id": spec.job_id, "phase": control.phase,
+                                           "may_have_workflowy_effects": control.may_have_workflowy_effects}
+    try:
+        previous = await run_carto_cpu("final-status-read", _read_carto_job_payload, str(spec.job_file)) or {}
+        summary = dict(previous.get("result_summary") or {})
+        summary.update(payload.get("result_summary") or {})
+        payload["result_summary"] = summary
+        previous.update(payload)
+        if not await run_carto_cpu("final-status-write", merge_write_carto_job_status, spec.job_file, previous):
+            raise OSError("Could not persist Cartographer terminal status")
+        payload = previous
+    except BaseException as status_error:
+        payload.update(status="failed", status_write_error=str(status_error))
+        payload.setdefault("error_kind", "carto_job_exception")
+        payload.setdefault("error_extra", extra)
+        payload["error"] = payload.get("error") or str(status_error)
+    try:
+        if stopped:
+            await finalize_cancelled_job_claim_async(
+                spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
+                diagnostic=lambda message: log_event(message, "CARTO"),
+                **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
+            )
+        else:
+            await finalize_claim_async(spec.claim_id, spec.job_file.parent)
+    except BaseException as cleanup_error:
+        cleanup_text = (
+            "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. "
+            "The daemon task has stopped."
+        )
+        primary = payload.get("error")
+        payload.update(status="failed", error=(f"{primary} {cleanup_text}" if primary else cleanup_text))
+        payload["cleanup_error"] = str(cleanup_error)
+        if isinstance(cleanup_error, GovernanceCleanupError):
+            payload["governance_cleanup_required"] = True
+            payload["blocking_artifacts"] = list(cleanup_error.artifact_paths)
+        # Best effort only; failure is retained in the loop-owned control.
+        try:
+            await run_carto_cpu("cleanup-status-write", merge_write_carto_job_status, spec.job_file, dict(payload))
+        except BaseException:
+            pass
+    control.terminal_result = payload
+    from .carto_job_runtime import _freeze_job_data
+    try:
+        frozen = await run_carto_cpu("terminal-projection", _freeze_job_data, {**control.presentation, **payload})
+    except BaseException as projection_error:
+        # Even malformed diagnostic data cannot strand an observing lifetime or
+        # undo the finalizer already attempted. This fixed-size fallback is data.
+        frozen = MappingProxyType({**control.presentation, "status": "failed",
+            "error_kind": payload.get("error_kind") or "carto_job_exception",
+            "error": str(payload.get("error") or projection_error),
+            "terminal_projection_error": str(projection_error),
+            "cache_refresh_required": control.may_have_workflowy_effects})
+    _record_carto_task_terminal(spec, control, frozen)
+    _ensure_carto_final_delivery()
+
+
+# @beacon[
 #   id=carto-governance@coherence-launch-gate,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,
 #   kind=ast,
-#   comment=S04 §7.2 hard-stop admission for CARTO launches: every CARTO job family may mutate Workflowy, so all three server-side launch seams (detached refresh, markdown generate, in-process bulk apply) plus the phase-8 continuation refuse under the hard barrier BEFORE any job artifact, admission, or freshness work — the refusal uses the established error_kind idiom so every F12/WS/MCP ingress echoes it unchanged.,
+#   comment=All three daemon-task launch seams retain the S04 hard barrier before artifacts admission or freshness; their common runner rechecks before effects and inline phase8 rechecks inside the parent lifetime. Every ingress retains the existing typed refusal shape and no phase8 child admission is introduced.,
 # ]
 def _carto_coherence_launch_refusal(exc: Any) -> dict:
     """The established CARTO launch-refusal shape for a hard-barrier stop."""
@@ -10994,7 +11647,7 @@ async def _require_carto_launch_admission(operation: str) -> dict | None:
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged; S03B Chain-3 (W1): wraps every prepared callback in ONE execution-site cache_operation_boundary (the isolated prepared task's only operation boundary, entered via prepared_runner after obtain_freshness); S04 Remediation Chain 2: the wrapped callback rechecks the shared require_coherence_mutation_admission authority AFTER boundary adoption + freshness, immediately before preparation side effects — refusal persists typed coherence_barrier_active diagnostics, finalizes the exact claim, and never spawns the worker.,
+#   comment=Delegates every refresh form to the shared admission freshness and ack authority with the mandatory daemon scheduler; prepared B0 and preparation execute in the actual job task under its complete long grant and one post-B0 boundary; no worker env snapshot bootstrap or preparation-only task lifetime.,
 # ]
 async def _start_carto_refresh_job(
     root_uuid: str,
@@ -11012,7 +11665,7 @@ async def _start_carto_refresh_job(
     inherited_snapshot_path: str | None = None,
     freshness_disposition: str | None = None,
 ) -> dict:
-    """Compatibility wrapper preserving the historical launch result shape."""
+    """Admit through the shared authority; the scheduler owns the whole job."""
     # S04 §7.2: hard-stop admission BEFORE any job artifact/freshness work.
     _coherence_refusal = await _require_carto_launch_admission(
         f"carto.refresh_launch:{mode}"
@@ -11026,11 +11679,13 @@ async def _start_carto_refresh_job(
     if source_regime is None:
         source_regime = "temp_override" if override not in (None, "") else "standard"
     try:
-        account_scope_id, env = _carto_account_scope_and_env()
+        account_scope_id = _carto_account_scope()
     except Exception as exc:  # noqa: BLE001
         return {"success": False, "error": str(exc)}
 
     async def freshness() -> dict[str, Any]:
+        if inherited_snapshot_path:
+            return await _carto_select_live_basis(get_client(), "inherited_parent")
         return await _carto_select_snapshot(
             reason=f"governed {mode} CARTO refresh for {root_uuid}",
             source="carto_launch_authority",
@@ -11044,69 +11699,13 @@ async def _start_carto_refresh_job(
             source_regime=str(source_regime),
         )
 
-    def observe_inprocess_task(job_id: str, task: Any) -> None:
-        if not isinstance(task, asyncio.Task):
-            return
-        _carto_inprocess_tasks[job_id] = task
-        task.add_done_callback(lambda _done, jid=job_id: _carto_inprocess_tasks.pop(jid, None))
-
-    if preparation is not None:
-        user_preparation = preparation
-
-        async def preparation(
-            prepared_payload: Mapping[str, Any], selection: Mapping[str, Any]
-        ) -> Any:
-            # S03B Chain-3 (W1): prepared CARTO callbacks execute in an
-            # ISOLATED task (the inherited operation snapshot is cleared by
-            # _isolated_task_factory).  The ONE cache operation boundary for
-            # the whole preparation is established HERE at the execution
-            # site: prepared_runner invokes preparation only AFTER
-            # obtain_freshness() has selected/published the current basis,
-            # so the callback adopts and pins that generation exactly once,
-            # keeps it throughout the complete callback (a record appended
-            # afterwards stays invisible), and resets through normal
-            # context-manager semantics on success, exception, or
-            # cancellation.  Designed F12+4 interactions: update_node's
-            # same-generation eager COW publication may advance this task's
-            # snapshot (task-scoped read-your-writes, §6.3); a
-            # patch_nodes_export_snapshot_on_disk epoch publication never
-            # rewrites the already-pinned task snapshot (designed
-            # non-advance, not a defect).
-            async with _mcp_operation_boundary(f"carto-prepare:{mode}:{root_uuid}"):
-                # S04 Remediation Chain 2 (work-order item 2): the execution-side
-                # hard-stop recheck — AFTER this task's operation-boundary
-                # adoption and the prepared runner's freshness work, IMMEDIATELY
-                # BEFORE the preparation callback's side effects (source-file
-                # writes, update_node, compat-patch epoch publication, local
-                # cache mutation).  The front launch gate may have been clean
-                # while another process raised the barrier mid-flight; this is
-                # the ONE shared authority (no second hard-stop predicate).  A
-                # refusal propagates to prepared_runner, which persists typed
-                # coherence_barrier_active job diagnostics, finalizes the exact
-                # CARTO claim through the existing token-safe path, and never
-                # spawns the detached worker.  The weave_worker.main recheck
-                # (Chain 1) remains as the DISTINCT worker-dispatch gate.
-                from .coherence.admission import require_coherence_mutation_admission
-
-                await require_coherence_mutation_admission(
-                    _admission_coherence_paths,
-                    operation=f"carto.prepare:{mode}",
-                )
-                import inspect
-
-                value = user_preparation(prepared_payload, selection)
-                if inspect.isawaitable(value):
-                    value = await value
-                return value
-
     result = await launch_carto_refresh_job(
         root_uuid=str(root_uuid),
         mode=mode,
         account_scope_id=account_scope_id,
         footprint_factory=footprint_factory,
         jobs_root=_governance_jobs_root(),
-        worker_script=os.path.abspath(os.path.join(os.path.dirname(__file__), "weave_worker.py")),
-        env=env,
+        schedule_job=_schedule_carto_job,
         launcher=launcher,
         extra_job_fields=extra,
         parent_job_id=parent_job_id,
@@ -11117,12 +11716,10 @@ async def _start_carto_refresh_job(
         source_regime=str(source_regime),
         source_path_override=override,
         delete_temp_file_after=bool(extra.get("delete_temp_file_after")),
-        freshness_callback=None if inherited_snapshot_path else freshness,
+        freshness_callback=freshness,
         inherited_snapshot_path=inherited_snapshot_path,
         freshness_disposition=freshness_disposition,
         initial_footprint=initial_footprint,
-        cancel_scope_factory=operation_cancel_scope,
-        task_observer=observe_inprocess_task,
         # Head-currency gate + held-node-lock consult view +
         # head-stale revalidation hook, derived from the pinned snapshot.
         **_carto_admission_coherence_kwargs(
@@ -11142,13 +11739,14 @@ async def _start_carto_refresh_job(
 #   role=⚡ _start_carto_markdown_generate_job(root_uuid: str),
 #   slice_labels=ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,ra-bulk-visible-apply,nexus-md-header-path,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Admits one daemon Markdown task with borrowed PRE or GESTURE basis; the common scheduler owns its complete FILE grant through awaited inline phase8 and finalization without worker bootstrap or child row.,
 # ]
 async def _start_carto_markdown_generate_job(
     root_uuid: str,
     *,
     selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict:
-    """Admit a whole-life MARKDOWN_GENERATE path claim and detach its worker."""
+    """Admit one whole-life Markdown task; inline phase8 stays in its grant."""
     from uuid import uuid4
 
     # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
@@ -11158,7 +11756,7 @@ async def _start_carto_markdown_generate_job(
     if _coherence_refusal is not None:
         return _coherence_refusal
     try:
-        account_scope_id, env = _carto_account_scope_and_env()
+        account_scope_id = _carto_account_scope()
         dedupe_key = derive_dedupe_key(
             account_scope_id=account_scope_id,
             job_type="CARTO_MARKDOWN_GENERATE",
@@ -11178,16 +11776,6 @@ async def _start_carto_markdown_generate_job(
             )
         else:
             selection = dict(selected_snapshot)
-            usable = load_usable_nodes_export_snapshot(str(selection.get("snapshot_path") or ""))
-            selection.update(usable)
-            selection.setdefault(
-                "cache_by_id",
-                {
-                    str(node["id"]): node
-                    for node in usable["nodes"]
-                    if isinstance(node, dict) and node.get("id")
-                },
-            )
             selection.setdefault("freshness_disposition", "gesture_performed")
 
         footprint = _carto_footprint_from_selection(
@@ -11210,19 +11798,20 @@ async def _start_carto_markdown_generate_job(
             "root_uuid": str(root_uuid),
             "created_at": now.isoformat(),
             "updated_at": now.isoformat(),
+            "execution_model": "daemon_task",
+            "execution_owner": "launcher",
+            "detached": False,
             "cache_refresh_required": True,
             "freshness_disposition": selection["freshness_disposition"],
             "snapshot_path": selection["snapshot_path"],
-            # S02 §13 / S03-CR-01: the manifest lineage of the selected
-            # snapshot, recorded so the detached worker validates the exact
-            # lineage it loads (weave_worker.main refuses a lineage-less job
-            # before current-head pinning, with zero mutation).
+            # Base lineage and current adopted-view diagnostics, not bootstrap.
             "snapshot_lineage": selection.get("snapshot_lineage"),
+            "live_basis_lineage": selection.get("live_basis_lineage"),
             "progress": {
                 "total_files": 1,
                 "completed_files": 0,
                 "current_file": None,
-                "current_phase": "spawning",
+                "current_phase": "waiting",
                 "nodes_created": 0,
                 "nodes_updated": 0,
                 "nodes_moved": 0,
@@ -11241,7 +11830,7 @@ async def _start_carto_markdown_generate_job(
             footprint=footprint,
             launcher="gui",
             parent_job_id=None,
-            prepared=False,
+            prepared=True,
             jobs_root=jobs,
             # Head-currency gate + held-node-lock consult view +
             # head-stale revalidation hook, from the pinned snapshot.
@@ -11255,31 +11844,28 @@ async def _start_carto_markdown_generate_job(
         if admission.get("deduplicated"):
             return admission
         claim = admission["claim"]
-        spawned = await _spawn_governed_worker(
-            claim=claim,
-            job_file=job_file,
-            log_file=log_file,
-            jobs_root=jobs,
-            worker_script=os.path.abspath(
-                os.path.join(os.path.dirname(__file__), "weave_worker.py")
-            ),
-            worker_mode="markdown_generate",
-            env=env,
-            popen_factory=subprocess.Popen,
+        spec = CartoJobSpec(
+            job_id=job_id, job_file=job_file, log_file=log_file,
+            job_type="CARTO_MARKDOWN_GENERATE", mode="file", root_uuid=str(root_uuid),
+            claim_id=str(claim["claim_id"]), claim_path=admission["claim_path"],
+            account_scope_id=account_scope_id,
+            selection_metadata={key: value for key, value in selection.items() if key not in {"cache_by_id", "nodes"}},
+            selection_nodes_by_id=selection.get("cache_by_id"),
         )
-        if not spawned.get("success"):
-            return spawned
+        scheduled = await _schedule_carto_job(spec)
+        if not scheduled.get("success"):
+            return scheduled
         return {
             "success": True,
             "job_id": job_id,
-            "pid": spawned["pid"],
-            "detached": True,
+            "pid": scheduled["pid"],
+            "detached": False,
             "mode": "markdown_generate",
             "root_uuid": str(root_uuid),
             "job_file": str(job_file),
             "log_file": str(log_file),
             "freshness_disposition": selection["freshness_disposition"],
-            "note": "Governed MARKDOWN_GENERATE worker detached.",
+            "note": "Governed MARKDOWN_GENERATE daemon task queued; phase 8 runs in this job.",
         }
     except AdmissionRefusal as exc:
         return exc.to_result()
@@ -11320,6 +11906,9 @@ def _append_carto_job_log(log_file: str | None, message: str) -> None:
 
 
 def _carto_job_cancel_requested(job_file: str) -> bool:
+    context = current_carto_job_context()
+    if context is not None:
+        return context.job_control.user_cancel_requested()
     return carto_cancel_requested(job_file)
 
 
@@ -11933,11 +12522,50 @@ def _normalize_role_for_in_sync_compare(text: str) -> str:
 
 
 # @beacon[
+#   id=carto-runtime@prepare-bulk-candidate,
+#   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--tags,
+#   kind=ast,
+#   comment=Prepares bulk candidate text and preserves the existing semantic in-sync comparison off-loop on owned data; known filter errors return warning data and no client cache patch progress callback or job state enters this worker.,
+# ]
+def _prepare_bulk_candidate(operation: str, value: Any) -> Any:
+    if operation == "values":
+        return str(value.get("id") or "").strip(), str(value.get("name") or ""), str(value.get("note") or "")
+    if operation == "filter":
+        try:
+            return _node_name_tags_match_beacon_block_in_note(value), None
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+    raise ValueError(f"Unknown bulk candidate data phase: {operation}")
+
+
+def _bulk_result_log_text(node_id, node_result):
+    """The existing result line, formatted from exclusively returned helper data."""
+    if isinstance(node_result, dict):
+        return (
+            "HELPER RESULT "
+            f"node_id={node_id} "
+            f"success={node_result.get('success')} "
+            f"op={node_result.get('operation')!r} "
+            f"lang={node_result.get('language')!r} "
+            f"beacon_id={node_result.get('beacon_id')!r} "
+            f"slice_labels={node_result.get('slice_labels')!r} "
+            f"tags={node_result.get('tags')!r} "
+            f"base_name={node_result.get('base_name')!r} "
+            f"source_path={node_result.get('source_path')!r} "
+            f"error={node_result.get('error')!r} "
+            f"cache_name_updated={node_result.get('cache_name_updated')!r} "
+            f"cache_note_updated={node_result.get('cache_note_updated')!r} "
+            f"cache_skip={node_result.get('cache_name_update_skipped_reason')!r}"
+        )
+    return f"HELPER RESULT node_id={node_id} non_dict={node_result!r}"
+
+
+# @beacon[
 #   id=bulk-visible-apply@_bulk_apply_per_file_inner_loop,
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=F12+2 per-file candidate loop retains the shared per-node finding and noop evidence plus a distinct satisfied count; existing failure counters and follow-up refresh trigger stay unchanged until J joins job aggregation and satisfied-success mapping.,
+#   comment=One shared candidate loop under its caller complete grant; each writer result first gains the shared per-node finding and noop projection plus a distinct satisfied count without changing fail-closed counters or the returned refresh trigger; loop callbacks retain result-log then counter then progress order while daemon result formatting and serialization run in the joined owned artifact batch before another candidate or send. Legacy arbitrary callbacks remain on-loop.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -11947,14 +12575,32 @@ async def _bulk_apply_per_file_inner_loop(
     cancel_check: Callable[[], bool],
     log: Callable[[str], None],
     progress_tick: Callable[[], None],
+    *,
+    flush_artifacts: Callable[[], Any] | None = None,
+    log_result: Callable[[str, Any], None] | None = None,
 ) -> tuple[int, bool]:
-    """Run F12+2 candidates for one file, retaining additive outcome evidence.
+    """Run the per-candidate inner loop for ONE file. Single-source-of-truth.
 
     The shared no-IO projection keeps each writer's findings and noop reason.
-    ``node_outcomes`` and ``nodes_satisfied`` are data for J, not a change to
-    today's fail-closed errors, skipped counters or follow-up refresh trigger.
+    ``node_outcomes`` and ``nodes_satisfied`` are additive data, not a change
+    to the fail-closed errors, skipped counters or returned refresh trigger.
     Full current analysis belongs once after the file's final write, not here
-    per candidate; J's R2/R4 join supplies that final file observation.
+    per candidate.
+
+    Background
+    ----------
+    The F12+2 and F12+3 step [3] bulk-apply paths used to ship as two
+    near-identical copies of this loop body — one inside
+    ``_run_carto_bulk_visible_apply_job`` (server.py, used directly when
+    F12+2 is invoked via WebSocket), and a duplicate inside
+    ``run_bulk_apply_inline`` (markdown_generate_pipeline.py, used when
+    F12+3 now runs that pipeline in its daemon task; the former detached
+    worker entry is retained only as legacy code). The duplicate paths bit Dan on
+    May 1, 2026: the Bug #2 in-sync filter optimization (commit
+    ``bd90026``) was applied only to the server.py copy, so F12+3 still
+    ran at the old slow rate until commit ``e1a8d34`` patched the
+    pipeline copy too. This function exists so any future change to the
+    inner loop touches exactly ONE place.
 
     Caller responsibilities (NOT done here)
     ---------------------------------------
@@ -11984,6 +12630,13 @@ async def _bulk_apply_per_file_inner_loop(
         flush the running counter into the job JSON for live widget
         progress display. May be a no-op if the caller doesn't track
         progress at this granularity.
+    flush_artifacts() -> awaitable, optional
+        Joins only the daemon caller's queued owned artifact values. Arbitrary
+        legacy callbacks still run synchronously on the owning loop, unchanged.
+    log_result(node_id, node_result) -> None, optional
+        Queues exclusively returned result data for the daemon writer to format.
+        Without it the existing arbitrary log callback still receives its string
+        synchronously, at the same point before the counters change.
 
     Side effects on ``summary`` (in place)
     --------------------------------------
@@ -12009,9 +12662,7 @@ async def _bulk_apply_per_file_inner_loop(
         if cancel_check():
             return file_successful_node_updates, True
 
-        node_id = str(candidate.get("id") or "").strip()
-        node_name = str(candidate.get("name") or "")
-        node_note = str(candidate.get("note") or "")
+        node_id, node_name, node_note = await run_carto_cpu("bulk:candidate-values", _prepare_bulk_candidate, "values", candidate)
         if not node_id:
             summary["nodes_skipped"] += 1
             summary["errors"].append(
@@ -12027,6 +12678,8 @@ async def _bulk_apply_per_file_inner_loop(
                 )
             except Exception as e:  # noqa: BLE001
                 log(f"WARNING: update_cached_node_name failed for {node_id}: {e}")
+                if flush_artifacts is not None:
+                    await flush_artifacts()
 
         # Bug #2 in-sync filter (Dan, 2026-05-01). Skips the slow
         # update_beacon_from_node path when the candidate's NAME #tags
@@ -12035,14 +12688,14 @@ async def _bulk_apply_per_file_inner_loop(
         # _node_name_tags_match_beacon_block_in_note above for the full
         # reasoning chain and why this is structurally different from
         # the broken cache-vs-DOM filter.
-        try:
-            if _node_name_tags_match_beacon_block_in_note(candidate):
-                summary["nodes_skipped_in_sync"] += 1
-                continue
-        except Exception as e:  # noqa: BLE001
-            # Filter is best-effort; on any failure fall through to the
-            # slow path so correctness is never reduced.
-            log(f"WARNING: in-sync filter raised for {node_id}: {e}; running slow path.")
+        in_sync, filter_error = await run_carto_cpu("bulk:candidate-filter", _prepare_bulk_candidate, "filter", candidate)
+        if in_sync:
+            summary["nodes_skipped_in_sync"] += 1
+            continue
+        if filter_error is not None:
+            log(f"WARNING: in-sync filter raised for {node_id}: {filter_error}; running slow path.")
+            if flush_artifacts is not None:
+                await flush_artifacts()
 
         try:
             node_result = await client.update_beacon_from_node(
@@ -12053,29 +12706,15 @@ async def _bulk_apply_per_file_inner_loop(
             if isinstance(node_result, dict):
                 from .beacon_refresh_support import beacon_legacy_outcome
 
-                # Add data only here. J owns the protected success/gate join.
+                # Add data only here; the writer's own success stays the trigger.
                 node_result = {**beacon_legacy_outcome(node_result), "success": node_result.get("success", True)}
                 summary.setdefault("node_outcomes", []).append({"node_id": node_id, **node_result})
                 if node_result["satisfied"]:
                     summary["nodes_satisfied"] = summary.get("nodes_satisfied", 0) + 1
-                log(
-                    "HELPER RESULT "
-                    f"node_id={node_id} "
-                    f"success={node_result.get('success')} "
-                    f"op={node_result.get('operation')!r} "
-                    f"lang={node_result.get('language')!r} "
-                    f"beacon_id={node_result.get('beacon_id')!r} "
-                    f"slice_labels={node_result.get('slice_labels')!r} "
-                    f"tags={node_result.get('tags')!r} "
-                    f"base_name={node_result.get('base_name')!r} "
-                    f"source_path={node_result.get('source_path')!r} "
-                    f"error={node_result.get('error')!r} "
-                    f"cache_name_updated={node_result.get('cache_name_updated')!r} "
-                    f"cache_note_updated={node_result.get('cache_note_updated')!r} "
-                    f"cache_skip={node_result.get('cache_name_update_skipped_reason')!r}"
-                )
+            if log_result is not None:
+                log_result(node_id, node_result)
             else:
-                log(f"HELPER RESULT node_id={node_id} non_dict={node_result!r}")
+                log(_bulk_result_log_text(node_id, node_result))
             if isinstance(node_result, dict) and not node_result.get("success", True):
                 raise RuntimeError(
                     node_result.get("error")
@@ -12093,6 +12732,9 @@ async def _bulk_apply_per_file_inner_loop(
             summary["errors"].append(msg)
             summary["nodes_skipped"] += 1
             log(f"ERROR: {msg}")
+
+        if flush_artifacts is not None:
+            await flush_artifacts()
 
     return file_successful_node_updates, False
 
@@ -12122,6 +12764,7 @@ def _build_bulk_visible_root_from_payload(data: dict[str, Any]) -> dict[str, Any
 #   role=⚡ _build_synthetic_visible_tree_from_cache(root_uuid: str),
 #   slice_labels=ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Awaits the existing cached export on-loop then joins data-only hierarchy construction and root projection off-loop; preserves the post-freshness cache source and GUI-independent bulk intent without passing the client to a worker.,
 # ]
 async def _build_synthetic_visible_tree_from_cache(
     root_uuid: str,
@@ -12172,7 +12815,13 @@ async def _build_synthetic_visible_tree_from_cache(
             "caller must force a cache refresh before invoking this helper."
         )
 
-    hierarchical_tree = client._build_hierarchy(flat_nodes, True)
+    return await run_carto_cpu("bulk-synthetic-tree", _project_synthetic_visible_tree, flat_nodes, root_uuid, reason)
+
+
+def _project_synthetic_visible_tree(flat_nodes, root_uuid: str, reason: str) -> dict[str, Any]:
+    """C2WSJ4: unchanged hierarchy and root projection, data-only and off-loop."""
+    from .client.api_client_nexus import _prepare_carto_file_tree
+    hierarchical_tree = _prepare_carto_file_tree(flat_nodes)
     if not hierarchical_tree:
         raise ValueError(
             f"Synthetic visible_tree: hierarchy build returned no roots for "
@@ -12274,19 +12923,77 @@ def _collect_bulk_visible_apply_groups(
     )
 
 
+def _bulk_job_snapshot(job):
+    """Detach fixed-shape counters; owned diagnostic lists stay quiescent until joined."""
+    return {**job, "progress": dict(job.get("progress") or {}),
+            "result_summary": dict(job.get("result_summary") or {})}
+
+
+def _bulk_group_warning_values(warnings, grouping_warnings):
+    return [*warnings, *grouping_warnings], [f"WARNING: {message}" for message in grouping_warnings]
+
+
+# @beacon[
+#   id=carto-runtime@bulk-job-artifact,
+#   slice_labels=ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
+#   kind=ast,
+#   comment=Formats exclusively returned helper results and serializes ordered bulk logs and atomic status batches off-loop from explicit paths and owned values; loop callbacks retain their original order without passing a client callback task context or registry into the writer.,
+# ]
+def _write_bulk_job_artifacts(job_file, log_file, batch):
+    for operation, value in batch:
+        if operation == "status":
+            _write_carto_job_payload(job_file, value)
+        elif operation == "log":
+            _append_carto_job_log(log_file, value)
+        elif operation == "result-log":
+            _append_carto_job_log(log_file, _bulk_result_log_text(*value))
+        else:
+            raise ValueError(f"Unknown bulk artifact operation: {operation}")
+
+
 # @beacon[
 #   id=bulk-visible-apply@_run_carto_bulk_visible_apply_job,
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits nodes-export cache quiescence only (the CARTO-global quiescence gate is retired; the owning region claim provides overlap safety), calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
+#   comment=Runs frozen groups under one complete grant with joined explicit-path log and status batches; loop callbacks snapshot real counters before the next candidate checkpoint and complete-group restart boundary. Data workers own serialization only and user probes never contain restart state.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
-    job_file: str, root_node: dict[str, Any], mode: str
+    job_file: str, root_node: dict[str, Any], mode: str, *,
+    prepared_groups: Mapping[str, Any] | None = None,
+    grouping_warnings=(), skipped_unchanged=0,
 ) -> None:
+    """Complete each current file group; honor restart stop only at safe group heads."""
     client = get_client()
-    job = _read_carto_job_payload(job_file) or {}
+    context = current_carto_job_context()
+    job = await run_carto_cpu("bulk-artifact:read", _read_carto_job_payload, job_file) or {}
     log_file = job.get("logs_path")
+
+    pending_artifacts = []
+
+    def queue_status():
+        pending_artifacts.append(("status", _bulk_job_snapshot(job)))
+
+    def queue_log(message):
+        pending_artifacts.append(("log", message))
+
+    def queue_result(node_id, node_result):
+        pending_artifacts.append(("result-log", (node_id, node_result)))
+
+    async def flush_artifacts():
+        nonlocal pending_artifacts
+        if pending_artifacts:
+            batch, pending_artifacts = pending_artifacts, []
+            await run_carto_cpu("bulk-artifact:batch", _write_bulk_job_artifacts,
+                                job_file, log_file, batch)
+
+    async def persist():
+        queue_status()
+        await flush_artifacts()
+
+    async def append(message):
+        queue_log(message)
+        await flush_artifacts()
 
     result_summary = job.setdefault("result_summary", {})
     errors = result_summary.setdefault("errors", [])
@@ -12312,13 +13019,24 @@ async def _run_carto_bulk_visible_apply_job(
     progress.setdefault("nodes_deleted", 0)
 
     successful_file_refreshes = 0
+    restart_stopped = False
+
+    def restart_stop_requested() -> bool:
+        nonlocal restart_stopped
+        if context is not None:
+            context.job_control.checkpoint("bulk-file-group", restart_boundary=True)
+        state = _inprocess_restart_stops.get(asyncio.current_task())
+        if state is not None and state["restart_id"] is not None:
+            state["observed"] = True
+            restart_stopped = True
+        return restart_stopped
 
     try:
         progress["current_phase"] = "waiting"
         job["status"] = "waiting"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(log_file, f"Waiting to start bulk visible apply (mode={mode})")
+        await persist()
+        await append(f"Waiting to start bulk visible apply (mode={mode})")
 
         await _await_nodes_export_cache_quiescent(
             f"bulk visible apply preflight for {job.get('root_uuid')}",
@@ -12328,44 +13046,43 @@ async def _run_carto_bulk_visible_apply_job(
             f"bulk visible apply post-carto preflight for {job.get('root_uuid')}",
         )
 
-        if _carto_job_cancel_requested(job_file):
+        if _carto_job_cancel_requested(job_file) or restart_stop_requested():
             job["status"] = "cancelling"
             progress["current_phase"] = "cancelling"
             job["cache_refresh_required"] = False
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file, "Cancellation observed before batch execution; stopping."
-            )
+            await persist()
+            await append("Cancellation observed before batch execution; stopping.")
             return
 
-        try:
-            all_nodes_cache = client._get_nodes_export_cache_nodes() or []
-            nodes_by_id_cache = {
-                str(n.get("id")): n for n in all_nodes_cache if isinstance(n, dict) and n.get("id")
-            }
-        except Exception:
-            nodes_by_id_cache = {}
-
-        grouped_files, grouping_warnings, skipped_unchanged = _collect_bulk_visible_apply_groups(
-            root_node,
-            nodes_by_id_cache=nodes_by_id_cache,
-        )
+        if prepared_groups is None:
+            from .coherence.operation_cache import current_operation_cache
+            snapshot = current_operation_cache(required=False)
+            nodes_by_id_cache = snapshot.nodes_by_id if snapshot is not None else {}
+            grouped_files, grouping_warnings, skipped_unchanged = await run_carto_cpu(
+                "bulk-collection", _collect_bulk_visible_apply_groups, root_node,
+                nodes_by_id_cache=nodes_by_id_cache,
+            )
+        else:
+            grouped_files = prepared_groups
         if grouping_warnings:
-            warnings.extend(grouping_warnings)
-            for msg in grouping_warnings:
-                _append_carto_job_log(log_file, f"WARNING: {msg}")
+            warnings, warning_lines = await run_carto_cpu(
+                "bulk:warning-values", _bulk_group_warning_values, warnings, grouping_warnings,
+            )
+            result_summary["warnings"] = warnings
+            for message in warning_lines:
+                await append(message)
         if skipped_unchanged:
             result_summary["nodes_skipped"] += int(skipped_unchanged)
             result_summary["nodes_unchanged"] = int(skipped_unchanged)
-            _append_carto_job_log(
-                log_file,
+            await append(
                 f"Skipping {skipped_unchanged} unchanged visible node(s) after semantic compare.",
             )
 
-        file_items = sorted(
-            grouped_files.items(),
-            key=lambda kv: str(kv[1].get("file_node", {}).get("name") or kv[0]).lower(),
+        file_items = await run_carto_cpu(
+            "bulk-group-order", lambda groups: sorted(
+                groups.items(), key=lambda kv: str(kv[1].get("file_node", {}).get("name") or kv[0]).lower(),
+            ), grouped_files,
         )
 
         progress["total_files"] = len(file_items)
@@ -12373,10 +13090,8 @@ async def _run_carto_bulk_visible_apply_job(
         progress["current_phase"] = "running"
         job["status"] = "running"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(
-            log_file, f"Starting bulk visible apply across {len(file_items)} file(s)."
-        )
+        await persist()
+        await append(f"Starting bulk visible apply across {len(file_items)} file(s).")
         await _refresh_carto_job_tracker_once()
 
         if not file_items:
@@ -12385,32 +13100,29 @@ async def _run_carto_bulk_visible_apply_job(
             progress["current_phase"] = "done"
             result_summary["message"] = "No eligible visible AST/beacon nodes found."
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file, "No eligible visible AST/beacon nodes found; nothing to do."
-            )
+            await persist()
+            await append("No eligible visible AST/beacon nodes found; nothing to do.")
             return
 
         processed_files = 0
         for file_id, file_group in file_items:
-            if _carto_job_cancel_requested(job_file):
+            if _carto_job_cancel_requested(job_file) or restart_stop_requested():
                 job["status"] = "cancelling"
                 progress["current_phase"] = "cancelling"
-                _append_carto_job_log(
-                    log_file, "Cancellation requested; stopping before next file refresh."
-                )
+                await append("Cancellation requested; stopping before next file refresh.")
                 break
 
             file_node = file_group.get("file_node") or {}
             file_name = str(file_node.get("name") or file_id)
             candidate_nodes = file_group.get("nodes") or []
+            if context is not None:
+                context.job_control.may_have_workflowy_effects = True
 
             progress["current_file"] = file_id
             progress["current_phase"] = "update-beacons"
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(
-                log_file,
+            await persist()
+            await append(
                 f"Updating {len(candidate_nodes)} visible node(s) for file {file_name} ({file_id}).",
             )
 
@@ -12425,11 +13137,12 @@ async def _run_carto_bulk_visible_apply_job(
             #   role=_run_carto_bulk_visible_apply_job._server_progress_tick,
             #   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-full,
             #   kind=ast,
+            #   comment=Updates loop-owned successful counters then queues their detached status value after the original log callback; the candidate boundary joins the ordered artifact batch before another item.,
             # ]
             def _server_progress_tick() -> None:
                 progress["nodes_updated"] = result_summary["node_updates"]
                 job["updated_at"] = datetime.utcnow().isoformat()
-                _write_carto_job_payload(job_file, job)
+                queue_status()
 
             file_successful_node_updates, was_cancelled = await _bulk_apply_per_file_inner_loop(
                 client=client,
@@ -12437,14 +13150,16 @@ async def _run_carto_bulk_visible_apply_job(
                 file_name=file_name,
                 summary=result_summary,
                 cancel_check=lambda: _carto_job_cancel_requested(job_file),
-                log=lambda msg: _append_carto_job_log(log_file, msg),
+                log=queue_log,
                 progress_tick=_server_progress_tick,
+                flush_artifacts=flush_artifacts,
+                log_result=queue_result,
             )
 
             if was_cancelled:
                 job["status"] = "cancelling"
                 progress["current_phase"] = "cancelling"
-                _append_carto_job_log(log_file, "Cancellation requested during node update pass.")
+                await append("Cancellation requested during node update pass.")
 
             if _carto_job_cancel_requested(job_file):
                 break
@@ -12452,10 +13167,8 @@ async def _run_carto_bulk_visible_apply_job(
             if file_successful_node_updates > 0:
                 progress["current_phase"] = "refresh-file"
                 job["updated_at"] = datetime.utcnow().isoformat()
-                _write_carto_job_payload(job_file, job)
-                _append_carto_job_log(
-                    log_file, f"Refreshing Workflowy FILE node once for {file_name} ({file_id})."
-                )
+                await persist()
+                await append(f"Refreshing Workflowy FILE node once for {file_name} ({file_id}).")
 
                 try:
                     refresh_result = await client.refresh_file_node_beacons(
@@ -12482,24 +13195,20 @@ async def _run_carto_bulk_visible_apply_job(
                     progress["nodes_deleted"] += int(
                         (refresh_result or {}).get("nodes_deleted", 0) or 0
                     )
-                    _append_carto_job_log(
-                        log_file,
+                    await append(
                         f"Refreshed FILE node {file_name}: +{int((refresh_result or {}).get('nodes_created', 0) or 0)} ~{int((refresh_result or {}).get('nodes_updated', 0) or 0)} ↻{int((refresh_result or {}).get('nodes_moved', 0) or 0)} -{int((refresh_result or {}).get('nodes_deleted', 0) or 0)}",
                     )
                 except Exception as e:  # noqa: BLE001
                     msg = f"FILE refresh failed for {file_name} ({file_id}): {e}"
                     errors.append(msg)
-                    _append_carto_job_log(log_file, f"ERROR: {msg}")
+                    await append(f"ERROR: {msg}")
             else:
                 result_summary["files_skipped"] += 1
-                _append_carto_job_log(
-                    log_file, f"No successful node updates for {file_name}; skipping FILE refresh."
-                )
+                await append(f"No successful node updates for {file_name}; skipping FILE refresh.")
 
             # Per-file summary line so the GLIMPSE widget log makes the
             # in-sync filter behavior visible.
-            _append_carto_job_log(
-                log_file,
+            await append(
                 f"File summary for {file_name} ({file_id}): "
                 f"updated={file_successful_node_updates}, "
                 f"skipped_in_sync={result_summary['nodes_skipped_in_sync']} (cumulative).",
@@ -12509,12 +13218,13 @@ async def _run_carto_bulk_visible_apply_job(
             progress["completed_files"] = processed_files
             progress["current_file"] = None
             job["updated_at"] = datetime.utcnow().isoformat()
-            _write_carto_job_payload(job_file, job)
+            await persist()
 
-        if not _carto_job_cancel_requested(job_file):
+        if not _carto_job_cancel_requested(job_file) and not restart_stopped:
             progress["current_phase"] = "done"
             progress["current_file"] = None
-            job["cache_refresh_required"] = successful_file_refreshes > 0
+            job["cache_refresh_required"] = (context.job_control.may_have_workflowy_effects
+                                             if context is not None else successful_file_refreshes > 0)
             if errors:
                 job["status"] = "failed"
                 job["error"] = errors[-1]
@@ -12523,7 +13233,17 @@ async def _run_carto_bulk_visible_apply_job(
                 job["error"] = None
 
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
+        await persist()
+    except asyncio.CancelledError:
+        # A safe group-head checkpoint was observed, never an interrupted
+        # send. Retain actual counters and the cancelling presentation until
+        # the common exit publishes its terminal outcome inside this hold.
+        if context is not None and (context.job_control.user_observed or context.job_control.restart_state["observed"]):
+            job["status"] = "cancelling"
+            progress["current_phase"] = "cancelling"
+            job["cache_refresh_required"] = context.job_control.may_have_workflowy_effects
+            await persist()
+        raise
     except Exception as e:  # noqa: BLE001
         msg = f"Unhandled bulk visible apply failure: {e}"
         errors.append(msg)
@@ -12531,9 +13251,10 @@ async def _run_carto_bulk_visible_apply_job(
         job["error"] = str(e)
         progress["current_phase"] = "failed"
         job["updated_at"] = datetime.utcnow().isoformat()
-        _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(log_file, f"ERROR: {msg}")
+        await persist()
+        await append(f"ERROR: {msg}")
     finally:
+        await flush_artifacts()
         await _refresh_carto_job_tracker_once()
 
 
@@ -12542,7 +13263,7 @@ async def _run_carto_bulk_visible_apply_job(
 #   role=⚡ _start_carto_bulk_visible_apply_job(),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Entry point that allocates a CARTO_BULK_APPLY job JSON (under cartographer_jobs/) and schedules _run_carto_bulk_visible_apply_job. Called by _handle_generate_markdown_file step [3]. Logs all activity to <ts>_carto-bulk-apply-<file|folder>-<id>.{log,json}.,
+#   comment=Freezes existing visible membership and grouping off-loop then admits one common daemon task; the actual proof recomputes its complete FILE union and exact patch targets and the same long grant covers every group and the common exit door. Reverse claim protection is replaced only by these actual typed holds.,
 # ]
 async def _start_carto_bulk_visible_apply_job(
     *,
@@ -12551,8 +13272,9 @@ async def _start_carto_bulk_visible_apply_job(
     visible_tree_payload: dict[str, Any],
     selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """L10: admit an in-process BULK_APPLY region claim before scheduling."""
+    """Admit the frozen bulk intent; the common scheduler owns its complete hold."""
     from uuid import uuid4
+    from .carto_job_runtime import _freeze_job_payload
 
     # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
     _coherence_refusal = await _require_carto_launch_admission(
@@ -12562,11 +13284,14 @@ async def _start_carto_bulk_visible_apply_job(
         return _coherence_refusal
     if mode not in {"file", "folder"}:
         return {"success": False, "error": f"Invalid bulk-apply root kind: {mode!r}"}
-    root_node = _build_bulk_visible_root_from_payload({"visible_tree": visible_tree_payload})
+    root_node = await run_carto_cpu(
+        "bulk-visible-tree", _build_bulk_visible_root_from_payload,
+        {"visible_tree": visible_tree_payload},
+    )
     if not isinstance(root_node, dict):
         return {"success": False, "error": "Missing or malformed visible_tree payload."}
     try:
-        account_scope_id, _env = _carto_account_scope_and_env()
+        account_scope_id = _carto_account_scope()
         dedupe_key = derive_dedupe_key(
             account_scope_id=account_scope_id,
             job_type="CARTO_BULK_APPLY",
@@ -12586,6 +13311,12 @@ async def _start_carto_bulk_visible_apply_job(
             )
         else:
             selection = dict(selected_snapshot)
+        grouped_files, grouping_warnings, skipped_unchanged = await run_carto_cpu(
+            "bulk-collection", _collect_bulk_visible_apply_groups, root_node,
+            nodes_by_id_cache=selection.get("cache_by_id") or {},
+        )
+        frozen_tree = await run_carto_cpu("bulk-freeze-tree", _freeze_job_payload, root_node)
+        frozen_groups = await run_carto_cpu("bulk-freeze-groups", _freeze_job_payload, grouped_files)
         footprint = _carto_footprint_from_selection(
             root_uuid=str(root_uuid),
             mode=mode,
@@ -12606,6 +13337,8 @@ async def _start_carto_bulk_visible_apply_job(
             "root_kind": mode,
             "root_uuid": str(root_uuid),
             "detached": False,
+            "execution_model": "daemon_task",
+            "execution_owner": "launcher",
             "created_at": now.isoformat(),
             "updated_at": now.isoformat(),
             "cache_refresh_required": True,
@@ -12656,141 +13389,19 @@ async def _start_carto_bulk_visible_apply_job(
         if admission.get("deduplicated"):
             return admission
         claim = admission["claim"]
-        # In-process owner: running under the launcher PID, never force-killed.
-        from .carto_job_governance import governance_paths, read_claim, write_claim
-
-        paths = governance_paths(jobs)
-        async with async_os_lock(paths.admission_mutex):
-            claim_path = Path(admission["claim_path"])
-            current = read_claim(claim_path)
-            current["handoff_state"] = "running"
-            current["execution_owner"] = "launcher"
-            write_claim(current, jobs)
-        payload = dict(admission["job_payload"])
-        payload.update(
-            {"status": "running", "handoff_state": "running", "execution_owner": "launcher"}
+        spec = CartoJobSpec(
+            job_id=job_id, job_file=job_file, log_file=log_file,
+            job_type="CARTO_BULK_APPLY", mode=mode, root_uuid=str(root_uuid),
+            claim_id=str(claim["claim_id"]), claim_path=admission["claim_path"],
+            account_scope_id=account_scope_id, visible_tree_payload=frozen_tree,
+            bulk_groups=frozen_groups,
+            preparation_payload={"grouping_warnings": grouping_warnings, "skipped_unchanged": skipped_unchanged},
+            selection_metadata={key: value for key, value in selection.items() if key not in {"cache_by_id", "nodes"}},
+            selection_nodes_by_id=selection.get("cache_by_id"),
         )
-        merge_write_carto_job_status(job_file, payload)
-
-        async def runner() -> None:
-            finalized = False
-
-            def job_cancel() -> bool:
-                return _carto_job_cancel_requested(str(job_file))
-
-            try:
-                # S03 §7.1: the in-process bulk job is a NEW operation with
-                # its own adoption boundary (isolated-context spawn below).
-                from .coherence.operation_cache import cache_operation_boundary
-
-                with operation_cancel_scope(job_cancel):
-                    async with cache_operation_boundary(
-                        get_client(), f"carto-bulk-apply:{job_id}"
-                    ):
-                        # S04 §7.2/§8.3: async recheck inside the dispatched
-                        # job — a barrier raised after admission terminates
-                        # the job with zero mutations.
-                        from .coherence.admission import require_coherence_mutation_admission
-
-                        await require_coherence_mutation_admission(
-                            _admission_coherence_paths,
-                            operation=f"carto-bulk-apply:{job_id}",
-                        )
-                        await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
-                if job_cancel():
-                    await finalize_cancelled_job_claim_async(
-                        job_file,
-                        str(claim["claim_id"]),
-                        jobs_root=jobs,
-                        diagnostic=lambda message: log_event(message, "CARTO"),
-                    )
-                    finalized = True
-            except BaseException as exc:
-                if isinstance(exc, asyncio.CancelledError) or job_cancel():
-                    await finalize_cancelled_job_claim_async(
-                        job_file,
-                        str(claim["claim_id"]),
-                        jobs_root=jobs,
-                        diagnostic=lambda message: log_event(message, "CARTO"),
-                    )
-                    finalized = True
-                else:
-                    # S04 Remediation Chain 5 (work-order item 1): a coherence
-                    # hard-stop refusal from the runner's internal recheck
-                    # persists the TYPED universal contract (the same shape
-                    # the prepared task and detached worker persist) —
-                    # error_kind="coherence_barrier_active" plus the standard
-                    # refusal_extra() payload — while retaining the human
-                    # error text and the closed terminal status vocabulary.
-                    # Zero mutation occurred (the recheck fired before the
-                    # bulk operation).  Lazy import, consistent with the
-                    # runner's other coherence imports.
-                    from .coherence.errors import CoherenceBarrierActiveError
-
-                    fresh = _read_carto_job_payload(str(job_file)) or payload
-                    fresh["status"] = "failed"
-                    if isinstance(exc, CoherenceBarrierActiveError):
-                        # The uniform typed diagnostics shape (identical to
-                        # the prepared task's and detached worker's).
-                        fresh["error"] = f"coherence_barrier_active: {exc}"
-                        fresh["error_kind"] = "coherence_barrier_active"
-                        fresh["error_extra"] = exc.refusal_extra()
-                    else:
-                        fresh["error"] = str(exc)
-                    fresh["updated_at"] = datetime.utcnow().isoformat()
-                    _write_carto_job_payload(str(job_file), fresh)
-            finally:
-                try:
-                    if not finalized:
-                        try:
-                            await finalize_claim_async(str(claim["claim_id"]), jobs)
-                        except GovernanceCleanupError as cleanup_exc:
-                            fresh = _read_carto_job_payload(str(job_file)) or payload
-                            primary_error = fresh.get("error")
-                            cleanup_text = (
-                                "Governance claim release failed; region ownership remains blocking: "
-                                f"{cleanup_exc}"
-                            )
-                            fresh["status"] = "failed"
-                            fresh["error"] = (
-                                f"Primary operation failed: {primary_error}. {cleanup_text}"
-                                if primary_error
-                                else cleanup_text
-                            )
-                            fresh["updated_at"] = datetime.utcnow().isoformat()
-                            _write_carto_job_payload(str(job_file), fresh)
-                            _append_carto_job_log(log_file, f"ERROR: {fresh['error']}")
-                finally:
-                    _carto_inprocess_tasks.pop(job_id, None)
-
-        try:
-            from .coherence.operation_cache import create_isolated_context_task
-
-            task = create_isolated_context_task(runner())
-            _carto_inprocess_tasks[job_id] = task
-        except BaseException as exc:
-            scheduling_error = f"Bulk apply scheduling failed: {exc}"
-            payload["status"] = "failed"
-            payload["error"] = scheduling_error
-            _write_carto_job_payload(str(job_file), payload)
-            try:
-                await finalize_claim_async(str(claim["claim_id"]), jobs)
-            except GovernanceCleanupError as cleanup_error:
-                payload["error"] = (
-                    f"Primary operation failed: {scheduling_error}. Governance claim release failed; "
-                    f"region ownership remains blocking: {cleanup_error}"
-                )
-                _write_carto_job_payload(str(job_file), payload)
-                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                    raise
-                return {
-                    "success": False,
-                    "error_kind": "governance_cleanup_required",
-                    "error": payload["error"],
-                    "blocking_artifacts": list(cleanup_error.artifact_paths),
-                }
-            raise
-        await _refresh_carto_job_tracker_once()
+        scheduled = await _schedule_carto_job(spec)
+        if not scheduled.get("success"):
+            return scheduled
         return {
             "success": True,
             "job_id": job_id,
@@ -12813,7 +13424,7 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=MCP job status front. Default list is bounded compact active jobs plus whole-inventory inactive counts, with status/kind/limit filters. Shared scan/liveness authority is unchanged; single job_id preserves full detail and typed refusal metadata. No cache/claim/history mutation.,
+#   comment=Captures loop task truth and only the fixed scalar generic-list fields before joining history scan bounded summary formatting and CARTO detail indexing off-loop; ignored payloads progress trees and task handles never enter presentation workers. Generic full detail and all existing status shapes remain unchanged, with no PID authority for daemon tasks.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
@@ -12827,25 +13438,23 @@ async def _system_job_status_impl(
     These are MCP presentation choices, NOT scanner/widget/lifecycle changes.
     Unknown statuses remain active via the shared classification authority.
     """
-    from .job_status_view import normalize_job_status_options, summarize_job_inventory
+    from .job_status_view import normalize_job_status_options
 
     status, kind, limit = normalize_job_status_options(job_id, status=status, kind=kind, limit=limit)
     # Validation precedes directory acquisition/scanning.
     carto_jobs_base = _get_carto_jobs_base_dir()
 
-    def _scan_carto_jobs(base_dir_str: str) -> list[dict[str, Any]]:
-        """Scan detached CARTO job JSON files via the shared contract helper."""
-        return _scan_carto_job_files(base_dir_str)
-
     # Default list is active-only; the shared scanner still supplies the same
     # authoritative records used by detail/widget paths. Never rewrite history.
     if job_id is None:
         in_memory_jobs = [
-            {**job, "job_id": job.get("job_id") or key, "detached": False}
+            MappingProxyType({**{field: job[field] for field in (
+                "kind", "status", "mode", "root_uuid", "created_at", "started_at", "finished_at", "error_kind",
+            ) if field in job}, "job_id": job.get("job_id") or key, "detached": False})
             for key, job in _jobs.items()
         ]
-        return summarize_job_inventory(
-            in_memory_jobs, _scan_carto_jobs(carto_jobs_base),
+        return await run_carto_cpu("job-status-list", _project_carto_job_status,
+            in_memory_jobs, await _scan_carto_job_files_async(carto_jobs_base),
             status=status, kind=kind, limit=limit,
         )
 
@@ -12857,14 +13466,8 @@ async def _system_job_status_impl(
         return {"success": True, **view}
 
     # Check CARTO_REFRESH jobs (JSON-based)
-    carto_map = {j["job_id"]: j for j in _scan_carto_jobs(carto_jobs_base)}
-    if job_id in carto_map:
-        merged = dict(carto_map[job_id])
-        merged["success"] = True
-        return merged
-
-    # Unknown job_id
-    return {"success": False, "error": f"Unknown job_id: {job_id}"}
+    return await run_carto_cpu("job-status-detail", _project_carto_job_status,
+        (), await _scan_carto_job_files_async(carto_jobs_base), job_id=job_id)
 
 
 # @beacon[
@@ -12872,43 +13475,47 @@ async def _system_job_status_impl(
 #   role=⚡ mcp_cancel_job(job_id: str),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
+#   comment=Resolves registered daemon tasks from loop identity even with missing or forged JSON then requests their cooperative control and actual completion; startup failed tasks and terminal history never enter PID escalation or a transition healer. Only retained legacy foreign records use their unchanged controller.,
 # ]
 async def _system_job_cancel_impl(
     job_id: str,
     *,
     requested_by: str = "system.job.cancel",
 ) -> dict:
-    """Cancel a job; claimed CARTO jobs always use sentinel-first authority."""
+    """Actual daemon task first; legacy rows retain sentinel-first governance."""
 
     base_dir = Path(_get_carto_jobs_base_dir())
-    if base_dir.exists():
-        for job_path in base_dir.glob("*.json"):
-            try:
-                with job_path.open("r", encoding="utf-8") as handle:
-                    carto_job = json.load(handle)
-            except Exception:
-                continue
-            if not str(carto_job.get("type") or "").startswith("CARTO_"):
-                continue
-            jid = str(carto_job.get("id") or job_path.stem)
-            if jid != job_id:
-                continue
-            task = _carto_inprocess_tasks.get(job_id)
-            task_cancel = None
-            if task is not None and not task.done():
-                task_cancel = task.cancel
-            result = await cancel_carto_job(
-                job_path,
-                requested_by=requested_by,
-                jobs_root=base_dir,
-                task_cancel=task_cancel,
-                diagnostic=lambda message: log_event(message, "CARTO"),
-            )
-            return {
-                **result,
-                "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
-                "carto_job_file": str(job_path),
-            }
+    task, control = _carto_inprocess_tasks.get(job_id), _carto_job_controls.get(job_id)
+    if task is not None and control is not None and control.presentation:
+        carto_job = _carto_live_job_projection()[job_id]
+        job_path = Path(carto_job["path"])
+        result = await cancel_carto_job(
+            job_path, requested_by=requested_by, jobs_root=base_dir,
+            task_cancel=control.request_user_cancel, task_done=task.done, task_job=carto_job,
+            diagnostic=lambda message: log_event(message, "CARTO"),
+        )
+        return {**result, "kind": carto_job["type"], "carto_job_file": str(job_path)}
+    terminal = _carto_final_obligations.get(job_id)
+    if terminal is not None and terminal.terminal_proof is not None:
+        status_record = terminal.terminal_proof.get("job_status") or {}
+        return {"success": True, "job_id": job_id, "outcome": "already_terminal",
+                "kind": str(status_record.get("type") or "CARTO_REFRESH"), "carto_job_file": terminal.path}
+    startup = _carto_startup_failed_jobs.get(job_id)
+    candidate = ((Path(startup["path"]), startup) if startup is not None else
+                 await run_carto_cpu("cancel-job-lookup", _find_carto_job_on_disk, base_dir, job_id))
+    if candidate is not None:
+        job_path, carto_job = candidate
+        if carto_job.get("execution_model") == "daemon_task":
+            # There is no live task to stop or resume. Startup memory wins even
+            # if its durable mark failed; never pass the daemon PID to escalation.
+            return {"success": True, "job_id": job_id, "outcome": "already_terminal",
+                    "kind": carto_job["type"], "carto_job_file": str(job_path)}
+        result = await cancel_carto_job(
+            job_path, requested_by=requested_by, jobs_root=base_dir,
+            diagnostic=lambda message: log_event(message, "CARTO"),
+        )
+        return {**result, "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
+                "carto_job_file": str(job_path)}
 
     # Non-CARTO in-memory jobs retain their existing asyncio cancellation
     # behavior; they own no region claim or cancellation sentinel.
@@ -12924,6 +13531,21 @@ async def _system_job_cancel_impl(
         return {"success": True, "job_id": job_id, "status": "cancelling"}
 
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
+
+
+def _find_carto_job_on_disk(base_dir, job_id):
+    """Legacy cancellation lookup only; no task/control/registry in this worker."""
+    if Path(base_dir).exists():
+        for path in Path(base_dir).glob("*.json"):
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    job = json.load(handle)
+                if (str(job.get("type") or "").startswith("CARTO_")
+                        and str(job.get("id") or path.stem) == job_id):
+                    return path, job
+            except Exception:
+                continue
+    return None
 
 
 # @beacon-close[
@@ -13403,48 +14025,233 @@ def _apply_note_search_replace(
     return "".join(parts), first_idx, info
 
 
+_NOTE_DIFF_MODES = ("seams", "seams_full", "full", "none")
+
+
+def _resolve_note_diff_mode(diff: str | None, return_diff: bool | None) -> str:
+    """Resolve the public enum and its Boolean alias without silent conflicts."""
+    if diff is not None and (not isinstance(diff, str) or diff not in _NOTE_DIFF_MODES):
+        raise ValueError("diff must be 'seams', 'seams_full', 'full', or 'none'")
+    if return_diff is not None and not isinstance(return_diff, bool):
+        raise ValueError("return_diff must be a boolean")
+    alias = None if return_diff is None else ("full" if return_diff else "none")
+    if diff is not None and alias is not None and diff != alias:
+        raise ValueError("diff conflicts with return_diff; pass only diff (or the matching alias).")
+    return diff or alias or "seams"
+
+
+def _note_diff_small_changes(before: str, after: str) -> list | None:
+    """Myers' edit frontier for sparse character changes, without quadratic runs.
+
+    The small-edit path is O(length * edit distance), including repeated text
+    that makes character SequenceMatcher quadratic. After 128 edit steps the
+    caller uses lexical alignment for wholesale replacement material instead;
+    this is a display algorithm switch, never a refused/truncated input.
+    """
+    if not before or not after:
+        return [(0, len(before), 0, len(after))] if before or after else []
+    frontier = {1: 0}
+    trace = []
+    for distance in range(129):
+        trace.append(frontier.copy())
+        for diagonal in range(-distance, distance + 1, 2):
+            down = diagonal == -distance or (
+                diagonal != distance and frontier[diagonal - 1] < frontier[diagonal + 1]
+            )
+            x = frontier[diagonal + 1] if down else frontier[diagonal - 1] + 1
+            y = x - diagonal
+            while x < len(before) and y < len(after) and before[x] == after[y]:
+                x += 1
+                y += 1
+            frontier[diagonal] = x
+            if x < len(before) or y < len(after):
+                continue
+            changes = []
+            for step in range(distance, 0, -1):
+                previous = trace[step]
+                diagonal = x - y
+                down = diagonal == -step or (
+                    diagonal != step and previous[diagonal - 1] < previous[diagonal + 1]
+                )
+                previous_diagonal = diagonal + 1 if down else diagonal - 1
+                px = previous[previous_diagonal]
+                py = px - previous_diagonal
+                changes.append((px, px if down else px + 1, py, py + 1 if down else py))
+                x, y = px, py
+            changes.reverse()
+            merged = []
+            for i1, i2, j1, j2 in changes:
+                if merged and i1 == merged[-1][1] and j1 == merged[-1][3]:
+                    merged[-1] = (merged[-1][0], i2, merged[-1][2], j2)
+                else:
+                    merged.append((i1, i2, j1, j2))
+            return merged
+    return None
+
+
+def _note_diff_change_spans(before: str, after: str) -> tuple[list, list]:
+    """Character seam windows, with lexical alignment for wholesale new prose."""
+    prefix = 0
+    while prefix < min(len(before), len(after)) and before[prefix] == after[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min(len(before), len(after)) - prefix
+        and before[len(before) - suffix - 1] == after[len(after) - suffix - 1]
+    ):
+        suffix += 1
+    old_end, new_end = len(before) - suffix, len(after) - suffix
+    old_middle, new_middle = before[prefix:old_end], after[prefix:new_end]
+    changes = _note_diff_small_changes(old_middle, new_middle)
+    if changes is None:
+        # Match words/punctuation, not every repeated character of a paragraph.
+        # Entire unmatched long tokens remain one changed span: only their
+        # boundaries are useful seam evidence, not their newly generated bulk.
+        old_tokens = list(re.finditer(r"\w+|\W", old_middle))
+        new_tokens = list(re.finditer(r"\w+|\W", new_middle))
+        old_offsets = [match.start() for match in old_tokens] + [len(old_middle)]
+        new_offsets = [match.start() for match in new_tokens] + [len(new_middle)]
+        changes = [
+            (old_offsets[i1], old_offsets[i2], new_offsets[j1], new_offsets[j2])
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                None, [match.group() for match in old_tokens], [match.group() for match in new_tokens],
+            ).get_opcodes() if tag != "equal"
+        ]
+    old_spans = [(prefix + i1, prefix + i2) for i1, i2, _, _ in changes]
+    new_spans = [(prefix + j1, prefix + j2) for _, _, j1, j2 in changes]
+    # A newline-only change still has a seam at the end of the visible line.
+    return old_spans or [(len(before), len(before))], new_spans or [(len(after), len(after))]
+
+
+def _collapse_note_diff_line(text: str, spans: list, width: int = 128) -> str:
+    """Merge change-centred windows, retaining edges and marking every cut.
+
+    A change longer than the budget shows its two boundaries, not its bulk.
+    Multiple distant changes keep multiple windows; overlapping windows merge.
+    """
+    if len(text) <= width:
+        return text
+    windows = []
+    for start, end in spans:
+        if end - start >= width:
+            # Keep unchanged text OUTSIDE a long replacement too: those
+            # transition characters are precisely what a seam must verify.
+            budget = width // 2
+            ranges = []
+            for boundary in (start, end):
+                left = max(0, min(boundary - budget // 2, len(text) - budget))
+                ranges.append((left, left + budget))
+        else:
+            margin = (width - (end - start)) // 2
+            left = max(0, min(start - margin, len(text) - width))
+            ranges = [(left, min(len(text), left + width))]
+        windows.extend(ranges)
+    merged: list[list[int]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return (
+        ("…" if merged[0][0] else "")
+        + "…".join(text[start:end] for start, end in merged)
+        + ("…" if merged[-1][1] < len(text) else "")
+    )
+
+
+def _note_diff_seam_lines(before: str, after: str, *, collapse: bool) -> tuple[list[str], int, int]:
+    """Project line opcodes to one context line and two lines at each block edge."""
+    old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    groups = list(difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(1))
+    if not groups:
+        return [], 0, 0
+    rows = ["--- note (before)", "+++ note (after)"]
+    added = removed = 0
+
+    def _range(start, stop):
+        length = stop - start
+        return str(start + 1) if length == 1 else f"{start if length == 0 else start + 1},{length}"
+
+    def _line(prefix, raw, spans):
+        text = raw[:-1] if raw.endswith("\n") else raw
+        rows.append(prefix + (_collapse_note_diff_line(text, spans) if collapse else text))
+        if prefix != " " and not raw.endswith(("\n", "\r")):
+            rows.append("\\ No newline at end of note")
+
+    for group in groups:
+        plus = sum(j2 - j1 for tag, _, _, j1, j2 in group if tag != "equal")
+        minus = sum(i2 - i1 for tag, i1, i2, _, _ in group if tag != "equal")
+        added += plus
+        removed += minus
+        rows.append(
+            f"@@ -{_range(group[0][1], group[-1][2])} "
+            f"+{_range(group[0][3], group[-1][4])} @@ (+{plus} / -{minus})"
+        )
+        for ordinal, (tag, i1, i2, j1, j2) in enumerate(group):
+            if tag == "equal":
+                for i in range(i1, i2):
+                    text = old[i].removesuffix("\n")
+                    spans = []
+                    if ordinal > 0 and i == i1:  # immediately after a change
+                        spans.append((0, 0))
+                    if ordinal < len(group) - 1 and i == i2 - 1:  # immediately before
+                        spans.append((len(text), len(text)))
+                    _line(" ", old[i], spans or [(0, 0)])
+                continue
+            old_block, new_block = old[i1:i2], new[j1:j2]
+            for prefix, block, other in (("-", old_block, new_block), ("+", new_block, old_block)):
+                for i, raw in enumerate(block):
+                    if len(block) > 4 and i == 2:
+                        rows.append(f"... {len(block) - 4} {prefix} lines elided")
+                    if i >= 2 and i < len(block) - 2:
+                        continue
+                    # Pair head with head and tail with tail when block lengths differ.
+                    peer = i if i < 2 else len(other) - (len(block) - i)
+                    counterpart = other[peer] if 0 <= peer < len(other) else ""
+                    spans, _ = _note_diff_change_spans(raw.removesuffix("\n"), counterpart.removesuffix("\n")) if collapse else ([], [])
+                    _line(prefix, raw, spans)
+    return rows, added, removed
+
+
 # @beacon[
 #   id=server@_render_note_unified_diff,
-#   role=_render_note_unified_diff(before, after, context_lines) | _render_note_unified_diff(before, after, context_lines=3),
+#   role=_render_note_unified_diff(before, after, mode, context_lines),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=THE one note-diff renderer behind every note-edit report (search/replace and whole-note — the public default since [ap:4JSBO5]). Stdlib difflib only; line-oriented. Size-guarded by the ONE shared head+tail clamp (snippet_view.clamp_span_to_head_tail — the same arithmetic the read guard uses) at DEFAULT_NOTE_MAX_LINES: past the threshold the middle is elided behind ONE row naming the omitted diff-line region, the hidden hunk count and the whole-diff totals (+added / -removed); an EMPTY before-note renders the one line 'note was empty; N lines written' instead of a wall of + lines. Pure; no I/O; no second clamp and no second diff renderer exist.,
+#   comment=ONE pure note-diff renderer for single/multi search-replace and whole-note/file reports. Public seams defaults show one context line and first/last two lines of each removed/added block with counted middle elisions and change-centred 128-character windows; seams_full keeps whole seam lines; full retains the existing unified diff and empty-before summary; none builds no diff. Every nonempty mode retains the shared 400-line head/tail clamp and true whole-diff +/- totals. No I/O or extra readback.,
 # ]
-def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
-    """Render a unified diff of two semantic (GUI-visible) note bodies.
+def _render_note_unified_diff(
+    before: str, after: str, *, mode: str = "full", context_lines: int = 3,
+) -> str:
+    """Render the selected view of ONE aggregate live-before -> submitted-after diff.
 
-    THE single diff primitive for search/replace and whole-note reports.
-    Stdlib difflib only -- zero new dependency. Line-oriented (natural for
-    Markdown). ONE aggregate before->after diff for the whole batch.
-    splitlines(keepends=True) keeps real line endings, and any chunk lacking
-    a trailing newline (a final line without one) gets one appended before
-    joining -- so a changed final line can never concatenate its
-    -before/+after chunks.
-
-    Size guard ([ap:4JSBO5]): a default-on diff must not flood the agent.
-    Past ``DEFAULT_NOTE_MAX_LINES`` diff lines (the read guard's shared
-    constant) the middle is elided behind ONE row -- head + tail through the
-    ONE shared ``clamp_span_to_head_tail`` arithmetic -- naming the omitted
-    diff-line region, how many of the diff's ``@@`` hunks it hid, and the
-    whole-diff totals (``+added / -removed``). An EMPTY ``before`` note
-    renders ``note was empty; N lines written`` instead of a diff that would
-    be nothing but ``+`` lines. Search/replace reports cannot reach the
-    empty-before branch (a non-empty search never matches an empty note),
-    so the line is exclusive to whole-note replacements in practice.
+    Seams show one unchanged line either side, and the first/last two lines of
+    each old/new block (counting elided middle lines). Only seams collapses long
+    lines around character changes. Full preserves the historical format,
+    including the empty-before summary. All views use the ONE shared head/tail
+    clamp at DEFAULT_NOTE_MAX_LINES, with actual additions/removals even when
+    seam projection already hid changed lines. None returns no diff at all.
     """
-    if before == "":
-        return f"note was empty; {len(after.splitlines())} lines written"
-    diff = "".join(
-        chunk if chunk.endswith("\n") else chunk + "\n"
-        for chunk in difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile="note (before)",
-            tofile="note (after)",
-            n=context_lines,
+    if mode not in _NOTE_DIFF_MODES:
+        raise ValueError("unknown note diff mode")
+    if mode == "none" or before == after:
+        return ""
+    if mode == "full":
+        if before == "":
+            return f"note was empty; {len(after.splitlines())} lines written"
+        diff = "".join(
+            chunk if chunk.endswith("\n") else chunk + "\n"
+            for chunk in difflib.unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile="note (before)", tofile="note (after)", n=context_lines,
+            )
         )
-    )
-    diff_lines = diff.splitlines()
+        diff_lines = diff.splitlines()
+        added = sum(1 for line in diff_lines[2:] if line.startswith("+"))
+        removed = sum(1 for line in diff_lines[2:] if line.startswith("-"))
+    else:
+        diff_lines, added, removed = _note_diff_seam_lines(before, after, collapse=mode == "seams")
+        diff = "\n".join(diff_lines) + "\n" if diff_lines else ""
     if len(diff_lines) <= DEFAULT_NOTE_MAX_LINES:
         return diff
     head_end, tail_start, elided_start, elided_end, elided_count = (
@@ -13457,14 +14264,6 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
     hidden_hunks = sum(
         1 for number in hunk_lines if elided_start <= number <= elided_end
     )
-    added = sum(
-        1 for line in diff_lines
-        if line.startswith("+") and not line.startswith("+++")
-    )
-    removed = sum(
-        1 for line in diff_lines
-        if line.startswith("-") and not line.startswith("---")
-    )
     elision_row = (
         f"... {elided_count} diff lines not shown ({elided_start}-{elided_end}); "
         f"{hidden_hunks} of {len(hunk_lines)} hunks hidden; "
@@ -13476,10 +14275,8 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
 
 
 # ---------------------------------------------------------------------------
-# U01 same-node mutation sequencing (spec [ap:XKQQUO]) — seam-side helpers.
-# The mechanism lives in mutation_locks.py; these three read its per-task
-# state through the public MUTATION_LOCK_STATE ContextVar (§6.7) or derive a
-# lock key from the pinned operation cache (§6.3's ruled parent keys).
+# Typed-region seam helpers. Ownership lives only in mutation_locks.py; these
+# readers retain U01's wait-report shape and factories use their explicit proof.
 # ---------------------------------------------------------------------------
 
 
@@ -13509,30 +14306,138 @@ def _mutation_wait_mark() -> int:
     return len(state.waits) if state is not None else 0
 
 
-def _pinned_parent_id_for_lock(node_id: str) -> str | None:
-    """U01 §6.3 ruled parent keys: the node's parent_id in the pinned cache.
+def _mutation_refusal_extra(exc) -> dict[str, Any]:
+    """One closed plane-error formatter for MCP, per-item, WS and legacy fronts."""
+    if isinstance(exc, MutationSerializationTimeoutError):
+        return {"retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys), "timeout_seconds": exc.timeout_seconds}
+    if isinstance(exc, MutationSerializationConflictError):
+        extra = {
+            "retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys),
+            "holder_kind": exc.holder_kind, "holder_id": exc.holder_id, "reason": exc.reason,
+        }
+        if exc.holder_kind == "long_lived":
+            job_id = _carto_operation_jobs.get(exc.holder_id)
+            if job_id is not None:
+                extra.update(
+                    holder_job_id=job_id,
+                    holder_message=f"Held by Cartographer job {job_id}; check system.job.status before retrying.",
+                )
+        return extra
+    if isinstance(exc, MutationRegionError):
+        extra = {"reason": exc.reason, "retry_after": exc.retry_after}
+        if exc.region is not None:
+            extra["region"] = exc.region.to_dict() if isinstance(exc.region, MutationRegion) else exc.region
+        return extra
+    raise TypeError("not a typed mutation-plane refusal")
 
-    An IDENTITY read from the pinned operation snapshot (never a live GET,
-    never content): ``node.complete``/``uncomplete``/``delete`` add the parent
-    key when it is present so an etch/capture under that parent serializes
-    cleanly against its move/delete, and ``node.move``'s old-parent key is
-    this same derivation (A2/A8). ``None`` when no boundary/pin is active or
-    the node is absent from it — the ruled "node alone otherwise" branch.
-    """
-    try:
+
+def _pinned_parent_id_for_lock(node_id: str, *, snapshot=None):
+    """Current-proof parent identity; only a known null parent means ROOT."""
+    if snapshot is None:
         from .coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=True)
+    return mutation_parent_identity(node_id, cache_by_id=snapshot.nodes_by_id)
 
-        snapshot = current_operation_cache(required=False)
-        if snapshot is None:
-            return None
-        node = snapshot.view.nodes_by_id.get(str(node_id))
-        if not isinstance(node, Mapping):
-            return None
-        parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
-        parent = str(parent).strip() if parent is not None else ""
-        return parent or None
-    except Exception:  # noqa: BLE001 — identity best-effort; node-alone keys
-        return None
+
+def _mutation_parent_regions(parent, *, snapshot, known_inbox_uuid=None) -> tuple[MutationRegion, ...]:
+    """Child list plus an already-authoritative Inbox alias, never a title guess."""
+    regions = (build_region_child_set(parent, cache_by_id=snapshot.nodes_by_id),)
+    if parent is ReservedMutationParent.INBOX and known_inbox_uuid is not None:
+        from .mutation_lease_governance import _lookup_region_node
+        if _lookup_region_node(known_inbox_uuid, snapshot.nodes_by_id) is not None:
+            regions += (build_region_child_set(known_inbox_uuid, cache_by_id=snapshot.nodes_by_id),)
+    return regions
+
+
+async def _resolve_mutation_region_handle(handle, *, label, role="handle", mutator=False):
+    """Required boundary resolution; archive provenance precedes typed misses.
+
+    General optional resolvers stay unchanged. A missing full UUID needs one
+    cache refresh; a non-UUID miss needs resolution, never a raw lock key.
+    """
+    from .archive_context import ArchivedNodeReadOnlyError
+    from .mutation_lease_governance import _validate_uuid_text
+    from .mutation_locks import _public_region_error
+
+    resolver = _resolve_mutator_node_id if mutator else _resolve_generic_node_handle
+    try:
+        resolved = await resolver(handle, label=label, required=True, role=role)
+    except ArchivedNodeReadOnlyError:
+        raise
+    except RuntimeError as exc:
+        try:
+            key = _validate_uuid_text(handle, "region key")
+        except MutationRegionError:
+            error = MutationRegionError(str(exc), reason="malformed_region")
+        else:
+            error = MutationRegionError(str(exc), reason="unresolvable_region", region=key)
+        raise _public_region_error(error) from exc
+    try:
+        return _validate_uuid_text(resolved, "resolved region key")
+    except MutationRegionError as exc:
+        raise _public_region_error(exc) from exc
+
+
+def _explicit_ap_cores_from_payload(payload, *, exclude=()) -> tuple[str, ...]:
+    """Peek literal names with the shared ETCH parser; its failure remains ETCH's.
+
+    This never repairs/allocates a core or validates a second payload dialect.
+    The unchanged client preflight reports malformed forests with zero writes.
+    """
+    from .client.api_client_etch import parse_etch_nodes_payload
+
+    forest, _strategy, error = parse_etch_nodes_payload(payload)
+    if error or not isinstance(forest, list):
+        return ()
+    excluded = {normalize_ap_core(core) for core in exclude}
+    cores: set[str] = set()
+    stack = list(forest)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue  # The existing whole-forest preflight rejects this node.
+        core = _anchor_leading_ap_core(node.get("name"))
+        if core is not None:
+            cores.add(normalize_ap_core(core))
+        children = node.get("children")
+        if isinstance(children, list):
+            stack.extend(children)
+    return tuple(sorted(cores - excluded))
+
+
+def _prepare_anchor_capture_payload(nodes, note_file, content, name):
+    """Freeze capture's selected source once, retaining the same provenance."""
+    from .client.api_client_nexus import _node_payload_from_content, _node_payload_from_note_file
+
+    note_meta = content_meta = path_record = None
+    if note_file is not None:
+        payload, note_meta = _node_payload_from_note_file(note_file, name_override=name)
+        path_record = note_meta.pop("path_record", None)
+    elif content is not None:
+        payload, content_meta = _node_payload_from_content(name, content)
+    else:
+        payload = nodes
+    return payload, note_meta, content_meta, path_record
+
+
+def _read_etch_job_payload(nodes, nodes_file):
+    """Execution-time file selection once; preserve the client's object-with-nodes rule."""
+    if not nodes_file:
+        return nodes, None
+    try:
+        _resolution, file_text = read_tool_text_file(
+            nodes_file, param="nodes_file", context="workflowy_etch"
+        )
+        try:
+            parsed = json.loads(file_text)
+        except json.JSONDecodeError:
+            parsed = None
+        return (parsed["nodes"] if isinstance(parsed, dict) and "nodes" in parsed else file_text), None
+    except Exception as exc:
+        return None, {
+            "success": False, "nodes_created": 0, "root_node_ids": [],
+            "errors": [f"Failed to read nodes_file '{nodes_file}': {exc}"],
+        }
 
 
 # @beacon[
@@ -13602,9 +14507,9 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "null replace means deletion. note_edits is EXCLUSIVE with note_search/"
         "note_replace (a loud error is raised if both forms are passed) and "
         "CANNOT be combined with note or _completed; it MAY be combined with "
-        "name and/or layout_mode. Returns a structured "
-        "report {success, no_op, node, edits_applied, edits_noop, edits} with "
-        "exactly one row per edit, in input order.\n\n"
+        "name and/or layout_mode. Returns the raw metadata-header plus selected "
+        "diff report described below, with one compact edit_results row per "
+        "edit in input order.\n\n"
         "MATCH SEMANTICS (both forms): Tier 1 is the historical LITERAL, "
         "CASE-SENSITIVE, first-occurrence substring match. Only if exact "
         "matching misses, Tier 2 treats display-identical Unicode SPACE "
@@ -13630,34 +14535,34 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
         "LF, CR all normalized to LF for matching, and the final submitted note "
         "is always pure LF, including the replacement text).\n\n"
-        "WHOLE-NOTE DIFF (default on): a whole-note replacement (note= or "
-        "note_file=) applies normally and returns the raw metadata-plus-diff "
-        "report BY DEFAULT -- every full replacement shows what changed. "
-        "return_diff=false opts back out to the metadata-only acknowledgement; "
-        "explicit return_diff=true requires a note operation (name/layout-only "
-        "requests are rejected). Empty note clears it. One live "
-        "snapshot is shared with name composition; inline text is not normalized. "
-        "Identical replacements still invoke update (no_op=false, note_changed=false). "
-        "Search/replace reports are unaffected by either flag value. The diff is "
-        "size-guarded: past 400 diff lines it shows head + tail with one elision "
-        "row (the omitted region, the hidden @@ hunks, and the totals "
-        "+added / -removed); an empty old note renders one line "
-        "'note was empty; N lines written' instead of a full-additions diff.\n\n"
-        "RESPONSE ACK (name/layout edits, or whole-note edits with "
-        "return_diff=false): the acknowledgement is a small detail object with "
+        "NOTE DIFF MODES (all note writes: single search/replace, note_edits, "
+        "note, note_file): diff='seams' is the default. Each changed old/new block "
+        "shows one line before, its first two and last two lines, and one line "
+        "after; the middle is elided with a count. Long seam lines collapse to "
+        "~128-character windows around each change, with ellipses at cuts; "
+        "several distant changes keep several windows. diff='seams_full' keeps "
+        "the same seams and middle elisions but shows their lines whole. "
+        "diff='full' keeps the historical unified diff (an empty old note gives "
+        "'note was empty; N lines written'); diff='none' returns the JSON header "
+        "only, including note_chars and the search/replace match ledger. "
+        "return_diff=true/false is an alias for full/none, including search/replace; "
+        "conflicting alias/enum values fail. Every nonempty diff mode retains "
+        "the 400-line head/tail size guard, omitted hunks and true +/- totals. "
+        "Empty note clears it; identical replacements still invoke update "
+        "(no_op=false, note_changed=false). One memoized live snapshot is shared "
+        "with name composition; no extra readback.\n\n"
+        "RESPONSE ACK (name/layout edits): the acknowledgement is a small detail object with "
         "the node's id/name/timestamps/layout metadata -- the note BODY and the "
         "children list are absent from it, so returning an entire long Markdown "
         "note after a tiny edit never happens (we do not return a whole file "
         "just because we made a small edit in it). Use workflowy_read_node "
-        "to read the note. When the call wrote a note, the ack adds "
-        "note_written=true, note_chars and note_lines -- the note's size is "
-        "stated, so no 'note': null can read like the note was cleared "
+        "to read the note. No 'note': null can read like the note was cleared "
         "(the old note=null meant 'omitted from this response', never "
         "'the stored note was cleared').\n\n"
         "SEARCH-AND-REPLACE DIFF REPORT (note_search/note_replace single edit OR "
         "note_edits multi-edit): these modes return ONE raw text document, not a "
         "JSON tool result. A small pretty-printed JSON metadata object appears at "
-        "the top and ENDS; after a blank line, the unified diff is appended as "
+        "the top and ENDS; after a blank line, the selected diff is appended as "
         "literal raw text (not JSON-escaped and not stored in a 'diff' field). "
         "The metadata includes a compact edit_results ledger ({ordinal, matched, "
         "index}); exact matches add nothing, space-equivalent matches add "
@@ -13674,7 +14579,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 #   role=⚡ edit_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Public edit surface (legacy workflowy_edit_node + consolidated node.edit). Thin wrapper over _node_edit_core with NO internal channels: every name edit runs the protected-name policy (_compose_protected_name) -- supplied trailing #tags or an added/changed leading [ap:] handle are loud ProtectedNameViolations; existing tags/AP-ID auto-preserve. [ap:4JSBO5]: the whole-note diff default is resolved HERE (return_diff tri-state: omitted + note -> true) so internal narrow channels never build diffs, and the public plain-update ack is converted HERE from the core's redacted WorkFlowyNode into the [ap:PHO4BG] small dict -- node fields minus note/children (and the model_dump mirrors no/ch), plus note_written/note_chars/note_lines when a note was written; never a "note": null.,
+#   comment=Public edit surface resolves diff=seams for EVERY note write here; seams_full/full/none and the return_diff Boolean alias share one header/report contract. Internal narrow channels remain on _node_edit_core with no implicit report. Protected-name policy preserves AP-ID tags and leading emoji; plain name/layout acknowledgements exclude note/children. No extra readback or mutation path.,
 # ]
 async def _node_edit_impl(
     node_id: str,
@@ -13687,6 +14592,7 @@ async def _node_edit_impl(
     _completed: bool | None = None,
     *,
     replace_all: bool = False,
+    diff: Literal["seams", "seams_full", "full", "none"] | None = None,
     return_diff: bool | None = None,
     replace_emoji: bool = False,
 ) -> WorkFlowyNode | str | dict[str, Any]:
@@ -13709,27 +14615,18 @@ async def _node_edit_impl(
             (its run replaces the existing one; its absence clears the run).
             An identical existing AP-ID may be repeated unchanged.
         note: New note/description (optional); empty string clears it.
-        return_diff: Tri-state on the PUBLIC surface (None by default).
-            None (omitted): a whole-note replacement (``note`` / ``note_file``
-            -- the family edge loads the file into ``note``) returns its
-            size-guarded unified-diff report BY DEFAULT; every other request
-            shape gets the metadata-only acknowledgement. Explicit false
-            opts the whole-note edit back out. Explicit true keeps its
-            existing loud validation (it requires a note operation;
-            name/layout-only requests are rejected). The default is resolved
-            HERE and never inside _node_edit_core: internal narrow channels
-            (promote / extract / touch / the Dock and AP-ID writers) pass
-            whole notes and must not start building diffs. The old note is
-            decoded from the ONE memoized live snapshot shared with name
-            composition. Incoming semantic text is not decoded or normalized.
-            Search/replace reports are unchanged for either flag value.
-            Identical replacement still invokes update and reports
-            no_op=false, note_changed=false. The diff itself is size-guarded
-            (see _render_note_unified_diff): past the shared 400-line guard
-            it shows head + tail with one elision row (omitted region, hidden
-            hunks, +added / -removed totals); an empty old note renders
-            "note was empty; N lines written" instead of a full-additions
-            diff.
+        diff: One report mode for ALL public note writes: seams (default)
+            shows one context line and first/last two lines of each changed
+            block, counted middle elisions and ~128-character change windows;
+            seams_full keeps those seam lines whole; full keeps the historical
+            unified diff; none returns only the metadata header, including
+            note_chars and the search/replace match ledger when applicable.
+            Every nonempty mode retains the shared 400-line size guard.
+            The default is resolved HERE, never for internal narrow channels.
+            Before text comes from ONE memoized live snapshot shared with name
+            composition; after text is submitted semantic text, not a readback.
+        return_diff: Boolean alias: true = full, false = none, including
+            search/replace. Conflicting diff/return_diff values fail loudly.
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, decodes one layer of HTML entities (wire →
             semantic, the GUI-visible form), replaces the first occurrence by
@@ -13805,28 +14702,21 @@ async def _node_edit_impl(
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
-        Plain-update mode (name / layout_mode edits, or whole-note
-            note= with return_diff=false): a small acknowledgement dict with
+        Plain-update mode (name / layout_mode edits): a small acknowledgement dict with
             the node's metadata (id/name/timestamps/layout) minus the note
-            and children fields -- never the note body. When the call wrote
-            a note it adds note_written=true, note_chars and note_lines
-            (the sizes of the written note). No "note": null appears: the
+            and children fields -- never the note body. No "note": null appears: the
             field is simply absent (it used to mean 'omitted from this
             response', never 'the stored note was cleared'). Use
             workflowy_read_node to read the note.
-        Whole-note replacement without an explicit return_diff=false: the
-            raw report format below (the diff is the default receipt), with
-            success/no_op/note_changed/node_id only (no search ledger).
+        Whole-note replacement: the raw report format below, with
+            success/no_op/note_changed/node_id and note sizes (no search ledger).
             Before is live decoded text; after is the submitted semantic
             note, not a new readback. Identical text still invokes update,
-            so no_op=false. The diff is size-guarded: past 400 lines, head
-            + tail with one elision row naming the omitted region, the
-            hidden hunk count and the totals (+added / -removed); an empty
-            old note renders "note was empty; N lines written" instead.
+            so no_op=false. The selected diff is size-guarded past 400 lines.
         Search-and-replace modes (note_search/note_replace single edit, OR
             note_edits multi-edit): ONE raw text document. A small pretty-
             printed JSON metadata object appears at the top and ENDS; after a
-            blank line, the unified diff (note (before) -> note (after)) is
+            blank line, the selected diff (note (before) -> note (after)) is
             appended as literal raw text -- never JSON-escaped and never stored
             as a 'diff' field. The metadata contains success/no-op counts plus
             a compact edit_results ledger ({ordinal, matched, index}); default
@@ -13836,17 +14726,15 @@ async def _node_edit_impl(
             JSON-escaped invisible Unicode for an exact retry. Full search /
             replace strings are not otherwise echoed. When the note did not
             change,
-            the result contains metadata only. no_op=true means no API write.
+            the result contains metadata only, as with diff=none for every
+            note write. no_op=true means no API write.
     """
-    # [4JSBO5] PUBLIC DIFF DEFAULT, resolved here and never inside
-    # _node_edit_core: a whole-note replacement (note, or note_file as
-    # already loaded into note by the family edge) reports its size-guarded
-    # unified diff by default; explicit false opts out; explicit true keeps
-    # the core's existing loud validation for note-less requests. Internal
-    # narrow-channel callers go through _node_edit_core directly and are
-    # untouched.
-    if return_diff is None:
-        return_diff = note is not None
+    # Public default only: internal whole-note writers must not build reports.
+    mode = _resolve_note_diff_mode(diff, return_diff)
+    if note is None and note_search is None and note_edits is None:
+        if return_diff is True or (diff is not None and mode != "none"):
+            raise ValueError("diff requires note or note search/replace; it is inapplicable to name/layout-only requests.")
+        mode = None
     result = await _node_edit_core(
         node_id,
         name=name,
@@ -13857,26 +14745,19 @@ async def _node_edit_impl(
         layout_mode=layout_mode,
         _completed=_completed,
         replace_all=replace_all,
-        return_diff=return_diff,
+        diff=mode,
         _replace_leading_emoji=replace_emoji,
     )
     if isinstance(result, WorkFlowyNode):
         # [ap:PHO4BG] PUBLIC ACK ONLY: the plain-update path returns a small
         # dict -- the node's fields minus the note body and the children
-        # (and their model_dump compatibility mirrors "no"/"ch"), plus
-        # note_written/note_chars/note_lines when this call wrote a note --
+        # (and their model_dump compatibility mirrors "no"/"ch") --
         # so nothing in the acknowledgement can read like the note was
         # cleared. Internal callers keep the core's redacted
         # WorkFlowyNode return untouched.
         ack = result.model_dump(exclude={"note", "children"})
         ack.pop("no", None)
         ack.pop("ch", None)
-        if note is not None:
-            from .note_lines import split_note_lines
-
-            ack["note_written"] = True
-            ack["note_chars"] = len(note)
-            ack["note_lines"] = len(split_note_lines(note))
         return ack
     return result
 
@@ -13896,7 +14777,7 @@ _NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve, and a rename also preserves the ordinary title's leading emoji run (Z8Q0PF+LITF2F: you need not pass an emoji; a supplied run wins explicitly; _replace_leading_emoji=True hands the run to the supplied title wholesale). Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.,
+#   comment=One exact-node typed region spans the memoized live read through update return; public note reports select seams/seams_full/full/none over that same snapshot with compact match ledger and note sizes, while internal whole-note channels have no implicit report. Protected-name composition preserves AP tags and leading emoji; covered nested callers reuse _current_node without another fetch or execution repin.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -13910,6 +14791,7 @@ async def _node_edit_core(
     *,
     replace_all: bool = False,
     return_diff: bool = False,
+    diff: Literal["seams", "seams_full", "full", "none"] | None = None,
     _tag_transform=None,
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
@@ -13918,21 +14800,21 @@ async def _node_edit_core(
     _touch: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
-    """Shared edit core: protected-name composition + the note edit machinery.
+    """Shared edit core: exact-node ownership, protected names and note edits.
 
     replace_all is a call-level Boolean default; each validated note_edits
     entry may explicitly override it, including false. All flags are checked
     before live reads, and only the pure per-entry text transform changes:
     existing identity, snapshot, mutation and reporting rails are retained.
-    return_diff opts whole-note replacements into the SAME report format;
-    their before text comes from the memoized live snapshot, canonically
-    decoded without newline normalization. The after text is the submitted
-    semantic note, not an additional readback. Identical input still reaches
-    update_node. The public wrapper resolves the [ap:4JSBO5] default
-    (omitted + whole-note -> true) BEFORE calling, so a return_diff=true
-    report here is an explicit caller choice or the resolved public default;
-    raw reports are size-guarded by the ONE shared clamp inside
-    _render_note_unified_diff (head + tail + one elision row past 400 lines).
+    diff selects the SAME report format for every note write, including a
+    metadata-only header for none. The public wrapper resolves its seams
+    default BEFORE calling; internal whole-note callers with neither diff
+    nor return_diff still return their original redacted node. The internal
+    return_diff Boolean retains its historical full-diff opt-in. Before text
+    comes from the memoized live snapshot, canonically decoded without newline
+    normalization for whole-note input; after is submitted semantic text, not
+    a readback. Identical input still reaches update_node. Every nonempty
+    mode uses the ONE shared size clamp inside _render_note_unified_diff.
 
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
@@ -13983,6 +14865,7 @@ async def _node_edit_core(
         or _completed is not None
         or replace_all
         or return_diff
+        or diff is not None
         or _tag_transform is not None
         or _assign_ap_core is not None
         or _remove_ap_id
@@ -13991,13 +14874,15 @@ async def _node_edit_core(
         raise ValueError(
             "_touch is the dedicated anchor.point.touch channel (a content-"
             "preserving modifiedAt advance) and never combines with name, note, "
-            "note search/replace, layout_mode, _completed, return_diff, "
+            "note search/replace, layout_mode, _completed, diff, return_diff, "
             "replace_all, or another protected-region channel."
         )
     if not isinstance(return_diff, bool):
         raise ValueError("return_diff must be a boolean")
-    if return_diff and note is None and note_search is None and note_edits is None:
-        raise ValueError("return_diff=true requires note or note search/replace; it is inapplicable to name/layout-only requests.")
+    if diff is not None:
+        _resolve_note_diff_mode(diff, True if return_diff else None)
+    if (return_diff or diff is not None) and note is None and note_search is None and note_edits is None:
+        raise ValueError("diff/return_diff requires note or note search/replace; it is inapplicable to name/layout-only requests.")
     if not isinstance(replace_all, bool):
         raise ValueError("replace_all must be a boolean")
     if replace_all and note_search is None and note_edits is None:
@@ -14137,7 +15022,7 @@ async def _node_edit_core(
     client = get_client()
 
     # ONE live snapshot per write (protected-name policy): note operations
-    # needing old text (search/replace or return_diff) AND name composition
+    # needing old text (a public note report or search/replace) AND name composition
     # below BOTH draw from this single memoized fetch -- a combined name+note
     # edit costs ONE read
     # + ONE write, never two reads. An internal caller that already holds a
@@ -14164,13 +15049,13 @@ async def _node_edit_core(
     # BEFORE mutating -- see _resolve_mutator_node_id. Fails loudly on
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
-    # U01 §6.2/§6.3 seam: {node} — acquired AFTER handle resolution and
-    # BEFORE the first live _fetch_current_node() below, held through the
-    # final update_node write. Every caller that already holds the key (the
-    # emoji front, dock.update, assign_id/remove_id, touch, extract, promote
-    # — every _current_node injector) makes this a no-op grant (§6.5).
-    async with mutation_node_locks(node_id):
+    node_id = await _resolve_mutation_region_handle(node_id, label="workflowy_edit_node", mutator=True)
+    # One exact region before the first live read through update return;
+    # covered nested callers keep their supplied live snapshot and outer token.
+    async with mutation_region_locks(
+        client=client, operation_label="node.edit",
+        region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+    ):
 
         # --- TOUCH channel (anchor.point.touch): choose the content-preserving
         # mechanism from the live node and route it through the EXISTING fields
@@ -14185,15 +15070,18 @@ async def _node_edit_core(
             else:
                 _tag_transform = _touch_identity_tag_transform
 
-        # Note report state: search/replace always reports; whole-note replacement
-        # reports only with return_diff. note_before is live semantic text; the
+        # Public note writes always report, including a header for diff=none.
+        # Internal whole-note channels do not implicitly build reports. The
+        # before note is live semantic text; the
         # compact per-entry ledger remains exclusive to search/replace.
         search_replace_used = note_search is not None or normalized_edits is not None
+        report_note = search_replace_used or return_diff or diff is not None
+        diff_mode = diff if diff is not None else "full"
         note_before: str | None = None
         edit_results: list[dict] = []
         edits_applied = 0
 
-        if return_diff and not search_replace_used:
+        if report_note and not search_replace_used:
             # Whole-note input is already semantic (file input was loaded at the
             # family edge). Decode ONLY the old wire note, sharing this snapshot
             # with protected-name composition. Do not normalize either string for
@@ -14290,6 +15178,7 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": len(edit_results),
                         "edit_results": edit_results,
+                        "note_chars": len(working_note),
                     }
                     _noop_serialization = _mutation_serialization_field()
                     if _noop_serialization is not None:
@@ -14320,6 +15209,7 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": 1,
                         "edit_results": edit_results,
+                        "note_chars": len(working_note),
                     }
                     _noop_serialization_single = _mutation_serialization_field()
                     if _noop_serialization_single is not None:
@@ -14373,8 +15263,8 @@ async def _node_edit_core(
             node = await client.update_node(node_id, request)
             if _rate_limiter:
                 _rate_limiter.on_success()
-            if search_replace_used or return_diff:
-                # The existing report contract also serves opt-in whole-note
+            if report_note:
+                # The same selected-report contract serves all public whole-note
                 # replacements, without inventing search/replace ledger rows.
                 # Identical replacement still invoked update_node: no_op is false,
                 # independently of note_changed and the (possibly empty) diff.
@@ -14384,6 +15274,7 @@ async def _node_edit_core(
                     "no_op": False,
                     "note_changed": note_changed,
                     "node_id": node_id,
+                    "note_chars": len(note if note is not None else note_before),
                 }
                 if search_replace_used:
                     metadata.update({
@@ -14399,8 +15290,11 @@ async def _node_edit_core(
                 _serialization = _mutation_serialization_field()
                 if _serialization is not None:
                     metadata["serialization"] = _serialization
-                diff = _render_note_unified_diff(note_before, note) if note_changed else ""
-                return _render_note_edit_report(metadata, diff)
+                rendered_diff = (
+                    _render_note_unified_diff(note_before, note, mode=diff_mode)
+                    if note_changed and diff_mode != "none" else ""
+                )
+                return _render_note_edit_report(metadata, rendered_diff)
             if _touch:
                 # The touch caller verifies byte preservation (name, note, position,
                 # completion) against its pre-write snapshot: hand back the server's
@@ -14446,7 +15340,7 @@ def _touch_identity_tag_transform(tags: list[str]) -> list[str]:
 #   id=server@_node_mutate_leading_emoji_impl,
 #   slice_labels=nexus-core-v1,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=THE ONE substantive implementation behind the three node leading-emoji verbs (update_emoji replace/remove, prepend_emoji before the run, append_emoji after the run). Resolves the node handle, performs one authoritative live read, composes the request through _compose_protected_name's typed narrow LeadingEmojiMutation channel, returns a true zero-write no-op when unchanged (reachable in practice only from update_emoji -- the insert verbs always change the name), and otherwise injects the SAME snapshot into _node_edit_core for one write. Only the leading emoji run of the ordinary name section is affected; AP-ID, legacy decoration before AP, ordinary title, middle/right emojis, trailing tags, and descendants are preserved. The three thin verb delegates below stay beaconless on purpose (curate, don't carpet-bomb) -- they remain Cartographer AST-mapped and symbol-resolvable under this parent.,
+#   comment=All three leading-emoji verbs hold exact_node before their one authoritative live read and covered inner edit; LeadingEmojiMutation preserves AP title and trailing tags, unchanged replacement is a zero-write no-op and the injected snapshot is never fetched twice.,
 # ]
 async def _node_mutate_leading_emoji_impl(
     node_handle: str,
@@ -14454,19 +15348,20 @@ async def _node_mutate_leading_emoji_impl(
     *,
     mode: Literal["replace", "prepend", "append"],
 ) -> dict:
-    """One read + one write behind all three node leading-emoji verbs."""
+    """One exact-node region spans the live read and covered inner edit."""
 
     verb = {
         "replace": "update_emoji",
         "prepend": "prepend_emoji",
         "append": "append_emoji",
     }[mode]
-    resolved = await _resolve_mutator_node_id(
-        node_handle, label=f"node.{verb} (node_handle)"
+    resolved = await _resolve_mutation_region_handle(
+        node_handle, label=f"node.{verb} (node_handle)", mutator=True,
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label=f"node.{verb}",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         client = get_client()
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -14549,7 +15444,7 @@ async def _node_append_emoji_impl(node_handle: str, emoji: str) -> dict:
 #   id=server@_node_note_concat_impl,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=THE ONE substantive implementation behind the two node note-concat verbs (append_note / prepend_note, [ap:MZOKZ1]): an agent whose note is too big for one tool call writes it in parts -- point.capture the first part, then append/prepend the rest one part per call, no sentinel and no search string. Resolves the mutator handle, performs ONE authoritative live read + wire-to-semantic decode through _read_live_node_note (newline-normalized to pure LF exactly as the note search-and-replace path does), concatenates the non-empty text with the EXPLICIT separator (default '\n'; skipped when the existing note is empty -- there is nothing to separate), and writes once through _node_edit_core(note=..., _current_node=<the same live node>) so the whole verb is one read + one governed write. Byte-exact on the semantic domain; no diff (the point is size); AP-ID, title and trailing tags are untouched (a note-only request composes no name). Empty text is a loud ValueError, never a silent no-op. No mapped-node refusal: parity with node.edit, which refuses none (checked at e5a86ce). The two thin verb delegates below stay one-line re-fronts (curate, don't carpet-bomb).,
+#   comment=Append/prepend note text under one exact-node typed region before the live read through the covered injected-snapshot edit; preserve LF decoding explicit-separator and empty-note semantics, with no search sentinel or name/tag rewrite and no extra GET.,
 # ]
 async def _node_note_concat_impl(
     node_handle: str,
@@ -14558,7 +15453,7 @@ async def _node_note_concat_impl(
     *,
     position: Literal["append", "prepend"],
 ) -> dict:
-    """One read + one write behind node.append_note / node.prepend_note."""
+    """One exact-node region spans note read, concatenation and covered edit."""
 
     if not isinstance(text, str) or text == "":
         raise ValueError(
@@ -14572,12 +15467,13 @@ async def _node_note_concat_impl(
         )
 
     verb = "append_note" if position == "append" else "prepend_note"
-    resolved = await _resolve_mutator_node_id(
-        node_handle, label=f"node.{verb} (node_handle)"
+    resolved = await _resolve_mutation_region_handle(
+        node_handle, label=f"node.{verb} (node_handle)", mutator=True,
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label=f"node.{verb}",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         node, old_note = await _read_live_node_note(resolved)
         # Same pure-LF normalization the note search-and-replace path applies
         # to its working text after the wire->semantic decode.
@@ -15551,9 +16447,10 @@ async def list_nodes(
 #   role=delete_node,
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion.,
 # ]
 async def _node_delete_impl(node_id: str) -> dict:
-    """Delete a WorkFlowy node and all its children.
+    """Delete under subtree(target) plus its current former-parent child list.
 
     Args:
         node_id: The ID of the node to delete
@@ -15563,12 +16460,14 @@ async def _node_delete_impl(node_id: str) -> dict:
     """
     client = get_client()
 
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_delete_node")
-    # U01 §6.3 seam: {node, parent-if-known} — the ruled parent key (A8) lets
-    # an etch/capture under the same parent serialize cleanly against this
-    # delete. No subtree keys: the cascade is ONE atomic API call (H5).
-    _delete_parent_key = _pinned_parent_id_for_lock(node_id)
-    async with mutation_node_locks(*[k for k in (node_id, _delete_parent_key) if k]):
+    node_id = await _resolve_mutation_region_handle(node_id, label="workflowy_delete_node", mutator=True)
+    async with mutation_region_locks(
+        client=client, operation_label="node.delete",
+        region_factory=lambda snapshot: (
+            build_region_subtree(node_id, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
+        ),
+    ):
 
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -15588,10 +16487,10 @@ async def _node_delete_impl(node_id: str) -> dict:
 #   id=node-children@set-completion,
 #   slice_labels=nexus--mcp-api,nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Shared complete/uncomplete front: existing resolver, limiter and client mutation authority unchanged; source child count comes from the current operation snapshot BEFORE mutation. Returns compact scalar metadata, never a note or nested child payload. No extra live GET, cache publication or new write channel.,
+#   comment=Complete/uncomplete holds only exact_node(target); the informational pinned child count stays inside the hold and the existing governed mutation and compact acknowledgement remain unchanged.,
 # ]
 async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[str, Any]:
-    """Change completion through the existing client and report source children.
+    """Change completion under exact-node ownership and report source children.
 
     child_count includes ALL direct children in the pinned operation cache;
     null means the node was absent, not zero. This acknowledgement is not a
@@ -15602,12 +16501,11 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
 
     client = get_client()
     label = "workflowy_complete_node" if completed else "workflowy_uncomplete_node"
-    node_id = await _resolve_mutator_node_id(node_id, label=label)
-    # U01 §6.3 seam: {node, parent-if-known} (the ruled parent keys, A8). The
-    # child_count snapshot below is an informational pin read; it rides
-    # inside the hold. No subtree keys (H5).
-    _completion_parent_key = _pinned_parent_id_for_lock(node_id)
-    async with mutation_node_locks(*[k for k in (node_id, _completion_parent_key) if k]):
+    node_id = await _resolve_mutation_region_handle(node_id, label=label, mutator=True)
+    async with mutation_region_locks(
+        client=client, operation_label=label,
+        region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+    ):
         child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -15693,13 +16591,14 @@ async def _node_uncomplete_impl(node_id: str) -> dict[str, Any]:
 #   role=⚡ move_node(node_id: str, parent_id, position: str),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Required target/destination resolution precedes exact_node(target) plus proof-current old/new child-list ownership; root and Inbox retain wire sentinels and MOVE deliberately commutes with capture under the moved node.,
 # ]
 async def _node_move_impl(
     node_id: str,
     parent_id: str | None = None,
     position: str = "top",
 ) -> bool:
-    """Move a node to a new parent.
+    """Move under exact target plus both current parent child-list regions.
     
     Args:
         node_id: The ID of the node to move
@@ -15711,35 +16610,28 @@ async def _node_move_impl(
     """
     client = get_client()
 
-    # BOTH handles resolve through the universal resolver. node_id is REQUIRED
-    # (must pin a unique node). parent_id is OPTIONAL: None/'' means root. The
-    # Workflowy API's reserved ``inbox`` destination is recognized BEFORE any
-    # node/AP-ID/symbol resolution and passes through untouched; otherwise the
-    # optional resolver adopts a real node handle or preserves an unresolved
-    # special key. Ambiguity still raises.
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_move_node (node_id)")
-    if isinstance(parent_id, str) and parent_id.strip().lower() == "inbox":
+    node_id = await _resolve_mutation_region_handle(
+        node_id, label="workflowy_move_node (node_id)", mutator=True,
+    )
+    if parent_id is None or (isinstance(parent_id, str) and not parent_id.strip()):
+        destination = ReservedMutationParent.ROOT
+    elif isinstance(parent_id, str) and parent_id.strip().lower() == "inbox":
         parent_id = "inbox"
+        destination = ReservedMutationParent.INBOX
     else:
-        parent_id = await _resolve_mutator_node_id(
+        parent_id = await _resolve_mutation_region_handle(
             parent_id,
             label="workflowy_move_node (parent_id)",
-            required=False,
-            role="parent",
+            role="parent", mutator=True,
         )
-    # U01 §6.3 seam: {node, old-parent, new-parent} sorted (the helper sorts
-    # and dedupes). Old-parent = the node's parent_id in the pinned cache
-    # (node + new-parent alone if absent — A8); None / root / 'inbox'
-    # destinations contribute no key. Never descendants — the subtree
-    # travels as ONE unit in the API (H5).
-    _move_old_parent_key = _pinned_parent_id_for_lock(node_id)
-    _move_new_parent_key = (
-        parent_id
-        if isinstance(parent_id, str) and parent_id.strip() and parent_id != "inbox"
-        else None
-    )
-    async with mutation_node_locks(
-        *[k for k in (node_id, _move_old_parent_key, _move_new_parent_key) if k]
+        destination = parent_id
+    async with mutation_region_locks(
+        client=client, operation_label="node.move",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
+            *_mutation_parent_regions(destination, snapshot=snapshot),
+        ),
     ):
 
         if _rate_limiter:
@@ -16083,7 +16975,7 @@ async def _system_cache_refresh_impl() -> dict:
 #   role=⚡ nexus_ping(),
 #   slice_labels=nexus-loading-flow,
 #   kind=ast,
-#   comment=Pure-Python no-op MCP tool for venv/install validation. Proves package import + FastMCP tool registration + JSON-RPC dispatch all work end-to-end without touching any external system.,
+#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
 # ]
 async def _system_ping_impl() -> dict:
     """Lightweight liveness and install-validation check.
@@ -16097,8 +16989,8 @@ async def _system_ping_impl() -> dict:
     No external systems are touched:
       - No Workflowy API call.
       - No /nodes-export cache read or refresh.
-      - No filesystem access beyond resolving the loaded package's own
-        ``__file__`` path.
+      - No per-ping filesystem/installer scan beyond resolving the loaded
+        package's own ``__file__`` path; identity was captured at startup.
       - No WebSocket activity.
 
     Use cases:
@@ -16118,6 +17010,10 @@ async def _system_ping_impl() -> dict:
     from pathlib import Path as _Path
 
     import workflowy_mcp as _wfm_pkg
+    from .daemon_identity import installed_identity
+
+    identity = installed_identity()
+    controller = daemon_lifecycle.active_lifecycle()
 
     # Best-effort registered-tool count. FastMCP versions vary in how
     # tools are exposed on the instance; try a few known shapes and fall
@@ -16160,6 +17056,10 @@ async def _system_ping_impl() -> dict:
         "python_version": _sys.version.split()[0],
         "pid": _os.getpid(),
         "registered_tool_count": registered_tool_count,
+        "package_commit": identity.commit,
+        "package_commit_time": identity.commit_time,
+        "daemon": controller.metadata() if controller is not None else None,
+        "identity_warnings": [warning.payload() for warning in identity.warnings],
     }
 
 
@@ -16529,10 +17429,14 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public system family. Six thin async handlers unpack registry-validated params into existing internal implementations; the registry is the sole source for dispatch, aliases, schemas, describe output, effects, async metadata, and examples.,
+#   comment=Assembly point for the consolidated public system family and its sole dispatch schema and describe metadata; job.cancel documents cooperative Cartographer tasks and parent-owned inline phase8 separately from retained legacy PID outcomes. Thin handlers retain their existing internal implementations.,
 # ]
 def build_system_registry() -> OperationRegistry:
-    """Build the six-operation public ``system`` family registry."""
+    """Build the six-operation public ``system`` family registry.
+
+    Cartographer cancellation documentation describes the actual task lifetime
+    and parent-owned inline phase8; retained legacy PID outcomes stay separate.
+    """
 
     registry = OperationRegistry(
         "system",
@@ -16710,14 +17614,11 @@ def build_system_registry() -> OperationRegistry:
             returns={
                 "type": "object",
                 "description": (
-                    "Cancellation acknowledgement with a closed outcome for claimed CARTO jobs: "
-                    "cooperative | forced | already_terminal | kill_refused_unverified_pid | "
-                    "kill_refused_in_process_job. Files a durable cancellation request; an "
-                    "acknowledged cancel does not mean the job has already stopped -- poll "
-                    "job.status until terminal. Cooperative stop first; a verified detached "
-                    "worker may be terminated then killed; in-process jobs are never "
-                    "force-killed. Cancelling a MARKDOWN_GENERATE parent does not cancel its "
-                    "independently owned phase-8 refresh child."
+                    "Request cooperative cancellation of one asynchronous job. Current Cartographer jobs run as daemon tasks: "
+                    "cooperative and already_terminal mean the task has ended; kill_refused_in_process_job means cancellation "
+                    "is still pending at a safe point, never a kill attempt. An acknowledgement is not proof of stop; poll "
+                    "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Retained legacy "
+                    "PID outcomes do not describe new task execution."
                 ),
             },
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
@@ -19618,13 +20519,14 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                 res = await client.workflowy_remove_tag(uid, list(op.tags))
             else:  # rename
                 res = await client.workflowy_rename_tag(uid, str(op.old_tag), str(op.new_tag))
-        except MutationSerializationTimeoutError as exc:
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
             # CF-04: a per-item bounded-wait refusal is recorded ON that item —
             # timed out BEFORE any write (never write_outcome_unknown), and the
             # batch CONTINUES (I7).
-            rows.append(_row(op, uuid=uid, status="error",
-                             error=f"{op.operation} refused: {exc}",
-                             error_kind=MutationSerializationTimeoutError.code))
+            row = _row(op, uuid=uid, status="error",
+                       error=f"{op.operation} refused: {exc}", error_kind=exc.code)
+            row.update(error_code=exc.code, retry_after=exc.retry_after, extra=_mutation_refusal_extra(exc))
+            rows.append(row)
             commit_failures += 1
             continue
         except Exception as e:  # noqa: BLE001
@@ -20602,7 +21504,7 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
         ):
             result = {**result, "serialization": serialization}
         await _reply(result)
-    except MutationSerializationTimeoutError as exc:
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
         # U01 §6.6/A4 on the wire: the typed bounded-wait refusal keeps its
         # code + recovery extra (the WS analogue of the make_error envelope;
         # the coherence refusal branch above is the pattern).
@@ -20611,11 +21513,7 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
                 "success": False,
                 "error": str(exc),
                 "error_code": exc.code,
-                "extra": {
-                    "retry_after": exc.retry_after,
-                    "contended_keys": list(exc.contended_keys),
-                    "timeout_seconds": exc.timeout_seconds,
-                },
+                "extra": _mutation_refusal_extra(exc),
             }
         )
     except ProtectedNameViolation as exc:
@@ -27918,7 +28816,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. local=True -> resolve the FIRST configured local postfix (via _local_anchor_postfixes_from_reply) and pass it as local_postfix so the anchor tag becomes base--local (a LOCAL anchor: hidden from list_anchors but still a descendants boundary). Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).,
+#   comment=Maintained legacy create: resolve explicit or configured parent inside an existing/reused cache boundary, then hold its child list plus an authored leading AP core through create_note_session; local/tag policy and successful replies stay unchanged.,
 # ]
 async def create_anchor(
     description: str,
@@ -27929,7 +28827,7 @@ async def create_anchor(
     local: bool = False,
     target_tab: str | None = None,
 ) -> dict:
-    """Create a single anchor node.
+    """Create one legacy anchor under parent-child-list/literal-core ownership.
 
     Args:
         description: Short/medium topic phrase -> becomes the node NAME. Must
@@ -27957,15 +28855,6 @@ async def create_anchor(
         # Resolve parent: explicit arg wins; else the configured default; else
         # fail loudly (NEVER silently fall back to a root).
         resolved_parent = (parent_uuid or "").strip() or (default_parent or "").strip()
-        # When the parent came from the EXPLICIT arg, resolve it as a generic
-        # node handle (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) so an
-        # anchor can be created under a specific anchor POINT by its AP-ID, not
-        # just a raw UUID. The configured DEFAULT parent is already a canonical
-        # UUID from live config, so we only resolve the user-supplied value.
-        if (parent_uuid or "").strip():
-            resolved_parent = await _resolve_generic_node_handle(
-                resolved_parent, label="create_anchor (parent_uuid)", role="parent"
-            )
         if not resolved_parent:
             return {
                 "success": False,
@@ -28021,15 +28910,27 @@ async def create_anchor(
         # Normalize a lone string to a one-element list before passing down.
         if isinstance(extra_tags, str):
             extra_tags = [extra_tags]
-        result = await client.create_note_session(
-            parent_uuid=resolved_parent,
-            description=description,
-            detail=detail,
-            session_tags=session_tags,
-            extra_tags=list(extra_tags or []),
-            local_postfix=local_postfix,
-        )
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "create_anchor"):
+            resolved_parent = await _resolve_mutation_region_handle(
+                resolved_parent, label="create_anchor (parent_uuid)", role="parent",
+            )
+            explicit_cores = _explicit_ap_cores_from_payload([{"name": description}])
+            async with mutation_region_locks(
+                client=client, operation_label="create_anchor",
+                region_factory=lambda snapshot: (
+                    *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                    *(build_region_ap_core(core) for core in explicit_cores),
+                ),
+            ):
+                result = await client.create_note_session(
+                    parent_uuid=resolved_parent, description=description, detail=detail,
+                    session_tags=session_tags, extra_tags=list(extra_tags or []),
+                    local_postfix=local_postfix,
+                )
         return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -28061,7 +28962,7 @@ async def create_anchor(
 #   id=note-sessions@tool_update_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live anchor tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report). Exposed publicly as 'update_anchor' (internals still say note_session).,
+#   comment=Maintained legacy update: resolve target in a reused/explicit boundary and hold exact_node before client.update_note_session's live RMW through its return; protected names tags terminology and mapped advisory remain the client's authority.,
 # ]
 async def update_anchor(
     node_id: str,
@@ -28069,7 +28970,7 @@ async def update_anchor(
     detail: str | None = None,
     target_tab: str | None = None,
 ) -> dict:
-    """Rename and/or re-describe an existing anchor.
+    """Rename/re-describe a legacy anchor under exact-node live-RMW ownership.
 
     Args:
         node_id: The anchor node's UUID (from list_anchors).
@@ -28097,18 +28998,21 @@ async def update_anchor(
         note_session_tags, _global_tags, _default_parent, _reply = (
             await _resolve_note_session_config(target_tab)
         )
-        result = await client.update_note_session(
-            node_id=node_id,
-            note_session_tags=note_session_tags,
-            description=description,
-            detail=detail,
-            # LOCAL anchors must be editable exactly like global ones: pass the
-            # FULL configured attribute vocabulary (via the ONE shared
-            # aggregator) so the anchor-hood guard recognizes #wfy-ns--local
-            # and #wfy-ns--fav as anchor tags.
-            **_anchor_postfix_kwargs_from_reply(_reply),
-        )
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "update_anchor"):
+            resolved = await _resolve_mutation_region_handle(node_id, label="update_anchor (node_id)")
+            async with mutation_region_locks(
+                client=client, operation_label="update_anchor",
+                region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+            ):
+                result = await client.update_note_session(
+                    node_id=resolved, note_session_tags=note_session_tags,
+                    description=description, detail=detail,
+                    **_anchor_postfix_kwargs_from_reply(_reply),
+                )
         return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -28160,7 +29064,7 @@ async def update_anchor(
 #   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
 #   slice_labels=nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file XOR content; loud on both/neither/all; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note). content: raw string with required name= -> exactly ONE node (name = NAME, content = NOTE). name: optional override with note_file (skips stem as name).,
+#   comment=Maintained legacy capture: validate XOR first, freeze the selected source/provenance once, resolve parent and hold child_set plus literal cores across guarded capture and fresh-root tags; pass the same-plane subtree hook for recursive fresh creates and preserve successful legacy replies.,
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -28171,7 +29075,7 @@ async def add_to_anchor(
     content: str | None = None,
     name: str | None = None,
 ) -> dict:
-    """Capture node(s) under an anchor, guarded against bad placement.
+    """Capture under typed parent/literal-core ownership, preserving legacy policy.
 
     Args:
         parent_uuid: UUID of the anchor (or any node) to capture under.
@@ -28309,16 +29213,39 @@ async def add_to_anchor(
                     postfixes.get("deprecated"),
                 ) if w
             ]
-        return await client.add_to_anchor(
-            parent_uuid=parent_uuid,
-            nodes=nodes,
-            tags=want_tags,
-            note_file=note_file,
-            content=content,
-            name=name,
-            auto_expand_postfix=auto_expand_postfix,
-            postfix_words=postfix_words,
+        payload, note_meta, content_meta, path_record = _prepare_anchor_capture_payload(
+            nodes, note_file, content, name,
         )
+        explicit_cores = _explicit_ap_cores_from_payload(payload)
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "add_to_anchor"):
+            resolved_parent = await _resolve_mutation_region_handle(
+                parent_uuid, label="add_to_anchor (parent_uuid)", role="parent",
+            )
+            async with mutation_region_locks(
+                client=client, operation_label="add_to_anchor",
+                region_factory=lambda snapshot: (
+                    *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                    *(build_region_ap_core(core) for core in explicit_cores),
+                ),
+            ):
+                result = await client.add_to_anchor(
+                    parent_uuid=resolved_parent, nodes=payload, tags=want_tags,
+                    auto_expand_postfix=auto_expand_postfix, postfix_words=postfix_words,
+                    fresh_root_hold=lambda root: mutation_region_locks(
+                        client=client, operation_label="add_to_anchor:fresh-root",
+                        region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                    ),
+                )
+                if isinstance(result, dict) and note_meta is not None:
+                    result.setdefault("_source", {})["note_file"] = note_meta
+                if isinstance(result, dict) and content_meta is not None:
+                    result.setdefault("_source", {})["content"] = content_meta
+                if isinstance(result, dict) and path_record is not None:
+                    result["path_record"] = path_record
+                return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -29293,13 +30220,16 @@ async def lightning_rod(
 #   role=⚡ etch(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Freeze the actual ETCH source before child_set(parent) plus caller-literal AP cores; one same-plane subtree hold protects recursion beneath each newly created top-level root with children; generated derivative cores remain allocator-owned.,
 # ]
 async def _node_etch_sync_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
+    *,
+    _explicit_ap_cores: tuple[str, ...] | None = None,
 ) -> dict:
-    """Create multiple nodes from JSON structure.
+    """Create under C(parent)+literal cores, with fresh-root recursion holds.
 
     ETCH command - append-only node creation (no UUIDs, no updates/moves,
     no deletes, no same-name skipping). It creates exactly the requested
@@ -29323,95 +30253,79 @@ async def _node_etch_sync_impl(
     # would be a footgun. Ambiguous/unresolved raises; the raw
     # client.workflowy_etch stays exact-UUID-only. (add_to_anchor already does
     # this for its guarded-capture parent; this brings raw ETCH to parity.)
-    parent_id = await _resolve_generic_node_handle(
+    parent_id = await _resolve_mutation_region_handle(
         parent_id, label="workflowy_etch", role="parent"
     )
-    # U01 §6.3 seam: {parent} — after resolution; the whole forest create
-    # (ONE governed client.workflowy_etch operation) runs under the parent's
-    # key. The ASYNC path acquires inside the job body instead, never in the
-    # submitting call (§6.3).
-    async with mutation_node_locks(parent_id):
-
-        # Resolve nodes source: direct value or file-based
-        payload_nodes: list[dict] | str | None = nodes
-        used_nodes_file = False
-        path_resolution = None
-
-        if nodes_file:
-            try:
-                # The ONE host-aware read shape (§13 row 4): resolution precedes
-                # the open; a refusal lands in the established error dict (§6.7)
-                # with zero side effects.
-                path_resolution, payload_nodes = read_tool_text_file(
-                    nodes_file, param="nodes_file", context="node.etch"
-                )
-                used_nodes_file = True
-            except Exception as e:
-                return {
-                    "success": False,
-                    "nodes_created": 0,
-                    "root_node_ids": [],
-                    "api_calls": 0,
-                    "retries": 0,
-                    "rate_limit_hits": 0,
-                    "errors": [
-                        f"Failed to read nodes_file '{nodes_file}': {str(e)}",
-                        "Hint: Ensure the path is correct and accessible from the MCP server",
-                    ],
-                }
-        elif isinstance(payload_nodes, str):
-            # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
-            candidate = payload_nodes.strip()
-            # §13 row 5: the candidate passes the ONE resolver FIRST — a
-            # ToolPathError means the string is NOT a path, so the fallback is
-            # skipped SILENTLY and the string proceeds to JSON parsing exactly as
-            # today. Only a SUCCESSFUL resolution may reach the existence probe
-            # and the .json check, and the open() is on the RESOLVED string.
-            try:
-                candidate_resolution = resolve_tool_path(
-                    candidate, param="nodes", context="node.etch", direction="read"
-                )
-            except ToolPathError:
-                candidate_resolution = None
-            if (
-                candidate_resolution is not None
-                and os.path.exists(candidate_resolution.resolved)
-                and candidate_resolution.resolved.lower().endswith(".json")
-            ):
-                try:
-                    with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
-                        payload_nodes = f.read()
-                    used_nodes_file = True
-                    nodes_file = candidate
-                    path_resolution = candidate_resolution
-                    log_event(
-                        f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}",
-                        "ETCH",
-                    )
-                except Exception as e:
-                    # Fall back to treating it as JSON; let the ETCH parser report a clear error
-                    log_event(
-                        f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}",
-                        "ETCH",
-                    )
-
-        if payload_nodes is None:
+    # Resolve/read the source ONCE before deriving literal cores. Keep the
+    # existing sync file/error rules and pass these same bytes to the client.
+    payload_nodes: list[dict] | str | None = nodes
+    used_nodes_file = False
+    path_resolution = None
+    if nodes_file:
+        try:
+            path_resolution, payload_nodes = read_tool_text_file(
+                nodes_file, param="nodes_file", context="node.etch"
+            )
+            used_nodes_file = True
+        except Exception as e:
             return {
-                "success": False,
-                "nodes_created": 0,
-                "root_node_ids": [],
-                "api_calls": 0,
-                "retries": 0,
-                "rate_limit_hits": 0,
+                "success": False, "nodes_created": 0, "root_node_ids": [],
+                "api_calls": 0, "retries": 0, "rate_limit_hits": 0,
                 "errors": [
-                    "Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)",
+                    f"Failed to read nodes_file '{nodes_file}': {str(e)}",
+                    "Hint: Ensure the path is correct and accessible from the MCP server",
                 ],
             }
-
-        # Rate limiter handled within workflowy_etch method due to recursive operations
-
+    elif isinstance(payload_nodes, str):
+        candidate = payload_nodes.strip()
         try:
-            result = await client.workflowy_etch(parent_id, payload_nodes)
+            candidate_resolution = resolve_tool_path(
+                candidate, param="nodes", context="node.etch", direction="read"
+            )
+        except ToolPathError:
+            candidate_resolution = None
+        if (
+            candidate_resolution is not None
+            and os.path.exists(candidate_resolution.resolved)
+            and candidate_resolution.resolved.lower().endswith(".json")
+        ):
+            try:
+                with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
+                    payload_nodes = f.read()
+                used_nodes_file = True
+                nodes_file = candidate
+                path_resolution = candidate_resolution
+                log_event(
+                    f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}", "ETCH",
+                )
+            except Exception as e:
+                log_event(f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}", "ETCH")
+    if payload_nodes is None:
+        return {
+            "success": False, "nodes_created": 0, "root_node_ids": [],
+            "api_calls": 0, "retries": 0, "rate_limit_hits": 0,
+            "errors": ["Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)"],
+        }
+
+    explicit_cores = (
+        _explicit_ap_cores_from_payload(payload_nodes)
+        if _explicit_ap_cores is None else _explicit_ap_cores
+    )
+    async with mutation_region_locks(
+        client=client, operation_label="node.etch",
+        region_factory=lambda snapshot: (
+            *_mutation_parent_regions(parent_id, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
+        try:
+            result = await client.workflowy_etch(
+                parent_id, payload_nodes,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="node.etch:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
+            )
             # Annotate result to show where nodes came from (helps debugging real-world agent usage)
             if used_nodes_file:
                 # P3 argument echo: _source.nodes_file carries the REQUESTED
@@ -29442,20 +30356,21 @@ async def _node_etch_sync_impl(
 #   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Submit without a hold and retain the resolved file in the job-input record; the isolated job reads and freezes it once at execution before child_set(parent) plus literal cores and fresh-root recursion holds, then forwards bytes rather than a second client file read.,
 # ]
 async def _node_etch_async_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
 ) -> dict:
-    """Start ETCH as a background job and return a job_id."""
+    """Start ETCH; the job freezes file bytes before regions and fresh recursion."""
     client = get_client()
 
     # Keep the async path on the same role-named parent-handle contract as the
     # synchronous ETCH path: UUID exact -> unique prefix -> [ap:CORE], with no
     # source-symbol fallback. Resolution happens before a job is created so an
     # invalid parent cannot enqueue doomed background work.
-    parent_id = await _resolve_generic_node_handle(
+    parent_id = await _resolve_mutation_region_handle(
         parent_id, label="workflowy_etch_async", role="parent"
     )
 
@@ -29475,12 +30390,11 @@ async def _node_etch_async_impl(
                 "success": False,
                 "error": f"Failed to read nodes_file '{nodes_file}': {str(e)}",
             }
-        # §13 row 4: forward the RESOLVED string to the client — whose own
-        # read_tool_text_file re-resolution is then the identity pass-through
-        # (translated: false) on every host — and record it in the job
-        # payload: the ONE named exception to the requested-echo rule (P3),
-        # because the payload's nodes_file is the job-INPUT record, the
-        # argument the client actually opens.
+        # §13 row 4: retain the RESOLVED string in the job-INPUT record, the
+        # named exception to the requested-echo rule (P3). The server's job
+        # execution reader re-resolves it as an identity pass-through and
+        # freezes those bytes before proving the explicit-core set. The
+        # client receives that payload, never a nodes_file to read again.
         nodes_file = path_resolution.resolved
     elif isinstance(payload_nodes, str):
         # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
@@ -29523,26 +30437,32 @@ async def _node_etch_async_impl(
         }
 
     async def run_etch(job_id: str) -> dict:  # job_id reserved for future logging
-        # U01 §6.3: the async etch acquires {parent} INSIDE the job body —
-        # never in the submitting call. The job is a NEW operation spawned
-        # through create_isolated_context_task, so it starts with an empty
-        # held set (§6.5) and takes its own key here.
-        async with mutation_node_locks(parent_id):
-            # Forward both the resolved payload_nodes and the optional nodes_file
-            # into the client. workflowy_etch itself knows how to handle:
-            #   - list[dict] (already-parsed nodes)
-            #   - stringified JSON
-            #   - nodes_file path (object-with-nodes or raw string)
+        # The job has its own existing boundary. File bytes are selected once
+        # here, not re-read by the client after the core set has been proved.
+        execution_nodes, read_error = _read_etch_job_payload(payload_nodes, nodes_file)
+        if read_error is not None:
+            return read_error
+        explicit_cores = _explicit_ap_cores_from_payload(execution_nodes)
+        async with mutation_region_locks(
+            client=client, operation_label="node.etch:async",
+            region_factory=lambda snapshot: (
+                *_mutation_parent_regions(parent_id, snapshot=snapshot),
+                *(build_region_ap_core(core) for core in explicit_cores),
+            ),
+        ):
             return await client.workflowy_etch(
                 parent_id=parent_id,
-                nodes=payload_nodes,
-                nodes_file=nodes_file,
+                nodes=execution_nodes,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="node.etch:async:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
             )
 
     payload = {
         "parent_id": parent_id,
         # The RESOLVED string when a nodes_file was consumed (the argument
-        # the client actually opens — §13 row 4); None otherwise.
+        # the job's execution reader opens — §13 row 4); None otherwise.
         "nodes_file": nodes_file,
     }
 
@@ -30225,10 +31145,10 @@ async def _node_search_impl(
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family. Thin handlers re-front lifecycle primitives, node-as-a-file read/search, and AP-aware leading-emoji mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.,
+#   comment=Assembly point for the consolidated public Node family and its schemas/descriptions. Thin handlers re-front lifecycle read/search and AP-aware emoji primitives; every note edit exposes seams/seams_full/full/none with the Boolean return_diff alias, and append/prepend resolve inline text or one host-aware text_file before the unchanged concat core. File provenance stays in the acknowledgement or raw report header; effects/admission and mutation rails are unchanged.,
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build the public ``node`` family registry."""
+    """Build the public node registry, including uniform note modes and file sources."""
 
     registry = OperationRegistry(
         "node",
@@ -30249,7 +31169,8 @@ def build_node_registry() -> OperationRegistry:
             "leading emoji run and the trailing tags automatically — you need not "
             "pass an emoji; replace_emoji=true hands the emoji run to the supplied "
             "text. A note too big for one call is written in parts: capture, then "
-            "node.append_note, one part per call (node.prepend_note adds before "
+            "node.append_note, one part per call, inline or via text_file "
+            "(node.prepend_note adds before "
             "the existing note)."
             + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
@@ -30362,6 +31283,7 @@ def build_node_registry() -> OperationRegistry:
         # new writer, identity resolver, cache publication or capture path.
         note = params.get("note")
         note_file = params.get("note_file")
+        _resolve_note_diff_mode(params.get("diff"), params.get("return_diff"))
         _note_file_path_record = None
         if note_file is not None:
             conflicts = [
@@ -30399,14 +31321,21 @@ def build_node_registry() -> OperationRegistry:
                 note_edits=params.get("note_edits"),
                 layout_mode=params.get("layout_mode"),
                 replace_all=params.get("replace_all", False),
-                # [4JSBO5]: the tri-state passes through; the impl resolves
-                # the public whole-note default (omitted + note -> true).
+                # Public mode/alias resolution stays in the impl, not the
+                # internal core used by capture/extract/touch writers.
+                diff=params.get("diff"),
                 return_diff=params.get("return_diff"),
                 replace_emoji=params.get("replace_emoji", False),
             )
         except ProtectedNameViolation as exc:
             return _error("edit", exc)
         if isinstance(result, str):
+            if _note_file_path_record is not None:
+                # Raw reports keep path provenance in their JSON header too;
+                # the diff suffix is retained byte-for-byte, never reparsed.
+                metadata, end = json.JSONDecoder().raw_decode(result)
+                metadata["path_record"] = _note_file_path_record
+                return json.dumps(metadata, ensure_ascii=False, indent=2) + result[end:]
             return result
         _edit_ack = make_mutation_ack(
             operation="node.edit",
@@ -30462,31 +31391,106 @@ def build_node_registry() -> OperationRegistry:
             warnings=_result_warnings(result),
         )
 
+    def _note_text_source(
+        params: dict[str, Any], *, verb: str
+    ) -> "tuple[str | None, dict | None, dict | None]":
+        """Resolve the ONE text source of node.append_note / node.prepend_note.
+
+        Exactly one of inline ``text`` / non-null ``text_file``. A file source
+        is read through the ONE host-aware strict-UTF-8 / universal-newline
+        reader (the same reader node.edit's ``note_file`` uses) AFTER dispatch
+        admission and BEFORE any client I/O; a both/neither combination
+        refuses with zero file or live I/O. Returns ``(text, path_record,
+        refusal)``: ``text`` is None only when ``refusal`` is set, and at most
+        one of ``path_record`` / ``refusal`` is ever set.
+        """
+
+        def _refuse(message: str) -> dict:
+            return make_error(
+                family="node",
+                operation=f"node.{verb}",
+                code="invalid_parameter_combination",
+                message=message,
+                operation_spec=registry.resolve(verb),
+            )
+
+        text = params.get("text")
+        text_file = params.get("text_file")
+        if text_file is None:
+            if text is None:
+                return None, None, _refuse(
+                    f"node.{verb} needs the part to add: pass exactly one of "
+                    "text (inline) or text_file (an absolute path on the MCP "
+                    "server host)."
+                )
+            return text, None, None
+        if text is not None:
+            return None, None, _refuse(
+                "text_file supplies the part to add and cannot be combined "
+                "with non-null text. Pass exactly one of text / text_file."
+            )
+        try:
+            _resolution, file_text = read_tool_text_file(
+                text_file, param="text_file", context=f"node.{verb}"
+            )
+        except ToolPathError as e:
+            # §6.7: the same surface class as node.edit's note_file reader.
+            raise NetworkError(str(e)) from e
+        except UnicodeDecodeError as e:
+            raise NetworkError(
+                f"node.{verb} text_file {text_file!r} is not valid UTF-8 text "
+                f"({e}). Convert the file to UTF-8 and retry -- the note is "
+                "ingested verbatim, so a binary / replacement-char fallback "
+                "is never silently substituted."
+            ) from e
+        except OSError as e:
+            raise NetworkError(
+                f"node.{verb} text_file {text_file!r} could not be read: {e}"
+            ) from e
+        return file_text, _resolution.as_dict(), None
+
     async def _append_note(params: dict[str, Any]) -> dict:
+        text, _text_file_path_record, _refusal = _note_text_source(
+            params, verb="append_note"
+        )
+        if _refusal is not None:
+            return _refusal
         result = await _node_append_note_impl(
             params["node_handle"],
-            params["text"],
+            text,
             separator=params.get("separator", "\n"),
         )
-        return make_mutation_ack(
+        ack = make_mutation_ack(
             operation="node.append_note",
             result=result,
             changed=True,
             warnings=_result_warnings(result),
         )
+        if _text_file_path_record is not None:
+            # §6.6: the ONE path_record key (uniform top-level).
+            ack["path_record"] = _text_file_path_record
+        return ack
 
     async def _prepend_note(params: dict[str, Any]) -> dict:
+        text, _text_file_path_record, _refusal = _note_text_source(
+            params, verb="prepend_note"
+        )
+        if _refusal is not None:
+            return _refusal
         result = await _node_prepend_note_impl(
             params["node_handle"],
-            params["text"],
+            text,
             separator=params.get("separator", "\n"),
         )
-        return make_mutation_ack(
+        ack = make_mutation_ack(
             operation="node.prepend_note",
             result=result,
             changed=True,
             warnings=_result_warnings(result),
         )
+        if _text_file_path_record is not None:
+            ack["path_record"] = _text_file_path_record
+        return ack
 
     async def _etch(params: dict[str, Any]) -> dict:
         return await _node_etch_impl(
@@ -30756,7 +31760,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file. A whole-note replacement (note/note_file) returns its size-guarded unified diff BY DEFAULT (return_diff=false opts out; past 400 diff lines: head+tail with one elision row naming the omitted hunks and the +/- totals). Name updates preserve the AP-ID, the leading emoji run and trailing tags automatically (you need not pass an emoji; replace_emoji=true opts out of the emoji preservation); supplied tags or a new/changed AP-ID error loudly.",
+            summary="Edit one Workflowy node or Anchor Point note. Every note write (search/replace, note_edits, note, note_file) uses diff: 'seams' (default: block edges, counted middle elisions, ~128-character change windows), 'seams_full' (whole seam lines), 'full' (unified diff), or 'none' (header only, including match ledger and note_chars). return_diff=true/false aliases full/none. Long diffs retain the 400-line head/tail size guard. Search/replace supports replace_all globally or per entry (default false); note_file replaces the whole note from an absolute UTF-8 file. Name updates preserve AP-ID, leading emoji and trailing tags automatically; supplied tags or a new/changed AP-ID error loudly; replace_emoji=true replaces or clears the leading emoji run.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -30802,22 +31806,33 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                     "note": string_or_null,
+                    "diff": {
+                        "type": "string", "enum": list(_NOTE_DIFF_MODES), "default": "seams",
+                        "description": (
+                            "Report mode for EVERY note write: note_search/note_replace, note_edits, "
+                            "note and note_file. seams (default) shows one context line before/after "
+                            "each changed old/new block, its first two and last two lines, and a "
+                            "counted elision of the middle; long seam lines collapse to ~128 characters "
+                            "around each change with smart ellipses (multiple changes keep multiple "
+                            "windows). seams_full keeps those seams with whole lines. full keeps the "
+                            "historical unified diff; an empty old note reports 'note was empty; N lines "
+                            "written'. none returns only the JSON metadata header, including note_chars "
+                            "and edit_results matched/index when using search/replace. All nonempty "
+                            "modes remain size-guarded past 400 lines: head + tail, one omitted-region "
+                            "row, hidden hunk count and true +/- totals. This applies the update, not a "
+                            "dry run; before is the one memoized live snapshot, after is submitted text, "
+                            "not an extra readback. Identical replacements still invoke update, "
+                            "no_op=false/note_changed=false. Inline newlines are not normalized; "
+                            "note_file retains strict UTF-8/LF reading."
+                        ),
+                    },
                     "return_diff": {
                         "type": "boolean",
                         "description": (
-                            "Whole-note replacements (note/note_file) return their size-guarded raw "
-                            "JSON-metadata-plus-unified-diff report BY DEFAULT, after applying the "
-                            "update (not a dry run); explicit false opts back out to the metadata-only "
-                            "acknowledgement, and explicit true on a name/layout-only request is "
-                            "rejected. Search/replace always returns its existing report regardless of "
-                            "this flag. The report's diff is size-guarded: past 400 diff lines it shows "
-                            "head + tail with ONE elision row naming the omitted diff-line region, the "
-                            "hidden @@ hunks and the totals (+added / -removed); an empty old note "
-                            "renders 'note was empty; N lines written' instead of a full-additions "
-                            "diff. Empty note/file clears the note. One memoized live snapshot shared "
-                            "with name composition; no extra verification read. Identical replacements "
-                            "still invoke update: no_op=false, note_changed=false, empty diff. Inline "
-                            "text is not normalized; note_file retains its existing UTF-8/LF reader."
+                            "Boolean alias for diff on EVERY note write, including search/replace: "
+                            "true = full, false = none (header only, keeping match results and note_chars). "
+                            "Omit both parameters for seams. A matching enum/alias pair is accepted; "
+                            "conflicting values are rejected. True requires a note operation."
                         ),
                     },
                     "note_file": {
@@ -30883,13 +31898,15 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw diff report for search/replace; replace-all entries add replace_all=true and replacement_count (zero on miss); index remains the first match's pre-entry index. edits_applied/edits_noop count entries, not occurrences. Default first-match report unchanged. A whole-note note/note_file replacement uses the same raw report BY DEFAULT: JSON metadata (success, no_op, note_changed, node_id) followed by a blank line and the unified diff, not a JSON diff field; no search ledger. Diff compares the live canonically decoded old note to the submitted semantic replacement, not a new readback. The diff is size-guarded past 400 lines: head + tail with ONE elision row naming the omitted diff-line region, the hidden @@ hunks and the totals (+added / -removed); an empty old note renders 'note was empty; N lines written'. return_diff=false opts out. no_op=false even for identical replacements (update still invoked). Otherwise a standardized mutation acknowledgement whose detail is a small dict: the node's metadata minus the note body and children, plus note_written/note_chars/note_lines when a note was written; no file-content echo or subtree replacement."},
+            returns={"description": "All note writes return ONE raw text report: JSON metadata (success, no_op, note_changed, node_id, note_chars), then a blank line and the selected diff, never a JSON diff field. diff=none / return_diff=false returns only that header for every write kind. Search/replace keeps edits_requested/edits_applied/edits_noop and compact edit_results (ordinal, matched, index; replace-all adds replacement_count; Unicode-space matches add tier; misses may add near_miss). Whole-note writes have no fabricated search ledger. note_file also includes path_record in the header. seams (default) shows one context line plus first/last two lines per changed old/new block, counted middle elisions and ~128-character change windows; seams_full shows the same seam lines whole; full is the historical unified diff, including 'note was empty; N lines written' for an empty before note. Every nonempty mode is size-guarded past 400 lines: head + tail, omitted region, hidden hunks and true +/- totals. Identical replacements still invoke update (no_op=false, note_changed=false); a search miss alone does not write. Before comes from one decoded live snapshot, after is submitted text, not a readback. Name/layout-only writes retain their small standard mutation acknowledgement without note/children bodies."},
             examples=(
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body."}}},
-                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body.", "return_diff": False}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body.", "diff": "none"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md"}}},
-                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md", "return_diff": False}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md", "diff": "none"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "diff": "seams_full"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "diff": "full"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "replace_all": True}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "replace_all": True, "note_edits": [{"search": "old", "replace": "new"}, {"search": "first", "replace": "one", "replace_all": False}]}}},
             ),
@@ -30897,7 +31914,7 @@ def build_node_registry() -> OperationRegistry:
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
-            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout"),
+            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -30934,7 +31951,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.edit", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_update_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -30973,7 +31990,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.append_emoji", "node.edit"),
             handler=_prepend_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31012,7 +32029,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.prepend_emoji", "node.edit"),
             handler=_append_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31025,7 +32042,8 @@ def build_node_registry() -> OperationRegistry:
                 "concatenation with the explicit separator (default newline), no "
                 "search and no sentinel: a note too big for one call is written in "
                 "parts (point.capture the first part, then append_note one part per "
-                "call). Empty text is a loud error; the AP-ID, title and trailing "
+                "call), inline or from an absolute UTF-8 file (text_file=...). "
+                "Empty text/file is a loud error; the AP-ID, title and trailing "
                 "tags are untouched; the new size is returned so growth is visible "
                 "without a re-read."
             ),
@@ -31036,11 +32054,25 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle_property,
                     "text": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "The part to add. Must be non-empty -- an empty "
                             "append would silently do nothing. Written verbatim "
-                            "(byte-exact on the semantic note)."
+                            "(byte-exact on the semantic note). Pass exactly one "
+                            "of text / text_file."
+                        ),
+                    },
+                    "text_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Read the part to add from this file instead of "
+                            "inline text (pass exactly one of text / "
+                            "text_file). " + _TOOL_PATH_HOST_RULE + " The same "
+                            "strict UTF-8 and CRLF/CR-to-LF reader as "
+                            "edit(note_file=...): the file's content is appended "
+                            "verbatim, and an empty file is the same loud "
+                            "non-empty error as empty inline text. Any file "
+                            "error fails before the note is read or written."
                         ),
                     },
                     "separator": {
@@ -31055,24 +32087,27 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                 },
-                "required": ["node_handle", "text"],
+                "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
                     "Mutation acknowledgement whose detail carries node_id, "
                     "position, note_chars, note_lines and added_chars (the "
-                    "growth, separator included) -- no diff, no note body."
+                    "growth, separator included) -- no diff, no note body. A "
+                    "text_file source adds the top-level path_record echo "
+                    "(requested/resolved/translated/host)."
                 )
             },
             examples=(
                 {"call": {"verb": "append_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Second part of the document."}}},
                 {"call": {"verb": "append_note", "params": {"node_handle": "UUID", "text": "Part 3", "separator": "\n\n"}}},
+                {"call": {"verb": "append_note", "params": {"node_handle": "UUID", "text_file": "C:/notes/part4.md"}}},
             ),
             related=("node.prepend_note", "node.edit", "anchor.point.capture"),
             handler=_append_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31083,7 +32118,8 @@ def build_node_registry() -> OperationRegistry:
             summary=(
                 "Prepend text BEFORE the node's existing note -- exact byte-level "
                 "concatenation with the explicit separator (default newline), no "
-                "search and no sentinel. Empty text is a loud error; the AP-ID, "
+                "search and no sentinel, inline or from an absolute UTF-8 file "
+                "(text_file=...). Empty text/file is a loud error; the AP-ID, "
                 "title and trailing tags are untouched; the new size is returned "
                 "so growth is visible without a re-read."
             ),
@@ -31094,11 +32130,25 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle_property,
                     "text": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "The part to add. Must be non-empty -- an empty "
                             "prepend would silently do nothing. Written verbatim "
-                            "(byte-exact on the semantic note)."
+                            "(byte-exact on the semantic note). Pass exactly one "
+                            "of text / text_file."
+                        ),
+                    },
+                    "text_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Read the part to add from this file instead of "
+                            "inline text (pass exactly one of text / "
+                            "text_file). " + _TOOL_PATH_HOST_RULE + " The same "
+                            "strict UTF-8 and CRLF/CR-to-LF reader as "
+                            "edit(note_file=...): the file's content is "
+                            "prepended verbatim, and an empty file is the same "
+                            "loud non-empty error as empty inline text. Any file "
+                            "error fails before the note is read or written."
                         ),
                     },
                     "separator": {
@@ -31113,24 +32163,27 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                 },
-                "required": ["node_handle", "text"],
+                "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
                     "Mutation acknowledgement whose detail carries node_id, "
                     "position, note_chars, note_lines and added_chars (the "
-                    "growth, separator included) -- no diff, no note body."
+                    "growth, separator included) -- no diff, no note body. A "
+                    "text_file source adds the top-level path_record echo "
+                    "(requested/resolved/translated/host)."
                 )
             },
             examples=(
                 {"call": {"verb": "prepend_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Header line."}}},
                 {"call": {"verb": "prepend_note", "params": {"node_handle": "UUID", "text": "Preamble", "separator": "\n\n"}}},
+                {"call": {"verb": "prepend_note", "params": {"node_handle": "UUID", "text_file": "C:/notes/preamble.md"}}},
             ),
             related=("node.append_note", "node.edit", "anchor.point.capture"),
             handler=_prepend_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31182,7 +32235,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31212,7 +32265,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     for verb, summary, handler in (
@@ -31246,7 +32299,7 @@ def build_node_registry() -> OperationRegistry:
                 related=("node.read",),
                 handler=handler,
                 param_aliases={"node_id": "node_handle"},
-                domain_error_codes=("mutation_serialization_timeout",),
+                domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
             )
         )
     registry.register(
@@ -32544,7 +33597,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.remove", "tag.batch"),
             handler=_add,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -32569,7 +33622,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.batch"),
             handler=_remove,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -32595,7 +33648,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.remove"),
             handler=_rename,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -32622,7 +33675,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
             related=("tag.add", "tag.remove", "tag.rename"),
             handler=_batch,
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     purge_codes = (
@@ -32657,7 +33710,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"family":"topic-a","root_handle":"UUID","fingerprint":"sha256"}}},),
             related=("tag.purge.preview",), handler=_purge_apply,
             param_aliases={"root_uuid":"root_handle"},
-            domain_error_codes=purge_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=purge_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     return registry
@@ -33400,7 +34453,7 @@ async def _anchor_dock_list_impl(
 #   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-create front: description is OPTIONAL (VBIKIZ) and defaults to empty -- the registry (not this impl) owns the name=topic / note=description aliases via param_aliases. Creates via client.create_note_session, so no tag-write path exists.,
+#   comment=Resolve explicit or configured parent and hold its child list plus any authored leading AP core through client.create_note_session; description stays optional and the existing single-create tag/config authority is unchanged.,
 # ]
 async def _anchor_dock_create_impl(
     topic: str,
@@ -33412,7 +34465,7 @@ async def _anchor_dock_create_impl(
     *,
     favorite: bool = False,
 ) -> dict:
-    """Create one node and promote it immediately into an Anchor Dock."""
+    """Create a Dock under parent-child-list plus authored-core ownership."""
 
     client = get_client()
     cfg_tags, _global_tags, default_parent, reply = (
@@ -33420,23 +34473,21 @@ async def _anchor_dock_create_impl(
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
     resolved_parent = str(parent_handle or "").strip() or str(default_parent or "").strip()
-    if parent_handle is not None and str(parent_handle).strip():
-        resolved_parent = await _resolve_generic_node_handle(
-            str(parent_handle),
-            label="anchor.dock.create (parent_handle)",
-            role="parent",
-        )
     if not resolved_parent:
         raise RuntimeError(
             "No parent_handle was supplied and no default Anchor Dock parent is configured."
         )
-    # U01 §6.3/A5 seam: dock.create's own {parent} key — the client-layer
-    # create_note_session path does NOT flow through _node_etch_sync_impl and
-    # has no separate tag write (the Dock tags are composed into the NAME).
-    # The new node's UUID is fresh and needs no key. Key = the resolved
-    # parent on the explicit-handle path; the configured default parent on
-    # the default path (an exact Dock UUID in practice).
-    async with mutation_node_locks(resolved_parent):
+    resolved_parent = await _resolve_mutation_region_handle(
+        resolved_parent, label="anchor.dock.create (parent_handle)", role="parent",
+    )
+    explicit_cores = _explicit_ap_cores_from_payload([{"name": topic}])
+    async with mutation_region_locks(
+        client=client, operation_label="anchor.dock.create",
+        region_factory=lambda snapshot: (
+            *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
         session_tags = list(cfg_tags[:1])
         if not session_tags:
             raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
@@ -33468,7 +34519,7 @@ async def _anchor_dock_create_impl(
 #   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab, favorite, families),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected) and preserves the Dock's existing leading emoji run (Z8Q0PF+LITF2F: the caller need not pass an emoji; a supplied topic run wins explicitly; replace_emoji=True hands the run to the supplied topic wholesale -- its run replaces the existing one, its absence clears it; the SAME composed name is computed for the no-op/name_changed verdict and the write, so the two composer calls can never disagree); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.,
+#   comment=Exact-node ownership precedes the one live Dock GET through a covered inner edit; the protected-name composer preserves AP tags and emoji, local/favorite transforms change only the selected family's attributes, ambiguity refuses before writes and the same snapshot determines both verdict and write.,
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -33481,7 +34532,7 @@ async def _anchor_dock_update_impl(
     families: str | list[str] | None = None,
     replace_emoji: bool = False,
 ) -> dict:
-    """Update a Dock, setting/unsetting ONE attribute per family in one write.
+    """Update a Dock under exact ownership before its one live snapshot.
 
     ``local`` / ``favorite`` set (True) or unset (False) exactly ONE attribute
     each; every other attribute, every other family's tags, every
@@ -33544,12 +34595,13 @@ async def _anchor_dock_update_impl(
         await _resolve_note_session_config(target_tab)
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         dock_handle, label="anchor.dock.update (dock_handle)"
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live GET below; _node_edit_core's acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.dock.update",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         nodes_by_id = _anchor_cache_by_id()
         node = nodes_by_id.get(resolved)
         if not node:
@@ -34531,7 +35583,7 @@ async def _anchor_dock_render_impl(
 #   role=⚡ _anchor_point_capture_impl(parent_handle, nodes, tags, target_tab, note_file, content, name, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Canonical Anchor Point capture front. Preserves all guarded add_to_anchor payload/tag behavior and optionally reserves plus injects a collision-checked AP-ID before the one ETCH, preventing post-create partial state.,
+#   comment=Freeze the selected payload and derive literal cores before auto injection; hold child_set(resolved parent) plus explicit cores through guarded capture and tags, with same-plane subtree(new root) recursion holds and exact-node fresh-root tagging; existing AP reserve/finish order is unchanged.,
 # ]
 async def _anchor_point_capture_impl(
     parent_handle: str,
@@ -34543,13 +35595,9 @@ async def _anchor_point_capture_impl(
     name: str | None = None,
     ap_id: str | None = None,
 ) -> dict:
-    """Capture under any safe parent, optionally injecting an AP-ID pre-ETCH."""
+    """Capture under C(parent)+explicit cores, with fresh recursion/tag windows."""
 
     from .client.api_client_etch import parse_etch_nodes_payload
-    from .client.api_client_nexus import (
-        _node_payload_from_content,
-        _node_payload_from_note_file,
-    )
 
     supplied = sum(value is not None for value in (nodes, note_file, content))
     if supplied != 1:
@@ -34568,23 +35616,12 @@ async def _anchor_point_capture_impl(
             "content requires name.",
         )
 
-    note_meta: dict[str, Any] | None = None
-    content_meta: dict[str, Any] | None = None
-    note_path_record: dict[str, Any] | None = None
-    payload: list[dict] | str
-    if note_file is not None:
-        payload, note_meta = _node_payload_from_note_file(
-            note_file, name_override=name
-        )
-        # §6.6/§13 row 3: the path_record rides meta out of the reader and
-        # surfaces as the ack's ONE top-level key; `_source.note_file` keeps
-        # exactly its established provenance fields (P3: its `path` echoes the
-        # REQUESTED string byte-identically).
-        note_path_record = note_meta.pop("path_record", None)
-    elif content is not None:
-        payload, content_meta = _node_payload_from_content(name, content)
-    else:
-        payload = nodes  # type: ignore[assignment]
+    payload, note_meta, content_meta, note_path_record = _prepare_anchor_capture_payload(
+        nodes, note_file, content, name,
+    )
+    explicit_cores = _explicit_ap_cores_from_payload(payload)
+    if ap_id is not None and str(ap_id).strip().lower() != "auto":
+        explicit_cores = tuple(sorted({*explicit_cores, normalize_ap_core(ap_id)}))
 
     reserved_core: str | None = None
     if ap_id is not None:
@@ -34649,28 +35686,27 @@ async def _anchor_point_capture_impl(
 
     committed = False
     try:
-        # U01 §6.3 seam: capture's own {parent} key. The impl resolves the
-        # parent FIRST to learn the exact UUID (add_to_anchor re-resolves
-        # internally — an identity pin read — and still owns every refusal
-        # surface: a resolution failure here falls back to the raw handle as
-        # the key, so the client's established guard produces the identical
-        # error with zero writes either way). The AP-ID reservation ledger
-        # above is unchanged and outside this lock's scope (§6.3).
-        try:
-            _capture_parent_key = await _resolve_generic_node_handle(
-                parent_handle,
-                label="anchor.point.capture (parent_handle)",
-                role="parent",
-            )
-        except Exception:  # noqa: BLE001 — best-effort key discovery
-            _capture_parent_key = str(parent_handle or "")
-        async with mutation_node_locks(_capture_parent_key):
-            result = await get_client().add_to_anchor(
-                parent_uuid=parent_handle,
+        client = get_client()
+        resolved_parent = await _resolve_mutation_region_handle(
+            parent_handle, label="anchor.point.capture (parent_handle)", role="parent",
+        )
+        async with mutation_region_locks(
+            client=client, operation_label="anchor.point.capture",
+            region_factory=lambda snapshot: (
+                *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                *(build_region_ap_core(core) for core in explicit_cores),
+            ),
+        ):
+            result = await client.add_to_anchor(
+                parent_uuid=resolved_parent,
                 nodes=payload,
                 tags=want_tags,
                 auto_expand_postfix=auto_expand_postfix,
                 postfix_words=postfix_words,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="anchor.point.capture:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
             )
             if isinstance(result, dict) and note_meta is not None:
                 result.setdefault("_source", {})["note_file"] = note_meta
@@ -34695,7 +35731,7 @@ async def _anchor_point_capture_impl(
 #   id=mcp-api@anchor-point-extract,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=MOVE-only single/batch note-range extraction. ONE live source snapshot and the shared note_lines planner; captures run in document order through _anchor_point_capture_impl, EVERY success/root-id acknowledgement is checked before ONE whole-note _node_edit_core call with the original snapshot injected. No direct cache edits or parallel mutation transport. Failure ledger distinguishes source-not-written from an uncertain update outcome and preserves typed coherence refusals.,
+#   comment=Resolve both handles with no fallback and hold exact(source) plus destination child_set and every explicit range core before the ONE live note read; covered captures precede the ONE injected-snapshot source edit and existing partial/uncertain ledgers are retained.,
 # ]
 async def _anchor_point_extract_impl(
     node_handle: str, parent_handle: str, *,
@@ -34704,7 +35740,7 @@ async def _anchor_point_extract_impl(
     ap_id: str | None = "auto", tags: list[str] | str | None = None,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Compose existing capture/edit authorities, never a new write channel.
+    """Hold source exact, destination child list and explicit range cores.
 
     Range identities are 1-based inclusive against ONE fresh source note.
     Capture verification is the capture authority's explicit success flag plus
@@ -34717,28 +35753,28 @@ async def _anchor_point_extract_impl(
     batch, normalized = normalize_extract_ranges(
         start_line=start_line, end_line=end_line, name=name, ranges=ranges, ap_id=ap_id,
     )
-    # U01 §6.3 seam: {source, destination parent} sorted (the helper sorts
-    # and dedupes), acquired BEFORE the ONE live source snapshot below.
-    # Resolution here is best-effort KEY DISCOVERY: _node_read_impl (source)
-    # and the captures' client guard (parent) still own their established
-    # refusal surfaces — a resolution failure falls back to the raw handle
-    # as the key, with zero writes either way. Inner captures ({parent}) and
-    # the final _node_edit_core ({source}) are no-op grants (§6.5).
-    try:
-        _extract_source_key = await _resolve_generic_node_handle(
-            node_handle, label="anchor.point.extract (node_handle)"
-        )
-    except Exception:  # noqa: BLE001 — best-effort; the read owns refusal
-        _extract_source_key = str(node_handle or "")
-    try:
-        _extract_parent_key = await _resolve_generic_node_handle(
-            parent_handle, label="anchor.point.extract (parent_handle)"
-        )
-    except Exception:  # noqa: BLE001 — best-effort; the capture owns refusal
-        _extract_parent_key = str(parent_handle or "")
-    async with mutation_node_locks(_extract_source_key, _extract_parent_key):
+    resolved_source = await _resolve_mutation_region_handle(
+        node_handle, label="anchor.point.extract (node_handle)",
+    )
+    resolved_parent = await _resolve_mutation_region_handle(
+        parent_handle, label="anchor.point.extract (parent_handle)", role="parent",
+    )
+    explicit_cores = set(_explicit_ap_cores_from_payload([{"name": item["name"]} for item in normalized]))
+    explicit_cores.update(
+        normalize_ap_core(item["ap_id"]) for item in normalized
+        if item["ap_id"] is not None and str(item["ap_id"]).strip().lower() != "auto"
+    )
+    explicit_cores = tuple(sorted(explicit_cores))
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.extract",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(resolved_source, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
         # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
-        current = await _node_read_impl(node_handle, as_raw_node=False)
+        current = await _node_read_impl(resolved_source, as_raw_node=False)
         source_id = str(current.id)
         planned, replacement, counts = plan_note_extraction(
             _note_wire_to_semantic(current.note or ""), normalized,
@@ -34799,7 +35835,7 @@ async def _anchor_point_extract_impl(
         for item, row in zip(planned, rows):
             try:
                 result = await _anchor_point_capture_impl(
-                    parent_handle, content=item["content"], name=item["name"],
+                    resolved_parent, content=item["content"], name=item["name"],
                     ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
                 )
             except Exception as exc:
@@ -34856,23 +35892,25 @@ async def _anchor_point_extract_impl(
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Assign a collision-checked AP-ID to an existing point via the narrow _assign_ap_core channel of _node_edit_core -- the composer's assign leg preserves the existing title and trailing tags automatically (no more raw prefix-string splice). Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.,
+#   comment=Hold exact(target) and an explicitly requested AP core before live read; auto allocation adds no core region and existing reserve/finish order stays inside the hold; the covered edit preserves title and tags through the narrow assignment channel.,
 # ]
 async def _anchor_point_assign_id_impl(
     node_handle: str,
     ap_id: str = "auto",
 ) -> dict:
-    """Assign one collision-checked AP-ID with a single atomic name update."""
+    """Assign under E(target)+explicit A(core), leaving auto reservation unchanged."""
 
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.assign_id (node_handle)"
     )
-    # U01 §6.3/A1 seam: {node} — immediately after resolution and BEFORE the
-    # live _node_read_impl snapshot below. The reservation (under its own
-    # _ANCHOR_AP_ID_ALLOCATION_LOCK) and the final
-    # _node_edit_core(_current_node=node) run inside the hold; the core's
-    # acquisition no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    explicit_core = normalize_ap_core(ap_id) if str(ap_id).strip().lower() != "auto" else None
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.assign_id",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),
+            *((build_region_ap_core(explicit_core),) if explicit_core is not None else ()),
+        ),
+    ):
         node = await _node_read_impl(resolved, as_raw_node=False)
         current_name = str(getattr(node, "name", "") or "")
         existing = _anchor_leading_ap_core(current_name)
@@ -34915,21 +35953,22 @@ async def _anchor_point_assign_id_impl(
 #   role=⚡ _anchor_point_remove_id_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dedicated idempotent AP-ID removal path. Resolves the node handle before mutation (so the AP-ID itself may be used to target the node), performs one live structured read, then delegates through _node_edit_core's narrow _remove_ap_id channel using that SAME snapshot. The pure composer removes only the leading AP token while preserving leading decoration, ordinary title, trailing tags, and one-layer entity semantics. Returns the removed handle + a loud citation-invalidation warning; an AP-less node is a true no-op with zero write. The removed core is deliberately NOT released from the process-local allocation ledger -- immediate same-process reuse would make old citations resolve to the wrong node.,
+#   comment=Exact-node ownership spans AP-handle resolution's subsequent one live read and covered _remove_ap_id edit; preserve title decoration tags and entity semantics, keep AP-less no-op and citation warning, and never release the removed core for immediate reuse.,
 # ]
 async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
-    """Remove one leading AP-ID while preserving every other NAME region.
+    """Remove one leading AP-ID under exact-node ownership before live read.
 
     Removal invalidates existing citations to the AP-ID. The operation is
     idempotent: an AP-less node returns ``no_op=True`` without an API write.
     """
 
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.remove_id (node_handle)"
     )
-    # U01 §6.3 seam: {node} — after resolution, before the live structured
-    # read below; the core's acquisition no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.remove_id",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         # A live structured read is authoritative and also allows the caller to
         # target the node BY the AP-ID being removed: resolution completes first,
         # then this exact node snapshot is injected into the shared edit core.
@@ -35181,7 +36220,7 @@ def _touch_order_ok(
 #   role=⚡ _anchor_point_touch_impl(handles, allow_docks, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.touch: ordered batch, content-preserving modifiedAt advance so a chosen working set surfaces FIRST in dock.peek recent_by='modified'. handles[0] = highest priority = newest afterwards, achieved by touching in REVERSE input order, one governed write per item (~1 s each) through _node_edit_core's narrow _touch channel (layoutMode echo, name-identity fallback; never composes text). Preflight: duplicate handles (literal or same resolved UUID) = batch REFUSE, zero writes; unresolvable / not-in-cache / mapped (non-'unmapped' _classify_node_map_state -- disk is truth) / Anchor Dock (unless allow_docks) = per-item SKIP, batch continues. Execution: live GET before, write, verify content fingerprint unchanged and modifiedAt strictly increasing (one re-touch after a short sleep on a tie); an unknown write outcome, a content change or a non-advancing timestamp STOPS the batch (remaining rows not_run, never re-sent). Complete ledger in INPUT order + summary with order_established; success only when every row touched; partial_success on mixed outcomes.,
+#   comment=Reverse-order content-preserving touches acquire exact_node per item before GET through verified covered edits; no batch union or execution repin, all three pre-send plane refusals continue on their item with retry metadata, and uncertain writes/content or timestamp failures retain the existing stop rules.,
 # ]
 async def _anchor_point_touch_impl(
     handles: list[str],
@@ -35189,7 +36228,7 @@ async def _anchor_point_touch_impl(
     allow_docks: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Touch an ordered working set so it leads a newest-modified peek.
+    """Touch per-item exact-node regions before live reads, in reverse order.
 
     Returns the complete ledger (one row per input handle, input order) or,
     for a mid-batch typed coherence refusal, the universal error envelope
@@ -35405,7 +36444,10 @@ async def _anchor_point_touch_impl(
         # acquisition no-ops (§6.5). §6.7: this item's waits ride its row.
         wait_mark = _mutation_wait_mark()
         try:
-            async with mutation_node_locks(row["uuid"]):
+            async with mutation_region_locks(
+                client=get_client(), operation_label="anchor.point.touch:item",
+                region_factory=lambda snapshot: (build_region_exact_node(row["uuid"], cache_by_id=snapshot.nodes_by_id),),
+            ):
                 # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
                 # the preservation fingerprint). Injected into the write so the touch
                 # costs ONE governed POST (+ update_node's own post-write GET).
@@ -35431,6 +36473,8 @@ async def _anchor_point_touch_impl(
                     spec = ANCHOR_REGISTRY.resolve("point.touch")
                     mapped_refusal = _mcp_exception_mapper(spec, exc)
                     break
+                except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                    raise  # This nested admission made no write; the item catch continues.
                 except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                     row["status"] = "failed"
                     row["reason"] = "write_outcome_unknown"
@@ -35459,6 +36503,8 @@ async def _anchor_point_touch_impl(
                         spec = ANCHOR_REGISTRY.resolve("point.touch")
                         mapped_refusal = _mcp_exception_mapper(spec, exc)
                         break
+                    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         row["status"] = "failed"
                         row["reason"] = "write_outcome_unknown"
@@ -35512,12 +36558,15 @@ async def _anchor_point_touch_impl(
                 row["order_verified"] = False
                 row["reason"] = "tie_unresolved"
                 last_after = after_ts
-        except MutationSerializationTimeoutError as exc:
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
             # CF-04: recorded ON the item as timed-out-before-any-write —
             # never write_outcome_unknown, and it never stops the batch (I7).
             row["status"] = "failed"
-            row["reason"] = "mutation_serialization_timeout"
+            row["reason"] = exc.code
             row["detail"] = str(exc)
+            row["error_code"] = exc.code
+            row["retry_after"] = exc.retry_after
+            row["extra"] = _mutation_refusal_extra(exc)
             continue
         finally:
             _item_serialization = _mutation_serialization_field(since=wait_mark)
@@ -35934,7 +36983,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line Cartographer-metadata content check (delegated to the ONE managed-metadata registry, managed_metadata.py). Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. MANAGED METADATA ([ap:BNNUZ4]): a note carrying a recognised managed block (program_interface YAML, estate payloads, manifests, snapshot/ledger names, … -- detect_trail_skip_metadata over the registry) STILL moves/copies but writes NO trail line: the move path skips the trail write (tags-only edit when tags are wanted, zero second writes otherwise; trail_written stays false) and the derivative path bakes no '↩ derived from' line; the row's info field names the kind and row["trail_line"] keeps the would-be line for provenance. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. ARCHIVED SOURCE (U2, Axiom 6/G8): a derivative's source may be an archived node -- the one sanctioned copy that reads archived content: move skips it with the §5.2.1 + how-to-copy story (reason archived_node, archive provenance on the row), derivative copies the archive file's VERBATIM records via ArchiveStore.verbatim_subtree_records (original names/parents/priorities, no 📦, no marker; text served verbatim, never re-decoded, E7), mints fresh AP-IDs, names the ARCHIVE as the trail-line origin ('↩ derived from archive "name" (basename, exported date) · date · source <uuid8>'), never installs an overlay, never touches the file; an archived DESTINATION refuses with §5.2.3 as a skipped row. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
+#   comment=Per-item move owns exact(source) plus proof-current former/destination child lists; derivative owns C(destination) and excludes generated copy cores from explicit requests. Preserve stable content/archive plans provenance and managed-metadata policy; ETCH holds fresh-root recursion subtrees and re-completion alone additionally holds subtree(acknowledged copy root). No batch union; plane refusals continue per item while uncertain writes still stop.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -35947,7 +36996,12 @@ async def _anchor_point_promote_impl(
     include_completed: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Promote (move-with-provenance) or derive (copy with fresh AP-IDs) a batch.
+    """Promote with current per-item regions, never a batch-wide ownership set.
+
+    MOVE owns exact(source) and both proof-current parent child lists.
+    Derivative owns C(destination); generated cores stay allocator-owned.
+    ETCH protects fresh-root recursion (VA5ZZO), and only a requested
+    re-completion phase additionally owns S(acknowledged copy root) (HG2R5B).
 
     Returns the complete ledger (one row per input item, input order) or, for
     a mid-batch typed coherence refusal, the universal error envelope with
@@ -36259,6 +37313,8 @@ async def _anchor_point_promote_impl(
             stopped, stop_reason = True, "coherence_barrier_active"
             mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
             return
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+            raise
         except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
             row["status"], row["reason"] = "failed", "write_outcome_unknown"
             row["detail"] = (
@@ -36311,6 +37367,8 @@ async def _anchor_point_promote_impl(
                 stopped, stop_reason = True, "coherence_barrier_active"
                 mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                 return
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                raise
             except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                 row["status"], row["reason"] = "failed", "write_outcome_unknown"
                 row["detail"] = (
@@ -36581,12 +37639,14 @@ async def _anchor_point_promote_impl(
                     ) if item["children"] else 0
             try:
                 row["writes"] = int(row.get("writes") or 0) + len(plan)
-                result = await _node_etch_sync_impl(dest, nodes=[root_payload])
+                result = await _node_etch_sync_impl(dest, nodes=[root_payload], _explicit_ap_cores=())
             except CoherenceBarrierActiveError as exc:
                 row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
                 stopped, stop_reason = True, "coherence_barrier_active"
                 mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                 return
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                raise
             except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                 row["status"], row["reason"] = "failed", "write_outcome_unknown"
                 row["detail"] = (
@@ -36610,14 +37670,23 @@ async def _anchor_point_promote_impl(
                 )
                 return
             row["tags_applied"] = want
-            if include_completed:
+            if include_completed and any(entry["completed"] for entry in plan):
                 try:
-                    await _recomplete_copies(row, root_ids[0], plan)
+                    # The acknowledged root is fresh; one same-plane subtree
+                    # covers every direct complete_node call, for this phase only.
+                    copy_root = root_ids[0]
+                    async with mutation_region_locks(
+                        client=client, operation_label="anchor.point.promote:recomplete",
+                        region_factory=lambda snapshot: (build_region_subtree(copy_root, cache_by_id=snapshot.nodes_by_id),),
+                    ):
+                        await _recomplete_copies(row, copy_root, plan)
                 except CoherenceBarrierActiveError as exc:
                     row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
                     stopped, stop_reason = True, "coherence_barrier_active"
                     mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                     return
+                except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                    raise
                 except Exception as exc:  # noqa: BLE001 -- a completion write's outcome is unknown
                     row["status"], row["reason"] = "failed", "write_outcome_unknown"
                     row["detail"] = (
@@ -36636,42 +37705,36 @@ async def _anchor_point_promote_impl(
             break
         if row["status"] != "eligible":
             continue
-        # U01 §6.3/A2 seam: per-item keys, acquired before the item's first
-        # write. MOVE → {node, immediate parent (the node's parent_id in the
-        # pinned cache — the same old-parent _node_move_impl derives; node +
-        # destination alone if absent), destination} sorted; DERIVATIVE →
-        # {destination}. `origin` (the nearest Dock ancestor) is trail text,
-        # NEVER a key — it is not written. The MOVE set is a superset of the
-        # inner move's {node, old-parent, new-parent} and of the inner edit's
-        # {node}; the destination covers the inner etch's {parent} — every
-        # inner acquisition is a no-op grant (§6.5).
-        if row["mode"] == "derivative":
-            item_keys = [str(item["dest_uuid"])]
-        else:
-            item_keys = [str(row["uuid"]), str(item["dest_uuid"])]
-            cached_src = nodes_by_id.get(str(row["uuid"]))
-            if isinstance(cached_src, Mapping):
-                immediate_parent = (
-                    cached_src.get("parent_id")
-                    if "parent_id" in cached_src
-                    else cached_src.get("parentId")
-                )
-                if immediate_parent:
-                    item_keys.append(str(immediate_parent))
+        # The pinned map above is a stable CONTENT plan, never the parentage
+        # proof. Every item factory derives its old parent from its argument.
+        def item_regions(snapshot):
+            destination_regions = _mutation_parent_regions(str(item["dest_uuid"]), snapshot=snapshot)
+            if row["mode"] == "derivative":
+                return destination_regions
+            return (
+                build_region_exact_node(str(row["uuid"]), cache_by_id=snapshot.nodes_by_id),
+                *_mutation_parent_regions(_pinned_parent_id_for_lock(str(row["uuid"]), snapshot=snapshot), snapshot=snapshot),
+                *destination_regions,
+            )
         # §6.7 per-item wait attribution (snapshot around the item's writes).
         wait_mark = _mutation_wait_mark()
         try:
             try:
-                async with mutation_node_locks(*item_keys):
+                async with mutation_region_locks(
+                    client=client, operation_label="anchor.point.promote:item", region_factory=item_regions,
+                ):
                     if row["mode"] == "derivative":
                         await _run_derivative(row, item)
                     else:
                         await _run_move(row, item)
-            except MutationSerializationTimeoutError as exc:
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
                 # CF-04: recorded ON the item as timed-out-before-any-write —
                 # never write_outcome_unknown, and it never stops the batch (I7).
-                row["status"], row["reason"] = "failed", "mutation_serialization_timeout"
+                row["status"], row["reason"] = "failed", exc.code
                 row["detail"] = str(exc)
+                row["error_code"] = exc.code
+                row["retry_after"] = exc.retry_after
+                row["extra"] = _mutation_refusal_extra(exc)
                 continue
         finally:
             item_serialization = _mutation_serialization_field(since=wait_mark)
@@ -37164,7 +38227,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},{"call":{"verb":"dock.create","params":{"topic":"Manager-Session-086","local":True}}},),
             related=("anchor.dock.promote",), handler=_create,
             param_aliases={"parent_uuid":"parent_handle","name":"topic","note":"description"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.update",
@@ -37176,7 +38239,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle","name":"topic","note":"description"},
-            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout"),
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
@@ -37188,7 +38251,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.promote","params":{"node_handle":"UUID"}}},),
             related=("anchor.dock.demote",), handler=_promote,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.demote",
@@ -37199,7 +38262,7 @@ def build_anchor_registry() -> OperationRegistry:
             returns={"description":"Idempotent acknowledgement; use node.delete only for destructive deletion."},
             examples=({"call":{"verb":"dock.demote","params":{"dock_handle":"UUID"}}},),
             related=("anchor.dock.promote","node.delete"), handler=_demote,
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.get_description",
@@ -37337,7 +38400,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.capture","params":{"parent_handle":"UUID","content":"Body","name":"Point","ap_id":"auto"}}},),
             related=("anchor.point.assign_id",), handler=_capture,
             param_aliases={"parent_uuid":"parent_handle"},
-            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
+            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.extract",
@@ -37397,7 +38460,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("node.search", "node.read", "node.edit", "anchor.point.capture"),
             handler=_extract,
-            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
@@ -37409,7 +38472,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
             related=("anchor.point.remove_id","anchor.point.resolve"), handler=_assign,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
+            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.remove_id",
@@ -37421,7 +38484,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.remove_id","params":{"node_handle":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.resolve"), handler=_remove_id,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
@@ -37559,7 +38622,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
             handler=_touch,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.promote",
@@ -37659,7 +38722,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
             handler=_promote_points,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="search",
@@ -39570,7 +40633,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
             examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
             related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,
-            domain_error_codes=merge_persist_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=merge_persist_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     group_purge_codes = (
@@ -39606,7 +40669,7 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"group_handle":"Architecture","fingerprint":"sha256"}}},),
             related=("slice_group.purge.preview","slice_group.delete"), handler=_group_purge_apply,
             param_aliases={"group_id":"group_handle","name":"group_handle"},
-            domain_error_codes=group_purge_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=group_purge_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     return registry
@@ -40215,18 +41278,18 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 #   role=async _beacon_map_refresh_impl(node_handle, mode),
 #   slice_labels=nexus--mcp-api,ra-carto-jobs,
 #   kind=ast,
-#   comment=S08 async F12+1 front. Resolves to an exact UUID, rejects predictably-invalid FILE/FOLDER targets before any job artifact is created, then returns the normalized cross-family job record. U5: carries the explicit per-run force override (never the default) into the job JSON via extra_job_fields so the detached worker's fail-closed delete-threshold guards are overridden only for that run.,
+#   comment=Async F12+1 front resolves and validates its exact FILE/FOLDER target before artifacts then admits the common daemon task; explicit per-run force remains in job JSON and the task spec so the existing delete-threshold guard is overridden only for that run, never by default.,
 # ]
 async def _beacon_map_refresh_impl(
     node_handle: str, mode: str, force: bool = False
 ) -> dict[str, Any]:
-    """Launch a validated detached Cartographer FILE/FOLDER refresh job.
+    """Launch a validated Cartographer FILE/FOLDER daemon task.
 
     ``force`` (U5, spec [ap:HFYAG2]): explicit per-run override of the
     fail-closed delete-threshold guards, ``False`` unless the caller
     deliberately set it for THIS run.  A true value rides in the job JSON
-    (``extra_job_fields={"force": True}``) and is read back by the detached
-    worker; an absent/false value leaves the guards fully armed.  It never
+    (``extra_job_fields={"force": True}``) and is read back by the daemon
+    task; an absent/false value leaves the guards fully armed.  It never
     bypasses the root-validity guard.
     """
 
@@ -42846,7 +43909,7 @@ _LIGHTNING_ROD_TOOL_DESCRIPTION = (
 #   id=coherence@mcp-operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=S03 §7.1 MCP-side boundary factory (twin of _ws_cache_boundary): injected into dispatch_operation by every family front; wraps only the handler invocation of cache_backed specs. Cache-free operations never touch it.,
+#   comment=MCP cache-backed handler boundary factory: lifecycle operation accounting spans the same ONE cache adoption through final reset and reuses this task's admitted token; cache-free specs never enter this factory and no active controller means pass-through.,
 # ]
 def _mcp_operation_boundary(canonical_name: str):
     """S03 §7.1: the ONE journal-adoption boundary per cache-backed public op.
@@ -42854,11 +43917,18 @@ def _mcp_operation_boundary(canonical_name: str):
     Injected into :func:`dispatch_operation` by every family front; the
     dispatch kernel wraps only the handler invocation of a ``cache_backed``
     spec in it.  Cache-free operations never touch this factory.
+    Lifetime accounting is outside the existing adoption/reset, not another
+    cache boundary or a new mutation/region authority.
     """
 
     from .coherence.operation_cache import cache_operation_boundary
 
-    return cache_operation_boundary(get_client(), canonical_name)
+    client = get_client()
+    @asynccontextmanager
+    async def accounted():
+        async with daemon_lifecycle.operation_accounting(canonical_name), cache_operation_boundary(client, canonical_name) as snapshot:
+            yield snapshot
+    return accounted()
 
 
 # @beacon[
@@ -43187,17 +44257,13 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
     # Consumers read error.code and error.extra.retry_after; the code is
     # declared in every affected verb's domain_error_codes (an undeclared
     # code would raise OperationSpecError right here — the mechanical check).
-    if isinstance(exc, MutationSerializationTimeoutError):
+    if isinstance(exc, (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError)):
         return make_error(
             family=spec.family,
             operation=spec.canonical_name,
-            code=MutationSerializationTimeoutError.code,
+            code=exc.code,
             message=str(exc),
-            extra={
-                "retry_after": exc.retry_after,
-                "contended_keys": list(exc.contended_keys),
-                "timeout_seconds": exc.timeout_seconds,
-            },
+            extra=_mutation_refusal_extra(exc),
             operation_spec=spec,
         )
     # Archive Reads U2 (§4.7.3): the archive read-only refusal rides the
@@ -44482,8 +45548,8 @@ async def update_beacon_from_node(
 @_legacy_tool(
     name="cartographer_refresh_async",
     description=(
-        "Start an async Cartographer F12 refresh job (file or folder) via "
-        "weave_worker.py and return a job_id for status polling."
+        "Start an async Cartographer F12 refresh daemon task (file or folder) "
+        "and return a job_id for status polling."
     ),
 )
 # @beacon[
@@ -44491,12 +45557,13 @@ async def update_beacon_from_node(
 #   role=⚡ cartographer_refresh_async(root_uuid: str, mode: str),
 #   slice_labels=ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,
 #   kind=ast,
+#   comment=Legacy-profile FILE or FOLDER front delegates to the same governed daemon-task scheduler as the consolidated and GUI fronts; no worker-process fallback or request-body reconciliation.,
 # ]
 async def cartographer_refresh_async(
     root_uuid: str,
     mode: str,
 ) -> dict:
-    """Start a detached CARTO_REFRESH job for a FILE or FOLDER node.
+    """Start a CARTO_REFRESH daemon task for a FILE or FOLDER node.
 
     Args:
         root_uuid: Workflowy UUID of the Cartographer FILE or FOLDER node to refresh.
@@ -45160,8 +46227,9 @@ async def update_slice_group(
 #   id=svcv1@file-boundary,
 # ]
 if __name__ == "__main__":
+    server_bootstrap.refuse_wsl_server("full server")
     # ☢️ NUCLEAR LOGGING OPTION ☢️
-    # Redirect EVERYTHING to sys.stderr so it appears in MCP console
+    # Redirect diagnostic text to stderr; binary MCP protocol output stays on stdout.
     import sys
     import logging
     
@@ -45179,16 +46247,19 @@ if __name__ == "__main__":
     handler.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(name)s: %(message)s', datefmt='%H:%M:%S'))
     root.addHandler(handler)
     
-    # 4. Monkey-patch sys.stdout to redirect to stderr (so print() works)
-    # This captures generic print() statements from any library
+    # Redirect text print diagnostics while exposing the original stdout buffer to the MCP SDK.
     class StderrRedirector:
+        """Redirect diagnostic text to stderr; preserve the original binary stdout for MCP."""
+        def __init__(self, protocol_stdout):
+            self.buffer = protocol_stdout.buffer
+
         def write(self, message):
             if message.strip(): # Avoid empty newline spam
                 sys.stderr.write(f"[STDOUT] {message}\n")
         def flush(self):
             sys.stderr.flush()
             
-    sys.stdout = StderrRedirector()
+    sys.stdout = StderrRedirector(sys.stdout)
 
     # 5. Log startup confirmation (via DAGGER logger + root logger)
     log_event("☢️ NUCLEAR LOGGING ACTIVE: DEBUG LEVEL ☢️", "SERVER")

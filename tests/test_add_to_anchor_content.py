@@ -34,6 +34,7 @@ test_add_to_anchor_note_file.py / test_add_to_anchor_tags.py stub pattern
 import asyncio
 import os
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -46,6 +47,9 @@ from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.client import api_client_nexus as nx  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
 from workflowy_mcp.models import NetworkError  # noqa: E402
+from coherence_harness import make_boundary_capable
+from n05_region_harness import isolate_claim_scope
+from workflowy_mcp.tool_path_resolution import resolve_tool_path
 
 _PARENT = "aaaaaaaa-1111-2222-3333-444444444444"
 
@@ -344,36 +348,52 @@ def _server_tool_fn():
     return fn if callable(fn) else tool
 
 
-def test_server_wrapper_forwards_content_and_name_verbatim(monkeypatch):
-    fake = _RecordingAnchorClient()
+def test_server_wrapper_forwards_content_and_name_verbatim(monkeypatch, tmp_path):
+    # [ap:MJ8II8]: freeze the same bytes/title before deriving the held cores.
+    fake = make_boundary_capable(_RecordingAnchorClient(), nodes=[{"id": _PARENT, "parent_id": None}])
+    isolate_claim_scope(fake, tmp_path)
     monkeypatch.setattr(server, "get_client", lambda: fake)
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", AsyncMock(return_value=_PARENT))
     res = _run(_server_tool_fn()(
         parent_uuid=_PARENT,
         name="My subject",
         content="# Heading\n\nBody",
     ))
-    assert res == {"success": True}
+    assert res == {"success": True, "_source": {"content": {
+        "name": "My subject", "note_chars": len("# Heading\n\nBody"),
+    }}}
     assert len(fake.calls) == 1
     kw = fake.calls[0]
-    assert kw["content"] == "# Heading\n\nBody"
-    assert kw["name"] == "My subject"
-    assert kw["nodes"] is None
-    assert kw["note_file"] is None
+    assert kw["nodes"] == [{"name": "My subject", "note": "# Heading\n\nBody"}]
+    assert kw["parent_uuid"] == _PARENT
+    assert not {"content", "name", "note_file"}.intersection(kw)
 
 
-def test_server_wrapper_forwards_note_file_with_name_override(monkeypatch):
-    fake = _RecordingAnchorClient()
+def test_server_wrapper_forwards_note_file_with_name_override(monkeypatch, tmp_path):
+    # [ap:MJ8II8]: title override and provenance survive the moved read seam.
+    path = tmp_path / "note.md"
+    path.write_text("# Heading\n\nBody", encoding="utf-8")
+    fake = make_boundary_capable(_RecordingAnchorClient(), nodes=[{"id": _PARENT, "parent_id": None}])
+    isolate_claim_scope(fake, tmp_path)
     monkeypatch.setattr(server, "get_client", lambda: fake)
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", AsyncMock(return_value=_PARENT))
+    reader = Mock(wraps=nx._read_note_file_text)
+    monkeypatch.setattr(nx, "_read_note_file_text", reader)
     res = _run(_server_tool_fn()(
         parent_uuid=_PARENT,
-        note_file="E:\\tmp\\note.md",
+        note_file=str(path),
         name="Override",
     ))
-    assert res == {"success": True}
+    assert res == {"success": True, "_source": {"note_file": {
+        "path": str(path), "node_name": "Override", "note_chars": len("# Heading\n\nBody"),
+        "ap_id_transformed": False, "name_override": True,
+    }}, "path_record": resolve_tool_path(str(path), param="note_file", context="add_to_anchor", direction="read").as_dict()}
+    assert len(fake.calls) == 1
     kw = fake.calls[0]
-    assert kw["note_file"] == "E:\\tmp\\note.md"
-    assert kw["name"] == "Override"
-    assert kw["content"] is None
+    assert kw["nodes"] == [{"name": "Override", "note": "# Heading\n\nBody"}]
+    assert kw["parent_uuid"] == _PARENT
+    assert not {"note_file", "name", "content"}.intersection(kw)
+    reader.assert_called_once_with(str(path), context="add_to_anchor")
 
 
 def test_server_wrapper_rejects_all_combos_before_delegation(monkeypatch):

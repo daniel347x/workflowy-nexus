@@ -277,7 +277,9 @@ def test_job_json_failure_finalizes_without_claim_leak(tmp_path):
     assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
 
 
-def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path):
+def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path, monkeypatch):
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=tmp_path / "jobs", account=ACCOUNT)
     async def scenario():
         jobs = tmp_path / "jobs"
         snapshot = _snapshot(tmp_path / "snapshot.json")
@@ -311,6 +313,7 @@ def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path):
                 tmp_path / "repo" / "a.py", "file", _cache(), kind="file"
             ),
             jobs_root=jobs,
+            schedule_job=fixture.schedule,
             worker_script=worker,
             env={},
             preparation=preparation,
@@ -327,14 +330,16 @@ def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path):
         assert prepared == []
         await started.wait()
         release.set()
-        await tasks[0]
+        await fixture.tasks[0]
         assert prepared == [("", "")]
         assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
 
     asyncio.run(scenario())
 
 
-def test_prepared_b0_missing_snapshot_fails_and_finalizes(tmp_path):
+def test_prepared_b0_missing_basis_fails_and_finalizes(tmp_path, monkeypatch):
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=tmp_path / "jobs", account=ACCOUNT)
     async def scenario():
         jobs = tmp_path / "jobs"
         worker = tmp_path / "worker.py"
@@ -347,23 +352,27 @@ def test_prepared_b0_missing_snapshot_fails_and_finalizes(tmp_path):
             tasks.append(task)
             return task
 
+        def missing_basis():
+            raise RuntimeError("No usable live basis exists")
+
         result = await gov.launch_carto_refresh_job(
             root_uuid="file",
             mode="file",
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: {},
             jobs_root=jobs,
+            schedule_job=fixture.schedule,
             worker_script=worker,
             env={},
             preparation=lambda *_args: prepared.append(True),
             initial_footprint=gov.compute_footprint(
                 tmp_path / "repo" / "a.py", "file", _cache(), kind="file"
             ),
-            freshness_callback=lambda: {"snapshot_path": tmp_path / "missing.json"},
+            freshness_callback=missing_basis,
             task_factory=task_factory,
         )
         assert result["success"] is True
-        await tasks[0]
+        await fixture.tasks[0]
         assert prepared == []
         job = next(jobs.glob("*.json"))
         assert json.loads(job.read_text(encoding="utf-8"))["status"] == "failed"
@@ -527,6 +536,13 @@ def _callers_of(symbol: str) -> set[str]:
 
 
 def test_phase_c_matrix_static_caller_closure():
+    # The old phase-8 authority remains a directly testable legacy primitive;
+    # its definition is not a production caller edge.
+    from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
+    _, reached, _ = _assert_no_job_process(_n07_runtime_sources())
+    assert "workflowy_mcp.server:_schedule_carto_job" in reached
+    assert "workflowy_mcp.markdown_generate_pipeline:_run_phase8_refresh_inline" in reached
+    assert "workflowy_mcp.markdown_generate_pipeline:_launch_phase8_refresh_via_authority" not in reached
     assert _callers_of("launch_carto_refresh_job") == {
         "_start_carto_refresh_job",
         "_launch_phase8_refresh_via_authority",
@@ -548,12 +564,15 @@ def test_phase_c_matrix_static_caller_closure():
 
 def test_reconcile_and_q3_matrix_static_caller_closure():
     assert _callers_of("refresh_file_node_beacons") == {
+        "_execute_carto_job",  # N07 public jobs' common ownership core
+        "_run_phase8_refresh_inline",  # same parent task/grant, no child launch
         "_handle_open_node_in_windsurf",  # dry_run=True N6
         "_run_carto_bulk_visible_apply_job",  # claimed N4
         "main",  # adopted worker N5
         "refresh_folder_cartographer_sync",  # primitive-internal N2
     }
     assert _callers_of("refresh_folder_cartographer_sync") == {
+        "_execute_carto_job",  # N07 common ownership core
         "main",  # adopted folder worker
         "refresh_file_node_beacons",  # primitive-internal N1
     }
@@ -572,7 +591,10 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
                and isinstance(n.func.value, ast.Name) and n.func.value.id == "admission" for n in ast.walk(batch))
 
 
-def test_no_direct_carto_worker_spawn_outside_governance_authority():
+def test_no_production_carto_worker_spawn_and_retained_dead_authority():
+    from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
+    _assert_no_job_process(_n07_runtime_sources())
+    # Retention until CUT-2B is not a live single-spawner exception.
     offenders = []
     for path in _runtime_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

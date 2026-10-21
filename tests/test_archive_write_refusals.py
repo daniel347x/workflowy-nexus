@@ -99,6 +99,8 @@ def archive_env(tmp_path, monkeypatch):
 
     client.get_node = _get_node
     make_boundary_capable(client, nodes=live)
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
 

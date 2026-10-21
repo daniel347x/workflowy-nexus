@@ -165,7 +165,8 @@ def _install_launch_mocks(
 
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: str(jobs_root))
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (account, {}))
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=jobs_root, account=account, client=client)
 
     async def _freshness(*, reason: str, source: str):
         if raise_barrier:
@@ -190,13 +191,7 @@ def _install_launch_mocks(
 
     monkeypatch.setattr(server, "_carto_select_snapshot", _freshness)
 
-    spawned: list[dict] = []
-
-    async def _fake_spawn(**kwargs):
-        spawned.append(kwargs)
-        return {"success": True, "pid": 4242}
-
-    monkeypatch.setattr(gov, "_spawn_governed_worker", _fake_spawn)
+    spawned = fixture.calls  # same work-entry property, now in the owning task
 
     finalize_calls: list[str] = []
     real_finalize = gov.finalize_claim_async
@@ -206,7 +201,13 @@ def _install_launch_mocks(
         return await real_finalize(claim_id, finalize_jobs_root)
 
     monkeypatch.setattr(gov, "finalize_claim_async", _finalize_spy)
-    return {"spawned": spawned, "finalize_calls": finalize_calls}
+    at_work = []
+    real_work = client.refresh_file_node_beacons
+    async def work(**kwargs):
+        at_work.append(list(finalize_calls))
+        return await real_work(**kwargs)
+    monkeypatch.setattr(client, "refresh_file_node_beacons", work)
+    return {"spawned": spawned, "finalize_calls": finalize_calls, "finalize_calls_at_work": at_work}
 
 
 async def _drain_prepared() -> None:
@@ -332,8 +333,9 @@ async def test_f12_on_ast_prepared_clean_path_proceeds(tmp_path, monkeypatch):
     assert beacon_calls[0]["node_id"] == "ast"
     assert beacon_calls[0]["name"] == "foo"
     assert len(mocks["spawned"]) == 1
-    assert mocks["finalize_calls"] == []  # success leaves the claim to the worker
+    assert mocks["finalize_calls_at_work"][0] == []  # claim retained until work finishes
     job = _job_record(jobs_root)
+    assert mocks["finalize_calls"] == [str(job["claim_id"])]  # common task exit
     assert job["status"] != "failed"
     assert "error_kind" not in job
 
@@ -454,6 +456,7 @@ async def test_f12p4_prepared_clean_path_proceeds(tmp_path, monkeypatch):
     assert len(calls["patch"]) == 1
     assert calls["dirty"] == [["mdoc"]]
     assert len(mocks["spawned"]) == 1
-    assert mocks["finalize_calls"] == []
+    assert mocks["finalize_calls_at_work"][0] == []
     job = _job_record(jobs_root)
+    assert mocks["finalize_calls"] == [str(job["claim_id"])]
     assert job["status"] != "failed"

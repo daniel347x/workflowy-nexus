@@ -472,14 +472,13 @@ class ExternalDirtState:
 #   id=coherence@schema-models,
 #   slice_labels=carto-governance,mci-epoch-schema,
 #   kind=ast,
-#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. Since CUT-1 covered_barrier_required_lease_ids is inert parsed residue, carried unchanged by every publisher; CUT-2A owns its removal.,
+#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. One obsolete receipt key is tolerated only on read and never emitted.,
 # ]
 @dataclass(frozen=True)
 class CoherenceManifest:
     """The Coherence Manifest: account/epoch identity, base snapshot lineage,
-    journal watermarks, coherence mode, the nested hard dirty barrier, and
-    the inert parsed ``covered_barrier_required_lease_ids`` residue.
-    Since CUT-1 every publisher carries it unchanged; CUT-2A removes it."""
+    journal watermarks, coherence mode and the nested hard dirty barrier.
+    One obsolete receipt key is tolerated only on read and never emitted."""
 
     schema_version: int
     account_scope_id: str
@@ -496,10 +495,6 @@ class CoherenceManifest:
     # Durable immediate-predecessor epoch identity (S02 forward-blocking
     # lineage fix): set by the epoch publisher at a cut; None in bootstrap.
     previous_epoch_id: str | None = None
-    # Inert parsed residue since CUT-1: empty in bootstrap and carried
-    # unchanged by every publisher, including full refresh. Keep the shape,
-    # validation and serialization until CUT-2A removes the field.
-    covered_barrier_required_lease_ids: tuple[str, ...] = ()
 
     _KEYS = (
         "schema_version",
@@ -515,7 +510,6 @@ class CoherenceManifest:
         "created_at",
         "updated_at",
         "previous_epoch_id",
-        "covered_barrier_required_lease_ids",
     )
 
     def __post_init__(self) -> None:
@@ -589,18 +583,6 @@ class CoherenceManifest:
                 account_scope_id=self.account_scope_id,
                 epoch_id=self.epoch_id,
             )
-        # The coverage receipt tolerates a serialized list (to_dict /
-        # manifest_with_updates round-trip) and normalizes to the canonical
-        # sorted, duplicate-free, 32-hex tuple.
-        if isinstance(self.covered_barrier_required_lease_ids, list):
-            object.__setattr__(
-                self,
-                "covered_barrier_required_lease_ids",
-                tuple(self.covered_barrier_required_lease_ids),
-            )
-        _validate_lease_id_tuple(
-            self.covered_barrier_required_lease_ids, label="manifest"
-        )
         _require_timestamp(self.created_at, "created_at", "manifest")
         _require_timestamp(self.updated_at, "updated_at", "manifest")
 
@@ -619,14 +601,12 @@ class CoherenceManifest:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "previous_epoch_id": self.previous_epoch_id,
-            "covered_barrier_required_lease_ids": list(
-                self.covered_barrier_required_lease_ids
-            ),
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> CoherenceManifest:
         _artifact_version(payload, "manifest", path=path)
+        payload = {k: v for k, v in payload.items() if k != "covered_barrier_required_lease_ids"}
         _reject_unknown_keys(payload, cls._KEYS, "manifest", path=path)
         account = payload.get("account_scope_id")
         if not isinstance(account, str):
@@ -638,18 +618,6 @@ class CoherenceManifest:
         if base_path is not None and not isinstance(base_path, str):
             raise CoherenceSchemaError(
                 "manifest: base_snapshot_path must be a string or null", path=path
-            )
-        raw_covered_ids = payload.get("covered_barrier_required_lease_ids")
-        if raw_covered_ids is None:
-            covered_ids: tuple[str, ...] = ()  # pre-Chain-4 artifact reads uncovered
-        elif not isinstance(raw_covered_ids, list):
-            raise CoherenceSchemaError(
-                "manifest: covered_barrier_required_lease_ids must be an array",
-                path=path,
-            )
-        else:
-            covered_ids = _validate_lease_id_tuple(
-                tuple(raw_covered_ids), path=path, label="manifest"
             )
         try:
             return cls(
@@ -678,7 +646,6 @@ class CoherenceManifest:
                 previous_epoch_id=_optional_str(
                     payload, "previous_epoch_id", "manifest", path=path
                 ),
-                covered_barrier_required_lease_ids=covered_ids,
             )
         except CoherenceError as exc:
             raise _attach_context(exc, path=path, account=account) from exc
@@ -1262,11 +1229,11 @@ def new_epoch_id() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Refresh cut token & publication claim v1 (S02 §5.2/§5.3)
+# In-memory refresh cut and publication vocabulary (S02 §5.2/§5.3)
 # ---------------------------------------------------------------------------
 
 # S02 refresh kinds, widened by S04 with ``checkpoint`` (the checkpoint
-# rotation publisher reuses the ONE publication-claim lifecycle, H2).
+# rotation publisher reuses the ONE in-memory publication lifecycle, H2).
 REFRESH_KINDS = frozenset(
     {
         "manual",
@@ -1300,64 +1267,19 @@ REFRESH_CLAIM_TERMINAL_STATUSES = frozenset({"completed", "failed"})
 REFRESH_CLAIM_STATUSES = REFRESH_CLAIM_ACTIVE_STATUSES | REFRESH_CLAIM_TERMINAL_STATUSES
 
 
-# S05 §10.1 (H2a): the cut schema evolves IN PLACE to v2 — one type,
-# version-widened; no sidecar token artifact, no second cut file.  The
-# writer emits v2; the reader accepts v1 as an empty token tuple and fails
-# closed on any unknown future version.
-REFRESH_CUT_SCHEMA_VERSION = 2
-_REFRESH_CUT_V1_KEYS = (
-    "schema_version",
-    "account_scope_id",
-    "epoch_number",
-    "epoch_id",
-    "journal_head_seq",
-    "hard_barrier_generation",
-    "external_dirt_generation",
-    "captured_at",
-)
-
-
-def _validate_lease_id_tuple(
-    value: Any, *, path: Any = None, label: str = "refresh cut"
-) -> tuple[str, ...]:
-    if not isinstance(value, tuple) or any(
-        not isinstance(item, str)
-        or len(item) != 32
-        or any(ch not in "0123456789abcdef" for ch in item)
-        for item in value
-    ):
-        raise CoherenceSchemaError(
-            f"{label}: barrier_required_lease_ids entries must be 32 lowercase hex",
-            path=path,
-        )
-    if list(value) != sorted(value) or len(set(value)) != len(value):
-        raise CoherenceSchemaError(
-            f"{label}: barrier_required_lease_ids must be sorted and duplicate-free",
-            path=path,
-        )
-    return value
-
-
-@dataclass(frozen=True)
 # @beacon[
 #   id=auto-beacon@RefreshCutToken-sxy0,
 #   role=RefreshCutToken,
 #   slice_labels=mci-epoch-schema,
 #   kind=ast,
+#   comment=Immutable in-memory initiation cut; publication can clear only its captured hard-barrier and external-dirt generations.,
 # ]
+@dataclass(frozen=True)
 class RefreshCutToken:
-    """The refresh cut (S02 §5.2, S05 §10.1 v2): the shared-state generations
-    captured atomically at refresh INITIATION, before the settle delay and
-    before the export request is issued.
+    """Immutable in-memory initiation cut; publication can clear only its
+    captured hard-barrier and external-dirt generations. Captured under the
+    coherence mutex before settle and fetch, so later signals survive."""
 
-    Publication clears ONLY hard-barrier/external-dirt generations at or
-    before this cut; a later signal survives. Since CUT-1 the v2
-    ``barrier_required_lease_ids`` field is inert parsed residue and new
-    cuts default to empty. The sorted, duplicate-free, 32-hex validation
-    and v1 empty-tuple compatibility stay until CUT-2A removes the field.
-    """
-
-    schema_version: int
     account_scope_id: str
     epoch_number: int
     epoch_id: str
@@ -1365,18 +1287,8 @@ class RefreshCutToken:
     hard_barrier_generation: int
     external_dirt_generation: int
     captured_at: str
-    barrier_required_lease_ids: tuple[str, ...] = ()
-
-    _KEYS = _REFRESH_CUT_V1_KEYS + ("barrier_required_lease_ids",)
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.schema_version, bool)
-            or self.schema_version != REFRESH_CUT_SCHEMA_VERSION
-        ):
-            raise CoherenceSchemaError(
-                f"refresh cut: schema_version must be {REFRESH_CUT_SCHEMA_VERSION}"
-            )
         validate_account_scope_id(self.account_scope_id)
         for key in (
             "epoch_number",
@@ -1392,403 +1304,9 @@ class RefreshCutToken:
         if not isinstance(self.epoch_id, str) or not self.epoch_id:
             raise CoherenceSchemaError("refresh cut: epoch_id must be a nonempty string")
         _require_timestamp(self.captured_at, "captured_at", "refresh cut")
-        _validate_lease_id_tuple(self.barrier_required_lease_ids)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "account_scope_id": self.account_scope_id,
-            "epoch_number": self.epoch_number,
-            "epoch_id": self.epoch_id,
-            "journal_head_seq": self.journal_head_seq,
-            "hard_barrier_generation": self.hard_barrier_generation,
-            "external_dirt_generation": self.external_dirt_generation,
-            "captured_at": self.captured_at,
-            "barrier_required_lease_ids": list(self.barrier_required_lease_ids),
-        }
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> RefreshCutToken:
-        version = payload.get("schema_version")
-        if isinstance(version, bool) or not isinstance(version, int):
-            raise CoherenceSchemaError(
-                "refresh cut: schema_version missing or not an integer", path=path
-            )
-        token_ids: tuple[str, ...] = ()
-        if version == 1:
-            # v1 reads as the empty token tuple (S05 §10.1 compatibility).
-            _reject_unknown_keys(payload, _REFRESH_CUT_V1_KEYS, "refresh cut", path=path)
-        elif version == REFRESH_CUT_SCHEMA_VERSION:
-            _reject_unknown_keys(payload, cls._KEYS, "refresh cut", path=path)
-            raw_ids = payload.get("barrier_required_lease_ids")
-            if not isinstance(raw_ids, list):
-                raise CoherenceSchemaError(
-                    "refresh cut: barrier_required_lease_ids must be an array", path=path
-                )
-            token_ids = _validate_lease_id_tuple(tuple(raw_ids), path=path)
-        else:
-            raise UnsupportedCoherenceSchemaError(
-                f"refresh cut: unsupported schema_version {version}", path=path
-            )
-        account = payload.get("account_scope_id")
-        if not isinstance(account, str):
-            raise CoherenceSchemaError("refresh cut: account_scope_id required", path=path)
-        try:
-            return cls(
-                schema_version=REFRESH_CUT_SCHEMA_VERSION,
-                account_scope_id=validate_account_scope_id(account),
-                epoch_number=_require_int(payload, "epoch_number", "refresh cut", minimum=0, path=path),
-                epoch_id=_require_str(payload, "epoch_id", "refresh cut", path=path),
-                journal_head_seq=_require_int(
-                    payload, "journal_head_seq", "refresh cut", minimum=0, path=path
-                ),
-                hard_barrier_generation=_require_int(
-                    payload, "hard_barrier_generation", "refresh cut", minimum=0, path=path
-                ),
-                external_dirt_generation=_require_int(
-                    payload, "external_dirt_generation", "refresh cut", minimum=0, path=path
-                ),
-                captured_at=_require_timestamp(
-                    payload.get("captured_at"), "captured_at", "refresh cut", path=path
-                ),
-                barrier_required_lease_ids=token_ids,
-            )
-        except CoherenceError as exc:
-            raise _attach_context(exc, path=path, account=account) from exc
-
-
-# @beacon[
-#   id=coherence@refresh-claim-models,
-#   slice_labels=carto-governance,ra-workflowy-cache,mci-epoch-schema,
-#   kind=ast,
-#   comment=S02 refresh cut token + refresh-publication claim models: exact-token ownership, clock-independent owner-incarnation identity (start ticks + boot id, U01) as lifecycle authority, no cooldown, dead-owner recoverable via target-epoch identity; compat_patch never dedupes with a full refresh.,
-# ]
-@dataclass(frozen=True)
-class RefreshPublicationClaim:
-    """The account-scoped refresh-publication ownership artifact (S02 §5.3).
-
-    Exactly one epoch publication may be active per account.
-    Clock-independent owner-incarnation identity (start ticks + boot id,
-    U01) is lifecycle authority; the legacy ``owner_pid_create_time`` epoch
-    float is write-only provenance, never consulted.  Unknown liveness is
-    treated as alive.  There is no cooldown and no dedupe by request
-    reason: all full-refresh intents are equivalent when the active cut
-    covers the requester's required generations.  Every phase/result write
-    requires exact token ownership.
-    """
-
-    schema_version: int
-    account_scope_id: str
-    claim_id: str
-    owner_pid: int
-    owner_pid_create_time: float
-    refresh_kind: str
-    status: str
-    cut_token: RefreshCutToken | None
-    requested_hard_generation: int
-    requested_external_generation: int
-    target_epoch_number: int | None
-    target_epoch_id: str | None
-    started_at: str
-    updated_at: str
-    result: dict | None
-    # Additive S02 field: while active, names the in-flight candidate
-    # snapshot so manifest-aware GC can protect it (§11.2).
-    candidate_snapshot_path: str | None = None
-    # Additive S04 field: for a ``checkpoint`` claim, the journal head
-    # captured at acquisition (a LOWER bound of the head the checkpoint
-    # will incorporate) — the checkpoint↔checkpoint dedupe-coverage input
-    # (§10.1).  CROSS-FIELD LEGALITY (Waypoint A Stage2-17, CF-S04-H4):
-    # REQUIRED for ``checkpoint`` claims and FORBIDDEN for every other
-    # claim kind — enforced in ``__post_init__``, so construction AND
-    # deserialization fail closed on the illegal combination.
-    basis_head_seq: int | None = None
-    # U01: ADDITIVE-OPTIONAL clock-independent owner identity (both None on
-    # pre-upgrade artifacts — LEGACY artifacts fail closed at classification:
-    # never reaped while their pid exists; the epoch field is never consulted).
-    owner_start_ticks: int | None = None
-    owner_boot_id: str | None = None
-
-    _KEYS = (
-        "schema_version",
-        "account_scope_id",
-        "claim_id",
-        "owner_pid",
-        "owner_pid_create_time",
-        "refresh_kind",
-        "status",
-        "cut_token",
-        "requested_hard_generation",
-        "requested_external_generation",
-        "target_epoch_number",
-        "target_epoch_id",
-        "started_at",
-        "updated_at",
-        "result",
-        "candidate_snapshot_path",
-        "basis_head_seq",
-        "owner_start_ticks",
-        "owner_boot_id",
-    )
-
-    def __post_init__(self) -> None:
-        if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
-            raise CoherenceSchemaError("refresh claim: schema_version must be 1")
-        validate_account_scope_id(self.account_scope_id)
-        if not isinstance(self.claim_id, str) or not self.claim_id:
-            raise CoherenceSchemaError("refresh claim: claim_id must be a nonempty string")
-        if isinstance(self.owner_pid, bool) or not isinstance(self.owner_pid, int) or self.owner_pid <= 0:
-            raise CoherenceSchemaError("refresh claim: owner_pid must be a positive integer")
-        if (
-            isinstance(self.owner_pid_create_time, bool)
-            or not isinstance(self.owner_pid_create_time, (int, float))
-            or not math.isfinite(float(self.owner_pid_create_time))
-        ):
-            raise CoherenceSchemaError("refresh claim: owner_pid_create_time must be finite")
-        if self.refresh_kind not in REFRESH_KINDS:
-            raise CoherenceSchemaError(
-                f"refresh claim: refresh_kind must be one of {sorted(REFRESH_KINDS)}"
-            )
-        if self.status not in REFRESH_CLAIM_STATUSES:
-            raise CoherenceSchemaError(
-                f"refresh claim: status must be one of {sorted(REFRESH_CLAIM_STATUSES)}"
-            )
-        if self.cut_token is not None and not isinstance(self.cut_token, RefreshCutToken):
-            raise CoherenceSchemaError("refresh claim: cut_token must be a RefreshCutToken or null")
-        if self.cut_token is not None and self.cut_token.account_scope_id != self.account_scope_id:
-            raise CoherenceAccountMismatchError(
-                "refresh claim: cut_token account does not match claim account",
-                account_scope_id=self.account_scope_id,
-            )
-        for key in ("requested_hard_generation", "requested_external_generation"):
-            value = getattr(self, key)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise CoherenceSchemaError(
-                    f"refresh claim: {key} must be a non-negative integer"
-                )
-        if self.target_epoch_number is not None and (
-            isinstance(self.target_epoch_number, bool)
-            or not isinstance(self.target_epoch_number, int)
-            or self.target_epoch_number < 0
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: target_epoch_number must be a non-negative integer or null"
-            )
-        if self.target_epoch_id is not None and (
-            not isinstance(self.target_epoch_id, str) or not self.target_epoch_id
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: target_epoch_id must be a nonempty string or null"
-            )
-        _require_timestamp(self.started_at, "started_at", "refresh claim")
-        _require_timestamp(self.updated_at, "updated_at", "refresh claim")
-        if self.result is not None:
-            if not isinstance(self.result, dict):
-                raise CoherenceSchemaError("refresh claim: result must be an object or null")
-            _require_json_safe(self.result, "result", "refresh claim")
-        if self.candidate_snapshot_path is not None and not isinstance(
-            self.candidate_snapshot_path, str
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: candidate_snapshot_path must be a string or null"
-            )
-        if self.basis_head_seq is not None and (
-            isinstance(self.basis_head_seq, bool)
-            or not isinstance(self.basis_head_seq, int)
-            or self.basis_head_seq < 0
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: basis_head_seq must be a non-negative integer or null"
-            )
-        # Cross-field legality (Waypoint A Stage2-17, CF-S04-H4): the shipped
-        # lifecycle contract is that a checkpoint claim ALWAYS captures its
-        # due head at acquisition (checkpoint↔checkpoint dedupe coverage),
-        # and no other claim kind ever carries the field.  Enforced here so
-        # both construction and from_dict deserialization fail closed.
-        if self.refresh_kind == "checkpoint" and self.basis_head_seq is None:
-            raise CoherenceSchemaError(
-                "refresh claim: a checkpoint claim must carry basis_head_seq "
-                "(the journal head captured at acquisition)"
-            )
-        if self.refresh_kind != "checkpoint" and self.basis_head_seq is not None:
-            raise CoherenceSchemaError(
-                f"refresh claim: basis_head_seq is forbidden on a "
-                f"{self.refresh_kind!r} claim (checkpoint-only field)"
-            )
-        # U01: additive-optional stable identity — int >= 0 or None; non-empty
-        # str or None.
-        if self.owner_start_ticks is not None and (
-            isinstance(self.owner_start_ticks, bool)
-            or not isinstance(self.owner_start_ticks, int)
-            or self.owner_start_ticks < 0
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: owner_start_ticks must be a non-negative integer or null"
-            )
-        if self.owner_boot_id is not None and (
-            not isinstance(self.owner_boot_id, str) or not self.owner_boot_id
-        ):
-            raise CoherenceSchemaError(
-                "refresh claim: owner_boot_id must be a nonempty string or null"
-            )
-
-    @property
-    def is_terminal(self) -> bool:
-        return self.status in REFRESH_CLAIM_TERMINAL_STATUSES
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "account_scope_id": self.account_scope_id,
-            "claim_id": self.claim_id,
-            "owner_pid": self.owner_pid,
-            "owner_pid_create_time": float(self.owner_pid_create_time),
-            "refresh_kind": self.refresh_kind,
-            "status": self.status,
-            "cut_token": None if self.cut_token is None else self.cut_token.to_dict(),
-            "requested_hard_generation": self.requested_hard_generation,
-            "requested_external_generation": self.requested_external_generation,
-            "target_epoch_number": self.target_epoch_number,
-            "target_epoch_id": self.target_epoch_id,
-            "started_at": self.started_at,
-            "updated_at": self.updated_at,
-            "result": self.result,
-            "candidate_snapshot_path": self.candidate_snapshot_path,
-            "basis_head_seq": self.basis_head_seq,
-            "owner_start_ticks": self.owner_start_ticks,
-            "owner_boot_id": self.owner_boot_id,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> RefreshPublicationClaim:
-        _artifact_version(payload, "refresh claim", path=path)
-        _reject_unknown_keys(payload, cls._KEYS, "refresh claim", path=path)
-        account = payload.get("account_scope_id")
-        if not isinstance(account, str):
-            raise CoherenceSchemaError("refresh claim: account_scope_id required", path=path)
-        cut = payload.get("cut_token")
-        if cut is not None and not isinstance(cut, Mapping):
-            raise CoherenceSchemaError("refresh claim: cut_token must be an object or null", path=path)
-        result = payload.get("result")
-        if result is not None and not isinstance(result, dict):
-            raise CoherenceSchemaError("refresh claim: result must be an object or null", path=path)
-        try:
-            return cls(
-                schema_version=SCHEMA_VERSION,
-                account_scope_id=validate_account_scope_id(account),
-                claim_id=_require_str(payload, "claim_id", "refresh claim", path=path),
-                owner_pid=_require_int(payload, "owner_pid", "refresh claim", minimum=1, path=path),
-                owner_pid_create_time=payload.get("owner_pid_create_time"),
-                refresh_kind=payload.get("refresh_kind"),
-                status=payload.get("status"),
-                cut_token=None if cut is None else RefreshCutToken.from_dict(cut, path=path),
-                requested_hard_generation=_require_int(
-                    payload, "requested_hard_generation", "refresh claim", minimum=0, path=path
-                ),
-                requested_external_generation=_require_int(
-                    payload, "requested_external_generation", "refresh claim", minimum=0, path=path
-                ),
-                target_epoch_number=payload.get("target_epoch_number"),
-                target_epoch_id=_optional_str(payload, "target_epoch_id", "refresh claim", path=path),
-                started_at=_require_timestamp(
-                    payload.get("started_at"), "started_at", "refresh claim", path=path
-                ),
-                updated_at=_require_timestamp(
-                    payload.get("updated_at"), "updated_at", "refresh claim", path=path
-                ),
-                result=result,
-                candidate_snapshot_path=_optional_str(
-                    payload, "candidate_snapshot_path", "refresh claim", path=path
-                ),
-                basis_head_seq=payload.get("basis_head_seq"),
-                # U01: additive-optional — pre-upgrade artifacts read as legacy
-                # (None) and fail closed at classification.
-                owner_start_ticks=payload.get("owner_start_ticks"),
-                owner_boot_id=payload.get("owner_boot_id"),
-            )
-        except CoherenceError as exc:
-            raise _attach_context(exc, path=path, account=account) from exc
-
-
-def claim_with_updates(claim: RefreshPublicationClaim, now: str | None = None, **changes: Any) -> RefreshPublicationClaim:
-    """Return a NEW validated claim with the supplied field changes."""
-
-    unknown = sorted(set(changes) - set(RefreshPublicationClaim._KEYS) - {"updated_at"})
-    if unknown:
-        raise CoherenceSchemaError(f"refresh claim: cannot update unknown fields {unknown}")
-    if "schema_version" in changes:
-        raise CoherenceSchemaError("refresh claim: schema_version cannot change")
-    payload = claim.to_dict()
-    payload.update(changes)
-    if "updated_at" not in changes:
-        payload["updated_at"] = now or utc_now()
-    return RefreshPublicationClaim.from_dict(payload)
 
 
 def new_claim_id() -> str:
     """Collision-resistant opaque refresh-claim identity."""
 
     return secrets.token_hex(16)
-
-
-def read_refresh_claim(paths: CoherencePaths) -> RefreshPublicationClaim | None:
-    """Read the fixed-path refresh claim.  Absent yields None; malformed
-    state fails closed (never best-effort)."""
-
-    if not paths.refresh_publication_path.exists():
-        return None
-    try:
-        with paths.refresh_publication_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except json.JSONDecodeError as exc:
-        raise CoherenceSchemaError(
-            f"refresh claim: malformed JSON: {exc}", path=paths.refresh_publication_path
-        ) from exc
-    if not isinstance(payload, Mapping):
-        raise CoherenceSchemaError(
-            "refresh claim: top-level JSON must be an object",
-            path=paths.refresh_publication_path,
-        )
-    claim = RefreshPublicationClaim.from_dict(payload, path=paths.refresh_publication_path)
-    if claim.account_scope_id != _account_from_paths(paths):
-        raise CoherenceAccountMismatchError(
-            "refresh claim account does not match the coherence paths account root",
-            path=paths.refresh_publication_path,
-            account_scope_id=claim.account_scope_id,
-        )
-    return claim
-
-
-def write_refresh_claim(
-    paths: CoherencePaths,
-    claim: RefreshPublicationClaim,
-    *,
-    expected_claim_id: str | None = None,
-    fs_ops: Any = None,
-) -> RefreshPublicationClaim:
-    """Durably replace the fixed-path refresh claim.
-
-    Exact-token guard: when ``expected_claim_id`` is supplied the on-disk
-    claim must be the same token (or absent/terminal replacement semantics
-    handled by the caller under the coherence mutex); a mismatch raises
-    ``ManifestConflictError`` and never overwrites.
-    """
-
-    from .durable_io import atomic_write_json_durable
-
-    if claim.account_scope_id != _account_from_paths(paths):
-        raise CoherenceAccountMismatchError(
-            "refresh claim account does not match the coherence paths account root",
-            path=paths.refresh_publication_path,
-            account_scope_id=claim.account_scope_id,
-        )
-    if expected_claim_id is not None:
-        current = read_refresh_claim(paths)
-        if current is None or current.claim_id != expected_claim_id:
-            raise ManifestConflictError(
-                "refresh claim token changed underneath writer",
-                path=paths.refresh_publication_path,
-                account_scope_id=claim.account_scope_id,
-            )
-    atomic_write_json_durable(paths.refresh_publication_path, claim.to_dict(), fs_ops=fs_ops)
-    return claim

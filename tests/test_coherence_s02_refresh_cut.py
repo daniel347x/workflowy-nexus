@@ -7,6 +7,7 @@ from functools import wraps
 from pathlib import Path
 
 import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 from coherence_harness import (
     ACCOUNT_A,
     RecordedSleep,
@@ -21,10 +22,10 @@ from coherence_harness import (
 from workflowy_mcp.coherence import (
     read_external_dirt,
     read_manifest,
-    read_refresh_claim,
     run_full_refresh,
 )
 from workflowy_mcp.coherence.errors import CoherenceError
+from workflowy_mcp.coherence.refresh_authority import _read_publication_record
 
 
 def async_test(function):
@@ -43,15 +44,15 @@ def _snapshot_dir(tmp_path: Path) -> Path:
 
 @async_test
 async def test_cut_then_settle_then_fetch_exact_order(tmp_path):
-    """Exact order: capture cut → persist claim → injected sleep → fetch."""
+    """Exact order: capture cut → store memory record → injected sleep → fetch."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     events: list[str] = []
 
     class OrderSleep:
         async def __call__(self, seconds: float) -> None:
-            # The claim (with its cut) must already be persisted, in the
+            # The record (with its cut) must already exist in memory, in the
             # settling state, BEFORE the delay begins.
-            claim = read_refresh_claim(paths)
+            claim = _read_publication_record(paths)
             assert claim is not None and claim.status == "settling"
             assert claim.cut_token is not None
             events.append(f"settle:{seconds}")
@@ -206,7 +207,7 @@ async def test_failed_fetch_clears_nothing_and_preserves_state(tmp_path):
     assert after.dirty_status.active is True
     dirt = read_external_dirt(paths)
     assert dirt is not None and dirt.active is True
-    claim = read_refresh_claim(paths)
+    claim = _read_publication_record(paths)
     assert claim is not None and claim.status == "failed"
 
 

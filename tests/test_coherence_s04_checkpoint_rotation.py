@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
+from test_cut_2a_publication import _publication_records_cleanup
 
 from coherence_harness import (
     ACCOUNT_A,
@@ -16,6 +18,7 @@ from coherence_harness import (
     s04_checkpoint_config,
     s04_install_base_manifest,
     s04_write_base_snapshot,
+    seed_publication_record,
 )
 
 from workflowy_mcp.coherence import (
@@ -23,11 +26,11 @@ from workflowy_mcp.coherence import (
     load_manifest_base_envelope,
     parse_journal_record_filename,
     read_manifest,
-    read_refresh_claim,
     run_checkpoint_rotation,
     run_full_refresh,
 )
 from workflowy_mcp.coherence import checkpoint as checkpoint_module
+from workflowy_mcp.coherence.refresh_authority import _read_publication_record, _write_claim_status
 
 
 def _snapshot_dir(tmp_path):
@@ -100,7 +103,7 @@ def test_not_due(tmp_path):
         )
     )
     assert result.status == "not_due"
-    assert read_refresh_claim(paths) is None
+    assert _read_publication_record(paths) is None
 
 
 def test_append_during_materialization_is_caught_up(tmp_path):
@@ -171,7 +174,7 @@ def test_continuously_advancing_head_defers_with_lineage_untouched(tmp_path):
     assert after.base_incorporated_through_seq == before.base_incorporated_through_seq
     assert after.journal_floor_seq == before.journal_floor_seq
     # The checkpoint claim was terminalized (failed), not left active.
-    claim = read_refresh_claim(paths)
+    claim = _read_publication_record(paths)
     assert claim is not None and claim.is_terminal and claim.status == "failed"
 
 
@@ -180,38 +183,7 @@ def test_full_refresh_claim_excludes_checkpoint(tmp_path):
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
 
-    from workflowy_mcp.carto_job_governance import current_process_identity
-    from workflowy_mcp.coherence.schema import (
-        RefreshPublicationClaim,
-        new_claim_id,
-        new_epoch_id,
-        utc_now,
-        write_refresh_claim,
-    )
-
-    owner_identity = current_process_identity()
-    now = utc_now()
-    claim = RefreshPublicationClaim(
-        schema_version=1,
-        account_scope_id=ACCOUNT_A,
-        claim_id=new_claim_id(),
-        owner_pid=owner_identity.pid,
-        owner_pid_create_time=owner_identity.create_time,
-        owner_start_ticks=owner_identity.start_ticks,
-        owner_boot_id=owner_identity.boot_id,
-        refresh_kind="system",
-        status="downloading",
-        cut_token=None,
-        requested_hard_generation=0,
-        requested_external_generation=0,
-        target_epoch_number=1,
-        target_epoch_id=new_epoch_id(),
-        started_at=now,
-        updated_at=now,
-        result=None,
-        candidate_snapshot_path=None,
-    )
-    write_refresh_claim(paths, claim)
+    claim = seed_publication_record(paths, status="downloading")
     result = asyncio.run(
         run_checkpoint_rotation(
             paths,
@@ -221,48 +193,23 @@ def test_full_refresh_claim_excludes_checkpoint(tmp_path):
     )
     assert result.status == "deferred_publisher_busy"
     # The checkpoint did NOT mint its own claim or queue behind the refresh.
-    assert read_refresh_claim(paths).claim_id == claim.claim_id
+    assert _read_publication_record(paths).claim_id == claim.claim_id
 
 
-def test_checkpoint_dedupes_onto_covering_checkpoint_claim(tmp_path):
+@pytest.mark.parametrize("basis_offset,covers", [(0, True), (1, True), (-1, False)])
+def test_checkpoint_dedupes_onto_covering_checkpoint_claim(tmp_path, basis_offset, covers):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
     manifest = read_manifest(paths, required=True)
 
-    from workflowy_mcp.carto_job_governance import current_process_identity
-    from workflowy_mcp.coherence.schema import (
-        RefreshPublicationClaim,
-        new_claim_id,
-        new_epoch_id,
-        utc_now,
-        write_refresh_claim,
-    )
-
-    owner_identity = current_process_identity()
-    now = utc_now()
-    claim = RefreshPublicationClaim(
-        schema_version=1,
-        account_scope_id=ACCOUNT_A,
-        claim_id=new_claim_id(),
-        owner_pid=owner_identity.pid,
-        owner_pid_create_time=owner_identity.create_time,
-        owner_start_ticks=owner_identity.start_ticks,
-        owner_boot_id=owner_identity.boot_id,
+    claim = seed_publication_record(
+        paths,
         refresh_kind="checkpoint",
         status="materializing",
         cut_token=None,
-        requested_hard_generation=0,
-        requested_external_generation=0,
-        target_epoch_number=1,
-        target_epoch_id=new_epoch_id(),
-        started_at=now,
-        updated_at=now,
-        result=None,
-        candidate_snapshot_path=None,
-        basis_head_seq=manifest.journal_head_seq,  # covers the due head
+        basis_head_seq=manifest.journal_head_seq + basis_offset,
     )
-    write_refresh_claim(paths, claim)
     result = asyncio.run(
         run_checkpoint_rotation(
             paths,
@@ -271,18 +218,18 @@ def test_checkpoint_dedupes_onto_covering_checkpoint_claim(tmp_path):
         )
     )
     assert result.status == "deferred_publisher_busy"
-    assert any("deduplicated" in warning for warning in result.warnings)
+    assert any("deduplicated" in warning for warning in result.warnings) is covers
+    assert _read_publication_record(paths).claim_id == claim.claim_id
 
 
-def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
+def test_stale_basis_epoch_rejection_discards_candidate(tmp_path, monkeypatch):
     """§11.4: an epoch cut racing the checkpoint defers it — never a stale
     publication, never hard dirt.
 
     The shared publication claim serializes the two epoch publishers, so a
     full refresh cannot win WHILE the checkpoint's claim is live (it would
-    correctly wait).  The reachable race is the dead-owner path: the
-    checkpoint's claim is terminalized underneath it (exactly what dead-owner
-    recovery does when an owner dies mid-materialization), the refresh wins
+    correctly wait). The fixture terminalizes the parked checkpoint's
+    in-memory record underneath it; a successor refresh in this process wins
     and publishes E+1, and the checkpoint's next exact-token write fails —
     the checkpoint DEFERS (never publishes its stale candidate).
     """
@@ -290,6 +237,22 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
+
+    # DI40KK: the later basis guard also defers a writer whose token store
+    # was wrongly admitted. Observe that exact-token crossing directly.
+    from workflowy_mcp.coherence import refresh_authority as authority
+    foreign_stores = []
+    real_store = authority._store_publication_record
+    def observe_store(paths_arg, record, *, expected_claim_id=None):
+        current = authority._read_publication_record(paths_arg)
+        foreign = expected_claim_id is not None and (
+            current is None or current.claim_id != expected_claim_id
+        )
+        result = real_store(paths_arg, record, expected_claim_id=expected_claim_id)
+        if foreign:
+            foreign_stores.append(expected_claim_id)
+        return result
+    monkeypatch.setattr(authority, "_store_publication_record", observe_store)
 
     real_write = checkpoint_module.write_snapshot_candidate
     raced = {"done": False}
@@ -302,24 +265,13 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
             payload = s02_make_export([s02_node("a")])
 
             def _refresh():
-                from workflowy_mcp.coherence.schema import (
-                    claim_with_updates,
-                    read_refresh_claim,
-                    write_refresh_claim,
-                )
-
-                # Dead-owner path: terminalize the checkpoint's claim, then
+                # Fixture turnover: terminalize the checkpoint's record, then
                 # win the next acquisition and publish E+1.
-                current = read_refresh_claim(paths)
+                current = _read_publication_record(paths)
                 if current is not None:
-                    write_refresh_claim(
-                        paths,
-                        claim_with_updates(
-                            current,
-                            status="failed",
-                            result={"recovered_dead_owner": True},
-                        ),
-                    )
+                    asyncio.run(_write_claim_status(
+                        paths, current, "failed", result={"fixture_turnover": True},
+                    ))
                 asyncio.run(
                     run_full_refresh(
                         paths=paths,
@@ -353,8 +305,9 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path):
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1
     assert manifest.dirty_status.active is False
-    claim = read_refresh_claim(paths)
+    claim = _read_publication_record(paths)
     assert claim is not None and claim.is_terminal
+    assert foreign_stores == []
 
 
 def test_candidate_write_failure_keeps_old_lineage(tmp_path):
@@ -490,39 +443,6 @@ def test_retirement_cleanup_failure_warns_but_epoch_is_coherent(tmp_path):
     assert _journal_sequences(paths) == []
 
 
-def test_claim_terminal_write_failure_is_warning_only(tmp_path):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    _based_manifest(paths, tmp_path)
-    s04_append_n(paths, 3)
-
-    from workflowy_mcp.coherence import checkpoint as cp
-
-    real_status = cp._write_claim_status
-    calls = {"n": 0}
-
-    async def _status_fail_on_terminal(*args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] >= 2:  # the post-publish 'completed' terminal write
-            raise OSError("injected terminal-write failure")
-        return await real_status(*args, **kwargs)
-
-    cp._write_claim_status = _status_fail_on_terminal
-    try:
-        result = asyncio.run(
-            run_checkpoint_rotation(
-                paths,
-                snapshot_dir=_snapshot_dir(tmp_path),
-                config=s04_checkpoint_config(record_threshold=2),
-            )
-        )
-    finally:
-        cp._write_claim_status = real_status
-    assert result.status == "published", result.warnings
-    assert any("terminal write failed" in warning for warning in result.warnings)
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 1
-
-
 def test_bootstrap_manifest_without_base_fails_cleanly(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     s04_append_n(paths, 3)  # journal records on a bootstrap manifest (no base)
@@ -605,6 +525,6 @@ def test_due_state_revalidated_after_claim_acquisition_no_empty_checkpoint(tmp_p
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1
     # A's claim terminalized explicitly as a non-publication disposition.
-    claim = read_refresh_claim(paths)
+    claim = _read_publication_record(paths)
     assert claim is not None and claim.is_terminal and claim.status == "completed"
     assert (claim.result or {}).get("not_due") is True

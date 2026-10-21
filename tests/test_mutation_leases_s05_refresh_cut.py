@@ -1,4 +1,4 @@
-"""Persisted cut compatibility and compat-patch generation preservation."""
+"""Compat-patch generation preservation; cut serialization is retired."""
 
 from __future__ import annotations
 
@@ -8,60 +8,8 @@ from mutation_lease_harness import ACCOUNT_A, NOW, async_test, make_lease_env, n
 
 from workflowy_mcp.coherence.refresh_authority import run_compat_patch
 from workflowy_mcp.coherence.schema import (
-    REFRESH_CUT_SCHEMA_VERSION, RefreshCutToken, read_manifest, read_external_dirt,
+    read_manifest, read_external_dirt,
 )
-
-
-def test_v1_cut_reads_as_empty_token_set():
-    v1 = {
-        "schema_version": 1,
-        "account_scope_id": ACCOUNT_A,
-        "epoch_number": 3,
-        "epoch_id": "e" * 32,
-        "journal_head_seq": 9,
-        "hard_barrier_generation": 2,
-        "external_dirt_generation": 1,
-        "captured_at": NOW,
-    }
-    cut = RefreshCutToken.from_dict(v1)
-    assert cut.barrier_required_lease_ids == ()
-    assert cut.schema_version == REFRESH_CUT_SCHEMA_VERSION
-    assert cut.to_dict()["barrier_required_lease_ids"] == []
-    assert cut.to_dict()["schema_version"] == REFRESH_CUT_SCHEMA_VERSION
-
-
-def test_v2_roundtrip_and_strictness():
-    cut = RefreshCutToken(
-        schema_version=REFRESH_CUT_SCHEMA_VERSION,
-        account_scope_id=ACCOUNT_A,
-        epoch_number=3,
-        epoch_id="e" * 32,
-        journal_head_seq=9,
-        hard_barrier_generation=2,
-        external_dirt_generation=1,
-        captured_at=NOW,
-        barrier_required_lease_ids=("1" * 32, "2" * 32),
-    )
-    decoded = RefreshCutToken.from_dict(cut.to_dict())
-    assert decoded == cut
-    from workflowy_mcp.coherence.errors import UnsupportedCoherenceSchemaError
-
-    with pytest.raises(UnsupportedCoherenceSchemaError):
-        RefreshCutToken.from_dict({**cut.to_dict(), "schema_version": 99})
-    from workflowy_mcp.coherence.errors import CoherenceSchemaError
-
-    with pytest.raises(CoherenceSchemaError):
-        RefreshCutToken(
-            schema_version=REFRESH_CUT_SCHEMA_VERSION,
-            account_scope_id=ACCOUNT_A,
-            epoch_number=3,
-            epoch_id="e" * 32,
-            journal_head_seq=9,
-            hard_barrier_generation=2,
-            external_dirt_generation=1,
-            captured_at=NOW,
-            barrier_required_lease_ids=("2" * 32, "1" * 32),
-        )
 
 
 async def _compat_preservation_witness(root):

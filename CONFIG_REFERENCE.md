@@ -28,6 +28,8 @@ Resolution order (first match wins):
 | `websocket` | object | no | GLIMPSE WebSocket server settings (currently hardcoded to localhost:8765 on the server side; this section is reserved for future configurability). |
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
+| `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
+| `mutationLockLongLivedRetryAfterSeconds` | float | no | Default 60.0, positive; retry advice for long-lived holders and Cartographer launch conflicts when no usable completion estimate exists. It never expires, releases or kills a holder, and it is not an acquisition wait bound. |
 
 ### `paths`
 
@@ -36,7 +38,7 @@ All optional. If a field is omitted, the server falls back to portable per-user 
 | Field | Type | Notes |
 |---|---|---|
 | `nexusRunsBase` | string | Base directory for NEXUS run artifacts (terrain JSON, gem JSON, journals). |
-| `cartographerJobsDir` | string | Directory for detached CARTO_REFRESH job JSON files (status, progress, cancellation flags). |
+| `cartographerJobsDir` | string | Directory for Cartographer job JSON files and the whole account coherence artifact set, including `.coherence/<account>/writer.lock`. All full entries for that account use the same configured root; relocation is an offline move of the whole set, not a second writer domain. |
 | `cartographerFileRefreshDir` | string | Directory for per-file Cartographer F12 refresh artifacts. |
 | `windsurfExeCandidates` | list of strings | Ordered list of candidate paths to `Windsurf.exe` for F9 "open node in editor". The server tries each in order, then falls back to standard install locations. Omit if you don't use F9. |
 
@@ -84,6 +86,8 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_API_URL` | API base URL |
 | `WORKFLOWY_TIMEOUT` | Request timeout in seconds |
 | `WORKFLOWY_MAX_RETRIES` | Max retry attempts |
+| `MUTATION_LOCK_ACQUIRE_TIMEOUT_SECONDS` | `mutationLockAcquireTimeoutSeconds` |
+| `MUTATION_LOCK_LONG_LIVED_RETRY_AFTER_SECONDS` | `mutationLockLongLivedRetryAfterSeconds` |
 | `DEBUG` | Debug mode (truthy: `1`, `true`, `yes`, `on`) |
 | `LOG_LEVEL` | Log level (`DEBUG`, `INFO`, `WARN`, `ERROR`) |
 | `NEXUS_RUNS_BASE` | `paths.nexusRunsBase` |
@@ -93,6 +97,15 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_WS_PORT` | `websocket.port` |
 | `WORKFLOWY_WS_RECONNECT_DELAY_MS` | `timing.websocketReconnectDelayMs` |
 | `WORKFLOWY_CARTO_JOBS_POLL_INTERVAL_MS` | `timing.cartoJobsPollIntervalMs` |
+| `WORKFLOWY_MCP_TRANSPORT` | Package/console entry selector; unset or blank defaults to `shim`. `shim` uses the stdio proxy, `stdio` the maintained guarded full stdio server, `http` (also `streamable-http` / `streamable_http`) the guarded HTTP daemon. Values are stripped/lowercased; `--transport` wins, including an explicit blank. Unknown values warn on stderr and use the shim. Does not change `workflowy-mcp-shim`. |
+| `WORKFLOWY_MCP_HTTP_DIAL_HOST` | Existing concrete client destination override; takes precedence over the bind-host fallback, including with `--host`. Only a native shim dialing loopback (numeric loopback or `localhost`) may spawn a local daemon; WSL and non-loopback destinations are attach-only and use `daemon_unavailable` with the native-host remedy when absent. No DNS/interface discovery. |
+| `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S` | Seconds; default/floor 3600, lengthenable without an upper cap. Effective max with finite positive `WORKFLOWY_MCP_SHIM_CALL_TIMEOUT_S` and the requesting shim's call/drain bound. Invalid/short values warn and use the safe floor. Expiry cancels the restart attempt, never admitted work; the daemon resumes admitting. |
+| `WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1` | Test suite only: exact value `1` skips only the WSL full-server/broker refusal, never the writer guard or WSL classification. Not a deployment flag. |
+
+The existing shim call timeout remains 900 seconds by default (`0` disables it);
+the spawn timeout remains 90 seconds. Neither shortens the drain bound. Attach
+and control waits allow the effective drain bound plus two spawn budgets; the
+ordinary forwarded-call timeout keeps its existing meaning.
 
 ## Validation
 
