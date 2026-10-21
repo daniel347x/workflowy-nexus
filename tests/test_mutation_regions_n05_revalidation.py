@@ -43,7 +43,6 @@ async def test_w4_establish_reuses_boundary_without_yield_or_adoption(tmp_path, 
     async with operations.cache_operation_boundary(client, "w4") as boundary:
         def forbidden(*args, **kwargs):
             raise AssertionError("admission adopted or ran an unnecessary cancellation check")
-        monkeypatch.setattr(client, "_adopt_coherence_head", forbidden)
         resumed = []
         asyncio.get_running_loop().call_soon(resumed.append, True)
         assert await operations.establish_admission_snapshot(client, "different-label", cancel_check=forbidden) is boundary
@@ -63,7 +62,6 @@ async def test_w4_proof_only_capture_preserves_execution_and_boundary_context(tm
             latest = _publish_parent(client, "p", "g")
             def forbidden(*args, **kwargs):
                 raise AssertionError("proof snapshot adopted or reread boundary status")
-            monkeypatch.setattr(client, "_adopt_coherence_head", forbidden)
             monkeypatch.setattr(client, "_coherence_boundary_status", forbidden)
             proof = await operations.rebase_during_admission(client, "proof", install=False)
             assert proof.view is latest and proof.view is not boundary.view

@@ -48,7 +48,6 @@ def setup(monkeypatch, *, status=None, nodes=None):
     client.get_node = AsyncMock(side_effect=AssertionError("no live node GET"))
     client.update_node = AsyncMock(side_effect=AssertionError("no writes"))
     client.create_node = AsyncMock(side_effect=AssertionError("no writes"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     config = AsyncMock(return_value=(["dock"], [], None, {"note_session_local_postfixes": ["local"]}))
@@ -166,7 +165,6 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     assert X not in by_id and H not in by_id
     builder.assert_called_once()
     config.assert_awaited_once()
-    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
@@ -226,7 +224,6 @@ def test_closed_flag_contract_before_any_cache_or_config_work(monkeypatch, param
     result = dispatch(**params)
     assert result["success"] is False
     assert result["error"]["code"] in ("invalid_parameter_type", "invalid_enum_value", "forbidden_parameter")
-    client._adopt_coherence_head.assert_not_awaited()
     config.assert_not_awaited()
 
 
@@ -258,7 +255,6 @@ def test_snapshot_publication_elsewhere_cannot_change_metrics_or_traversal(monke
     result = dispatch(detail="full", recursive=True, include_completed=True)
     assert result["root_metrics"]["descendant_count"] == 8
     assert len(result["rows"]) == 6
-    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_public_schema_and_examples_disclose_boundaries_metrics_and_no_paging():

@@ -20,7 +20,6 @@ import math
 import ntpath
 import os
 import re
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -93,14 +92,10 @@ PHASE_C_ORIGIN_MATRIX = {
         "work": "CARTO_BULK_APPLY",
         "freshness": "PRE",
     },
-    "L11": {
-        "origin": "_launch_phase8_refresh_via_authority",
-        "work": "CARTO_REFRESH",
-        "freshness": "INHERIT",
-    },
     "Q1": {"origin": "_lightning_rod_mutate_beacons", "work": "Q3_LEASE", "freshness": "NONE"},
     "Q2": {"origin": "_beacon_sync_node_impl", "work": "Q3_LEASE", "freshness": "NONE"},
     "Q3": {"origin": "update_beacon_from_node", "work": "Q3_LEASE", "freshness": "NONE"},
+    "Q4": {"origin": "_beacon_fix_impl", "work": "Q3_LEASE", "freshness": "NONE"},
     "N1": {
         "origin": "refresh_file_node_beacons:directory_reroute",
         "work": "NESTED",
@@ -121,7 +116,6 @@ PHASE_C_ORIGIN_MATRIX = {
         "work": "NESTED",
         "freshness": "INHERIT",
     },
-    "N5": {"origin": "weave_worker:bootstrap", "work": "WORKER", "freshness": "INHERIT"},
     "N6": {"origin": "_handle_open_node_in_windsurf", "work": "READ_ONLY", "freshness": "NONE"},
     "R1": {"origin": "retired_file_sync", "work": "RETIRED", "freshness": "NONE"},
     "R2": {"origin": "retired_folder_sync", "work": "RETIRED", "freshness": "NONE"},
@@ -264,56 +258,6 @@ class CleanupAttemptResult:
     ]
     artifact_paths: tuple[str, ...] = ()
     detail: str | None = None
-
-
-@dataclass(frozen=True)
-class SpawnRollbackResult:
-    """Ownership and exact-cleanup result from one launcher rollback transaction."""
-
-    ownership: Literal[
-        "launcher_owned",
-        "worker_owned",
-        "already_absent",
-        "token_mismatch_or_ambiguous",
-        "unknown_owner",
-    ]
-    claim_id: str
-    cleanup: CleanupAttemptResult | None = None
-    artifact_paths: tuple[str, ...] = ()
-    detail: str | None = None
-
-    @property
-    def outcome(self) -> str:
-        if self.ownership == "worker_owned":
-            return "worker_owned"
-        if self.ownership == "already_absent":
-            return "already_absent"
-        if self.ownership != "launcher_owned":
-            return self.ownership
-        if self.cleanup is None:
-            return "launcher_claim_preserved"
-        if self.cleanup.status == "released":
-            return "finalized"
-        return self.cleanup.status
-
-    def to_dict(self) -> dict[str, Any]:
-        cleanup = self.cleanup
-        return {
-            "ownership": self.ownership,
-            "claim_id": self.claim_id,
-            "outcome": self.outcome,
-            "artifact_paths": list(self.artifact_paths),
-            "detail": self.detail,
-            "cleanup": (
-                {
-                    "status": cleanup.status,
-                    "artifact_paths": list(cleanup.artifact_paths),
-                    "detail": cleanup.detail,
-                }
-                if cleanup is not None
-                else None
-            ),
-        }
 
 
 class _PostClaimAdmissionFailure(BaseException):
@@ -2478,45 +2422,6 @@ def carto_cancel_requested(job_file: str | os.PathLike[str]) -> bool:
     }
 
 
-def finalize_cancelled_job_claim(
-    job_file: str | os.PathLike[str],
-    claim_id: str,
-    *,
-    jobs_root: str | os.PathLike[str] | None = None,
-    allow_legacy_cancelled: bool = False,
-    diagnostic: Callable[[str], Any] | None = None,
-) -> str:
-    """Persist token-verified cancellation outcome before claim release."""
-
-    path = Path(job_file)
-    root = governance_paths(jobs_root or path.parent).jobs_root
-    try:
-        job = _read_job_payload(path)
-    except Exception:
-        job = {"id": path.stem, "type": "CARTO_REFRESH"}
-    job_id = str(job.get("id") or path.stem)
-    sentinel_present = cancellation_sentinel_path(job_id, root).exists()
-    legacy_cancelled = (
-        allow_legacy_cancelled and str(job.get("status") or "").strip().lower() == "cancelled"
-    )
-    if sentinel_present or legacy_cancelled:
-        status = "cancelled"
-    else:
-        status = "failed"
-        job["error"] = "cancellation sentinel vanished before finalization"
-        _emit(None, job["error"], diagnostic)
-    job["status"] = status
-    job["updated_at"] = utc_now_iso()
-    if not merge_write_carto_job_status(path, job):
-        _emit(
-            None,
-            f"Failed to persist '{status}' before finalizing claim '{claim_id}'.",
-            diagnostic,
-        )
-    finalize_claim(claim_id, root, diagnostic=diagnostic)
-    return status
-
-
 async def finalize_cancelled_job_claim_async(
     job_file: str | os.PathLike[str],
     claim_id: str,
@@ -4237,16 +4142,6 @@ def load_usable_nodes_export_snapshot(
     return result
 
 
-def _merge_job_identity(job_file: Path, updates: Mapping[str, Any]) -> None:
-    try:
-        current = _read_json(job_file)
-    except Exception:
-        current = {}
-    current.update(dict(updates))
-    current["updated_at"] = utc_now_iso()
-    merge_write_carto_job_status(job_file, current)
-
-
 def _persist_terminal_job(
     job_file: Path, status: str, error: str | None = None, **extra: Any
 ) -> None:
@@ -4283,346 +4178,6 @@ def _persist_governance_cleanup_failure(
         combined = f"Primary operation failed: {primary_error}. {cleanup_text}"
     _persist_terminal_job(job_file, terminal_status, combined)
     return combined
-
-
-async def _transition_to_spawning(
-    claim_id: str,
-    job_file: Path,
-    jobs_root: Path,
-    *,
-    cancel_check: Callable[[], Any] | None = None,
-) -> dict[str, Any]:
-    paths = governance_paths(jobs_root)
-    async with async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
-        matches = []
-        for path in _find_claim_files(paths):
-            try:
-                claim = read_claim(path)
-            except Exception:
-                continue
-            if claim.get("claim_id") == claim_id:
-                matches.append((path, claim))
-        if len(matches) != 1:
-            raise RuntimeError("Governed claim vanished before spawn handoff.")
-        path, claim = matches[0]
-        claim["handoff_state"] = "spawning"
-        claim["spawn_started_at"] = utc_now_iso()
-        claim["execution_owner"] = "launcher"
-        write_claim(claim, paths.jobs_root)
-        _merge_job_identity(
-            job_file,
-            {
-                "status": "spawning",
-                "handoff_state": "spawning",
-                "spawn_started_at": claim["spawn_started_at"],
-                "execution_owner": "launcher",
-            },
-        )
-        return claim
-
-
-def _find_spawn_claim_locked(
-    claim_id: str,
-    jobs_root: Path,
-) -> tuple[Path, dict[str, Any]] | None:
-    """Resolve one exact spawn claim while ``admission.mutex`` is held."""
-
-    paths = governance_paths(jobs_root)
-    matches: list[tuple[Path, dict[str, Any]]] = []
-    for path in _find_claim_files(paths):
-        try:
-            claim = read_claim(path)
-        except Exception:
-            continue
-        if claim.get("claim_id") == claim_id:
-            matches.append((path, claim))
-    return matches[0] if len(matches) == 1 else None
-
-
-def _detached_worker_owns_claim(claim: Mapping[str, Any]) -> bool:
-    return claim.get("execution_owner") == "detached_worker"
-
-
-async def _record_spawned_worker(
-    claim_id: str,
-    job_file: Path,
-    jobs_root: Path,
-    pid: int,
-) -> None:
-    paths = governance_paths(jobs_root)
-
-    # Adoption may beat the launcher's post-Popen bookkeeping. Check ownership
-    # before the failure-prone child metadata lookup; an adopted worker needs no
-    # launcher repair and must never be rolled back because that lookup failed.
-    async with async_os_lock(paths.admission_mutex):
-        target = _find_spawn_claim_locked(claim_id, jobs_root)
-        if target is None or _detached_worker_owns_claim(target[1]):
-            return
-        if target[1].get("handoff_state") != "spawning":
-            return
-
-    # U01 S10: probe the CHILD through the ONE identity primitive (never a
-    # bare psutil create-time call); an unreadable child identity
-    # (psutil.NoSuchProcess / ProcessIdentityError) propagates exactly as
-    # today's create_time() failure does into the post-Popen rollback.
-    child_identity = read_process_identity(int(pid))
-    async with async_os_lock(paths.admission_mutex):
-        target = _find_spawn_claim_locked(claim_id, jobs_root)
-        if target is None:
-            return
-        _path, claim = target
-        if _detached_worker_owns_claim(claim):
-            return
-        if claim.get("handoff_state") != "spawning" or claim.get("execution_owner") != "launcher":
-            return
-        # All four owner fields come from the SAME ProcessIdentity — a claim
-        # whose pid and stable fields described different processes would be
-        # a spec violation.
-        claim["pid"] = child_identity.pid
-        claim["pid_create_time"] = float(child_identity.create_time)
-        claim["pid_start_ticks"] = child_identity.start_ticks
-        claim["pid_boot_id"] = child_identity.boot_id
-        claim["execution_owner"] = "detached_worker"
-        write_claim(claim, paths.jobs_root)
-        # Identity-only mirror: never write status from this stale post-Popen side.
-        _merge_job_identity(
-            job_file,
-            {
-                "pid": child_identity.pid,
-                "pid_create_time": float(child_identity.create_time),
-                "pid_start_ticks": child_identity.start_ticks,
-                "pid_boot_id": child_identity.boot_id,
-                "execution_owner": "detached_worker",
-            },
-        )
-
-
-async def _rollback_spawn_failure_if_launcher_owned(
-    *,
-    claim_id: str,
-    job_file: Path,
-    jobs_root: Path,
-    error: BaseException,
-    cancelled: bool,
-) -> SpawnRollbackResult:
-    """Classify ownership and rollback one exact launcher claim under the mutex."""
-
-    paths = governance_paths(jobs_root)
-    async with async_os_lock(paths.admission_mutex):
-        matches: list[tuple[Path, dict[str, Any]]] = []
-        unreadable: list[str] = []
-        try:
-            job_id = str(_read_json(job_file).get("id") or "")
-        except Exception:
-            job_id = ""
-        suffix_candidates = set(_claim_candidates_for_job(paths, job_id)) if job_id else set()
-        replacement_paths: list[str] = []
-        for path in _find_claim_files(paths):
-            try:
-                candidate = read_claim(path)
-            except Exception:
-                unreadable.append(str(path))
-                continue
-            if candidate.get("claim_id") == claim_id:
-                matches.append((path, candidate))
-            elif path in suffix_candidates:
-                replacement_paths.append(str(path))
-
-        if not matches and not unreadable and not replacement_paths:
-            return SpawnRollbackResult(
-                "already_absent",
-                claim_id,
-                cleanup=CleanupAttemptResult("already_absent"),
-            )
-        if len(matches) != 1 or unreadable or replacement_paths:
-            artifact_paths = tuple(
-                [str(path) for path, _claim in matches] + unreadable + replacement_paths
-            )
-            return SpawnRollbackResult(
-                "token_mismatch_or_ambiguous",
-                claim_id,
-                artifact_paths=artifact_paths,
-                detail=(
-                    f"claim_id resolved to {len(matches)} exact claims with "
-                    f"{len(unreadable)} unreadable and {len(replacement_paths)} "
-                    "replacement claim artifacts"
-                ),
-            )
-
-        claim_path, current = matches[0]
-        artifact_paths = (str(claim_path),)
-        if _detached_worker_owns_claim(current):
-            # C.3 or worker adoption won. The detached worker now owns terminal
-            # status and claim finalization; stale launcher state is nonfatal.
-            return SpawnRollbackResult(
-                "worker_owned",
-                claim_id,
-                artifact_paths=artifact_paths,
-            )
-        if current.get("execution_owner") != "launcher":
-            return SpawnRollbackResult(
-                "unknown_owner",
-                claim_id,
-                artifact_paths=artifact_paths,
-                detail=f"unexpected execution_owner={current.get('execution_owner')!r}",
-            )
-
-        # Seal the launcher-owned terminal decision against a late worker
-        # adoption before attempting tombstone publication. ``running`` with a
-        # launcher owner is already the valid in-process-owner shape, and worker
-        # adoption therefore rejects it if exact cleanup remains blocked.
-        current["handoff_state"] = "running"
-        try:
-            write_claim(current, paths.jobs_root)
-        except Exception as exc:
-            return SpawnRollbackResult(
-                "unknown_owner",
-                claim_id,
-                artifact_paths=artifact_paths,
-                detail=f"could not seal launcher rollback against adoption: {exc}",
-            )
-
-        if cancelled:
-            _persist_terminal_job(job_file, "cancelled", str(error))
-        else:
-            _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {error}")
-        cleanup = _finalize_claim_locked_outcome(claim_id, paths.jobs_root)
-        return SpawnRollbackResult(
-            "launcher_owned",
-            claim_id,
-            cleanup=cleanup,
-            artifact_paths=cleanup.artifact_paths or artifact_paths,
-            detail=cleanup.detail,
-        )
-
-
-async def _spawn_governed_worker(
-    *,
-    claim: Mapping[str, Any],
-    job_file: Path,
-    log_file: Path,
-    jobs_root: Path,
-    worker_script: str | os.PathLike[str],
-    worker_mode: str,
-    env: Mapping[str, str],
-    popen_factory: Callable[..., Any],
-) -> dict[str, Any]:
-    process: Any | None = None
-    try:
-        if carto_cancel_requested(job_file):
-            raise asyncio.CancelledError("CARTO cancellation requested before spawn")
-        await _transition_to_spawning(str(claim["claim_id"]), job_file, jobs_root)
-        log_handle = open(log_file, "a", encoding="utf-8")
-        cmd = [
-            sys.executable,
-            str(worker_script),
-            "--mode",
-            worker_mode,
-            "--carto-job-file",
-            str(job_file),
-        ]
-        process = popen_factory(
-            cmd,
-            env=dict(env),
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
-            start_new_session=sys.platform != "win32",
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-        )
-        await _record_spawned_worker(str(claim["claim_id"]), job_file, jobs_root, int(process.pid))
-        return {"success": True, "pid": int(process.pid)}
-    except BaseException as exc:
-        cancelled = isinstance(exc, asyncio.CancelledError) or carto_cancel_requested(job_file)
-        rollback = await _rollback_spawn_failure_if_launcher_owned(
-            claim_id=str(claim["claim_id"]),
-            job_file=job_file,
-            jobs_root=jobs_root,
-            error=exc,
-            cancelled=cancelled,
-        )
-        rollback_payload = rollback.to_dict()
-        if rollback.ownership == "worker_owned":
-            LOGGER.warning(
-                "Launcher bookkeeping failed after detached worker ownership for claim %s; "
-                "worker lifecycle preserved: %s",
-                claim["claim_id"],
-                exc,
-            )
-            return {
-                "success": True,
-                "pid": int(process.pid) if process is not None else None,
-                "launcher_bookkeeping_warning": str(exc),
-                "rollback_outcome": rollback_payload,
-            }
-
-        cleanup = rollback.cleanup
-        if rollback.ownership == "launcher_owned" and cleanup is not None:
-            if cleanup.status == "blocked":
-                paths = governance_paths(jobs_root)
-                # admission.mutex was released by the rollback transaction.
-                # Register only the exact claim token; the existing persistent
-                # supervisor remains the sole process-local recovery authority.
-                _queue_claim_finalize_obligation(
-                    claim_id=str(claim["claim_id"]),
-                    paths=paths,
-                    write_tombstone=True,
-                    now_epoch=None,
-                    atomic_writer=atomic_write_json,
-                    unlink_fn=None,
-                    diagnostic=None,
-                    artifact_paths=cleanup.artifact_paths or rollback.artifact_paths,
-                )
-                cleanup_error = GovernanceCleanupError(
-                    f"Worker spawn/bookkeeping failed for claim {claim['claim_id']}: {exc}. "
-                    f"Exact launcher rollback remains blocked: "
-                    f"{cleanup.detail or 'no additional diagnostic'}. "
-                    "Automatic cleanup retry remains active.",
-                    artifact_paths=cleanup.artifact_paths or rollback.artifact_paths,
-                )
-                combined = _persist_governance_cleanup_failure(
-                    job_file,
-                    cleanup_error,
-                    primary_error=exc,
-                    terminal_status="cancelled" if cancelled else "failed",
-                )
-                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                    raise
-                return {
-                    "success": False,
-                    "error_kind": "governance_cleanup_required",
-                    "error": combined,
-                    "blocking_artifacts": list(cleanup_error.artifact_paths),
-                    "rollback_outcome": rollback_payload,
-                }
-            if cleanup.status == "token_mismatch_or_ambiguous":
-                rollback = SpawnRollbackResult(
-                    "token_mismatch_or_ambiguous",
-                    rollback.claim_id,
-                    cleanup=cleanup,
-                    artifact_paths=cleanup.artifact_paths,
-                    detail=cleanup.detail,
-                )
-                rollback_payload = rollback.to_dict()
-
-        if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-            raise
-        if rollback.ownership in {"token_mismatch_or_ambiguous", "unknown_owner"}:
-            return {
-                "success": False,
-                "error_kind": "governance_state_unclassifiable",
-                "error": (
-                    f"Worker spawn failed: {exc}. Launcher rollback preserved all artifacts: "
-                    f"{rollback.detail or rollback.artifact_paths}."
-                ),
-                "blocking_artifacts": list(rollback.artifact_paths),
-                "rollback_outcome": rollback_payload,
-            }
-        return {
-            "success": False,
-            "error": f"Worker spawn failed: {exc}",
-            "rollback_outcome": rollback_payload,
-        }
 
 
 def _governance_cleanup_launch_result(
@@ -4864,83 +4419,6 @@ async def launch_carto_refresh_job(
     return ack
 
 
-# @beacon[
-#   id=carto-governance@worker-claim-adoption,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,mci-lease-carto,
-#   kind=ast,
-#   comment=Detached-worker first-action claim adoption by job-id suffix plus claim-id verification, serialized against sweep/reap before client construction or cache bootstrap.,
-# ]
-def adopt_carto_worker_claim(
-    job_file: str | os.PathLike[str],
-    *,
-    pid: int | None = None,
-    pid_create_time: float | None = None,
-    pid_start_ticks: int | None = None,
-    pid_boot_id: str | None = None,
-) -> dict[str, Any]:
-    job_path = Path(job_file)
-    job = _read_json(job_path)
-    job_id = str(job.get("id") or "")
-    claim_id = str(job.get("claim_id") or "")
-    if not job_id or not claim_id:
-        raise GovernanceConflictError("CARTO job JSON lacks id/claim_id; worker adoption refused.")
-    paths = governance_paths(job_path.parent)
-    candidates = (
-        list(paths.claims_dir.glob(f"*.{job_id}.lock.json")) if paths.claims_dir.exists() else []
-    )
-    if len(candidates) != 1:
-        raise GovernanceConflictError(
-            f"Expected one claim suffix match for job '{job_id}', found {len(candidates)}; zero mutation work allowed."
-        )
-    owner_identity = _caller_identity_or_defaults(
-        pid=pid,
-        pid_create_time=pid_create_time,
-        pid_start_ticks=pid_start_ticks,
-        pid_boot_id=pid_boot_id,
-    )
-    with os_lock(paths.admission_mutex):
-        claim = read_claim(candidates[0])
-        if claim.get("claim_id") != claim_id:
-            raise GovernanceConflictError(
-                "Claim-id mismatch during worker adoption; zero mutation work allowed."
-            )
-        # U01 C5 (R2 self-authority): pid equal AND the claim's stable fields
-        # — when present — exactly equal the adopting worker's; a legacy claim
-        # (no stable fields) decides on pid equality alone; the epoch
-        # create-time is never consulted.
-        same_owner = _stored_identity_matches_current(
-            StoredOwnerIdentity.from_claim_dict(claim), owner_identity
-        ) and claim.get("execution_owner") == "detached_worker"
-        if claim.get("handoff_state") in {"preparing", "spawning"}:
-            # U01 S3: all four owner fields from the ONE worker identity.
-            claim["pid"] = owner_identity.pid
-            claim["pid_create_time"] = float(owner_identity.create_time)
-            claim["pid_start_ticks"] = owner_identity.start_ticks
-            claim["pid_boot_id"] = owner_identity.boot_id
-            claim["handoff_state"] = "running"
-            claim["execution_owner"] = "detached_worker"
-            write_claim(claim, paths.jobs_root)
-        elif claim.get("handoff_state") == "running" and same_owner:
-            pass
-        else:
-            raise GovernanceConflictError(
-                "Claim belongs to another worker identity; zero mutation work allowed."
-            )
-        _merge_job_identity(
-            job_path,
-            {
-                "status": "running",
-                "handoff_state": "running",
-                "pid": owner_identity.pid,
-                "pid_create_time": float(owner_identity.create_time),
-                "pid_start_ticks": owner_identity.start_ticks,
-                "pid_boot_id": owner_identity.boot_id,
-                "execution_owner": "detached_worker",
-            },
-        )
-        return {"job": _read_json(job_path), "claim": claim, "claim_path": str(candidates[0])}
-
-
 __all__ = [
     "AdmissionBusyTimeoutError",
     "AdmissionRefusal",
@@ -4975,7 +4453,6 @@ __all__ = [
     "acquire_q3_leases_locked",
     "admit_carto_job",
     "admit_carto_job_locked",
-    "adopt_carto_worker_claim",
     "async_os_lock",
     "atomic_write_json",
     "build_claim",
@@ -5000,7 +4477,6 @@ __all__ = [
     "derive_dedupe_key",
     "derive_preparation_input_digest",
     "derive_region_key",
-    "finalize_cancelled_job_claim",
     "finalize_cancelled_job_claim_async",
     "finalize_claim",
     "finalize_claim_async",

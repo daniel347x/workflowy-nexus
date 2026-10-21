@@ -353,6 +353,66 @@ async def test_phase8_is_parent_owned_and_retains_refresh_relevance(real_job_env
 
 
 @pytest.mark.asyncio
+async def test_cut2b_markdown_phase8_barrier_retains_typed_terminal_fields(real_job_environment, monkeypatch):
+    """CF-44: the full pipeline preserves the phase8 gate's typed refusal until the one held-grant exit."""
+    from workflowy_mcp.coherence import admission
+    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+    import inspect
+    import os
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    if os.environ.get("CUT2B_NEUTRALIZE_TYPED_BARRIER"):
+        source = inspect.getsource(pipeline.run_markdown_generate_pipeline)
+        seam = "    except CoherenceBarrierActiveError:\n        raise\n"
+        assert source.count(seam) == 1
+        namespace = dict(vars(pipeline))
+        exec(compile(source.replace(seam, ""), pipeline.__file__, "exec"), namespace)
+        monkeypatch.setattr(pipeline, "run_markdown_generate_pipeline", namespace["run_markdown_generate_pipeline"])
+    env = real_job_environment
+    gate = admission.require_coherence_mutation_admission
+    refusal = CoherenceBarrierActiveError(
+        "cut2b phase8 barrier", dirty_generation=17,
+        reason_code="journal_publication_failed", transaction_id="cut2b-phase8",
+        account_scope_id=env.paths.account_root.name, operation="carto.phase8_refresh",
+    )
+    observed = []
+
+    async def phase8_gate(*args, **kwargs):
+        if kwargs.get("operation") == "carto.phase8_refresh":
+            context = runtime.current_carto_job_context()
+            event = env.trace("phase8-refusal")
+            assert context.job_control.phase == "phase8-refresh"
+            assert event["held"]
+            observed.append((len(env.probe.sends), (env.repo / "doc.md").read_bytes(), event))
+            raise refusal
+        return await gate(*args, **kwargs)
+
+    monkeypatch.setattr(admission, "require_coherence_mutation_admission", phase8_gate)
+    ack = await launch_real_job(env, "markdown")
+    assert ack["success"], ack
+    job_id = ack["job_id"]
+    await asyncio.wait_for(env.tasks[job_id], 20)
+    assert len(env.tasks) == len(observed) == 1, "phase8 acquired a child lifetime or did not reach its real gate"
+    assert len(list(env.jobs.glob("*.json"))) == 1
+    terminal = json.loads(__import__("pathlib").Path(ack["job_file"]).read_text())
+    assert terminal["status"] == "failed"
+    assert terminal["error_kind"] == getattr(refusal, "code", "coherence_barrier_active")
+    assert terminal["error_extra"]["phase"] == "phase8-refresh", terminal
+    for key, value in refusal.refusal_extra().items():
+        assert terminal["error_extra"][key] == value
+    assert len(env.probe.sends) == observed[0][0], "phase8 sent after its refusing gate"
+    assert observed[0][1] != b"# Heading\n\nold body\n", "pipeline did not first write Markdown"
+    assert (env.repo / "doc.md").read_bytes() == observed[0][1], "failed phase8 removed written Markdown"
+    actual = [event for event in env.events if event["job"] == job_id]
+    finalizers = [event for event in actual if event["kind"] in {"finalizer-enter", "finalizer-exit"}]
+    assert [event["kind"] for event in finalizers] == ["finalizer-enter", "finalizer-exit"]
+    assert all(event["held"] == observed[0][2]["held"] and event["operation"] == observed[0][2]["operation"] for event in finalizers)
+    assert actual[-2]["kind"] == "finalizer-exit" and actual[-1]["kind"] == "grant-before-release"
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    assert not held_mutation_lock_regions()
+    assert not env.probe.violations
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case_name", tuple(_C05_H_ORACLE))
 async def test_reconcile_cpu_driver_preserves_plans_and_send_order(scrubbed_runtime, monkeypatch, case_name):
     """C05: exact captured-H byte oracle, independent of the new generator."""
@@ -3248,20 +3308,20 @@ async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(sc
                            adopted_sequence=7, nodes_export={"nodes": [{"id": "root"}]},
                            account_scope_id=manifest.account_scope_id)
     publisher = CacheViewPublisher(view)
-    adopted = []
-    async def adopt():
-        adopted.append(threading.get_ident())
-        return SimpleNamespace(view=publisher.capture())
-    client = SimpleNamespace(_adopt_coherence_head=adopt, _coherence_paths=lambda: paths,
-                             _cache_view_publisher=publisher,
-                             _capture_view_and_dirty=lambda: (publisher.capture(), frozenset()))
+    captured = []
+    def capture():
+        current = publisher.capture()
+        captured.append(current)
+        return current, frozenset()
+    client = SimpleNamespace(_coherence_paths=lambda: paths,
+                             _cache_view_publisher=publisher, _capture_view_and_dirty=capture)
     def forbidden(*args, **kwargs):
         raise AssertionError("live basis loaded or wrote an independent execution snapshot")
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
     monkeypatch.setattr(snapshot_store, "write_snapshot_candidate", forbidden)
     selected = await server._carto_select_live_basis(client, "skipped")
-    assert adopted == []  # CUT-2A ruling [ap:N7TRBR]: zero daemon-seam adoption.
+    assert captured == [view]  # Exactly one welded local capture, no adoption adapter.
     assert selected["cache_by_id"] is view.nodes_by_id, "live basis copied the account ID map"
     assert selected["snapshot_path"] == base_path
     assert selected["snapshot_lineage"] == {
@@ -3275,6 +3335,7 @@ async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(sc
                                 account_scope_id=view.account_scope_id)
     publisher.publish(successor)
     next_selection = await server._carto_select_live_basis(client, "gesture_performed")
+    assert captured == [view, successor]
     assert next_selection["cache_by_id"] is successor.nodes_by_id
     assert selected["cache_by_id"] is view.nodes_by_id and set(selected["cache_by_id"]) == {"root"}
     assert not (scrubbed_runtime / "not-loaded-base.json").exists()

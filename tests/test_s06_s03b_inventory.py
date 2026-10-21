@@ -55,7 +55,6 @@ SURVIVING_CONSUMERS = [
     "plan_beacon_write_from_node",
     "commit_beacon_write_plan",
     "reconcile_tree",
-    "adopt_carto_worker_claim",
     "run_markdown_generate_pipeline",
     "_get_nodes_export_cache_nodes",
     "load_nodes_by_id_from_cache",

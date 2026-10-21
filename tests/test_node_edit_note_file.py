@@ -46,7 +46,6 @@ def setup(monkeypatch, tmp_path):
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))
     client.move_node = AsyncMock(side_effect=AssertionError("no move"))
     client.delete_node = AsyncMock(side_effect=AssertionError("no delete"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     return client, paths, current
@@ -93,7 +92,6 @@ def test_replace_note_existing_identity_title_children_and_file_unchanged(monkey
     client.move_node.assert_not_awaited()
     client.delete_node.assert_not_awaited()
     client.get_node.assert_awaited_once_with(ROOT)  # same live snapshot as every report mode
-    client._adopt_coherence_head.assert_not_awaited()
     reader.assert_called_once_with(str(path), context="node.edit")
     assert current_operation_cache(required=False) is None
 
@@ -209,7 +207,6 @@ def test_hard_barrier_refuses_before_file_ingestion(monkeypatch, tmp_path):
     assert result["error"]["code"] == "coherence_barrier_active"
     reader.assert_not_called()
     client.update_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_registry_and_top_level_descriptions_disclose_file_replacement():

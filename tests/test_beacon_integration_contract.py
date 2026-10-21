@@ -388,12 +388,24 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
             if versions[version]["present"]:
                 assert versions[version]["body_sha256"] in integration
         current = versions["merged"]
-        assert current["present"] == versions["main"]["present"], row["key"]
-        if current["present"]:
-            assert current["body_sha256"] == versions["main"]["body_sha256"], row["key"]
-            lines = (root / row["file"]).read_text(encoding="utf-8").splitlines(keepends=True)
-            a, b = current["range"]
-            assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == current["sha256"]
+        from test_cut_2b_fences import definition_record, qualified_definitions
+        if row["key"] in {"ww.main", "mgp._launch_phase8_refresh_via_authority"}:
+            assert current == {"present": False}, row["key"]
+            if row["key"] == "ww.main":
+                assert not (root / row["file"]).exists()
+            else:
+                source = (root / row["file"]).read_text(encoding="utf-8")
+                assert "_launch_phase8_refresh_via_authority" not in qualified_definitions(source)
+        else:
+            assert current["present"] == versions["main"]["present"], row["key"]
+            assert current["qualname"] == versions["main"]["qualname"], row["key"]
+            actual = definition_record((root / row["file"]).read_text(encoding="utf-8"), current["qualname"])
+            for field in ("range", "body_sha256", "sha256", "ast_sha256"):
+                assert current[field] == actual[field], (row["key"], field)
+            if row["key"] == "mgp.run_markdown_generate_pipeline":
+                assert current["body_sha256"] != versions["main"]["body_sha256"], row["key"]
+            else:
+                assert current["body_sha256"] == versions["main"]["body_sha256"], row["key"]
     assert sum(r["versions"]["worktree"]["present"] for r in manifest["protected"]) == 11
     transfer = manifest["seam_transfer"]
     assert transfer["base"]["sha256"] == transfer["current"]["sha256"]

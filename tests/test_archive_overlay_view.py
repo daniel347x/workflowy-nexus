@@ -21,7 +21,7 @@ from workflowy_mcp.archive_context import (
 from workflowy_mcp.archive_store import ArchiveStore, set_archive_store_for_tests
 from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
 from workflowy_mcp.client.api_client_nexus import load_nodes_by_id_from_cache
-from workflowy_mcp.coherence.adoption import is_unpopulated_view
+from workflowy_mcp.coherence.cache_view import is_unpopulated_view
 from workflowy_mcp.coherence.cache_view import (
     CacheView,
     set_test_deep_freeze,

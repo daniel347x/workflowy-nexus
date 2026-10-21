@@ -670,12 +670,13 @@ def test_a1_is_wired_into_phase_c_production_launchers():
     import ast
     repo = Path(__file__).resolve().parents[1]
     server_source = (repo / "src/workflowy_mcp/server.py").read_text(encoding="utf-8")
-    worker_source = (repo / "src/workflowy_mcp/weave_worker.py").read_text(encoding="utf-8")
+    from test_cut_2b_fences import assert_worker_absent
+    assert_worker_absent(repo / "src/workflowy_mcp/weave_worker.py")
     pipeline_source = (repo / "src/workflowy_mcp/markdown_generate_pipeline.py").read_text(
         encoding="utf-8"
     )
     assert "from .carto_job_governance import" in server_source
-    assert "adopt_carto_worker_claim" in worker_source
+    assert "adopt_carto_worker_claim" not in server_source
     definitions = {node.name: node for node in ast.parse(server_source).body
                    if isinstance(node, ast.AsyncFunctionDef)}
     for name in ("_start_carto_refresh_job", "_start_carto_markdown_generate_job",

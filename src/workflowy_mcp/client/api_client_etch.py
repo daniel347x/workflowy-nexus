@@ -1265,7 +1265,7 @@ async def export_nodes_impl(
     """
     logger = _ClientLogger()
 
-    from ..coherence.adoption import is_unpopulated_view
+    from ..coherence.cache_view import is_unpopulated_view
     from ..coherence.errors import CacheViewError
     from ..coherence.operation_cache import current_operation_cache
 

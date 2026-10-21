@@ -41,7 +41,6 @@ def setup(monkeypatch, tmp_path, before="old note"):
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))
     client.move_node = AsyncMock(side_effect=AssertionError("no move"))
     client.delete_node = AsyncMock(side_effect=AssertionError("no delete"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     return client, paths, current
@@ -137,7 +136,6 @@ def test_whole_note_report_uses_live_snapshot_and_existing_formatters(monkeypatc
     client.create_node.assert_not_awaited()
     client.move_node.assert_not_awaited()
     client.delete_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
     assert current_operation_cache(required=False) is None
     if source == "note_file":
         assert (tmp_path / "ignored title.md").read_bytes() == after.encode("utf-8")
@@ -236,7 +234,6 @@ def test_invalid_flags_refuse_before_boundary_file_or_live_read(monkeypatch, tmp
     assert result["error"]["code"] == "invalid_parameter_type"
     assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
     reader.assert_not_called()
-    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
 
@@ -325,7 +322,6 @@ def test_hard_barrier_precedes_file_read_snapshot_and_update(monkeypatch, tmp_pa
     assert result["error"]["code"] == "coherence_barrier_active"
     assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
     reader.assert_not_called()
-    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
 

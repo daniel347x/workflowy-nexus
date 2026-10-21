@@ -144,18 +144,16 @@
     "client.api_client_nexus.WorkFlowyClientNexus.workflowy_scry": "already-clean (boundary: node.scry front)",
     "client.api_client_nexus.WorkFlowyClientNexus.beacon_get_code_snippet": "already-clean (boundary: beacon.snippet front / ws:open_node_in_windsurf)",
     "client.api_client_nexus.WorkFlowyClientNexus.read_text_snippet_by_symbol": "already-clean (boundary: beacon.snippet/resolve fronts)",
-    "client.api_client_nexus.WorkFlowyClientNexus.refresh_file_node_beacons": "already-clean (boundary: ws:refresh_file_node front; detached-worker pin; in-process bulk runner)",
-    "client.api_client_nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "already-clean (boundary: ws:refresh_folder_node front; detached-worker pin)",
-    "client.api_client_nexus.WorkFlowyClientNexus.update_beacon_from_node": "already-clean (boundary: beacon.sync_node front; worker/bulk paths)",
+    "client.api_client_nexus.WorkFlowyClientNexus.refresh_file_node_beacons": "already-clean (boundary: ws:refresh_file_node front; daemon task and in-process bulk runner)",
+    "client.api_client_nexus.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "already-clean (boundary: ws:refresh_folder_node front; daemon task)",
+    "client.api_client_nexus.WorkFlowyClientNexus.update_beacon_from_node": "already-clean (boundary: beacon.sync_node front; daemon/bulk paths)",
     "client.api_client_nexus.WorkFlowyClientNexus.preflight_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.plan_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.commit_beacon_write_plan": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_etch.export_nodes_impl": "migrated (§9: use_cache hit consumes the task-local OperationCacheSnapshot — welded view + dirty (B1.1); the _allow_api_refresh refresh branch preserved; boundary-less + populated publisher fails LOUD with CacheViewError — S03 closure, CF-S03CR-01)",
     "client.api_client_etch.WorkFlowyClientEtch.export_nodes": "already-clean (delegates to export_nodes_impl inside caller boundaries)",
     "client.api_client_etch.bulk_export_to_file_impl": "already-clean (boundary: node.scry output_file front path)",
-    "markdown_generate_pipeline.run_markdown_generate_pipeline": "already-clean (boundary: detached-worker pin, Gate c)",
-    "weave_worker._resolve_carto_file_relpath_for_progress": "already-clean (boundary: detached-worker pin, Gate c)",
-    "weave_worker.main": "migrated (Gate c + audit A3: claim adoption -> job-basis lineage validation -> pin_worker_operation_cache, the SINGLE manifest-head adoption authority, before mutation work)"
+    "markdown_generate_pipeline.run_markdown_generate_pipeline": "Daemon task boundary; phase 8 remains inline under the parent grant."
   },
   "allowlist": [
     {
@@ -213,13 +211,6 @@
       "access_kind": "publisher_read",
       "reason": "H2-b: the B1.1 welded (view, dirty) read inside ONE publisher-synchronized section",
       "retirement_session": "S16"
-    },
-    {
-      "file": "src/workflowy_mcp/client/api_client_core.py",
-      "function": "WorkFlowyClientCore._adopt_coherence_head",
-      "access_kind": "adoption_adapter",
-      "reason": "Retained adoption adapter for dead worker paths until CUT-2B",
-      "retirement_session": "CUT-2B"
     },
     {
       "file": "src/workflowy_mcp/client/api_client_core.py",
@@ -356,24 +347,10 @@
     },
     {
       "file": "src/workflowy_mcp/coherence/operation_cache.py",
-      "function": "pin_worker_operation_cache",
-      "access_kind": "snapshot_capture",
-      "reason": "H2-a: the §7.1 worker-scope pin (Gate c)",
-      "retirement_session": "never"
-    },
-    {
-      "file": "src/workflowy_mcp/coherence/operation_cache.py",
       "function": "publish_local_cache_view",
       "access_kind": "publisher_write",
       "reason": "H2-d: the §6.2 transition COW bridge (module-level)",
       "retirement_session": "S16"
-    },
-    {
-      "file": "src/workflowy_mcp/coherence/adoption.py",
-      "function": "adopt_manifest_head",
-      "access_kind": "publisher_write",
-      "reason": "H2-a: the journal adoption engine",
-      "retirement_session": "never"
     }
   ],
   "admission_classes": {
@@ -712,13 +689,6 @@
       "owner": "server._start_background_job (async etch / merge.persist / purge.apply runners)",
       "first_side_effect": "job record creation (front admission runs at dispatch BEFORE creation)",
       "recheck": "runner recheck inside the independently dispatched task (zero mutations when dirt became active after queueing)"
-    },
-    "worker:weave_worker.main": {
-      "class": "refuse_under_hard_dirt",
-      "gate": "require_coherence_mutation_admission",
-      "owner": "weave_worker.main (retained legacy primitive only; no N07 production launch edge)",
-      "first_side_effect": "claim adoption at bootstrap (post-launch)",
-      "recheck": "internal execution-side recheck after exact claim adoption + lineage validation + pin_worker_operation_cache, before any mutation dispatch (S04 Remediation Chain 1, item 1)"
     },
     "legacy:mutation_tools": {
       "class": "refuse_under_hard_dirt",

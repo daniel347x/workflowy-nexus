@@ -294,7 +294,6 @@ async def test_uncontended_admission_has_no_yield(tmp_path, monkeypatch):
     async with cache_operation_boundary(client, "uncontended"):
         def forbidden(*args, **kwargs):
             raise AssertionError("uncontended admission adopted or enumerated claims")
-        monkeypatch.setattr(client, "_adopt_coherence_head", forbidden)
         monkeypatch.setattr(gov, "_read_json", forbidden)
         monkeypatch.setattr(gov.Path, "glob", forbidden)
         resumed = []

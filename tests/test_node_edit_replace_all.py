@@ -31,7 +31,6 @@ def setup(monkeypatch, tmp_path, note):
     client.get_node = AsyncMock(return_value=current)
     client.update_node = AsyncMock(return_value=WorkFlowyNode(id=ROOT, name=NAME, note="updated"))
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     return client, paths, current
@@ -120,7 +119,6 @@ def test_global_single_replace_all_one_live_read_one_update(monkeypatch, tmp_pat
     assert client.update_node.await_args.args[1].note == "new &lt;\nnew &lt;"
     assert current.note == html.escape("old &lt;\nold &lt;")
     client.create_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
     assert view.nodes_export == before and client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None
 
@@ -199,7 +197,6 @@ def test_bad_global_boolean_rejected_before_boundary(monkeypatch, tmp_path, bad)
     client, _, _ = setup(monkeypatch, tmp_path, "x")
     result = dispatch(note_search="x", replace_all=bad)
     assert result["error"]["code"] == "invalid_parameter_type"
-    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
 
@@ -226,7 +223,6 @@ def test_hard_barrier_still_precedes_transform_and_live_read(monkeypatch, tmp_pa
     transform.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
 
 
 def test_registry_discloses_both_levels_and_reports():

@@ -91,7 +91,6 @@ from .carto_job_governance import (  # noqa: E402
     os_lock,
     sweep_region_governance_locked,
     release_q3_leases_async,
-    _spawn_governed_worker,
 )
 # Archive Reads U3 (§5.8, §5.10): the ONE include_archives property and the
 # ONE describe sentences, defined once in archive_texts.py and embedded by

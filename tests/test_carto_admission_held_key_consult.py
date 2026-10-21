@@ -308,7 +308,7 @@ async def test_t1_same_task_root_holder_refuses(tmp_path, monkeypatch):
     real_hold = _hold
     @asynccontextmanager
     async def populated_hold(env, *keys):
-        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
         async with real_hold(env, *keys):
             yield
     monkeypatch.setitem(globals(), "_hold", populated_hold)
@@ -320,7 +320,7 @@ async def test_t2_descendant_holder_refuses(tmp_path, monkeypatch):
     real_hold = _hold
     @asynccontextmanager
     async def populated_hold(env, *keys):
-        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
         async with real_hold(env, *keys):
             yield
     monkeypatch.setitem(globals(), "_hold", populated_hold)
@@ -332,7 +332,7 @@ async def test_t3_unrelated_holder_admits(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
-    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
     async with _hold(env, _u("p")):
         result = gov.admit_carto_job_locked(**_admit_kwargs(env, _u("file"), live_mutation_lease_view=_REGION_CACHE))
     assert result["success"] is True
@@ -344,7 +344,7 @@ async def test_t5_no_view_with_holder_refuses(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
-    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
     async with _hold(env, _u("file")):
         with pytest.raises(gov.AdmissionRefusal) as info:
             gov.admit_carto_job_locked(**_admit_kwargs(env))
@@ -370,7 +370,7 @@ async def test_t6_unplaceable_keys_build_before_overlap_scan(tmp_path, bad):
     # Acquire from a valid view, then publish the W8 fault. The typed plane
     # correctly refuses to acquire a key which was already unplaceable.
     env = _region_env(tmp_path, extra=[{"id": _u(k), "parent_id": _u("vault")} for k in ("a_missing", "z_missing")])
-    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
     view = dict(_REGION_CACHE)
     if bad == "parent":
         view[_u("z_missing")] = {"id": _u("z_missing"), "parent_id": _u("absent")}
@@ -401,7 +401,7 @@ async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path, monkeypat
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
-    await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+    assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
     parent = _write_claim(env, root_uuid=_u("file"), job_id="parent-job", job_type="CARTO_MARKDOWN_GENERATE")
     # This retained witness isolates the forward co-claim rule; the new
     # reverse direction has its own real-claim refusal witnesses.
@@ -452,7 +452,7 @@ async def test_t8_two_tasks_release_then_retry(tmp_path, monkeypatch):
     real_hold = _hold
     @asynccontextmanager
     async def populated_hold(env, *keys):
-        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
         async with real_hold(env, *keys):
             yield
     monkeypatch.setitem(globals(), "_hold", populated_hold)
@@ -466,7 +466,7 @@ async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypa
     real_hold = _hold
     @asynccontextmanager
     async def populated_hold(env, *keys):
-        await env.client._adopt_coherence_head()  # explicit isolated fixture warm start
+        assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
         async with real_hold(env, *keys):
             yield
     monkeypatch.setitem(globals(), "_hold", populated_hold)
@@ -578,9 +578,10 @@ async def test_adopt_fn_revalidates_and_admits(tmp_path):
     append_tx(env, "2" * 32, effects_create(node("T1")))
 
     async def adopt_fn():
-        adoption = await env.client._adopt_coherence_head()
-        return {"view": dict(adoption.view.nodes_by_id), "basis_sequence": adoption.view.adopted_sequence,
-                "basis_epoch_id": adoption.view.epoch_id}
+        assert env.client._load_nodes_export_cache_from_disk()
+        view = env.publisher.capture()
+        return {"view": dict(view.nodes_by_id), "basis_sequence": view.adopted_sequence,
+                "basis_epoch_id": view.epoch_id}
 
     admission = await gov.admit_carto_job(**_admit_kwargs(
         env, root_uuid="g", footprint_basis_sequence=0, footprint_basis_epoch_id=env.manifest.epoch_id,

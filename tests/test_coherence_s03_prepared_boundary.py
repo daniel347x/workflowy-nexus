@@ -204,18 +204,6 @@ async def _launch_and_drain(preparation, tmp_path: Path):
     return result, job_id
 
 
-def _count_adoptions(monkeypatch, client):
-    counter = {"count": 0}
-    real_adopt = client._adopt_coherence_head
-
-    async def _counting(**kwargs):
-        counter["count"] += 1
-        return await real_adopt(**kwargs)
-
-    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
-    return counter
-
-
 # ---------------------------------------------------------------------------
 # W1.1 / W1.2 — inherited context cleared; freshness precedes adoption
 # ---------------------------------------------------------------------------
@@ -228,7 +216,6 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
     inherit T1 — it pins the freshly published local T2 view."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     _install_launch_mocks(monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path)
-    counter = _count_adoptions(monkeypatch, client)
     probes: dict = {}
 
     async def prepare(payload, selection):
@@ -256,8 +243,8 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
         # The originating operation is still pinned to T1 afterwards.
         assert current_operation_cache().view is t1_view
     assert current_operation_cache(required=False) is None
-    # Origin, admission retry and prepared execution all capture locally.
-    assert counter["count"] == 0
+    # The isolated task welded its own publisher-current generation.
+    assert probes["view"] is client._cache_view_publisher.capture()
 
 
 @async_test
@@ -273,7 +260,6 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
     perform zero adoptions, pin T2 (seq 1) for the complete callback, and a T3
     record appended after boundary entry must stay invisible."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
-    counter = _count_adoptions(monkeypatch, client)
     probes: dict = {}
     order: list[str] = []
     real_capture = client._capture_view_and_dirty
@@ -335,12 +321,10 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
         probes["t3_invisible"] = later.view is snap.view and "T3" not in later.nodes_by_id
         return {"success": True, "operation": "probe"}
 
-    before = counter["count"]
     await _launch_and_drain(prepare, tmp_path)
     # [ap:9V5V3G]: N05 can heal an early T1 pin; observe capture order directly.
     assert "capture" in order
     assert order.index("freshness-complete") < order.index("capture"), order
-    assert counter["count"] - before == 0  # adoption-free prepared task
     assert probes["seq"] == 1  # T2 — observable only because freshness ran first
     assert probes["has_t2"] is True
     assert probes["nested_same"] is True  # W1.7: no duplicate adoption in nested helpers

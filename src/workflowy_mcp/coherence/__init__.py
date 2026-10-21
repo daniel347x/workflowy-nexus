@@ -33,13 +33,6 @@ from .admission import (
     require_cache_identity_proof,
     require_coherence_mutation_admission,
 )
-from .adoption import (
-    UNPOPULATED_EPOCH_ID,
-    CacheAdoptionResult,
-    adopt_manifest_head,
-    is_unpopulated_view,
-    unpopulated_cache_view,
-)
 from .barrier import (
     BARRIER_REASONS_ACTIVE,
     BARRIER_REASONS_RESERVED,
@@ -51,7 +44,13 @@ from .barrier import (
     read_coherence_boundary_status,
     seal_verified_journal_transaction,
 )
-from .cache_view import CacheView, CacheViewPublisher
+from .cache_view import (
+    UNPOPULATED_EPOCH_ID,
+    CacheView,
+    CacheViewPublisher,
+    is_unpopulated_view,
+    unpopulated_cache_view,
+)
 from .canonical_node import (
     CANONICAL_KEYS,
     IngestionProfile,
@@ -114,7 +113,6 @@ from .operation_cache import (
     capture_operation_cache,
     create_isolated_context_task,
     current_operation_cache,
-    pin_worker_operation_cache,
     publish_local_cache_view,
 )
 from .paths import (
@@ -209,7 +207,6 @@ __all__ = [
     "ApplicationMode",
     "BarrierPublicationResult",
     "CacheAdoptionError",
-    "CacheAdoptionResult",
     "CacheView",
     "CacheViewError",
     "CacheViewPublisher",
@@ -250,7 +247,6 @@ __all__ = [
     "UnsupportedCoherenceSchemaError",
     "VerificationEvidence",
     "admission_policy",
-    "adopt_manifest_head",
     "append_journal_transaction",
     "apply_coherence_advisory_to_text",
     "apply_coherence_read_advisory",
@@ -293,7 +289,6 @@ __all__ = [
     "new_snapshot_candidate_path",
     "new_transaction_id",
     "parse_journal_record_filename",
-    "pin_worker_operation_cache",
     "publish_epoch",
     "publish_local_cache_view",
     "raise_global_dirty_barrier",

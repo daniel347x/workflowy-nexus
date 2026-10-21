@@ -1,6 +1,6 @@
 """Neutral isolated coherence/owner fixtures retained under a historical name.
 
-Real adoption, journal setup and process lock holders use isolated roots.
+Real warm load/local publication, journal setup and lock holders use isolated roots.
 The retired on-disk mutation-lease plane has no fixture carrier here.
 """
 
@@ -17,8 +17,9 @@ from types import SimpleNamespace
 from typing import Any
 
 from workflowy_mcp import carto_job_governance as gov
-from workflowy_mcp.coherence.adoption import adopt_manifest_head, unpopulated_cache_view
-from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+from workflowy_mcp.coherence.cache_view import CacheViewPublisher, unpopulated_cache_view
+from workflowy_mcp.coherence.transition_effects import TransitionEffectPolicy
 from workflowy_mcp.coherence.effects import SemanticEffect
 from workflowy_mcp.coherence.journal_store import append_journal_transaction
 from workflowy_mcp.coherence.paths import coherence_paths
@@ -87,39 +88,40 @@ def producer() -> JournalProducer:
 
 
 # ---------------------------------------------------------------------------
-# The S05 client double — REAL adoption engine over the isolated lineage
+# The S05 client double — real warm load over the isolated lineage
 # ---------------------------------------------------------------------------
 
 
-class S05Client:
-    """A client-shaped double whose `_adopt_coherence_head` runs the REAL
-    adoption engine against the isolated manifest/snapshot lineage."""
+class S05Client(WorkFlowyClientCore):
+    """An isolated data-only client using the real local publisher and warm loader."""
 
     def __init__(self, paths, publisher: CacheViewPublisher, snapshot_dir: Path):
         self._paths = paths
         self._cache_view_publisher = publisher
         self._snapshot_dir = str(snapshot_dir)
+        self._nodes_export_dirty_ids = set()
+        self._transition_effect_policy = TransitionEffectPolicy(on_dirty=self._nodes_export_dirty_ids.update)
+        publisher.transition_policy = self._transition_effect_policy
+        self._cache_view_snapshot_timestamp = None
+        self._nodes_export_lineage_error = None
 
     def _coherence_paths(self):
         return self._paths
 
-    async def _adopt_coherence_head(self, *, cancel_check: Any = None):
-        return await adopt_manifest_head(
-            paths=self._paths,
-            publisher=self._cache_view_publisher,
-            snapshot_dir=self._snapshot_dir,
-            cancel_check=cancel_check,
-        )
+    def _get_nodes_export_snapshot_dir(self):
+        return self._snapshot_dir
+
+    def _log_debug(self, message):
+        """No transport/logger is needed by the isolated warm-load fixture."""
 
     def _capture_view_and_dirty(self):
-        return self._cache_view_publisher.capture(), frozenset()
+        return self._cache_view_publisher.capture(), frozenset(self._nodes_export_dirty_ids)
 
     def _coherence_boundary_status(self):
         from workflowy_mcp.coherence.barrier import read_coherence_boundary_status
 
         return read_coherence_boundary_status(self._paths, required=False)
 
-    @property
     def _safe_account_scope_id(self) -> str:
         return self._paths.account_root.name
 
@@ -131,7 +133,7 @@ def make_lease_env(
     nodes: Iterable[Mapping[str, Any]] = (),
 ) -> SimpleNamespace:
     """Isolated jobs root + coherence root + transition manifest + base snapshot
-    + a real-adoption S05Client."""
+    + a real warm-load/local-publication S05Client."""
 
     jobs_root = tmp_path / "cartographer_jobs"
     jobs_root.mkdir(parents=True, exist_ok=True)
@@ -158,6 +160,7 @@ def make_lease_env(
     )
     publisher = CacheViewPublisher(unpopulated_cache_view())
     client = S05Client(paths, publisher, snapshot_dir)
+    assert client._load_nodes_export_cache_from_disk()
     return SimpleNamespace(
         paths=paths,
         jobs_root=jobs_root,

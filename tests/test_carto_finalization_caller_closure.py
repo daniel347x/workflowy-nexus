@@ -29,19 +29,16 @@ FINALIZATION_SINK = "workflowy_mcp.carto_job_governance:_finalize_claim_locked_o
 
 LIVE_MCP_OWNER = 1
 DEAD_OWNER_SWEEP = 2
-DETACHED_WORKER_EXIT = 3
 COMPATIBILITY_WRAPPER = 4
 
 # Ruling-167 lifecycle boundaries. Category-4 functions are traversed
-# transitively; categories 1/2/3 are real lifecycle boundaries where the
+# transitively; categories 1/2 are the surviving lifecycle boundaries where the
 # caller's cleanup policy is enforced and the graph intentionally stops.
 FINALIZATION_LIFECYCLE_REGISTRY = {
     "workflowy_mcp.carto_job_governance:admit_carto_job_locked": LIVE_MCP_OWNER,
-    "workflowy_mcp.carto_job_governance:_rollback_spawn_failure_if_launcher_owned": LIVE_MCP_OWNER,
     "workflowy_mcp.carto_job_governance:finalize_claim_locked": COMPATIBILITY_WRAPPER,
     "workflowy_mcp.carto_job_governance:finalize_claim": COMPATIBILITY_WRAPPER,
     "workflowy_mcp.carto_job_governance:finalize_claim_async": COMPATIBILITY_WRAPPER,
-    "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim": COMPATIBILITY_WRAPPER,
     "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim_async": COMPATIBILITY_WRAPPER,
     "workflowy_mcp.carto_job_governance:retry_cleanup_obligations_async": LIVE_MCP_OWNER,
     "workflowy_mcp.carto_job_governance:sweep_region_governance_locked": DEAD_OWNER_SWEEP,
@@ -49,7 +46,6 @@ FINALIZATION_LIFECYCLE_REGISTRY = {
     "workflowy_mcp.server:_schedule_carto_job": LIVE_MCP_OWNER,
     "workflowy_mcp.server:_run_carto_job": LIVE_MCP_OWNER,
     "workflowy_mcp.server:_finalize_carto_task": COMPATIBILITY_WRAPPER,
-    "workflowy_mcp.weave_worker:main": DETACHED_WORKER_EXIT,
 }
 
 # Exact transitive graph from the one token-safe sink through every
@@ -62,10 +58,6 @@ EXPECTED_FINALIZATION_EDGES = Counter(
         ("workflowy_mcp.server:_finalize_carto_task", "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim_async"): 1,
         (
             "workflowy_mcp.carto_job_governance:admit_carto_job_locked",
-            FINALIZATION_SINK,
-        ): 1,
-        (
-            "workflowy_mcp.carto_job_governance:_rollback_spawn_failure_if_launcher_owned",
             FINALIZATION_SINK,
         ): 1,
         (
@@ -85,14 +77,6 @@ EXPECTED_FINALIZATION_EDGES = Counter(
             "workflowy_mcp.carto_job_governance:finalize_claim_locked",
         ): 1,
         (
-            "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim",
-            "workflowy_mcp.carto_job_governance:finalize_claim",
-        ): 1,
-        (
-            "workflowy_mcp.weave_worker:main",
-            "workflowy_mcp.carto_job_governance:finalize_claim",
-        ): 5,
-        (
             "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim_async",
             "workflowy_mcp.carto_job_governance:finalize_claim_async",
         ): 1,
@@ -100,10 +84,6 @@ EXPECTED_FINALIZATION_EDGES = Counter(
             "workflowy_mcp.carto_job_governance:retry_cleanup_obligations_async",
             "workflowy_mcp.carto_job_governance:finalize_claim_async",
         ): 1,
-        (
-            "workflowy_mcp.weave_worker:main",
-            "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim",
-        ): 5,
     }
 )
 
@@ -240,11 +220,6 @@ DELETION_CALLSITE_REGISTRY = {
         "attribute.unlink",
         "path",
     ): ("expired_f12_auxiliary", 1),
-    (
-        "workflowy_mcp.weave_worker:main",
-        "os.remove",
-        "_source_path_override",
-    ): ("temporary_source_file", 1),
     (
         "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic",
         "os.remove",
@@ -556,7 +531,6 @@ def test_finalization_runtime_caller_graph_is_transitively_closed_and_classified
     assert {FINALIZATION_LIFECYCLE_REGISTRY[caller] for caller, _callee in edges} == {
         LIVE_MCP_OWNER,
         DEAD_OWNER_SWEEP,
-        DETACHED_WORKER_EXIT,
         COMPATIBILITY_WRAPPER,
     }
 
@@ -579,7 +553,7 @@ def test_runtime_deletion_inventory_is_closed_and_claim_deletion_has_one_authori
     [
         (
             "def audit_live_sync(job_file, claim_id):\n"
-            "    return finalize_cancelled_job_claim(job_file, claim_id)\n",
+            "    return finalize_cancelled_job_claim_async(job_file, claim_id)\n",
             "audit_live_sync",
         ),
         (
@@ -589,7 +563,7 @@ def test_runtime_deletion_inventory_is_closed_and_claim_deletion_has_one_authori
         ),
         (
             "def audit_cancel_wrapper(job_file, claim_id):\n"
-            "    return finalize_cancelled_job_claim(job_file, claim_id)\n\n"
+            "    return finalize_cancelled_job_claim_async(job_file, claim_id)\n\n"
             "def audit_cancel_live(job_file, claim_id):\n"
             "    return audit_cancel_wrapper(job_file, claim_id)\n",
             "audit_cancel_live",
@@ -661,7 +635,9 @@ def _called_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]
 def test_live_launcher_locked_outcomes_are_bound_and_queued_only_after_lock_scope():
     scan = _scan_sources(_runtime_sources())
     module = "workflowy_mcp.carto_job_governance"
-    for seam in ("admit_carto_job_locked", "_rollback_spawn_failure_if_launcher_owned"):
+    # Gate 1 removes the whole worker rollback; gate 2 converts the remaining
+    # real admission/finalization transaction and removes its artifact queue.
+    for seam in ("admit_carto_job_locked",):
         function = scan.definitions[f"{module}:{seam}"]
         structured_calls = [
             node
@@ -679,8 +655,5 @@ def test_live_launcher_locked_outcomes_are_bound_and_queued_only_after_lock_scop
         assert "_schedule_cleanup_obligation" not in _called_names(function)
 
     admission_wrapper = scan.definitions[f"{module}:admit_carto_job"]
-    spawn_wrapper = scan.definitions[f"{module}:_spawn_governed_worker"]
     assert "_queue_claim_finalize_obligation" in _called_names(admission_wrapper)
-    assert "_queue_claim_finalize_obligation" in _called_names(spawn_wrapper)
     assert "_finalize_claim_locked_outcome" not in _called_names(admission_wrapper)
-    assert "_finalize_claim_locked_outcome" not in _called_names(spawn_wrapper)

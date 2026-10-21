@@ -257,7 +257,6 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
     client.get_node = AsyncMock(side_effect=AssertionError("no live GET"))
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))
     client.update_node = AsyncMock(side_effect=AssertionError("no update"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     view = client._cache_view_publisher.capture()
@@ -280,6 +279,5 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
     client.get_node.assert_not_awaited()
     client.create_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
     assert client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None

@@ -806,17 +806,6 @@ def test_real_subprocess_exact_pid_force_kill_reaps_and_tombstones(tmp_path):
             process.wait(timeout=5)
 
 
-def test_token_verified_cancel_finalization_and_vanished_sentinel(tmp_path):
-    jobs = tmp_path / "jobs"
-    claim = _claim(tmp_path)
-    gov.write_claim(claim, jobs)
-    job_file = _write_job(jobs, claim, status="cancelling")
-    status = gov.finalize_cancelled_job_claim(job_file, claim["claim_id"])
-    assert status == "failed"
-    assert _load(job_file)["error"] == "cancellation sentinel vanished before finalization"
-    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
-
-
 def test_auxiliary_cleanup_terminal_orphan_live_claim_and_malformed_preservation(tmp_path):
     jobs = tmp_path / "jobs"
     terminal = _write_job(jobs, None, job_id="terminal", status="completed")
@@ -928,20 +917,6 @@ def test_both_public_cancel_fronts_share_the_controller():
     assert 'carto_job["status"] = "cancelled"' not in websocket_source
     assert 'carto_job["status"] = "cancelled"' not in pump_source
     assert "_handle_carto_cancel_job(" in dispatch_source
-
-
-def test_worker_startup_adoption_cancel_and_sentinel_checker_contracts_are_textual():
-    worker = Path(server.__file__).with_name("weave_worker.py").read_text(encoding="utf-8")
-    adoption = worker.index("adopt_carto_worker_claim(args.carto_job_file)")
-    startup_cancel = worker.index("Startup cancellation finalized before client/bootstrap")
-    client_import = worker.index("from workflowy_mcp.client.api_client import WorkFlowyClient")
-    assert adoption < startup_cancel < client_import
-    assert "return carto_cancel_requested(job_path)" not in worker  # callbacks record observation
-    assert "carto_cancel_requested(job_path)" in worker
-    pipeline = (
-        Path(server.__file__).with_name("markdown_generate_pipeline.py").read_text(encoding="utf-8")
-    )
-    assert "return carto_cancel_requested(job_file)" in pipeline
 
 
 def test_job_local_cancel_probe_does_not_cancel_sibling_task():

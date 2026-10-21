@@ -279,10 +279,14 @@ def test_journal_selectors_sequence_and_consumption():
 
 
 def test_production_transfer_and_single_engine_ast_fence():
+    import os
     root = Path(__file__).resolve().parents[1] / "src" / "workflowy_mcp"
     builders, callers = [], []
     for path in root.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        if os.environ.get("CUT2B_REINTRODUCE_ADOPTION_BUILDER") and path.name == "cache_view.py":
+            source += '\ndef retired_adopter():\n    return CacheView.build(ownership="transferred")\n'
+        tree = ast.parse(source)
         assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) and "n01_reference" in ast.unparse(n) for n in ast.walk(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -292,7 +296,8 @@ def test_production_transfer_and_single_engine_ast_fence():
                 if node.func.attr == "_publish_lineage_view":
                     callers.append((path, node.lineno))
                     assert any(k.arg == "ownership" and isinstance(k.value, ast.Constant) and k.value.value == "transferred" for k in node.keywords)
-    assert len(builders) == 8
+    # Two engine-only builders retired; the sentinel's one build moved intact.
+    assert len(builders) == 6
     assert len(callers) == 4
     source = ast.parse((root / "coherence" / "snapshot_store.py").read_text())
     s2 = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "materialize_payload_with_records")

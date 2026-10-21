@@ -184,29 +184,26 @@ def make_boundary_capable(
     Handler/front tests construct uninitialized ``WorkFlowyClientNexus``
     doubles with a stubbed ``_get_nodes_export_cache_nodes``.  S03-B wraps
     every cache-backed WS/MCP front in ``cache_operation_boundary``, which
-    requires the client to provide three things:
+    requires the client to provide the published view and welded capture:
 
     - ``_cache_view_publisher`` — a populated ``CacheViewPublisher`` (the
       boundary pins its view; the pinned snapshot's ``nodes_by_id`` is built
       from ``nodes`` so it matches the test's stubbed cache contents);
-    - ``_adopt_coherence_head()`` — a no-I/O stand-in returning the current
-      view with disposition ``already_current``;
     - ``_capture_view_and_dirty()`` — the welded (view, dirty) pair (B1.1).
 
-    S04 adds a fourth:
+    S04 adds boundary status:
 
     - ``_coherence_boundary_status()`` — the §7.6 boundary-status capture
       hook.  The REAL method lives on ``WorkFlowyClientCore`` and therefore
       EXISTS on uninitialized doubles, where it would dereference missing
       governor state — so the double ALWAYS installs this stand-in shadow
-      (the same pattern as the other three hooks).  Default None (no
+      (the same pattern as the capture hook).  Default None (no
       advisory); pass a ``CoherenceBoundaryStatus`` to exercise advisory
       paths.
 
     ``dirty_ids`` seeds the welded dirty bookkeeping.  Returns the client.
     """
 
-    from workflowy_mcp.coherence.adoption import CacheAdoptionResult
     from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher
 
     view = CacheView.build(
@@ -220,20 +217,6 @@ def make_boundary_capable(
     welded_dirty = frozenset(dirty_ids)
     client._cache_view_publisher = publisher
 
-    async def _adopt_coherence_head(*, cancel_check: Any = None) -> CacheAdoptionResult:
-        current = publisher.capture()
-        return CacheAdoptionResult(
-            view=current,
-            disposition="already_current",
-            from_epoch_id=current.epoch_id,
-            from_sequence=current.adopted_sequence,
-            to_epoch_id=current.epoch_id,
-            to_sequence=current.adopted_sequence,
-            records_applied=0,
-            diagnostics=(),
-        )
-
-    client._adopt_coherence_head = _adopt_coherence_head
     client._capture_view_and_dirty = lambda: (publisher.capture(), welded_dirty)
     client._coherence_boundary_status = lambda: boundary_status
     return client

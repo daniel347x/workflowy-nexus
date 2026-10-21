@@ -3,12 +3,13 @@
 Repository-wide AST/text fences that fail if production source reintroduces
 any retired WEAVE/JEWEL/salvage identifier. Exact identifiers and dispatch
 modes only — never broad English words (§12). Includes injected-violation
-detection fixtures and the surviving-governed-modes assertion.
+detection fixtures and exact absence of the retired worker module.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from test_cut_2b_fences import assert_worker_absent
 
 REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "src" / "workflowy_mcp"
@@ -99,26 +100,21 @@ def test_injected_violations_are_detected(tmp_path: Path) -> None:
         assert found, f"scanner failed to detect injected {token!r}"
 
 
-def test_worker_modes_are_exactly_the_governed_pair() -> None:
-    source = WORKER.read_text(encoding="utf-8")
-    assert 'choices=["carto_refresh", "markdown_generate"]' in source
-    assert '"enchanted"' not in source
-    assert '"direct"' not in source
-    assert '"carto_refresh"' in source
-    assert '"markdown_generate"' in source
+def test_worker_module_is_absent() -> None:
+    assert_worker_absent(WORKER)
 
 
 def test_worker_and_launchers_have_no_retired_arguments() -> None:
-    for path in (WORKER, GOVERNANCE, SERVER):
+    assert_worker_absent(WORKER)
+    for path in (GOVERNANCE, SERVER):
         text = path.read_text(encoding="utf-8")
         for arg in RETIRED_WORKER_ARGS:
             assert arg not in text, f"{arg} still accepted/emitted by {path.name}"
 
 
 def test_no_nexus_runs_base_worker_plumbing() -> None:
-    worker_source = WORKER.read_text(encoding="utf-8")
+    assert_worker_absent(WORKER)
     server_source = SERVER.read_text(encoding="utf-8")
-    assert "NEXUS_RUNS_BASE" not in worker_source
     assert 'setdefault("NEXUS_RUNS_BASE"' not in server_source
 
 

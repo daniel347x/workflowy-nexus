@@ -1,150 +1,78 @@
-"""S04 §10.6/§14.5 — epoch rollover: old processes roll forward after rotation."""
-
+"""S04 epoch rollover through real warm S2 and the local publisher, not peer adoption."""
 from __future__ import annotations
 
 import asyncio
+import os
 
-from coherence_harness import (
-    ACCOUNT_A,
-    assert_semantic_cache_equal,
-    make_coherence_root,
-    s02_node,
-    s04_append,
-    s04_append_n,
-    s04_checkpoint_config,
-    s04_install_base_manifest,
-    s04_write_base_snapshot,
-)
-
-from workflowy_mcp.coherence import (
-    CacheViewPublisher,
-    SemanticEffect,
-    adopt_manifest_head,
-    read_manifest,
-    run_checkpoint_rotation,
-    unpopulated_cache_view,
-)
-
-
-def _snapshot_dir(tmp_path):
-    return tmp_path / "nodes_export_cache"
-
-
-def _based_manifest(paths, tmp_path, nodes):
-    base = s04_write_base_snapshot(
-        paths, _snapshot_dir(tmp_path), nodes, epoch_number=0, epoch_id="b" * 32
-    )
-    s04_install_base_manifest(paths, base_snapshot_path=base, epoch_id="b" * 32)
-    return base
-
-
-def _adopt(paths, publisher, tmp_path):
-    return asyncio.run(
-        adopt_manifest_head(
-            paths=paths,
-            publisher=publisher,
-            snapshot_dir=_snapshot_dir(tmp_path),
-        )
-    )
+from coherence_harness import (assert_semantic_cache_equal, s02_node, s04_append,
+    s04_append_n, s04_checkpoint_config)
+from mutation_lease_harness import make_lease_env
+from workflowy_mcp.coherence import SemanticEffect, read_manifest, run_checkpoint_rotation, snapshot_store
 
 
 def test_old_process_reloads_new_epoch_and_converges(tmp_path):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    _based_manifest(paths, tmp_path, [s02_node("a"), s02_node("b", parent_id="a")])
-    s04_append_n(paths, 3)
-
-    # A process adopts at E0/head-3 (pins the pre-rotation generation).
-    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
-    first = _adopt(paths, publisher, tmp_path)
-    assert first.disposition == "epoch_reloaded"
-    assert first.to_sequence == 3
-    assert first.view.epoch_id == read_manifest(paths, required=True).epoch_id
-
-    # Checkpoint rotates E0 -> E1; the process's next adoption must roll
-    # FORWARD to the new epoch (never backward, never stale-pinned).
-    result = asyncio.run(
-        run_checkpoint_rotation(
-            paths,
-            snapshot_dir=_snapshot_dir(tmp_path),
-            config=s04_checkpoint_config(record_threshold=2),
-        )
-    )
+    """Historical process name: explicit warm rebuild crosses the real rotation and later tail."""
+    env = make_lease_env(tmp_path, nodes=[s02_node("a"), s02_node("b", parent_id="a")])
+    s04_append_n(env.paths, 3)
+    assert env.client._load_nodes_export_cache_from_disk()
+    first = env.publisher.capture()
+    assert first.adopted_sequence == 3
+    assert first.epoch_id == read_manifest(env.paths, required=True).epoch_id
+    result = asyncio.run(run_checkpoint_rotation(env.paths, snapshot_dir=env.snapshot_dir,
+        config=s04_checkpoint_config(record_threshold=2)))
     assert result.status == "published", result.warnings
-    manifest = read_manifest(paths, required=True)
-
-    second = _adopt(paths, publisher, tmp_path)
-    assert second.disposition == "epoch_reloaded"
-    assert second.view.epoch_id == manifest.epoch_id
-    assert second.view.epoch_number == manifest.epoch_number
-    assert second.view.adopted_sequence == manifest.journal_head_seq
-    # The materialized base content is intact through the rotation.
-    assert set(second.view.nodes_by_id) == {"a", "b"}
-
-    # A post-rotation append adopts via same-epoch tail replay.
-    s04_append(
-        paths,
-        effects=[SemanticEffect.node_create(s02_node("c", parent_id="a"))],
-        transaction_id="tx-post-rotation",
-    )
-    third = _adopt(paths, publisher, tmp_path)
-    assert third.disposition == "tail_replayed"
-    assert "c" in third.view.nodes_by_id
-
-    # Fast path: already current — same view object, zero work.
-    fourth = _adopt(paths, publisher, tmp_path)
-    assert fourth.disposition == "already_current"
-    assert fourth.view is third.view
+    manifest = read_manifest(env.paths, required=True)
+    assert env.client._load_nodes_export_cache_from_disk()
+    second = env.publisher.capture()
+    assert (second.epoch_id, second.epoch_number, second.adopted_sequence) == (
+        manifest.epoch_id, manifest.epoch_number, manifest.journal_head_seq)
+    assert set(second.nodes_by_id) == {"a", "b"}
+    assert first.epoch_id != second.epoch_id and first.adopted_sequence == 3
+    s04_append(env.paths, effects=[SemanticEffect.node_create(s02_node("c", parent_id="a"))],
+        transaction_id="tx-post-rotation")
+    assert env.client._load_nodes_export_cache_from_disk()
+    third = env.publisher.capture()
+    assert "c" in third.nodes_by_id and "c" not in second.nodes_by_id
+    assert env.client._load_nodes_export_cache_from_disk()
+    assert env.publisher.capture() is third  # Equal-marker local publication preserves identity.
 
 
 def test_duplicate_replay_is_idempotent_across_rotation(tmp_path):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    _based_manifest(paths, tmp_path, [s02_node("a")])
-    s04_append_n(paths, 2)
-    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
-    first = _adopt(paths, publisher, tmp_path)
-    payload_before = first.view.nodes_export
-    # Adopt again at the same markers (idempotent no-op).
-    second = _adopt(paths, publisher, tmp_path)
-    assert second.disposition == "already_current"
-    assert_semantic_cache_equal(second.view.nodes_export, payload_before)
-    # Rotate, adopt, adopt: the new epoch is stable under repeated adoption.
-    asyncio.run(
-        run_checkpoint_rotation(
-            paths,
-            snapshot_dir=_snapshot_dir(tmp_path),
-            config=s04_checkpoint_config(record_threshold=2),
-        )
-    )
-    third = _adopt(paths, publisher, tmp_path)
-    fourth = _adopt(paths, publisher, tmp_path)
-    assert_semantic_cache_equal(third.view.nodes_export, fourth.view.nodes_export)
+    """S2 produces the same verified after-state twice before and after real rotation."""
+    env = make_lease_env(tmp_path, nodes=[s02_node("a")])
+    s04_append_n(env.paths, 2)
+    before = env.publisher.capture()
+    for rotated in (False, True):
+        if rotated:
+            result = asyncio.run(run_checkpoint_rotation(env.paths, snapshot_dir=env.snapshot_dir,
+                config=s04_checkpoint_config(record_threshold=2)))
+            assert result.status == "published"
+        manifest = read_manifest(env.paths, required=True)
+        first = snapshot_store.materialize_current_payload(env.paths, manifest)
+        second = snapshot_store.materialize_current_payload(env.paths, manifest)
+        if os.environ.get("CUT2B_NEUTRALIZE_REPLAY_IDEMPOTENCE"):
+            second.payload["nodes"].append(dict(second.payload["nodes"][0]))
+        assert len(second.payload["nodes"]) == len(first.payload["nodes"]), "replay duplicated a child"
+        assert_semantic_cache_equal(first.payload, second.payload)
+        assert env.client._load_nodes_export_cache_from_disk()
+        assert_semantic_cache_equal(env.publisher.capture().nodes_export, first.payload)
+    assert before.adopted_sequence == 0
 
 
-def test_rotation_preserves_journal_effects_in_reloaded_base(tmp_path):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    _based_manifest(paths, tmp_path, [s02_node("a")])
-    # Journal an UPDATE to a and a CREATE of b.
-    s04_append(
-        paths,
-        effects=[
-            SemanticEffect.node_fields("a", ["name"], {"name": "renamed-a"}),
-        ],
-        transaction_id="tx-update",
-    )
-    s04_append(
-        paths,
-        effects=[SemanticEffect.node_create(s02_node("b", parent_id="a"))],
-        transaction_id="tx-create",
-    )
-    result = asyncio.run(
-        run_checkpoint_rotation(
-            paths,
-            snapshot_dir=_snapshot_dir(tmp_path),
-            config=s04_checkpoint_config(record_threshold=1),
-        )
-    )
+def test_rotation_preserves_journal_effects_in_reloaded_base(tmp_path, monkeypatch):
+    env = make_lease_env(tmp_path, nodes=[s02_node("a")])
+    s04_append(env.paths, effects=[SemanticEffect.node_fields("a", ["name"], {"name": "renamed-a"})],
+        transaction_id="tx-update")
+    s04_append(env.paths, effects=[SemanticEffect.node_create(s02_node("b", parent_id="a"))],
+        transaction_id="tx-create")
+    result = asyncio.run(run_checkpoint_rotation(env.paths, snapshot_dir=env.snapshot_dir,
+        config=s04_checkpoint_config(record_threshold=1)))
     assert result.status == "published", result.warnings
-    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
-    adopted = _adopt(paths, publisher, tmp_path)
-    assert adopted.view.nodes_by_id["a"]["name"] == "renamed-a"
-    assert "b" in adopted.view.nodes_by_id
+    s04_append(env.paths, effects=[SemanticEffect.node_create(s02_node("c", parent_id="a"))],
+        transaction_id="tx-tail")
+    if os.environ.get("CUT2B_NEUTRALIZE_REBUILD_TAIL"):
+        monkeypatch.setattr(snapshot_store, "read_journal_records", lambda *args, **kwargs: [])
+    assert env.client._load_nodes_export_cache_from_disk()
+    view = env.publisher.capture()
+    assert view.nodes_by_id["a"]["name"] == "renamed-a"
+    assert {"b", "c"} <= view.nodes_by_id.keys()

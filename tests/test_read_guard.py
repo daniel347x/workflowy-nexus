@@ -51,7 +51,6 @@ def client_for(monkeypatch, note: str):
         return_value=WorkFlowyNode(id=ROOT, name=NAME, note=html.escape(note))
     )
     client.update_node = AsyncMock(side_effect=AssertionError("no writes"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     return client

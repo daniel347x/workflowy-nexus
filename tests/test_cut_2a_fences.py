@@ -40,15 +40,9 @@ RETIRED = MARKERS | {
     "_REFRESH_CUT_V1_KEYS", "_REFRESH_PUBLICATION_NAME",
 }
 ADOPTION = {"adopt_manifest_head", "_adopt_coherence_head"}
-ADOPTION_CALLS = Counter({
-    (CLIENT, "WorkFlowyClientCore._adopt_coherence_head", "adopt_manifest_head"): 1,
-    (OP, "pin_worker_operation_cache", "_adopt_coherence_head"): 1,
-    (PACKAGE + "markdown_generate_pipeline.py", "_launch_phase8_refresh_via_authority._adopt_phase8", "_adopt_coherence_head"): 1,
-})
-WORKER_REFERENCES = {
-    (PACKAGE + "weave_worker.py", "main", "pin_worker_operation_cache"),
-    (PACKAGE + "markdown_generate_pipeline.py", "_launch_phase8_refresh_via_authority", "_adopt_phase8"),
-}
+ADOPTION_CALLS = Counter()
+WORKER_REFERENCES = set()
+RETIRED |= ADOPTION | {"pin_worker_operation_cache", "_launch_phase8_refresh_via_authority"}
 READERS = {
     (RA, "_store_publication_record"), (RA, "_acquire_or_join"),
     (RA, "_join_refresh"), (CP, "_acquire_checkpoint_claim"), (EP, "publish_epoch"),
@@ -132,6 +126,9 @@ def _definitions(source):
 
 def _negative_offenders(sources):
     offenders, calls = [], Counter()
+    for path in (PACKAGE + "coherence/adoption.py", PACKAGE + "weave_worker.py"):
+        if path in sources:
+            offenders.append((path, "retired module"))
     for path, source in sources.items():
         if not path.startswith(PACKAGE):
             continue
@@ -232,7 +229,7 @@ def _without_docstrings(node):
 
 
 UNCHANGED_FILES = (
-    "coherence/adoption.py", "coherence/transition_effects.py", "mutation_locks.py",
+    "mutation_locks.py",
     "mutation_lease_governance.py", "carto_job_runtime.py", "client/carto_reconcile_cpu.py",
     "__main__.py", "daemon.py", "shim.py", "daemon_identity.py", "server_bootstrap.py",
     "daemon_lifecycle.py", "broker.py", "transport.py", "models/config.py",
@@ -268,11 +265,21 @@ BEACON_PROGRAM_EVOLUTION = {
     "update_beacon_from_node",
 }
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
+CUT2B_GOVERNANCE_DELETIONS = {
+    "SpawnRollbackResult", "finalize_cancelled_job_claim", "_merge_job_identity",
+    "_transition_to_spawning", "_find_spawn_claim_locked", "_detached_worker_owns_claim",
+    "_record_spawned_worker", "_rollback_spawn_failure_if_launcher_owned",
+    "_spawn_governed_worker", "adopt_carto_worker_claim",
+}
 
 
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
+    # The only change to this computation is dated engine-route prose. Pin
+    # the same docstring-free BASE AST, not the implementation's file bytes.
+    parts["computation:coherence/transition_effects.py"] = _without_docstrings(
+        ast.parse(sources[PACKAGE + "coherence/transition_effects.py"]))
     parts["file:hatch_build.py"] = sources["hatch_build.py"]
     for path, names in PROTECTED.items():
         definitions = _definitions(sources[path])
@@ -282,12 +289,12 @@ def _preservation_parts(sources):
     parts["server:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(server.items()) if "." not in name and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION | BEACON_PROGRAM_EVOLUTION)
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(name + "\n" + text for name, (node, text) in sorted(client.items()) if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1 and name.split(".")[-1] not in CLIENT_MODIFIED)
-    for name in CLIENT_MODIFIED - {"_gc_nodes_export_snapshots_diagnostic"}:
+    for name in CLIENT_MODIFIED - {"_gc_nodes_export_snapshots_diagnostic", "_adopt_coherence_head"}:
         parts["client:algorithm:" + name] = _without_docstrings(client["WorkFlowyClientCore." + name][0])
     parts["operation boundary algorithm"] = _without_docstrings(_definitions(sources[OP])["cache_operation_boundary"][0])
     gov_path = PACKAGE + "carto_job_governance.py"
     gov = _definitions(sources[gov_path])
-    parts["governance:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(gov.items()) if "." not in name and name not in {"StoredOwnerIdentity", "admit_carto_job"})
+    parts["governance:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(gov.items()) if "." not in name and name not in {"StoredOwnerIdentity", "admit_carto_job"} | CUT2B_GOVERNANCE_DELETIONS)
     parts["governance:admission algorithm"] = _without_docstrings(gov["admit_carto_job"][0])
     identity = copy.deepcopy(gov["StoredOwnerIdentity"][0])
     identity.body = [n for n in identity.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) or n.name != "from_refresh_claim"]
@@ -309,9 +316,13 @@ def _preservation_parts(sources):
     for path, source in sources.items():
         if not path.startswith(PACKAGE):
             continue
+        if path in {PACKAGE + "coherence/adoption.py", PACKAGE + "weave_worker.py"}:
+            continue
         tree = ast.parse(source)
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node, owner in _walk(tree):
+            if path == gov_path and owner.split(".", 1)[0] in CUT2B_GOVERNANCE_DELETIONS:
+                continue
             if owner.split(".", 1)[0] in MARKERS and path == SERVER:
                 continue
             if isinstance(node, ast.Call):
@@ -338,12 +349,14 @@ def _preservation_parts(sources):
     return parts
 
 
-# Populated from git show b1c6f35b:<path>, not from the changed tree. Values
-# hash LF-normalized UTF-8 function/file bytes except the named AST pins.
+# Populated from git show b1c6f35b:<path>, not from the changed tree. CUT-2B
+# re-derives only the exact removed worker/adoption sites and dated transition
+# prose from 7afe1f4: the other pins below remain the original independent pins.
+# Values hash LF-normalized UTF-8 bytes except the named docstring-free AST pins.
 BASE_PINS = {
     "TOCTOU invocation and span sites": "33544d725a1c1f8e4ff585da54c6fcdb493669b9cb7a24090e693c16a18789bb",
-    "all retained mutex call sites": "19404dce7595bbcafc2ac770598acfb5873bab11b40d3bc7dbeea0a27cf41c20",
-    "client:algorithm:_adopt_coherence_head": "098460d97c032cc59a34b117d9bbb5f6082c57d779e9038752ebf9b640a9c89b",
+    "all retained mutex call sites": "2c7b7deb81fe5348b7927f8624e2c8752b785ffab69ccfaf22788cf5f5f08edf",
+    "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
     "client:other methods": "c1a3e3ed494db51bce55bf017923a64eeb37d99a1287f8adb6f52ac0ff30962c",
@@ -353,8 +366,6 @@ BASE_PINS = {
     "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     "file:client/carto_reconcile_cpu.py": "b991959c40dc42629af0f5fb0697715517294e069e3d1ac34109bd148535996a",
-    "file:coherence/adoption.py": "4579d2c0e856ea9b5a6be497b2316a7f1ad6ac637c81b9c9c6f6024ded5e32d8",
-    "file:coherence/transition_effects.py": "7486524413dc7dee0a2d728c74f8fdad2f767cef1969c366fd5d8cd4616a8f62",
     "file:daemon.py": "1193b4fb00e148f5a390504dd48a0c048c7e27ed84b6e1730990898323957e84",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     "file:daemon_lifecycle.py": "5fda77d4db85bba27392b58683d2cbdf7bd154e4aa2c73c879e511aa4ca0a0c4",
@@ -367,7 +378,7 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:admission algorithm": "af3992be041ff1103aba5e7f932e6b88011407a3e8f08b71110b0a9197e35a29",
     "governance:identity except removed adapter": "339033f4b0428800248d9201336d74db1237a8229bc4166e65e934f6aa3a4342",
-    "governance:other definitions": "d3dcaa9bdbf5e7e5795d51988b8afc9d60717dcd77ce32121fb095683774f4fb",
+    "governance:other definitions": "fdb2ff0736e26a8b8ee782a8a3559912739410ce071d0aae39585cfc2fb51860",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     "retained job-basis GC edge": "191b404726a086c6d545cbb438e40f9b9a4746727579b88ff9f0c34cb3599818",
     "server:other definitions": "ce4ac37d14062ec356c77053381c1e56a6ef1e51858fd7910983f6c2d0d14551",
@@ -439,6 +450,10 @@ INJECTIONS = (
     (RA, lambda source: source.replace('    @property\n    def is_terminal', '    def to_dict(self):\n        return dict(self.__dict__)\n\n    @property\n    def is_terminal', 1), "record/cut field or serializer shape"),
     (SCHEMA, '\nREFRESH_CUT_SCHEMA_VERSION = 1\n', "retired reference"),
     (RA, '\nimport asyncio\n_other_publication_lock = asyncio.Lock()\n', "second publication lock/wake"),
+    (OP, '\nasync def pin_worker_operation_cache(client, label):\n    pass\n', "retired definition"),
+    (CLIENT, '\nclass RetiredAdapter:\n    async def _adopt_coherence_head(self):\n        pass\n', "retired definition"),
+    (PACKAGE + "markdown_generate_pipeline.py", '\nasync def _launch_phase8_refresh_via_authority():\n    pass\n', "retired definition"),
+    (PACKAGE + "weave_worker.py", '\nasync def main():\n    pass\n', "retired module"),
 )
 
 
@@ -446,10 +461,11 @@ INJECTIONS = (
     "old-path-reader", "dead-marker-definition", "legacy-output", "legacy-validator",
     "second-record-file", "refresh-liveness-alias", "capture-adoption", "server-method-alias",
     "retry-literal-getattr", "capture-import-alias", "record-serializer", "cut-version", "second-lock",
+    "retired-worker-pin", "retired-adapter", "retired-phase8-launcher", "retired-worker-module",
 ))
 def test_cut_2a_fence_rejects_reintroduced_carriers(path, injection, offender):
     sources = _sources()
-    sources[path] = injection(sources[path]) if callable(injection) else sources[path] + injection
+    sources[path] = injection(sources[path]) if callable(injection) else sources.get(path, "") + injection
     found = _negative_offenders(sources)
     assert any(offender in str(row) for row in found), found
 

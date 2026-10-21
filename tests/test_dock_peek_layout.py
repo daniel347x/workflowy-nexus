@@ -128,7 +128,6 @@ def test_policy_only_controls_existing_recursive_walk(monkeypatch, policy, recur
     assert next(row for row in result["rows"] if row["uuid"] == B)["is_dock"]
     builder.assert_called_once()
     config.assert_awaited_once()
-    client._adopt_coherence_head.assert_not_awaited()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()

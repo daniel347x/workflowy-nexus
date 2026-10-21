@@ -17,9 +17,9 @@ substantive production deletion appears here.
 
 | # | Symbol / string | File : enclosing function | Live callers | Class | Disposition |
 |---|---|---|---|---|---|
-| A1 | `--mode enchanted` / `--mode direct` argparse choices | `src/workflowy_mcp/weave_worker.py` : `main` | None — the only production launch authority (`carto_job_governance._spawn_governed_worker`) emits `carto_refresh` (2 sites: 4114, 4208) and `markdown_generate` (server.py:9620); no console script in pyproject.toml; no MCP tool; no test | dead-unreachable | DELETE choices; restrict to `carto_refresh`, `markdown_generate` |
-| A2 | `--nexus-tag` / `--json-file` / `--parent-id` / `--import-policy` worker args | `weave_worker.py` : `main` parser | None (consumed only by the dead modes) | dead-unreachable | DELETE args |
-| A3 | `--dry-run` worker arg | `weave_worker.py` : `main` parser | Parsed but consumed ONLY by the dead LAB branch (`nexus_weave_enchanted`/`bulk_import_from_file`); surviving modes hardcode `dry_run=False` internally | dead-unreachable | DELETE arg **AND** the launcher emission `"--dry-run", "false"` in `carto_job_governance._spawn_governed_worker` (mechanically forced: argparse would otherwise reject every governed launch) |
+| A1 | `--mode enchanted` / `--mode direct` argparse choices | `src/workflowy_mcp/weave_worker.py` : `main` | None — the only production launch authority (`carto_job_governance._spawn_governed_worker`) emits `carto_refresh` (2 sites: 4114, 4208) and `markdown_generate` (server.py:9620); no console script in pyproject.toml; no MCP tool; no test | dead-unreachable | DELETE choices; restrict to `carto_refresh`, `markdown_generate`. Current disposition: removed with the worker in CUT-2B. |
+| A2 | `--nexus-tag` / `--json-file` / `--parent-id` / `--import-policy` worker args | `weave_worker.py` : `main` parser | None (consumed only by the dead modes) | dead-unreachable | DELETE args. Current disposition: removed with the worker in CUT-2B. |
+| A3 | `--dry-run` worker arg | `weave_worker.py` : `main` parser | Parsed but consumed ONLY by the dead LAB branch (`nexus_weave_enchanted`/`bulk_import_from_file`); surviving modes hardcode `dry_run=False` internally | dead-unreachable | DELETE arg **AND** the launcher emission `"--dry-run", "false"` in `carto_job_governance._spawn_governed_worker` (mechanically forced: argparse would otherwise reject every governed launch). Current disposition: removed with the worker in CUT-2B. |
 | A4 | `NEXUS_RUNS_BASE` worker-side lookup + requirement | `weave_worker.py` : `main` (~424-432) | Only the dead modes required it | dead-unreachable | DELETE lookup + error branch |
 | A5 | `NEXUS_RUNS_BASE` launcher producer `env.setdefault(...)` | `src/workflowy_mcp/server.py` : `_carto_account_scope_and_env` (:9405) | Dead once A4 is deleted (W1 amendment) | dead-unreachable | DELETE setdefault + now-unused `get_nexus_runs_base_dir` import (server.py:98; no other server.py use) |
 | A6 | `.weave.pid` resolution/write/cleanup | `weave_worker.py` : `main` (enchanted/direct branches + `pid_file` write block + LAB-branch unlink) | Only the dead modes | dead-unreachable | DELETE; remove `("workflowy_mcp.weave_worker:main","attribute.unlink","pid_file")` from `tests/test_carto_finalization_caller_closure.py` DELETION_CALLSITE_REGISTRY |
@@ -83,26 +83,22 @@ substantive production deletion appears here.
 - `server.py.stage2-corrupted-python-…` stray backup: UNTRACKED + gitignored
   (`*.stage2-corrupted-*`); NOT deleted (invariant 20 — no opportunistic
   cleanup) and cannot enter the commit.
-- `weave_worker.py` filename + module: retained (§4.1); only its dead content
-  is removed.
+- weave_worker.py was retained at S06 and is deleted whole by CUT-2B; no worker entry remains.
 - `.weave_journal.json` diagnostic writer + `log_weave_entry_fn`: retained
   (§5.3/§6 invariant 6) — only JEWEL statuses/summary/guidance go.
 - `reconcile_tree` + all five phases + `original_ids_seen` +
   `carto_identity_seed_report.preserve_ids` + `explicitly_preserved_ids` +
   truncation/threshold/cancellation guardrails: retained (H6).
-- S03-A coherence machinery in `weave_worker.main` (claim adoption → lineage
-  `_publish_lineage_view` → dispatch → finalize) and fences
-  (`test_carto_governance_phase_{c,d,f}`, `test_carto_job_governance_a1`):
-  retained; verified green pre-edit.
+- The S06-retained worker adoption/bootstrap/finalization machinery is deleted by CUT-2B. Its tests retire or convert to the explicitly retained daemon-task, COW and in-memory ownership witnesses.
 
 ## E. Mechanically-forced edits outside the three primary files (H4/H5 manifest)
 
 1. `server.py` — remove `env.setdefault("NEXUS_RUNS_BASE", ...)` + unused
    `get_nexus_runs_base_dir` import (A5/W1).
 2. `carto_job_governance.py` — remove `"--dry-run", "false"` from
-   `_spawn_governed_worker`'s launch command (A3-forced).
+   `_spawn_governed_worker`'s launch command (A3-forced). Current disposition: removed with the worker in CUT-2B.
 3. `tests/test_carto_finalization_caller_closure.py` — remove the
-   `weave_worker:main` `attribute.unlink` `pid_file` registry entry (A6).
+   `weave_worker:main` `attribute.unlink` `pid_file` registry entry (A6). Current disposition: removed with the worker in CUT-2B.
 4. `tests/test_carto_dry_run_byte_purity.py` — remove the salvage monkeypatch
    (C19).
 5. `markdown_roundtrip.py`, `nexus_map_codebase.py`,
@@ -129,7 +125,7 @@ and shipped disposition.
 | F4 | `compute_sha1` — zero callers, justified only by the retired refresh design | `beacon_obtain_code_snippet.py` :123-134 | retired-live-feature scaffold | DELETED (+ now-unused `hashlib`/`dataclass` imports; fence denylist extended) |
 | F5 | `bocsv1@refresh-scaffold-boundary` span + SPLIT BOUNDARY comment | `beacon_obtain_code_snippet.py` :89-96 | retired-live-feature scaffold | DELETED (fence denylist extended) |
 | F6 | "We emit a *salvageable* warning node…" | `nexus_map_codebase._prepend_duplicate_beacon_id_warning_nodes` docstring | documentation-test-beacon | REWORDED: "explicit disk-derived diagnostic warning node" |
-| F7 | `wkv1@file-boundary` beacon role "…vs advanced weave lab" + `main` "SPLIT BOUNDARY …both core and lab" comment | `weave_worker.py` | documentation-test-beacon | REWORDED to governed-CARTO-worker wording |
+| F7 | `wkv1@file-boundary` beacon role "…vs advanced weave lab" + `main` "SPLIT BOUNDARY …both core and lab" comment | `weave_worker.py` | documentation-test-beacon | REWORDED to governed-CARTO-worker wording. Current disposition: removed with the worker in CUT-2B. |
 | F8 | "Children index … (Notes stashing)" / "Collect file nodes first so we can stash Notes…" comments; `notes_prefixes` aliases (3 sites) | `api_client_nexus.py` folder refresh + cosmetic sites | documentation-test-beacon | REWORDED to real purposes; aliases renamed `cosmetic_prefixes` (vestigial relpath-token site deleted with its `r800-inner3` span) |
 | F9 | Stranded `node_note` local (deletion-created, F841) | `workflowy_move_reconcile.py` DELETE loop | H4 mechanically forced | DELETED |
 | F10 | `test_s03_fence_allowlists…` line-oriented + quote-bypassable | `tests/test_s06_s03b_inventory.py` | test-honesty defect | REWRITTEN: AST scanner `_scan_allowlist_source` + injected single-line/multiline/dict-key/quote/nested-path fixtures + legit function-scoped negative |

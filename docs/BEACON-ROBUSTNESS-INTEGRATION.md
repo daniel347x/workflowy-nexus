@@ -139,12 +139,14 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 | acn._prepare_carto_source_file | absent | 6669–6714 `7d23d7851d7624e676542a89e43102f45ca584291c44efc25718d466dd9a7158` |
 | acn._plan_carto_file_refresh | absent | 6803–6956 `c1345de645adf3733e4a097942a038ce3321492f6764f1a198f9849228d7803e` |
 | acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 16912–18618 `5ee87e698312487fb571048e19997ad747844c18d88c1cb91feea0f012639911` | 17801–18476 `51ccfcd7864a73305ae8ca6f7637369230e767b40329c3a4c27c1cfff17e869b` |
-| mgp.run_markdown_generate_pipeline | 255–716 `dcedb7fbaa70fef9319bb03b52aeb35aaf6e953d9dafa06f4a87f6043bb7e071` | 638–979 `41ffe4b3cfd6bf259188eed7dae9405dcb08bec84ee79d00d5e1f4776c7c7d5f` |
-| mgp._launch_phase8_refresh_via_authority | 744–838 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828` | 1009–1103 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828` |
+| mgp.run_markdown_generate_pipeline | 255–716 `dcedb7fbaa70fef9319bb03b52aeb35aaf6e953d9dafa06f4a87f6043bb7e071` | 638–979 `41ffe4b3cfd6bf259188eed7dae9405dcb08bec84ee79d00d5e1f4776c7c7d5f`; CUT-2B: 441–785 `c87488b481a8b055588acddd38d8626a456a5a0a9a71bc6b89e415ed5a2454e4`; CF-44 |
+| mgp._launch_phase8_refresh_via_authority | 744–838 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828` | 1009–1103 `aeeb46d0544dfdc1fc68046810dd12d4a50442bff591eb7d2bbc53b961c11828`; CUT-2B: absent; worker/adoption retirement |
 | mgp._write_generated_markdown | absent | 568–595 `b3db34e382cd683ac29a2fc85597fca39ff6228c26da21e4aac8054824fe81e7` |
 | mgp._run_phase8_refresh_inline | absent | 611–628 `a3bd6e0f45b42b59a5edad6bfb3529a10233f697407ea958dba0f9f7ed4db945` |
 | cjg.launch_carto_refresh_job | 4451–4810 `db47419ee7bc78933ec983b44bfc18e441edb3ed43a0875786f02161a2ee0775` | 4668–4864 `782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98` |
-| ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da` |
+| ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da`; CUT-2B: absent; worker/adoption retirement |
+
+CUT-2B re-anchors only the two retired worker/adoption bodies and the CF-44 pipeline exception path; the other 14 protected bodies and all three seams remain unchanged, and J's R1–R7 joins remain outstanding.
 
 ### Allowed seams and transfer measurement
 

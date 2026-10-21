@@ -18,7 +18,7 @@ Proves, against the LOCKED UnitSpec's fault matrix (§7) and required tests (§9
   per-run ``force``, so an emptied-file reconcile aborts before its DELETE
   phase unless forced.
 - **The force channel end-to-end** — ``_beacon_map_refresh_impl(force=True)``
-  → ``extra_job_fields`` → job JSON ``force: true`` → ``weave_worker``
+  → ``extra_job_fields`` → job JSON ``force: true`` → the real daemon runner
   CARTO_REFRESH branch (FILE and FOLDER) → both refresh functions' ``force``
   kwarg; the F12+1 WS handlers forward a confirmed override and nothing else;
   the MCP registry exposes ``force`` with never-the-default wording.
@@ -44,6 +44,8 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from n07_job_harness import real_job_environment, scrubbed_runtime
+from test_cut_2b_fences import assert_worker_absent
 
 from workflowy_mcp import server
 from workflowy_mcp.client import api_client_nexus
@@ -678,68 +680,44 @@ def _rewrite_job_file(job_file: Path, **fields) -> None:
     job_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def test_weave_worker_file_branch_passes_job_force_into_refresh(tmp_path, monkeypatch):
-    """The REAL weave_worker.main CARTO_REFRESH branch (FILE mode): force in
-    the job JSON reaches refresh_file_node_beacons as force=True; absent
-    force reads back as False — never defaulted True."""
-    from test_coherence_s03_worker_bootstrap import (  # noqa: PLC0415
-        _build_worker_environment,
-        _install_worker_main_mocks,
-        _run_worker_main_to_exit,
-    )
+async def _assert_runner_force(env, monkeypatch, *, mode, force):
+    """Observe the actual refresh call while the full real daemon pipeline executes."""
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    method = "refresh_folder_cartographer_sync" if mode == "folder" else "refresh_file_node_beacons"
+    original = getattr(env.client, method)
+    calls = []
 
-    env = _build_worker_environment(tmp_path, monkeypatch)
-    sentinels = _install_worker_main_mocks(monkeypatch, env)
-    _rewrite_job_file(env.job_file, force=True)
+    async def observed(**kwargs):
+        calls.append(kwargs["force"])
+        return await original(**kwargs)
 
-    assert _run_worker_main_to_exit() == 0
-    assert len(sentinels["refresh_calls"]) == 1
-    assert sentinels["refresh_calls"][0]["force"] is True
-
-
-def test_weave_worker_file_branch_absent_force_is_false(tmp_path, monkeypatch):
-    from test_coherence_s03_worker_bootstrap import (  # noqa: PLC0415
-        _build_worker_environment,
-        _install_worker_main_mocks,
-        _run_worker_main_to_exit,
-    )
-
-    env = _build_worker_environment(tmp_path, monkeypatch)
-    sentinels = _install_worker_main_mocks(monkeypatch, env)
-
-    assert _run_worker_main_to_exit() == 0
-    assert len(sentinels["refresh_calls"]) == 1
-    assert sentinels["refresh_calls"][0]["force"] is False
+    monkeypatch.setattr(env.client, method, observed)
+    async with cache_operation_boundary(env.client, "cut2b-force-front"):
+        ack = await server._start_carto_refresh_job(env.ids[mode], mode,
+            extra_job_fields={"force": True} if force else None)
+    assert ack["success"], ack
+    await env.tasks[ack["job_id"]]
+    assert calls == [force]
+    assert env.controls[ack["job_id"]].terminal_result["status"] in {"completed", "completed_with_warnings"}
+    assert env.probe.sends and not env.probe.violations
 
 
-def test_weave_worker_folder_branch_passes_job_force_into_refresh(tmp_path, monkeypatch):
-    """FOLDER mode twin: the same job-JSON force reaches
-    refresh_folder_cartographer_sync."""
-    from test_coherence_s03_worker_bootstrap import (  # noqa: PLC0415
-        _build_worker_environment,
-        _install_worker_main_mocks,
-        _run_worker_main_to_exit,
-    )
+@pytest.mark.asyncio
+async def test_weave_worker_file_branch_passes_job_force_into_refresh(real_job_environment, monkeypatch):
+    """Historical worker name: real daemon FILE runner forwards explicit force=True."""
+    await _assert_runner_force(real_job_environment, monkeypatch, mode="file", force=True)
 
-    env = _build_worker_environment(tmp_path, monkeypatch)
-    _install_worker_main_mocks(monkeypatch, env)
-    _rewrite_job_file(env.job_file, mode="folder", force=True)
 
-    folder_calls: list = []
+@pytest.mark.asyncio
+async def test_weave_worker_file_branch_absent_force_is_false(real_job_environment, monkeypatch):
+    """Historical worker name: absent force stays False through the real daemon FILE runner."""
+    await _assert_runner_force(real_job_environment, monkeypatch, mode="file", force=False)
 
-    async def folder_sentinel(_self, **kwargs):
-        folder_calls.append(kwargs)
-        return {"success": True, "refreshed_file_nodes": 0}
 
-    monkeypatch.setattr(
-        api_client_nexus.WorkFlowyClientNexus,
-        "refresh_folder_cartographer_sync",
-        folder_sentinel,
-    )
-
-    assert _run_worker_main_to_exit() == 0
-    assert len(folder_calls) == 1
-    assert folder_calls[0]["force"] is True
+@pytest.mark.asyncio
+async def test_weave_worker_folder_branch_passes_job_force_into_refresh(real_job_environment, monkeypatch):
+    """Historical worker name: real daemon FOLDER runner forwards explicit force=True."""
+    await _assert_runner_force(real_job_environment, monkeypatch, mode="folder", force=True)
 
 
 def test_ws_refresh_handlers_forward_confirmed_force_only(monkeypatch):
@@ -820,9 +798,9 @@ def test_negative_postconditions_grep_shape():
     assert "force=force" in call_text
 
     # (4) force is never defaulted True in any production signature.
+    assert_worker_absent(repo / "src/workflowy_mcp/weave_worker.py")
     for rel in (
         "src/workflowy_mcp/client/api_client_nexus.py",
-        "src/workflowy_mcp/weave_worker.py",
         "src/workflowy_mcp/server.py",
         "src/workflowy_mcp/carto_job_governance.py",
         "src/workflowy_mcp/client/workflowy_move_reconcile.py",

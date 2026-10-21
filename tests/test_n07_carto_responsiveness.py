@@ -140,7 +140,7 @@ async def _install_fixture_rows(env, rows):
         incorporated_through_seq=0, publication_kind="full_refresh")
     write_manifest(env.paths, manifest_with_updates(manifest, epoch_number=epoch_number, epoch_id=epoch_id,
         previous_epoch_id=manifest.epoch_id, base_snapshot_path=candidate), expected_epoch_id=manifest.epoch_id, expected_head_seq=0)
-    await env.client._adopt_coherence_head()
+    assert env.client._load_nodes_export_cache_from_disk()
     env.probe.nodes = {row["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **row} for row in rows}
 
 

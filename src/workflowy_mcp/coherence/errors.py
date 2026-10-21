@@ -136,12 +136,7 @@ class CacheViewError(CoherenceError):
 
 
 class CacheAdoptionError(CoherenceError):
-    """Journal adoption into the process-local cache view failed (S03).
-
-    Raised when neither incremental replay nor the one permitted clean-base
-    recovery can produce a complete, verified view — the last good view (if
-    any) remains published and adopted markers never advance.
-    """
+    """Compatibility error category for the retired journal-adoption engine; no production path raises it."""
 
     recovery_class = "refresh"
 

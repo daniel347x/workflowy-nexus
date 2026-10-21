@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 import pytest
+from test_cut_2b_fences import assert_worker_absent
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "workflowy_mcp"
@@ -25,13 +26,13 @@ MODULES = {
     "workflowy_mcp.daemon": "daemon.py",
     "workflowy_mcp.broker": "broker.py",
     "workflowy_mcp.shim": "shim.py",
-    "workflowy_mcp.weave_worker": "weave_worker.py",
     "workflowy_mcp.client.api_client_core": "client/api_client_core.py",
 }
 GUARD = "workflowy_mcp.server_bootstrap.acquire_single_writer_guard"
 
 
 def sources() -> dict[str, str]:
+    assert_worker_absent(PACKAGE / "weave_worker.py")
     return {module: (PACKAGE / path).read_text(encoding="utf-8") for module, path in MODULES.items()}
 
 

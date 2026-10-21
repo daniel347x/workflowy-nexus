@@ -938,19 +938,6 @@ def test_t7_path_helper_and_weave_worker():
     assert rel3 == "x.py" and root3 is None
 
 
-def test_t7_weave_worker_delegates_with_same_output(monkeypatch):
-    import workflowy_mcp.weave_worker as ww
-
-    class FakeClient:
-        def _get_nodes_export_cache_nodes(self):
-            return rv_rows()
-
-    got = ww._resolve_carto_file_relpath_for_progress(FakeClient(), CORE)
-    assert got == "pkg/core.py"
-    got2 = ww._resolve_carto_file_relpath_for_progress(FakeClient(), "nope")
-    assert got2 is None
-
-
 def test_t7_projection_is_read_only_and_counts_left_out():
     rows = rows_by_id()
     before = copy.deepcopy(rv_forest())

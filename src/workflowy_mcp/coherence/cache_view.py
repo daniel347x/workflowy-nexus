@@ -1,8 +1,8 @@
 """CacheView and copy-on-write publication scaffold (S01 §10, Axiom 5).
 
-A process's adopted cache is published as an IMMUTABLE view: base adoption
-and journal replay build a NEW view privately and atomically swap the
-published reference under the process-local publisher mutex.  Node dicts
+The daemon's cache is published as an immutable view. Warm start, refresh and
+local COW publication build a successor privately and atomically swap the
+published reference under the publisher mutex. Node dicts
 belonging to a published view are never mutated in place, so a long-running
 read captures one view reference and sees exactly one generation end-to-end.
 
@@ -12,7 +12,7 @@ discipline plus later permanent static fences enforce immutability.
 
 Lock doctrine (fixed order, §5.2)::
 
-    cross-process coherence mutex
+    in-process coherence lock
         → process-local CacheView publisher mutex
 
 The reverse order is forbidden.  The publisher mutex is a short
@@ -146,6 +146,28 @@ class CacheView:
         )
 
 
+UNPOPULATED_EPOCH_ID = "0" * 32
+
+
+def unpopulated_cache_view(*, account_scope_id: str | None = None) -> CacheView:
+    """Transfer a fresh empty sentinel: no adopted cache/lineage, sequence 0."""
+
+    return CacheView.build(
+        epoch_number=0,
+        epoch_id=UNPOPULATED_EPOCH_ID,
+        adopted_sequence=0,
+        nodes_export={"nodes": []},
+        account_scope_id=account_scope_id,
+        ownership="transferred",
+    )
+
+
+def is_unpopulated_view(view: CacheView) -> bool:
+    """True iff ``view`` is the no-cache sentinel (never a real lineage)."""
+
+    return view.epoch_id == UNPOPULATED_EPOCH_ID
+
+
 # @beacon[
 #   id=coherence@prepare-cow-payload,
 #   slice_labels=mci-cache-codec,
@@ -197,7 +219,7 @@ class CacheViewPublisher:
         # TransitionEffectPolicy from coherence.transition_effects, or None).
         # When present, epoch-reload/recovery publication rebases the offer
         # through the ONE sparse merge authority and commits the surviving
-        # effects atomically with the swap (coherence.adoption._publish_epoch_view).
+        # effects atomically with the swap (WorkFlowyClientCore._publish_lineage_view).
         # Plain attribute (never forbidden); coherence-internal/test publishers
         # leave it None and keep the sealed no-overlay behavior.
         self.transition_policy = transition_policy

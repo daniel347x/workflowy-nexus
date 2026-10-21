@@ -6,7 +6,6 @@ renders/writes,7 reapplies beacons,7.5 repairs duplicate ids, and8 awaits a
 disk-to-Workflowy refresh in the SAME parent task/grant. CPU/disk helpers take
 only owned data or immutable view references, never a client in a worker.
 Restart stops at phase boundaries; user cancellation never cuts a send.
-Retained legacy child-launch/adopter definitions below are for CUT-2B only.
 Threads are not native-parser crash isolation (see carto_job_runtime).
 """
 
@@ -27,6 +26,7 @@ from beacon_edits import commit_beacon_edit_plan
 
 from .carto_job_governance import carto_cancel_requested
 from .carto_job_runtime import run_carto_cpu
+from .coherence.errors import CoherenceBarrierActiveError
 
 
 # @beacon[
@@ -436,7 +436,7 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str) -> 
 #   role=run_markdown_generate_pipeline,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Runs Markdown phases with joined explicit-path artifacts and task-local phase state; snapshots retain the same task phase8 FILE counters on success or failure instead of restoring starting zeros. Pure work stays off-loop and phase8 awaits in the parent grant without a child lifetime.,
+#   comment=Runs Markdown phases with joined explicit-path artifacts and task-local phase state; snapshots retain the same task phase8 FILE counters on success or failure instead of restoring starting zeros. Pure work stays off-loop and phase8 awaits in the parent grant without a child lifetime. Typed coherence-barrier refusals propagate to the existing task finalizer with their phase and extras intact.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
@@ -454,6 +454,7 @@ async def run_markdown_generate_pipeline(
     Returns:
         Result dict with success/error/file_path/counts. The job JSON is
         also updated to reflect the final state.
+        Typed coherence-barrier refusals propagate to the existing task finalizer with their phase and extras intact.
     """
     # Initial job state.
     job = await run_carto_cpu("markdown-artifact:read", _markdown_job_artifact, "read", job_file)
@@ -768,6 +769,8 @@ async def run_markdown_generate_pipeline(
             "warnings": beacon_warnings,
         }
 
+    except CoherenceBarrierActiveError:
+        raise
     except Exception as e:
         import traceback
 
@@ -800,107 +803,3 @@ async def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | 
     await _persist_markdown_job(job_file, job)
     await _log_markdown_job(log_file, "Pipeline stopped for cancellation; finalization pending.")
     return {"success": False, "cancelled": True}
-
-
-# @beacon[
-#   id=carto-governance@phase8-refresh-continuation,
-#   role=_launch_phase8_refresh_via_authority,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,carto-rev-markdown-full,
-#   kind=ast,
-#   comment=Retained legacy phase8 child authority and co-claim adopter for CUT-2B; no production pipeline caller remains and current daemon tasks await inline phase8 under their parent grant.,
-# ]
-async def _launch_phase8_refresh_via_authority(
-    *,
-    client: Any,
-    parent_job: Mapping[str, Any],
-    root_uuid: str,
-    log_file: str | None,
-) -> dict[str, Any]:
-    """Launch the validated phase-8 co-claim through the one shared authority."""
-    from workflowy_mcp.carto_job_governance import launch_carto_refresh_job
-
-    # S04 §7.2: hard-stop admission — the phase-8 child is an independently
-    # owned CARTO launch that may mutate Workflowy; refuse under the hard
-    # barrier BEFORE any job artifact/admission work.
-    from workflowy_mcp.coherence.admission import require_coherence_mutation_admission
-    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
-
-    try:
-        await require_coherence_mutation_admission(
-            client._coherence_paths, operation="carto.phase8_refresh_launch"
-        )
-    except CoherenceBarrierActiveError as exc:
-        return {
-            "success": False,
-            "error_kind": "coherence_barrier_active",
-            "error": str(exc),
-            "coherence_admission": exc.refusal_extra(),
-        }
-
-    snapshot_path = str(parent_job.get("snapshot_path") or "")
-    footprint = parent_job.get("footprint")
-    account_scope_id = str(parent_job.get("account_scope_id") or "")
-    parent_job_id = str(parent_job.get("id") or "")
-    if not snapshot_path or not isinstance(footprint, Mapping):
-        return {"success": False, "error": "Parent job lacks inherited snapshot/footprint."}
-    try:
-        api_key = client.config.api_key.get_secret_value()
-    except Exception:
-        api_key = os.environ.get("WORKFLOWY_API_KEY", "")
-    if not api_key:
-        return {"success": False, "error": "No API key available for phase-8 child."}
-    env = os.environ.copy()
-    env["WORKFLOWY_API_KEY"] = api_key
-    worker_script = Path(__file__).parent / "weave_worker.py"
-
-    # Head-currency gate + held-node-lock consult view + head-stale
-    # revalidation hook, derived from this job's pinned snapshot.  The
-    # inherited footprint's basis is the PARENT's admission view (potentially
-    # minutes old), so the phase-8 child enforces the same head-currency
-    # invariant as every other CARTO admission; on a stale basis the hook
-    # adopts the manifest head and re-derives the footprint from the freshly
-    # adopted view (the inherited canonical path is reused as-is).
-    from workflowy_mcp.coherence.operation_cache import current_operation_cache
-
-    admission_kwargs: dict[str, Any] = {}
-    pinned = current_operation_cache(required=False)
-    if pinned is not None and pinned.nodes_by_id:
-        admission_kwargs["footprint_basis_sequence"] = pinned.view.adopted_sequence
-        admission_kwargs["footprint_basis_epoch_id"] = pinned.view.epoch_id
-        admission_kwargs["live_mutation_lease_view"] = dict(pinned.nodes_by_id)
-
-        async def _adopt_phase8() -> dict[str, Any]:
-            # S05 (A1c): adopt the manifest head; the admission wrapper
-            # re-derives the footprint itself from the inherited canonical
-            # path/root/kind via the ONE compute_footprint authority.
-            adoption = await client._adopt_coherence_head()
-            fresh_view = adoption.view
-            return {
-                "view": dict(fresh_view.nodes_by_id),
-                "basis_sequence": fresh_view.adopted_sequence,
-                "basis_epoch_id": fresh_view.epoch_id,
-            }
-
-        admission_kwargs["adopt_fn"] = _adopt_phase8
-
-    result = await launch_carto_refresh_job(
-        root_uuid=str(root_uuid),
-        mode="file",
-        account_scope_id=account_scope_id,
-        footprint_factory=lambda _selection: dict(footprint),
-        jobs_root=Path(str(parent_job.get("_job_file") or "")).parent,
-        worker_script=worker_script,
-        env=env,
-        launcher="system",
-        parent_job_id=parent_job_id,
-        inherited_snapshot_path=snapshot_path,
-        freshness_disposition="inherited_parent",
-        **admission_kwargs,
-    )
-    if result.get("success"):
-        _append_log(
-            log_file,
-            f"Launched governed phase-8 CARTO_REFRESH co-claim "
-            f"(PID={result.get('pid')}, job_id={result.get('job_id')})",
-        )
-    return result

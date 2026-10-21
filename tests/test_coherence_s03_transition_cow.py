@@ -363,13 +363,14 @@ def test_lineage_adoption_never_regresses_newer_view(tmp_path, monkeypatch):
 
 @async_test
 async def test_adoption_rebases_tail_onto_racing_cow_patch(tmp_path, monkeypatch):
-    """§5.3: a COW patch landing mid-adoption must survive — the journal tail
-    rebases onto the patched same-generation view (never discarded)."""
+    """Historical name: a newer S2 offer carries COW landing before local publication."""
 
     import os
 
     from workflowy_mcp.coherence import JournalProducer
-    from workflowy_mcp.coherence import adoption as adoption_module
+    from workflowy_mcp.coherence import snapshot_store
+    from coherence_harness import publish_fixture_head
+    from test_coherence_s03_adoption import _neutralize_merge
 
     client, jobs_root, _sd = _make_client(tmp_path, monkeypatch)
     paths = client._coherence_paths()
@@ -413,35 +414,21 @@ async def test_adoption_rebases_tail_onto_racing_cow_patch(tmp_path, monkeypatch
         account_scope_id=manifest.account_scope_id,
     )
 
-    # Inject a COW patch precisely BETWEEN the adoption's basis capture and
-    # its CAS attempt (inside the tail replay).  Fires EXACTLY ONCE: the
-    # adoption's CAS then fails, retries, and rebases onto the patched view.
-    real_replay = adoption_module._replay_tail_onto
+    # Actual S2 materialization completes, then COW lands before the real local publisher.
+    real_materialize = snapshot_store.materialize_current_payload
     fired = {"done": False}
 
-    def _patch_then_replay(payload, records, **kwargs):
+    def _materialize_then_patch(*args, **kwargs):
+        materialized = real_materialize(*args, **kwargs)
         if not fired["done"]:
             fired["done"] = True
+            client._apply_update_to_nodes_export_cache(_node_model("A", name="alpha-mid-flight"))
+        return materialized
 
-            def _rename(working):
-                for index, node in enumerate(working["nodes"]):
-                    if node["id"] == "A":
-                        patched = dict(node)
-                        patched["name"] = "alpha-mid-flight"
-                        working["nodes"][index] = patched
-                        return
-
-            publish_local_cache_view(
-                client._cache_view_publisher, _rename, reason="mid-flight"
-            )
-        return real_replay(payload, records, **kwargs)
-
-    monkeypatch.setattr(adoption_module, "_replay_tail_onto", _patch_then_replay)
-
-    result = await client._adopt_coherence_head()
-
-    assert result.disposition == "tail_replayed"
-    view = client._cache_view_publisher.capture()
+    monkeypatch.setattr(snapshot_store, "materialize_current_payload", _materialize_then_patch)
+    _neutralize_merge(monkeypatch, "CUT2B_NEUTRALIZE_PUBLISH_MERGE")
+    view = publish_fixture_head(client, paths)
+    assert fired["done"] and view is client._cache_view_publisher.capture()
     assert view.adopted_sequence == 1
     # BOTH the mid-flight local patch AND the journal effect survived.
     assert view.nodes_by_id["A"]["name"] == "alpha-mid-flight"

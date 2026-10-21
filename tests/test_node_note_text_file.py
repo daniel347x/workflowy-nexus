@@ -67,7 +67,6 @@ def setup(monkeypatch, tmp_path):
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))
     client.move_node = AsyncMock(side_effect=AssertionError("no move"))
     client.delete_node = AsyncMock(side_effect=AssertionError("no delete"))
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
     return client, paths
@@ -292,7 +291,6 @@ def test_hard_barrier_refuses_before_text_file_ingestion(monkeypatch, tmp_path):
     assert result["error"]["code"] == "coherence_barrier_active"
     reader.assert_not_called()
     client.update_node.assert_not_awaited()
-    client._adopt_coherence_head.assert_not_awaited()
 
 
 # --- Registry and description disclosure --------------------------------------

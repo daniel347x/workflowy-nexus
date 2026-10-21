@@ -438,40 +438,6 @@ def test_exact_parent_child_coclaim_and_folder_contained_child_refusal(tmp_path)
         )
 
 
-def test_worker_adoption_by_suffix_before_bootstrap_contract(tmp_path):
-    jobs = tmp_path / "jobs"
-    dedupe = "5" * 64
-    claim = _claim(tmp_path, dedupe=dedupe, job_id="adopt-me")
-    claim["handoff_state"] = "spawning"
-    claim["spawn_started_at"] = gov.utc_now_iso()
-    claim["execution_owner"] = "launcher"
-    gov.write_claim(claim, jobs)
-    job_file = _write_job(jobs, claim, status="spawning")
-    adopted = gov.adopt_carto_worker_claim(job_file)
-    assert adopted["claim"]["handoff_state"] == "running"
-    assert adopted["claim"]["execution_owner"] == "detached_worker"
-    assert adopted["job"]["status"] == "running"
-
-
-def test_worker_adoption_claim_id_mismatch_is_zero_mutation_refusal(tmp_path):
-    jobs = tmp_path / "jobs"
-    claim = _claim(tmp_path, dedupe="6" * 64, job_id="mismatch")
-    claim["handoff_state"] = "spawning"
-    claim["spawn_started_at"] = gov.utc_now_iso()
-    claim["execution_owner"] = "launcher"
-    gov.write_claim(claim, jobs)
-    job_file = _write_job(jobs, claim, status="spawning")
-    payload = json.loads(job_file.read_text(encoding="utf-8"))
-    payload["claim_id"] = "0" * 32
-    gov.atomic_write_json(job_file, payload)
-    with pytest.raises(gov.GovernanceConflictError):
-        gov.adopt_carto_worker_claim(job_file)
-    assert (
-        gov.read_claim(next(gov.governance_paths(jobs).claims_dir.glob("*.json")))["handoff_state"]
-        == "spawning"
-    )
-
-
 def test_claimed_c0_repair_atomic_cancel_and_noop(tmp_path):
     path = tmp_path / "poisoned.md"
     original = b"# H\ntext\x0bpath\n"
@@ -511,9 +477,13 @@ def _runtime_files() -> list[Path]:
 
 
 def _callers_of(symbol: str) -> set[str]:
+    import os
     callers = set()
     for path in _runtime_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        if os.environ.get("CUT2B_NEUTRALIZE_CALLER_DRIFT") and path.name == "server.py":
+            source += '\nasync def _cut2b_unregistered_caller():\n    await _start_carto_refresh_job("root", "file")\n'
+        tree = ast.parse(source, filename=str(path))
         for function in [
             node
             for node in ast.walk(tree)
@@ -536,8 +506,7 @@ def _callers_of(symbol: str) -> set[str]:
 
 
 def test_phase_c_matrix_static_caller_closure():
-    # The old phase-8 authority remains a directly testable legacy primitive;
-    # its definition is not a production caller edge.
+    # Only the real daemon front reaches the retained shared launcher.
     from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
     _, reached, _ = _assert_no_job_process(_n07_runtime_sources())
     assert "workflowy_mcp.server:_schedule_carto_job" in reached
@@ -545,7 +514,6 @@ def test_phase_c_matrix_static_caller_closure():
     assert "workflowy_mcp.markdown_generate_pipeline:_launch_phase8_refresh_via_authority" not in reached
     assert _callers_of("launch_carto_refresh_job") == {
         "_start_carto_refresh_job",
-        "_launch_phase8_refresh_via_authority",
     }
     assert _callers_of("_start_carto_refresh_job") == {
         "_handle_refresh_file_node",
@@ -568,12 +536,10 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
         "_run_phase8_refresh_inline",  # same parent task/grant, no child launch
         "_handle_open_node_in_windsurf",  # dry_run=True N6
         "_run_carto_bulk_visible_apply_job",  # claimed N4
-        "main",  # adopted worker N5
         "refresh_folder_cartographer_sync",  # primitive-internal N2
     }
     assert _callers_of("refresh_folder_cartographer_sync") == {
         "_execute_carto_job",  # N07 common ownership core
-        "main",  # adopted folder worker
         "refresh_file_node_beacons",  # primitive-internal N1
     }
     assert _callers_of("acquire_q3_leases_async") == {
@@ -592,18 +558,22 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
 
 
 def test_no_production_carto_worker_spawn_and_retained_dead_authority():
+    import os
     from test_n07_carto_fences import _assert_no_job_process, _n07_runtime_sources
     _assert_no_job_process(_n07_runtime_sources())
-    # Retention until CUT-2B is not a live single-spawner exception.
+    # No retained dead spawner exception remains after physical subtraction.
     offenders = []
     for path in _runtime_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        if os.environ.get("CUT2B_NEUTRALIZE_SPAWN_SITE") and path.name == "carto_job_governance.py":
+            source += '\ndef _cut2b_restored_worker():\n    return popen_factory(["--carto-job-file", "job"])\n'
+        tree = ast.parse(source, filename=str(path))
         for function in [
             node
             for node in ast.walk(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]:
-            text = ast.get_source_segment(path.read_text(encoding="utf-8"), function) or ""
+            text = ast.get_source_segment(source, function) or ""
             if "--carto-job-file" in text and any(
                 isinstance(node, ast.Call)
                 and (
@@ -615,33 +585,22 @@ def test_no_production_carto_worker_spawn_and_retained_dead_authority():
                 for node in ast.walk(function)
             ):
                 offenders.append((path.name, function.name))
-    assert offenders == [("carto_job_governance.py", "_spawn_governed_worker")]
-
-
-def test_worker_adoption_textually_precedes_client_import_and_cache_bootstrap():
-    source = (REPO / "src/workflowy_mcp/weave_worker.py").read_text(encoding="utf-8")
-    assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
-        "from workflowy_mcp.client.api_client import WorkFlowyClient"
-    )
-    # S03-B Gate (c): job-basis lineage validation, then the SINGLE current
-    # manifest-head adoption via the worker pin (audit A3) before mutation work.
-    assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
-        "pin_worker_operation_cache("
-    )
-    assert "Refreshing /nodes-export cache for WEAVE worker" not in source
+    assert offenders == []
 
 
 def test_freshness_disposition_vocabulary_and_matrix_ids_are_closed():
+    import os
     expected_ids = {
-        *(f"L{index}" for index in range(1, 12)),
-        *(f"Q{index}" for index in range(1, 4)),
-        *(f"N{index}" for index in range(1, 7)),
+        *(f"L{index}" for index in range(1, 11)),
+        *(f"Q{index}" for index in range(1, 5)),
+        *(f"N{index}" for index in (1, 2, 3, 4, 6)),
         *(f"R{index}" for index in range(1, 6)),
     }
-    assert set(gov.PHASE_C_ORIGIN_MATRIX) == expected_ids
-    spec = (REPO / "docs/SPEC-cartographer-safety-governance-v14.md").read_text(encoding="utf-8")
-    for row in [f"L{index}" for index in range(1, 12)]:
-        assert f"| {row} |" in spec
+    matrix = dict(gov.PHASE_C_ORIGIN_MATRIX)
+    if os.environ.get("CUT2B_NEUTRALIZE_VOCAB_DRIFT"):
+        matrix["L11"] = {"origin": "retired phase8 child"}
+    assert set(matrix) == expected_ids
+    # v14 is historical evidence, not a current worker-origin allowlist.
     source = "\n".join(path.read_text(encoding="utf-8") for path in _runtime_files())
     for disposition in (
         "performed",

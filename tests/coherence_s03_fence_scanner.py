@@ -87,7 +87,6 @@ CACHE_ORIGIN_CALLS = frozenset(
         "export_nodes_impl",
         "current_operation_cache",
         "capture_operation_cache",
-        "pin_worker_operation_cache",
     }
 )
 VIEW_ATTRS = frozenset({"nodes_by_id", "nodes_export"})

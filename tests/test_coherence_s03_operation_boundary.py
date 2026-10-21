@@ -169,18 +169,18 @@ async def test_nested_boundary_reuses_only_same_authority(tmp_path, monkeypatch)
 @async_test
 async def test_nested_boundary_same_authority_reuses_snapshot(tmp_path, monkeypatch):
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
-    adoption_calls = {"count": 0}
-    original = client._adopt_coherence_head
+    captures = {"count": 0}
+    original = client._capture_view_and_dirty
 
-    async def counting(**kwargs):
-        adoption_calls["count"] += 1
-        return await original(**kwargs)
+    def counting():
+        captures["count"] += 1
+        return original()
 
-    client._adopt_coherence_head = counting
+    monkeypatch.setattr(client, "_capture_view_and_dirty", counting)
     async with cache_operation_boundary(client, "outer") as outer:
         async with cache_operation_boundary(client, "inner") as inner:
             assert inner is outer
-    assert adoption_calls["count"] == 0  # CUT-2A L174; ruling [ap:4QQ9IS].
+    assert captures["count"] == 1  # Nested reuse needs only the one welded capture.
 
 
 @async_test
@@ -281,28 +281,6 @@ async def test_dispatch_hook_wraps_only_cache_backed_invocation(tmp_path, monkey
 
 
 @async_test
-async def test_pin_worker_operation_cache_pins_without_reset(tmp_path, monkeypatch):
-    """Gate (c): the worker-scope pin establishes a persistent snapshot (the
-    process IS the operation — no nested reset)."""
-    from workflowy_mcp.coherence.operation_cache import pin_worker_operation_cache
-
-    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
-    pinned = await pin_worker_operation_cache(client, "worker:test")
-    assert current_operation_cache() is pinned
-    assert pinned.label == "worker:test"
-    # The accessor serves the pinned generation synchronously.
-    assert client._get_nodes_export_cache_nodes()
-
-
-@async_test
-async def test_low_level_adoption_may_return_sentinel(tmp_path, monkeypatch):
-    client, _jr, _sd = _make_client(tmp_path, monkeypatch)  # bootstrap, no base
-    result = await client._adopt_coherence_head()
-    assert result.disposition == "already_current"
-    assert is_unpopulated_view(result.view)
-
-
-@async_test
 async def test_capture_rejects_unpopulated_sentinel(tmp_path, monkeypatch):
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     with pytest.raises(CoherenceStateMissingError, match="cache refresh"):
@@ -326,10 +304,6 @@ async def test_boundary_does_not_yield_on_sentinel(tmp_path, monkeypatch):
 async def test_capture_succeeds_once_base_published(tmp_path, monkeypatch):
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
 
-    async def forbidden_adoption(**kwargs):
-        raise AssertionError("daemon boundary performed adoption")
-
-    monkeypatch.setattr(client, "_adopt_coherence_head", forbidden_adoption)
     async with cache_operation_boundary(client, "op") as snapshot:
         assert snapshot.nodes_by_id["A"]["name"] == "alpha"
         assert snapshot.nodes_export is snapshot.view.nodes_export
@@ -479,14 +453,14 @@ async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monke
 
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
     monkeypatch.setattr(server, "get_client", lambda: client)
-    adoptions = {"count": 0}
-    real_adopt = client._adopt_coherence_head
+    captures = {"count": 0}
+    real_capture = client._capture_view_and_dirty
 
-    async def _counting(**kwargs):
-        adoptions["count"] += 1
-        return await real_adopt(**kwargs)
+    def _counting():
+        captures["count"] += 1
+        return real_capture()
 
-    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
+    monkeypatch.setattr(client, "_capture_view_and_dirty", _counting)
 
     seen: dict[str, object] = {}
 
@@ -499,7 +473,7 @@ async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monke
 
     assert await handler() == {"ok": True}
     assert seen == {"active": True, "label": "ws:test-inline"}
-    assert adoptions["count"] == 0
+    assert captures["count"] == 1
     assert current_operation_cache(required=False) is None
 
 
@@ -515,14 +489,14 @@ async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatc
 
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
     monkeypatch.setattr(server, "get_client", lambda: client)
-    adoptions = {"count": 0}
-    real_adopt = client._adopt_coherence_head
+    captures = {"count": 0}
+    real_capture = client._capture_view_and_dirty
 
-    async def _counting(**kwargs):
-        adoptions["count"] += 1
-        return await real_adopt(**kwargs)
+    def _counting():
+        captures["count"] += 1
+        return real_capture()
 
-    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
+    monkeypatch.setattr(client, "_capture_view_and_dirty", _counting)
 
     seen: dict[str, object] = {}
 
@@ -549,5 +523,5 @@ async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatc
         assert seen["snapshot"] is not outer
         assert seen["snapshot"].operation_id != outer.operation_id
         assert seen["snapshot"].view.adopted_sequence == outer.view.adopted_sequence
-    assert adoptions["count"] == 0  # both outer and isolated handler capture locally
+    assert captures["count"] == 2  # Outer and isolated handler each weld their own view.
     assert current_operation_cache(required=False) is None

@@ -12,7 +12,7 @@ from typing import Any, Literal
 import httpx
 
 from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
-from ..coherence.adoption import is_unpopulated_view, unpopulated_cache_view
+from ..coherence.cache_view import is_unpopulated_view, unpopulated_cache_view
 from ..coherence.cache_view import CacheView, CacheViewPublisher
 from ..coherence.canonical_node import (
     _dewhiten_text as _coherence_dewhiten_text,
@@ -736,23 +736,6 @@ class WorkFlowyClientCore:
             # publication from a DIFFERENT client/publisher can never
             # rewrite this client's task-local snapshot on equal markers.
             publishing_authority=publisher,
-        )
-
-    async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:
-        """Retained dead-worker adoption adapter until CUT-2B.
-
-        Adopts the manifest epoch/head into this process's publisher (fast
-        path is a no-op when the current view already matches). Daemon
-        operation boundaries capture their publisher-current view instead.
-        """
-
-        from ..coherence.adoption import adopt_manifest_head
-
-        return await adopt_manifest_head(
-            paths=self._coherence_paths(),
-            publisher=self._cache_view_publisher,
-            snapshot_dir=self._get_nodes_export_snapshot_dir(),
-            cancel_check=cancel_check,
         )
 
     def _coherence_paths(self):

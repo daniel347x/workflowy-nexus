@@ -1001,6 +1001,11 @@ _S06_DELETED = {
     "bulk_import_from_file",
     "update_jewel_with_uuid",
     "_is_salvageable_notes_delete_guard",
+    "_adopt_coherence_head",
+    "pin_worker_operation_cache",
+    "adopt_manifest_head",
+    "_launch_phase8_refresh_via_authority",
+    "weave_worker",
 }
 
 
@@ -1039,6 +1044,23 @@ def test_allowlist_entries_reference_real_files_and_functions() -> None:
             if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
         }
         assert base in names, f"allowlist function not found: {entry}"
+
+
+@pytest.mark.parametrize("retired", ["_adopt_coherence_head", "pin_worker_operation_cache",
+    "adopt_manifest_head", "_launch_phase8_refresh_via_authority", "weave_worker.main"])
+def test_cut2b_registry_tripwire_rejects_deleted_identity(monkeypatch, retired):
+    import copy
+    import os
+    registry = copy.deepcopy(REGISTRY)
+    registry["allowlist"].append({"file": "src/workflowy_mcp/fake.py", "function": retired,
+        "access_kind": "publisher_write", "reason": "synthetic retired identity", "retirement_session": "never"})
+    monkeypatch.setitem(globals(), "REGISTRY", registry)
+    if os.environ.get("CUT2B_NEUTRALIZE_REGISTRY_TRIPWIRE"):
+        monkeypatch.setitem(globals(), "_S06_DELETED", _S06_DELETED - {
+            "_adopt_coherence_head", "pin_worker_operation_cache", "adopt_manifest_head",
+            "_launch_phase8_refresh_via_authority", "weave_worker"})
+    with pytest.raises(AssertionError, match="allowlist references"):
+        test_allowlist_is_function_scoped_and_closed()
 
 
 def test_allowlist_access_kinds_are_in_the_machine_vocabulary() -> None:

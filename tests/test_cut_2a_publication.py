@@ -147,17 +147,9 @@ async def test_full_joined_and_compat_publications_pin_local_epoch_without_adopt
 ):
     """T03: both real full wrappers and compat publish before a new boundary."""
     from workflowy_mcp.client import api_client_etch
-    from workflowy_mcp.coherence import adoption, refresh_authority
+    from workflowy_mcp.coherence import refresh_authority
 
     client, paths = _make_lineage_client(tmp_path, monkeypatch)
-    adoptions = []
-
-    async def forbidden_adoption(*args, **kwargs):
-        adoptions.append((args, kwargs))
-        raise AssertionError("daemon publication/boundary performed adoption")
-
-    monkeypatch.setattr(client, "_adopt_coherence_head", forbidden_adoption)
-    monkeypatch.setattr(adoption, "adopt_manifest_head", forbidden_adoption)
     fetch_started = asyncio.Event()
     joined = asyncio.Event()
     release_fetch = asyncio.Event()
@@ -223,7 +215,6 @@ async def test_full_joined_and_compat_publications_pin_local_epoch_without_adopt
         assert snapshot.nodes_by_id["B"]["name"] == "beta"
         assert snapshot.dirty_ids == frozenset({"B"})
         assert snapshot.view is client._capture_view_and_dirty()[0]
-    assert adoptions == []
     await client.close()
 
 
@@ -858,7 +849,6 @@ async def test_carto_seams_recapture_current_view_without_repinning_execution(
 ):
     """T04: initial kwargs use T1; selection and each admission retry use T2."""
     from workflowy_mcp import server
-    from workflowy_mcp.coherence import adoption
     from workflowy_mcp.coherence.effects import SemanticEffect
     from workflowy_mcp.coherence.journal_store import append_journal_transaction
     from workflowy_mcp.coherence.schema import JournalProducer
@@ -867,14 +857,6 @@ async def test_carto_seams_recapture_current_view_without_repinning_execution(
 
     client, paths = _make_lineage_client(tmp_path, monkeypatch)
     monkeypatch.setattr(server, "get_client", lambda: client)
-    adoptions = []
-
-    async def forbidden_adoption(*args, **kwargs):
-        adoptions.append((args, kwargs))
-        raise AssertionError("Cartographer seam performed adoption")
-
-    monkeypatch.setattr(client, "_adopt_coherence_head", forbidden_adoption)
-    monkeypatch.setattr(adoption, "adopt_manifest_head", forbidden_adoption)
     async with cache_operation_boundary(client, "execution-t1") as t1:
         append_journal_transaction(
             paths,
@@ -940,5 +922,4 @@ async def test_carto_seams_recapture_current_view_without_repinning_execution(
             assert current_operation_cache() is t1
         assert len(captures) == 3
         assert all(pair[0] is t2 for pair in captures)
-    assert adoptions == []
     await client.close()

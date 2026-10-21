@@ -65,7 +65,6 @@ def setup(monkeypatch, tmp_path, note=NOTE):
         events.append(("update", node_id, request))
         return WorkFlowyNode(id=node_id, name=current.name, note=request.note)
     client.update_node = AsyncMock(side_effect=update)
-    client._adopt_coherence_head = AsyncMock(wraps=client._adopt_coherence_head)
     capture_mock = AsyncMock(side_effect=capture)
     monkeypatch.setattr(server, "_anchor_point_capture_impl", capture_mock)
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -90,7 +89,6 @@ def test_single_extract_real_read_edit_core_and_metadata_preservation(monkeypatc
     assert result["extracted"]["line_count"] == 3 and result["extracted"]["uuid"] == NEW
     assert result["partial_failure"] is None
     client.get_node.assert_awaited_once_with(SOURCE)
-    client._adopt_coherence_head.assert_not_awaited()
     assert current_operation_cache(required=False) is None
 
 

@@ -1,4 +1,4 @@
-"""Full-size N01 cost regressions: real isolated S2 routes and S1 residue.
+"""Full-size N01 cost regressions: real isolated S2 routes; S1 retired by CUT-2B.
 
 Fixture/golden generation, journal setup and the one warm-up are excluded.
 No network, live state home, production journal or publication offload.
@@ -23,7 +23,7 @@ from test_coherence_s03_transition_cow import _make_client
 from workflowy_mcp.coherence import (append_journal_transaction, read_manifest,
     run_checkpoint_rotation, write_snapshot_candidate, new_snapshot_candidate_path)
 from workflowy_mcp.coherence import effects as engine
-from workflowy_mcp.coherence import snapshot_store, refresh_authority, checkpoint, adoption
+from workflowy_mcp.coherence import snapshot_store, refresh_authority, checkpoint
 from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher, is_test_deep_freeze_active
 
 
@@ -277,83 +277,6 @@ def test_real_s2_routes_with_reader_heartbeat(full_fixture, tmp_path, monkeypatc
         print("N01_METRIC " + json.dumps({"route": route, "N": count, "samples_s": samples,
             "median_s": statistics.median(samples), "maximum_s": max(samples),
             "heartbeat_max_delay_s": max(gaps)}), flush=True)
-
-
-@pytest.mark.timing
-@pytest.mark.parametrize("count", [200, 500])
-def test_s1_residual_including_one_lost_cas(full_fixture, count, monkeypatch, capsys):
-    samples = []
-    for repetition in range(4):
-        basis = CacheView.build(epoch_number=1, epoch_id="e" * 32, adopted_sequence=0,
-            account_scope_id="a"*32, nodes_export=full_fixture)
-        publisher = CacheViewPublisher(basis)
-        records = [SimpleNamespace(sequence=i+1, account_scope_id="a"*32, effects=e)
-                   for i, e in enumerate(effect_tail(count))]
-        manifest = SimpleNamespace(journal_head_seq=count, epoch_id=basis.epoch_id,
-                                   epoch_number=1, account_scope_id="a"*32)
-        attempts = []
-        attempt_starts = []
-        real_replay = adoption._replay_tail_onto
-        def replay(*args, **kwargs):
-            attempt_starts.append(time.perf_counter())
-            return real_replay(*args, **kwargs)
-        real_publish = publisher.publish
-        lost = []
-        def race(candidate, **kwargs):
-            # Includes the terminal transferred build, not just reduction.
-            attempts.append(time.perf_counter() - attempt_starts[-1])
-            if not lost:
-                lost.append(True)
-                twin = CacheView.build(epoch_number=1, epoch_id=basis.epoch_id, adopted_sequence=0,
-                    account_scope_id="a"*32, nodes_export={"nodes": list(basis.nodes_export["nodes"])}, ownership="transferred")
-                real_publish(twin, expected_current=basis)
-            return real_publish(candidate, **kwargs)
-        monkeypatch.setattr(adoption, "_replay_tail_onto", replay)
-        monkeypatch.setattr(publisher, "publish", race)
-        counters = {"full_copy": 0, "index_build": 0, "finish": 0}
-        old_init, old_finish, old_copy = engine._EffectState.__init__, engine._EffectState.finish, engine.copy.deepcopy
-        depth = 0
-        def initialize(self, payload):
-            counters["index_build"] += 1
-            return old_init(self, payload)
-        def finish(self):
-            counters["finish"] += 1
-            return old_finish(self)
-        def clone(value, *args, **kwargs):
-            nonlocal depth
-            if depth == 0 and ((isinstance(value, dict) and isinstance(value.get("nodes"), list)) or
-                    (isinstance(value, list) and len(value) >= N_TOTAL and isinstance(value[0], dict))):
-                counters["full_copy"] += 1
-            depth += 1
-            try:
-                return old_copy(value, *args, **kwargs)
-            finally:
-                depth -= 1
-        monkeypatch.setattr(engine._EffectState, "__init__", initialize)
-        monkeypatch.setattr(engine._EffectState, "finish", finish)
-        monkeypatch.setattr(engine.copy, "deepcopy", clone)
-        try:
-            result, elapsed, gap, callbacks = asyncio.run(measure(lambda:
-                adoption._publish_tail_replay(publisher, basis=basis, records=records, manifest=manifest)))
-        finally:
-            monkeypatch.setattr(engine._EffectState, "__init__", old_init)
-            monkeypatch.setattr(engine._EffectState, "finish", old_finish)
-            monkeypatch.setattr(engine.copy, "deepcopy", old_copy)
-        monkeypatch.setattr(adoption, "_replay_tail_onto", real_replay)
-        assert len(attempts) == 2
-        assert counters == {"full_copy": 0, "index_build": 2*count, "finish": 2*count}
-        assert max(attempts) <= 20.0
-        assert digest(publisher.capture().nodes_export) == GOLDEN_PAYLOADS[("warm_start", count)]
-        if repetition:
-            samples.append(elapsed)
-            with capsys.disabled():
-                print("N01_METRIC " + json.dumps({"commit": _commit(), "route": "S1_residual", "N": count,
-                    "freeze": True, "attempts_s": attempts, "cas_attempts": 2, "elapsed_s": elapsed,
-                    "heartbeat_max_delay_s": gap,
-                    "counters": counters,
-                    "residual": "k shallow slot/index preparations per attempt, not S2"}), flush=True)
-                for text in callbacks:
-                    print("N01_CALLBACK S1_residual; attribution=k shallow preparations plus terminal transferred build per attempt; " + text, flush=True)
 
 
 @pytest.mark.timing

@@ -36,7 +36,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .adoption import is_unpopulated_view
+from .cache_view import is_unpopulated_view
 from .cache_view import CacheView, CacheViewPublisher, prepare_cow_payload
 from .errors import CacheViewError, CoherenceStateMissingError
 from .transition_effects import (
@@ -407,29 +407,6 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
     ctx.run(MUTATION_LOCK_STATE.set, None)
     kwargs: dict[str, Any] = {"name": name} if name is not None else {}
     return ctx.run(asyncio.create_task, coro, **kwargs)
-
-
-# @beacon[
-#   id=coherence@pin-worker-operation-cache,
-#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
-#   kind=ast,
-#   comment=Retained dead-worker lifetime pin for CUT-2B: adopts once in its own body, then captures without adoption and never resets; daemon jobs use cache_operation_boundary.,
-# ]
-async def pin_worker_operation_cache(
-    client: Any, label: str, *, cancel_check: Any = None
-) -> OperationCacheSnapshot:
-    """Capture + pin the operation snapshot for a top-level worker/job scope.
-
-    S03 §7.1 (worker-job bullet): a detached worker's process IS the
-    operation — it pins ONE snapshot at bootstrap and never resets (there is
-    no nested scope to unwind; process teardown is the reset).  Interactive
-    and async operations must use :func:`cache_operation_boundary` instead.
-    """
-
-    await client._adopt_coherence_head()
-    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
-    _OPERATION_CACHE_SNAPSHOT.set(snapshot)
-    return snapshot
 
 
 # ---------------------------------------------------------------------------

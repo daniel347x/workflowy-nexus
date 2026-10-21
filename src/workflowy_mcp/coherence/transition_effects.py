@@ -6,9 +6,8 @@ difference; it also advanced a running operation's task snapshot forward to
 the complete newer publisher generation.  The follow-up audit (CR-02A/B/C)
 found three reachable defects in that design:
 
-- ordinary cross-process epoch adoption
-  (``adopt_manifest_head`` → ``_reload_from_manifest`` → ``_publish_epoch_view``)
-  never consulted the overlay (only the client lineage adapter did);
+- historical epoch publication bypassed the overlay (the surviving local
+  ``WorkFlowyClientCore._publish_lineage_view`` now uses the shared merge);
 - ID-only whole-node replacement violates per-field authority (Axiom 7) and
   can mask a later legitimate server/GUI value on every future epoch
   publication while dirt is cleared;
@@ -19,12 +18,10 @@ found three reachable defects in that design:
 This module is the repair — one cohesive, shared authority consumed by
 EVERY epoch/lineage publication route:
 
-1. same-process refresh/compat/warm-start/job-basis publication through
-   ``WorkFlowyClientCore._publish_lineage_view``;
-2. ordinary cross-process epoch reload through
-   ``adopt_manifest_head`` → ``_reload_from_manifest`` → ``_publish_epoch_view``;
-3. clean-base recovery through
-   ``_recover_from_base`` → ``_reload_with_rotation_restart`` → ``_publish_epoch_view``.
+Refresh, compat and warm-start publication use
+``WorkFlowyClientCore._publish_lineage_view``. Explicit warm rebuilds
+materialize the retained base and journal through S2 before that same local
+publisher; the retired journal-adoption engine is not another route.
 
 Contracts implemented (work order A–F):
 

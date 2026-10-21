@@ -137,14 +137,14 @@ async def test_one_adoption_per_operation_despite_nested_helpers(tmp_path, monke
     """§7.1: handle resolution, map building, and export all ride the ONE
     local capture at the operation boundary — zero adoptions."""
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
-    adoption_calls = {"count": 0}
-    original = client._adopt_coherence_head
+    captures = {"count": 0}
+    original = client._capture_view_and_dirty
 
-    async def counting(**kwargs):
-        adoption_calls["count"] += 1
-        return await original(**kwargs)
+    def counting():
+        captures["count"] += 1
+        return original()
 
-    client._adopt_coherence_head = counting
+    monkeypatch.setattr(client, "_capture_view_and_dirty", counting)
 
     from workflowy_mcp.client.api_client_nexus import (
         load_nodes_by_id_from_cache,
@@ -167,7 +167,7 @@ async def test_one_adoption_per_operation_despite_nested_helpers(tmp_path, monke
         assert resolved2["success"]
         assert resolved2["nodes_by_id"]["B"] is snapshot.nodes_by_id["B"]
 
-    assert adoption_calls["count"] == 0
+    assert captures["count"] == 1
 
 
 @async_test
@@ -560,14 +560,14 @@ async def test_a6_resolution_then_planning_stays_pinned(tmp_path, monkeypatch):
     )
 
     client, paths = _make_lineage_client(tmp_path, monkeypatch)
-    adoption_calls = {"count": 0}
-    original = client._adopt_coherence_head
+    captures = {"count": 0}
+    original = client._capture_view_and_dirty
 
-    async def counting(**kwargs):
-        adoption_calls["count"] += 1
-        return await original(**kwargs)
+    def counting():
+        captures["count"] += 1
+        return original()
 
-    client._adopt_coherence_head = counting
+    monkeypatch.setattr(client, "_capture_view_and_dirty", counting)
 
     async with cache_operation_boundary(client, "op-resolve-plan"):
         # Resolve a handle against the pinned generation (REAL resolver).
@@ -582,7 +582,7 @@ async def test_a6_resolution_then_planning_stays_pinned(tmp_path, monkeypatch):
         # And a fresh resolution of the NEW node cannot see it either.
         resolved_new = resolve_uuid_like_node_handle("D", client=client)
         assert resolved_new["success"] is False
-    assert adoption_calls["count"] == 0
+    assert captures["count"] == 1
 
 
 @async_test
@@ -634,14 +634,14 @@ async def test_a6_mutation_plan_then_eager_patch_verification(tmp_path, monkeypa
     task-local read-your-writes — no re-adoption, pinned markers, and the
     external record never enters the operation's view."""
     client, paths = _make_lineage_client(tmp_path, monkeypatch)
-    adoption_calls = {"count": 0}
-    original = client._adopt_coherence_head
+    captures = {"count": 0}
+    original = client._capture_view_and_dirty
 
-    async def counting(**kwargs):
-        adoption_calls["count"] += 1
-        return await original(**kwargs)
+    def counting():
+        captures["count"] += 1
+        return original()
 
-    client._adopt_coherence_head = counting
+    monkeypatch.setattr(client, "_capture_view_and_dirty", counting)
 
     from workflowy_mcp.models import WorkFlowyNode
 
@@ -664,75 +664,7 @@ async def test_a6_mutation_plan_then_eager_patch_verification(tmp_path, monkeypa
         # The external head advance was never adopted mid-operation.
         assert "D" not in verifier.nodes_by_id
         assert verifier.operation_id == snapshot.operation_id
-    assert adoption_calls["count"] == 0
-
-
-@async_test
-async def test_a6_bulk_path_classification_stays_pinned(tmp_path, monkeypatch):
-    """A6 shape 4 (bulk walker / path classification, audit R2): the REAL
-    Cartographer path classifier consumes the T1 TASK-LOCAL snapshot —
-    never the publisher's current T2 view — when the shared head advances
-    mid-operation.  Uses a previously unseen post-advance UUID and an
-    accessor call counter so the classifier's cache read is provably
-    exercised (the module memo can never satisfy the call)."""
-    root_abs = str(tmp_path).replace("\\", "/")
-    path_nodes = [
-        s02_node("R", name="📂 repo", note=f"Root: {root_abs}"),
-        s02_node("C", name="📂 client", note="Path: src", parent_id="R"),
-        s02_node("F", name="🐍 api.py", note="Path: client/api.py", parent_id="C"),
-    ]
-    client, paths = _make_lineage_client(tmp_path, monkeypatch, nodes=path_nodes)
-
-    from workflowy_mcp import weave_worker
-    from workflowy_mcp.weave_worker import _resolve_carto_file_relpath_for_progress
-
-    # The classifier memoizes per (process, uuid) — clear around the test so
-    # the post-advance call MUST perform a genuine classification.
-    weave_worker._carto_relpath_memo.clear()
-    try:
-        async with cache_operation_boundary(client, "op-bulk") as snapshot:
-            pinned_seq = snapshot.view.adopted_sequence
-            pinned_epoch = snapshot.view.epoch_id
-            pinned_op = snapshot.operation_id
-            # Baseline: F classifies successfully against the pinned T1 view.
-            first = _resolve_carto_file_relpath_for_progress(client, "F")
-            assert first and first.endswith("api.py")
-
-            # External writer commits a NEW mapped file; the SAME client's
-            # publisher adopts to T2 (the task snapshot stays pinned at T1).
-            _append_record(
-                paths,
-                s02_node("G", name="🐍 new.py", note="Path: client/new.py", parent_id="C"),
-            )
-            adoption = await client._adopt_coherence_head()
-            assert adoption.view.adopted_sequence == pinned_seq + 1
-            assert "G" in client._cache_view_publisher.capture().nodes_by_id
-            assert "G" not in snapshot.nodes_by_id
-
-            # Instrument the accessor: the post-advance classification MUST
-            # actually read the cache (never a memo hit).
-            accessor_calls = {"count": 0}
-            real_accessor = client._get_nodes_export_cache_nodes
-
-            def counting_accessor(*args, **kwargs):
-                accessor_calls["count"] += 1
-                return real_accessor(*args, **kwargs)
-
-            client._get_nodes_export_cache_nodes = counting_accessor
-
-            # The previously unseen post-advance UUID: resolved from the T1
-            # operation, G does not exist there -> None.
-            resolved = _resolve_carto_file_relpath_for_progress(client, "G")
-            assert resolved is None
-            assert accessor_calls["count"] >= 1
-
-            # The outer operation's pinned generation is untouched.
-            verifier = current_operation_cache()
-            assert verifier.view.adopted_sequence == pinned_seq
-            assert verifier.view.epoch_id == pinned_epoch
-            assert verifier.operation_id == pinned_op
-    finally:
-        weave_worker._carto_relpath_memo.clear()
+    assert captures["count"] == 1
 
 
 # (End of A6 representative real-path proofs.)

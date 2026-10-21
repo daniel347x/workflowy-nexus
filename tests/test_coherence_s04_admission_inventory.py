@@ -44,7 +44,6 @@ NAMED_NON_MCP_BOUNDARIES = {
     "carto:phase8_inline",
     "carto:task_dispatch",
     "job:background_task",
-    "worker:weave_worker.main",
     "legacy:mutation_tools",
     "ws:save_nodes_export_cache",
 }

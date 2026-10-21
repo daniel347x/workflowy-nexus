@@ -193,7 +193,7 @@ async def real_job_environment(scrubbed_runtime, monkeypatch):
     client = nexus.WorkFlowyClientNexus(APIConfiguration(api_key=SecretStr("n07-fixture-only"), base_url=SUITE_ENDPOINT),
         write_governor_config=WriteGovernorConfiguration(interval_seconds=0.001))
     paths = _seed_lineage(client, snapshots, nodes)
-    await client._adopt_coherence_head()
+    assert client._load_nodes_export_cache_from_disk()
     publisher, governor = client._cache_view_publisher, client._write_governor
     monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
     for name in ("_carto_inprocess_tasks", "_carto_job_controls", "_carto_operation_jobs", "_carto_final_obligations", "_carto_job_states", "_inprocess_restart_stops"):
@@ -305,8 +305,6 @@ async def real_job_environment(scrubbed_runtime, monkeypatch):
         monkeypatch.setattr(server, name, finalized)
     def forbidden(*args, **kwargs):
         raise AssertionError("real N07 job reached a second client or legacy worker route")
-    monkeypatch.setattr(gov, "_spawn_governed_worker", forbidden)
-    monkeypatch.setattr(server, "_spawn_governed_worker", forbidden)
     monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
@@ -529,8 +527,6 @@ def claimed_task_environment(task_core_environment, monkeypatch):
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancelled)
     def forbidden(*args, **kwargs):
         raise AssertionError("daemon task reached a worker env, snapshot bootstrap or spawner")
-    monkeypatch.setattr(server, "_spawn_governed_worker", forbidden)
-    monkeypatch.setattr(gov, "_spawn_governed_worker", forbidden)
     monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
