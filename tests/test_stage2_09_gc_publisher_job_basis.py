@@ -1,8 +1,8 @@
 """Stage2-09: GC/publisher tasks share the memory candidate projection.
 
-The separate CARTO job-owner process and its durable job-basis edge remain
-for CUT-2B. Three passes still distinguish base, active candidate and job
-basis protection; the empty-projection probe deletes the parked candidate.
+The separate job-owner actor and its data-only job-basis edge remain for
+CUT-2B. Three passes still distinguish base, active candidate and job basis
+protection; the empty-projection probe deletes the parked candidate.
 """
 
 from __future__ import annotations
@@ -51,59 +51,34 @@ def _seed(root):
     return paths, snapshot_dir, snapshot_dir / _JOB_BASIS_NAME
 
 
-# The retained job-owner process, its claim and job-basis producer are unchanged.
+# The retained job-owner actor writes only the data-only active CARTO job
+# record; its claim/tombstone artifacts retired with CUT-2B 2B-2 (until 2B-4).
 _JOB_OWNER = (
     "import os, sys, time\n"
-    "sys.path.insert(0, sys.argv[2] + '/tests')\n"
     "from pathlib import Path\n"
-    "from coherence_harness import touch, wait_for_file\n"
-    "from workflowy_mcp import carto_job_governance as gov\n"
     "import json\n"
+    "from workflowy_mcp import carto_job_governance as gov\n"
     "root = Path(sys.argv[1])\n"
-    f"BASE_URL = {_API_BASE_URL!r}\n"
-    f"API_KEY = {_API_KEY!r}\n"
     f"BASIS = {_JOB_BASIS_NAME!r}\n"
     + """
-ACCOUNT = gov.derive_account_scope_id(gov.normalize_api_base_url(BASE_URL), API_KEY)
 jobs_root = root / "cartographer_jobs"
-snapshot_dir = root / "nodes_export_cache"
-basis_path = snapshot_dir / BASIS
-identity = gov.current_process_identity()
-claim = gov.build_claim(
-    job_id="job-basis-job",
-    job_type="CARTO_REFRESH",
-    dedupe_key="d" * 64,
-    account_scope_id=ACCOUNT,
-    footprint={
-        "kind": "file",
-        "path": str(basis_path),
-        "root_uuid": "file-a",
-        "ancestor_chain": ["file-a"],
-    },
-    launcher="agent",
-    parent_job_id=None,
-    launcher_pid=identity.pid,
-    pid=identity.pid,
-    pid_create_time=identity.create_time,
-    pid_start_ticks=identity.start_ticks,
-    pid_boot_id=identity.boot_id,
-    handoff_state="running",
-    spawn_started_at=None,
-    execution_owner="detached_worker",
-)
-gov.write_claim(claim, str(jobs_root))
+jobs_root.mkdir(parents=True, exist_ok=True)
+basis_path = root / "nodes_export_cache" / BASIS
 job = {
     "id": "job-basis-job",
     "kind": "CARTO_REFRESH",
     "status": "running",
-    "claim_id": claim["claim_id"],
     "snapshot_path": str(basis_path),
     "updated_at": gov.utc_now_iso(),
 }
 (jobs_root / "job-basis-job.json").write_text(json.dumps(job), encoding="utf-8")
-touch(root / "pid_job", str(os.getpid()))
-touch(root / "job_ready")
-assert wait_for_file(root / "test_done", timeout=300)
+(root / "pid_job").write_text(str(os.getpid()), encoding="utf-8")
+(root / "job_ready").write_text("ready", encoding="utf-8")
+end = time.monotonic() + 300
+while not (root / "test_done").exists():
+    if time.monotonic() > end:
+        raise RuntimeError("job-basis actor wait timed out")
+    time.sleep(0.02)
 """
 )
 

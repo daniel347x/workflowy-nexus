@@ -170,8 +170,10 @@ def test_real_system_registry_describe_and_examples_validate():
     assert "conservatively treated as active" in status_description
     cancel_description = registry.describe_full("job.cancel")["returns"]["description"]
     assert "kill_refused_in_process_job" in cancel_description
+    assert "cancellation_pending=true" in cancel_description
     assert "An acknowledgement is not proof of stop; poll job.status." in cancel_description
     assert "Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh." in cancel_description
+    assert "Poll job.status until actual task completion." in cancel_description
 
 
 def test_system_dispatch_errors_are_registry_generated():

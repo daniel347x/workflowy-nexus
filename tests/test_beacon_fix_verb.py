@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
+import os
 from pathlib import Path
 import sys
+import textwrap
 import threading
 from types import SimpleNamespace
 
@@ -74,6 +77,28 @@ def _call(items, **kwargs):
     return ack["detail"]
 
 
+def _install_retired_scope_unpack(monkeypatch):
+    """CF-46 mutant: restore the retired tuple-unpack inside ``BeaconAdmission.admit``.
+
+    The injected account-scope callback stays scalar, exactly as production's
+    ``_carto_account_scope`` now is; only the consumer is mutated back to the
+    retired ``(scope, env)`` unpack, compiled in memory from the live method.
+    A real successful fix acquisition must then fail its own success oracle
+    (the admission refusal), never an unrelated import/shim error.
+    """
+    if not os.environ.get("CUT2B_NEUTRALIZE_SCOPE_ADAPTER"):
+        return False
+    from workflowy_mcp import beacon_fix
+    source = textwrap.dedent(inspect.getsource(beacon_fix.BeaconAdmission.admit))
+    scalar = "scope = self.account_scope()"
+    assert scalar in source, "BeaconAdmission.admit no longer has the CF-46 scalar scope line"
+    namespace = dict(vars(beacon_fix))
+    exec(compile(source.replace(scalar, "scope, _env = self.account_scope()", 1),
+                 beacon_fix.__file__, "exec"), namespace)
+    monkeypatch.setattr(beacon_fix.BeaconAdmission, "admit", namespace["admit"])
+    return True
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -112,7 +137,8 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(srv, "acquire_q3_leases_async", acquire)
     monkeypatch.setattr(srv, "_release_q3_leases_preserving_primary", release)
-    monkeypatch.setattr(srv, "_carto_account_scope_and_env", lambda: ("test-account", {}))
+    monkeypatch.setattr(srv, "_carto_account_scope", lambda: "test-account")
+    _install_retired_scope_unpack(monkeypatch)
     monkeypatch.setattr(srv, "_governance_jobs_root", lambda: "unused-by-double")
 
     def forbidden(*args, **kwargs):

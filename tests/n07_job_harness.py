@@ -72,9 +72,44 @@ class ThreadGate:
         ), "data worker never entered"
 
 
-def job_context(path, control):
+def install_carto_reservation(job_file, claim_id=None, *, jobs_root=None, root_uuid=None, job_id=None):
+    """Install the actual empty-graph reservation the ownership door now requires.
+
+    Direct context/task fixtures never run public admission, so they install the
+    same registry entry admission would have created, under the fixture's own
+    deterministic claim label. Production is untouched: the runner's exact
+    validation and the region door both consume this real entry.
+    """
+    import hashlib
+    import os
+    from pathlib import Path
+    from uuid import uuid4
+    from workflowy_mcp import mutation_locks as locks
+    job_file = Path(job_file)
+    claim_id = claim_id or uuid4().hex
+    root = Path(jobs_root) if jobs_root is not None else job_file.parent
+    normalized_job_file = os.path.normcase(os.path.abspath(os.fspath(job_file)))
+    if any(hold.get("job_file") == normalized_job_file and hold.get("claim_id") == claim_id
+           for hold in locks._governance_holds(root)):
+        return claim_id
+    root_uuid = root_uuid or str(uuid4())
+    locks._reserve_carto_hold(
+        jobs_root=root, account_scope_id="a" * 32,
+        footprint={"kind": "file", "path": None, "root_uuid": root_uuid,
+                   "ancestor_chain": [root_uuid]},
+        job_id=job_id or job_file.parent.name or "fixture-job",
+        job_file=job_file, job_type="CARTO_REFRESH", mode="file",
+        dedupe_key=hashlib.sha256(str(job_file).encode()).hexdigest(),
+        launcher="system", claim_id=claim_id,
+    )
+    return claim_id
+
+
+def job_context(path, control, *, claim_id=None):
     from workflowy_mcp.carto_job_runtime import CartoJobContext
-    return CartoJobContext(path / "job.json", path, path / "job.log", job_control=control)
+    claim_id = install_carto_reservation(path / "job.json", claim_id)
+    return CartoJobContext(path / "job.json", path, path / "job.log",
+                           job_control=control, claim_id=claim_id)
 
 
 def joined_file_progress_closure(path, name):
@@ -305,7 +340,8 @@ async def real_job_environment(scrubbed_runtime, monkeypatch):
         monkeypatch.setattr(server, name, finalized)
     def forbidden(*args, **kwargs):
         raise AssertionError("real N07 job reached a second client or legacy worker route")
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
+    # The retired job-environment snapshot adapter is absent in production; the
+    # capability fence asserts that absence rather than patching a dead name.
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(nexus.WorkFlowyClientNexus, "__init__", forbidden)
@@ -483,6 +519,13 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
         trace("cancel-finalize")
     monkeypatch.setattr(server, "finalize_claim_async", finalize)
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancel_finalize)
+    # Every directly scheduled core spec is validated against its actual
+    # admitted reservation before the runner's first joined status write.
+    schedule = server._schedule_carto_job
+    async def admitted_schedule(spec):
+        install_carto_reservation(spec.job_file, spec.claim_id, job_id=spec.job_id)
+        return await schedule(spec)
+    monkeypatch.setattr(server, "_schedule_carto_job", admitted_schedule)
     return SimpleNamespace(path=scrubbed_runtime, server=server, client=client,
                            controller=controller, events=events, trace=trace,
                            live_final_delivery=live_final_delivery,
@@ -527,7 +570,6 @@ def claimed_task_environment(task_core_environment, monkeypatch):
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancelled)
     def forbidden(*args, **kwargs):
         raise AssertionError("daemon task reached a worker env, snapshot bootstrap or spawner")
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
     monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     return env
@@ -566,7 +608,10 @@ def install_legacy_task_fixture(monkeypatch, *, jobs, account, client=None):
     calls = []
     async def fake_work(**kwargs):
         assert held_mutation_lock_regions(), "legacy task fixture lost its actual grant"
-        calls.append({**kwargs, "live_claims": tuple(gov.governance_paths(jobs).claims_dir.glob("*.json"))})
+        from workflowy_mcp import mutation_locks as locks
+        calls.append({**kwargs, "holds": tuple(
+            hold for hold in locks._governance_holds(jobs) if hold["record_kind"] == "carto"
+        )})
         return {"success": True}
     monkeypatch.setattr(client, "refresh_file_node_beacons", fake_work, raising=False)
     monkeypatch.setattr(client, "refresh_folder_cartographer_sync", fake_work, raising=False)

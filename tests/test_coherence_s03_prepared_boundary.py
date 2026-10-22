@@ -497,10 +497,10 @@ async def test_prepared_success_keeps_claim_and_grant_until_task_exit(tmp_path, 
     assert observed["task"] is not origin_task  # observed inside the prepared task
     assert observed["ctx"] is None  # wrapper reset proven at its execution site
     assert current_operation_cache(required=False) is None
-    # Success leaves the claim for the spawned worker (existing behavior).
-    paths_gov = gov.governance_paths(jobs_root)
-    assert spawned[0]["live_claims"] != ()  # retained until the complete refresh
-    assert list(paths_gov.claims_dir.glob("*.lock.json")) == []  # actual task exit finalized
+    # Success leaves the actual reservation for the spawned worker (existing behavior).
+    assert spawned[0]["holds"] != ()  # retained until the complete refresh
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(jobs_root) == ()  # actual task exit finalized and released
     # A subsequent operation adopts fresh — no leaked/stale context.
     async with cache_operation_boundary(client, "after") as after:
         assert after.view is not None
@@ -553,9 +553,9 @@ async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypa
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "failed"
     assert "preparation exploded" in str(job.get("error", ""))
-    paths_gov = gov.governance_paths(jobs_root)
-    assert list(paths_gov.claims_dir.glob("*.lock.json")) == []  # finalized
-    assert list(paths_gov.tombstones_dir.glob("*.json")) != []
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(jobs_root) == ()  # finalized and released in memory
+    assert any(record.get("job_id") == job_id for record in locks._LOCKS.cooldowns.values())  # memory cooldown
     assert current_operation_cache(required=False) is None
     # The next operation adopts fresh (existing claim/cancellation behavior).
     async with cache_operation_boundary(client, "after"):
@@ -599,11 +599,8 @@ async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, mo
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
-        # File a REAL durable cancellation sentinel (the genuine
-        # cancellation path), then raise inside the boundary.
-        job_file = Path(payload["_job_file"])
-        job_id = json.loads(job_file.read_text(encoding="utf-8"))["id"]
-        gov.create_cancellation_sentinel(job_id, "test", jobs_root)
+        # The loop-owned control request is the cancellation authority; no
+        # durable sentinel participates.
         from workflowy_mcp.carto_job_runtime import current_carto_job_context
         control = current_carto_job_context().job_control
         control.request_user_cancel()
@@ -617,8 +614,8 @@ async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, mo
     assert observed["finalizer_ctx"] is not None
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "cancelled"
-    paths_gov = gov.governance_paths(jobs_root)
-    assert list(paths_gov.claims_dir.glob("*.lock.json")) == []
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(jobs_root) == ()
     assert current_operation_cache(required=False) is None
     async with cache_operation_boundary(client, "after"):
         pass

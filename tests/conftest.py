@@ -52,6 +52,40 @@ def _isolate_coherence_short_locks():
             del module._COHERENCE_LOCKS[key]
 
 
+@pytest.fixture(autouse=True)
+def _isolate_memory_ownership_tables():
+    """Drop only this test's isolated-root memory ownership after its tasks joined.
+
+    Autouse setup precedes every explicit fixture, so teardown runs after their
+    joins. The production tables are process-lifetime; no client-close/startup
+    reset is added here, and pre-existing keys are preserved rather than hiding
+    another fixture's state. Coherence short locks have their own fixture above.
+    """
+    module = sys.modules.get("workflowy_mcp.mutation_locks")
+    registry = getattr(module, "_LOCKS", None) if module is not None else None
+    before_holders = set(registry.holders) if registry is not None else set()
+    before_cooldowns = set(registry.cooldowns) if registry is not None else set()
+    governance = sys.modules.get("workflowy_mcp.carto_job_governance")
+    before_admission = set(getattr(governance, "_ADMISSION_LOCKS", {}))
+    yield
+    module = sys.modules.get("workflowy_mcp.mutation_locks")
+    registry = getattr(module, "_LOCKS", None) if module is not None else None
+    if registry is not None:
+        for key in set(registry.holders) - before_holders:
+            hold = registry.holders[key]
+            assert hold.state is None or hold.released, (
+                f"test left a bound region hold: {getattr(hold.governance, 'claim_id', key)}")
+            del registry.holders[key]
+        for key in set(registry.cooldowns) - before_cooldowns:
+            del registry.cooldowns[key]
+    governance = sys.modules.get("workflowy_mcp.carto_job_governance")
+    if governance is not None:
+        for key in set(getattr(governance, "_ADMISSION_LOCKS", {})) - before_admission:
+            lock = governance._ADMISSION_LOCKS[key]
+            assert not lock.locked(), f"test left an admission short lock held: {key}"
+            del governance._ADMISSION_LOCKS[key]
+
+
 def pytest_configure(config):  # noqa: ARG001 - pytest hook signature
     """Activate test-runtime isolation at COLLECTION time (S03 seal O1).
 

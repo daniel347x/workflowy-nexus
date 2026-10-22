@@ -31,10 +31,10 @@ def assert_order(events: list[str]) -> None:
     assert events.count("config") == 1
     assert events.count("guard") == 1
     assert events.index("config") < events.index("guard")
-    for event in ("log", "client", "recovery", "broker", "bind", "service"):
+    for event in ("log", "client", "broker", "bind", "service"):
         if event in events:
             assert events.index("guard") < events.index(event), events
-    assert {"client", "recovery", "service"}.issubset(events)
+    assert {"client", "service"}.issubset(events)
 
 
 def assert_http_alive(scenario: Scenario, port: str | None = None) -> None:

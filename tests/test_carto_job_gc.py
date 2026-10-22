@@ -39,7 +39,6 @@ if _REPO_ROOT not in sys.path:
 
 from workflowy_mcp import carto_job_governance as gov  # noqa: E402
 from workflowy_mcp import server as srv  # noqa: E402
-from test_carto_governance_phase_d import _claim  # noqa: E402
 
 ACCOUNT = "b" * 32
 
@@ -225,18 +224,120 @@ def test_timestamp_parser_normalizes_to_naive_utc():
 
 
 def test_a_live_claim_still_pins_an_old_terminal_job(tmp_path):
+    """An actual admitted CARTO reservation pins its aged terminal job.
+
+    CUT-2B removed the claim-directory read: protection is the immutable set
+    captured from the one registry plus the retained final-obligation memory.
+    """
+    from n05_region_harness import node_uuid
+
     jobs = tmp_path / "jobs"
-    claim = _claim(tmp_path, job_id="carto-refresh-folder-pinned")
-    gov.write_claim(claim, jobs)
     pinned = _write_real_shaped_job(
         jobs,
         job_id="carto-refresh-folder-pinned",
         status="completed",
         age=OLD,
-        claim_id=claim["claim_id"],
     )
-    srv._gc_carto_jobs(str(jobs))
+    terminal_payload = json.loads(pinned["json"].read_text())
+    cache = {
+        node_uuid("vault"): {"id": node_uuid("vault")},
+        node_uuid("repo"): {"id": node_uuid("repo"), "parent_id": node_uuid("vault")},
+        node_uuid("file"): {"id": node_uuid("file"), "parent_id": node_uuid("repo")},
+    }
+    footprint = gov.compute_footprint(None, node_uuid("file"), cache, kind="file")
+    reservation = gov.admit_carto_job_locked(
+        job_file=pinned["json"],
+        job_payload={
+            "id": "carto-refresh-folder-pinned",
+            "type": "CARTO_REFRESH",
+            "mode": "folder",
+        },
+        job_type="CARTO_REFRESH",
+        dedupe_key="d" * 64,
+        account_scope_id=ACCOUNT,
+        footprint=footprint,
+        launcher="system",
+        parent_job_id=None,
+        prepared=False,
+        jobs_root=jobs,
+    )
+    assert reservation["success"] is True and reservation["claim_path"] is None
+    # Admission's initial write replaced the aged terminal presentation; restore
+    # exactly the artifacts this GC witness reasons about.
+    pinned["json"].write_text(json.dumps(terminal_payload), encoding="utf-8")
+    protected = srv._carto_gc_protection()
+    assert "carto-refresh-folder-pinned" in protected
+    srv._gc_carto_jobs(
+        str(jobs),
+        protected_ids=protected,
+        protected_paths=srv._carto_gc_paths(protected),
+    )
     assert pinned["json"].exists()
+    # The exact finalizer removes this empty-graph reservation (no grant exists);
+    # protection then ends independently of job history.
+    assert asyncio.run(
+        gov.finalize_claim_async(
+            reservation["claim"]["claim_id"], jobs, now_epoch=1700000000.0,
+        )
+    ) is True
+    assert "carto-refresh-folder-pinned" not in srv._carto_gc_protection()
+    protected = srv._carto_gc_protection()
+    srv._gc_carto_jobs(
+        str(jobs),
+        protected_ids=protected,
+        protected_paths=srv._carto_gc_paths(protected),
+    )
+    assert not pinned["json"].exists()
+
+
+def test_an_inert_legacy_claim_artifact_does_not_pin(tmp_path, monkeypatch):
+    """The retired claim file is inert data; it confers no GC protection."""
+    jobs = tmp_path / "jobs"
+    artifacts = _write_real_shaped_job(
+        jobs,
+        job_id="carto-refresh-folder-legacy",
+        status="completed",
+        age=OLD,
+    )
+    claims = jobs / ".refresh_locks"
+    claims.mkdir(parents=True)
+    (claims / f"{'e' * 64}.carto-refresh-folder-legacy.lock.json").write_text(
+        json.dumps(
+            {
+                "claim_id": "legacy-claim",
+                "job_id": "carto-refresh-folder-legacy",
+                "job_type": "CARTO_REFRESH",
+                "dedupe_key": "e" * 64,
+                "account_scope_id": ACCOUNT,
+                "kind": "file",
+                "path": None,
+                "root_uuid": "7834ca3d-2f6b-47a2-aff4-9138aa57612f",
+                "ancestor_chain": ["7834ca3d-2f6b-47a2-aff4-9138aa57612f"],
+                "launcher": "system",
+                "parent_job_id": None,
+                "handoff_state": "running",
+                "execution_owner": "launcher",
+            }
+        ),
+        encoding="utf-8",
+    )
+    if __import__("os").environ.get("CUT2B_NEUTRALIZE_LEGACY_GC_PIN"):
+        actual = srv._carto_gc_protection
+        def legacy_protection():
+            protection = set(actual())
+            for artifact in claims.glob("*.lock.json"):
+                record = json.loads(artifact.read_text(encoding="utf-8"))
+                protection.add(record["job_id"])
+            return frozenset(protection)
+        monkeypatch.setattr(srv, "_carto_gc_protection", legacy_protection)
+    protected = srv._carto_gc_protection()
+    srv._gc_carto_jobs(
+        str(jobs),
+        protected_ids=protected,
+        protected_paths=srv._carto_gc_paths(protected),
+    )
+    assert not artifacts["json"].exists()
+    assert (claims / f"{'e' * 64}.carto-refresh-folder-legacy.lock.json").exists()
 
 
 # ---------------------------------------------------------------------------

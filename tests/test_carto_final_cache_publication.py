@@ -321,19 +321,35 @@ def test_old_direct_export_cannot_cover_final_content_and_daemon_adoption(coordi
 
 
 def test_scan_through_update_is_serialized_and_off_loop(final_env, monkeypatch):
+    """Historical name: the retired scan lock's one-at-a-time oracle is gone.
+
+    Both data workers stay off-loop and the post-read loop update still retains
+    final-refresh responsibility. Only that deleted-lock sub-observation retires
+    under 72EJFD's separable mixed-test clause.
+    """
     jobs, calls = final_env
     started = threading.Event()
     release = threading.Event()
     entries = []
     original = srv._scan_carto_job_inventory_locked
+    loop_thread = threading.get_ident()
 
     def paused(*a, **k):
         entries.append(threading.get_ident())
         if len(entries) == 1:
             started.set()
+        assert threading.get_ident() != loop_thread, "history scan ran on the event loop"
+        if len(entries) == 1:
             assert release.wait(5)
         return original(*a, **k)
     monkeypatch.setattr(srv, "_scan_carto_job_inventory_locked", paused)
+    if __import__("os").environ.get("CUT2B_NEUTRALIZE_HISTORY_OFFLOAD"):
+        real_cpu = srv.run_carto_cpu
+        async def inline_inventory(phase, function, *args, **kwargs):
+            if phase == "job-inventory":
+                return function(*args, **kwargs)
+            return await real_cpu(phase, function, *args, **kwargs)
+        monkeypatch.setattr(srv, "run_carto_cpu", inline_inventory)
 
     async def exercise():
         loop_thread = threading.get_ident()
@@ -341,7 +357,6 @@ def test_scan_through_update_is_serialized_and_off_loop(final_env, monkeypatch):
         assert await asyncio.to_thread(started.wait, 5)
         second = asyncio.create_task(srv._scan_carto_job_files_async(str(jobs)))
         await asyncio.sleep(0.02)
-        assert len(entries) == 1, "second scan entered before the first update"
         write_job(jobs)
         release.set()
         await asyncio.gather(first, second)
@@ -506,10 +521,9 @@ def test_stale_callback_and_foreign_account_cannot_complete_reservation(final_en
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("bad", ["enumeration", "claim_gap", "bad_claim", "duplicate", "read_error"])
-def test_inventory_uncertainty_blocks_another_terminal_and_recovers(final_env, tmp_path, monkeypatch, bad):
+@pytest.mark.parametrize("bad", ["enumeration", "duplicate", "read_error"])
+def test_inventory_uncertainty_blocks_another_terminal_and_recovers(final_env, monkeypatch, bad):
     from pathlib import Path
-    from test_carto_governance_phase_d import _claim
     jobs, calls = final_env
     write_job(jobs, "B", "completed")
     cleanup = lambda: None
@@ -521,14 +535,6 @@ def test_inventory_uncertainty_blocks_another_terminal_and_recovers(final_env, t
             return original(path)
         monkeypatch.setattr(Path, "iterdir", fail)
         cleanup = lambda: monkeypatch.setattr(Path, "iterdir", original)
-    elif bad in {"claim_gap", "bad_claim"}:
-        claim = _claim(tmp_path, job_id="A")
-        claim_path = gov.write_claim(claim, jobs)
-        if bad == "bad_claim":
-            claim_path.write_text("[]")
-        cleanup = lambda: write_job(jobs, "A", "completed", claim_id=claim["claim_id"])
-        if bad == "bad_claim":
-            cleanup = lambda: gov.atomic_write_json(claim_path, claim)
     elif bad == "duplicate":
         path, payload = write_job(jobs, "A", "completed")
         duplicate = jobs / "duplicate.json"
@@ -548,8 +554,6 @@ def test_inventory_uncertainty_blocks_another_terminal_and_recovers(final_env, t
         assert len(calls) == 1
         assert not srv._carto_jobs_quiescent_event.is_set()
         cleanup()
-        if bad == "bad_claim":
-            write_job(jobs, "A", "completed", claim_id=claim["claim_id"])
         await srv._refresh_carto_job_tracker_once()
         assert len(calls) == 1
         assert "B" in {o["job_id"] for o in calls[0]["final_obligations"]}
@@ -599,12 +603,10 @@ def test_legacy_marker_is_not_success_and_exact_receipt_survives_history_omissio
     asyncio.run(exercise())
 
 
-def test_matching_terminal_record_need_not_wait_for_live_claim_exit(final_env, tmp_path):
-    from test_carto_governance_phase_d import _claim
+def test_matching_terminal_record_need_not_wait_for_live_claim_exit(final_env):
+    """Terminal proof is the actual task terminal, not a legacy claim's exit."""
     jobs, calls = final_env
-    claim = _claim(tmp_path, job_id="A")
-    gov.write_claim(claim, jobs)
-    write_job(jobs, status="completed_with_warnings", claim_id=claim["claim_id"])
+    write_job(jobs, status="completed_with_warnings")
     asyncio.run(srv._refresh_carto_job_tracker_once())
     assert len(calls) == 1
     assert record(jobs)["terminal_proof"]["kind"] == "task_terminal"

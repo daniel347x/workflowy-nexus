@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from collections.abc import Mapping
+
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -177,12 +179,19 @@ class WriteGovernorConfiguration(BaseModel):
 
 
 class AdmissionConfiguration(BaseModel):
-    """Machine-wide region-admission timing settings."""
+    """Configured post-terminal memory cooldown; no hold-lifetime settings."""
 
     cooldown_seconds: float = Field(60.0, ge=0)
-    start_grace_seconds: float = Field(30.0, ge=0)
-    spawn_grace_seconds: float = Field(60.0, ge=0)
-    orphan_grace_seconds: float = Field(120.0, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _discard_retired_timing_fields(cls, value):
+        """Read-discard exactly the three retired timing keys, without migration."""
+        if isinstance(value, Mapping):
+            value = dict(value)
+            for key in ("start_grace_seconds", "spawn_grace_seconds", "orphan_grace_seconds"):
+                value.pop(key, None)
+        return value
 
     model_config = {"extra": "forbid"}
 

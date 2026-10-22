@@ -174,7 +174,10 @@ def assert_entry_fences(texts: dict[str, str]) -> None:
     first = next(node for node in body if not isinstance(node, ast.Global))
     assert isinstance(first, ast.Expr) and dotted(first.value.func) == "server_bootstrap.refuse_wsl_server", "lifespan refusal first"
     line = {dotted(call.func): call.lineno for call in calls}
-    assert line["get_server_config"] < line["server_bootstrap.acquire_single_writer_guard"] < line["WorkFlowyClient"] < line["_sweep_carto_governance"]
+    assert line["get_server_config"] < line["server_bootstrap.acquire_single_writer_guard"] < line["WorkFlowyClient"]
+    # §14 A 939 removed the sweep wrapper and its startup call; the guard/refusal
+    # ordering above is the retained N06 contract.
+    assert "_sweep_carto_governance" not in ast.unparse(lifespan), "retired sweep wrapper in lifespan"
     assert sum(dotted(call.func) == "get_server_config" for call in calls) == 1
     app = next(node.value for node in server.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "mcp" for t in node.targets))
     assert any(kw.arg == "lifespan" and dotted(kw.value) == "lifespan" for kw in app.keywords), "unguarded app registration"
@@ -215,6 +218,8 @@ def injected(texts: dict[str, str], fault: str) -> dict[str, str]:
         changed[main] += '\nfrom .coherence.paths import writer_lock_path\nfrom . import carto_job_governance as gov\ndef illegal(scope):\n    path = writer_lock_path(scope)\n    getattr(gov, "acquire_os_lock")(path, timeout_seconds=0)\n'
     elif fault == "getattr_writer_lock_alias":
         changed[main] += '\nfrom .coherence.paths import writer_lock_path\nfrom . import carto_job_governance as gov\ndef illegal(scope):\n    path = writer_lock_path(scope)\n    take = getattr(gov, "acquire_os_lock")\n    take(path, timeout_seconds=0)\n'
+    elif fault in {"lock_wrapper", "retire_governor_acquire", "foreign_os_caller"}:
+        pass  # The lock-wrapper test mutates its own copy; keep this fixture inert.
     else:
         raise AssertionError(f"unknown fixture fault {fault}")
     return changed
@@ -258,6 +263,83 @@ def test_cf29_old_scanner_accepts_new_shapes_but_current_rejects(fault):
     expected = "alternate full entry" if fault == "bound_run_alias" else "foreign writer acquisition"
     with pytest.raises(AssertionError, match=expected):
         assert_entry_fences(planted)
+
+
+RETIRED_LOCK_WRAPPERS = ("os_lock", "async_os_lock")
+
+
+def _lock_wrapper_definitions(source):
+    return [
+        node.name for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in RETIRED_LOCK_WRAPPERS
+    ]
+
+
+def _async_os_authority_callers(sources):
+    if os.environ.get("N06_NEUTRALIZE_AUTHORITY_SURVIVAL"):
+        return set()  # Test-only fence sensitivity.
+    callers = set()
+    for relative, source in sources.items():
+        module = relative.removeprefix("src/").removesuffix(".py").replace("/", ".")
+        tree = ast.parse(source)
+
+        def visit(node, scope):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope = (*scope, node.name)
+            if isinstance(node, ast.Call):
+                leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                if leaf == "acquire_os_lock_async":
+                    callers.add((module, ".".join(scope)))
+            for child in ast.iter_child_nodes(node):
+                visit(child, scope)
+
+        visit(tree, ())
+    return callers
+
+
+def test_retired_lock_wrappers_absent_while_guard_and_governor_authority_survive():
+    """§14 A 930: the context wrappers retire; the singleton guard stays and the
+    governor keeps the async OS acquire until the 2B-3 scheduler conversion."""
+    source = (PACKAGE / "carto_job_governance.py").read_text(encoding="utf-8")
+    mutation = os.environ.get("N06_TEST_MUTATION", "")
+    if mutation == "fence_lock_wrapper":
+        source += "\n\ndef os_lock(path, **kwargs):\n    raise AssertionError('restored')\n"
+    elif mutation == "fence_retire_governor_acquire":
+        source = source.replace(
+            "async def acquire_os_lock_async", "async def retired_os_acquire"
+        )
+    elif mutation == "fence_foreign_os_caller":
+        source += "\n\ndef illegal(scope):\n    acquire_os_lock_async(scope)\n"
+    defined = _lock_wrapper_definitions(source)
+    assert defined == [], f"retired lock wrapper definition: {defined}"
+    assert "def acquire_os_lock_async" in source, "the governor's OS acquire left early"
+    callers = _async_os_authority_callers({
+        "src/workflowy_mcp/server_bootstrap.py": (PACKAGE / "server_bootstrap.py").read_text(encoding="utf-8"),
+        "src/workflowy_mcp/carto_write_governor.py": (PACKAGE / "carto_write_governor.py").read_text(encoding="utf-8"),
+        "src/workflowy_mcp/carto_job_governance.py": source,
+        "src/workflowy_mcp/server.py": (PACKAGE / "server.py").read_text(encoding="utf-8"),
+    })
+    assert callers == {("workflowy_mcp.carto_write_governor", "CartoWriteGovernor._write_slot_lock")}, callers
+
+
+def test_retired_lock_wrapper_absence_rejects_source_copy():
+    defined = _lock_wrapper_definitions("async def async_os_lock(path):\n    pass\n")
+    if os.environ.get("N06_NEUTRALIZE_LOCK_WRAPPER_ABSENCE"):
+        defined = []  # Test-only fence sensitivity.
+    assert defined == ["async_os_lock"]
+
+
+def test_async_os_authority_caller_inventory_rejects_source_copy():
+    sources = {
+        "src/workflowy_mcp/server_bootstrap.py": "",
+        "src/workflowy_mcp/carto_write_governor.py": "",
+        "src/workflowy_mcp/carto_job_governance.py": "",
+        "src/workflowy_mcp/server.py": "",
+        "src/workflowy_mcp/injected.py": "def leaked(scope):\n    acquire_os_lock_async(scope)\n",
+    }
+    callers = _async_os_authority_callers(sources)
+    assert ("workflowy_mcp.injected", "leaked") in callers, callers
 
 
 def test_scripts_and_guard_environment_contract():

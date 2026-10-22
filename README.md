@@ -606,8 +606,8 @@ Pass `job_id` alone for the existing full-detail response, including paths,
 progress, warnings and typed failure/recovery metadata. List filters cannot
 be combined with `job_id`. The legacy `mcp_job_status` front shares this
 behavior. No scanner/widget changes, archival/deletion, cache refreshes,
-claim edits or lifecycle changes. **Terminal status does not prove claim or
-lease release**; existing ownership/governance remains authoritative.
+claim edits or lifecycle changes. **Terminal status does not prove actual task
+completion or region release**; the daemon's live hold/task state remains authoritative.
 
 ## Export archives: read what you archived
 
@@ -694,4 +694,5 @@ was verified to contain no salvageable subtrees, so no migration was
 required. The detached WEAVE `enchanted`/`direct` worker modes and the JEWEL
 UUID write-back machinery were removed in that earlier pass. Cartographer
 refresh, Markdown generation (with inline phase 8), and bulk apply now run as
-daemon tasks; the unused `weave_worker` process entry remains only until CUT-2B.
+daemon tasks; CUT-2B removes the unused weave_worker entry and the remaining claim/PID/heartbeat/file-lock coordination.
+The one in-process registry carries job/Q3 footprints and memory cooldowns; writes keep their shared 1.0 s schedule and persisted breaker/Retry-After protection. Old coordination artifacts are ignored and need no cleanup. Pending cancel replies retain their legacy outcome and add cancellation_pending: true.

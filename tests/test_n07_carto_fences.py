@@ -263,6 +263,8 @@ _THREAD_FORBIDDEN = {
     "_acquire_region_set", "registry_held_regions", "registry_held_keys", "held_mutation_lock_regions",
     "publish_local_cache_view", "publish_with_commit", "publish", "capture", "request", "update_node",
     "create_node", "delete_node", "move_node", "export_nodes", "list_nodes",
+    "_reserve_carto_hold", "_finalize_carto_hold", "_acquire_q3_holds", "_release_q3_holds",
+    "_governance_holds", "_carto_hold_protection", "_require_carto_hold",
 }
 
 
@@ -399,7 +401,7 @@ async def test_job_tasks_share_client_and_never_transfer_ownership_to_threads(re
     """X02: static capability fence paired with substantive real threaded parse."""
     import asyncio
     import threading
-    from workflowy_mcp import carto_job_runtime as runtime, mutation_locks as locks
+    from workflowy_mcp import carto_job_runtime as runtime, mutation_locks as locks, server
     from workflowy_mcp.client import api_client_nexus as nexus, api_client_core as core
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
     assert _job_capability_offenders(_n07_runtime_sources()) == []
@@ -425,10 +427,27 @@ async def test_job_tasks_share_client_and_never_transfer_ownership_to_threads(re
                 assert threading.get_ident() == env.loop_thread
                 return _original(*args, **kwargs)
         monkeypatch.setattr(locks, name, on_loop)
+    ownership_actions = []
+    for name in ("_reserve_carto_hold", "_finalize_carto_hold", "_governance_holds",
+                 "_carto_hold_protection"):
+        original = getattr(locks, name)
+        def registry_on_loop(*args, _name=name, _original=original, **kwargs):
+            assert threading.get_ident() == env.loop_thread, f"{_name} left the daemon loop"
+            ownership_actions.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(locks, name, registry_on_loop)
+    server_require = server._require_carto_hold
+    def require_on_loop(*args, **kwargs):
+        assert threading.get_ident() == env.loop_thread, "_require_carto_hold left the daemon loop"
+        ownership_actions.append("_require_carto_hold")
+        return server_require(*args, **kwargs)
+    monkeypatch.setattr(server, "_require_carto_hold", require_on_loop)
     with reject_raw_job_cancel(env):
         ack = await launch_real_job(env, "file")
         assert ack["success"], ack
         await env.tasks[ack["job_id"]]
+    assert {"_reserve_carto_hold", "_finalize_carto_hold", "_require_carto_hold"} <= set(ownership_actions), (
+        "real job did not exercise the actual registry admission/finalization actions")
     assert len(observed) == 1 and env.controls[ack["job_id"]].terminal_result["status"] == "completed"
     assert env.probe.sends and not env.probe.violations
     rows = env.client._cache_view_publisher.capture().nodes_by_id.values()
@@ -444,6 +463,8 @@ async def test_job_tasks_share_client_and_never_transfer_ownership_to_threads(re
     "async with mutation_region_locks(client=client):\n        pass",
     "await run_carto_cpu('bad', lambda: publisher.publish(view))",
     "await run_carto_cpu('bad', lambda: registry_held_regions())",
+    "await run_carto_cpu('bad', lambda: _reserve_carto_hold(jobs_root=root))",
+    "await run_carto_cpu('bad', lambda: _finalize_carto_hold(claim_id, root))",
     "await run_carto_cpu('bad', helper, client)",
 ])
 def test_job_capability_fence_rejects_each_forbidden_edge(body):
@@ -522,12 +543,20 @@ async def test_memory_refresh_has_no_disk_authority_or_pid_terminality(final_env
         raise AssertionError("X03 new task used disk/PID terminal authority")
     for name in ("_carto_refresh_claims_dir", "_carto_final_record_path", "_carto_final_cleanup_permitted_locked", "_delete_carto_final_marker_if_discharged"):
         assert not hasattr(server, name)
-    monkeypatch.setattr(server, "inspect_carto_job_liveness", forbidden)
-    monkeypatch.setattr(gov, "inspect_carto_job_liveness", forbidden)
+    for module, names in (
+        (server, ("inspect_carto_job_liveness", "create_cancellation_sentinel",
+                  "carto_cancel_requested", "_read_carto_heartbeat_diagnostic",
+                  "_carto_account_scope_and_env")),
+        (gov, ("inspect_carto_job_liveness", "read_claim", "write_claim",
+               "create_cancellation_sentinel", "carto_cancel_requested")),
+    ):
+        for name in names:
+            assert not hasattr(module, name), f"retired terminal authority {name} is importable"
     for name in ("open", "read_text", "write_text", "unlink", "glob", "rglob"):
         original = getattr(Path, name)
         def guarded(path, *args, _original=original, **kwargs):
             assert ".refresh_claims" not in str(path), "X03 marker read/write/reserve/reap escaped"
+            assert not str(path).endswith(".lock.json"), "X03 claim artifact read/write escaped"
             return _original(path, *args, **kwargs)
         monkeypatch.setattr(Path, name, guarded)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -642,13 +671,18 @@ def test_repository_documentation_matches_n07_task_contract(scrubbed_runtime, ta
             "Request cooperative cancellation of one asynchronous job. Current Cartographer jobs run as daemon tasks: "
             "cooperative and already_terminal mean the task has ended; kill_refused_in_process_job means cancellation "
             "is still pending at a safe point, never a kill attempt. An acknowledgement is not proof of stop; poll "
-            "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Retained legacy "
-            "PID outcomes do not describe new task execution.")
+            "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Pending Cartographer "
+            "cancellation additionally carries cancellation_pending=true beside the retained "
+            "kill_refused_in_process_job outcome; no PID is signalled. Poll job.status until actual task completion.")
     elif target == "readme":
         text = " ".join((root / "README.md").read_text().replace("`", "").split())
         assert ("The detached WEAVE enchanted/direct worker modes and the JEWEL UUID write-back machinery were removed "
                 "in that earlier pass. Cartographer refresh, Markdown generation (with inline phase 8), and bulk apply "
-                "now run as daemon tasks; the unused weave_worker process entry remains only until CUT-2B.") in text
+                "now run as daemon tasks; CUT-2B removes the unused weave_worker entry and the remaining "
+                "claim/PID/heartbeat/file-lock coordination. The one in-process registry carries job/Q3 footprints and "
+                "memory cooldowns; writes keep their shared 1.0 s schedule and persisted breaker/Retry-After protection. "
+                "Old coordination artifacts are ignored and need no cleanup. Pending cancel replies retain their legacy "
+                "outcome and add cancellation_pending: true.") in text
     else:
         field = "mutationLockLongLivedRetryAfterSeconds" if target == "config-retry" else "cartographerJobsDir"
         row = next(line for line in (root / "CONFIG_REFERENCE.md").read_text().splitlines() if line.startswith(f"| `{field}` |"))

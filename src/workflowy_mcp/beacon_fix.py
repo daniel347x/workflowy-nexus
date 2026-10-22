@@ -204,7 +204,7 @@ class BeaconAdmission:
     #   id=beacon-fix@admit-files,
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=Reusable canonical-file Q3 admission for fix and batch; one existing footprint per mapped file or covering folder and one all-target call only when the caller supplies an atomic group; unmapped files need no lease.,
+    #   comment=Reusable canonical-file Q3 admission for fix and batch; unmapped files need no hold. One in-process Q3 footprint per mapped file or covering folder; scalar account-scope callback, all-target atomic mode only when explicitly requested.,
     # ]
     async def admit(self, targets):
         """Acquire the caller's file group with unchanged governor APIs.
@@ -226,7 +226,7 @@ class BeaconAdmission:
         if not footprints:
             return [], None
         try:
-            scope, _env = self.account_scope()
+            scope = self.account_scope()
             leases = await self.acquire(footprints, account_scope_id=scope, jobs_root=self.jobs_root())
             return leases, None
         except Exception as error:

@@ -4,14 +4,74 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import threading
 import json
+import os
+import textwrap
 from dataclasses import FrozenInstanceError
 
 import pytest
 
 from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+def _probe(name: str) -> bool:
+    """Named, env-only test-local neutralization (off in every normal run)."""
+    return bool(os.environ.get(name))
+
+
+def _source_copy(module, name: str, replacements):
+    """Compile an in-memory mutant of one production function; disk is untouched."""
+    source = textwrap.dedent(inspect.getsource(getattr(module, name)))
+    for old, new in replacements:
+        assert old in source, f"{module.__name__}.{name} no longer contains the mutation seam"
+        source = source.replace(old, new, 1)
+    namespace = dict(vars(module))
+    exec(compile(source, getattr(module, "__file__", name), "exec"), namespace)
+    return namespace[name]
+
+
+def _release_current_carto_grant():
+    """Mutant: release the actual outer grant before the exit door finalizes."""
+    from workflowy_mcp import mutation_locks as locks
+    context = runtime.current_carto_job_context()
+    if context is None:
+        return None
+    for token, hold in tuple(locks._LOCKS.holders.items()):
+        metadata = hold.governance
+        if metadata is not None and metadata.claim_id == context.claim_id:
+            locks._release_region_hold(token, hold.state)
+            return metadata
+    return None
+
+
+def _reservation_after_finalize(server_module):
+    """Mutant: leave a fresh CARTO registry reservation after terminal release."""
+    real = server_module.finalize_claim_async
+    async def mutant(*args, **kwargs):
+        from workflowy_mcp import mutation_locks as locks
+        context = runtime.current_carto_job_context()
+        metadata = next((hold.governance for hold in locks._LOCKS.holders.values()
+                         if hold.governance is not None and context is not None
+                         and hold.governance.claim_id == context.claim_id), None)
+        result = await real(*args, **kwargs)
+        if metadata is not None:
+            footprint = metadata.footprint
+            locks._reserve_carto_hold(
+                jobs_root=metadata.jobs_root, account_scope_id=metadata.account_scope_id,
+                footprint={"kind": footprint["kind"], "path": footprint["path"],
+                           "root_uuid": footprint["root_uuid"],
+                           "ancestor_chain": list(footprint["ancestor_chain"])},
+                job_id=metadata.job_id, job_file=metadata.job_file,
+                job_type=metadata.job_type, mode=metadata.mode,
+                dedupe_key=metadata.dedupe_key, launcher=metadata.launcher,
+                parent_job_id=metadata.parent_job_id, log_file=metadata.log_file,
+                freshness_disposition=metadata.freshness_disposition,
+                claim_id=metadata.claim_id)
+        return result
+    return mutant
 
 
 # Captured BEFORE extraction, receipt20261018T221414517977-4b8d3440-files.
@@ -60,10 +120,14 @@ async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environmen
     """C03: real parse/reconcile/HTTP/cache bridges, not a fake work method."""
     from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp import markdown_generate_pipeline as pipeline
-    from workflowy_mcp.carto_job_governance import governance_paths
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
-    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    from workflowy_mcp.mutation_locks import _governance_holds, held_mutation_lock_regions
     env = real_job_environment
+    if _probe("CUT2B_NEUTRALIZE_REGISTRY_TRIPWIRE"):
+        # A fresh CARTO reservation survives the terminal release: the finalizer
+        # ordinal stays real, so only the empty-registry projection rejects it.
+        monkeypatch.setattr(env.server, "finalize_claim_async",
+                            _reservation_after_finalize(env.server))
     sources = []
     original_cpu = runtime.run_carto_cpu
     async def observed_cpu(phase, function, *args, **kwargs):
@@ -107,7 +171,7 @@ async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environmen
     assert len([event for event in protected if event["kind"] == "finalizer-enter"]) == 1
     assert actual[-1]["kind"] == "grant-before-release" and actual[-2]["kind"] == "finalizer-exit"
     assert len(env.tasks) == 1, "Markdown phase8 scheduled a second job"
-    assert not tuple(governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert _governance_holds(env.jobs) == (), "completed job left a registry reservation"
     assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
     assert not held_mutation_lock_regions() and control.cpu_future is None
     if family == "folder":
@@ -223,7 +287,6 @@ async def test_region_conflicts_both_directions_and_disjoint_progress(real_job_e
 @pytest.mark.parametrize("front", ["file", "ast", "folder", "persistent_new", "temp_override", "bulk-materialize", "map", "legacy", "markdown", "bulk-markdown", "public-bulk"])
 async def test_every_launch_form_uses_one_daemon_task(real_job_environment, front):
     """C01: all seven refresh ingress functions, both MD fronts and bulk."""
-    from workflowy_mcp import carto_job_governance as gov
     env = real_job_environment
     ack = await launch_real_job(env, front)
     assert ack.get("success", ack.get("state") == "queued"), ack
@@ -243,7 +306,8 @@ async def test_every_launch_form_uses_one_daemon_task(real_job_environment, fron
     assert all(event["owner"] is task for event in events if event["job"] == job_id)
     rows = list(env.jobs.glob("*.json"))
     assert len(rows) == 1 and json.loads(rows[0].read_text())["id"] == job_id
-    assert not list(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+    from workflowy_mcp.mutation_locks import _governance_holds
+    assert _governance_holds(env.jobs) == (), "launch form left a registry reservation"
     assert not list(env.jobs.rglob("*.heartbeat*"))
     if front in {"markdown", "bulk-markdown"}:
         assert control.terminal_result["cache_refresh_required"] is True
@@ -2920,7 +2984,7 @@ def _region_spec(path, **changes):
     from n05_region_harness import node_uuid
     fields = dict(job_id="n07-region", job_file=path / "job.json", log_file=None,
                   job_type="CARTO_REFRESH", mode="file", root_uuid=node_uuid("symbol"),
-                  claim_id="fixture-claim", account_scope_id="a" * 32)
+                  claim_id="d" * 32, account_scope_id="a" * 32)
     return runtime.CartoJobSpec(**(fields | changes))
 
 
@@ -3031,6 +3095,15 @@ def test_job_overlap_advice_is_positive_before_typed_consult(scrubbed_runtime, m
     from workflowy_mcp import carto_job_governance as gov, config, mutation_locks, server
     from workflowy_mcp.models.config import ServerConfig
 
+    if _probe("CUT2B_NEUTRALIZE_ADMISSION_ORDER"):
+        # Q8 mutant: the one typed registry consult is moved before the
+        # active-file-overlap refusal.
+        real_admit = gov.admit_carto_job_locked
+        def consult_first(**kwargs):
+            mutation_locks.registry_held_regions()
+            return real_admit(**kwargs)
+        monkeypatch.setattr(gov, "admit_carto_job_locked", consult_first)
+
     assert ServerConfig.model_fields["mutation_lock_long_lived_retry_after_seconds"].default == 60.0
     monkeypatch.setattr(config, "get_server_config", lambda: SimpleNamespace(
         mutation_lock_long_lived_retry_after_seconds=advice,
@@ -3048,6 +3121,13 @@ def test_job_overlap_advice_is_positive_before_typed_consult(scrubbed_runtime, m
         dedupe_key="b" * 64, **fields,
     )
     assert not first.get("deduplicated")
+    assert first["claim_path"] is None
+    assert {"record_kind", "claim_id", "job_id", "job_file", "job_type", "mode",
+            "dedupe_key", "launcher", "finalized", "root_uuid", "path", "ancestor_chain"} <= set(first["claim"])
+    assert "pid" not in first["claim"] and "execution_owner" not in first["claim"]
+    holds = mutation_locks._governance_holds(scrubbed_runtime)
+    assert len(holds) == 1 and holds[0]["claim_id"] == first["claim"]["claim_id"]
+    assert holds[0]["finalized"] is False and holds[0]["job_file"] == str(scrubbed_runtime / "first.json")
     def forbidden():
         raise AssertionError("claim conflict made an additional typed-registry observation")
     monkeypatch.setattr(mutation_locks, "registry_held_regions", forbidden)
@@ -3082,7 +3162,7 @@ async def test_task_core_registration_boundary_grant_and_exit(task_core_environm
         return {"freshness_disposition": "performed", "cache_by_id": {}}
     async def prepare(payload, selection):
         assert payload["name"] == payload["note"] == "", "frozen empty bytes were lost"
-        assert payload["_claim_id"] == "fixture-claim"
+        assert payload["_claim_id"] == spec.claim_id == "d" * 32
         env.trace("prepare")
         return {"prepared": True}
     async def refresh(**kwargs):
@@ -3197,20 +3277,29 @@ async def test_task_core_scheduling_failure_has_one_effect_free_exit(task_core_e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["status-write", "cleanup"])
-async def test_task_core_finalization_failure_retains_primary_and_releases_hold(task_core_environment, monkeypatch, failure):
+async def test_task_core_finalization_failure_retains_primary_and_releases_hold(task_core_environment, monkeypatch):
+    """A terminal-status write failure leaves the primary error and one exit door.
+
+    The artifact-cleanup arm is retired with its subject: finalization is memory
+    only, so the only remaining failure is the presentation write, which must not
+    block the exactly-once finalizer or the outer release.
+    """
     env = task_core_environment
     async def refresh(**kwargs):
         env.trace("work")
         raise RuntimeError("primary fixture error")
     env.client.refresh_file_node_beacons = refresh
-    if failure == "status-write":
-        monkeypatch.setattr(env.server, "merge_write_carto_job_status", lambda *args: False)
-    else:
-        async def cleanup(*args, **kwargs):
-            env.trace("finalize")
-            raise env.server.GovernanceCleanupError("fixture tombstone failure", artifact_paths=["fixture-claim.lock"])
-        monkeypatch.setattr(env.server, "finalize_claim_async", cleanup)
+    write_status = env.server.merge_write_carto_job_status
+    monkeypatch.setattr(env.server, "merge_write_carto_job_status",
+                        lambda path, payload: False if payload.get("status") == "failed"
+                        else write_status(path, payload))
+    if _probe("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK"):
+        # A secondary status-write failure replaces the primary work error.
+        monkeypatch.setattr(env.server, "_finalize_carto_task", _source_copy(
+            env.server, "_finalize_carto_task", [(
+                'payload["error"] = payload.get("error") or str(status_error)',
+                'payload["error"] = str(status_error)',
+            )]))
     spec = _region_spec(env.path)
     await env.server._schedule_carto_job(spec)
     control = env.server._carto_job_controls[spec.job_id]
@@ -3219,13 +3308,8 @@ async def test_task_core_finalization_failure_retains_primary_and_releases_hold(
     terminal = control.terminal_result
     assert terminal["status"] == "failed" and "primary fixture error" in terminal["error"]
     assert [event[0] for event in env.events].count("finalize") == 1
-    assert env.events[-1][2], "cleanup moved outside the whole-life grant"
-    if failure == "cleanup":
-        assert terminal["governance_cleanup_required"] is True
-        assert terminal["blocking_artifacts"] == ["fixture-claim.lock"]
-        assert "The daemon task has stopped." in terminal["error"]
-    else:
-        assert "status_write_error" in terminal
+    assert env.events[-1][2], "finalization moved outside the whole-life grant"
+    assert "status_write_error" in terminal
     assert not env.controller._busy() and not env.server._carto_operation_jobs
 
 
@@ -3397,7 +3481,7 @@ async def test_live_basis_uses_one_publisher_without_worker_bootstrap(claimed_ta
     from workflowy_mcp.coherence.cache_view import CacheView
     from workflowy_mcp.coherence.operation_cache import current_operation_cache, publish_local_cache_view
     from workflowy_mcp.coherence.schema import read_manifest, write_manifest, manifest_with_updates
-    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    from workflowy_mcp.mutation_locks import _governance_holds, held_mutation_lock_regions
     env, server, client = claimed_task_environment, claimed_task_environment.server, claimed_task_environment.client
     paths = make_coherence_root(env.path / "coherence", "a" * 32)
     old_manifest = read_manifest(paths, required=True)
@@ -3506,7 +3590,7 @@ async def test_live_basis_uses_one_publisher_without_worker_bootstrap(claimed_ta
     assert selections[0]["freshness_disposition"] == ("gesture_performed" if form == "GESTURE" else "performed")
     assert bool(inherited) is (form in {"GESTURE", "INHERIT"})
     assert control.terminal_result["status"] == "completed", control.terminal_result.get("error") or control.terminal_result
-    assert not server._carto_inprocess_tasks and not tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert not server._carto_inprocess_tasks and _governance_holds(env.jobs) == ()
 
 
 @pytest.mark.asyncio
@@ -3515,6 +3599,10 @@ async def test_c08_witness_rejects_bootstrap_and_pin_neutralizations(claimed_tas
     from workflowy_mcp import server
     from workflowy_mcp.coherence import operation_cache
     if mechanism == "worker-bootstrap":
+        # The retired env adapter stays absent; the selector itself is still a
+        # real subject until 2B-4, so the original negative witness remains live.
+        assert not hasattr(server, "_carto_account_scope_and_env"), (
+            "retired worker bootstrap env adapter is importable")
         async def legacy_basis(authority, freshness_disposition):
             return server._select_manifest_linked_snapshot(authority, freshness_disposition=freshness_disposition)
         monkeypatch.setattr(server, "_carto_select_live_basis", legacy_basis)
@@ -3547,19 +3635,33 @@ async def test_claimed_public_launch_owns_task_grant_and_real_exit(claimed_task_
     from n05_region_harness import node_uuid
     from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
-    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    from workflowy_mcp.mutation_locks import _governance_holds, held_mutation_lock_regions
     env = claimed_task_environment
     server = env.server
+    if _probe("CUT2B_NEUTRALIZE_FINALIZE_RELEASE_ORDER"):
+        # Release the actual outer grant before the exit door finalizes memory.
+        real_finalize = server.finalize_claim_async
+        async def release_before_finalize(*args, **kwargs):
+            _release_current_carto_grant()
+            return await real_finalize(*args, **kwargs)
+        monkeypatch.setattr(server, "finalize_claim_async", release_before_finalize)
+    if _probe("CUT2B_NEUTRALIZE_REGISTRY_TRIPWIRE"):
+        # A fresh CARTO reservation survives the terminal release.
+        monkeypatch.setattr(server, "finalize_claim_async",
+                            _reservation_after_finalize(server))
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
     async def refresh(**kwargs):
         context = runtime.current_carto_job_context()
         env.trace("send")
-        claim_paths = tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
-        assert len(claim_paths) == 1
-        claim = gov.read_claim(claim_paths[0])
-        assert claim["execution_owner"] == "launcher" and claim["handoff_state"] == "running"
-        assert claim["claim_id"] == context.claim_id
+        holds = tuple(hold for hold in _governance_holds(env.jobs)
+                      if hold["record_kind"] == "carto"
+                      and hold["job_id"] == context.job_control.presentation["id"])
+        assert len(holds) == 1, "running job has no single actual registry reservation"
+        hold = holds[0]
+        assert hold["claim_id"] == context.claim_id and hold["finalized"] is False
+        assert hold["job_file"] == str(context.job_file)
+        assert isinstance(hold["ancestor_chain"], tuple) and hold["root_uuid"] in hold["ancestor_chain"]
         seen.append((asyncio.current_task(), current_operation_cache().operation_id,
                      held_mutation_lock_regions(), context))
         entered.set()
@@ -3629,7 +3731,7 @@ async def test_claimed_public_launch_owns_task_grant_and_real_exit(claimed_task_
     assert control.terminal_result["cache_refresh_required"] is True
     final = [event for event in env.events if event[0] == "real-finalize"]
     assert len(final) == 1 and final[0][1] == seen[0][1] and final[0][2]
-    assert not tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert _governance_holds(env.jobs) == (), "finalized job left its registry reservation"
     assert not held_mutation_lock_regions()
 
 

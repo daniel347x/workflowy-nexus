@@ -379,9 +379,6 @@ def install(namespace):
         async def close(self):
             record("client-close")
     namespace["WorkFlowyClient"] = FakeClient
-    async def sweep(*args, **kwargs):
-        record("recovery")
-    namespace["_sweep_carto_governance"] = sweep
     async def broker():
         record("broker")
         await asyncio.Event().wait()
@@ -536,9 +533,6 @@ if '--transport' in sys.argv and 'http' in sys.argv:
         async def close(self):
             record('client-close')
     server.WorkFlowyClient = FakeClient
-    async def sweep(*args, **kwargs):
-        record('sweep')
-    server._sweep_carto_governance = sweep
     async def idle():
         await asyncio.Event().wait()
     server.connect_to_broker = idle

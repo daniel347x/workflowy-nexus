@@ -12,10 +12,11 @@ import pytest
 from test_cut_2a_publication import _publication_records_cleanup
 from mutation_lease_harness import (
     ACCOUNT_A, append_tx, async_test, cache_of, effects_create,
-    live_identity, make_lease_env, node,
+    make_lease_env, node,
 )
 
 from workflowy_mcp import carto_job_governance as gov
+from workflowy_mcp import mutation_locks as locks
 from n05_region_harness import node_uuid
 from workflowy_mcp.coherence.cache_view import CacheView
 from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
@@ -48,6 +49,13 @@ _REGION_CACHE = cache_of(
     (_u("vault"), None), (_u("repo"), _u("vault")), (_u("file"), _u("repo")),
     (_u("f1"), _u("file")), (_u("g"), _u("vault")), (_u("p"), _u("g")),
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_registry(monkeypatch):
+    """Every test uses an isolated registry; admissions may outlive a case."""
+    monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
+    yield
 
 
 def _region_env(root, *, extra=()):
@@ -83,22 +91,35 @@ def _admit_kwargs(env, root_uuid="g", **overrides):
     return kwargs
 
 
-def _write_claim(env, root_uuid="file", **overrides):
-    identity = live_identity()
-    kwargs = {
-        "job_id": "job-x", "job_type": "CARTO_REFRESH", "dedupe_key": "c" * 64,
-        "account_scope_id": env.account,
-        "footprint": gov.compute_footprint(None, root_uuid, _REGION_CACHE if root_uuid in _REGION_CACHE else _CACHE, kind="file"),
-        "launcher": "agent", "parent_job_id": None,
-        "launcher_pid": identity.pid, "pid": identity.pid,
-        "pid_create_time": identity.create_time, "pid_start_ticks": identity.start_ticks,
-        "pid_boot_id": identity.boot_id, "handoff_state": "running",
-        "spawn_started_at": None, "execution_owner": "launcher",
-    }
-    kwargs.update(overrides)
-    claim = gov.build_claim(**kwargs)
-    gov.write_claim(claim, env.jobs_root)
-    return claim
+_CLAIM_FIELDS = (
+    "record_kind", "jobs_root", "account_scope_id", "kind", "path", "root_uuid", "ancestor_chain",
+    "claim_id", "job_id", "job_file", "job_type", "mode", "dedupe_key", "launcher",
+    "parent_job_id", "log_file", "freshness_disposition", "finalized",
+)
+_RETIRED_CLAIM_FIELDS = frozenset({
+    "pid", "launcher_pid", "pid_create_time", "pid_start_ticks", "pid_boot_id",
+    "handoff_state", "spawn_started_at", "execution_owner", "launched_at",
+})
+_COOLDOWN_FIELDS = (
+    "account_scope_id", "kind", "path", "root_uuid", "ancestor_chain",
+    "dedupe_key", "job_id", "last_terminal_at",
+)
+
+
+def _claim_view(claim):
+    """The exact §6.2.2 admission metadata, never an implementation snapshot."""
+    assert set(claim) == set(_CLAIM_FIELDS), set(claim) ^ set(_CLAIM_FIELDS)
+    assert not (set(claim) & _RETIRED_CLAIM_FIELDS), set(claim) & _RETIRED_CLAIM_FIELDS
+    projected = {key: claim[key] for key in _CLAIM_FIELDS}
+    projected["ancestor_chain"] = list(projected["ancestor_chain"])
+    return projected
+
+
+def _cooldown_view(record):
+    assert set(record) == set(_COOLDOWN_FIELDS), set(record) ^ set(_COOLDOWN_FIELDS)
+    projected = {key: record[key] for key in _COOLDOWN_FIELDS}
+    projected["ancestor_chain"] = list(projected["ancestor_chain"])
+    return projected
 
 
 def _mask_incidental(value, env):
@@ -152,29 +173,48 @@ async def _boundary_observations(root):
 
 def _no_key_observations(root):
     result = {}
-    for branch in ("success", "dedupe", "stale", "active", "cooldown", "unclassifiable", "claimless"):
+    for branch in ("success", "dedupe", "active", "cooldown", "stale"):
         env = make_lease_env(root / branch, ACCOUNT_A, nodes=_CACHE.values())
         kwargs = _admit_kwargs(env, root_uuid="file", now_epoch=1700000000.0)
         if branch in {"dedupe", "active"}:
-            _write_claim(env, dedupe_key=("b" if branch == "dedupe" else "c") * 64)
+            existing = _admit_kwargs(
+                env, root_uuid="file", now_epoch=1700000000.0,
+                job_file=env.jobs_root / "job-x.json",
+                job_payload={"id": "job-x", "type": "CARTO_REFRESH"},
+                dedupe_key=("b" if branch == "dedupe" else "c") * 64,
+            )
+            assert gov.admit_carto_job_locked(**existing)["admitted"] is True
+        elif branch == "cooldown":
+            existing = _admit_kwargs(
+                env, root_uuid="file", now_epoch=1700000000.0,
+                job_file=env.jobs_root / "job-x.json",
+                job_payload={"id": "job-x", "type": "CARTO_REFRESH"},
+                dedupe_key="c" * 64,
+            )
+            admitted = gov.admit_carto_job_locked(**existing)
+            assert asyncio.run(
+                gov.finalize_claim_async(
+                    admitted["claim"]["claim_id"],
+                    env.jobs_root,
+                    now_epoch=1700000000.0,
+                )
+            ) is True
+            assert locks._governance_holds(env.jobs_root) == ()
         elif branch == "stale":
             append_tx(env, "1" * 32, effects_create(node("T1")))
             kwargs.update(footprint_basis_sequence=0, footprint_basis_epoch_id=env.manifest.epoch_id)
-        elif branch == "cooldown":
-            claim = _write_claim(env)
-            gov.finalize_claim(claim["claim_id"], env.jobs_root, now_epoch=1700000000.0)
-        elif branch == "unclassifiable":
-            paths = gov.governance_paths(env.jobs_root)
-            paths.claims_dir.mkdir(parents=True, exist_ok=True)
-            (paths.claims_dir / "broken.lock.json").write_text("{not json", encoding="utf-8")
-        elif branch == "claimless":
-            (env.jobs_root / "legacy.json").write_text(json.dumps({
-                "id": "legacy", "type": "CARTO_REFRESH", "status": "running", "pid": live_identity().pid,
-            }), encoding="utf-8")
         try:
             value = gov.admit_carto_job_locked(**kwargs)
         except gov.AdmissionRefusal as exc:
             value = exc.to_result()
+        if isinstance(value.get("claim"), dict):
+            value["claim"] = _claim_view(value["claim"])
+        conflict = value.get("conflict")
+        if isinstance(conflict, dict):
+            if value.get("error_kind") == "cooldown_active":
+                value["conflict"] = _cooldown_view(conflict)
+            elif "record_kind" in conflict:
+                value["conflict"] = _claim_view(conflict)
         result[branch] = _mask_incidental(value, env)
     return result
 
@@ -183,23 +223,26 @@ def _no_key_observations(root):
 # identities/timestamps/root prefixes were masked; see _mask_incidental.
 _BASE_FOOTPRINT = {"kind": "file", "path": None, "root_uuid": "file", "ancestor_chain": ["file", "repo", "vault"]}
 _BASE_CLAIM = {
-    **_BASE_FOOTPRINT, "account_scope_id": "a" * 32, "claim_id": "<generated>",
-    "dedupe_key": "b" * 64, "execution_owner": "launcher", "handoff_state": "spawning",
-    "job_id": "job-candidate", "job_type": "CARTO_REFRESH", "launched_at": "<generated>",
-    "launcher": "agent", "launcher_pid": "<generated>", "parent_job_id": None,
-    "pid": "<generated>", "pid_boot_id": "<generated>", "pid_create_time": "<generated>",
-    "pid_start_ticks": "<generated>", "spawn_started_at": "<generated>",
+    "record_kind": "carto", "jobs_root": "<root>/cartographer_jobs", "account_scope_id": "a" * 32, **_BASE_FOOTPRINT,
+    "claim_id": "<generated>", "job_id": "job-candidate",
+    "job_file": "<root>/cartographer_jobs/job-candidate.json",
+    "job_type": "CARTO_REFRESH", "mode": "", "dedupe_key": "b" * 64,
+    "launcher": "agent", "parent_job_id": None, "log_file": None,
+    "freshness_disposition": None, "finalized": False,
+}
+_BASE_ACTIVE_CONFLICT = {
+    **_BASE_CLAIM, "job_id": "job-x", "dedupe_key": "c" * 64,
+    "job_file": "<root>/cartographer_jobs/job-x.json",
 }
 _BASE_SUCCESS = {
     "success": True, "admitted": True, "deduplicated": False, "claim": _BASE_CLAIM,
-    "claim_path": "<root>/cartographer_jobs/.refresh_locks/a359ea0e971a877cb2de5426e52554de009d92f0c788d0f746dcf6dd8ee757dd.job-candidate.lock.json",
+    "claim_path": None,
     "job_file": "<root>/cartographer_jobs/job-candidate.json", "continuation_parent": None,
     "job_payload": {
         "id": "job-candidate", "type": "CARTO_REFRESH", "claim_id": "<generated>",
         "dedupe_key": "b" * 64, "account_scope_id": "a" * 32, "footprint": _BASE_FOOTPRINT,
-        "launcher": "agent", "parent_job_id": None, "status": "spawning", "handoff_state": "spawning",
-        "spawn_started_at": "<generated>", "execution_owner": "launcher", "pid": "<generated>",
-        "pid_create_time": "<generated>", "pid_start_ticks": "<generated>", "pid_boot_id": "<generated>",
+        "launcher": "agent", "parent_job_id": None, "status": "preparing", "handoff_state": "preparing",
+        "execution_model": "daemon_task", "execution_owner": "launcher", "detached": False, "pid": "<generated>",
     },
 }
 _BASE_ADMISSION = {
@@ -208,13 +251,7 @@ _BASE_ADMISSION = {
         # N07 CF12 / [ap:BKP1Q5]: other branches and full equality stay frozen.
         "success": False, "error_kind": "overlap_conflict", "retry_after": 60.0,
         "error": "Active owner 'job-x' overlaps 'file'. Retry after about 60s; check system.job.status because the job may still be running.",
-        "conflict": {**_BASE_CLAIM, "job_id": "job-x", "dedupe_key": "c" * 64,
-                     "handoff_state": "running", "spawn_started_at": None},
-    },
-    "claimless": {
-        "success": False, "error_kind": "overlap_conflict",
-        "error": "Claimless legacy CARTO job 'legacy' is alive or unverifiable and globally blocks admission.",
-        "conflict": {"id": "legacy", "pid": "<generated>", "status": "running", "type": "CARTO_REFRESH"},
+        "conflict": _BASE_ACTIVE_CONFLICT,
     },
     "cooldown": {
         "success": False, "error_kind": "cooldown_active", "retry_after": 60.0,
@@ -223,8 +260,9 @@ _BASE_ADMISSION = {
                      "job_id": "job-x", "last_terminal_at": "<generated>"},
     },
     "dedupe": {
-        "success": True, "job_id": "job-x", "pid": "<generated>", "detached": True,
-        "deduplicated": True, "root_uuid": "file", "job_file": None, "log_file": None,
+        "success": True, "job_id": "job-x", "pid": "<generated>", "detached": False,
+        "deduplicated": True, "root_uuid": "file",
+        "job_file": "<root>/cartographer_jobs/job-x.json", "log_file": None,
         "freshness_disposition": None, "note": "Existing active governed job reused; no second preparation ran.",
     },
     "stale": {
@@ -232,11 +270,6 @@ _BASE_ADMISSION = {
         "error": "The manifest journal head advanced past the CARTO footprint's basis view; adopt the head and re-derive the footprint before retrying (S05 A1c head-currency).",
         "conflict": {"basis_epoch_id": "<generated>", "basis_sequence": 0,
                      "current_epoch_id": "<generated>", "current_head": 1},
-    },
-    "unclassifiable": {
-        "success": False, "error_kind": "governance_state_unclassifiable",
-        "error": "Governance state is unclassifiable at '<root>/cartographer_jobs/.refresh_locks/broken.lock.json'; inspect or remove it manually.",
-        "path": "<root>/cartographer_jobs/.refresh_locks/broken.lock.json",
     },
 }
 _BASE_WARNING = "⚠️ COHERENCE FAILURE — advisory only; NOT part of the returned content. This cache-backed result may be stale; Workflowy mutations are blocked until a full system.cache.refresh succeeds."
@@ -300,7 +333,7 @@ async def _assert_holder_refuses(root, key="file", candidate="file"):
                                      "ancestor_chain": [key, _u("repo"), _u("vault")] if key == _u("file") else [_u("f1"), _u("file"), _u("repo"), _u("vault")]}},
         }
         assert not (env.jobs_root / "job-candidate.json").exists()
-        assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
+        assert locks._governance_holds(env.jobs_root) == ()
 
 
 @async_test
@@ -336,7 +369,11 @@ async def test_t3_unrelated_holder_admits(tmp_path):
     async with _hold(env, _u("p")):
         result = gov.admit_carto_job_locked(**_admit_kwargs(env, _u("file"), live_mutation_lease_view=_REGION_CACHE))
     assert result["success"] is True
-    assert gov.read_claim(result["claim_path"])["root_uuid"] == _u("file")
+    assert result["claim_path"] is None
+    holds = locks._governance_holds(env.jobs_root)
+    assert len(holds) == 1
+    assert holds[0]["record_kind"] == "carto"
+    assert holds[0]["root_uuid"] == _u("file")
 
 
 @async_test
@@ -353,7 +390,7 @@ async def test_t5_no_view_with_holder_refuses(tmp_path):
         "error": "Held mutation-lock keys exist but no current adopted view was supplied for chain rehydration; refusing to admit on unproved topology. Retry with a current admission view.",
     }
     assert not (env.jobs_root / "job-candidate.json").exists()
-    assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
+    assert locks._governance_holds(env.jobs_root) == ()
 
 
 def test_empty_registry_without_view_admits(tmp_path):
@@ -393,19 +430,17 @@ async def test_t6_unplaceable_keys_build_before_overlap_scan(tmp_path, bad):
                      "reason": "held_key_not_in_admission_view"},
     }
     assert not (env.jobs_root / "job-candidate.json").exists()
-    assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
+    assert locks._governance_holds(env.jobs_root) == ()
 
 
 @async_test
-async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path, monkeypatch):
+async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path):
     from workflowy_mcp.mutation_locks import mutation_node_locks
 
     env = _region_env(tmp_path)
     assert env.client._load_nodes_export_cache_from_disk()  # explicit isolated fixture warm start
-    parent = _write_claim(env, root_uuid=_u("file"), job_id="parent-job", job_type="CARTO_MARKDOWN_GENERATE")
-    # This retained witness isolates the forward co-claim rule; the new
-    # reverse direction has its own real-claim refusal witnesses.
-    monkeypatch.setattr(gov, "read_interactive_carto_claims", lambda jobs_root=None: ())
+    # parent_job_id is diagnostic metadata, not an ownership exemption; no
+    # phase-8 co-claim fixture and no persisted claim exists.
     async with _hold(env, _u("file")):
         with pytest.raises(gov.AdmissionRefusal) as info:
             gov.admit_carto_job_locked(**_admit_kwargs(
@@ -414,7 +449,7 @@ async def test_t7_continuation_parent_does_not_exempt_holder(tmp_path, monkeypat
     assert info.value.details["conflict"]["owner_kind"] == "mutation_lock"
     assert info.value.details["retry_after"] == 1.0
     assert not (env.jobs_root / "job-candidate.json").exists()
-    assert [gov.read_claim(p)["claim_id"] for p in gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")] == [parent["claim_id"]]
+    assert locks._governance_holds(env.jobs_root) == ()
 
 
 async def _assert_two_task_refusal_then_retry(root):
@@ -440,11 +475,12 @@ async def _assert_two_task_refusal_then_retry(root):
             "region": {"kind": "exact_node", "node_uuid": _u("f1"), "ancestor_chain": [_u("f1"), _u("file"), _u("repo"), _u("vault")]},
         }
         assert not (env.jobs_root / "job-candidate.json").exists()
-        assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
+        assert locks._governance_holds(env.jobs_root) == ()
     finally:
         release.set()
         await task
     assert (await gov.admit_carto_job(**_admit_kwargs(env, _u("repo"), live_mutation_lease_view=_REGION_CACHE)))["success"] is True
+    assert len(locks._governance_holds(env.jobs_root)) == 1
 
 
 @async_test

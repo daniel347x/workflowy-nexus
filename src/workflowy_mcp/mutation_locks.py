@@ -4,7 +4,7 @@ Complete canonical sets are checked and installed synchronously. Ownership
 may span network/governor waits, but registry bookkeeping never awaits or
 performs I/O. Short contention waits on registered Events with conflict-FIFO
 precedence and ONE lengthenable acquisition deadline; long-lived holders and
-observed CARTO claims refuse with advice, never expire or kill ownership.
+actual CARTO graph grants refuse with advice, never expire or kill ownership.
 
 The sole production door is mutation_region_locks: ADOPT is the existing
 operation boundary, then LOCK and view-identity/full-holder REVALIDATE. One
@@ -19,7 +19,9 @@ diagnostics, not ownership proofs. MUTATION_LOCK_STATE shares one logical
 operation's hold references and successful wait accounting. New-operation
 spawns clear it alongside the cache snapshot. No lock file, PID, TTL, task
 spawn, polling loop, per-key lock, second registry or durable phase exists.
-The interim CARTO memo only observes existing claims until N07/CUT-2B.
+CARTO admission reserves a file footprint on the same entry later bound to
+the job's graph grant. Q3 owns file footprints only; cooldown is non-owning
+memory history, evaluated only when admission demands it.
 """
 
 from __future__ import annotations
@@ -28,10 +30,13 @@ import asyncio
 import contextvars
 import logging
 import math
-from collections.abc import AsyncIterator, Callable, Iterable
+import os
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal
+from uuid import uuid4
 
 from .coherence.cache_view import CacheView, CacheViewPublisher
 from .coherence.errors import CacheViewError
@@ -136,12 +141,35 @@ MUTATION_LOCK_STATE: contextvars.ContextVar[_TaskLockState | None] = contextvars
 @dataclass(eq=False)
 class _RegionHold:
     token: object
-    state: _TaskLockState
+    state: _TaskLockState | None
     regions: tuple[MutationRegion, ...]
     client: Any
     hold_mode: Literal["short", "long_lived"]
     expected_release_at: float | None
     released: bool = False
+    governance: _GovernanceHold | None = None
+
+
+@dataclass
+class _GovernanceHold:
+    """File/admission metadata on an actual hold, never a second owner."""
+
+    record_kind: Literal["carto", "q3"]
+    jobs_root: str
+    account_scope_id: str
+    footprint: Mapping[str, Any]
+    claim_id: str | None = None
+    lease_id: str | None = None
+    job_id: str | None = None
+    job_file: str | None = None
+    job_type: str | None = None
+    mode: str | None = None
+    dedupe_key: str | None = None
+    launcher: str | None = None
+    parent_job_id: str | None = None
+    log_file: str | None = None
+    freshness_disposition: str | None = None
+    finalized: bool = False
 
 
 @dataclass(eq=False)
@@ -156,14 +184,198 @@ class _RegionWaiter:
     blockers: tuple[str, ...] = ()
 
 
+# @beacon[
+#   id=mutation-locks@unified-file-and-graph-registry,
+#   slice_labels=mutation-serialization,mci-lock-plane,carto-governance,
+#   kind=ast,
+#   comment=The one active hold collection: CARTO admission file metadata becomes the same job graph grant, Q3 entries own disk footprints only, and cooldown is non-owning memory history. No process owner, expiry or reaper.,
+# ]
 @dataclass
 class _RegionRegistry:
     holders: dict[object, _RegionHold] = field(default_factory=dict)
     waiters: list[_RegionWaiter] = field(default_factory=list)
     next_ticket: int = 0
+    cooldowns: dict[tuple[str, str, str], Mapping[str, Any]] = field(default_factory=dict)
 
 
 _LOCKS = _RegionRegistry()
+
+
+def _normalized_governance_root(path) -> str:
+    """Normalize an existing root/path value without touching the filesystem."""
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _immutable_footprint(footprint) -> Mapping[str, Any]:
+    """Validate the retained geometry and detach its only nested sequence."""
+    from .carto_job_governance import validate_footprint
+    value = validate_footprint(footprint)
+    return MappingProxyType({**value, "ancestor_chain": tuple(value["ancestor_chain"])})
+
+
+def _project_governance_hold(metadata) -> Mapping[str, Any]:
+    """Return immutable diagnostic values, never the actual registry entry."""
+    value = {"record_kind": metadata.record_kind, "jobs_root": metadata.jobs_root,
+             "account_scope_id": metadata.account_scope_id, **metadata.footprint}
+    if metadata.record_kind == "q3":
+        value["lease_id"] = metadata.lease_id
+    else:
+        value.update({key: getattr(metadata, key) for key in (
+            "claim_id", "job_id", "job_file", "job_type", "mode", "dedupe_key",
+            "launcher", "parent_job_id", "log_file", "freshness_disposition", "finalized",
+        )})
+    return MappingProxyType(value)
+
+
+def _governance_holds(jobs_root=None) -> tuple[Mapping[str, Any], ...]:
+    """Snapshot actual file holds, filtering root only, never account scope."""
+    root = _normalized_governance_root(jobs_root) if jobs_root is not None else None
+    return tuple(_project_governance_hold(hold.governance)
+                 for hold in _LOCKS.holders.values()
+                 if not hold.released and hold.governance is not None
+                 and (root is None or hold.governance.jobs_root == root))
+
+
+def _reserve_carto_hold(*, jobs_root, account_scope_id, footprint, job_id, job_file,
+                        job_type, mode, dedupe_key, launcher, parent_job_id=None,
+                        log_file=None, freshness_disposition=None, claim_id=None):
+    """Install the empty-graph reservation before initial job publication."""
+    from .carto_job_governance import _validate_hex
+    metadata = _GovernanceHold(
+        "carto", _normalized_governance_root(jobs_root),
+        _validate_hex(account_scope_id, 32, "account_scope_id"),
+        _immutable_footprint(footprint),
+        claim_id=_validate_hex(claim_id or uuid4().hex, 32, "claim_id"),
+        job_id=str(job_id), job_file=_normalized_governance_root(job_file),
+        job_type=str(job_type), mode=mode, dedupe_key=dedupe_key, launcher=launcher,
+        parent_job_id=parent_job_id, log_file=str(log_file) if log_file is not None else None,
+        freshness_disposition=freshness_disposition,
+    )
+    hold = _RegionHold(object(), None, (), None, "long_lived", None, governance=metadata)
+    _LOCKS.holders[hold.token] = hold
+    return _project_governance_hold(metadata)
+
+
+def _acquire_q3_holds(targets, *, account_scope_id, jobs_root, lease_id=None):
+    """Validate the entire group and all blockers before inserting file holds."""
+    from .carto_job_governance import (
+        _validate_hex, derive_region_key, footprints_overlap,
+        GovernanceConflictError, Q3LeaseAcquisitionError,
+    )
+    account = _validate_hex(account_scope_id, 32, "account_scope_id")
+    footprints = tuple(_immutable_footprint(target) for target in targets)
+    if not footprints:
+        return []
+    label = _validate_hex(lease_id or uuid4().hex, 32, "lease_id")
+    root = _normalized_governance_root(jobs_root)
+    keys = [derive_region_key(fp["path"], fp["root_uuid"]) for fp in footprints]
+    if len(keys) != len(set(keys)):
+        raise Q3LeaseAcquisitionError(
+            "Q3 lease acquisition contains duplicate actionable targets; zero leases were created.")
+    active_holds = _governance_holds(root)
+    for footprint in footprints:
+        candidate = {"account_scope_id": account, **footprint}
+        for active in active_holds:
+            if footprints_overlap(
+                {**candidate, "ancestor_chain": list(candidate["ancestor_chain"])},
+                {**active, "ancestor_chain": list(active["ancestor_chain"])},
+            ):
+                owner = active.get("job_id") or active.get("lease_id")
+                raise GovernanceConflictError(
+                    f"Q3 target '{footprint.get('path') or footprint['root_uuid']}' overlaps active owner '{owner}'.",
+                    conflict=dict(active),
+                )
+    receipts = []
+    for footprint in footprints:
+        metadata = _GovernanceHold("q3", root, account, footprint, lease_id=label)
+        hold = _RegionHold(object(), None, (), None, "short", None, governance=metadata)
+        _LOCKS.holders[hold.token] = hold
+        receipts.append({"lease_id": label, "account_scope_id": account,
+                         **footprint, "ancestor_chain": list(footprint["ancestor_chain"])})
+    return receipts
+
+
+def _release_q3_holds(leases, *, jobs_root) -> None:
+    """Remove only the exact acquisition/footprint; stale receipts are inert."""
+    root = _normalized_governance_root(jobs_root)
+    for receipt in leases:
+        footprint = _immutable_footprint(receipt)
+        for token, hold in tuple(_LOCKS.holders.items()):
+            metadata = hold.governance
+            if (metadata is not None and metadata.record_kind == "q3"
+                    and metadata.jobs_root == root
+                    and metadata.account_scope_id == receipt.get("account_scope_id")
+                    and metadata.lease_id == receipt.get("lease_id")
+                    and metadata.footprint == footprint):
+                _release_region_hold(token, None)
+
+
+def _finalize_carto_hold(claim_id, jobs_root, *, write_tombstone=True, now_epoch=None) -> bool:
+    """Finalize once; publish non-owning cooldown before the grant's release."""
+    from .carto_job_governance import build_tombstone_from_claim, derive_region_key, _parse_time
+    root = _normalized_governance_root(jobs_root)
+    for hold in tuple(_LOCKS.holders.values()):
+        metadata = hold.governance
+        if (metadata is None or metadata.record_kind != "carto"
+                or metadata.jobs_root != root or metadata.claim_id != claim_id):
+            continue
+        if metadata.finalized:
+            return True
+        if write_tombstone:
+            projected = _project_governance_hold(metadata)
+            record = build_tombstone_from_claim(
+                {**projected, "ancestor_chain": list(projected["ancestor_chain"])}, now_epoch=now_epoch)
+            record = MappingProxyType({**record, "ancestor_chain": tuple(record["ancestor_chain"])})
+            key = (root, metadata.account_scope_id,
+                   derive_region_key(metadata.footprint["path"], metadata.footprint["root_uuid"]))
+            previous = _LOCKS.cooldowns.get(key)
+            if previous is None or _parse_time(previous["last_terminal_at"]) <= _parse_time(record["last_terminal_at"]):
+                _LOCKS.cooldowns[key] = record
+        metadata.finalized = True
+        if hold.state is None:
+            _release_region_hold(hold.token, None)
+        return True
+    return True
+
+
+def _governance_cooldowns(jobs_root, *, now_epoch, cooldown_seconds):
+    """Q9: prune elapsed history only at an admission demand; no live expiry."""
+    from .carto_job_governance import _parse_time
+    root = _normalized_governance_root(jobs_root)
+    for key, record in tuple(_LOCKS.cooldowns.items()):
+        if key[0] == root and max(0.0, float(now_epoch) - _parse_time(record["last_terminal_at"])) >= cooldown_seconds:
+            del _LOCKS.cooldowns[key]
+    return tuple(value for key, value in sorted(_LOCKS.cooldowns.items()) if key[0] == root)
+
+
+def _carto_hold_protection(jobs_root=None):
+    """Immutable history-GC ids/paths include pending and still-bound jobs."""
+    holds = tuple(value for value in _governance_holds(jobs_root) if value["record_kind"] == "carto")
+    return frozenset(value["job_id"] for value in holds), frozenset(value["job_file"] for value in holds)
+
+
+def _require_carto_hold(job_file, claim_id):
+    """Resolve the actual exact reservation; validation creates no authority."""
+    from .carto_job_governance import GovernanceConflictError
+    path = _normalized_governance_root(job_file)
+    for hold in _LOCKS.holders.values():
+        metadata = hold.governance
+        if (metadata is not None and metadata.record_kind == "carto"
+                and metadata.job_file == path and metadata.claim_id == claim_id
+                and not metadata.finalized and not hold.released):
+            return hold
+    raise GovernanceConflictError("Admitted daemon task no longer owns its exact claim token.")
+
+
+def _reset_carto_region_binding(hold, state) -> None:
+    """Undo a retry's graph binding without interrupting its file reservation."""
+    if _LOCKS.holders.get(hold.token) is not hold or hold.state is not state:
+        return
+    if state is not None:
+        state.holds.remove(hold)
+    hold.state, hold.client, hold.regions = None, None, ()
+    hold.expected_release_at = None
+    _wake_region_waiters()
 
 
 @dataclass(frozen=True)
@@ -322,7 +534,8 @@ def _release_region_hold(token, state) -> None:
         return
     hold.released = True
     del _LOCKS.holders[token]
-    state.holds.remove(hold)
+    if state is not None:
+        state.holds.remove(hold)
     _wake_region_waiters()
 
 
@@ -342,11 +555,11 @@ async def _wait_for_region_change(waiter, *, deadline, timeout_seconds) -> None:
 #   role=_acquire_region_set: sole raw all-or-none acquisition primitive,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Refreshes the injected ownership proof before every blocker decision including wakes; scans complete typed sets and installs one opaque token synchronously under the original ticket Event and deadline; conflict-FIFO permits disjoint work and pending tickets never obstruct the closed nested fresh-root completion edges.,
+#   comment=Current proof before every blocker decision and wake; all-or-none graph additions use the existing ticket/Event/deadline. A job binds its existing file reservation rather than creating duplicate ownership; nested coverage and conflict-FIFO stay unchanged.,
 # ]
 async def _acquire_region_set(
     regions, *, snapshot, state, deadline, timeout_seconds, hold_mode, expected_release_at,
-    refresh_proof,
+    refresh_proof, reservation=None,
 ) -> _RegionAcquireResult:
     waiter = None
     try:
@@ -375,8 +588,14 @@ async def _acquire_region_set(
             if not blockers:
                 hold = None
                 if additions:
-                    hold = _RegionHold(object(), state, additions, state.client, hold_mode, expected_release_at)
-                    _LOCKS.holders[hold.token] = hold
+                    if reservation is not None:
+                        hold = _require_carto_hold(
+                            reservation.governance.job_file, reservation.governance.claim_id)
+                        hold.state, hold.client, hold.regions = state, state.client, additions
+                        hold.hold_mode, hold.expected_release_at = hold_mode, expected_release_at
+                    else:
+                        hold = _RegionHold(object(), state, additions, state.client, hold_mode, expected_release_at)
+                        _LOCKS.holders[hold.token] = hold
                     state.holds.append(hold)
                 return _RegionAcquireResult(hold, regions, snapshot, tuple(waiter.waits) if waiter else ())
             if waiter is None:
@@ -425,7 +644,7 @@ def _public_region_error(exc: MutationRegionError) -> MutationRegionError:
 #   role=mutation_region_locks: sole production ADOPT LOCK REVALIDATE door,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget; CARTO jobs use this same plane and no reverse claim consult remains; only first execution admission installs and finally releases exact additions.,
+#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget. A job's admitted file reservation becomes this same graph-hold entry; retries preserve its file footprint and finalization precedes exact release.,
 # ]
 @asynccontextmanager
 async def mutation_region_locks(
@@ -443,8 +662,14 @@ async def mutation_region_locks(
         state = _TaskLockState(boundary.operation_id, boundary.owner, client)
         MUTATION_LOCK_STATE.set(state)
     token = None
+    reservation = None
     events = []
     try:
+        if not state.depth and not state.execution_finalized:
+            from .carto_job_runtime import current_carto_job_context
+            context = current_carto_job_context()
+            if context is not None:
+                reservation = _require_carto_hold(context.job_file, context.claim_id)
         if hold_mode not in ("short", "long_lived"):
             raise MutationRegionError("mutation region: hold_mode must be short or long_lived")
         expected_release_at = None
@@ -481,6 +706,7 @@ async def mutation_region_locks(
                 timeout_seconds=timeout_seconds, hold_mode=hold_mode,
                 expected_release_at=expected_release_at,
                 refresh_proof=refresh_proof,
+                reservation=reservation,
             )
             regions, proof = result.regions, result.snapshot
             token = result.hold.token if result.hold is not None else None
@@ -503,7 +729,10 @@ async def mutation_region_locks(
                     result.hold.regions = tuple(r for r in requested if (r.kind, r.key) in keys)
                 break
             if token is not None:
-                _release_region_hold(token, state)
+                if reservation is not None and token is reservation.token:
+                    _reset_carto_region_binding(reservation, state)
+                else:
+                    _release_region_hold(token, state)
                 token = None
             if attempt:
                 raise MutationRegionError("second relevant topology advance", reason="unstable_topology")
@@ -519,7 +748,10 @@ async def mutation_region_locks(
         grant._mode, grant._waits, grant._active = hold_mode, tuple(events), True
     except BaseException as exc:
         if token is not None:
-            _release_region_hold(token, state)
+            if reservation is not None and token is reservation.token:
+                _reset_carto_region_binding(reservation, state)
+            else:
+                _release_region_hold(token, state)
         if isinstance(exc, MutationRegionError):
             raise _public_region_error(exc) from exc
         raise
@@ -561,7 +793,7 @@ def held_mutation_lock_regions() -> tuple[MutationRegion, ...]:
 #   role=registry_held_regions: immutable actual-holder observation,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Deduplicates typed held identities without rejecting historical chain differences; real graph owners must share one cache publisher whose current view is captured once synchronously; pending requests never appear.,
+#   comment=Read-only actual graph-region projection; empty pending/Q3 file entries contribute no graph owner. Real graph holds share one publisher-current view; pending graph requests never appear.,
 # ]
 def registry_held_regions() -> RegistryMutationRegions:
     unique = {(r.kind, r.key): r for hold in _LOCKS.holders.values() for r in hold.regions}

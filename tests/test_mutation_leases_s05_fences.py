@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 import re
 from pathlib import Path
 
@@ -70,6 +71,22 @@ def _static_value(node, values):
         left, right = _static_value(node.left, values), _static_value(node.right, values)
         if (isinstance(left, str) and isinstance(right, int)) or (isinstance(left, int) and isinstance(right, str)):
             return left * right
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "replace"
+        and len(node.args) == 2
+        and not node.keywords
+    ):
+        # CF-16: only a statically valued string receiver with two static
+        # string arguments is an assembler; anything dynamic stays unresolved.
+        if os.environ.get("CUT2B_NEUTRALIZE_ACTOR_REPLACE"):
+            raise ValueError("replace evaluator disabled by test probe")
+        receiver = _static_value(node.func.value, values)
+        old, new = _static_value(node.args[0], values), _static_value(node.args[1], values)
+        if not (isinstance(receiver, str) and isinstance(old, str) and isinstance(new, str)):
+            raise ValueError("not statically assembled")
+        return receiver.replace(old, new)
     if isinstance(node, (ast.List, ast.Tuple)):
         return [_static_value(n, values) for n in node.elts]
     if isinstance(node, ast.JoinedStr):
@@ -142,6 +159,23 @@ def _actor_sources(tree, *, with_origins=False):
     return actors
 
 
+CF16_WITNESS = "test_static_actor_sink_scans_replace_assembled_payloads"
+
+
+def _witness_actor_lines(tree):
+    """CF-16 witness sinks only: its own retired-name payload is test data."""
+    lines = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == CF16_WITNESS:
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
+                if name in {"launch_actor", "run_actor", "launch_subprocess", "Popen", "run", "check_call", "check_output"}:
+                    lines.add(call.lineno)
+    return lines
+
+
 def _retired_offenders_in(pairs, *, tests=False):
     offenders = []
     for rel, text in pairs:
@@ -149,7 +183,12 @@ def _retired_offenders_in(pairs, *, tests=False):
         tree = ast.parse(text)
         trees = [tree]
         if tests:
-            trees += [ast.parse(actor) for actor in _actor_sources(tree)]
+            exempt = _witness_actor_lines(tree)
+            trees += [
+                ast.parse(actor)
+                for line, actor in _actor_sources(tree, with_origins=True)
+                if line not in exempt
+            ]
         for part in trees:
             for node in ast.walk(part):
                 for name in _symbol_names(node) & banned:
@@ -368,6 +407,14 @@ def test_one_synchronous_consult():
 
 def test_static_actor_sink_coverage():
     """Every retained Stage-2 launch and the neutral harness/owner -c sink is scanned."""
+    synthetic = 'PAYLOAD = "print(1)"\nsubprocess.Popen([sys.executable, "-c", PAYLOAD])\n'
+    if os.environ.get("CUT2B_NEUTRALIZE_ACTOR_COVERAGE"):
+        synthetic_sinks = set()  # Test-only fence sensitivity.
+    else:
+        synthetic_sinks = {
+            line for line, _ in _actor_sources(ast.parse(synthetic), with_origins=True)
+        }
+    assert 2 in synthetic_sinks, "synthetic actor sink missed"
     paths = sorted((REPO / "tests").glob("test_stage2_*.py"))
     paths += [REPO / "tests/mutation_lease_harness.py", REPO / "tests/test_owner_identity_clock_step.py"]
     for path in paths:
@@ -381,24 +428,72 @@ def test_static_actor_sink_coverage():
                 if any(isinstance(n, ast.Constant) and n.value == "-c" for n in call.args[0].elts):
                     expected.add(call.lineno)
         scanned = {lineno for lineno, _ in _actor_sources(tree, with_origins=True)}
+        if os.environ.get("CUT2B_NEUTRALIZE_ACTOR_COVERAGE"):
+            scanned = set()
         assert expected <= scanned, (path.name, sorted(expected - scanned))
+
+
+def _defined_names():
+    names = set()
+    for _relative, text in _source_pairs():
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(node.name)
+    return names
+
+
+def _class_fields(path, name, source=None):
+    if source is None:
+        source = (SRC / path).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    klass = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
+    return {
+        member.target.id for member in klass.body
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+    }
+
+
+RETIRED_STRUCTURAL_TYPES = {"SweepResult", "CleanupAttemptResult", "_PostClaimAdmissionFailure"}
+
+
+def _retired_structural_offenders(defined_names):
+    if os.environ.get("CUT2B_NEUTRALIZE_STRUCTURAL_ABSENCE"):
+        return []  # Test-only fence sensitivity.
+    return sorted(RETIRED_STRUCTURAL_TYPES & set(defined_names))
+
+
+def test_retired_structural_surface_rejects_source_copy():
+    source = "class GovernancePaths:\n    jobs_root: str\n    claim_dir: str\n"
+    fields = _class_fields("workflowy_mcp/carto_job_governance.py", "GovernancePaths", source=source)
+    if os.environ.get("CUT2B_NEUTRALIZE_STRUCTURAL_ABSENCE"):
+        defined, fields = set(), {"jobs_root"}
+    else:
+        defined = {"SweepResult", "CleanupAttemptResult", "_PostClaimAdmissionFailure"}
+    assert _retired_structural_offenders(defined) == sorted(defined)
+    assert fields != {"jobs_root"}, "GovernancePaths claim-path field probe missed"
 
 
 def test_retired_structural_surface_n1_n7():
     from coherence_harness import S02_ARTIFACTS, S02_PHASES
-    from workflowy_mcp import carto_job_governance as gov
     from workflowy_mcp.coherence import barrier, refresh_authority
     from workflowy_mcp.models.config import GovernanceConfiguration
 
     sources = "\n".join(text for _, text in _source_pairs())
     assert not re.search(r'mutation_leases_dir|\.mutation_leases|\.lease\.json|hard_dirty_equivalent|barrier_required_clear|"barrier_required"|mutation_lease_release|mutation_lease_recovery|"mutation_lease"', sources)
+    # §14 A 929/932: the retired sweep and post-claim result types have no
+    # definition left anywhere; source absence replaces runtime attribute access.
+    assert _retired_structural_offenders(_defined_names()) == []
+    # GovernancePaths keeps jobs_root only (no claim/lease/tombstone pathname).
+    assert _class_fields("workflowy_mcp/carto_job_governance.py", "GovernancePaths") == {"jobs_root"}
     for cls, forbidden in (
-        (gov.SweepResult, {"live_mutation_leases", "reaped_mutation_lease_ids", "mutation_barrier_required", "mutation_recovery_plans"}),
-        (gov.GovernancePaths, {"mutation_leases_dir"}),
         (barrier.CoherenceBoundaryStatus, {"hard_dirty_equivalent", "blocking_artifacts"}),
         (refresh_authority.RefreshOutcome, {"barrier_required_cleared", "barrier_required_clear_failed"}),
     ):
         assert forbidden.isdisjoint(cls.__dataclass_fields__)
+    # The whole owner family stays until 2B-5; only its removed file adapter is
+    # absent now (§9.9.1's class-absence conversion defers with that family).
+    from workflowy_mcp import carto_job_governance as gov
+
     assert not hasattr(gov.StoredOwnerIdentity, "from_lease")
     assert list(inspect.signature(refresh_authority._cut_covers).parameters) == ["cut", "req_hard", "req_external"]
     assert "skip_if_lease_token_covered" not in inspect.signature(barrier.raise_global_dirty_barrier_async).parameters
@@ -409,6 +504,26 @@ def test_retired_structural_surface_n1_n7():
     assert not any("mutation_lease" in n or "MutationLease" in str(f.alias) for n, f in GovernanceConfiguration.model_fields.items())
     assert S02_ARTIFACTS == ("record", "manifest", "dirt", "candidate")
     assert S02_PHASES == ("temp_write", "fsynced", "replace", "unlink")
+
+
+def test_static_actor_sink_scans_replace_assembled_payloads():
+    """CF-16: a `.replace`-assembled -c payload is still one resolved sink."""
+    payload = (
+        "import workflowy_mcp.coherence.adoption as retired\n"
+        "retired.adopt_manifest_head()\n"
+        "from workflowy_mcp.carto_job_governance import build_claim\n"
+    )
+    source = (
+        "TEMPLATE = 'import workflowy_mcp.coherence.adoption as retired\\n"
+        "retired.adopt_manifest_head()\\n{cut2b}\\n'\n"
+        "CUT2B = 'from workflowy_mcp.carto_job_governance import build_claim'\n"
+        "PAYLOAD = TEMPLATE.replace('{cut2b}', CUT2B)\n"
+        "subprocess.Popen([sys.executable, '-c', PAYLOAD])\n"
+    )
+    actors = _actor_sources(ast.parse(source))
+    assert actors == [payload], "replace-assembled payload was not resolved to its sink"
+    assert "adopt_manifest_head" in actors[0] and "build_claim" in actors[0]
+
 
 
 def test_create_node_invokes_coverage_warning_itself():

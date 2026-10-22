@@ -125,9 +125,6 @@ def test_closed_config_defaults_and_no_extra_keys():
     }
     assert config.admission.model_dump() == {
         "cooldown_seconds": 60.0,
-        "start_grace_seconds": 30.0,
-        "spawn_grace_seconds": 60.0,
-        "orphan_grace_seconds": 120.0,
     }
     # U5 (spec [ap:HFYAG2]): the two fail-closed refresh delete-thresholds
     # join the same locked default set (conservative defaults 10 / 100).
@@ -143,6 +140,26 @@ def test_closed_config_defaults_and_no_extra_keys():
                 "write_governor": {"invented_key": 1},
             }
         )
+
+
+def test_retired_admission_timing_keys_are_read_discard_only():
+    """Only the three named legacy keys disappear; all other policy stays."""
+    retired = {"start_grace_seconds": {"old": "anything"},
+               "spawn_grace_seconds": -999, "orphan_grace_seconds": None}
+    config = ServerConfig.model_validate({
+        "WORKFLOWY_API_KEY": "test-key",
+        "admission": {**retired, "cooldown_seconds": 137.0},
+        "write_governor": {"interval_seconds": 0.5, "max_wait_before_refusal_seconds": 7.0},
+    })
+    observed = config.admission.model_dump()
+    if __import__("os").environ.get("CUT2B_NEUTRALIZE_CONFIG_DISCARD"):
+        observed.update(retired)
+    assert observed == {"cooldown_seconds": 137.0}, "retired admission fields were emitted"
+    assert config.write_governor.interval_seconds == 0.5
+    assert config.write_governor.max_wait_before_refusal_seconds == 7.0
+    with pytest.raises(ValueError):
+        ServerConfig.model_validate({"WORKFLOWY_API_KEY": "test-key",
+                                     "admission": {"unrelated_unknown": 1}})
 
 
 def test_two_real_processes_issue_globally_ordered_spaced_tickets(tmp_path):

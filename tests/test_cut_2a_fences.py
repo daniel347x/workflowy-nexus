@@ -126,6 +126,8 @@ def _definitions(source):
 
 
 def _negative_offenders(sources):
+    if os.environ.get("CUT2B_NEUTRALIZE_NEGATIVE_CARRIERS"):
+        return []  # Test-only fence sensitivity.
     offenders, calls = [], Counter()
     for path in (PACKAGE + "coherence/adoption.py", PACKAGE + "weave_worker.py"):
         if path in sources:
@@ -230,10 +232,9 @@ def _without_docstrings(node):
 
 
 UNCHANGED_FILES = (
-    "mutation_locks.py",
     "mutation_lease_governance.py", "carto_job_runtime.py", "client/carto_reconcile_cpu.py",
     "__main__.py", "daemon.py", "shim.py", "daemon_identity.py", "server_bootstrap.py",
-    "daemon_lifecycle.py", "broker.py", "transport.py", "models/config.py",
+    "daemon_lifecycle.py", "broker.py", "transport.py",
 )
 PROTECTED = {
     RA: ("_cut_covers", "RefreshOutcome", "bootstrap_coherence_from_legacy", "_required_generations"),
@@ -242,7 +243,96 @@ PROTECTED = {
     OP: ("establish_admission_snapshot", "_capture_current_admission_snapshot", "rebase_during_admission", "publish_local_cache_view", "create_isolated_context_task"),
     CP: ("request_checkpoint_if_due", "_scheduled_checkpoint"),
 }
-SERVER_REMOVED_OR_MODIFIED = MARKERS | {"_carto_select_live_basis", "_carto_admission_coherence_kwargs", "_clear_carto_job_history_data", "_gc_carto_jobs"}
+SERVER_REMOVED_OR_MODIFIED = MARKERS | {
+    "_carto_select_live_basis", "_carto_admission_coherence_kwargs", "_clear_carto_job_history_data", "_gc_carto_jobs",
+} | {
+    # 2B-2 (§14 A server rows 937-943): immutable data-only history scan, W12
+    # classification, GC protection capture, deletion helpers, cancellation and
+    # the runner/status carriers lose their claim/OS/process plane. None of the
+    # retained CARTO semantics in these definitions is pinned by byte, so each
+    # is excluded by name from the unchanged-definition pin below.
+    "_read_carto_heartbeat_diagnostic", "_scan_carto_job_files", "_scan_carto_job_inventory_locked",
+    "_read_and_mark_abandoned_carto_tasks", "_mark_abandoned_carto_tasks_at_startup",
+    "_carto_live_job_projection", "_scan_carto_job_files_async", "_carto_gc_protection",
+    "_carto_gc_paths", "_delete_carto_job_json_if_unclaimed_locked",
+    "_delete_carto_job_json_if_unclaimed", "_delete_carto_job_json_if_unclaimed_async",
+    "_delete_carto_job_artifacts", "_clear_carto_job_history", "_sweep_carto_governance",
+    "_carto_account_scope_and_env", "_schedule_carto_job",
+    "_run_carto_job", "_write_carto_task_running", "_finalize_carto_task",
+    "_carto_job_cancel_requested", "_system_job_cancel_impl", "_lightning_rod_mutate_beacons",
+    "_acquire_single_beacon_q3_lease", "_beacon_fix_impl", "_release_q3_leases_preserving_primary",
+    "_handle_carto_cancel_job", "build_system_registry", "_run_carto_job_gc_pass", "lifespan",
+}
+# §14 A's snapshot-selector row retains `_select_manifest_linked_snapshot` until 2B-4: it is not
+# a 2B-2 deletion, so its BASE body stays inside the `server:other definitions`
+# pin below (not excluded from it); only its own §6.2.5 GC/three-caller switch
+# retires it later.
+# 2B-2 (§14 A 928): the one registry's own six converted definitions. Every
+# other definition in mutation_locks.py keeps its BASE bytes.
+MUTATION_LOCKS_EVOLVED = {
+    "_RegionHold", "_RegionRegistry", "_acquire_region_set", "_release_region_hold",
+    "mutation_region_locks", "registry_held_regions",
+}
+# §14 A 928/§14 C: the one registry's new private state helpers. The three pure
+# projections/normalizations (`_normalized_governance_root`, `_immutable_footprint`,
+# `_project_governance_hold`) are read-only carriers of the mechanical-helper
+# clause; none of them is a direct container writer (the exact writer closure is
+# pinned in the caller-closure fence). This is the closed added-definition list.
+MUTATION_LOCKS_ADDED = {
+    "_GovernanceHold", "_governance_holds", "_reserve_carto_hold", "_acquire_q3_holds",
+    "_release_q3_holds", "_finalize_carto_hold", "_carto_hold_protection",
+    "_require_carto_hold", "_reset_carto_region_binding", "_governance_cooldowns",
+    "_normalized_governance_root", "_immutable_footprint", "_project_governance_hold",
+}
+# The only module-level mutation_locks declarations the conversion may not touch.
+MUTATION_LOCKS_CONSTANTS = ("LOGGER", "_DEFAULT_ACQUIRE_TIMEOUT_SECONDS", "__all__", "_LOCKS")
+# The exact BASE inventory these pins cover (never inferred from the final
+# tree, so an omitted or new definition cannot silently disappear).
+MUTATION_LOCKS_PINNED = (
+    "MutationSerializationTimeoutError", "MutationSerializationConflictError",
+    "_TaskLockState", "_RegionWaiter", "RegistryMutationRegions", "_RegionAcquireResult",
+    "MutationRegionGrant", "_acquire_timeout_seconds", "_governor_interval_seconds",
+    "_long_lived_retry_after_seconds", "_real_graph_region", "_identity",
+    "_regions_cover_request", "_current_chain", "_scan_region_blockers",
+    "_wake_region_waiters", "_wait_for_region_change", "_public_region_error",
+    "mutation_node_locks", "held_mutation_lock_regions", "held_mutation_lock_keys",
+    "registry_held_keys",
+)
+# 2B-2 (§14.2): only AdmissionConfiguration evolves; every other config class
+# stays byte-pinned, and the config file's imports may gain the validator import.
+CONFIG_EVOLVED = {"AdmissionConfiguration"}
+CONFIG_PINNED = (
+    "APIConfiguration", "PathsConfiguration", "WebSocketConfiguration",
+    "TimingConfiguration", "RetentionConfiguration", "WriteGovernorConfiguration",
+    "GovernanceConfiguration", "CoherenceConfiguration", "ServerConfig",
+)
+CONFIG_RETIRED_ADMISSION_FIELDS = ("start_grace_seconds", "spawn_grace_seconds", "orphan_grace_seconds")
+# §14 A 930 declares `admission_lock`; `_configured_cooldown_seconds` and
+# `_hold_footprint` are the thin lookup/projection carriers authorized by the
+# mechanical-helper clause (PZJMSK), logged by the implementer with the exact
+# edges they serve. Any other new top-level definition must be declared here
+# (the concatenated pin is a closed inventory, never an inferred current-tree
+# list).
+GOVERNANCE_ADDED_DEFINITIONS = {
+    "admission_lock", "_configured_cooldown_seconds", "_hold_footprint",
+}
+# §14 A 938 adds the job-directory helper used by the startup/GC path.
+SERVER_ADDED_DEFINITIONS = {"_ensure_carto_job_directory"}
+# Real code changes in otherwise-retained definitions (never prose-only: the
+# pins below use docstring-free AST, so a docstring edit alone cannot need an
+# exclusion). `_emit`/`governance_paths` lose their artifact/claim fields;
+# `_carto_jobs_watcher_loop` loses its sweep/cleanup maintenance calls.
+# §6.2.4 retires the cleanup flags/branch from `_carto_scheduling_failure_result`
+# (the retained scheduling-failure presentation keeps its success/error fields).
+GOVERNANCE_RETAINED_SHAPE_CHANGED = {"_emit", "governance_paths"}
+SERVER_RETAINED_SHAPE_CHANGED = {"_carto_jobs_watcher_loop", "_carto_scheduling_failure_result"}
+# §5G5AWG / §6.2.3: the ruled admission decision order, from the surviving
+# stage calls. The initial job JSON write is the only `atomic_writer(job_file…)`.
+ADMISSION_DECISION_STAGES = (
+    "validate_footprint", "footprints_overlap", "registry_held_regions",
+    "_governance_cooldowns", "_reserve_carto_hold", "atomic_writer",
+)
+
 # 2026-10-20: the separately authorized note-report/text-file feature evolves
 # these content/parameter definitions, not CUT-2A's preserved CARTO planes.
 # The remaining server pin is recomputed from the SAME b1c6f35b baseline with
@@ -270,12 +360,107 @@ CUT2B_GOVERNANCE_DELETIONS = {
     "_transition_to_spawning", "_find_spawn_claim_locked", "_detached_worker_owns_claim",
     "_record_spawned_worker", "_rollback_spawn_failure_if_launcher_owned",
     "_spawn_governed_worker", "adopt_carto_worker_claim",
+    # 2B-2 (§14 A 929-936 / §14 B): exact BASE definitions deleted or converted
+    # by the one-registry admission/claim/Q3/cooldown conversion. The comment
+    # above each group is the §14 row that authorizes it; nothing else is
+    # excluded from the unchanged-definition pin below.
+    "CleanupAttemptResult", "_PostClaimAdmissionFailure", "GovernancePaths", "SweepResult",
+    "validate_claim", "validate_cancellation_sentinel", "validate_q3_lease", "validate_tombstone",
+    "os_lock", "async_os_lock",
+    "_artifact_key_for_record", "build_claim", "claim_path_for", "write_claim", "read_claim",
+    "build_tombstone_from_claim", "tombstone_path_for", "write_tombstone_max_merge", "read_tombstone",
+    "cancellation_sentinel_path", "create_cancellation_sentinel", "read_cancellation_sentinel",
+    "delete_cancellation_sentinel", "build_q3_lease", "q3_lease_path_for", "write_q3_lease",
+    "read_q3_lease",
+    "_InteractiveClaimSnapshot", "_interactive_claim_paths", "_claim_directory_stamp",
+    "_project_interactive_claim", "_warn_interactive_claim_problems",
+    "read_interactive_carto_claims", "invalidate_interactive_carto_claims",
+    "publish_interactive_carto_claims",
+    "_find_claim_files", "_find_lease_files", "_find_tombstone_files", "_read_carto_jobs",
+    "_job_by_id", "_finalize_claim_locked_outcome", "finalize_claim_locked", "finalize_claim",
+    "_claim_spawn_grace_active", "_persist_reaped_status", "_legacy_job_age",
+    "sweep_region_governance_locked", "sweep_region_governance", "_claim_candidates_for_job",
+    "inspect_carto_job_liveness", "carto_cancel_requested",
+    "_exact_job_file_in_cmdline", "_write_task_cancellation_request", "cancel_carto_job",
+    "cleanup_carto_auxiliary_artifacts_locked", "cleanup_carto_auxiliary_artifacts",
+    "_acquire_q3_leases_impl", "acquire_q3_leases", "acquire_q3_leases_locked",
+    "acquire_q3_leases_async", "_release_q3_leases_locked_outcomes", "_release_q3_leases_impl",
+    "release_q3_leases", "release_q3_leases_locked", "release_q3_leases_async",
+    "pending_cleanup_obligations", "_clear_cleanup_obligation", "_cleanup_obligation_supervisor",
+    "_cleanup_supervisor_done", "_schedule_cleanup_obligation",
+    "_queue_q3_release_obligations", "_queue_claim_finalize_obligation",
+    "finalize_claim_async", "finalize_cancelled_job_claim_async", "_safe_claim_id",
+    "retry_cleanup_obligations_async", "_find_job_file_by_id", "_job_ack_from_claim",
+    "_raise_for_sweep_blockers", "negative_exact_intent_gate_locked", "negative_exact_intent_gate",
+    "_validated_continuation_parent", "admit_carto_job_locked", "admit_carto_job",
+    "_persist_governance_cleanup_failure",
 }
+# §14 A's snapshot rows retain `load_usable_nodes_export_snapshot` until 2B-4: 2B-2
+# deletes neither it nor its caller's next-gate selector, so both BASE bodies
+# stay inside `governance:other definitions` (never blessed from this tree).
+
+
+def _module_assignments(source, names):
+    """Exact source text of named module-level assignments, in file order."""
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    found = {}
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+        for target in targets:
+            if target in names:
+                found[target] = "".join(lines[node.lineno - 1:node.end_lineno])
+    assert set(found) == set(names), (sorted(found), sorted(names))
+    return found
+
+
+def _normalized_admission_members(source):
+    """BASE AdmissionConfiguration with only the two retained members.
+
+    §14.2 retires exactly start/spawn/orphan grace (read-discard only) and adds
+    a before-validator; the cooldown field and the extra-key policy stay.
+    """
+    node = copy.deepcopy(_definitions(source)["AdmissionConfiguration"][0])
+    kept = []
+    for member in node.body:
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+            if member.target.id == "cooldown_seconds":
+                kept.append(member)
+        elif isinstance(member, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "model_config" for target in member.targets
+        ):
+            kept.append(member)
+    assert len(kept) == 2, [ast.unparse(member) for member in kept]
+    node.body = kept
+    return _without_docstrings(node)
 
 
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
+    # 2B-2 normalizes exactly the named mutation_locks/config definitions and
+    # module constants from BASE: every other definition keeps its BASE bytes,
+    # so a whole-file rehash of the changed tree can never bless a regression.
+    locks = _definitions(sources[PACKAGE + "mutation_locks.py"])
+    for name in MUTATION_LOCKS_PINNED:
+        assert name not in MUTATION_LOCKS_EVOLVED, name
+        parts["mutation_locks.py:" + name] = locks[name][1]
+    for name, text in _module_assignments(
+        sources[PACKAGE + "mutation_locks.py"], MUTATION_LOCKS_CONSTANTS
+    ).items():
+        parts["mutation_locks.py:constant:" + name] = text
+    config = _definitions(sources[PACKAGE + "models/config.py"])
+    for name in CONFIG_PINNED:
+        assert name not in CONFIG_EVOLVED, name
+        parts["models/config.py:" + name] = config[name][1]
+    parts["models/config.py:admission retained members"] = _normalized_admission_members(
+        sources[PACKAGE + "models/config.py"]
+    )
+
     # The only change to this computation is dated engine-route prose. Pin
     # the same docstring-free BASE AST, not the implementation's file bytes.
     parts["computation:coherence/transition_effects.py"] = _without_docstrings(
@@ -291,7 +476,14 @@ def _preservation_parts(sources):
             else:
                 parts[path + ":" + name] = definitions[name][1]
     server = _definitions(sources[SERVER])
-    parts["server:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(server.items()) if "." not in name and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION | BEACON_PROGRAM_EVOLUTION)
+    parts["server:other definitions"] = "".join(
+        name + "\n" + _without_docstrings(node)
+        for name, (node, _text) in sorted(server.items())
+        if "." not in name
+        and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
+        | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS
+        | SERVER_RETAINED_SHAPE_CHANGED
+    )
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(name + "\n" + text for name, (node, text) in sorted(client.items()) if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1 and name.split(".")[-1] not in CLIENT_MODIFIED)
     for name in CLIENT_MODIFIED - {"_gc_nodes_export_snapshots_diagnostic", "_adopt_coherence_head"}:
@@ -299,8 +491,14 @@ def _preservation_parts(sources):
     parts["operation boundary algorithm"] = _without_docstrings(_definitions(sources[OP])["cache_operation_boundary"][0])
     gov_path = PACKAGE + "carto_job_governance.py"
     gov = _definitions(sources[gov_path])
-    parts["governance:other definitions"] = "".join(name + "\n" + text for name, (node, text) in sorted(gov.items()) if "." not in name and name not in {"StoredOwnerIdentity", "admit_carto_job"} | CUT2B_GOVERNANCE_DELETIONS)
-    parts["governance:admission algorithm"] = _without_docstrings(gov["admit_carto_job"][0])
+    parts["governance:other definitions"] = "".join(
+        name + "\n" + _without_docstrings(node)
+        for name, (node, _text) in sorted(gov.items())
+        if "." not in name
+        and name not in {"StoredOwnerIdentity", "admit_carto_job"}
+        | CUT2B_GOVERNANCE_DELETIONS | GOVERNANCE_ADDED_DEFINITIONS
+        | GOVERNANCE_RETAINED_SHAPE_CHANGED
+    )
     identity = copy.deepcopy(gov["StoredOwnerIdentity"][0])
     identity.body = [n for n in identity.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) or n.name != "from_refresh_claim"]
     parts["governance:identity except removed adapter"] = _without_docstrings(identity)
@@ -317,7 +515,15 @@ def _preservation_parts(sources):
                      and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names]
         assert {name for name, _ in constants} == names
         parts[path + ":retained constants"] = repr(sorted(constants))
-    lock_calls, toctou, enforced = [], [], []
+    coherence_calls, os_authority_calls, toctou, enforced = [], [], [], []
+    # §14 A 930 / §6.2.1: the in-process coherence facade keeps its exact held
+    # spans; the two OS-acquisition context wrappers retire with their last
+    # caller, while the retained OS authority itself keeps exactly these two
+    # callers (the N06 singleton guard and, until 2B-3, the governor's slot).
+    OS_AUTHORITY_CALLERS = {
+        (PACKAGE + "server_bootstrap.py", "acquire_single_writer_guard"),
+        (PACKAGE + "carto_write_governor.py", "CartoWriteGovernor._write_slot_lock"),
+    }
     for path, source in sources.items():
         if not path.startswith(PACKAGE):
             continue
@@ -332,8 +538,10 @@ def _preservation_parts(sources):
                 continue
             if isinstance(node, ast.Call):
                 leaf = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                if leaf in {"coherence_lock_async", "os_lock", "async_os_lock"}:
-                    lock_calls.append((path, owner, ast.dump(node)))
+                if leaf == "coherence_lock_async":
+                    coherence_calls.append((path, owner, ast.dump(node)))
+                if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (path, owner) in OS_AUTHORITY_CALLERS:
+                    os_authority_calls.append((path, owner, leaf, ast.dump(node)))
                 if path == EP and owner == "publish_epoch" and leaf in {"read_candidate_snapshot_proof", "verify_candidate_snapshot_identity", "validate_snapshot_lineage"}:
                     cursor, under_lock = node, False
                     while cursor in parents:
@@ -345,7 +553,8 @@ def _preservation_parts(sources):
                 dumped = ast.dump(node)
                 if "coherence_mode" in dumped and "'enforced'" in dumped:
                     enforced.append((path, owner, dumped))
-    parts["all retained mutex call sites"] = repr(sorted(lock_calls))
+    parts["coherence async lock sites"] = repr(sorted(coherence_calls))
+    parts["retained OS-lock authority calls"] = repr(sorted(os_authority_calls))
     parts["TOCTOU invocation and span sites"] = repr(sorted(toctou))
     parts["existing enforced-mode syntax"] = repr(sorted(enforced))
     parts["unchanged remaining-budget floor"] = repr(sorted(ast.dump(node) for node in ast.walk(ast.parse(sources[RA]))
@@ -355,12 +564,14 @@ def _preservation_parts(sources):
 
 
 # Populated from git show b1c6f35b:<path>, not from the changed tree. CUT-2B
-# re-derives only the exact removed worker/adoption sites and dated transition
-# prose from 7afe1f4: the other pins below remain the original independent pins.
-# Values hash LF-normalized UTF-8 bytes except the named docstring-free AST pins.
+# re-derives only the exact removed worker/adoption sites, the named 2B-4
+# deferrals (`load_usable_nodes_export_snapshot`, `_select_manifest_linked_snapshot`),
+# the named cleanup-branch change in `_carto_scheduling_failure_result`, and
+# dated transition prose from 7afe1f4: the other pins below remain the original
+# independent pins. Values hash LF-normalized UTF-8 bytes except the named
+# docstring-free AST pins.
 BASE_PINS = {
     "TOCTOU invocation and span sites": "33544d725a1c1f8e4ff585da54c6fcdb493669b9cb7a24090e693c16a18789bb",
-    "all retained mutex call sites": "51e477e7b8ebad8e84d53572d9a149dcf6bf862be658a993cbc3682fff4b8cd5",
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
@@ -375,18 +586,15 @@ BASE_PINS = {
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     "file:daemon_lifecycle.py": "5fda77d4db85bba27392b58683d2cbdf7bd154e4aa2c73c879e511aa4ca0a0c4",
     "file:hatch_build.py": "03511e46952441676c803f90d11b0f2b64dac31de54f5da35ff3122d01d90380",
-    "file:models/config.py": "c7e3403f8b0be105d6a82d12955d2a6b5b878c2153eee3af3a6bbd716f9e918c",
     "file:mutation_lease_governance.py": "35295c88be0c9c8bde8df086b1ea51d9ca2171756ae19cd3e530dad94c97ea0b",
-    "file:mutation_locks.py": "ffac6f92711fa5f14469566d34421a0a3900a9ddfc482f5d92ff75a8d7ad7fd0",
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
     "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
-    "governance:admission algorithm": "af3992be041ff1103aba5e7f932e6b88011407a3e8f08b71110b0a9197e35a29",
     "governance:identity except removed adapter": "339033f4b0428800248d9201336d74db1237a8229bc4166e65e934f6aa3a4342",
-    "governance:other definitions": "fdb2ff0736e26a8b8ee782a8a3559912739410ce071d0aae39585cfc2fb51860",
+    "governance:other definitions": "67412e279fb0cdd17a1aa2cacaea8ffeb9ee47f44331390446ccf6a319d4e227",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     "retained job-basis GC edge": "191b404726a086c6d545cbb438e40f9b9a4746727579b88ff9f0c34cb3599818",
-    "server:other definitions": "ce4ac37d14062ec356c77053381c1e56a6ef1e51858fd7910983f6c2d0d14551",
+    "server:other definitions": "ab405effc0047310b3ce198331d8090b5f22bbb807c864a23d79d98ad951f465",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -410,6 +618,44 @@ BASE_PINS = {
     "src/workflowy_mcp/coherence/refresh_authority.py:retained constants": "ad6ca87c3d2ffa73a5e1ca8d124765fcfa893d2d85db08d02b86a72e1c2fce21",
     "src/workflowy_mcp/coherence/schema.py:retained constants": "5025fe56deb69e0da261ae2c881f00b5008fe8b4ce0716848b6e34ad8e67a978",
     "unchanged remaining-budget floor": "1d973399f4394474ab13cd714675201d0c403b82eec176b005c5ef96583e9bb6",
+    'coherence async lock sites': '955e62900a74ddeb4266ec64ec05c7ab0412f037586bce64ef4f04380fbf4c99',
+    'models/config.py:APIConfiguration': '847e6da4ba3e55e2c8b65587835601039ac219bee5acc2b3003a7181ba52471c',
+    'models/config.py:CoherenceConfiguration': '77d2614b6df92d43049c4f7a3818af060babc936190a7f2cdce0216656316210',
+    'models/config.py:GovernanceConfiguration': '46aea3e83e62d3ec1ff3f0ddbf3aa58220b0f8279e64a539d23e3852c8e1dc81',
+    'models/config.py:PathsConfiguration': '822bc5f354f71ac51967bc1d96a9d8cc73bc393b9f276d1a3e24f0fa17674a6f',
+    'models/config.py:RetentionConfiguration': 'f5221eed32674674c88a5934fe1cbf7fd32538f7b3c2182ad0d27ab4ff9de8d2',
+    'models/config.py:ServerConfig': '40acf0dddd107ba08d2ee3fdd14adc7688a638ba69f3e7f5566b63067075ec66',
+    'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
+    'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',
+    'models/config.py:WriteGovernorConfiguration': '69d4bce398db37555f105855fce27ea6f2f861d282265d52f51ae01f5bf24b61',
+    'models/config.py:admission retained members': '270341aa438817509a8f745d9ab0b337adb0ac68cd16007da10023f30a47a3da',
+    'mutation_locks.py:MutationRegionGrant': '5e244708e574fd13a10c629ab6bc6cd5b5eeda08c8dcc0776532d8263cd7a97b',
+    'mutation_locks.py:MutationSerializationConflictError': '2ec8825a5cc9aa64b9db6242df769579b52d1eedc0ea79daf0d94cde9bff9ba4',
+    'mutation_locks.py:MutationSerializationTimeoutError': '1ef936617b962ede402d5675f0945c5d94cb443d65d11eee476522067f43868c',
+    'mutation_locks.py:RegistryMutationRegions': '52681bc9c1ca75bde01074bb84c4441bce08ab900f6d66dfb6e5c14fe99ced72',
+    'mutation_locks.py:_RegionAcquireResult': '93f48bdfab4b76e05937ca131be2b38820a9f403ff9c34eb9642c6b992454168',
+    'mutation_locks.py:_RegionWaiter': '335dade27532b4b5fd95f4985d24fe607c3c7b0a17a07570fb52f1824632734f',
+    'mutation_locks.py:_TaskLockState': 'c59403573df5c24ad28fbf07af771f73f7cf3e772973584d7739cfba90651e21',
+    'mutation_locks.py:_acquire_timeout_seconds': '66d6b8b53ad2d245e7fd0f560b1dec303febfb843a970ed6a15a038c074aa27c',
+    'mutation_locks.py:_current_chain': '217ba7e17f4dda568db6812b94bb653908e4dbeb12f62167c8772ec5c9473f29',
+    'mutation_locks.py:_governor_interval_seconds': 'f958e118cd8cdc2befe5ff4b733bd0207afb0705ce8360b653da426f59b1e3e4',
+    'mutation_locks.py:_identity': '9c0f9c04c152bd09ea3d91b6f4a37baab464409e94e0d68d9220811e8c3230ea',
+    'mutation_locks.py:_long_lived_retry_after_seconds': '6e472c3504b6f51f941ceb1fa25ebf2c75d4ebdb14d33cdc9452e6694e573adb',
+    'mutation_locks.py:_public_region_error': 'c2efe9826be79a7b5cc447b4635dd9188bbf5777a7637ddffed1c1486672af6d',
+    'mutation_locks.py:_real_graph_region': 'd3ca3c5843a87c37d43a04fa60fb8c83aef58d1e278caad628d36faf63f17649',
+    'mutation_locks.py:_regions_cover_request': '8d4d33405565097591fcfe22f840088ce7813e36bd08c6dd75dab1fb3881bf34',
+    'mutation_locks.py:_scan_region_blockers': '024260b8b1e84f67b2a86b4081eb021a86f6350ddbbcb428ebb35c02b721c20c',
+    'mutation_locks.py:_wait_for_region_change': '844332360d2770195b57be766f7fe8033ed86c5fa576d14f411d691be7670336',
+    'mutation_locks.py:_wake_region_waiters': '0a2ec20bd78bca676101af067eaf5066676ed79a884e48c5a2e6e0718c39a58b',
+    'mutation_locks.py:constant:LOGGER': '3ad28aefefc7fd89006d6cc24e9ea44e5be2d705836a0d34e7637ed3896921c0',
+    'mutation_locks.py:constant:_DEFAULT_ACQUIRE_TIMEOUT_SECONDS': 'c1c85b0e9806ae98e6e8cc98cd29f45c9774d6f0077317a3d0a0401adb178613',
+    'mutation_locks.py:constant:_LOCKS': 'b969614026d33013e7b45ad0445338917ee22438afe34d53d93ee2d71d1f8659',
+    'mutation_locks.py:constant:__all__': '2bad3b95d2dcadbacf3d20b294072eef383270cb41f3573b6b8a097fe30acad9',
+    'mutation_locks.py:held_mutation_lock_keys': '61899980f47069f69be7d3fde2f61a29626b02ba6bb1559a8000b55169207ef5',
+    'mutation_locks.py:held_mutation_lock_regions': '1c8703a97d8245b656bd710058e105208799f015af62056b1d37d22d866818f8',
+    'mutation_locks.py:mutation_node_locks': '63ec81eadd3c8c5726afef51c4b55d85c2df325011ef5688da592eaee1a67743',
+    'mutation_locks.py:registry_held_keys': 'e0607c38404ad31a4797022205dabc736345ff797a4979407a81a71ab06b052d',
+    'retained OS-lock authority calls': 'ef5d1816f104f62516947b070e029ddba99729d5be8157fec30ef0efd77b5086',
 }
 
 
@@ -420,6 +666,82 @@ def _preservation_offenders(sources):
     return [name for name in sorted(parts.keys() | BASE_PINS.keys())
             if name not in parts or name not in BASE_PINS
             or hashlib.sha256(parts[name].encode("utf-8")).hexdigest() != BASE_PINS[name]]
+
+
+def _mutation_locks_inventory_offenders(sources):
+    """§14 A 928: every top-level mutation_locks definition is BASE-pinned,
+    one of the six converted definitions, or one of the declared additions."""
+    if os.environ.get("CUT2B_NEUTRALIZE_DEFINITION_INVENTORY"):
+        return []  # Test-only fence sensitivity.
+    current = {
+        name for name in _definitions(sources[PACKAGE + "mutation_locks.py"])
+        if "." not in name
+    }
+    declared = set(MUTATION_LOCKS_PINNED) | MUTATION_LOCKS_EVOLVED | MUTATION_LOCKS_ADDED
+    return sorted(current ^ declared)
+
+
+RETIRED_LOCK_SURFACE = {"os_lock", "async_os_lock", "coherence_lock", "_ensure_mutex_seed"}
+RETIRED_LOCK_PATHS = {"admission_mutex", "coherence_mutex"}
+
+
+def _retired_lock_surface_offenders(sources):
+    """§14 A 920/930: every retired lock facade, wrapper or pathname is gone.
+
+    Retained OS authority is `acquire_os_lock` (N06 guard) plus the governor's
+    `acquire_os_lock_async` slot until 2B-3; neither is a context wrapper.
+    """
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_LOCK_SURFACE"):
+        return []  # Test-only fence sensitivity; never a production exception.
+    offenders = []
+    for path, source in sorted(sources.items()):
+        if not path.startswith(PACKAGE):
+            continue
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in RETIRED_LOCK_SURFACE:
+                offenders.append(f"retired lock definition {path}:{node.name}")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                (alias.asname or alias.name) in RETIRED_LOCK_SURFACE for alias in node.names
+            ):
+                offenders.append(f"retired lock import {path}")
+            elif isinstance(node, ast.Name) and node.id in RETIRED_LOCK_SURFACE and isinstance(node.ctx, ast.Load):
+                offenders.append(f"retired lock reference {path}:{node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in RETIRED_LOCK_PATHS:
+                offenders.append(f"retired lock path {path}:{node.attr}")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in {
+                "admission.mutex", "coherence.mutex"
+            }:
+                offenders.append(f"retired lock literal {path}")
+    return offenders
+
+
+def _admission_stage_order(source):
+    """The ruled §6.2.3/§5G5AWG decision order, from surviving stage calls."""
+    if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_ORDER"):
+        return {stage: index for index, stage in enumerate(ADMISSION_DECISION_STAGES)}
+    function = _definitions(source)["admit_carto_job_locked"][0]
+    positions = {}
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call):
+            continue
+        leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+        if leaf not in ADMISSION_DECISION_STAGES:
+            continue
+        if leaf == "atomic_writer" and not (node.args and ast.unparse(node.args[0]) == "job_file"):
+            continue
+        positions.setdefault(leaf, node.lineno)
+    return positions
+
+
+def _admission_order_offenders(source):
+    order = _admission_stage_order(source)
+    missing = [stage for stage in ADMISSION_DECISION_STAGES if stage not in order]
+    lines = [order[stage] for stage in ADMISSION_DECISION_STAGES if stage in order]
+    if missing or lines != sorted(lines):
+        return [f"admission decision order: {order} missing={missing}"]
+    return []
+
 
 
 def test_cut_2a_negative_postconditions():
@@ -478,13 +800,41 @@ def test_cut_2a_fence_rejects_reintroduced_carriers(path, injection, offender):
 def test_cut_2a_keeps_required_planes_and_lock_sites():
     sources = _sources()
     assert _preservation_offenders(sources) == []
+    assert _mutation_locks_inventory_offenders(sources) == []
+    assert _retired_lock_surface_offenders(sources) == []
+    assert _admission_order_offenders(sources[PACKAGE + "carto_job_governance.py"]) == []
     # Independent named source-copy deletions prove these are effective pins,
     # not an assertion that a guard/TOCTOU call happens to still exist today.
-    for old, new, witness in (
-        ("async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "all retained mutex call sites"),
-        ("verify_candidate_snapshot_identity(candidate, proof)", "omitted_candidate_identity(candidate, proof)", "TOCTOU invocation and span sites"),
+    for path, old, new, witness in (
+        (EP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
+        (CP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
+        (EP, "verify_candidate_snapshot_identity(candidate, proof)", "omitted_candidate_identity(candidate, proof)", "TOCTOU invocation and span sites"),
+        (PACKAGE + "server_bootstrap.py", "_writer_guard = gov.acquire_os_lock(location, timeout_seconds=0)", "_writer_guard = omitted_os_lock(location, timeout_seconds=0)", "retained OS-lock authority calls"),
     ):
         damaged = dict(sources)
-        assert old in damaged[EP]
-        damaged[EP] = damaged[EP].replace(old, new, 1)
-        assert witness in _preservation_offenders(damaged)
+        assert old in damaged[path], path
+        damaged[path] = damaged[path].replace(old, new, 1)
+        assert witness in _preservation_offenders(damaged), (path, witness)
+    damaged = dict(sources)
+    damaged[PACKAGE + "mutation_locks.py"] += (
+        "\n\ndef unregistered_new_helper():\n    pass\n"
+    )
+    assert _mutation_locks_inventory_offenders(damaged), "definition inventory probe missed"
+    # The retired context wrappers and admission-mutex pathname are absence
+    # probes now, not merely a missing-hash difference.
+    damaged = dict(sources)
+    damaged[SERVER] += (
+        "\n\ndef injected_wrapper(paths):\n"
+        "    with os_lock(paths.admission_mutex):\n"
+        "        pass\n"
+    )
+    assert any("retired lock" in row for row in _retired_lock_surface_offenders(damaged))
+    # §5G5AWG: moving the cooldown in front of the typed held-region consult is
+    # a decision-order change and must fail, not silently pass a byte pin.
+    damaged = dict(sources)
+    gov_path = PACKAGE + "carto_job_governance.py"
+    damaged[gov_path] = _insert_in_function(
+        damaged[gov_path], "admit_carto_job_locked",
+        "_governance_cooldowns(jobs_root=paths.jobs_root, now_epoch=now, cooldown_seconds=cooldown_seconds)",
+    )
+    assert _admission_order_offenders(damaged[gov_path]), "decision-order probe missed"

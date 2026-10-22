@@ -68,28 +68,20 @@ from .client.api_client_nexus import (
     unwrap_bracketed_uuid_handle,
 )
 from .carto_job_governance import (  # noqa: E402
-    GovernanceCleanupError,
+    GovernanceCleanupError,  # noqa: F401 - inert compatibility type for fixtures
     AdmissionRefusal,
     atomic_write_text,
     cancel_carto_job,
-    carto_cancel_requested,
-    cleanup_carto_auxiliary_artifacts_locked,
     acquire_q3_leases_async,
     admit_carto_job,
     compute_footprint,
-    derive_account_scope_id,
     derive_dedupe_key,
     derive_preparation_input_digest,
     finalize_cancelled_job_claim_async,
     finalize_claim_async,
-    governance_paths,
-    inspect_carto_job_liveness,
     launch_carto_refresh_job,
     load_usable_nodes_export_snapshot,
     negative_exact_intent_gate,
-    async_os_lock,
-    os_lock,
-    sweep_region_governance_locked,
     release_q3_leases_async,
 )
 # Archive Reads U3 (§5.8, §5.10): the ONE include_archives property and the
@@ -112,6 +104,7 @@ from .config import (
     is_carto_job_active,
     is_carto_job_terminal,
     CARTO_GC_ELIGIBLE_STATUSES,
+    _CARTO_JOB_STATUS_WRITE_LOCK,
     merge_write_carto_job_status,
     get_runtime_subdir,
     get_server_config,
@@ -195,6 +188,9 @@ from .mutation_locks import (
     MUTATION_LOCK_STATE,
     MutationSerializationTimeoutError,
     MutationSerializationConflictError,
+    _carto_hold_protection,
+    _governance_holds,
+    _require_carto_hold,
     mutation_region_locks,
     registry_held_regions,
 )
@@ -537,15 +533,15 @@ def get_client() -> WorkFlowyClient:
 #   id=coherence@ws-cache-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=WS cache fronts retain ONE journal-adoption boundary; lifecycle operation accounting surrounds adoption through final reset and reuses the admitted task token. No active full-server controller means unchanged pass-through.,
+#   comment=WS cache fronts retain ONE local-capture boundary; lifecycle operation accounting surrounds adoption through final reset and reuses the admitted task token. No active full-server controller means unchanged pass-through.,
 # ]
 def _ws_cache_boundary(label: str):
     """Classify a browser-initiated WS handler as a cache-backed operation front.
 
     S03 §7.1/§7.2: the handler's whole body runs inside ONE operation
-    boundary (adopt the manifest head once; one immutable generation
-    end-to-end).  Task-dispatched handlers establish it inside their
-    isolated-context task; inline handlers establish it when the pump
+    boundary (capture the publisher-current view once; one immutable
+    generation end-to-end).  Task-dispatched handlers establish it inside
+    their isolated-context task; inline handlers establish it when the pump
     awaits them (the pump itself holds no boundary).  Cache-free WS
     actions are classified in the S03-B registry and carry no decorator.
     Lifecycle accounting surrounds that same boundary, including final reset;
@@ -1279,112 +1275,18 @@ def _get_carto_file_refresh_dir() -> str:
     return str(get_cartographer_file_refresh_dir())
 
 
-CARTO_HEARTBEAT_STALE_SECONDS = 5.0
-
-
-# @beacon[
-#   id=carto-governance@heartbeat-scanner-merge,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
-#   kind=ast,
-#   comment=Read-only heartbeat artifact merge for scanner/widget triage. Reports fresh/stale/missing/invalid identity and clamped mtime age without influencing persisted status, PID liveness, cancellation, reap, kill, admission, or claim repair.,
-# ]
-def _read_carto_heartbeat_diagnostic(
-    *,
-    base_dir: Path,
-    job: Mapping[str, Any],
-    job_type: str,
-    detached: bool,
-    liveness_view: Mapping[str, Any],
-    now_epoch: float | None = None,
-) -> dict[str, Any]:
-    """Read additive heartbeat diagnostics without influencing lifecycle truth."""
-
-    applicable = bool(detached and job_type in {"CARTO_REFRESH", "CARTO_MARKDOWN_GENERATE"})
-    result: dict[str, Any] = {
-        "applicable": applicable,
-        "exists": False,
-        "state": "missing",
-        "pid": None,
-        "claim_id": None,
-        "mtime": None,
-        "age_seconds": None,
-    }
-    if not applicable:
-        return result
-
-    job_id = str(job.get("id") or "").strip()
-    heartbeat_path = governance_paths(base_dir).heartbeats_dir / f"{job_id}.json"
-    if not job_id or not heartbeat_path.exists():
-        return result
-
-    result["exists"] = True
-    try:
-        mtime = float(heartbeat_path.stat().st_mtime)
-        with heartbeat_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-        now = time.time() if now_epoch is None else float(now_epoch)
-        age = max(0.0, now - mtime)
-        result["mtime"] = mtime
-        result["age_seconds"] = age
-        if not isinstance(payload, dict):
-            raise ValueError("heartbeat JSON is not an object")
-        heartbeat_pid = payload.get("pid")
-        heartbeat_job_id = payload.get("job_id")
-        heartbeat_claim_id = payload.get("claim_id")
-        if (
-            not isinstance(heartbeat_pid, int)
-            or isinstance(heartbeat_pid, bool)
-            or heartbeat_pid <= 0
-            or not isinstance(heartbeat_job_id, str)
-            or not heartbeat_job_id
-            or not isinstance(heartbeat_claim_id, str)
-            or not heartbeat_claim_id
-        ):
-            raise ValueError("heartbeat identity fields are missing or invalid")
-        result["pid"] = heartbeat_pid
-        result["claim_id"] = heartbeat_claim_id
-
-        claim = liveness_view.get("claim")
-        expected_claim_id = (
-            str(claim.get("claim_id") or "")
-            if isinstance(claim, Mapping)
-            else str(job.get("claim_id") or "")
-        )
-        expected_pid = claim.get("pid") if isinstance(claim, Mapping) else job.get("pid")
-        mismatch = heartbeat_job_id != job_id
-        if expected_claim_id and heartbeat_claim_id != expected_claim_id:
-            mismatch = True
-        if expected_pid not in (None, "") and heartbeat_pid != expected_pid:
-            mismatch = True
-        if mismatch:
-            result["state"] = "invalid"
-            result["identity_mismatch"] = True
-        else:
-            result["state"] = "fresh" if age <= CARTO_HEARTBEAT_STALE_SECONDS else "stale"
-    except Exception as exc:  # noqa: BLE001 - diagnostics never affect job status
-        result["state"] = "invalid"
-        result["error"] = str(exc)
-    return result
-
-
 # @beacon[
 #   id=cache-refresh@_scan_carto_job_files,
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Off-loop serialized history inventory merges an immutable loop projection for daemon tasks; current task truth bypasses PID and heartbeat classification while legacy rows retain their original classifier and provenance.,
+#   comment=History workers consume immutable loop projections, including pending admissions, without ownership/PID/heartbeat reads. Current controls and final proof outrank disk presentation; job GC preserves actual active/pending responsibility by id and path.,
 # ]
 def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None):
-    """Read one conservative inventory off-loop; no status/publication writes."""
+    """Read one conservative data-only inventory; no locks or publication writes."""
     base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
-    paths = governance_paths(base_dir)
-    try:
-        timeout = get_server_config().governance.mutex_wait_seconds
-    except Exception:
-        timeout = 10
-    with os_lock(paths.admission_mutex, timeout_seconds=timeout):
-        inventory = (_scan_carto_job_inventory_locked(base_dir, live_projection=live_projection)
-                     if live_projection else _scan_carto_job_inventory_locked(base_dir))
+    inventory = (_scan_carto_job_inventory_locked(base_dir, live_projection=live_projection)
+                 if live_projection else _scan_carto_job_inventory_locked(base_dir))
     return inventory if include_inventory else inventory["rows"]
 
 
@@ -1446,51 +1348,26 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
             uncertain.append(f"{job_path}: malformed cache relevance")
             continue
 
-        try:
-            admission_config = get_server_config().admission
-            start_grace = admission_config.start_grace_seconds
-            spawn_grace = admission_config.spawn_grace_seconds
-        except Exception:
-            start_grace = 30.0
-            spawn_grace = 60.0
-        daemon_task = job.get("execution_model") == "daemon_task"
-        try:
-            if daemon_task:
-                # W12 handles old nonterminal rows before launches. A direct
-                # history read cannot manufacture a live task from the PID.
-                if overlay is None and not is_carto_job_terminal(job.get("status")):
-                    job.update(_carto_abandoned_status(job))
-                liveness_view = {"status": job.get("status"), "error": job.get("error"),
-                                 "owner_pid": job.get("pid")}
-            else:
-                liveness_view = inspect_carto_job_liveness(
-                    job, job_path, jobs_root=base_dir,
-                    start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
-                )
-        except Exception as exc:
-            uncertain.append(f"{job_path}: liveness classification failed: {exc}")
-            continue
-        status = liveness_view["status"]
-        error = liveness_view.get("error")
-        pid = liveness_view.get("owner_pid")
-        detached_flag = False if daemon_task else bool(job.get("detached", True))
-        if liveness_view.get("diagnostic"):
-            log_event(str(liveness_view["diagnostic"]), "CARTO")
-            uncertain.append(f"{job_path}: {liveness_view['diagnostic']}")
+        # Data-only history: no owner/PID/grace/liveness authority. Every
+        # nonterminal row without a live projection is W12's abandoned
+        # presentation; terminal history keeps its persisted diagnostics.
+        if overlay is None and not is_carto_job_terminal(job.get("status")):
+            job.update(_carto_abandoned_status(job))
+        status = job.get("status")
+        error = job.get("error")
+        pid = job.get("pid")
+        detached_flag = bool(job.get("detached", False))
 
         proof = None
         normalized_status = str(status or "").strip().lower()
-        if is_carto_job_terminal(normalized_status) and not liveness_view.get("diagnostic"):
+        if is_carto_job_terminal(normalized_status):
             proof = {
                 "status": normalized_status,
                 "kind": ("persisted_terminal" if is_carto_job_terminal(job.get("status"))
                          else "governance_recovery"),
             }
         try:
-            incarnation_job = dict(job)
-            if not incarnation_job.get("claim_id") and liveness_view.get("claim"):
-                incarnation_job["claim_id"] = liveness_view["claim"]["claim_id"]
-            incarnation = _carto_job_incarnation(incarnation_job, job_path)
+            incarnation = _carto_job_incarnation(job, job_path)
         except Exception as exc:
             uncertain.append(f"{job_path}: {exc}")
             continue
@@ -1526,13 +1403,6 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
             warning_count = len(warnings_list)
 
         jid = job.get("id") or job_path.stem
-        heartbeat = None if daemon_task else _read_carto_heartbeat_diagnostic(
-            base_dir=base_dir,
-            job=job,
-            job_type=job_type,
-            detached=detached_flag,
-            liveness_view=liveness_view,
-        )
         row = {
             "job_id": jid,
             "kind": job_type,
@@ -1551,14 +1421,14 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
             "cache_refresh_required": flag,
             "warnings": warnings_list,
             "warning_count": warning_count,
-            "heartbeat": heartbeat,
+            "heartbeat": None,
         }
-        if daemon_task:
+        if job.get("execution_model") == "daemon_task":
             row["execution_model"] = "daemon_task"
         # S04 Remediation Chain 5 (work-order item 1): forward the typed
         # refusal contract so system.job.status can machine-read it.  The
-        # execution-side refusal paths (prepared task, detached worker,
-        # in-process bulk runner) persist error_kind="coherence_barrier_active"
+        # execution-side refusal paths (prepared daemon task and in-process
+        # bulk runner) persist error_kind="coherence_barrier_active"
         # plus the standard refusal_extra() payload in the job JSON; the scan
         # historically dropped both, so the status view could not expose them.
         # Normalized: forwarded verbatim only when present and well-typed — a
@@ -1572,34 +1442,12 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
             row["error_extra"] = error_extra
         results.append(row)
 
-    # Claim gaps (including preparation/spawn) are uncertainty, not an empty
-    # cohort. Reuse governance's claim reader and existing liveness authority;
-    # do not sweep/reap from this read-oriented scan.
-    from . import carto_job_governance as gov
-    paths = governance_paths(base_dir)
-    try:
-        # iterdir reports enumeration errors rather than glob's silent empty
-        # result on inaccessible directories. The governance reader still
-        # owns artifact validation and identity/liveness classification.
-        claims = ([p for p in paths.claims_dir.iterdir() if p.name.endswith(".lock.json")]
-                  if paths.claims_dir.exists() else [])
-        by_id = {}
-        for observation in inventory["observations"]:
-            by_id.setdefault(observation["job_id"], []).append(observation)
-        for claim_path in claims:
-            try:
-                claim = gov.read_claim(claim_path)
-                matches = by_id.get(claim["job_id"], [])
-                if len(matches) != 1 or matches[0]["incarnation"] != "claim:" + claim["claim_id"]:
-                    uncertain.append(f"{claim_path}: missing/ambiguous matching job incarnation")
-            except Exception as exc:
-                uncertain.append(f"{claim_path}: unclassifiable claim: {exc}")
-        for jid, observations in by_id.items():
-            if len(observations) != 1:
-                uncertain.append(f"{jid}: duplicate job identity")
-    except Exception as exc:
-        inventory["complete"] = False
-        uncertain.append(f"claim inventory: {exc}")
+    by_id = {}
+    for observation in inventory["observations"]:
+        by_id.setdefault(observation["job_id"], []).append(observation)
+    for jid, observations in by_id.items():
+        if len(observations) != 1:
+            uncertain.append(f"{jid}: duplicate job identity")
     return inventory
 
 
@@ -1670,10 +1518,33 @@ async def _mark_abandoned_carto_tasks_at_startup():
 #   id=carto-runtime@live-job-projection,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Captures fixed-size current task status scalar progress and terminal diagnostics on-loop as immutable scan input; an early terminal or missing JSON cannot hide live work and no task control or registry enters a scanning thread.,
+#   comment=History workers consume immutable loop projections, including pending admissions, without ownership/PID/heartbeat reads. Current controls and final proof outrank disk presentation; job GC preserves actual active/pending responsibility by id and path.,
 # ]
 def _carto_live_job_projection():
     projected = dict(_carto_startup_failed_jobs)
+    # Pending admitted reservations outrank stale disk history; an actual
+    # terminal proof or live control below still outranks them.
+    for hold in _governance_holds():
+        if hold.get("record_kind") != "carto" or hold.get("finalized"):
+            continue
+        job_id = str(hold.get("job_id") or "")
+        if not job_id:
+            continue
+        projected[job_id] = MappingProxyType({
+            "id": job_id,
+            "type": hold.get("job_type"),
+            "mode": hold.get("mode"),
+            "root_uuid": hold.get("root_uuid"),
+            "claim_id": hold.get("claim_id"),
+            "account_scope_id": hold.get("account_scope_id"),
+            "path": str(hold.get("job_file") or ""),
+            "logs_path": hold.get("log_file"),
+            "status": "preparing",
+            "execution_model": "daemon_task",
+            "execution_owner": "launcher",
+            "detached": False,
+            "cache_refresh_required": False,
+        })
     for job_id, obligation in _carto_final_obligations.items():
         if obligation.terminal_proof is not None:
             projected[job_id] = obligation.terminal_proof["job_status"]
@@ -1758,32 +1629,20 @@ def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
 
 def _delete_carto_job_json_if_unclaimed_locked(
     *,
-    paths,
-    config,
     job_path: Path,
     job: Mapping[str, Any],
     diagnostic,
     protected_ids=frozenset(),
     protected_paths=frozenset(),
 ) -> bool:
-    """Delete one terminal job JSON while ``admission.mutex`` is held."""
+    """Delete one terminal job JSON while the status-writer RLock is held."""
 
-    if str(job.get("id") or job_path.stem) in protected_ids or str(job_path) in protected_paths:
+    protected_key = os.path.normcase(os.path.abspath(str(job_path)))
+    if str(job.get("id") or job_path.stem) in protected_ids or protected_key in protected_paths:
         return False
-    sweep = sweep_region_governance_locked(
-        paths.jobs_root,
-        cooldown_seconds=config.admission.cooldown_seconds,
-        start_grace_seconds=config.admission.start_grace_seconds,
-        spawn_grace_seconds=config.admission.spawn_grace_seconds,
-        diagnostic=diagnostic,
-    )
-    if sweep.unclassifiable_artifacts:
-        return False
-    job_id = str(job.get("id") or job_path.stem)
-    if paths.claims_dir.exists() and list(paths.claims_dir.glob(f"*.{job_id}.lock.json")):
-        return False
-    # Re-read inside the predicate/delete mutex. The caller's earlier terminal
-    # row cannot authorize deletion after a new status/obligation transition.
+    # Re-read inside the predicate/delete critical section. The caller's
+    # earlier terminal row cannot authorize deletion after a new status
+    # transition; no claim, sweep or auxiliary artifact is consulted.
     try:
         from . import carto_job_governance as gov
         current_job = gov._read_json(job_path)
@@ -1791,11 +1650,6 @@ def _delete_carto_job_json_if_unclaimed_locked(
             return False
     except Exception:
         return False
-    cleanup_carto_auxiliary_artifacts_locked(
-        paths.jobs_root,
-        orphan_grace_seconds=config.admission.orphan_grace_seconds,
-        diagnostic=diagnostic,
-    )
     try:
         job_path.unlink(missing_ok=True)
     except Exception as exc:
@@ -1810,21 +1664,13 @@ def _delete_carto_job_json_if_unclaimed(
     job: Mapping[str, Any],
     *, protected_ids=frozenset(), protected_paths=frozenset(),
 ) -> bool:
-    """Synchronous terminal-job deletion for non-async maintenance callers."""
-
-    config = get_server_config()
-    paths = governance_paths(base_path)
+    """Synchronous data-only terminal deletion; never consults loop state."""
 
     def diagnostic(message: str) -> None:
         log_event(f"job cleanup: {message}", "CARTO")
 
-    with os_lock(
-        paths.admission_mutex,
-        timeout_seconds=config.governance.mutex_wait_seconds,
-    ):
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
         return _delete_carto_job_json_if_unclaimed_locked(
-            paths=paths,
-            config=config,
             job_path=job_path,
             job=job,
             diagnostic=diagnostic,
@@ -1838,25 +1684,14 @@ async def _delete_carto_job_json_if_unclaimed_async(
     job_path: Path,
     job: Mapping[str, Any],
 ) -> bool:
-    """Async terminal-job deletion without event-loop lock polling."""
+    """Capture immutable protection on the loop, then join the data deletion."""
 
-    config = get_server_config()
-    paths = governance_paths(base_path)
-
-    def diagnostic(message: str) -> None:
-        log_event(f"job cleanup: {message}", "CARTO")
-
-    async with async_os_lock(
-        paths.admission_mutex,
-        timeout_seconds=config.governance.mutex_wait_seconds,
-    ):
-        return _delete_carto_job_json_if_unclaimed_locked(
-            paths=paths,
-            config=config,
-            job_path=job_path,
-            job=job,
-            diagnostic=diagnostic,
-        )
+    protected = _carto_gc_protection()
+    return await run_carto_cpu(
+        "delete-terminal-job", _delete_carto_job_json_if_unclaimed,
+        base_path, job_path, job,
+        protected_ids=protected, protected_paths=_carto_gc_paths(protected),
+    )
 
 
 # @beacon[
@@ -1925,7 +1760,7 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Joins history reads, captures immutable active and pending memory protection, then joins cleanup; terminal/live-claim predicates and lifetime identities survive history deletion.,
+#   comment=Joins history reads, captures immutable active, pending and final-obligation memory protection, then joins cleanup; terminal predicates and lifetime identities survive history deletion.,
 # ]
 async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     base = base_dir_str or _get_carto_jobs_base_dir()
@@ -1937,7 +1772,8 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
 
 def _carto_gc_protection():
     """Loop capture AFTER candidate reads; no task or mutable table enters GC."""
-    return frozenset(_carto_inprocess_tasks) | frozenset(
+    hold_ids, _hold_paths = _carto_hold_protection()
+    return frozenset(_carto_inprocess_tasks) | hold_ids | frozenset(
         job_id for job_id, record in _carto_final_obligations.items()
         if record.state in {"observing", "pending", "reserved"})
 
@@ -1957,8 +1793,10 @@ def _read_carto_history_candidates(base):
 def _carto_gc_paths(protected_ids):
     # The admitted path is diagnostic identity, not a new ownership registry.
     # A forged JSON id must not evade protection for its actual live task file.
-    return frozenset(record.path for job_id, record in _carto_final_obligations.items()
-                     if job_id in protected_ids)
+    _hold_ids, hold_paths = _carto_hold_protection()
+    return hold_paths | frozenset(
+        os.path.normcase(os.path.abspath(record.path))
+        for job_id, record in _carto_final_obligations.items() if job_id in protected_ids)
 
 
 def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_paths, candidates):
@@ -1974,7 +1812,7 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
     catalogued yet is NON-terminal and therefore PRESERVED. That is the
     critical safety property: a long-running first-map that momentarily
     presents a novel status can never be deleted out from under itself, and a
-    new in-flight status added to the worker later shows up in the widget
+    new in-flight status added to a later writer shows up in the widget
     (drawing us to catalogue it) rather than silently becoming deletable.
 
     (Unlike the age-based GC, this manual path intentionally also clears the
@@ -2018,21 +1856,6 @@ def _clear_carto_job_history_data(base_dir_str, *, protected_ids, protected_path
         result["deleted_jobs"] += 1
         result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
         result["errors"].extend(deleted_info.get("errors") or [])
-
-    try:
-        config = get_server_config()
-        paths = governance_paths(base_path)
-        with os_lock(
-            paths.admission_mutex,
-            timeout_seconds=config.governance.mutex_wait_seconds,
-        ):
-            cleanup_carto_auxiliary_artifacts_locked(
-                paths.jobs_root,
-                orphan_grace_seconds=config.admission.orphan_grace_seconds,
-                diagnostic=lambda message: result["errors"].append(message),
-            )
-    except Exception as e:  # noqa: BLE001
-        result["errors"].append(f"governance auxiliary cleanup failed ({e})")
 
     return result
 
@@ -2319,47 +2142,6 @@ async def _deliver_carto_final_obligations():
             _carto_final_delivery_task = None
 
 
-# @beacon[
-#   id=carto-governance@server-sweep-triggers,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
-#   kind=ast,
-#   comment=Watcher and startup adapter for the existing governance sweep; publishes its claim-footprint observation within the same locked span for interactive region tests and retains configured grace/cooldown diagnostics and auxiliary cleanup without another scan or lifecycle loop.,
-# ]
-async def _sweep_carto_governance(trigger: str) -> None:
-    """Run the existing sweep and publish its interim claim observation."""
-
-    from .carto_job_governance import publish_interactive_carto_claims
-
-    config = get_server_config()
-
-    def diagnostic(message: str) -> None:
-        log_event(f"{trigger}: {message}", "CARTO")
-
-    paths = governance_paths(_get_carto_jobs_base_dir())
-    async with async_os_lock(
-        paths.admission_mutex,
-        timeout_seconds=config.governance.mutex_wait_seconds,
-    ):
-        sweep = sweep_region_governance_locked(
-            paths.jobs_root,
-            cooldown_seconds=config.admission.cooldown_seconds,
-            start_grace_seconds=config.admission.start_grace_seconds,
-            spawn_grace_seconds=config.admission.spawn_grace_seconds,
-            diagnostic=diagnostic,
-        )
-        publish_interactive_carto_claims(sweep, jobs_root=paths.jobs_root)
-        cleanup_carto_auxiliary_artifacts_locked(
-            paths.jobs_root,
-            orphan_grace_seconds=config.admission.orphan_grace_seconds,
-            diagnostic=diagnostic,
-        )
-
-
-# @beacon-close[
-#   id=carto-governance@server-sweep-triggers,
-# ]
-
-
 _CARTO_JOB_GC_INTERVAL_S = 600.0
 _carto_job_gc_last_started = float("-inf")
 _carto_job_gc_task: asyncio.Task | None = None
@@ -2372,10 +2154,10 @@ def _maybe_start_carto_job_gc() -> bool:
     launch bodies into the shared launch authority and dropped the
     "opportunistic GC" lines), so terminal jobs piled up for a month.  The
     watcher is now its one trigger.  The pass runs as its own single-flight
-    background task, in a worker thread: it reads every job JSON, its
-    claim-aware deleter takes ``admission.mutex`` with blocking polls, and a
-    first pass over a month of history removes thousands of files -- none of
-    which may hold the event loop or delay the watcher's 1 s cadence.
+    background task, in a worker thread: it reads every job JSON, its exact
+    terminal re-read/deletion runs under the status writer's in-process lock,
+    and a first pass over a month of history removes thousands of files -- none
+    of which may hold the event loop or delay the watcher's 1 s cadence.
     Returns whether a pass was started.
     """
     global _carto_job_gc_last_started, _carto_job_gc_task
@@ -2409,7 +2191,7 @@ async def _run_carto_job_gc_pass() -> None:
 #   role=⚡ _carto_jobs_watcher_loop(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=The existing one-second tick notifies final delivery in serving and draining states; drain starts no sweep or GC while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps the retained governance sweep and history GC without using files as task completion authority.,
+#   comment=The existing one-second tick notifies final delivery in serving and draining states; drain starts no GC while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps history GC without using files as task completion authority.,
 # ]
 async def _carto_jobs_watcher_loop() -> None:
     """Notify delivery on the existing cadence; never start maintenance at EXITING."""
@@ -2423,7 +2205,6 @@ async def _carto_jobs_watcher_loop() -> None:
             continue
         try:
             async with daemon_lifecycle.operation_accounting("carto-watcher-maintenance"):
-                await _sweep_carto_governance("watcher sweep")
                 await _refresh_carto_job_tracker_once()
                 _ensure_carto_final_delivery()
                 _maybe_start_carto_job_gc()
@@ -9018,17 +8799,17 @@ async def _handle_carto_clear_job_history(data: dict[str, Any], websocket) -> No
 #   role=⚡ _handle_carto_cancel_job(data, websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=WebSocket handler for the widget's per-job CANCEL button (action=carto_cancel_job). U4 (WS reader loop): the inline clause body LIFTED VERBATIM into a module-level coroutine so the pump can spawn it via create_isolated_context_task -- cancellation runs the sentinel-first controller (durable sentinel write, cooperative claim/PID poll, terminate-to-kill escalation) whose awaits must not hold the reader loop. Cache-free by classification (tests/coherence_s03b_registry.json ws_actions.cache_free -- cancellation sentinel only), so it carries NO @_ws_cache_boundary, exactly like the inline clause it replaced. Delegates to the SAME _system_job_cancel_impl the system.job.cancel MCP verb uses; owns its shaped carto_cancel_job_result frames (unchanged wire shape),
+#   comment=Widget cancellation delegates to the same cooperative task controller as system.job.cancel in an isolated handler, keeping the WS reader responsive. The result retains the legacy outcome and adds cancellation_pending while stopping; no sentinel or PID escalation. Cache-free and no new boundary.,
 # ]
 async def _handle_carto_cancel_job(data: dict[str, Any], websocket) -> None:
-    """Cancel a claimed CARTO job and reply (lifted from the reader loop).
+    """Request cancellation of a CARTO job and reply (lifted from the reader loop).
 
-    CANCEL a claimed CARTO job through the same sentinel-first controller
-    used by ``system.job.cancel`` (``_system_job_cancel_impl``).  This is the
-    body the ``carto_cancel_job`` clause used to run INLINE -- lifted verbatim
-    (same missing-job_id refusal frame, same result splat, same best-effort
-    guarded failure send) so the loop can hand it to
-    ``create_isolated_context_task`` and ``continue`` reading frames.
+    CANCEL a CARTO job through the same cooperative task controller used by
+    ``system.job.cancel`` (``_system_job_cancel_impl``).  This is the body the
+    ``carto_cancel_job`` clause used to run INLINE -- lifted verbatim (same
+    missing-job_id refusal frame, same result splat, same best-effort guarded
+    failure send) so the loop can hand it to ``create_isolated_context_task``
+    and ``continue`` reading frames.
     """
     try:
         job_id = str(data.get("job_id") or "").strip()
@@ -9630,11 +9411,9 @@ async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
             )
             return
 
-        # CANCEL a claimed CARTO job through the same sentinel-first
-        # controller used by system.job.cancel.
-        # TASK-DISPATCHED (U4, not inline): the sentinel-first
-        # controller's cooperative claim/PID poll and
-        # terminate-to-kill escalation await well past a frame gap.
+        # CANCEL through the same cooperative task controller as system.job.cancel.
+        # TASK-DISPATCHED (U4, not inline): its response window awaits actual
+        # completion without blocking the WebSocket reader; no process is killed.
         # The clause body was lifted VERBATIM into
         # _handle_carto_cancel_job (same missing-job_id refusal, same
         # result splat, same guarded failure send; cache-free — no
@@ -10089,10 +9868,6 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
 
     log_event(f"WorkFlowy client initialized with base URL: {api_config.base_url}", "LIFESPAN")
 
-    # First post-rollout startup is the migration point for stale claimless
-    # pre-governance JSON.  This never kills; verified-dead owners are finalized
-    # through the same sweep used by admission and the watcher.
-    await _sweep_carto_governance("startup sweep")
     await _mark_abandoned_carto_tasks_at_startup()
 
     # Start WebSocket server in background task
@@ -10266,7 +10041,7 @@ def _profile_tool(*profiles: str):  # type: ignore[no-untyped-def]
 # the family OperationSpecs' cache_backed flags; fence-test locked) perform
 # zero coherence work by contract and must NOT enter an operation boundary.
 # Every other legacy tool is cache-backed and is wrapped in ONE
-# journal-adoption operation boundary at registration time.
+# local-capture operation boundary at registration time.
 _LEGACY_CACHE_FREE_TOOLS = frozenset(
     {
         "nexus_ping",
@@ -10287,7 +10062,7 @@ _LEGACY_CACHE_FREE_TOOLS = frozenset(
 #   id=coherence@legacy-tool-boundary-refusal,
 #   slice_labels=nexus--mcp-api,ra-coherence,ra-workflowy-cache,
 #   kind=ast,
-#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator.,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE local-capture cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator.,
 # ]
 def _legacy_coherence_refusal(exc: Any) -> dict:
     """S04 §7.1: the legacy-profile typed failure shape for a hard-barrier
@@ -10391,7 +10166,7 @@ def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
 #   id=coherence@legacy-tool-boundary-wrapper,
 #   slice_labels=nexus--mcp-api,ra-coherence,ra-workflowy-cache,
 #   kind=ast,
-#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals. S04 Remediation Chain 5 (expanded item 3): the canonical lookup is repaired (derived from LegacyToolMapping.routes — the gate is now LIVE for every legacy mutation tool) and the read advisory is shaped INSIDE the boundary while the captured status is live, with the glimpse/lightning_rod family skip (internal render seams own provenance). 9a ([ap:G2UALX]): the ONE empty-output stub (stub_empty_text_result) runs on the raw handler result BEFORE the advisory, so the legacy surface delivers the literal '(empty)' exactly as the consolidated funnel does.,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE local-capture cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals. S04 Remediation Chain 5 (expanded item 3): the canonical lookup is repaired (derived from LegacyToolMapping.routes — the gate is now LIVE for every legacy mutation tool) and the read advisory is shaped INSIDE the boundary while the captured status is live, with the glimpse/lightning_rod family skip (internal render seams own provenance). 9a ([ap:G2UALX]): the ONE empty-output stub (stub_empty_text_result) runs on the raw handler result BEFORE the advisory, so the legacy surface delivers the literal '(empty)' exactly as the consolidated funnel does.,
 # ]
 def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
     """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary.
@@ -10481,7 +10256,7 @@ def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
 
     Profile-inactive: the identity decorator (unchanged contract).
     Profile-active: registers through ``_workflowy_tool`` for catalog metadata, and
-    wraps every cache-backed handler in ONE journal-adoption operation
+    wraps every cache-backed handler in ONE local-capture operation
     boundary (S03 §7.1) so the selectable legacy surface is a first-class
     migrated surface — never a boundaryless loud failure, never a
     fail-soft render without cache context.  Cache-free legacy tools
@@ -10664,7 +10439,7 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Off-loop best-effort history GC retains clean-exit age and live-claim rules with immutable loop-captured active and pending job protection; no terminal-refresh marker reaper remains.,
+#   comment=Off-loop best-effort history GC retains clean-exit age rules with immutable loop-captured active, pending-admission and reserved protection; no terminal-refresh marker reaper or claim sweep remains.,
 # ]
 def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
@@ -10742,8 +10517,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                 if ts > cutoff:
                     continue
 
-                # Claim-aware deletion is token/liveness swept and serialized.
-                # A terminal-looking JSON owned by a live claim remains pinned.
+                # Terminal re-read and deletion are serialized by the status
+                # writer; protected ids/paths pin live, pending and reserved jobs.
                 if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
                     continue
 
@@ -10756,13 +10531,13 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                     # Log deletion failures at call site if needed.
                     pass
 
-                # Job JSON was removed under admission.mutex above.
+                # Job JSON was removed under the status writer above.
 
                 # Delete per-job folder (if present), which may contain F12 file_refresh logs.
                 try:
                     jid = job.get("id") or job_path.stem
 
-                    # Mirror the naming used in weave_worker CARTO_REFRESH mode:
+                    # Mirror the launcher's same-stem job-directory naming:
                     #   YYYYMMDD-HHMMSS_<job-id>  (falls back to bare job id if needed).
                     job_dir_name = str(jid)
                     created_str = job.get("created_at")
@@ -10990,27 +10765,6 @@ async def _carto_select_snapshot(
     )
 
 
-def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
-    """Build account identity and detached-worker env without persisting credentials."""
-    client = get_client()
-    env = os.environ.copy()
-    # Unit-test doubles intentionally omit credential/config state. Production
-    # clients always carry config; keep the test seam isolated and deterministic.
-    if not hasattr(client, "config"):
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return "0" * 32, env
-        raise RuntimeError("CARTO launch client has no credential/config state.")
-    try:
-        api_key = client.config.api_key.get_secret_value()
-    except Exception:  # noqa: BLE001
-        api_key = env.get("WORKFLOWY_API_KEY", "")
-    if not api_key:
-        raise RuntimeError("WORKFLOWY_API_KEY is not configured for CARTO launch.")
-    base_url = str(getattr(client.config, "base_url", "https://workflowy.com/api/v1"))
-    env["WORKFLOWY_API_KEY"] = api_key
-    return derive_account_scope_id(base_url, api_key), env
-
-
 def _carto_account_scope() -> str:
     """Borrow the existing daemon governor's identity, never build worker env."""
     return get_client()._write_governor.paths.account_scope_id
@@ -11171,7 +10925,7 @@ def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ..
 #   id=carto-runtime@schedule-job,
 #   slice_labels=ra-carto-jobs,nexus--daemon,
 #   kind=ast,
-#   comment=Creates one isolated daemon child and synchronously registers task control shared restart state boundary callback and exception observer before returning; failed setup uses the same effect-free exit and preserves the existing cleanup-required supervisor payload, never a process fallback.,
+#   comment=Uses the existing isolated daemon task and one exit door: the admitted file reservation becomes the same whole-job graph grant; data offloads never receive registry authority; terminal proof and memory cooldown precede release. Scheduling failure uses the same effect-free exit with the derived same-stem job directory; no worker or cleanup supervisor.,
 # ]
 async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
     """Register the actual lifetime before ack; execution cannot run mid-setup."""
@@ -11185,6 +10939,7 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
         "execution_model": "daemon_task", "execution_owner": "launcher", "pid": os.getpid(),
         "detached": False,
     }))
+    job_dir = spec.job_file.with_suffix("")
     coroutine = _run_carto_job(spec, control)
     controller = daemon_lifecycle.active_lifecycle()
     try:
@@ -11193,10 +10948,11 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
     except BaseException as exc:
         coroutine.close()
         # This is still the admitted launch caller's accounted lifetime; there
-        # is no task/grant and no body has run. Keep cleanup on this same path.
+        # is no task/grant and no body has run. Keep cleanup on this same path;
+        # no body/artifact ran, so the derived job directory need not exist.
         control.task = asyncio.current_task()
         with carto_job_scope(CartoJobContext(
-            spec.job_file, spec.job_file.parent, spec.log_file, control,
+            spec.job_file, job_dir, spec.log_file, control,
         )):
             await _finalize_carto_task(spec, control, {"exception": exc, "scheduling_failed": True})
         terminal = control.terminal_result or {}
@@ -11238,22 +10994,17 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
 
 
 def _carto_scheduling_failure_result(spec, terminal, exception) -> dict[str, Any]:
-    """Preserve the existing supervisor's actionable cleanup refusal payload."""
-    cleanup_required = terminal.get("governance_cleanup_required", False)
-    result = {"success": False, "job_id": spec.job_id,
-              "error_kind": "governance_cleanup_required" if cleanup_required else terminal.get("error_kind", "scheduling_failed"),
-              "error": terminal.get("error", str(exception))}
-    if cleanup_required:
-        result.update(governance_cleanup_required=True,
-                      blocking_artifacts=list(terminal.get("blocking_artifacts") or ()))
-    return result
+    """Preserve the established effect-free scheduling-failure result shape."""
+    return {"success": False, "job_id": spec.job_id,
+            "error_kind": terminal.get("error_kind", "scheduling_failed"),
+            "error": terminal.get("error", str(exception))}
 
 
 # @beacon[
 #   id=carto-runtime@run-job,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Owns the exact launcher claim transition then one isolated post-B0 cache boundary and complete long-lived typed grant; hard-barrier checks bracket acquisition and preparation work dispatch and contained exit stay inside the grant; helper cancellation is observed only after a safe return and finalization precedes release.,
+#   comment=Uses the existing isolated daemon task and one exit door: the admitted file reservation becomes the same whole-job graph grant; the runner validates that exact reservation on the loop and joins the same-stem job-directory creation before freshness or effects; data offloads never receive registry authority; terminal proof and memory cooldown precede release. No worker or cleanup supervisor.,
 # ]
 async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
     """Ownership core shared by every job family, never the launcher's pin."""
@@ -11262,7 +11013,8 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
     from .coherence.operation_cache import cache_operation_boundary, current_operation_cache
     from .models.errors import OperationCancelledError
 
-    context = CartoJobContext(spec.job_file, spec.job_file.parent, spec.log_file, control, claim_id=spec.claim_id)
+    job_dir = spec.job_file.with_suffix("")
+    context = CartoJobContext(spec.job_file, job_dir, spec.log_file, control, claim_id=spec.claim_id)
     control.progress = context.progress
     outcome: dict[str, Any] = {}
     finalized = False
@@ -11275,13 +11027,11 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                 })
                 return
             try:
-                if spec.claim_path is not None:
-                    await run_carto_cpu("task-running", _write_carto_task_running,
-                                        str(spec.job_file), spec.claim_path, spec.claim_id)
-                # Initial legacy sentinel observation only. Once running, this
-                # task's loop-owned control is the user probe, not file polling.
-                if await run_carto_cpu("initial-cancel", carto_cancel_requested, spec.job_file):
-                    control.request_user_cancel()
+                # Exact admitted reservation validation is synchronous loop
+                # work; the joined offloads below carry only job-status data.
+                _require_carto_hold(str(spec.job_file), spec.claim_id)
+                await run_carto_cpu("job-directory", _ensure_carto_job_directory, job_dir)
+                await run_carto_cpu("task-running", _write_carto_task_running, str(spec.job_file))
                 control.checkpoint("before-freshness", restart_boundary=True)
                 control.presentation_status = "waiting"
                 selection = spec.selection_metadata
@@ -11403,26 +11153,22 @@ def _delete_carto_temp_source(path: str) -> None:
     Path(path).unlink(missing_ok=True)
 
 
-def _write_carto_task_running(job_file: str, claim_path: str, claim_id: str) -> None:
-    """Existing token-matched launcher running transition, under admission.mutex.
+def _ensure_carto_job_directory(path: Path) -> None:
+    """Create the per-job artifact directory before any job-local artifact."""
+    Path(path).mkdir(parents=True, exist_ok=True)
 
-    Data-only disk work; no task/control, cache, HTTP or registry crosses here.
-    This does not adopt a claim or change its existing daemon owner identity.
+
+def _write_carto_task_running(job_file: str) -> None:
+    """Data-only running/execution diagnostics merge; no claim read or write.
+
+    The runner has already validated the admitted reservation synchronously on
+    the loop. This joined job-status write adopts no claim and changes no owner
+    identity; no task/control, cache, HTTP or registry crosses here.
     """
-    from .carto_job_governance import GovernanceConflictError, governance_paths, os_lock, read_claim, write_claim
-    paths = governance_paths(Path(job_file).parent)
-    # The entire synchronous disk transaction is joined data work. No await
-    # occurs while admission.mutex is held, on either side of the offload.
-    with os_lock(paths.admission_mutex):
-        current = read_claim(Path(claim_path))
-        if current["claim_id"] != claim_id or current["execution_owner"] != "launcher":
-            raise GovernanceConflictError("Admitted daemon task no longer owns its exact claim token.")
-        current["handoff_state"] = "running"
-        write_claim(current, Path(job_file).parent)
-        _merge_carto_task_status(job_file, {
-            "status": "running", "handoff_state": "running", "execution_owner": "launcher",
-            "execution_model": "daemon_task", "detached": False,
-        })
+    _merge_carto_task_status(job_file, {
+        "status": "running", "execution_owner": "launcher",
+        "execution_model": "daemon_task", "detached": False,
+    })
 
 
 def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
@@ -11517,7 +11263,7 @@ def _carto_terminal_payload_data(metadata, result, outcome):
 #   id=carto-runtime@finalize-task,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Joins data-only outcome normalization and contains status or cleanup failures inside the same grant; after exactly one token-safe finalizer it latches immutable terminal proof and hands delivery to an accounted child before release. All exit data futures join without another user-stop checkpoint.,
+#   comment=One exit door: joined normalization and status projection, one memory finalization with max-merged cooldown, immutable terminal proof and final delivery before the outer grant releases. A status-write failure stays the failed loop projection; no artifact cleanup, blocking-claim sentence or cleanup supervisor remains.,
 # ]
 async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
     """The one exit adapter; scheduling/acquisition failure needs no grant."""
@@ -11552,31 +11298,14 @@ async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, out
         payload.setdefault("error_kind", "carto_job_exception")
         payload.setdefault("error_extra", extra)
         payload["error"] = payload.get("error") or str(status_error)
-    try:
-        if stopped:
-            await finalize_cancelled_job_claim_async(
-                spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
-                diagnostic=lambda message: log_event(message, "CARTO"),
-                **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
-            )
-        else:
-            await finalize_claim_async(spec.claim_id, spec.job_file.parent)
-    except BaseException as cleanup_error:
-        cleanup_text = (
-            "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. "
-            "The daemon task has stopped."
+    if stopped:
+        await finalize_cancelled_job_claim_async(
+            spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
+            diagnostic=lambda message: log_event(message, "CARTO"),
+            **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
         )
-        primary = payload.get("error")
-        payload.update(status="failed", error=(f"{primary} {cleanup_text}" if primary else cleanup_text))
-        payload["cleanup_error"] = str(cleanup_error)
-        if isinstance(cleanup_error, GovernanceCleanupError):
-            payload["governance_cleanup_required"] = True
-            payload["blocking_artifacts"] = list(cleanup_error.artifact_paths)
-        # Best effort only; failure is retained in the loop-owned control.
-        try:
-            await run_carto_cpu("cleanup-status-write", merge_write_carto_job_status, spec.job_file, dict(payload))
-        except BaseException:
-            pass
+    else:
+        await finalize_claim_async(spec.claim_id, spec.job_file.parent)
     control.terminal_result = payload
     from .carto_job_runtime import _freeze_job_data
     try:
@@ -11883,10 +11612,9 @@ def _read_carto_job_payload(job_file: str) -> dict[str, Any] | None:
 def _write_carto_job_payload(job_file: str, payload: dict[str, Any]) -> bool:
     # Funnel through the shared guarded merge-write so a terminal user-intent
     # status already on disk (esp. 'cancelled') is never clobbered by a later
-    # progress/finalize write from this process or the detached worker. The
-    # helper re-reads the on-disk job, keeps cancelled/failed sticky, and writes
-    # atomically (temp + os.replace). It never raises, so this wrapper keeps its
-    # bool return contract unchanged.
+    # progress/finalize write. The helper re-reads the on-disk job, keeps
+    # cancelled/failed sticky, and writes atomically (temp + os.replace). It
+    # never raises, so this wrapper keeps its bool return contract unchanged.
     ok = merge_write_carto_job_status(job_file, payload)
     if not ok:
         log_event(f"Failed to write CARTO job file {job_file}", "CARTO")
@@ -11905,10 +11633,11 @@ def _append_carto_job_log(log_file: str | None, message: str) -> None:
 
 
 def _carto_job_cancel_requested(job_file: str) -> bool:
+    """Current loop-owned control probe; the job-file argument is inert noise."""
     context = current_carto_job_context()
     if context is not None:
         return context.job_control.user_cancel_requested()
-    return carto_cancel_requested(job_file)
+    return False
 
 
 def _note_has_path_or_root_header(note_str: str | None) -> bool:
@@ -13474,14 +13203,14 @@ async def _system_job_status_impl(
 #   role=⚡ mcp_cancel_job(job_id: str),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Resolves registered daemon tasks from loop identity even with missing or forged JSON then requests their cooperative control and actual completion; startup failed tasks and terminal history never enter PID escalation or a transition healer. Only retained legacy foreign records use their unchanged controller.,
+#   comment=Registered task/control is stop authority even with missing or forged JSON. Historical/startup-abandoned rows are not live tasks; pending cancellation is explicit and no PID is signalled.,
 # ]
 async def _system_job_cancel_impl(
     job_id: str,
     *,
     requested_by: str = "system.job.cancel",
 ) -> dict:
-    """Actual daemon task first; legacy rows retain sentinel-first governance."""
+    """Registered task first; any disk-only row is history, never a live PID."""
 
     base_dir = Path(_get_carto_jobs_base_dir())
     task, control = _carto_inprocess_tasks.get(job_id), _carto_job_controls.get(job_id)
@@ -13503,21 +13232,14 @@ async def _system_job_cancel_impl(
     candidate = ((Path(startup["path"]), startup) if startup is not None else
                  await run_carto_cpu("cancel-job-lookup", _find_carto_job_on_disk, base_dir, job_id))
     if candidate is not None:
+        # There is no registered task to stop or resume. Startup memory wins
+        # even if its durable mark failed; history is not a process to signal.
         job_path, carto_job = candidate
-        if carto_job.get("execution_model") == "daemon_task":
-            # There is no live task to stop or resume. Startup memory wins even
-            # if its durable mark failed; never pass the daemon PID to escalation.
-            return {"success": True, "job_id": job_id, "outcome": "already_terminal",
-                    "kind": carto_job["type"], "carto_job_file": str(job_path)}
-        result = await cancel_carto_job(
-            job_path, requested_by=requested_by, jobs_root=base_dir,
-            diagnostic=lambda message: log_event(message, "CARTO"),
-        )
-        return {**result, "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
-                "carto_job_file": str(job_path)}
+        return {"success": True, "job_id": job_id, "outcome": "already_terminal",
+                "kind": str(carto_job.get("type") or "CARTO_REFRESH"), "carto_job_file": str(job_path)}
 
     # Non-CARTO in-memory jobs retain their existing asyncio cancellation
-    # behavior; they own no region claim or cancellation sentinel.
+    # behavior; they own no region hold or cancellation authority.
     job = _jobs.get(job_id)
     if job is not None:
         task = job.get("_task")
@@ -13533,7 +13255,7 @@ async def _system_job_cancel_impl(
 
 
 def _find_carto_job_on_disk(base_dir, job_id):
-    """Legacy cancellation lookup only; no task/control/registry in this worker."""
+    """History lookup for cancel acknowledgement; no task/control in this worker."""
     if Path(base_dir).exists():
         for path in Path(base_dir).glob("*.json"):
             try:
@@ -17428,13 +17150,13 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public system family and its sole dispatch schema and describe metadata; job.cancel documents cooperative Cartographer tasks and parent-owned inline phase8 separately from retained legacy PID outcomes. Thin handlers retain their existing internal implementations.,
+#   comment=Assembly point for the consolidated public system family and its sole dispatch schema and describe metadata; job.cancel documents cooperative Cartographer tasks, the additive cancellation_pending marker and parent-owned inline phase8 with no PID signalling. Thin handlers retain their existing internal implementations.,
 # ]
 def build_system_registry() -> OperationRegistry:
     """Build the six-operation public ``system`` family registry.
 
-    Cartographer cancellation documentation describes the actual task lifetime
-    and parent-owned inline phase8; retained legacy PID outcomes stay separate.
+    Cartographer cancellation documentation describes the actual cooperative
+    task lifetime, the additive pending marker and parent-owned inline phase8.
     """
 
     registry = OperationRegistry(
@@ -17576,10 +17298,10 @@ def build_system_registry() -> OperationRegistry:
                     "independent of filters/limit. matched counts filter matches; returned/omitted/truncated "
                     "describe list delivery. Newest-created/started first. Scalar rows only: no nested "
                     "progress, result, warning or log payloads. job_id returns the original detailed record. "
-                    "No archival/deletion or cache/claim mutation. Terminal status does NOT prove claim/lease "
-                    "release. CARTO status vocabulary: "
-                    "preparing/spawning/running (+ waiting for in-process bulk work), "
-                    "cancelling (presentation only -- the region claim/PID remains the stop truth), "
+                    "No archival/deletion or cache mutation. Terminal status does NOT prove actual task completion "
+                    "or region release. CARTO status vocabulary: "
+                    "preparing/running (+ waiting for in-process bulk work), "
+                    "cancelling (presentation only -- actual task completion remains stop truth), "
                     "and the terminals completed, completed_with_warnings (terminal; still triggers "
                     "the post-job cache refresh), failed, cancelled. An unrecognized status is "
                     "conservatively treated as active."
@@ -17616,8 +17338,9 @@ def build_system_registry() -> OperationRegistry:
                     "Request cooperative cancellation of one asynchronous job. Current Cartographer jobs run as daemon tasks: "
                     "cooperative and already_terminal mean the task has ended; kill_refused_in_process_job means cancellation "
                     "is still pending at a safe point, never a kill attempt. An acknowledgement is not proof of stop; poll "
-                    "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Retained legacy "
-                    "PID outcomes do not describe new task execution."
+                    "job.status. Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh. Pending Cartographer "
+                    "cancellation additionally carries cancellation_pending=true beside the retained "
+                    "kill_refused_in_process_job outcome; no PID is signalled. Poll job.status until actual task completion."
                 ),
             },
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
@@ -20268,7 +19991,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     admission = BeaconAdmission(
         cache_by_id={}, compute_footprint=compute_footprint,
         acquire=acquire_q3_leases_async, release=_release_q3_leases_preserving_primary,
-        account_scope=_carto_account_scope_and_env, jobs_root=_governance_jobs_root,
+        account_scope=_carto_account_scope, jobs_root=_governance_jobs_root,
     )
     return await run_beacon_batch(
         spec=spec, client=get_client(), admission=admission,
@@ -41137,7 +40860,7 @@ def _governance_jobs_root() -> str:
 #   id=carto-governance@single-target-q3-lease,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Single-target Q3 lease boundary shared by beacon.sync_node and the retained legacy direct wrapper; resolves path/graph footprint before the disk-only writer.,
+#   comment=Single-target disk-footprint boundary shared by beacon.sync_node and its retained legacy wrapper; scalar account scope and the same in-process Q3 registry before the disk-only writer.,
 # ]
 async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     """Resolve one disk beacon target and acquire its transient Q3 lease."""
@@ -41147,7 +40870,7 @@ async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     target = _resolve_beacon_target_from_cache(cache_by_id, str(node_id))
     if not target.get("success"):
         raise RuntimeError(target.get("error") or "Beacon target could not be resolved.")
-    account_scope_id, _env = _carto_account_scope_and_env()
+    account_scope_id = _carto_account_scope()
     footprint = compute_footprint(
         str(target["source_path"]), str(node_id), cache_by_id, kind="file"
     )
@@ -41169,17 +40892,13 @@ async def _release_q3_leases_preserving_primary(
     *,
     primary_error: BaseException | None = None,
 ) -> None:
-    """Release Q3 ownership without discarding an earlier operation failure."""
+    """Release exact Q3 memory ownership without discarding an earlier failure."""
 
     try:
         await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
-    except GovernanceCleanupError as cleanup_error:
+    except Exception:
         if primary_error is None:
             raise
-        raise GovernanceCleanupError(
-            f"{cleanup_error} Primary operation also failed: {primary_error}",
-            artifact_paths=cleanup_error.artifact_paths,
-        ) from primary_error
 
 
 # @beacon[
@@ -41527,7 +41246,7 @@ async def _beacon_fix_impl(params: dict[str, Any]) -> dict[str, Any]:
     admission = BeaconAdmission(
         cache_by_id=_current_cache_by_id(), compute_footprint=compute_footprint,
         acquire=acquire_q3_leases_async, release=_release_q3_leases_preserving_primary,
-        account_scope=_carto_account_scope_and_env, jobs_root=_governance_jobs_root,
+        account_scope=_carto_account_scope, jobs_root=_governance_jobs_root,
     )
     try:
         result = await run_beacon_fix(params, admission=admission, resolve_handle=_resolve_beacon_graph_handle)
@@ -43911,7 +43630,7 @@ _LIGHTNING_ROD_TOOL_DESCRIPTION = (
 #   comment=MCP cache-backed handler boundary factory: lifecycle operation accounting spans the same ONE cache adoption through final reset and reuses this task's admitted token; cache-free specs never enter this factory and no active controller means pass-through.,
 # ]
 def _mcp_operation_boundary(canonical_name: str):
-    """S03 §7.1: the ONE journal-adoption boundary per cache-backed public op.
+    """S03 §7.1: the ONE local-capture boundary per cache-backed public op.
 
     Injected into :func:`dispatch_operation` by every family front; the
     dispatch kernel wraps only the handler invocation of a ``cache_backed``

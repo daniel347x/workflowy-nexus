@@ -150,7 +150,6 @@ async def test_cancel_after_synchronous_publication_preserves_write_and_resets_s
             assert phase == "file:progress" and current_archive_context() is inner
             assert publisher.capture() is publication[0][0]
             assert not context.job_control.user_observed
-            gov.create_cancellation_sentinel(context.job_control.presentation["id"], "P02-first-safe-await", env.jobs)
             context.job_control.request_user_cancel()
             stops.append(phase)
             env.trace("P02-first-safe-await", phase)

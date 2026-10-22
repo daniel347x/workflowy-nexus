@@ -1,10 +1,8 @@
 """Regression locks for F12 fail-fast, cancellation, and duplicate admission."""
 
 import asyncio
-import os
 
 import httpx
-import psutil
 import pytest
 
 from workflowy_mcp import carto_job_governance as gov
@@ -89,7 +87,15 @@ def test_retry_sleep_observes_task_local_user_cancellation_immediately():
 
 
 def test_start_carto_refresh_reuses_exact_active_claim_before_freshness(tmp_path):
+    """Dedupe reads the actual registry reservation before freshness.
+
+    The prior fixture manufactured a claim file. CUT-2B makes the in-process
+    reservation the only ownership authority, so this witness admits a real
+    job through the production decision and then asks the negative gate for
+    its exact-intent answer.
+    """
     jobs = tmp_path / "jobs"
+    jobs.mkdir()
     account = "a" * 32
     dedupe = gov.derive_dedupe_key(
         account_scope_id=account,
@@ -103,37 +109,36 @@ def test_start_carto_refresh_reuses_exact_active_claim_before_freshness(tmp_path
         {"root-1": {"id": "root-1"}},
         kind="folder",
     )
-    process = psutil.Process(os.getpid())
-    claim = gov.build_claim(
-        job_id="carto-refresh-folder-existing",
+    admitted = gov.admit_carto_job_locked(
+        job_file=jobs / "active.json",
+        job_payload={
+            "id": "carto-refresh-folder-existing",
+            "type": "CARTO_REFRESH",
+            "mode": "folder",
+            "logs_path": str(jobs / "active.log"),
+        },
         job_type="CARTO_REFRESH",
         dedupe_key=dedupe,
         account_scope_id=account,
         footprint=footprint,
         launcher="system",
         parent_job_id=None,
-        launcher_pid=os.getpid(),
-        pid=os.getpid(),
-        pid_create_time=process.create_time(),
-        handoff_state="running",
-        spawn_started_at=None,
-        execution_owner="detached_worker",
+        prepared=False,
+        jobs_root=jobs,
+        now_epoch=1700000000.0,
     )
-    gov.write_claim(claim, jobs)
-    job_file = jobs / "active.json"
-    gov.atomic_write_json(
-        job_file,
-        {
-            "id": claim["job_id"],
-            "type": "CARTO_REFRESH",
-            "status": "running",
-            "pid": os.getpid(),
-            "logs_path": str(jobs / "active.log"),
-        },
-    )
+    assert admitted["success"] is True
+    assert admitted["claim_path"] is None
+    assert admitted["claim"]["record_kind"] == "carto"
+    assert admitted["claim"]["finalized"] is False
 
-    result = asyncio.run(gov.negative_exact_intent_gate(dedupe_key=dedupe, jobs_root=jobs))
+    result = asyncio.run(
+        gov.negative_exact_intent_gate(
+            dedupe_key=dedupe, jobs_root=jobs, now_epoch=1700000000.0,
+        )
+    )
     assert result["success"] is True
     assert result["deduplicated"] is True
-    assert result["job_id"] == claim["job_id"]
+    assert result["job_id"] == "carto-refresh-folder-existing"
+    assert result["detached"] is False
     assert "no second preparation ran" in result["note"]

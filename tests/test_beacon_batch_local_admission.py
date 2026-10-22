@@ -4,6 +4,9 @@ Baseline witnesses exercise the former vetoes, not a replacement implementation.
 """
 import asyncio
 import hashlib
+import inspect
+import os
+import textwrap
 import threading
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
@@ -40,6 +43,28 @@ class _Client(modes._PipelineClient):
         return await acn.WorkFlowyClientNexus.commit_beacon_write_plan(self, plan=plan, note=note)
 
 
+def _install_retired_scope_unpack(monkeypatch):
+    """CF-46 mutant: restore the retired tuple-unpack inside ``BeaconAdmission.admit``.
+
+    The injected account-scope callback stays scalar, exactly as production's
+    ``_carto_account_scope`` now is; only the consumer is mutated back to the
+    retired ``(scope, env)`` unpack, compiled in memory from the live method.
+    A real successful batch acquisition must then fail its own success oracle
+    (the admission refusal), never an unrelated import/shim error.
+    """
+    if not os.environ.get("CUT2B_NEUTRALIZE_SCOPE_ADAPTER"):
+        return False
+    from workflowy_mcp import beacon_fix
+    source = textwrap.dedent(inspect.getsource(beacon_fix.BeaconAdmission.admit))
+    scalar = "scope = self.account_scope()"
+    assert scalar in source, "BeaconAdmission.admit no longer has the CF-46 scalar scope line"
+    namespace = dict(vars(beacon_fix))
+    exec(compile(source.replace(scalar, "scope, _env = self.account_scope()", 1),
+                 beacon_fix.__file__, "exec"), namespace)
+    monkeypatch.setattr(beacon_fix.BeaconAdmission, "admit", namespace["admit"])
+    return True
+
+
 @pytest.fixture
 def setup_batch(tmp_path, monkeypatch):
     async def export(client, **kwargs):
@@ -48,7 +73,8 @@ def setup_batch(tmp_path, monkeypatch):
         return []
     monkeypatch.setattr(acn, "export_nodes_impl", export)
     monkeypatch.setattr(srv, "_beacon_symbol_suppress_tags", suppress)
-    monkeypatch.setattr(srv, "_carto_account_scope_and_env", lambda: ("test-scope", None))
+    monkeypatch.setattr(srv, "_carto_account_scope", lambda: "test-scope")
+    _install_retired_scope_unpack(monkeypatch)
     state = SimpleNamespace(acquired=[], released=[], held=set(), busy=None, bad_footprint=None)
     original_footprint = srv.compute_footprint
 

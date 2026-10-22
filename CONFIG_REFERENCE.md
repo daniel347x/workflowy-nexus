@@ -28,6 +28,8 @@ Resolution order (first match wins):
 | `websocket` | object | no | GLIMPSE WebSocket server settings (currently hardcoded to localhost:8765 on the server side; this section is reserved for future configurability). |
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
+| `admission` | object | no | Configurable post-terminal CARTO memory cooldown. |
+| `governance` | object | no | Existing short governor-lock budget and unchanged Cartographer deletion thresholds. |
 | `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
 | `mutationLockLongLivedRetryAfterSeconds` | float | no | Default 60.0, positive; retry advice for long-lived holders and Cartographer launch conflicts when no usable completion estimate exists. It never expires, releases or kills a holder, and it is not an acquisition wait bound. |
 
@@ -75,6 +77,22 @@ These fields are only consumed by `glimpse_deploy_trampoline.py`. **Most users s
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `cartoJobMaxAgeSeconds` | int | `3600` | How long completed CARTO_REFRESH job artifacts are kept on disk before the server's GC pass removes them. Default 1 hour. |
+
+### `admission`
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `cooldown_seconds` | float | `60.0` | Nonnegative; post-terminal CARTO cooldown. |
+
+The post-terminal CARTO cooldown lives only in memory and is lost on daemon restart. Q3 release creates no cooldown. The retired `start_grace_seconds`, `spawn_grace_seconds` and `orphan_grace_seconds` keys are accepted and discarded on read; they are not emitted or used. No new environment aliases are added.
+
+### `governance`
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `mutex_wait_seconds` | float | `10.0` | Positive; the existing short governor-lock budget, not a job or hold lifetime. |
+| `cartoFolderFileDeleteThreshold` | int | `10` | Nonnegative; unchanged alias of `carto_folder_file_delete_threshold`. |
+| `cartoReconcileDeleteThreshold` | int | `100` | Nonnegative; unchanged alias of `carto_reconcile_delete_threshold`. |
 
 ## Environment variable overrides
 

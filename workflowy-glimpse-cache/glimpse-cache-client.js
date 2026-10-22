@@ -3185,7 +3185,9 @@
             if (!request.success) {
               console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_cancel_job_result error:`, request.error);
             }
-            // No further action required; the next carto_list_jobs poll will update the UI.
+            // Surface the pending/stop acknowledgement on the shared transient
+            // feedback line; the next carto_list_jobs poll still owns the list.
+            handleCartoLaunchResult(request);
           } else if (request.action === 'carto_clear_job_history_result') {
             if (!request.success) {
               console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history_result error:`, request.error);
@@ -4995,7 +4997,7 @@
   //   id=carto-launch-feedback@handleCartoLaunchResult,
   //   slice_labels=ra-carto-jobs,
   //   kind=ast,
-  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates a persistent job row.,
+  //   comment=Shared transient refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5) and the carto_cancel_job result. Surfaces launch refusals that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, launch preflight failures and success acks; for a cancel it distinguishes a failed request from a pending cooperative stop (modern cancellation_pending marker or the legacy kill_refused_in_process_job outcome), an already-stopped job (cooperative/already_terminal) and any other acknowledgement, and never claims a stop it has not seen. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates or edits a persistent job row, disables polling, or adds a second timer.,
   // ]
   function handleCartoLaunchResult(message) {
     if (!message) return;
@@ -5011,7 +5013,23 @@
       ? String(conflict.footprint.path)
       : (conflict && conflict.path ? String(conflict.path) : '');
 
-    if (message.success === true) {
+    if (message.action === 'carto_cancel_job_result') {
+      // CF-38: a cancel reply is NOT a launch ack. A pending cooperative stop
+      // (modern marker or the legacy in-process outcome) must never be shown
+      // as stopped; only the cooperative/already_terminal outcomes may say so.
+      const jobId = message.job_id || '';
+      if (message.success !== true) {
+        text = `Cancellation request failed: ${err || 'Unknown error'}`;
+      } else if (message.cancellation_pending === true
+          || message.outcome === 'kill_refused_in_process_job') {
+        text = `Cancellation pending for job ${jobId}; waiting for a safe stop. Poll job.status.`;
+      } else if (message.outcome === 'cooperative'
+          || message.outcome === 'already_terminal') {
+        text = `Job ${jobId} has stopped.`;
+      } else {
+        text = `Cancellation requested for job ${jobId}; poll job.status.`;
+      }
+    } else if (message.success === true) {
       if (message.deduplicated) {
         text = `Already running — reused job ${message.job_id || ''}.`;
       } else {

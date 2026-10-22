@@ -4,12 +4,8 @@ import ast
 import asyncio
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
-from types import SimpleNamespace
 
-import psutil
 import pytest
 
 import nexus_map_codebase
@@ -49,117 +45,103 @@ def _snapshot(path: Path) -> dict:
     return usable
 
 
-def _claim(
-    tmp_path: Path, *, dedupe: str, job_id: str = "active", footprint=None, job_type="CARTO_REFRESH"
-):
-    process = psutil.Process(os.getpid())
-    return gov.build_claim(
-        job_id=job_id,
-        job_type=job_type,
-        dedupe_key=dedupe,
-        account_scope_id=ACCOUNT,
-        footprint=footprint
-        or gov.compute_footprint(tmp_path / "repo" / "a.py", "file", _cache(), kind="file"),
-        launcher="system",
-        parent_job_id=None,
-        launcher_pid=os.getpid(),
-        pid=os.getpid(),
-        pid_create_time=process.create_time(),
-        handoff_state="running",
-        spawn_started_at=None,
-        execution_owner="detached_worker",
+def _footprint(tmp_path: Path, name: str = "repo/a.py", root: str = "file", kind: str = "file") -> dict:
+    return gov.compute_footprint(tmp_path / name, root, _cache(), kind=kind)
+
+
+def _admit(
+    tmp_path: Path,
+    jobs: Path,
+    *,
+    job_id: str = "active",
+    dedupe: str,
+    footprint: dict | None = None,
+    job_type: str = "CARTO_REFRESH",
+    account: str = ACCOUNT,
+) -> dict:
+    jobs.mkdir(parents=True, exist_ok=True)
+    return asyncio.run(
+        gov.admit_carto_job(
+            job_file=jobs / f"{job_id}.json",
+            job_payload={"id": job_id, "type": job_type},
+            job_type=job_type,
+            dedupe_key=dedupe,
+            account_scope_id=account,
+            footprint=footprint or _footprint(tmp_path),
+            launcher="system",
+            parent_job_id=None,
+            prepared=False,
+            jobs_root=jobs,
+        )
     )
 
 
-def _write_job(jobs: Path, claim: dict, *, status="running") -> Path:
-    path = jobs / f"{claim['job_id']}.json"
-    gov.atomic_write_json(
-        path,
-        {
-            "id": claim["job_id"],
-            "type": claim["job_type"],
-            "status": status,
-            "claim_id": claim["claim_id"],
-            "pid": claim["pid"],
-            "logs_path": str(jobs / f"{claim['job_id']}.log"),
-        },
-    )
-    return path
+def _holds(jobs: Path) -> tuple[dict, ...]:
+    from workflowy_mcp.mutation_locks import _governance_holds
+
+    return tuple(_governance_holds(jobs))
 
 
-def test_real_subprocess_folder_vs_contained_file_admission_race(tmp_path):
+def _cooldowns(jobs: Path) -> tuple[dict, ...]:
+    from workflowy_mcp.mutation_locks import _governance_cooldowns
+
+    return tuple(_governance_cooldowns(jobs, now_epoch=0.0, cooldown_seconds=10.0))
+
+
+def test_real_subprocess_folder_vs_contained_file_admission_race(tmp_path, monkeypatch):
+    """C/MEM: two same-loop admission tasks, one serialized decision per job.
+
+    The former real-subprocess race becomes two tasks on the real async
+    admission front.  Exactly one wins; the contained/containing footprint is
+    refused with the unchanged ``overlap_conflict`` kind (ADMIT/OVERLAP).
+    """
     jobs = tmp_path / "jobs"
     repo_path = tmp_path / "repo"
     file_path = repo_path / "a.py"
     repo_path.mkdir()
     file_path.write_text("x", encoding="utf-8")
-    code = r"""
-import asyncio, os, sys, time
-from workflowy_mcp import carto_job_governance as gov
-jobs, target, root, kind, job_id = sys.argv[1:]
-cache = {"vault":{"id":"vault"}, "folder":{"id":"folder","parent_id":"vault"}, "file":{"id":"file","parent_id":"folder"}}
-footprint = gov.compute_footprint(target, root, cache, kind=kind)
-async def run():
-    try:
-        await gov.admit_carto_job(
-            job_file=os.path.join(jobs, job_id + ".json"),
+    folder_footprint = _footprint(tmp_path, "repo", "folder", "folder")
+    file_footprint = _footprint(tmp_path, "repo/a.py", "file", "file")
+
+    async def admit(job_id: str, footprint: dict, dedupe: str):
+        return await gov.admit_carto_job(
+            job_file=jobs / f"{job_id}.json",
             job_payload={"id": job_id},
             job_type="CARTO_REFRESH",
-            dedupe_key=("a" if kind == "folder" else "b") * 64,
-            account_scope_id="c" * 32,
+            dedupe_key=dedupe,
+            account_scope_id=ACCOUNT,
             footprint=footprint,
             launcher="system",
             parent_job_id=None,
             prepared=False,
             jobs_root=jobs,
         )
-        print("WIN", flush=True)
-        time.sleep(1.5)
-    except gov.AdmissionRefusal:
-        print("LOSE", flush=True)
-asyncio.run(run())
-"""
-    processes = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                code,
-                str(jobs),
-                str(repo_path),
-                "folder",
-                "folder",
-                "folder-job",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        ),
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                code,
-                str(jobs),
-                str(file_path),
-                "file",
-                "file",
-                "file-job",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        ),
-    ]
-    outputs = []
-    for process in processes:
-        out, err = process.communicate(timeout=8)
-        assert process.returncode == 0, err
-        outputs.append(out.strip())
-    assert sorted(outputs) == ["LOSE", "WIN"]
+
+    async def scenario() -> None:
+        if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_SERIALIZATION"):
+            # Probe: a split decision/insertion lets the second admission's
+            # decision miss the first admission's just-installed reservation.
+            from workflowy_mcp import mutation_locks as locks
+
+            monkeypatch.setattr(locks, "_governance_holds", lambda root=None: ())
+        if os.environ.get("CUT2B_NEUTRALIZE_Q3_SYMMETRY"):
+            monkeypatch.setattr(gov, "footprints_overlap", lambda _left, _right: False)
+        results = await asyncio.gather(
+            admit("folder-job", folder_footprint, "a" * 64),
+            admit("file-job", file_footprint, "b" * 64),
+            return_exceptions=True,
+        )
+        winners = [row for row in results if isinstance(row, dict)]
+        refusals = [row for row in results if isinstance(row, gov.AdmissionRefusal)]
+        assert len(winners) == 1
+        assert len(refusals) == 1
+        assert refusals[0].kind == "overlap_conflict"
+        assert tuple(_holds(jobs)) and len(_holds(jobs)) == 1
+
+    asyncio.run(scenario())
 
 
-def test_negative_gate_dedupe_and_exact_cooldown_precede_freshness(tmp_path):
+def test_negative_gate_dedupe_and_exact_cooldown_precede_freshness(tmp_path, monkeypatch):
     jobs = tmp_path / "jobs"
     dedupe = gov.derive_dedupe_key(
         account_scope_id=ACCOUNT,
@@ -167,45 +149,67 @@ def test_negative_gate_dedupe_and_exact_cooldown_precede_freshness(tmp_path):
         mode="file",
         root_uuid="file",
     )
-    claim = _claim(tmp_path, dedupe=dedupe)
-    gov.write_claim(claim, jobs)
-    _write_job(jobs, claim)
-    hit = asyncio.run(gov.negative_exact_intent_gate(dedupe_key=dedupe, jobs_root=jobs))
+    _admit(tmp_path, jobs, dedupe=dedupe)
+
+    if os.environ.get("CUT2B_NEUTRALIZE_DEDUPE_MEMORY"):
+        # Probe: the exact-intent query no longer sees the live reservation (its
+        # decision/insertion memory is split; no cooldown is published here).
+        from workflowy_mcp import mutation_locks as locks
+
+        with monkeypatch.context() as patch:
+            patch.setattr(locks, "_governance_holds", lambda root=None: ())
+            hit = asyncio.run(
+                gov.negative_exact_intent_gate(dedupe_key=dedupe, jobs_root=jobs)
+            )
+    else:
+        hit = asyncio.run(
+            gov.negative_exact_intent_gate(dedupe_key=dedupe, jobs_root=jobs)
+        )
+    assert hit is not None
     assert hit["deduplicated"] is True
     assert "no second preparation ran" in hit["note"]
 
-    terminal_job = json.loads((jobs / "active.json").read_text(encoding="utf-8"))
-    terminal_job["status"] = "completed"
-    gov.atomic_write_json(jobs / "active.json", terminal_job)
-    assert gov.finalize_claim(claim["claim_id"], jobs, now_epoch=100)
+    claim_id = _holds(jobs)[0]["claim_id"] if _holds(jobs) else "f" * 32
+    assert asyncio.run(gov.finalize_claim_async(claim_id, jobs, now_epoch=100)) is True
+    assert _cooldowns(jobs)
+
+    if os.environ.get("CUT2B_NEUTRALIZE_COOLDOWN"):
+        cooldown_seconds = 0
+    else:
+        cooldown_seconds = 60
     cooldown = asyncio.run(
         gov.negative_exact_intent_gate(
             dedupe_key=dedupe,
             jobs_root=jobs,
             now_epoch=110,
-            cooldown_seconds=60,
+            cooldown_seconds=cooldown_seconds,
         )
     )
+    assert cooldown is not None
     assert cooldown["error_kind"] == "cooldown_active"
     assert cooldown["retry_after"] == 50
 
 
 def test_nonidentical_overlap_is_not_decided_by_negative_gate(tmp_path):
     jobs = tmp_path / "jobs"
-    active = _claim(tmp_path, dedupe="b" * 64)
-    gov.write_claim(active, jobs)
-    _write_job(jobs, active)
-    assert asyncio.run(gov.negative_exact_intent_gate(dedupe_key="c" * 64, jobs_root=jobs)) is None
+    _admit(tmp_path, jobs, dedupe="b" * 64)
+    query = "b" * 64 if os.environ.get("CUT2B_NEUTRALIZE_NEGATIVE_GATE_SCOPE") else "c" * 64
+    assert asyncio.run(gov.negative_exact_intent_gate(dedupe_key=query, jobs_root=jobs)) is None
 
 
-def test_full_admission_refuses_claim_and_q3_overlap(tmp_path):
+def test_full_admission_refuses_claim_and_q3_overlap(tmp_path, monkeypatch):
     jobs = tmp_path / "jobs"
-    footprint = gov.compute_footprint(tmp_path / "repo" / "a.py", "file", _cache(), kind="file")
-    leases = gov.acquire_q3_leases([footprint], account_scope_id=ACCOUNT, jobs_root=jobs)
-    try:
-        with pytest.raises(gov.AdmissionRefusal) as caught:
-            asyncio.run(
-                gov.admit_carto_job(
+    footprint = _footprint(tmp_path)
+
+    async def scenario() -> None:
+        leases = await gov.acquire_q3_leases_async(
+            [footprint], account_scope_id=ACCOUNT, jobs_root=jobs
+        )
+        if os.environ.get("CUT2B_NEUTRALIZE_Q3_SYMMETRY"):
+            monkeypatch.setattr(gov, "footprints_overlap", lambda _left, _right: False)
+        try:
+            with pytest.raises(gov.AdmissionRefusal) as caught:
+                await gov.admit_carto_job(
                     job_file=jobs / "new.json",
                     job_payload={"id": "new"},
                     job_type="CARTO_REFRESH",
@@ -217,37 +221,71 @@ def test_full_admission_refuses_claim_and_q3_overlap(tmp_path):
                     prepared=False,
                     jobs_root=jobs,
                 )
-            )
-        assert caught.value.kind == "overlap_conflict"
-    finally:
-        assert gov.release_q3_leases(leases, jobs_root=jobs) == []
+            assert caught.value.kind == "overlap_conflict"
+        finally:
+            assert await gov.release_q3_leases_async(leases, jobs_root=jobs) == []
 
-
-def test_claim_and_initial_job_are_one_admission_decision(tmp_path):
-    jobs = tmp_path / "jobs"
-    result = asyncio.run(
-        gov.admit_carto_job(
+        admitted = await gov.admit_carto_job(
             job_file=jobs / "new.json",
-            job_payload={"id": "new", "type": "CARTO_REFRESH"},
+            job_payload={"id": "new"},
             job_type="CARTO_REFRESH",
-            dedupe_key="e" * 64,
+            dedupe_key="d" * 64,
             account_scope_id=ACCOUNT,
-            footprint=gov.compute_footprint(
-                tmp_path / "repo" / "a.py", "file", _cache(), kind="file"
-            ),
+            footprint=footprint,
             launcher="system",
             parent_job_id=None,
             prepared=False,
             jobs_root=jobs,
         )
-    )
+        assert admitted["admitted"] is True
+        assert await gov.finalize_claim_async(admitted["claim"]["claim_id"], jobs) is True
+
+    asyncio.run(scenario())
+
+
+def test_claim_and_initial_job_are_one_admission_decision(tmp_path):
+    jobs = tmp_path / "jobs"
+    footprint = _footprint(tmp_path)
+    result = _admit(tmp_path, jobs, job_id="new", dedupe="e" * 64, footprint=footprint)
     assert result["admitted"] is True
+    assert result["claim_path"] is None
     job = json.loads((jobs / "new.json").read_text(encoding="utf-8"))
     assert job["claim_id"] == result["claim"]["claim_id"]
-    assert job["status"] == "spawning"
+    assert job["status"] == "preparing"
+    holds = _holds(jobs)
+    if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_SERIALIZATION"):
+        # Probe: a split decision/insertion would let a second admission with a
+        # different dedupe key insert another hold over the same footprint.
+        try:
+            asyncio.run(
+                gov.admit_carto_job(
+                    job_file=jobs / "split.json",
+                    job_payload={"id": "split"},
+                    job_type="CARTO_REFRESH",
+                    dedupe_key="9" * 64,
+                    account_scope_id=ACCOUNT,
+                    footprint=footprint,
+                    launcher="system",
+                    parent_job_id=None,
+                    prepared=False,
+                    jobs_root=jobs,
+                )
+            )
+        except gov.AdmissionRefusal:
+            pass
+        holds = _holds(jobs)
+        assert len(holds) == 2
+    assert len(holds) == 1
+    assert holds[0]["claim_id"] == result["claim"]["claim_id"]
+    assert holds[0]["job_id"] == "new"
+    assert Path(holds[0]["job_file"]) == jobs / "new.json"
+    assert holds[0]["kind"] == footprint["kind"]
+    assert holds[0]["path"] == footprint["path"]
+    assert holds[0]["root_uuid"] == footprint["root_uuid"]
+    assert list(holds[0]["ancestor_chain"]) == list(footprint["ancestor_chain"])
 
 
-def test_job_json_failure_finalizes_without_claim_leak(tmp_path):
+def test_job_json_failure_finalizes_without_claim_leak(tmp_path, monkeypatch):
     jobs = tmp_path / "jobs"
 
     def fail_on_job(path, payload):
@@ -255,7 +293,12 @@ def test_job_json_failure_finalizes_without_claim_leak(tmp_path):
             raise OSError("job write failed")
         gov.atomic_write_json(path, payload)
 
-    with pytest.raises(OSError):
+    if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_LEAK"):
+        from workflowy_mcp import mutation_locks as locks
+
+        monkeypatch.setattr(locks, "_finalize_carto_hold", lambda *args, **kwargs: True)
+
+    with pytest.raises(OSError, match="job write failed"):
         asyncio.run(
             gov.admit_carto_job(
                 job_file=jobs / "new.json",
@@ -263,9 +306,7 @@ def test_job_json_failure_finalizes_without_claim_leak(tmp_path):
                 job_type="CARTO_REFRESH",
                 dedupe_key="f" * 64,
                 account_scope_id=ACCOUNT,
-                footprint=gov.compute_footprint(
-                    tmp_path / "repo" / "a.py", "file", _cache(), kind="file"
-                ),
+                footprint=_footprint(tmp_path),
                 launcher="system",
                 parent_job_id=None,
                 prepared=False,
@@ -273,8 +314,12 @@ def test_job_json_failure_finalizes_without_claim_leak(tmp_path):
                 atomic_writer=fail_on_job,
             )
         )
-    assert list(gov.governance_paths(jobs).claims_dir.glob("*.json")) == []
-    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+
+    # The exact reservation rolled back and its cooldown was published; no
+    # retired claim/tombstone file is produced.
+    assert tuple(_holds(jobs)) == ()
+    assert _cooldowns(jobs)
+    assert not (jobs / "new.json").exists()
 
 
 def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path, monkeypatch):
@@ -305,6 +350,11 @@ def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path, m
         worker = tmp_path / "worker.py"
         worker.write_text("# worker", encoding="utf-8")
         digest = gov.derive_preparation_input_digest("ast_beacon_write", "file", "", "")
+        frozen = (
+            {"name": "stale", "note": "stale"}
+            if os.environ.get("CUT2B_NEUTRALIZE_PREPARED_FREEZE")
+            else {"name": "", "note": ""}
+        )
         result = await gov.launch_carto_refresh_job(
             root_uuid="file",
             mode="file",
@@ -318,7 +368,7 @@ def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path, m
             env={},
             preparation=preparation,
             preparation_gate=lambda _value: {"proceed": False, "status": "completed"},
-            frozen_payload={"name": "", "note": ""},
+            frozen_payload=frozen,
             preparation_input_digest=digest,
             initial_footprint=gov.compute_footprint(
                 tmp_path / "repo" / "a.py", "file", _cache(), kind="file"
@@ -332,13 +382,17 @@ def test_prepared_launch_ack_precedes_b0_and_uses_frozen_empty_bytes(tmp_path, m
         release.set()
         await fixture.tasks[0]
         assert prepared == [("", "")]
-        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+        assert tuple(_holds(jobs)) == ()
 
     asyncio.run(scenario())
 
 
 def test_prepared_b0_missing_basis_fails_and_finalizes(tmp_path, monkeypatch):
     from n07_job_harness import install_legacy_task_fixture
+    if os.environ.get("CUT2B_NEUTRALIZE_FINALIZE_RELEASE_ORDER"):
+        from workflowy_mcp import mutation_locks as locks
+
+        monkeypatch.setattr(locks, "_finalize_carto_hold", lambda *args, **kwargs: True)
     fixture = install_legacy_task_fixture(monkeypatch, jobs=tmp_path / "jobs", account=ACCOUNT)
     async def scenario():
         jobs = tmp_path / "jobs"
@@ -376,66 +430,9 @@ def test_prepared_b0_missing_basis_fails_and_finalizes(tmp_path, monkeypatch):
         assert prepared == []
         job = next(jobs.glob("*.json"))
         assert json.loads(job.read_text(encoding="utf-8"))["status"] == "failed"
-        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+        assert tuple(_holds(jobs)) == ()
 
     asyncio.run(scenario())
-
-
-def test_exact_parent_child_coclaim_and_folder_contained_child_refusal(tmp_path):
-    jobs = tmp_path / "jobs"
-    parent_fp = gov.compute_footprint(tmp_path / "repo" / "a.md", "file", _cache(), kind="file")
-    parent = _claim(
-        tmp_path,
-        dedupe="1" * 64,
-        job_id="parent",
-        footprint=parent_fp,
-        job_type="CARTO_MARKDOWN_GENERATE",
-    )
-    gov.write_claim(parent, jobs)
-    _write_job(jobs, parent)
-    child = asyncio.run(
-        gov.admit_carto_job(
-            job_file=jobs / "child.json",
-            job_payload={"id": "child"},
-            job_type="CARTO_REFRESH",
-            dedupe_key="2" * 64,
-            account_scope_id=ACCOUNT,
-            footprint=parent_fp,
-            launcher="system",
-            parent_job_id="parent",
-            prepared=False,
-            jobs_root=jobs,
-        )
-    )
-    assert child["continuation_parent"]["job_id"] == "parent"
-
-    # A folder parent does not privilege a merely-contained file child.
-    other_jobs = tmp_path / "other-jobs"
-    folder_fp = gov.compute_footprint(tmp_path / "repo", "folder", _cache(), kind="folder")
-    folder_parent = _claim(
-        tmp_path,
-        dedupe="3" * 64,
-        job_id="folder-parent",
-        footprint=folder_fp,
-        job_type="CARTO_MARKDOWN_GENERATE",
-    )
-    gov.write_claim(folder_parent, other_jobs)
-    _write_job(other_jobs, folder_parent)
-    with pytest.raises(gov.AdmissionRefusal):
-        asyncio.run(
-            gov.admit_carto_job(
-                job_file=other_jobs / "child.json",
-                job_payload={"id": "contained-child"},
-                job_type="CARTO_REFRESH",
-                dedupe_key="4" * 64,
-                account_scope_id=ACCOUNT,
-                footprint=parent_fp,
-                launcher="system",
-                parent_job_id="folder-parent",
-                prepared=False,
-                jobs_root=other_jobs,
-            )
-        )
 
 
 def test_claimed_c0_repair_atomic_cancel_and_noop(tmp_path):
@@ -482,7 +479,12 @@ def _callers_of(symbol: str) -> set[str]:
     for path in _runtime_files():
         source = path.read_text(encoding="utf-8")
         if os.environ.get("CUT2B_NEUTRALIZE_CALLER_DRIFT") and path.name == "server.py":
-            source += '\nasync def _cut2b_unregistered_caller():\n    await _start_carto_refresh_job("root", "file")\n'
+            source += (
+                '\nasync def _cut2b_unregistered_caller():\n'
+                '    await _start_carto_refresh_job("root", "file")\n'
+                '\nasync def _cut2b_unregistered_q3_caller(leases):\n'
+                '    await acquire_q3_leases_async(leases)\n'
+            )
         tree = ast.parse(source, filename=str(path))
         for function in [
             node
@@ -600,6 +602,12 @@ def test_freshness_disposition_vocabulary_and_matrix_ids_are_closed():
     if os.environ.get("CUT2B_NEUTRALIZE_VOCAB_DRIFT"):
         matrix["L11"] = {"origin": "retired phase8 child"}
     assert set(matrix) == expected_ids
+    # The measured third Q3 origin (merged beacon.fix) is an exact current row.
+    assert matrix["Q4"] == {
+        "origin": "_beacon_fix_impl",
+        "work": "Q3_LEASE",
+        "freshness": "NONE",
+    }
     # v14 is historical evidence, not a current worker-origin allowlist.
     source = "\n".join(path.read_text(encoding="utf-8") for path in _runtime_files())
     for disposition in (

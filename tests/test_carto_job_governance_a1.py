@@ -11,7 +11,6 @@ import threading
 import time
 from pathlib import Path
 
-import psutil
 import pytest
 
 from workflowy_mcp import carto_job_governance as gov
@@ -19,7 +18,6 @@ from workflowy_mcp import carto_job_governance as gov
 ACCOUNT_A = "a" * 32
 ACCOUNT_B = "b" * 32
 DEDUPE_A = "c" * 64
-DEDUPE_B = "d" * 64
 
 
 def _cache() -> dict[str, dict]:
@@ -38,54 +36,42 @@ def _footprint(tmp_path: Path, name: str = "repo/file.py", root: str = "file-a")
     return gov.compute_footprint(tmp_path / name, root, _cache(), kind="file")
 
 
-def _claim(
+def _admit(
     tmp_path: Path,
+    jobs: Path,
     *,
     job_id: str = "carto-refresh-file-test",
-    account: str = ACCOUNT_A,
-    footprint: dict | None = None,
-    pid: int | None = None,
-    create_time: float | None = None,
-    state: str = "running",
-    spawn_started_at: str | None = None,
-    status_type: str = "CARTO_REFRESH",
     dedupe: str = DEDUPE_A,
+    footprint: dict | None = None,
+    job_type: str = "CARTO_REFRESH",
 ) -> dict:
-    current = psutil.Process(os.getpid())
-    return gov.build_claim(
-        job_id=job_id,
-        job_type=status_type,
-        dedupe_key=dedupe,
-        account_scope_id=account,
-        footprint=footprint or _footprint(tmp_path),
-        launcher="system",
-        parent_job_id=None,
-        launcher_pid=os.getpid(),
-        pid=pid or os.getpid(),
-        pid_create_time=create_time if create_time is not None else current.create_time(),
-        handoff_state=state,
-        spawn_started_at=spawn_started_at,
-        execution_owner="detached_worker" if state == "running" else "launcher",
+    jobs.mkdir(parents=True, exist_ok=True)
+    return asyncio.run(
+        gov.admit_carto_job(
+            job_file=jobs / f"{job_id}.json",
+            job_payload={"id": job_id, "type": job_type},
+            job_type=job_type,
+            dedupe_key=dedupe,
+            account_scope_id=ACCOUNT_A,
+            footprint=footprint or _footprint(tmp_path),
+            launcher="system",
+            parent_job_id=None,
+            prepared=False,
+            jobs_root=jobs,
+        )
     )
 
 
-def _write_job(jobs_root: Path, payload: dict, name: str = "job.json") -> Path:
-    path = jobs_root / name
-    gov.atomic_write_json(path, payload)
-    return path
+def _holds(jobs: Path) -> tuple[dict, ...]:
+    from workflowy_mcp.mutation_locks import _governance_holds
+
+    return tuple(_governance_holds(jobs))
 
 
-def _job(
-    job_id: str, *, status: str = "running", pid: int | None = None, created_at: str | None = None
-) -> dict:
-    return {
-        "id": job_id,
-        "type": "CARTO_REFRESH",
-        "status": status,
-        "pid": os.getpid() if pid is None else pid,
-        "created_at": created_at or gov.utc_now_iso(),
-        "updated_at": gov.utc_now_iso(),
-    }
+def _cooldowns(jobs: Path) -> tuple[dict, ...]:
+    from workflowy_mcp.mutation_locks import _governance_cooldowns
+
+    return tuple(_governance_cooldowns(jobs, now_epoch=0.0, cooldown_seconds=10.0))
 
 
 def test_jobs_root_uses_authoritative_config_helper(monkeypatch, tmp_path):
@@ -94,63 +80,108 @@ def test_jobs_root_uses_authoritative_config_helper(monkeypatch, tmp_path):
     assert gov.get_jobs_root() == expected
     paths = gov.governance_paths()
     assert paths.jobs_root == expected
-    assert paths.admission_mutex == expected / "admission.mutex"
-    assert paths.claims_dir.parent == expected
-    assert paths.leases_dir.parent == expected
 
 
 def test_mutex_exclusion_and_busy_taxonomy_across_real_subprocesses(tmp_path):
-    lock_path = tmp_path / "admission.mutex"
+    """M: drive the actual singleton guard on one isolated ``writer.lock``.
+
+    Admission serialization now lives in memory; this row keeps the real
+    two-process exhaustion for the sole writer guard, with the unchanged
+    busy-vs-unavailable authority assertions.
+    """
+    from workflowy_mcp.coherence.paths import writer_lock_path
+
+    runtime = tmp_path / "guard-runtime"
+    jobs_root = runtime / "cartographer_jobs"
+    scope = gov.derive_account_scope_id(
+        gov.normalize_api_base_url("https://workflowy.com/api/v1"),
+        "writer-guard-key",
+    )
+    lock_path = writer_lock_path(scope, jobs_root)
+    env = {**os.environ, "WORKFLOWY_MCP_TEST_RUNTIME_DIR": str(runtime)}
     holder_code = """
-import sys, time
-from workflowy_mcp.carto_job_governance import os_lock
-with os_lock(sys.argv[1], timeout_seconds=2):
-    print('ACQUIRED', flush=True)
-    time.sleep(3.0)
+import time
+from pydantic import SecretStr
+from workflowy_mcp.models.config import ServerConfig
+from workflowy_mcp.server_bootstrap import acquire_single_writer_guard
+acquire_single_writer_guard(ServerConfig(
+    workflowy_api_key=SecretStr('writer-guard-key'),
+    workflowy_api_url='https://workflowy.com/api/v1',
+))
+print('ACQUIRED', flush=True)
+time.sleep(3.0)
 """
     contender_code = """
-import sys
-from workflowy_mcp.carto_job_governance import os_lock, AdmissionBusyTimeoutError, AdmissionUnavailableError
+from pydantic import SecretStr
+from workflowy_mcp.models.config import ServerConfig
+from workflowy_mcp.server_bootstrap import (
+    SingleWriterBusyError,
+    SingleWriterUnavailableError,
+    acquire_single_writer_guard,
+)
+config = ServerConfig(
+    workflowy_api_key=SecretStr('writer-guard-key'),
+    workflowy_api_url='https://workflowy.com/api/v1',
+)
 try:
-    with os_lock(sys.argv[1], timeout_seconds=0.2, poll_seconds=0.02):
-        print('WRONGLY_ACQUIRED')
-except AdmissionBusyTimeoutError:
+    acquire_single_writer_guard(config)
+    print('WRONGLY_ACQUIRED')
+except SingleWriterBusyError:
     print('BUSY')
-except AdmissionUnavailableError:
+except SingleWriterUnavailableError:
     print('BROKEN')
 """
+    successor_code = """
+from pydantic import SecretStr
+from workflowy_mcp.models.config import ServerConfig
+from workflowy_mcp.server_bootstrap import acquire_single_writer_guard
+acquire_single_writer_guard(ServerConfig(
+    workflowy_api_key=SecretStr('writer-guard-key'),
+    workflowy_api_url='https://workflowy.com/api/v1',
+))
+print('ACQUIRED')
+"""
     holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, str(lock_path)],
+        [sys.executable, "-c", holder_code],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
     try:
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "ACQUIRED"
+        assert lock_path.exists()
+        if os.name == "nt":
+            assert lock_path.stat().st_size >= 1
         contender = subprocess.run(
-            [sys.executable, "-c", contender_code, str(lock_path)],
+            [sys.executable, "-c", contender_code],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=10,
             check=True,
+            env=env,
         )
         assert contender.stdout.strip() == "BUSY"
         assert "BROKEN" not in contender.stdout
     finally:
         holder.wait(timeout=5)
-    with gov.os_lock(lock_path, timeout_seconds=1):
-        assert lock_path.exists()
-        if os.name == "nt":
-            assert lock_path.stat().st_size >= 1
+    successor = subprocess.run(
+        [sys.executable, "-c", successor_code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+        env=env,
+    )
+    assert successor.stdout.strip() == "ACQUIRED"
 
 
 def test_mutex_broken_path_fails_closed_and_busy_timeout_is_distinct(tmp_path):
     parent_file = tmp_path / "not-a-directory"
     parent_file.write_text("x", encoding="utf-8")
     with pytest.raises(gov.AdmissionUnavailableError) as broken:
-        with gov.os_lock(parent_file / "admission.mutex", timeout_seconds=0):
-            pass
+        gov.acquire_os_lock(parent_file / "writer.lock", timeout_seconds=0)
     assert str(parent_file) in str(broken.value)
     assert not isinstance(broken.value, gov.AdmissionBusyTimeoutError)
 
@@ -161,26 +192,64 @@ def test_open_eacces_is_broken_even_though_windows_lock_eacces_is_busy(monkeypat
 
     monkeypatch.setattr(gov, "_open_lock_handle", denied)
     with pytest.raises(gov.AdmissionUnavailableError):
-        gov.acquire_os_lock(tmp_path / "admission.mutex", timeout_seconds=0.01)
+        gov.acquire_os_lock(tmp_path / "writer.lock", timeout_seconds=0.01)
 
 
 def test_async_mutex_wait_is_cancellation_aware(tmp_path):
-    lock_path = tmp_path / "admission.mutex"
+    """C: test-held in-process admission lock, ticker, cancel-aware wait and no
+    late transaction; no OS admission lock remains."""
+    jobs = tmp_path / "jobs"
 
-    async def scenario():
-        with gov.os_lock(lock_path):
-            started = time.monotonic()
+    async def scenario() -> None:
+        holding = asyncio.Event()
+        release = asyncio.Event()
 
-            async def cancelled():
-                return time.monotonic() - started > 0.08
+        async def holder() -> None:
+            async with gov.admission_lock(jobs):
+                holding.set()
+                await release.wait()
 
-            with pytest.raises(gov.MutexWaitCancelledError):
-                await gov.acquire_os_lock_async(
-                    lock_path,
-                    timeout_seconds=1,
-                    poll_seconds=0.01,
-                    cancel_check=cancelled,
-                )
+        holder_task = asyncio.create_task(holder())
+        await holding.wait()
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(ticker())
+        started = time.monotonic()
+
+        def cancelled() -> bool:
+            return time.monotonic() - started > 0.08
+
+        if os.environ.get("CUT2B_NEUTRALIZE_CANCEL_WAIT"):
+            # Probe: the wait ignores cancellation.  Freeing the holder then
+            # enters the admissions span instead of raising the cancel error.
+            cancel_check = None
+            release.set()
+            await holder_task
+        else:
+            cancel_check = cancelled
+        with pytest.raises(gov.MutexWaitCancelledError):
+            async with gov.admission_lock(
+                jobs,
+                timeout_seconds=1,
+                poll_seconds=0.01,
+                cancel_check=cancel_check,
+            ):
+                pytest.fail("admission body entered after cancellation")
+
+        assert ticks >= 5
+        assert tuple(_holds(jobs)) == ()
+        release.set()
+        await holder_task
+        stop.set()
+        await ticker_task
+        assert tuple(_holds(jobs)) == ()
 
     asyncio.run(scenario())
 
@@ -346,292 +415,112 @@ def test_cross_drive_paths_are_non_overlapping():
     assert not gov.footprints_overlap(a, b)
 
 
-def test_owner_liveness_truth_table_clock_independent():
-    """U01 P2: exact start-ticks/boot-id comparison, no epsilon; the stored
-    epoch create_time is never consulted."""
+def test_finalize_claim_is_token_safe_max_merges_and_deletes_only_after_tombstone(
+    tmp_path, monkeypatch
+):
+    """C (EXIT/COOL): the real memory finalizer is token-safe, removes the
+    exact reservation only after publishing cooldown, and never extends the
+    merged terminal timestamp.  File tombstone/delete ordering retires."""
+    jobs = tmp_path / "jobs"
+    admitted = _admit(tmp_path, jobs)
+    claim_id = admitted["claim"]["claim_id"]
+    assert admitted["claim_path"] is None
+    assert [hold["claim_id"] for hold in _holds(jobs)] == [claim_id]
 
-    current = gov.current_process_identity()
-    stored = gov.StoredOwnerIdentity(
-        pid=current.pid,
-        pid_create_time=current.create_time,
-        start_ticks=current.start_ticks,
-        boot_id=current.boot_id,
-    )
-    assert gov.classify_owner_liveness(stored) == "alive"
-    # The stored epoch create_time moving by whole seconds changes NOTHING —
-    # it is provenance, never authority (the retired defect classified this
-    # live owner dead).
-    moved_epoch = gov.StoredOwnerIdentity(
-        pid=current.pid,
-        pid_create_time=current.create_time + 1.0,
-        start_ticks=current.start_ticks,
-        boot_id=current.boot_id,
-    )
-    assert gov.classify_owner_liveness(moved_epoch) == "alive"
-    # A legacy artifact (no stable fields) with a live pid fails closed.
-    legacy = gov.StoredOwnerIdentity(
-        pid=current.pid, pid_create_time=current.create_time, start_ticks=None, boot_id=None
-    )
-    assert gov.classify_owner_liveness(legacy) == "unknown"
-    # A nonexistent pid is dead; a recycled pid (ticks differ) is dead.
-    assert gov.classify_owner_liveness(
-        gov.StoredOwnerIdentity(
-            pid=2**31 - 1, pid_create_time=1.0, start_ticks=1, boot_id=None
+    async def scenario() -> None:
+        # A stale label is an idempotent no-op and cannot remove this entry.
+        assert await gov.finalize_claim_async("f" * 32, jobs, now_epoch=100) is True
+        assert [hold["claim_id"] for hold in _holds(jobs)] == [claim_id]
+        assert await gov.finalize_claim_async(claim_id, jobs, now_epoch=100) is True
+        assert tuple(_holds(jobs)) == ()
+        first = _cooldowns(jobs)
+        assert len(first) == 1
+        assert gov._parse_time(first[0]["last_terminal_at"]) == 100
+
+        # A later/absent finalize cannot extend the max-merged timestamp.
+        assert await gov.finalize_claim_async(claim_id, jobs, now_epoch=200) is True
+        assert _cooldowns(jobs) == first
+        if os.environ.get("CUT2B_NEUTRALIZE_FINALIZE_RELEASE_ORDER"):
+            from workflowy_mcp import mutation_locks as locks
+
+            locks._LOCKS.cooldowns.clear()
+        assert _cooldowns(jobs) == first
+
+    asyncio.run(scenario())
+
+
+def test_partial_multi_target_q3_lease_create_failure_rolls_back_before_mutation(
+    tmp_path, monkeypatch
+):
+    """C: a blocked final target and duplicate targets insert nothing; the
+    provider is the real memory registry, not an injected write failure."""
+    jobs = tmp_path / "jobs"
+    first = _footprint(tmp_path, "one.py", "file-a")
+    second = _footprint(tmp_path, "two.py", "file-b")
+
+    async def scenario() -> None:
+        held = await gov.acquire_q3_leases_async(
+            [second], account_scope_id=ACCOUNT_A, jobs_root=jobs
         )
-    ) == "dead"
-    reused = gov.StoredOwnerIdentity(
-        pid=current.pid,
-        pid_create_time=current.create_time,
-        start_ticks=current.start_ticks + 1,
-        boot_id=current.boot_id,
-    )
-    assert gov.classify_owner_liveness(reused) == "dead"
+        if os.environ.get("CUT2B_NEUTRALIZE_Q3_ALL_OR_NONE"):
+            # Probe: insert the first target before validating the last one.
+            await gov.acquire_q3_leases_async(
+                [first], account_scope_id=ACCOUNT_A, jobs_root=jobs
+            )
+        try:
+            with pytest.raises(gov.GovernanceConflictError):
+                await gov.acquire_q3_leases_async(
+                    [first, second], account_scope_id=ACCOUNT_A, jobs_root=jobs
+                )
+        finally:
+            assert await gov.release_q3_leases_async(held, jobs_root=jobs) == []
 
-    def _unreadable(_pid):
-        raise PermissionError("denied")
+        with pytest.raises(gov.Q3LeaseAcquisitionError):
+            await gov.acquire_q3_leases_async(
+                [first, first], account_scope_id=ACCOUNT_A, jobs_root=jobs
+            )
+        assert tuple(_holds(jobs)) == ()
 
-    assert gov.classify_owner_liveness(stored, identity_reader=_unreadable) == "unknown"
-
-
-def test_claim_schema_requires_every_handoff_and_ownership_field(tmp_path):
-    claim = _claim(tmp_path)
-    assert set(gov.CLAIM_REQUIRED_FIELDS) <= set(claim)
-    for field in ("handoff_state", "spawn_started_at", "execution_owner"):
-        malformed = dict(claim)
-        malformed.pop(field)
-        with pytest.raises(ValueError, match="missing required"):
-            gov.validate_claim(malformed)
+    asyncio.run(scenario())
 
 
-def test_cancellation_sentinel_schema_and_atomic_crud(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    path = gov.create_cancellation_sentinel(
-        "carto-refresh-file-test",
-        "unit-test",
-        jobs_root,
-        requested_at=gov.utc_now_iso(100),
-    )
-    assert json.loads(path.read_text(encoding="utf-8")) == {
-        "requested_at": gov.utc_now_iso(100),
-        "requested_by": "unit-test",
-    }
-    assert (
-        gov.read_cancellation_sentinel("carto-refresh-file-test", jobs_root)["requested_by"]
-        == "unit-test"
-    )
-    with pytest.raises(ValueError, match="missing required"):
-        gov.validate_cancellation_sentinel({"requested_at": gov.utc_now_iso(100)})
-    gov.delete_cancellation_sentinel("carto-refresh-file-test", jobs_root)
-    assert gov.read_cancellation_sentinel("carto-refresh-file-test", jobs_root) is None
-
-
-def test_cross_account_tombstone_artifact_keys_do_not_collide(tmp_path):
-    jobs_root = tmp_path / "jobs"
+def test_q3_lease_overlap_is_symmetric_with_active_claim_and_other_lease(
+    tmp_path, monkeypatch
+):
+    """C/MEM (OVERLAP): the admitted job reservation and a live Q3 lease both
+    refuse an overlapping Q3 acquisition across accounts, symmetrically."""
+    jobs = tmp_path / "jobs"
     footprint = _footprint(tmp_path)
-    claim_a = _claim(tmp_path, account=ACCOUNT_A, footprint=footprint, job_id="job-a")
-    claim_b = _claim(tmp_path, account=ACCOUNT_B, footprint=footprint, job_id="job-b")
-    tomb_a = gov.build_tombstone_from_claim(claim_a, now_epoch=10)
-    tomb_b = gov.build_tombstone_from_claim(claim_b, now_epoch=10)
-    path_a = gov.write_tombstone_max_merge(tomb_a, jobs_root)
-    path_b = gov.write_tombstone_max_merge(tomb_b, jobs_root)
-    assert path_a != path_b
-    assert path_a.exists() and path_b.exists()
-    assert gov.read_tombstone(path_a)["account_scope_id"] == ACCOUNT_A
-    assert gov.read_tombstone(path_b)["account_scope_id"] == ACCOUNT_B
-
-
-def test_finalize_claim_is_token_safe_max_merges_and_deletes_only_after_tombstone(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    claim = _claim(tmp_path)
-    claim_path = gov.write_claim(claim, jobs_root)
-    assert not gov.finalize_claim("f" * 32, jobs_root)
-    assert claim_path.exists()
-
-    future = gov.build_tombstone_from_claim(claim, now_epoch=200)
-    tombstone_path = gov.write_tombstone_max_merge(future, jobs_root)
-    assert gov.finalize_claim(claim["claim_id"], jobs_root, now_epoch=100)
-    assert not claim_path.exists()
-    assert gov._parse_time(gov.read_tombstone(tombstone_path)["last_terminal_at"]) == 200
-
-
-def test_tombstone_write_failure_preserves_claim(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    claim = _claim(tmp_path)
-    claim_path = gov.write_claim(claim, jobs_root)
-
-    def fail_writer(_path, _payload):
-        raise OSError("unwritable")
-
-    assert not gov.finalize_claim(claim["claim_id"], jobs_root, atomic_writer=fail_writer)
-    assert claim_path.exists()
-    assert not gov.governance_paths(jobs_root).tombstones_dir.exists()
-
-
-def test_shared_sweep_spawn_grace_terminal_preservation_and_dead_claim_finalize(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    terminal_claim = _claim(tmp_path, job_id="terminal-job")
-    terminal_path = gov.write_claim(terminal_claim, jobs_root)
-    _write_job(jobs_root, _job("terminal-job", status="completed"), "terminal.json")
-
-    grace_claim = _claim(
-        tmp_path,
-        job_id="grace-job",
-        footprint=_footprint(tmp_path, "other.py", "file-b"),
-        state="spawning",
-        spawn_started_at=gov.utc_now_iso(995),
-        dedupe=DEDUPE_B,
+    admitted = _admit(
+        tmp_path, jobs, job_id="active", dedupe="c" * 64, footprint=footprint
     )
-    grace_path = gov.write_claim(grace_claim, jobs_root)
-    _write_job(jobs_root, _job("grace-job"), "grace.json")
-    status_writes: list[str] = []
 
-    def merge_writer(path, payload):
-        status_writes.append(payload["status"])
-        gov.atomic_write_json(path, payload)
-        return True
-
-    result = gov.sweep_region_governance(
-        jobs_root,
-        now_epoch=1000,
-        spawn_grace_seconds=60,
-        liveness_classifier=lambda _stored: "dead",
-        merge_writer=merge_writer,
-    )
-    assert terminal_claim["claim_id"] in result.reaped_claim_ids
-    assert not terminal_path.exists()
-    assert "failed" not in status_writes
-    assert grace_path.exists()
-    assert grace_claim in result.live_claims
-    assert gov.governance_paths(jobs_root).tombstones_dir.exists()
-
-
-def test_claimless_legacy_job_fallback_dead_unknown_and_pidless(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    dead_path = _write_job(jobs_root, _job("legacy-dead", pid=99999999), "dead.json")
-    unknown_path = _write_job(jobs_root, _job("legacy-unknown", pid=123), "unknown.json")
-    pidless = _job("legacy-pidless", pid=1, created_at=gov.utc_now_iso(100))
-    pidless.pop("pid")
-    pidless_path = _write_job(jobs_root, pidless, "pidless.json")
-
-    def classify(pid):
-        return "dead" if int(pid) == 99999999 else "unknown"
-
-    result = gov.sweep_region_governance(
-        jobs_root,
-        now_epoch=1000,
-        start_grace_seconds=30,
-        legacy_liveness_classifier=classify,
-    )
-    assert set(result.terminalized_claimless_job_ids) == {"legacy-dead", "legacy-pidless"}
-    assert gov._read_json(dead_path)["status"] == "failed"
-    assert gov._read_json(pidless_path)["status"] == "failed"
-    assert [job["id"] for job in result.claimless_conflicts] == ["legacy-unknown"]
-    assert gov._read_json(unknown_path)["status"] == "running"
-    assert not gov.governance_paths(jobs_root).tombstones_dir.exists()
-
-
-def test_unknown_claim_liveness_preserves_and_blocks(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    claim = _claim(tmp_path)
-    path = gov.write_claim(claim, jobs_root)
-    result = gov.sweep_region_governance(
-        jobs_root, liveness_classifier=lambda _stored: "unknown"
-    )
-    assert path.exists()
-    assert result.live_claims == [claim]
-    assert not result.reaped_claim_ids
-
-
-def test_verified_dead_q3_lease_reap_is_plain_delete_without_tombstone(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    lease = gov.build_q3_lease(
-        lease_id="1" * 32,
-        account_scope_id=ACCOUNT_A,
-        footprint=_footprint(tmp_path),
-        pid=os.getpid(),
-        pid_create_time=psutil.Process(os.getpid()).create_time(),
-    )
-    path = gov.write_q3_lease(lease, jobs_root)
-    result = gov.sweep_region_governance(
-        jobs_root, liveness_classifier=lambda _stored: "dead"
-    )
-    assert lease["lease_id"] in result.reaped_lease_ids
-    assert not path.exists()
-    assert not gov.governance_paths(jobs_root).tombstones_dir.exists()
-
-
-def test_unclassifiable_claim_tombstone_and_lease_are_preserved_fail_closed(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    paths = gov.governance_paths(jobs_root)
-    for directory, name in (
-        (paths.claims_dir, "broken.lock.json"),
-        (paths.tombstones_dir, "broken.json"),
-        (paths.leases_dir, "broken.lock.json"),
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / name).write_text("{not json", encoding="utf-8")
-    result = gov.sweep_region_governance(jobs_root, now_epoch=10_000)
-    assert len(result.unclassifiable_artifacts) == 3
-    assert all(Path(path).exists() for path in result.unclassifiable_artifacts)
-
-    with pytest.raises(gov.GovernanceStateUnclassifiableError):
-        gov.acquire_q3_leases(
-            [_footprint(tmp_path)], account_scope_id=ACCOUNT_A, jobs_root=jobs_root
-        )
-
-
-def test_partial_multi_target_q3_lease_create_failure_rolls_back_before_mutation(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    targets = [
-        _footprint(tmp_path, "one.py", "file-a"),
-        _footprint(tmp_path, "two.py", "file-b"),
-    ]
-    writes = 0
-    source_mutations: list[str] = []
-
-    def fail_second(path, payload):
-        nonlocal writes
-        writes += 1
-        if writes == 2:
-            raise OSError("second lease write failed")
-        gov.atomic_write_json(path, payload)
-
-    with pytest.raises(gov.Q3LeaseAcquisitionError) as exc_info:
-        gov.acquire_q3_leases(
-            targets,
-            account_scope_id=ACCOUNT_A,
-            jobs_root=jobs_root,
-            atomic_writer=fail_second,
-        )
-    assert writes == 2
-    assert source_mutations == []
-    lease_dir = gov.governance_paths(jobs_root).leases_dir
-    assert not list(lease_dir.glob("*.lock.json"))
-    assert exc_info.value.residual_paths == ()
-
-
-def test_q3_lease_overlap_is_symmetric_with_active_claim_and_other_lease(tmp_path):
-    jobs_root = tmp_path / "jobs"
-    footprint = _footprint(tmp_path)
-    claim = _claim(tmp_path, footprint=footprint)
-    gov.write_claim(claim, jobs_root)
-    with pytest.raises(gov.GovernanceConflictError):
-        gov.acquire_q3_leases(
-            [footprint],
-            account_scope_id=ACCOUNT_B,
-            jobs_root=jobs_root,
-            sweep_kwargs={"liveness_classifier": lambda _stored: "alive"},
-        )
-
-    # Remove the claim through the one exit door, then acquire a lease and show
-    # that an overlapping second Q3 operation refuses even across accounts.
-    assert gov.finalize_claim(claim["claim_id"], jobs_root)
-    leases = gov.acquire_q3_leases([footprint], account_scope_id=ACCOUNT_A, jobs_root=jobs_root)
-    try:
+    async def scenario() -> None:
+        if os.environ.get("CUT2B_NEUTRALIZE_Q3_SYMMETRY"):
+            monkeypatch.setattr(gov, "footprints_overlap", lambda _left, _right: False)
         with pytest.raises(gov.GovernanceConflictError):
-            gov.acquire_q3_leases([footprint], account_scope_id=ACCOUNT_B, jobs_root=jobs_root)
-    finally:
-        assert gov.release_q3_leases(leases, jobs_root=jobs_root) == []
+            await gov.acquire_q3_leases_async(
+                [footprint], account_scope_id=ACCOUNT_B, jobs_root=jobs
+            )
+
+        # Remove the reservation through the one exit door, then acquire a
+        # lease and show a second overlapping Q3 operation refuses across
+        # accounts while an exact release is permitted.
+        assert (
+            await gov.finalize_claim_async(admitted["claim"]["claim_id"], jobs) is True
+        )
+        leases = await gov.acquire_q3_leases_async(
+            [footprint], account_scope_id=ACCOUNT_A, jobs_root=jobs
+        )
+        try:
+            with pytest.raises(gov.GovernanceConflictError):
+                await gov.acquire_q3_leases_async(
+                    [footprint], account_scope_id=ACCOUNT_B, jobs_root=jobs
+                )
+        finally:
+            assert await gov.release_q3_leases_async(leases, jobs_root=jobs) == []
+
+    asyncio.run(scenario())
 
 
 def test_atomic_governance_writes_never_expose_torn_json(tmp_path):
@@ -666,6 +555,14 @@ def test_atomic_governance_writes_never_expose_torn_json(tmp_path):
     assert failures == []
 
 
+def _spawn_source_offenders(sources: dict[str, str]) -> list[str]:
+    return [
+        name
+        for name, source in sources.items()
+        if "--carto-job-file" in source or "popen_factory(" in source
+    ]
+
+
 def test_a1_is_wired_into_phase_c_production_launchers():
     import ast
     repo = Path(__file__).resolve().parents[1]
@@ -687,3 +584,15 @@ def test_a1_is_wired_into_phase_c_production_launchers():
     body = ast.get_source_segment(pipeline_source, pipeline_definitions["run_markdown_generate_pipeline"])
     assert "_run_phase8_refresh_inline" in body
     assert "_launch_phase8_refresh_via_authority" not in body
+
+    # No independent writer-process launcher remains reachable; a source-copy
+    # reintroduction of the retired spawn literal is rejected.
+    from test_n07_carto_fences import _n07_runtime_sources
+
+    sources = _n07_runtime_sources()
+    if os.environ.get("CUT2B_NEUTRALIZE_SPAWN_SITE"):
+        sources["src/workflowy_mcp/server.py"] += (
+            "\ndef _cut2b_restored_worker():\n"
+            "    return popen_factory(['--carto-job-file', 'job'])\n"
+        )
+    assert _spawn_source_offenders(sources) == []

@@ -1,15 +1,12 @@
 """Neutral isolated coherence/owner fixtures retained under a historical name.
 
-Real warm load/local publication, journal setup and lock holders use isolated roots.
+Real warm load/local publication and journal setup use isolated roots.
 The retired on-disk mutation-lease plane has no fixture carrier here.
 """
 
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
-import time
 from collections.abc import Iterable, Mapping
 from functools import wraps
 from pathlib import Path
@@ -179,67 +176,6 @@ def make_lease_env(
 
 def live_identity() -> gov.ProcessIdentity:
     return gov.current_process_identity()
-
-
-def dead_identity() -> gov.ProcessIdentity:
-    """Full clock-independent identity of a provably dead process (captured
-    while alive; the pid is gone by classification time)."""
-
-    process = subprocess.Popen([sys.executable, "-c", "pass"])
-    assert process.pid is not None
-    identity = gov.read_process_identity(process.pid)
-    process.wait(timeout=10)
-    # Give the OS a beat to reap the handle before classification.
-    time.sleep(0.05)
-    return identity
-
-
-# ---------------------------------------------------------------------------
-# Real-process OS-lock holder (A1 contention tests — the gov02 shape)
-# ---------------------------------------------------------------------------
-
-def admission_lock_holder(lock_path: Path, tmp_path: Path) -> tuple[subprocess.Popen, Path, Path]:
-    """Park one REAL subprocess inside an OS lock until released."""
-
-    ready = tmp_path / "lock-ready"
-    release = tmp_path / "lock-release"
-    code = r"""
-import sys, time
-from pathlib import Path
-from workflowy_mcp.carto_job_governance import acquire_os_lock
-lock_path, ready, release = map(Path, sys.argv[1:])
-held = acquire_os_lock(lock_path, timeout_seconds=5.0, poll_seconds=0.01)
-ready.write_text("ready", encoding="utf-8")
-try:
-    deadline = time.monotonic() + 10.0
-    while not release.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-finally:
-    held.release()
-"""
-    process = subprocess.Popen(
-        [sys.executable, "-c", code, str(lock_path), str(ready), str(release)],
-        cwd=Path(__file__).resolve().parents[1],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 5.0
-    while not ready.exists() and time.monotonic() < deadline:
-        if process.poll() is not None:
-            out, err = process.communicate()
-            raise AssertionError(f"lock holder exited early: {out}\n{err}")
-        time.sleep(0.01)
-    assert ready.exists()
-    return process, ready, release
-
-
-def finish_lock_holder(process: subprocess.Popen, release: Path) -> None:
-    """Release the parked holder and assert a clean exit."""
-
-    release.write_text("release", encoding="utf-8")
-    out, err = process.communicate(timeout=5)
-    assert process.returncode == 0, f"{out}\n{err}"
 
 
 def append_tx(

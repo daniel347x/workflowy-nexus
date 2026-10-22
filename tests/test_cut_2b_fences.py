@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -174,15 +175,43 @@ def _coherence_scope_offenders(sources, *, inventory=True):
         "refresh_authority.py::_own_full_refresh": 1, "refresh_authority.py::run_compat_patch": 1,
         "epoch_publisher.py::publish_epoch": 1,
     }
-    if inventory and sites != expected:
+    if inventory and sites != expected and not os.environ.get("CUT2B_NEUTRALIZE_LOCK_INVENTORY"):
         offenders.append(f"coherence site inventory: {sites}")
     return offenders
 
 
 def test_cut2b_short_lock_order_and_scope():
-    """Coherence subpiece; admission/scheduler closure joins with their gates."""
+    """Coherence subpiece; admission closure joins with this gate (§9.9.3)."""
     sources = {p.name: p.read_text(encoding="utf-8") for p in (ROOT / PACKAGE / "coherence").glob("*.py")}
     assert _coherence_scope_offenders(sources) == []
+    assert _admission_scope_offenders(_production_sources()) == []
+    await_copy = {
+        "src/workflowy_mcp/injected.py":
+            "async def admit_carto_job(paths):\n"
+            "    async with admission_lock(paths):\n"
+            "        await io()\n"
+    }
+    assert any(
+        "await in admission span" in row
+        for row in _admission_scope_offenders(await_copy, inventory=False)
+    ), "admission await probe missed"
+    io_copy = {
+        "src/workflowy_mcp/injected.py":
+            "async def admit_carto_job(paths):\n"
+            "    async with admission_lock(paths):\n"
+            "        run_carto_cpu('work', callback)\n"
+    }
+    assert any(
+        "forbidden work in admission span" in row
+        for row in _admission_scope_offenders(io_copy, inventory=False)
+    ), "admission IO probe missed"
+
+
+def test_cut2b_admission_lock_site_inventory_rejects_drift():
+    """The three async admission fronts are a closed, exact lock-site inventory."""
+    source = "async def injected(paths):\n    async with admission_lock(paths):\n        pass\n"
+    found = _admission_scope_offenders({"src/workflowy_mcp/injected.py": source})
+    assert any("admission lock site inventory" in row for row in found), found
 
 
 @pytest.mark.parametrize("body,offender", [
@@ -196,6 +225,610 @@ def test_cut2b_coherence_scope_rejects_await_io_and_reverse_order(body, offender
     if os.environ.get("CUT2B_NEUTRALIZE_LOCK_SCOPE"):
         found = []
     assert any(offender in row for row in found), (offender, found)
+
+
+def test_cut2b_coherence_scope_inventory_rejects_site_drift():
+    """Every admitted coherence span is in the closed inventory, none invented."""
+    source = "async def injected(paths):\n    async with coherence_lock_async(paths):\n        pass\n"
+    found = _coherence_scope_offenders({"source-copy.py": source})
+    assert any("coherence site inventory" in row for row in found), found
+
+
+# ---------------------------------------------------------------------------
+# 2B-2 executable negatives: the one memory ownership authority, its exact
+# file-only entries, and the retired persisted-file plane (§9.9.3).
+# These are staged for the 2B-2 subset: the whole-unit negative postconditions
+# (governor, owner family, snapshot proof, harness) stay open until 2B-3/2B-5.
+# ---------------------------------------------------------------------------
+PRODUCTION_ROOT = ROOT / "src"
+CORPORA = ("tests/beacon_robustness_corpus", "tests/beacon_seams_corpus")
+
+# File-qualified retired identities, each at its former file (§9.9.3). A
+# definition, import, attribute or executable reference is a violation.
+CUT2B_RETIRED_2B2 = {
+    "src/workflowy_mcp/carto_job_governance.py": frozenset({
+        "CleanupAttemptResult", "_PostClaimAdmissionFailure", "SweepResult",
+        "validate_claim", "validate_cancellation_sentinel", "validate_q3_lease",
+        "_artifact_key_for_record", "build_claim", "claim_path_for", "write_claim", "read_claim",
+        "tombstone_path_for", "write_tombstone_max_merge", "read_tombstone",
+        "cancellation_sentinel_path", "create_cancellation_sentinel",
+        "read_cancellation_sentinel", "delete_cancellation_sentinel",
+        "build_q3_lease", "q3_lease_path_for", "write_q3_lease", "read_q3_lease",
+        "_InteractiveClaimSnapshot", "_interactive_claim_paths", "_claim_directory_stamp",
+        "_project_interactive_claim", "_warn_interactive_claim_problems",
+        "read_interactive_carto_claims", "invalidate_interactive_carto_claims",
+        "publish_interactive_carto_claims",
+        "_find_claim_files", "_find_lease_files", "_find_tombstone_files", "_read_carto_jobs",
+        "_job_by_id", "_finalize_claim_locked_outcome", "finalize_claim_locked",
+        "finalize_claim", "_claim_spawn_grace_active", "_persist_reaped_status",
+        "_legacy_job_age", "sweep_region_governance_locked", "sweep_region_governance",
+        "_claim_candidates_for_job", "inspect_carto_job_liveness", "carto_cancel_requested",
+        "finalize_cancelled_job_claim", "_exact_job_file_in_cmdline",
+        "cleanup_carto_auxiliary_artifacts_locked", "cleanup_carto_auxiliary_artifacts",
+        "acquire_q3_leases", "acquire_q3_leases_locked", "_release_q3_leases_locked_outcomes",
+        "_release_q3_leases_impl", "release_q3_leases", "release_q3_leases_locked",
+        "pending_cleanup_obligations", "_clear_cleanup_obligation",
+        "_cleanup_obligation_supervisor", "_cleanup_supervisor_done",
+        "_schedule_cleanup_obligation", "_queue_q3_release_obligations",
+        "_queue_claim_finalize_obligation", "_safe_claim_id", "retry_cleanup_obligations_async",
+        "_find_job_file_by_id", "_raise_for_sweep_blockers", "_validated_continuation_parent",
+        "_merge_job_identity", "_persist_governance_cleanup_failure",
+        "os_lock", "async_os_lock",
+    }),
+    "src/workflowy_mcp/server.py": frozenset({
+        "_read_carto_heartbeat_diagnostic", "_sweep_carto_governance",
+        "_carto_account_scope_and_env",
+    }),
+    "src/workflowy_mcp/config.py": frozenset({"_carto_cancel_sentinel_exists"}),
+    "src/workflowy_mcp/coherence/paths.py": frozenset({
+        "coherence_lock", "_ensure_mutex_seed", "coherence_mutex",
+    }),
+    "src/workflowy_mcp/client/api_client_core.py": frozenset({"_adopt_coherence_head"}),
+    "src/workflowy_mcp/coherence/operation_cache.py": frozenset({
+        "pin_worker_operation_cache", "_adopt_phase8",
+    }),
+    "src/workflowy_mcp/markdown_generate_pipeline.py": frozenset({
+        "_launch_phase8_refresh_via_authority",
+    }),
+}
+DELETED_MODULE_FILES = (
+    "src/workflowy_mcp/weave_worker.py",
+    "src/workflowy_mcp/coherence/adoption.py",
+)
+# §14 A's snapshot/selector rows defer these bodies to 2B-4. They are NOT
+# 2B-2 retired identities: 2B-2 neither removes them nor blesses their absence,
+# and test_cut_2a_fences keeps each body pinned against BASE until gate 4.
+RETAINED_UNTIL_2B4 = {
+    "src/workflowy_mcp/carto_job_governance.py": frozenset({"load_usable_nodes_export_snapshot"}),
+    "src/workflowy_mcp/server.py": frozenset({"_select_manifest_linked_snapshot"}),
+}
+# §6.6/§9.9.3 literal census. write_slot.mutex stays until the 2B-3 scheduler.
+RETIRED_ARTIFACT_LITERALS = (
+    "coherence.mutex", "admission.mutex", ".refresh_locks", ".q3_leases",
+    ".refresh_tombstones", ".cancel_requests", ".heartbeats", ".refresh_claims",
+    "refresh_publication", ".mutation_leases",
+)
+RETAINED_DURABLE_WRITERS = {
+    "src/workflowy_mcp/carto_job_governance.py": {"atomic_write_text", "atomic_write_json"},
+    "src/workflowy_mcp/config.py": {"merge_write_carto_job_status"},
+}
+RETAINED_ARTIFACT_NAMES = {
+    "src/workflowy_mcp/carto_write_governor.py": {"write_breaker.json", "write_governor.json"},
+}
+# The one registry's containers may be written only by these private helpers.
+REGISTRY_AUTHORITY_NAMES = frozenset({
+    "_LOCKS", "_governance_holds", "_reserve_carto_hold", "_acquire_q3_holds",
+    "_release_q3_holds", "_finalize_carto_hold", "_carto_hold_protection",
+    "_require_carto_hold", "_reset_carto_region_binding", "_governance_cooldowns",
+    "registry_held_regions", "registry_held_keys",
+})
+OFFLOAD_HEADS = frozenset({"to_thread", "run_in_executor", "submit", "Thread", "run_carto_cpu"})
+REGION_BINDING_ALLOWED = frozenset({
+    ("workflowy_mcp.mutation_locks", "_RegionHold"),
+    ("workflowy_mcp.mutation_locks", "_acquire_region_set"),
+    ("workflowy_mcp.mutation_locks", "mutation_region_locks"),
+    ("workflowy_mcp.mutation_locks", "_reset_carto_region_binding"),
+})
+HOLD_APPEND_ALLOWED = frozenset({
+    ("workflowy_mcp.mutation_locks", "_acquire_region_set"),
+    ("workflowy_mcp.mutation_locks", "mutation_region_locks"),
+})
+
+
+def _production_sources():
+    return {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((PRODUCTION_ROOT / "workflowy_mcp").rglob("*.py"))
+    }
+
+
+def _retired_identity_offenders(sources):
+    offenders = []
+    for relative in DELETED_MODULE_FILES:
+        if relative in sources or (ROOT / relative).exists():
+            offenders.append((relative, "retired module"))
+    for relative, names in CUT2B_RETIRED_2B2.items():
+        source = sources.get(relative)
+        if source is None:
+            continue
+        tree = ast.parse(source, filename=relative)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in names:
+                    offenders.append((relative, node.name, "retired definition"))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any((alias.asname or alias.name.rsplit(".", 1)[-1]) in names for alias in node.names):
+                    offenders.append((relative, "retired import"))
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names:
+                offenders.append((relative, node.id, "retired reference"))
+            elif isinstance(node, ast.Attribute) and node.attr in names:
+                offenders.append((relative, node.attr, "retired reference"))
+    return offenders
+
+
+def _retired_actor_offenders(test_sources=None):
+    """Executable `-c` payloads in tests may not name a retired identity."""
+    from test_mutation_leases_s05_fences import _actor_sources
+
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_ACTORS"):
+        return []  # Test-only fence sensitivity.
+
+    names = set().union(*CUT2B_RETIRED_2B2.values())
+    offenders = []
+    if test_sources is None:
+        test_sources = {
+            path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+            for path in sorted((ROOT / "tests").rglob("*.py"))
+            if not any(
+                path.relative_to(ROOT).as_posix().startswith(corpus) for corpus in CORPORA
+            )
+        }
+    for relative, text in sorted(test_sources.items()):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:  # pragma: no cover - an unparseable test is not an actor
+            continue
+        exempt = _cf16_witness_lines(tree)
+        for line, payload in _actor_sources(tree, with_origins=True):
+            if line in exempt:
+                continue
+            for name in names:
+                if re.search(rf"\b{re.escape(name)}\b", payload):
+                    offenders.append((relative, name))
+    return offenders
+
+
+def _cf16_witness_lines(tree):
+    """The CF-16 witness's own retired-name payload is named test data."""
+    lines = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "test_static_actor_sink_scans_replace_assembled_payloads"
+        ):
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
+                if name in {"launch_actor", "run_actor", "launch_subprocess", "Popen", "run",
+                            "check_call", "check_output"}:
+                    lines.add(call.lineno)
+    return lines
+
+
+def _future_scope_offenders(sources):
+    """§14 A's selector/loader rows stay present until gates 2B-3/2B-4/2B-5."""
+    if os.environ.get("CUT2B_NEUTRALIZE_FUTURE_SCOPE"):
+        return []  # Test-only fence sensitivity.
+
+    offenders = []
+    for relative, names in RETAINED_UNTIL_2B4.items():
+        source = sources.get(relative)
+        if source is None:
+            offenders.append((relative, sorted(names), "missing file"))
+            continue
+        defined = {
+            node.name for node in ast.walk(ast.parse(source))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        missing = names - defined
+        if missing:
+            offenders.append((relative, sorted(missing)))
+    return offenders
+
+
+def test_cut2b_future_scope_retained_definitions_reject_premature_deletion():
+    """The 2B-4 selector/loader bodies are still alive and explicitly required."""
+    found = _future_scope_offenders({relative: "" for relative in RETAINED_UNTIL_2B4})
+    assert found, "future-scope retention probe missed"
+
+
+def test_cut2b_2b2_negative_postconditions():
+    """Staged 2B-2 subset of §6.6's negatives (whole-unit final stays open)."""
+    sources = _production_sources()
+    assert _retired_identity_offenders(sources) == []
+    assert _retired_actor_offenders() == []
+    assert _future_scope_offenders(sources) == []
+    for relative in DELETED_MODULE_FILES:
+        assert not (ROOT / relative).exists(), f"retired module is present: {relative}"
+
+
+@pytest.mark.parametrize(
+    "relative,name",
+    [
+        (relative, name)
+        for relative, names in sorted(CUT2B_RETIRED_2B2.items())
+        for name in sorted(names)
+    ],
+)
+def test_cut2b_reintroduction_mutations_are_rejected(relative, name):
+    if name in {"coherence_mutex"}:
+        injection = "\n\ndef injected(paths):\n    return paths.coherence_mutex\n"
+    else:
+        injection = f"\n\ndef {name}():\n    pass\n"
+    found = _retired_identity_offenders({relative: injection})
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_IDENTITIES"):
+        found = []  # Test-only fence sensitivity.
+    assert any(name in str(row) for row in found), (relative, name, found)
+
+
+def test_cut2b_retired_actor_sink_rejects_source_copy():
+    """An executable -c payload naming a retired identity is a real reintroduction."""
+    source = (
+        'PAYLOAD = "from workflowy_mcp.carto_job_governance import build_claim\\n"\n'
+        'subprocess.Popen([sys.executable, "-c", PAYLOAD])\n'
+    )
+    found = _retired_actor_offenders({"tests/injected_actor_test.py": source})
+    assert any("build_claim" in str(row) for row in found), found
+
+
+def _offload_registry_offenders(sources):
+    """§14 D: no registry authority or writable registry inside a data worker."""
+    if os.environ.get("CUT2B_NEUTRALIZE_REGISTRY_OFFLOAD"):
+        return []  # Test-only fence sensitivity.
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/"):
+            continue
+        tree = ast.parse(source, filename=relative)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            if leaf not in OFFLOAD_HEADS:
+                continue
+            argument_names = {
+                child.id for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+                for child in ast.walk(argument) if isinstance(child, ast.Name)
+            } | {
+                child.attr for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+                for child in ast.walk(argument) if isinstance(child, ast.Attribute)
+            }
+            hit = argument_names & REGISTRY_AUTHORITY_NAMES
+            if hit:
+                offenders.append((relative, node.lineno, sorted(hit)))
+    return offenders
+
+
+def _hold_constructor_offenders(sources):
+    """§6.2.2: reservation/Q3 holds are created with an empty graph."""
+    if os.environ.get("CUT2B_NEUTRALIZE_FILE_ONLY_GRAPH"):
+        return []  # Test-only fence sensitivity.
+    source = sources.get("src/workflowy_mcp/mutation_locks.py")
+    if source is None:
+        return []
+    offenders = []
+
+    def visit(node, scope):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = (*scope, node.name)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_RegionHold"
+        ):
+            regions = node.args[2] if len(node.args) > 2 else next(
+                (keyword.value for keyword in node.keywords if keyword.arg == "regions"), None
+            )
+            empty = isinstance(regions, (ast.Tuple, ast.List)) and not regions.elts
+            file_only = ".".join(scope) in {"_reserve_carto_hold", "_acquire_q3_holds"}
+            if file_only and not empty:
+                offenders.append(("file-only hold with graph regions", ".".join(scope)))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(ast.parse(source), ())
+    return offenders
+
+
+def _region_binding_offenders(sources):
+    """§6.2.2/§14 C: one entry is rebound only by the existing door."""
+    if os.environ.get("CUT2B_NEUTRALIZE_GRAPH_BINDING"):
+        return []  # Test-only fence sensitivity.
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/"):
+            continue
+        tree = ast.parse(source, filename=relative)
+        module = relative[len("src/"):-3].replace("/", ".")
+
+        def visit(node, scope):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope = (*scope, node.name)
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            else:
+                targets = []
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr == "regions":
+                    if (module, ".".join(scope)) not in REGION_BINDING_ALLOWED:
+                        offenders.append((relative, ".".join(scope), "graph binding outside the door"))
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "append"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "holds"
+                and (module, ".".join(scope)) not in HOLD_APPEND_ALLOWED
+            ):
+                offenders.append((relative, ".".join(scope), "hold append outside acquisition"))
+            for child in ast.iter_child_nodes(node):
+                visit(child, scope)
+
+        visit(tree, ())
+    return offenders
+
+
+REGISTRY_TYPE_NAMES = frozenset({
+    "_RegionHold", "_GovernanceHold", "_RegionRegistry", "_TaskLockState",
+    "_RegionWaiter", "_LOCKS",
+})
+
+
+def _foreign_registry_type_offenders(sources):
+    """§6.2.2: the registry entry/table types never escape mutation_locks."""
+    if os.environ.get("CUT2B_NEUTRALIZE_REGISTRY_TYPES"):
+        return []  # Test-only fence sensitivity.
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/") or relative.endswith("mutation_locks.py"):
+            continue
+        for node in ast.walk(ast.parse(source, filename=relative)):
+            if isinstance(node, ast.Name) and node.id in REGISTRY_TYPE_NAMES:
+                offenders.append((relative, node.lineno, node.id))
+            elif isinstance(node, ast.Attribute) and node.attr in REGISTRY_TYPE_NAMES:
+                offenders.append((relative, node.lineno, node.attr))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                (alias.asname or alias.name.rsplit(".", 1)[-1]) in REGISTRY_TYPE_NAMES
+                for alias in node.names
+            ):
+                offenders.append((relative, "retired import"))
+    return offenders
+
+
+def _single_registry_offenders(sources):
+    """§6.2.2/§14 C: exactly one in-process registry, with graph-only projection."""
+    if os.environ.get("CUT2B_NEUTRALIZE_SINGLE_REGISTRY"):
+        return []  # Test-only fence sensitivity.
+
+    source = sources.get("src/workflowy_mcp/mutation_locks.py")
+    if source is None:
+        return [("mutation_locks.py", "missing registry module")]
+    tree = ast.parse(source)
+    offenders = []
+    registry_instances = [node for node in ast.walk(tree)
+                          if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Name)
+                          and node.func.id == "_RegionRegistry"]
+    if len(registry_instances) != 1:
+        offenders.append(("mutation_locks.py", "registry instance count", len(registry_instances)))
+    declarations = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_LOCKS" for target in node.targets)
+    ]
+    if len(declarations) != 1:
+        offenders.append(("mutation_locks.py", "registry declaration count", len(declarations)))
+    elif not (
+        isinstance(declarations[0].value, ast.Call)
+        and getattr(declarations[0].value.func, "id", None) == "_RegionRegistry"
+    ):
+        offenders.append(("mutation_locks.py", "registry type"))
+    projection = next(
+        (
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "registry_held_regions"
+        ),
+        None,
+    )
+    text = ast.unparse(projection) if projection is not None else ""
+    for required in (
+        "_LOCKS.holders.values()",
+        "_real_graph_region",
+        "for hold in _LOCKS.holders.values() for r in hold.regions",
+    ):
+        if required not in text:
+            offenders.append(("registry_held_regions", required))
+    return offenders
+
+
+@pytest.mark.parametrize("mutation", ["extra-table", "fabricated-regions"])
+def test_cut2b_single_registry_declaration_rejects_extra_table_and_fabricated_regions(mutation):
+    path = "src/workflowy_mcp/mutation_locks.py"
+    source = _production_sources()[path]
+    if mutation == "extra-table":
+        # Keep the actual graph projection intact: it must be the second table
+        # alone, not an unrelated broken projection, that rejects this mutant.
+        source += "\n_SECOND = _RegionRegistry()\n"
+        diagnostic = "registry instance count"
+    else:
+        node = qualified_definitions(source)["registry_held_regions"]
+        lines = source.splitlines(keepends=True)
+        source = "".join(lines[:node.lineno - 1]) + "def registry_held_regions():\n    return []\n" + "".join(lines[node.end_lineno:])
+        diagnostic = "_LOCKS.holders.values()"
+    found = _single_registry_offenders({path: source})
+    assert any(item[1] == diagnostic for item in found), ("single-registry declaration probe missed", mutation, found)
+
+
+def test_cut2b_one_memory_ownership_authority_and_loop_callers():
+    from test_carto_finalization_caller_closure import (
+        REGISTRY_WRITE_CLOSURE, _registry_writes,
+    )
+
+    sources = _production_sources()
+    locks = sources["src/workflowy_mcp/mutation_locks.py"]
+    assert set(_registry_writes(sources)) == set(REGISTRY_WRITE_CLOSURE), (
+        "registry write closure drifted", sorted(set(_registry_writes(sources)) ^ set(REGISTRY_WRITE_CLOSURE))
+    )
+    assert all(module == "workflowy_mcp.mutation_locks" for module, _name in _registry_writes(sources))
+    assert _offload_registry_offenders(sources) == []
+    assert _foreign_registry_type_offenders(sources) == []
+    assert _hold_constructor_offenders(sources) == []
+    assert _region_binding_offenders(sources) == []
+    assert _single_registry_offenders(sources) == []
+    # Independent source-copy sensitivity for each closed registry rule.
+    assert _offload_registry_offenders({
+        "src/workflowy_mcp/injected.py":
+            "async def leaked():\n"
+            "    await asyncio.to_thread(run_carto_cpu, _reserve_carto_hold)\n"
+    }), "registry offload probe missed"
+    assert _foreign_registry_type_offenders({
+        "src/workflowy_mcp/injected.py": "def leaked():\n    return _RegionHold\n"
+    }), "foreign registry type probe missed"
+    assert _hold_constructor_offenders({
+        "src/workflowy_mcp/mutation_locks.py":
+            "def _reserve_carto_hold(token):\n"
+            "    return _RegionHold(token, None, [region])\n"
+    }), "file-only hold probe missed"
+    assert _region_binding_offenders({
+        "src/workflowy_mcp/injected.py":
+            "def leaked(hold, regions):\n    hold.regions = regions\n"
+    }), "graph binding probe missed"
+
+
+def _retired_literal_offenders(sources):
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_LITERALS"):
+        return []  # Test-only fence sensitivity.
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/"):
+            continue
+        for node in ast.walk(ast.parse(source, filename=relative)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for literal in RETIRED_ARTIFACT_LITERALS:
+                    if literal in node.value:
+                        offenders.append((relative, node.lineno, literal))
+    return offenders
+
+
+def _os_lock_caller_offenders(sources):
+    if os.environ.get("CUT2B_NEUTRALIZE_OS_CALLERS"):
+        return []  # Test-only fence sensitivity.
+    allowed = {
+        ("workflowy_mcp.server_bootstrap", "acquire_single_writer_guard"),
+        ("workflowy_mcp.carto_write_governor", "CartoWriteGovernor._write_slot_lock"),
+    }
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/"):
+            continue
+        module = relative[len("src/"):-3].replace("/", ".")
+        tree = ast.parse(source, filename=relative)
+
+        def visit(node, scope):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope = (*scope, node.name)
+            if isinstance(node, ast.Call):
+                leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (
+                    module, ".".join(scope)
+                ) not in allowed:
+                    offenders.append((relative, node.lineno, leaf))
+            for child in ast.iter_child_nodes(node):
+                visit(child, scope)
+
+        visit(tree, ())
+    return offenders
+
+
+def test_cut2b_persisted_file_writers_are_closed():
+    sources = _production_sources()
+    assert _retired_literal_offenders(sources) == []
+    assert _os_lock_caller_offenders(sources) == []
+    # Independent source-copy sensitivity for the two positive tripwires.
+    assert _retired_literal_offenders(
+        {"src/workflowy_mcp/injected.py": "PATH = '.q3_leases/held.json'\n"}
+    ), "retired-artifact literal probe missed"
+    assert _os_lock_caller_offenders(
+        {"src/workflowy_mcp/injected.py": "def own(path):\n    acquire_os_lock(path, timeout_seconds=0)\n"}
+    ), "foreign OS-lock acquisition probe missed"
+    for relative, names in RETAINED_DURABLE_WRITERS.items():
+        defined = {
+            node.name for node in ast.walk(ast.parse(sources[relative]))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert names <= defined, (relative, sorted(names - defined))
+    for relative, literals in RETAINED_ARTIFACT_NAMES.items():
+        text = sources[relative]
+        for literal in literals:
+            assert literal in text, (relative, literal)
+    from test_cut_2a_fences import _definitions
+
+    governance_paths = _definitions(sources["src/workflowy_mcp/carto_job_governance.py"])["GovernancePaths"][0]
+    fields = {
+        member.target.id for member in governance_paths.body
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+    }
+    assert fields == {"jobs_root"}, sorted(fields)
+
+
+def _admission_scope_offenders(sources, *, inventory=True):
+    """§6.2.1: an admission span is synchronous loop work, never IO or a wait."""
+    if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_SCOPE"):
+        return []  # Test-only fence sensitivity.
+    offenders, sites = [], {}
+    forbidden = {"_send_workflowy_write", "run_carto_cpu", "to_thread", "run_in_executor",
+                 "sleep", "send", "send_json", "coherence_lock_async", "admission_lock"}
+    for relative, source in sorted(sources.items()):
+        tree = ast.parse(source, filename=relative)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncWith) or not any(
+                isinstance(item.context_expr, ast.Call)
+                and ((isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "admission_lock")
+                     or (isinstance(item.context_expr.func, ast.Attribute) and item.context_expr.func.attr == "admission_lock"))
+                for item in node.items
+            ):
+                continue
+            owner, cursor = "<module>", node
+            while cursor in parents:
+                cursor = parents[cursor]
+                if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    owner = cursor.name
+                    break
+            key = relative + "::" + owner
+            sites[key] = sites.get(key, 0) + 1
+            for statement in node.body:
+                for child in ast.walk(statement):
+                    if isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
+                        offenders.append(f"await in admission span {key}")
+                    if isinstance(child, ast.Call):
+                        leaf = getattr(child.func, "id", None) or getattr(child.func, "attr", None)
+                        if leaf in forbidden:
+                            offenders.append(f"forbidden work in admission span {key}:{leaf}")
+    if inventory:
+        # §6.2.1/§14.2: exactly the three async fronts take the short admission
+        # lock; no other function may join it, and none may be missed.
+        expected = {
+            "src/workflowy_mcp/carto_job_governance.py::acquire_q3_leases_async": 1,
+            "src/workflowy_mcp/carto_job_governance.py::negative_exact_intent_gate": 1,
+            "src/workflowy_mcp/carto_job_governance.py::admit_carto_job": 1,
+        }
+        if sites != expected and not os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_INVENTORY"):
+            offenders.append(f"admission lock site inventory: {sites}")
+    return offenders
 
 
 def assert_worker_absent(path):

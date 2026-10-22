@@ -6,6 +6,9 @@ invokes the helper on every production entry before the send path (H5c).
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from mutation_lease_harness import (
     ACCOUNT_A,
@@ -115,32 +118,104 @@ def test_mismatched_hint_does_not_suppress(tmp_path):
     assert len(logger.warnings) == 2
 
 
-def test_no_governance_directory_scan(tmp_path):
-    """PERMANENT FUNCTIONAL LOCK: plant a CARTO claim that WOULD cover the
+def _write_covering_legacy_claim(env):
+    """An inert old on-disk claim that WOULD cover the parent if scanned.
+
+    Written here, byte-shaped like the retired artifact, never through a
+    retired production builder. CUT-2B keeps legacy artifacts as ignored data.
+    """
+    claims = Path(env.jobs_root) / ".refresh_locks"
+    claims.mkdir(parents=True, exist_ok=True)
+    artifact = claims / ("f" * 64 + ".covering.lock.json")
+    artifact.write_text(
+        json.dumps(
+            {
+                "claim_id": "f" * 32,
+                "job_id": "covering",
+                "job_type": "CARTO_REFRESH",
+                "dedupe_key": "c" * 64,
+                "account_scope_id": env.account,
+                "kind": "file",
+                "path": None,
+                "root_uuid": "file",
+                "ancestor_chain": ["file", "repo", "vault"],
+                "launcher": "agent",
+                "launcher_pid": 123456,
+                "pid": 123456,
+                "pid_create_time": 1.0,
+                "pid_start_ticks": 1,
+                "pid_boot_id": "inert-old-boot",
+                "parent_job_id": None,
+                "launched_at": "2026-01-01T00:00:00+00:00",
+                "handoff_state": "running",
+                "spawn_started_at": None,
+                "execution_owner": "launcher",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return artifact
+
+
+@async_test
+async def test_no_governance_directory_scan(tmp_path, monkeypatch):
+    """PERMANENT FUNCTIONAL LOCK: plant a legacy claim that WOULD cover the
     parent if a directory scan existed; with NO passed hint the warning must
-    STILL fire — the helper never borrows coverage from the directory."""
+    STILL fire — the helper never borrows coverage from the directory. A real
+    registry hold likewise confers no coverage. Forbidden-read spies prove the
+    artifact and the registry are never consulted as authority."""
     env = make_lease_env(tmp_path, ACCOUNT_A)
-    from mutation_lease_harness import live_identity
+    artifact = _write_covering_legacy_claim(env)
+    forbidden: list[str] = []
 
-    owner = live_identity()
-    claim = gov.build_claim(
-        job_id="covering", job_type="CARTO_REFRESH", dedupe_key="c" * 64,
-        account_scope_id=env.account, footprint=gov.compute_footprint(None, "file", _CACHE, kind="file"),
-        launcher="agent", parent_job_id=None, launcher_pid=owner.pid, pid=owner.pid,
-        pid_create_time=owner.create_time, pid_start_ticks=owner.start_ticks, pid_boot_id=owner.boot_id,
-        handoff_state="running", spawn_started_at=None, execution_owner="launcher",
-    )
-    gov.write_claim(claim, env.jobs_root)
-    logger = _RecordingLogger()
-    emitted = warn_create_governance_coverage(
-        operation_label="create_node",
-        caller_summary="test.py:7 (caller)",
+    def refuse(name):
+        def fail(*args, **kwargs):
+            forbidden.append(name)
+            raise AssertionError(f"coverage authority performed forbidden {name}")
+
+        return fail
+
+    receipts = await gov.acquire_q3_leases_async(
+        [gov.compute_footprint(None, "file", _CACHE, kind="file")],
         account_scope_id=env.account,
-        parent_uuid="file",
-        logger=logger,
+        jobs_root=env.jobs_root,
     )
-    assert emitted is True  # the planted artifact confers NOTHING
-
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "glob", refuse("glob"))
+            patch.setattr(Path, "iterdir", refuse("iterdir"))
+            patch.setattr(gov, "_read_json", refuse("read_json"))
+            from workflowy_mcp import mutation_locks
+            patch.setattr(mutation_locks, "_governance_holds", refuse("registry coverage read"))
+            original_open = Path.open
+            def guarded_open(path, *args, **kwargs):
+                if ".refresh_locks" in path.parts:
+                    return refuse("legacy artifact open")(path)
+                return original_open(path, *args, **kwargs)
+            patch.setattr(Path, "open", guarded_open)
+            logger = _RecordingLogger()
+            warning = warn_create_governance_coverage
+            if __import__("os").environ.get("CUT2B_NEUTRALIZE_COVERAGE_WARNING"):
+                warning = lambda **kwargs: False
+            elif __import__("os").environ.get("CUT2B_NEUTRALIZE_LEGACY_COVERAGE"):
+                def warning(**kwargs):
+                    artifact.read_text(encoding="utf-8")
+                    return False
+            emitted = warning(
+                operation_label="create_node",
+                caller_summary="test.py:7 (caller)",
+                account_scope_id=env.account,
+                parent_uuid="file",
+                logger=logger,
+            )
+    finally:
+        await gov.release_q3_leases_async(receipts, jobs_root=env.jobs_root)
+    if emitted is not True:
+        raise AssertionError("coverage warning was suppressed by an inert artifact or registry hold")
+    assert forbidden == []
+    assert len(logger.warnings) == 1
+    assert "TRANSITION COVERAGE WARNING" in logger.warnings[0]
+    assert artifact.exists()
 
 def _coverage_scan_offenders(source):
     import ast
@@ -170,15 +245,37 @@ def test_ast_no_directory_scan_in_warning_helper():
 
 def test_coverage_witness_sensitivity(tmp_path, monkeypatch):
     assert _coverage_scan_offenders("def _hint_covers_parent():\n    return governance_paths().glob('*')\n")
-    test_no_governance_directory_scan(tmp_path / "restored-before")
+
+    def run_witness(path):
+        mlg._COVERAGE_WARNED_KEYS.clear()
+        with pytest.MonkeyPatch.context() as isolated:
+            test_no_governance_directory_scan(path, isolated)
+
+    run_witness(tmp_path / "restored-before")
     # An implementation that borrows on-disk coverage suppresses this exact
-    # no-hint warning. Neutralize that one result while the real claim exists.
+    # no-hint warning. Neutralize that one result while the legacy artifact
+    # and the real registry hold still exist.
     with monkeypatch.context() as patch:
         patch.setattr(__import__(__name__), "warn_create_governance_coverage", lambda **kw: False)
-        with pytest.raises(AssertionError):
-            test_no_governance_directory_scan(tmp_path / "neutralized")
+        with pytest.raises(AssertionError, match="coverage warning was suppressed"):
+            run_witness(tmp_path / "neutralized")
     mlg._COVERAGE_WARNED_KEYS.clear()
-    test_no_governance_directory_scan(tmp_path / "restored-after")
+    run_witness(tmp_path / "restored-after")
+    # A mutant that treats the inert legacy artifact as coverage must fail the
+    # same intended assertion (the warning is still required to fire).
+    warning = warn_create_governance_coverage
+    def artifact_as_coverage(**kwargs):
+        if kwargs.get("coverage_hint") is None:
+            from pathlib import Path
+            if any(Path(tmp_path).rglob(".refresh_locks/*.lock.json")):
+                return False
+        return warning(**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(__import__(__name__), "warn_create_governance_coverage", artifact_as_coverage)
+        with pytest.raises(AssertionError, match="coverage warning was suppressed"):
+            run_witness(tmp_path / "artifact-neutralized")
+    mlg._COVERAGE_WARNED_KEYS.clear()
+    run_witness(tmp_path / "restored-final")
 
 
 @async_test

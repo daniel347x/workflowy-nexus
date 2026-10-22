@@ -3,11 +3,49 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import os
+import textwrap
 
 import pytest
 
 from n07_job_harness import ThreadGate, job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate, reject_raw_job_cancel
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+def _probe(name: str) -> bool:
+    """Named, env-only test-local neutralization (off in every normal run)."""
+    return bool(os.environ.get(name))
+
+
+def _source_copy(module, name: str, replacements):
+    """Compile an in-memory mutant of one production function; disk is untouched.
+
+    The copy carries the live module globals (including the test's monkeypatches)
+    and applies exactly the named seams, so a failing test is rejecting the
+    specified rule rather than an unrelated import/shim error.
+    """
+    source = textwrap.dedent(inspect.getsource(getattr(module, name)))
+    for old, new in replacements:
+        assert old in source, f"{module.__name__}.{name} no longer contains the mutation seam"
+        source = source.replace(old, new, 1)
+    namespace = dict(vars(module))
+    exec(compile(source, getattr(module, "__file__", name), "exec"), namespace)
+    return namespace[name]
+
+
+def _release_current_carto_grant():
+    """Mutant: release the actual outer grant before the exit door finalizes."""
+    from workflowy_mcp import mutation_locks as locks
+    context = runtime.current_carto_job_context()
+    if context is None:
+        return None
+    for token, hold in tuple(locks._LOCKS.holders.items()):
+        metadata = hold.governance
+        if metadata is not None and metadata.claim_id == context.claim_id:
+            locks._release_region_hold(token, hold.state)
+            return metadata
+    return None
 
 
 @pytest.mark.asyncio
@@ -25,7 +63,7 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
     from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
     from workflowy_mcp.client import api_client_nexus as nexus, workflowy_move_reconcile as driver
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
-    from workflowy_mcp.mutation_locks import registry_held_regions
+    from workflowy_mcp.mutation_locks import _governance_holds, registry_held_regions
     env = real_job_environment
     entered, release = asyncio.Event(), asyncio.Event()
     disk_release, injected = threading.Event(), threading.Event()
@@ -135,8 +173,7 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
         assert [event["kind"] for event in events[-3:]] == ["finalizer-enter", "finalizer-exit", "grant-before-release"]
         assert len([event for event in events if event["kind"] == "finalizer-enter"]) == 1
         assert all(event["held"] and event["task"] is task for event in events if event["kind"].startswith("finalizer"))
-        assert not [claim for claim in gov.governance_paths(env.jobs).claims_dir.glob("*.json")
-                    if gov.read_claim(claim)["job_id"] == job_id]
+        assert not [hold for hold in _governance_holds(env.jobs) if hold["job_id"] == job_id]
         assert not registry_held_regions().regions and not env.probe.violations
         assert not env.server._carto_operation_jobs and not env.controller._busy()
         assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
@@ -149,35 +186,31 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["status-false", "status-raise", "tombstone", "delete", "absent",
-                                   "replaced-reread", "replaced-delete", "duplicate", "cancelled-finalizer"])
+@pytest.mark.parametrize("failure", ["status-false", "status-raise", "normalization", "projection"])
 async def test_finalization_failures_preserve_primary_and_cleanup_authority(real_job_environment, monkeypatch, failure):
-    """D06: original exact-token outcomes/supervisor under a real task's grant.
+    """D06: one exit door keeps the primary failure and finalizes memory exactly once.
 
-    Fail the materialization disk phase, then inject at the original writer or
-    locked cleanup seam. The job never substitutes a new cleanup authority.
-    Persistent cases recover through the actual one-per-token supervisor after
-    an unrelated real edit has already proved the graph hold was released.
+    Status/normalization/projection failures run under the real task's grant; the
+    retired tombstone/unlink/supervisor arms have no subject, so only failures
+    that can still occur are exercised. Finalization is memory-only and happens
+    before the outer grant release.
     """
     import json
     import threading
     from pathlib import Path
     from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp import carto_job_runtime as job_runtime
+    from workflowy_mcp import mutation_locks as locks
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
-    from workflowy_mcp.mutation_locks import held_mutation_lock_regions, registry_held_regions
+    from workflowy_mcp.mutation_locks import _governance_holds, held_mutation_lock_regions, registry_held_regions
     env = real_job_environment
     loop = asyncio.get_running_loop()
-    entered, supervisor_entered, supervisor_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    entered = asyncio.Event()
     disk_release = threading.Event()
-    unhandled, normalizations, cleanup_errors, cleanup_returns, outcomes, replacement_reads = [], [], [], [], [], []
+    unhandled, normalizations, finalize_calls = [], [], []
     old_handler = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
-    for name in ("_CLEANUP_OBLIGATIONS", "_CLEANUP_TASKS", "_CLEANUP_WAKE_EVENTS"):
-        assert not getattr(gov, name), "another fixture left cleanup work outstanding"
-        monkeypatch.setattr(gov, name, {})
     marker = "D06 original preparation failure"
-    blocked, in_outcome = True, False
-    job_file, claim_path = None, None
     def failing_disk(*args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         assert disk_release.wait(10), "fixture did not release primary preparation failure"
@@ -185,78 +218,69 @@ async def test_finalization_failures_preserve_primary_and_cleanup_authority(real
     monkeypatch.setattr(pipeline, "_write_generated_markdown", failing_disk)
     normalize = env.server._carto_task_terminal_payload
     async def normalized(*args, **kwargs):
+        if failure == "normalization":
+            raise RuntimeError("fixture terminal normalization failure")
         value = await normalize(*args, **kwargs)
         normalizations.append(dict(value))
         return value
     monkeypatch.setattr(env.server, "_carto_task_terminal_payload", normalized)
-    original_retry = gov.retry_cleanup_obligations_async
-    async def supervised_retry(*args, **kwargs):
-        # The retained N01 isolated-child seam clears operation/lock state,
-        # not arbitrary ContextVars. This client-free legacy supervisor neither
-        # enters a job CPU phase nor consults the inherited artifact context.
-        assert current_operation_cache(required=False) is None
-        assert not held_mutation_lock_regions(), "cleanup supervisor inherited the job grant"
-        supervisor_entered.set()
-        await supervisor_release.wait()
-        return await original_retry(*args, **kwargs)
-    monkeypatch.setattr(gov, "retry_cleanup_obligations_async", supervised_retry)
-    cleanup = env.server.finalize_claim_async
-    original_outcome, original_read, original_writer = gov._finalize_claim_locked_outcome, gov.read_claim, env.server.merge_write_carto_job_status
-    def classified(*args, **kwargs):
-        nonlocal in_outcome
-        in_outcome = True
-        try:
-            value = original_outcome(*args, **kwargs)
-        finally:
-            in_outcome = False
-        outcomes.append(value)
-        return value
-    monkeypatch.setattr(gov, "_finalize_claim_locked_outcome", classified)
-    def read_claim(path):
-        if in_outcome and path == claim_path and failure.startswith("replaced-"):
-            replacement_reads.append(path)
-            if len(replacement_reads) == (2 if failure == "replaced-reread" else 3):
-                gov.atomic_write_json(path, replacement)
-        return original_read(path)
-    monkeypatch.setattr(gov, "read_claim", read_claim)
+    if failure == "projection":
+        cpu = env.server.run_carto_cpu
+        def frozen(*args, **kwargs):
+            raise RuntimeError("fixture terminal projection failure")
+        async def projection_failure(phase, function, *args, **kwargs):
+            return await cpu(phase, frozen if phase == "terminal-projection" else function,
+                             *args, **kwargs)
+        monkeypatch.setattr(env.server, "run_carto_cpu", projection_failure)
+    finalize = env.server.finalize_claim_async
+    terminal_status_failed = []
+    async def observed_finalize(*args, **kwargs):
+        if _probe("CUT2B_NEUTRALIZE_STATUS_RELEASE") and terminal_status_failed:
+            # Treat the failed terminal presentation write as release authority:
+            # no memory finalization is attempted.
+            return True
+        finalize_calls.append((args, kwargs))
+        assert held_mutation_lock_regions(), "memory finalization left the whole-life grant"
+        if _probe("CUT2B_NEUTRALIZE_FINALIZE_RELEASE_ORDER"):
+            # Release the actual outer grant before finalizing the same entry,
+            # so the next assertion observes the retired release-before-finalize
+            # order rather than memory finalization under the held grant.
+            _release_current_carto_grant()
+        if _probe("CUT2B_NEUTRALIZE_COOLDOWN"):
+            # Keep finalization but skip the max-merged memory cooldown record.
+            kwargs["write_tombstone"] = False
+        return await finalize(*args, **kwargs)
+    monkeypatch.setattr(env.server, "finalize_claim_async", observed_finalize)
+    original_writer = env.server.merge_write_carto_job_status
+    job_file = None
     def terminal_writer(path, payload):
-        if str(path) == job_file and payload.get("status") == "failed":
+        if job_file is not None and str(path) == job_file and payload.get("status") == "failed":
             if failure == "status-false":
+                terminal_status_failed.append(True)
                 return False
             if failure == "status-raise":
+                terminal_status_failed.append(True)
                 raise OSError("D06 terminal row is read-only")
         return original_writer(path, payload)
     monkeypatch.setattr(env.server, "merge_write_carto_job_status", terminal_writer)
-    def tombstone_writer(path, payload):
-        if blocked:
-            raise PermissionError("D06 tombstone is read-only")
-        return gov.atomic_write_json(path, payload)
-    def unlink(path):
-        if blocked:
-            raise PermissionError("D06 claim delete is blocked")
-        return path.unlink()
-    def cancelled_wait():
-        raise asyncio.CancelledError("D06 finalizer wait cancelled")
-    async def finalizer(*args, **kwargs):
-        env.trace("cleanup-attempt")
-        if failure == "tombstone":
-            kwargs["atomic_writer"] = tombstone_writer
-        if failure == "delete":
-            kwargs["unlink_fn"] = unlink
-        if failure == "cancelled-finalizer":
-            kwargs["cancel_check"] = cancelled_wait
-        try:
-            value = await cleanup(*args, **kwargs)
-        except BaseException as exc:
-            cleanup_errors.append(exc)
-            env.trace("cleanup-failed")
-            raise
-        else:
-            cleanup_returns.append(value)
-            env.trace("cleanup-return")
-            return value
-    monkeypatch.setattr(env.server, "finalize_claim_async", finalizer)
-    key, task = None, None
+    if _probe("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK") and failure == "normalization":
+        # A secondary normalization failure replaces the primary error text.
+        monkeypatch.setattr(env.server, "_finalize_carto_task", _source_copy(
+            env.server, "_finalize_carto_task", [(
+                '"error": f"Cartographer job {spec.job_id} failed during {control.phase}: '
+                '{type(normalization_error).__name__}: {normalization_error}. '
+                'The daemon is still serving; inspect the job result before retrying.",',
+                '"error": "coherence_barrier_active: masked secondary failure",',
+            )]))
+    if _probe("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK") and failure == "projection":
+        # The projection fallback drops the primary work error in favour of the
+        # secondary projection error.
+        monkeypatch.setattr(env.server, "_finalize_carto_task", _source_copy(
+            env.server, "_finalize_carto_task", [(
+                '"error": str(payload.get("error") or projection_error),',
+                '"error": str(projection_error),',
+            )]))
+    task = None
     try:
         with reject_raw_job_cancel(env):
             ack = await launch_real_job(env, "persistent_new")
@@ -264,95 +288,53 @@ async def test_finalization_failures_preserve_primary_and_cleanup_authority(real
             job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
             control = env.controls[job_id]
             await wait_job_gate(env, entered, job_id=job_id)
-            claim_path = next(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
-            claim = original_read(claim_path)
-            assert claim["claim_id"] == control.presentation["claim_id"] and claim["handoff_state"] == "running"
-            key = f"claim:{claim['claim_id']}"
-            replacement = {**claim, "claim_id": "b" * 32}
             job_file = control.presentation["path"]
-            if failure == "absent":
-                claim_path.unlink()
-            if failure == "duplicate":
-                duplicate_path = claim_path.parent / "duplicate.lock.json"
-                gov.atomic_write_json(duplicate_path, claim)
             exact_future = control.cpu_future
             assert exact_future is not None and not exact_future.done()
             disk_release.set()
             await task
             await asyncio.sleep(0)
         terminal = control.terminal_result
-        assert len(normalizations) == 1 and normalizations[0]["status"] == "failed"
-        primary = normalizations[0]["error"]
-        assert marker in primary and primary in terminal["error"], terminal
         assert terminal["status"] == "failed" and terminal["error_kind"] == "carto_job_exception"
-        assert terminal["error_extra"] == normalizations[0]["error_extra"]
+        if failure == "normalization":
+            assert "fixture terminal normalization failure" in terminal["error"]
+            assert not normalizations and terminal["error_extra"]["job_id"] == job_id
+        else:
+            assert marker in terminal["error"], terminal
+            assert len(normalizations) == 1
+            assert terminal["error_extra"] == normalizations[0]["error_extra"]
+        assert len(finalize_calls) == 1, "the one exit door must finalize memory exactly once"
         assert control.cpu_future is None and exact_future.done() and not exact_future.cancelled()
         events = [event for event in env.events if event["job"] == job_id]
         assert len([event for event in events if event["kind"] == "finalizer-enter"]) == 1
-        assert events[-1]["kind"] == "grant-before-release"
-        assert events[-2]["kind"] == ("cleanup-failed" if cleanup_errors else "cleanup-return")
-        assert all(event["held"] and event["task"] is task for event in events if event["kind"].startswith(("cleanup", "finalizer")))
+        assert [event["kind"] for event in events][-2:] == ["finalizer-exit", "grant-before-release"]
+        assert all(event["held"] and event["task"] is task for event in events if event["kind"].startswith("finalizer"))
         assert not registry_held_regions().regions and not env.server._carto_operation_jobs
+        assert _governance_holds(env.jobs) == (), "finalization left a registry reservation"
+        cooldowns = [record for record in locks._LOCKS.cooldowns.values() if record.get("job_id") == job_id]
+        assert len(cooldowns) == 1 and cooldowns[0]["last_terminal_at"], "finalization published no memory cooldown"
         # Terminal memory overrides a failed durable write after control removal.
         status = await env.server._system_job_status_impl(job_id=job_id)
-        assert status["status"] == "failed" and primary in status["error"], status
-        await real_note_edit(env, "persistent", "graph editable after failed cleanup")
-        await real_note_edit(env, "outside", "daemon still serves after cleanup failure")
-        assert env.probe.nodes[env.ids["persistent"]]["note"] == "graph editable after failed cleanup"
-        assert not env.probe.violations and not unhandled and task.exception() is None
-        persistent = failure in {"tombstone", "delete", "cancelled-finalizer"}
-        if persistent:
-            assert claim_path.exists() and key in gov._CLEANUP_OBLIGATIONS and key in gov._CLEANUP_TASKS
-            supervisor = gov._CLEANUP_TASKS[key]
-            obligation = gov._CLEANUP_OBLIGATIONS[key]
-            assert obligation["claim_id"] == claim["claim_id"] and obligation["artifact_paths"] == [str(claim_path)]
-            assert not supervisor.done() and len(gov._CLEANUP_TASKS) == 1
-            assert len(cleanup_errors) == 1 and not cleanup_returns
-            assert "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. The daemon task has stopped." in terminal["error"]
-            if failure == "cancelled-finalizer":
-                assert isinstance(cleanup_errors[0], asyncio.CancelledError)
-                assert not outcomes and not terminal.get("governance_cleanup_required")
-            else:
-                assert isinstance(cleanup_errors[0], gov.GovernanceCleanupError)
-                assert terminal["governance_cleanup_required"] is True and terminal["blocking_artifacts"] == [str(claim_path)]
-                assert len(outcomes) == 3 and all(value.status == "blocked" for value in outcomes)
-            await asyncio.wait_for(supervisor_entered.wait(), 10)
-            assert gov._CLEANUP_TASKS[key] is supervisor and claim_path.exists()
-            blocked = False
-            supervisor_release.set()
-            await asyncio.wait_for(supervisor, 10)
-            await asyncio.sleep(0)
-            assert not claim_path.exists() and not gov._CLEANUP_OBLIGATIONS and not gov._CLEANUP_TASKS
-            assert outcomes[-1].status == "released", "recovery bypassed the original token-safe authority"
+        assert status["status"] == "failed"
+        if failure == "normalization":
+            assert "fixture terminal normalization failure" in status["error"]
         else:
-            assert not cleanup_errors and len(cleanup_returns) == len(outcomes) == 1
-            assert not gov._CLEANUP_OBLIGATIONS and not gov._CLEANUP_TASKS
-            if failure in {"replaced-reread", "replaced-delete", "duplicate"}:
-                assert cleanup_returns == [False] and outcomes[0].status == "token_mismatch_or_ambiguous"
-                assert claim_path.exists()
-                if failure == "duplicate":
-                    assert duplicate_path.exists() and original_read(claim_path) == claim
-                else:
-                    assert original_read(claim_path) == replacement
-            else:
-                assert cleanup_returns == [True] and not claim_path.exists()
-                assert outcomes[0].status == ("already_absent" if failure == "absent" else "released")
-            if failure.startswith("status-"):
-                assert terminal["status_write_error"]
-                assert json.loads(Path(job_file).read_text())["status"] != "failed"
-        tombstones = list(gov.governance_paths(env.jobs).tombstones_dir.glob("*.json"))
-        assert bool(tombstones) is (failure not in {"absent", "replaced-reread", "duplicate"})
-        assert not env.controller._busy() and not unhandled
+            assert marker in status["error"], status
+        if failure.startswith("status-"):
+            assert terminal["status_write_error"]
+            assert json.loads(Path(job_file).read_text())["status"] != "failed"
+        else:
+            assert "status_write_error" not in terminal
+            assert json.loads(Path(job_file).read_text())["status"] == "failed"
+        await real_note_edit(env, "persistent", "graph editable after failed finalization")
+        await real_note_edit(env, "outside", "daemon still serves after finalization failure")
+        assert env.probe.nodes[env.ids["persistent"]]["note"] == "graph editable after failed finalization"
+        assert not env.probe.violations and not unhandled and task.exception() is None
+        assert not env.controller._busy()
     finally:
         disk_release.set()
-        blocked = False
-        supervisor_release.set()
         if task is not None:
             await task
-        for wake in list(gov._CLEANUP_WAKE_EVENTS.values()):
-            wake.set()
-        if gov._CLEANUP_TASKS:
-            await asyncio.wait_for(asyncio.gather(*list(gov._CLEANUP_TASKS.values())), 10)
         loop.set_exception_handler(old_handler)
 
 
@@ -388,7 +370,6 @@ async def test_user_cancel_at_safe_points_never_interrupts_send(real_job_environ
             return
         context = runtime.current_carto_job_context()
         job_id = context.job_control.presentation["id"]
-        gov.create_cancellation_sentinel(job_id, "D01-fixture-delivery", env.jobs)
         env.trace("user-request", point)
         requests.append(job_id)
         context.job_control.request_user_cancel()
@@ -578,11 +559,11 @@ async def test_cancel_during_cpu_joins_before_releasing_grant(real_job_environme
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("distortion", ["terminal-json", "missing-claim", "past-window"])
+@pytest.mark.parametrize("distortion", ["terminal-json", "missing-reservation", "past-window"])
 async def test_cancel_ack_uses_task_completion_not_status_or_pid(real_job_environment, monkeypatch, distortion):
     """D07: public cancellation while an actual governed HTTP await is live."""
     import json
-    from workflowy_mcp import carto_job_governance as gov
+    from workflowy_mcp import mutation_locks
     env = real_job_environment
     entered, release = asyncio.Event(), asyncio.Event()
     async def gated_send(request):
@@ -592,6 +573,36 @@ async def test_cancel_ack_uses_task_completion_not_status_or_pid(real_job_enviro
     env.send_gate = gated_send
     def forbidden(*args, **kwargs):
         raise AssertionError("daemon task cancellation reached process authority")
+    if _probe("CUT2B_NEUTRALIZE_CANCEL_ORDER"):
+        # Decide the acknowledgement from the persisted row/registry instead of
+        # actual task completion: a terminal-looking row or a missing reservation
+        # answers already_terminal; anything else answers cooperative without
+        # waiting for the task.
+        from pathlib import Path
+        original_cancel = env.server.cancel_carto_job
+        async def records_ack(*args, **kwargs):
+            kwargs["cooperative_timeout_seconds"] = 0
+            result = await original_cancel(*args, **kwargs)
+            path = Path(args[0]) if args else Path(kwargs["job_file"])
+            try:
+                persisted_status = json.loads(path.read_text()).get("status")
+            except Exception:
+                persisted_status = None
+            claim_id = control.presentation["claim_id"]
+            registered = any(
+                hold.governance is not None and hold.governance.claim_id == claim_id
+                for hold in mutation_locks._LOCKS.holders.values())
+            return {**result, "outcome": (
+                "already_terminal" if persisted_status == "completed" or not registered
+                else "cooperative")}
+        monkeypatch.setattr(env.server, "cancel_carto_job", records_ack)
+    if _probe("CUT2B_NEUTRALIZE_PENDING_MARKER"):
+        original_cancel = env.server.cancel_carto_job
+        async def without_pending_marker(*args, **kwargs):
+            result = await original_cancel(*args, **kwargs)
+            result.pop("cancellation_pending", None)
+            return result
+        monkeypatch.setattr(env.server, "cancel_carto_job", without_pending_marker)
     with reject_raw_job_cancel(env):
         ack = await launch_real_job(env, "file")
         assert ack["success"], ack
@@ -604,15 +615,21 @@ async def test_cancel_ack_uses_task_completion_not_status_or_pid(real_job_enviro
                 row = json.loads(path.read_text())
                 row["status"] = "completed"
                 path.write_text(json.dumps(row))
-            elif distortion == "missing-claim":
-                for claim in gov.governance_paths(env.jobs).claims_dir.glob("*.json"):
-                    claim.unlink()
+            elif distortion == "missing-reservation":
+                # Test-only registry distortion: actual task completion stays
+                # cancellation truth even if the reservation entry is gone.
+                claim_id = control.presentation["claim_id"]
+                for token, hold in tuple(mutation_locks._LOCKS.holders.items()):
+                    metadata = hold.governance
+                    if metadata is not None and metadata.claim_id == claim_id:
+                        del mutation_locks._LOCKS.holders[token]
             with monkeypatch.context() as traps:
                 traps.setattr("psutil.Process", forbidden)
                 traps.setattr("os.kill", forbidden)
                 pending = await env.server._system_job_cancel_impl(job_id)
                 assert pending["outcome"] == "kill_refused_in_process_job", pending
                 assert pending["status"] == "cancelling" and pending["cancellation_requested"] is True
+                assert pending.get("cancellation_pending") is True
                 assert pending["message"] == "Cancellation requested; the daemon task will stop at its next safe point. No process was killed. Poll system.job.status."
                 assert control.user_requested and not control.user_observed and not task.done()
                 assert not any(event["kind"] in {"cache-after", "finalizer-enter"} for event in env.events)
@@ -828,9 +845,11 @@ def test_status_temp_paths_are_unique_for_each_guarded_invocation(scrubbed_runti
     """JFIE0S: check BOTH ordinary and corrective identities, even serialized."""
     import json
     from pathlib import Path
-    from workflowy_mcp import config, carto_job_governance as gov
+    from workflowy_mcp import config
     path = scrubbed_runtime / "status-fixture.json"
-    gov.create_cancellation_sentinel("status-fixture", "fixture", scrubbed_runtime)
+    # The landed cancelling write is the retained precedence authority; no
+    # durable sentinel exists any more.
+    path.write_text(json.dumps({"id": "status-fixture", "status": "cancelling"}))
     original_replace, paths = config.os.replace, []
     def replace(source, destination):
         if destination == path:
@@ -842,8 +861,8 @@ def test_status_temp_paths_are_unique_for_each_guarded_invocation(scrubbed_runti
             "id": "status-fixture", "status": "running", "progress": {"nodes_updated": count},
         }) is True
         assert json.loads(path.read_text())["status"] == "cancelling"
-    assert len(paths) == len(set(paths)) == 4, paths
-    assert sum(item.name.endswith(".cancel-corrective.tmp") for item in paths) == 2
+    assert len(paths) == len(set(paths)) == 2, paths
+    assert not any(item.name.endswith(".cancel-corrective.tmp") for item in paths)
     assert all(item.parent == path.parent and item.name.endswith(".tmp") for item in paths)
     assert not list(scrubbed_runtime.glob("*.tmp"))
 
@@ -997,9 +1016,22 @@ async def test_registered_cancel_branch_ignores_terminal_json_and_pid(scrubbed_r
         requested.append(True)
         if case == "cooperative":
             release.set()
-    def forbidden(*args, **kwargs):
-        raise AssertionError("registered task cancellation used claim/PID/process authority")
-    monkeypatch.setattr(gov, "_claim_candidates_for_job", forbidden)
+    for name in ("_claim_candidates_for_job", "carto_cancel_requested", "create_cancellation_sentinel"):
+        assert not hasattr(gov, name), f"retired file/process cancellation authority {name} is importable"
+    if _probe("CUT2B_NEUTRALIZE_CANCEL_ORDER"):
+        # The persisted terminal row is trusted as the acknowledgement instead of
+        # the live task's completion.
+        original_cancel = gov.cancel_carto_job
+        async def json_ack(*args, **kwargs):
+            if kwargs.get("task_cancel") is not None:
+                kwargs["task_cancel"]()
+            try:
+                row = json.loads(job_file.read_text())
+            except Exception:
+                row = {}
+            return {"success": True, "job_id": row.get("id") or job_file.stem,
+                    "outcome": "already_terminal"}
+        monkeypatch.setattr(gov, "cancel_carto_job", json_ack)
     async def yield_to_task(seconds):
         await asyncio.sleep(0)
     if case == "already-done":
@@ -1010,18 +1042,20 @@ async def test_registered_cancel_branch_ignores_terminal_json_and_pid(scrubbed_r
             job_file, requested_by="n07-fixture", jobs_root=scrubbed_runtime,
             task_cancel=request_stop, task_done=task.done,
             cooperative_timeout_seconds=0 if case == "pending" else 5,
-            sleep_fn=yield_to_task, identity_reader=forbidden,
+            sleep_fn=yield_to_task,
         )
         if case == "pending":
             assert not task.done() and requested == [True]
             assert result["outcome"] == "kill_refused_in_process_job"
             assert result["status"] == "cancelling" and result["cancellation_requested"] is True
+            assert result.get("cancellation_pending") is True
             assert result["message"] == "Cancellation requested; the daemon task will stop at its next safe point. No process was killed. Poll system.job.status."
         else:
             assert task.done()
             assert result["outcome"] == ("cooperative" if case == "cooperative" else "already_terminal")
             assert requested == ([True] if case == "cooperative" else [])
-        assert gov.carto_cancel_requested(job_file) is (case != "already-done")
+        assert json.loads(job_file.read_text())["status"] == "completed", (
+            "cancellation presentation overwrote the terminal row or read it as stop truth")
     finally:
         release.set()
         await task
@@ -1046,7 +1080,6 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     for value in (interrupted, terminal, legacy):
         (jobs / f"{value['id']}.json").write_text(json.dumps(value))
     (jobs / "broken.json").write_text("not JSON")
-    gov.create_cancellation_sentinel("interrupted", "fixture", jobs)
     original = server.merge_write_carto_job_status
     writes, warnings = [], []
     def writer(path, value):
@@ -1066,14 +1099,15 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
     monkeypatch.setattr(server, "log_event", lambda message, category: warnings.append(message))
     monkeypatch.setattr(server, "_schedule_carto_job", forbidden)
-    monkeypatch.setattr(server, "inspect_carto_job_liveness", forbidden)
+    for name in ("inspect_carto_job_liveness", "carto_cancel_requested", "create_cancellation_sentinel"):
+        assert not hasattr(server if name == "inspect_carto_job_liveness" else gov, name)
     await server._mark_abandoned_carto_tasks_at_startup()  # Failure MUST NOT escape this call.
     assert writes == ["interrupted"]
     memory = server._carto_startup_failed_jobs["interrupted"]
     assert memory["status"] == "failed" and memory["error_kind"] == "daemon_restarted"
     assert memory["error"] == "The previous daemon ended before this job completed. The job was not resumed; refresh the cache and re-run if needed."
     assert memory["progress"]["nodes_updated"] == 3 and memory["claim_id"] == "old-claim"
-    assert "cancel" not in memory["status"] and gov.carto_cancel_requested(jobs / "interrupted.json")
+    assert "cancel" not in memory["status"]
     with pytest.raises(TypeError):
         memory["progress"]["nodes_updated"] = 4
     persisted = json.loads((jobs / "interrupted.json").read_text())
@@ -1144,7 +1178,7 @@ async def test_startup_directory_read_failure_warns_and_lifespan_orders_mark_bef
     sweep = [node.lineno for node in ast.walk(lifespan) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_sweep_carto_governance"]
     mark = [node.lineno for node in ast.walk(lifespan) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_mark_abandoned_carto_tasks_at_startup"]
     controller = [node.lineno for node in ast.walk(lifespan) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "DaemonLifecycle"]
-    assert len(mark) == 1 and sweep[0] < mark[0] < controller[0], "startup can schedule jobs before W12 marking"
+    assert not sweep and len(mark) == 1 and mark[0] < controller[0], "startup can schedule jobs before W12 marking"
 
 
 @pytest.mark.asyncio
@@ -1197,12 +1231,28 @@ async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_pro
     def forbidden(*args, **kwargs):
         raise AssertionError("daemon task status/cancel used PID heartbeat or healer authority")
     monkeypatch.setattr(server, "_scan_carto_job_inventory_locked", scan)
-    monkeypatch.setattr(server, "inspect_carto_job_liveness", forbidden)
-    monkeypatch.setattr(server, "_read_carto_heartbeat_diagnostic", forbidden)
-    monkeypatch.setattr(gov, "_claim_candidates_for_job", forbidden)
+    for name in ("inspect_carto_job_liveness", "_claim_candidates_for_job", "carto_cancel_requested",
+                 "create_cancellation_sentinel"):
+        assert not hasattr(server if name == "inspect_carto_job_liveness" else gov, name)
+    assert not hasattr(server, "_read_carto_heartbeat_diagnostic")
     async def cancel(*args, **kwargs):
         assert kwargs["task_done"]() is False and kwargs["task_job"]["id"] == ack["job_id"]
-        return await original_cancel(*args, **kwargs, cooperative_timeout_seconds=0, identity_reader=forbidden)
+        result = await original_cancel(*args, **kwargs, cooperative_timeout_seconds=0)
+        if _probe("CUT2B_NEUTRALIZE_CANCEL_ORDER"):
+            # Decide the acknowledgement from the persisted row instead of the
+            # actual task: a terminal row is already_terminal, and a row that
+            # cannot prove the live task is treated as a completed cooperative
+            # stop without waiting for native task completion.
+            try:
+                persisted_status = json.loads(path.read_text()).get("status")
+            except Exception:
+                persisted_status = None
+            result = {**result, "outcome": (
+                "already_terminal" if persisted_status == "completed" else "cooperative")}
+        if _probe("CUT2B_NEUTRALIZE_PENDING_MARKER"):
+            result = {key: value for key, value in result.items()
+                      if key != "cancellation_pending"}
+        return result
     monkeypatch.setattr(server, "cancel_carto_job", cancel)
     class Socket:
         async def send(self, text):
@@ -1216,8 +1266,13 @@ async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_pro
         assert [row["job_id"] for row in replies[0]["jobs"]] == [ack["job_id"]]
         result = await server._system_job_cancel_impl(ack["job_id"])
         assert result["outcome"] == "kill_refused_in_process_job" and result["status"] == "cancelling"
-        assert control.user_requested and not task.done() and gov.carto_cancel_requested(path)
-        assert json.loads(path.read_text())["progress"]["nodes_updated"] == 7
+        assert result.get("cancellation_pending") is True
+        assert control.user_requested and not task.done()
+        persisted = json.loads(path.read_text())
+        assert persisted["progress"]["nodes_updated"] == 7
+        # The landed terminal row keeps precedence over a later cancelling
+        # presentation write; a missing/malformed row accepts the merge.
+        assert persisted["status"] == ("completed" if disk in {"terminal", "forged-id", "malformed-progress"} else "cancelling")
         assert len(scans) == 2
     finally:
         release.set()
@@ -1352,6 +1407,8 @@ async def test_region_wait_preserves_ticket_deadline_and_rechecks_before_effect(
     after the short write publishes, user stop or the fresh barrier gate wins
     before the Cartographer task's first effect.
     """
+    from pathlib import Path
+    import json
     from workflowy_mcp import carto_job_governance as gov, mutation_locks as locks
     from workflowy_mcp.coherence.barrier import raise_global_dirty_barrier_async
     env = real_job_environment
@@ -1398,8 +1455,25 @@ async def test_region_wait_preserves_ticket_deadline_and_rechecks_before_effect(
             await real_note_edit(env, "outside", "outside edit while actual job waiter is blocked")
             assert env.probe.nodes[env.ids["outside"]]["note"] == "outside edit while actual job waiter is blocked"
             if disturbance == "user-cancel":
+                from workflowy_mcp import carto_job_governance as governance
+                written = asyncio.Event()
+                loop = asyncio.get_running_loop()
+                write_request = governance._write_task_cancellation_request
+                def observe_write(*args, **kwargs):
+                    result = write_request(*args, **kwargs)
+                    loop.call_soon_threadsafe(written.set)
+                    return result
+                monkeypatch.setattr(governance, "_write_task_cancellation_request", observe_write)
                 request = runtime.CartoJobControl.request_user_cancel
                 def requested_stop(owner):
+                    if _probe("CUT2B_NEUTRALIZE_CANCEL_ORDER"):
+                        # Presentation is treated as the stop request: publish the
+                        # cancelling row but never ask the loop-owned control.
+                        governance._write_task_cancellation_request(
+                            Path(ack["job_file"]), {"status": "cancelling"})
+                        if owner is control:
+                            requested.set()
+                        return
                     request(owner)
                     if owner is control:
                         requested.set()
@@ -1407,7 +1481,8 @@ async def test_region_wait_preserves_ticket_deadline_and_rechecks_before_effect(
                 cancel_call = asyncio.create_task(env.server._system_job_cancel_impl(job_id))
                 await asyncio.wait_for(requested.wait(), 10)
                 assert control.user_requested and not control.user_observed
-                assert gov.carto_cancel_requested(ack["job_file"])
+                await asyncio.wait_for(written.wait(), 10)
+                assert json.loads(Path(ack["job_file"]).read_text())["status"] == "cancelling"
             else:
                 await raise_global_dirty_barrier_async(env.paths, reason_code="verified_effect_unpublishable",
                     transaction_id="fixture-wait-barrier", detail="suite-local barrier after admission")

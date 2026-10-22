@@ -402,12 +402,10 @@ async def test_scan_and_gc_receive_immutable_loop_projections(final_environment,
 
 @pytest.mark.asyncio
 async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_environment, monkeypatch):
-    import hashlib
     from pydantic import SecretStr
     from n07_job_harness import assert_endpoint, SUITE_ENDPOINT
     from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
     from workflowy_mcp.models import APIConfiguration, WorkFlowyNode
-    from workflowy_mcp import carto_job_governance as gov
     from coherence_harness import s02_node
     env, srv = final_environment, final_environment.server
     snapshots = env.path / "snapshots"
@@ -437,30 +435,23 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
     client._apply_create_to_nodes_export_cache(WorkFlowyNode(id="acknowledged", name="retained write", parent_id="root"), parent_id="root")
     assert "acknowledged" in client._cache_view_publisher.capture().nodes_by_id
     old_client, old_publisher = client, client._cache_view_publisher
-    spec, _, status = terminal_notification(env, "old-terminal", account_scope_id=client._safe_account_scope_id())
+    account = client._safe_account_scope_id()
+    spec, _, status = terminal_notification(env, "old-terminal", account_scope_id=account)
     spec.job_file.write_text(json.dumps(dict(status)))
-    fixture_source = env.path / "abandoned.py"
-    fixture_source.write_text("value = 1\n")
-    identity = gov.current_process_identity()
-    claim = gov.build_claim(job_id="abandoned", job_type="CARTO_REFRESH", dedupe_key=hashlib.sha256(b"abandoned").hexdigest(),
-        account_scope_id=client._safe_account_scope_id(), footprint=gov.compute_footprint(fixture_source, "root", {"root": s02_node("root")}, kind="file"),
-        launcher="system", parent_job_id=None, launcher_pid=identity.pid, pid=identity.pid,
-        pid_create_time=identity.create_time, handoff_state="running", spawn_started_at=None, execution_owner="launcher")
-    claim_path = gov.write_claim(claim, env.jobs)
-    claim_before = claim_path.read_bytes()
+    abandoned_claim_id = "e" * 32
     (env.jobs / "abandoned.json").write_text(json.dumps({"id": "abandoned", "type": "CARTO_REFRESH",
         "execution_model": "daemon_task", "status": "running", "cache_refresh_required": True,
-        "claim_id": claim["claim_id"], "account_scope_id": claim["account_scope_id"]}))
+        "claim_id": abandoned_claim_id, "account_scope_id": account}))
     await old_client.close()  # simulated daemon end, never a job closing its shared client
     assert_endpoint(SUITE_ENDPOINT)
     client = WorkFlowyClientCore(APIConfiguration(api_key=SecretStr("n07-fixture-only"), base_url=SUITE_ENDPOINT))
     monkeypatch.setattr(client, "_refresh_settle_seconds", lambda _: 0)
     monkeypatch.setattr(client, "_gc_nodes_export_snapshots", lambda: None)
     assert client is not old_client and client._cache_view_publisher is not old_publisher
-    assert client._safe_account_scope_id() == claim["account_scope_id"]
+    assert client._safe_account_scope_id() == account
     monkeypatch.setattr(srv, "get_client", lambda: client)
     # A fresh incarnation has a fresh client/cache authority AND empty lifetime
-    # tables, with the actual old JSON/job-claim bytes retained on disk.
+    # tables, with the actual old job JSON bytes retained on disk.
     monkeypatch.setattr(srv, "_carto_final_obligations", {})
     monkeypatch.setattr(srv, "_carto_inprocess_tasks", {})
     monkeypatch.setattr(srv, "_carto_job_controls", {})
@@ -474,12 +465,10 @@ async def test_daemon_restart_drops_memory_debt_but_not_workflowy_writes(final_e
     await srv._refresh_carto_job_tracker_once()
     assert not srv._carto_final_obligations and len(fetches) == 1
     assert "acknowledged" not in client._cache_view_publisher.capture().nodes_by_id
-    assert claim_path.read_bytes() == claim_before
     assert json.loads(spec.job_file.read_text())["status"] == "completed"
     result = await client.refresh_nodes_export_cache(refresh_kind="system", require_new_fetch=True)
     assert result["success"], result
     assert client._cache_view_publisher.capture().nodes_by_id["acknowledged"]["name"] == "retained write"
     assert len(fetches) == 2 and not srv._carto_final_obligations
     assert fetches == [old_client, client] and not srv._carto_inprocess_tasks
-    assert claim_path.read_bytes() == claim_before
     await client.close()

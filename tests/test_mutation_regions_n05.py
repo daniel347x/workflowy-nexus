@@ -290,7 +290,6 @@ async def test_uncontended_admission_has_no_yield(tmp_path, monkeypatch):
     publisher.publish(replace(before, nodes_by_id=LookupOnlyMap(before.nodes_by_id),
                               nodes_export=LookupOnlyMap(before.nodes_export)))
     from workflowy_mcp import carto_job_governance as gov
-    gov.read_interactive_carto_claims(client._write_governor.paths.jobs_root)
     async with cache_operation_boundary(client, "uncontended"):
         def forbidden(*args, **kwargs):
             raise AssertionError("uncontended admission adopted or enumerated claims")
@@ -891,7 +890,7 @@ async def test_registry_bookkeeping_neutralizations(tmp_path, monkeypatch, mutat
                 "waiter.blockers = tuple(sorted(blockers))\n"
                 "            if not state.holds:\n"
                 "                illegal = next(r for r in regions if region_display_key(r) not in blockers)\n"
-                "                hold = _RegionHold(object(), state, (illegal,), state.client, hold_mode, expected_release_at)\n"
+                "                hold = _RegionHold(token=object(), state=state, regions=(illegal,), client=state.client, hold_mode=hold_mode, expected_release_at=expected_release_at)\n"
                 "                _LOCKS.holders[hold.token] = hold\n"
                 "                state.holds.append(hold)"))
         elif mutation == "notify":
@@ -1155,9 +1154,11 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
 
     Existing boundary acquisition is measured, not cache construction/adoption
     or fake HTTP. One-region edit and three-region MOVE use depth64 keys;
-    holders cycle E/C/S on100 disjoint depth64 branches, as do real claims.
-    All36 warm cells run before asserting performance, so a slow case is not
-    silently removed from the measured report. Cold loads are separate.
+    holders cycle E/C/S on 100 disjoint depth64 branches. The 0/12/100
+    claim-count dimension is INERT legacy on-disk fixture bytes written by
+    this test itself: the deleted memo observer is gone, so those artifacts
+    are never read and must add no admission work. All 36 warm cells run
+    before asserting performance, so a slow case is not silently removed.
     """
     import json
     import math
@@ -1175,7 +1176,7 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                 "p95_ms": round(ordered[math.ceil(.95 * len(ordered)) - 1], 6),
                 "max_ms": round(ordered[-1], 6)}
 
-    report, cold_report = [], []
+    report = []
     lookups_by_cell = {}
     for size in (38_700, 100_000):
         rows, branches = large_region_tree(size)
@@ -1194,15 +1195,31 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                     publisher.publish(replace(view, nodes_by_id=counted_map,
                         nodes_export=LookupOnlyMap(view.nodes_export)))
 
-                    claims = []
+                    # Inert legacy claim artifacts: byte-shaped like the retired
+                    # on-disk artifact, written by the test itself, never by a
+                    # retired production builder, and never read after CUT-2B.
+                    claims_dir = root / ".refresh_locks"
+                    claims_dir.mkdir(parents=True, exist_ok=True)
                     for index in range(count_claims):
-                        claim = gov.build_claim(job_id=f"cost-job-{index}", job_type="CARTO_REFRESH",
-                            dedupe_key=f"{index:064x}", account_scope_id=ACCOUNT_A,
-                            footprint=gov.compute_footprint(None, branches[102 + index][-1], counted_map, kind="file"),
-                            launcher="agent", parent_job_id=None, launcher_pid=1, pid=1,
-                            pid_create_time=1., handoff_state="running", spawn_started_at=None, execution_owner="launcher")
-                        gov.write_claim(claim, root)
-                        claims.append(claim)
+                        branch = branches[102 + index]
+                        (claims_dir / f"{index:064x}.cost-job-{index}.lock.json").write_text(
+                            json.dumps({
+                                "claim_id": f"{index:032x}",
+                                "job_id": f"cost-job-{index}",
+                                "job_type": "CARTO_REFRESH",
+                                "dedupe_key": f"{index:064x}",
+                                "account_scope_id": ACCOUNT_A,
+                                "kind": "file",
+                                "path": None,
+                                "root_uuid": branch[-1],
+                                "ancestor_chain": list(reversed(branch)),
+                                "launcher": "agent",
+                                "parent_job_id": None,
+                                "handoff_state": "running",
+                                "execution_owner": "launcher",
+                            }, sort_keys=True),
+                            encoding="utf-8",
+                        )
 
                     release = asyncio.Event()
                     holders = []
@@ -1230,22 +1247,10 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                     try:
                         with monkeypatch.context() as patch:
                             patch.setattr(publisher, "capture", counters.observe("captures", publisher.capture))
-                            patch.setattr(gov, "_claim_directory_stamp", counters.observe("stats", gov._claim_directory_stamp))
-                            patch.setattr(Path, "glob", counters.observe("scans", Path.glob))
-                            patch.setattr(gov, "_read_json", counters.observe("json_opens", gov._read_json))
-                            patch.setattr(gov, "os_lock", counters.forbidden("mutex"))
-                            patch.setattr(gov, "classify_owner_liveness", counters.forbidden("liveness"))
-                            patch.setattr(gov, "sweep_region_governance_locked", counters.forbidden("mutex"))
-                            gov.invalidate_interactive_carto_claims(root)
+                            patch.setattr(Path, "glob", counters.forbidden("scans"))
+                            patch.setattr(gov, "_read_json", counters.forbidden("json_opens"))
+                            patch.setattr(gov, "acquire_os_lock", counters.forbidden("mutex"))
                             counters.reset()
-                            cold_start = time.perf_counter()
-                            assert len(gov.read_interactive_carto_claims(root)) == count_claims
-                            cold_report.append({"size": size, "regions": count_regions,
-                                "holders": count_holders, "claims": count_claims,
-                                "cold_ms": round((time.perf_counter() - cold_start) * 1000, 6),
-                                **counters.values})
-                            assert counters.values["json_opens"] == count_claims
-                            assert counters.values["scans"] == int(count_claims != 0)
                             samples, gaps, measured_counts, measured_lookups = [], [], [], []
                             for sample in range(201):
                                 async with cache_operation_boundary(client, f"cost-edit-{sample}"):
@@ -1261,7 +1266,7 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                                         observations = dict(counters.values)
                                         lookups = counted_map.lookups
                                     await asyncio.sleep(0)
-                                    if sample:  # exactly one warm-up,200 reported admissions
+                                    if sample:  # exactly one warm-up, 200 reported admissions
                                         samples.append(elapsed)
                                         gaps.append((beat[0] - start) * 1000)
                                         measured_counts.append(observations)
@@ -1269,9 +1274,11 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                             assert len(samples) == 200
                             # CF33 §6.8 L282/L286 (conductor 7PDGNM): initial
                             # refresh_proof, first raw pass, post-grant check.
-                            # N07 §6.9 / 7PDGNM: no interactive claim-directory observation.
-                            assert all(c == {"captures": 3, "stats": 0, "scans": 0, "json_opens": 0,
-                                             "mutex": 0, "liveness": 0} for c in measured_counts)
+                            # N07 §6.9 / CUT-2B: no interactive claim observation,
+                            # file scan, JSON read or OS lock enters admission.
+                            assert all(c["captures"] == 3 and c["scans"] == 0
+                                       and c["json_opens"] == 0 and c["mutex"] == 0
+                                       for c in measured_counts)
                             assert len(set(measured_lookups)) == 1
                             cell_key = (count_regions, count_holders, count_claims)
                             # Equal geometry at the two account sizes must do
@@ -1285,36 +1292,11 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                                 "counters_per_admission": measured_counts[0],
                                 "heartbeat": summary(gaps),
                                 "over_250_ms": [{"sample": n, "admission_ms": round(a, 6),
-                                    "heartbeat_ms": round(b, 6), "attribution": "synchronous depth64 region/claim proof plus event-loop return; no HTTP or adoption"}
+                                    "heartbeat_ms": round(b, 6), "attribution": "synchronous depth64 region proof plus event-loop return; no HTTP or adoption"}
                                     for n, (a, b) in enumerate(zip(samples, gaps)) if max(a, b) > 250]}
                             report.append(row)
                             with capsys.disabled():
                                 print("N05_COST " + json.dumps(row, sort_keys=True), flush=True)
-                            # Separate invalidated daemon-write observation and
-                            # watcher-fed observation: no duplicate enumeration.
-                            extra = gov.build_claim(job_id="cost-new-daemon", job_type="CARTO_REFRESH",
-                                dedupe_key="f" * 64, account_scope_id=ACCOUNT_A,
-                                footprint=gov.compute_footprint(None, branches[102][-1], counted_map, kind="file"),
-                                launcher="agent", parent_job_id=None, launcher_pid=1, pid=1,
-                                pid_create_time=1., handoff_state="running", spawn_started_at=None, execution_owner="launcher")
-                            gov.write_claim(extra, root)
-                            counters.reset()
-                            invalidation_start = time.perf_counter()
-                            assert len(gov.read_interactive_carto_claims(root)) == count_claims + 1
-                            invalidation_ms = (time.perf_counter() - invalidation_start) * 1000
-                            assert counters.values["scans"] == 1 and counters.values["json_opens"] == count_claims + 1
-                            sweep = gov.SweepResult(live_claims=claims + [extra])
-                            gov.publish_interactive_carto_claims(sweep, jobs_root=root)
-                            counters.reset()
-                            watcher_start = time.perf_counter()
-                            assert len(gov.read_interactive_carto_claims(root)) == count_claims + 1
-                            watcher_ms = (time.perf_counter() - watcher_start) * 1000
-                            assert counters.values == {"captures": 0, "stats": 1, "scans": 0,
-                                "json_opens": 0, "mutex": 0, "liveness": 0}
-                            with capsys.disabled():
-                                print("N05_COST_OBSERVER " + json.dumps({**cold_report[-1],
-                                    "daemon_invalidation_ms": round(invalidation_ms, 6),
-                                    "watcher_hit_ms": round(watcher_ms, 6)}, sort_keys=True), flush=True)
                     finally:
                         release.set()
                         await asyncio.gather(*holders)

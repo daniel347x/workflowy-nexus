@@ -13,9 +13,9 @@ in-process bulk runner) persist the machine-readable
 ``error_kind="coherence_barrier_active"`` code AND the standard
 ``refusal_extra()`` payload, and ``_scan_carto_job_files`` forwards both
 (normalized: verbatim, only when present and well-typed) so the status
-view exposes them.  Zero-mutation behavior, exact-token claim
-finalization, cleanup-required blocking, the closed terminal-status
-vocabulary, and clean job-status shapes are unchanged.
+view exposes them.  Zero-mutation behavior, exact memory-reservation
+finalization, the closed terminal-status vocabulary, and clean job-status
+shapes are unchanged.
 
 Required-test mutation note (step 4a): the adversarial tests below were
 verified to FAIL against the pre-fix code (production stashed to the
@@ -531,9 +531,9 @@ async def test_bulk_apply_barrier_before_runner_recheck_zero_ops_typed_status(
     assert extra["transaction_id"] == "tx-bulk-recheck"
     assert extra["recovery"] == _expected_recovery()
 
-    # Exact-token claim finalization (claim released; tombstone written).
-    claims_dir = gov.governance_paths(fx["jobs"]).claims_dir
-    assert list(claims_dir.glob("*.lock.json")) == []
+    # Exact-token memory finalization (reservation released; cooldown recorded).
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(fx["jobs"]) == ()
 
     # Machine-readable through system.job.status(job_id=...).
     status = await server._system_job_status_impl(job_id=job_id)
@@ -636,6 +636,6 @@ async def test_bulk_apply_clean_run_keeps_clean_shapes(tmp_path, monkeypatch):
     assert "error_kind" not in status
     assert "error_extra" not in status
 
-    # Exact-token claim finalization on the clean path too.
-    claims_dir = gov.governance_paths(fx["jobs"]).claims_dir
-    assert list(claims_dir.glob("*.lock.json")) == []
+    # Exact-token memory finalization on the clean path too.
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(fx["jobs"]) == ()

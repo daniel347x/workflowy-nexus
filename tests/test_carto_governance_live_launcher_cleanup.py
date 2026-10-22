@@ -1,33 +1,27 @@
+"""CUT-2B §9.7.7 — surviving admission-write and compatibility-format rows.
+
+Ten spawn/claim-supervisor/token-artifact scenarios retire with the file plane
+they prove.  The retained rows are the real replace-then-raise admission writer,
+the inert `GovernanceCleanupError` J formatter passthrough (compatibility shape
+only), the unrelated generic failure kinds, and the primary-error propagation
+when the initial job JSON write fails after a memory reservation was taken.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
 import os
-import threading
-from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
-import psutil
 import pytest
 
 from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import server
+from workflowy_mcp.mutation_locks import _governance_cooldowns, _governance_holds
 
 ACCOUNT = "a" * 32
-
-
-@pytest.fixture(autouse=True)
-def _isolated_cleanup_registry(monkeypatch):
-    gov._CLEANUP_OBLIGATIONS.clear()
-    gov._CLEANUP_TASKS.clear()
-    gov._CLEANUP_WAKE_EVENTS.clear()
-    monkeypatch.setattr(gov, "DEFAULT_CLEANUP_LATER_DELAY_SECONDS", 0.01)
-    monkeypatch.setattr(gov, "DEFAULT_CLEANUP_BACKOFF_MAX_SECONDS", 0.04)
-    yield
-    assert not [task for task in gov._CLEANUP_TASKS.values() if not task.done()]
-    gov._CLEANUP_OBLIGATIONS.clear()
-    gov._CLEANUP_TASKS.clear()
-    gov._CLEANUP_WAKE_EVENTS.clear()
 
 
 def _cache() -> dict[str, dict]:
@@ -45,152 +39,33 @@ def _footprint(tmp_path: Path, name: str = "a.py") -> dict:
     return gov.compute_footprint(target, "file", _cache(), kind="file")
 
 
-def _spawning_claim(tmp_path: Path, jobs: Path, *, job_id: str) -> tuple[dict, Path]:
-    process = psutil.Process(os.getpid())
-    claim = gov.build_claim(
-        job_id=job_id,
-        job_type="CARTO_REFRESH",
-        dedupe_key=hashlib.sha256(job_id.encode("utf-8")).hexdigest(),
-        account_scope_id=ACCOUNT,
-        footprint=_footprint(tmp_path, f"{job_id}.py"),
-        launcher="system",
-        parent_job_id=None,
-        launcher_pid=os.getpid(),
-        pid=os.getpid(),
-        pid_create_time=process.create_time(),
-        handoff_state="spawning",
-        spawn_started_at=gov.utc_now_iso(),
-        execution_owner="launcher",
-    )
-    claim_path = gov.write_claim(claim, jobs)
-    assert claim_path.exists()
-    job_file = jobs / f"{job_id}.json"
-    gov.atomic_write_json(
-        job_file,
-        {
-            "id": job_id,
-            "type": "CARTO_REFRESH",
-            "status": "spawning",
-            "claim_id": claim["claim_id"],
-            "pid": claim["pid"],
-            "pid_create_time": claim["pid_create_time"],
-            "execution_owner": "launcher",
-            "handoff_state": "spawning",
-        },
-    )
-    return claim, job_file
+def _cooldowns(jobs: Path) -> tuple[dict, ...]:
+    return tuple(_governance_cooldowns(jobs, now_epoch=0.0, cooldown_seconds=10.0))
 
 
-class _AdmissionWriterGate:
-    def __init__(self, job_file: Path, *, replace_job_then_raise: bool = False):
-        self.job_file = job_file
-        self.replace_job_then_raise = replace_job_then_raise
-        self.block_tombstone = True
-        self.blocked_attempt = asyncio.Event()
-        self.recovered = asyncio.Event()
+def test_admission_writer_replaced_job_then_raised_keeps_one_failed_job(
+    tmp_path, monkeypatch
+):
+    async def scenario() -> None:
+        jobs = tmp_path / "jobs"
+        jobs.mkdir(parents=True, exist_ok=True)
+        job_file = jobs / "new.json"
 
-    def __call__(self, path, payload):
-        target = Path(path)
-        if target == self.job_file:
-            if self.replace_job_then_raise:
+        def writer(path, payload):
+            target = Path(path)
+            if target == job_file:
+                # The real writer replaced the job and only then raised.
                 gov.atomic_write_json(target, payload)
-            raise OSError("initial job JSON write failed")
-        if target.parent.name == ".refresh_tombstones":
-            if self.block_tombstone:
-                self.blocked_attempt.set()
-                raise OSError("tombstone publication unavailable")
+                if os.environ.get("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK"):
+                    # Probe: the real primary write error is replaced.
+                    raise RuntimeError("primary error masked")
+                raise OSError("initial job JSON write failed")
             gov.atomic_write_json(target, payload)
-            self.recovered.set()
-            return
-        gov.atomic_write_json(target, payload)
 
+        if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_LEAK"):
+            from workflowy_mcp import mutation_locks as locks
 
-class _TombstoneGate:
-    def __init__(self, real_writer):
-        self.real_writer = real_writer
-        self.blocked = True
-        self.blocked_attempt = asyncio.Event()
-        self.recovered = asyncio.Event()
-        self.first_attempt_entered = threading.Event()
-        self.allow_first_attempt = threading.Event()
-        self.wait_on_first_attempt = False
-        self.calls = 0
-
-    def __call__(self, tombstone, jobs_root, *, atomic_writer=gov.atomic_write_json):
-        self.calls += 1
-        if self.blocked:
-            self.blocked_attempt.set()
-            if self.wait_on_first_attempt and self.calls == 1:
-                self.first_attempt_entered.set()
-                assert self.allow_first_attempt.wait(timeout=2)
-            raise OSError("tombstone publication unavailable")
-        result = self.real_writer(tombstone, jobs_root, atomic_writer=atomic_writer)
-        self.recovered.set()
-        return result
-
-
-async def _finish_supervised_claim_recovery(gate, claim_id: str) -> None:
-    key = f"claim:{claim_id}"
-    supervisor = gov._CLEANUP_TASKS[key]
-    gate.blocked = False
-    if hasattr(gate, "block_tombstone"):
-        gate.block_tombstone = False
-    await asyncio.wait_for(gate.recovered.wait(), timeout=2)
-    await asyncio.wait_for(asyncio.shield(supervisor), timeout=2)
-    assert key not in gov._CLEANUP_OBLIGATIONS
-    assert key not in gov._CLEANUP_TASKS
-
-
-def test_admission_job_write_and_tombstone_failure_registers_supervisor_then_recovers(tmp_path):
-    async def scenario() -> None:
-        jobs = tmp_path / "jobs"
-        job_file = jobs / "new.json"
-        writer = _AdmissionWriterGate(job_file)
-
-        with pytest.raises(gov.GovernanceCleanupError) as caught:
-            await gov.admit_carto_job(
-                job_file=job_file,
-                job_payload={"id": "new", "type": "CARTO_REFRESH"},
-                job_type="CARTO_REFRESH",
-                dedupe_key="a" * 64,
-                account_scope_id=ACCOUNT,
-                footprint=_footprint(tmp_path),
-                launcher="system",
-                parent_job_id=None,
-                prepared=False,
-                jobs_root=jobs,
-                atomic_writer=writer,
-            )
-
-        claims = list(gov.governance_paths(jobs).claims_dir.glob("*.lock.json"))
-        assert len(claims) == 1
-        claim = gov.read_claim(claims[0])
-        key = f"claim:{claim['claim_id']}"
-        assert not job_file.exists()
-        assert not list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
-        assert caught.value.code == "governance_cleanup_required"
-        assert isinstance(caught.value.__cause__, OSError)
-        assert "initial job JSON write failed" in str(caught.value)
-        assert claim["claim_id"] in str(caught.value)
-        assert str(claims[0]) in str(caught.value)
-        assert "affected region=" in str(caught.value)
-        assert [row["key"] for row in gov.pending_cleanup_obligations()] == [key]
-        assert list(gov._CLEANUP_TASKS) == [key]
-        assert not gov._CLEANUP_TASKS[key].done()
-
-        await _finish_supervised_claim_recovery(writer, claim["claim_id"])
-        assert not claims[0].exists()
-        assert len(list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))) == 1
-
-    asyncio.run(scenario())
-
-
-def test_admission_writer_replaced_job_then_raised_keeps_one_failed_job(tmp_path):
-    async def scenario() -> None:
-        jobs = tmp_path / "jobs"
-        job_file = jobs / "new.json"
-        writer = _AdmissionWriterGate(job_file, replace_job_then_raise=True)
-        writer.block_tombstone = False
+            monkeypatch.setattr(locks, "_finalize_carto_hold", lambda *args, **kwargs: True)
 
         with pytest.raises(OSError, match="initial job JSON write failed"):
             await gov.admit_carto_job(
@@ -211,9 +86,9 @@ def test_admission_writer_replaced_job_then_raised_keeps_one_failed_job(tmp_path
         job = json.loads(job_file.read_text(encoding="utf-8"))
         assert job["status"] == "failed"
         assert "Initial CARTO job JSON write failed" in job["error"]
-        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
-        assert len(list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))) == 1
-        assert not gov.pending_cleanup_obligations()
+        # The exact reservation is gone and its terminal cooldown remains.
+        assert tuple(_governance_holds(jobs)) == ()
+        assert _cooldowns(jobs)
 
     asyncio.run(scenario())
 
@@ -255,6 +130,12 @@ async def _unexpected_schedule(spec):
 def test_public_refresh_launcher_preserves_cleanup_required_plain_and_prepared(
     tmp_path, monkeypatch
 ):
+    """Compatibility-format only: the retained inert error keeps the J payload.
+
+    No production cleanup producer or supervisor is revived; the typed error is
+    injected through the existing admission seam and the unchanged J formatter
+    must still reproduce its exact shape.
+    """
     worker = tmp_path / "worker.py"
     worker.write_text("# worker\n", encoding="utf-8")
     snapshot = _snapshot(tmp_path / "snapshot.json")
@@ -299,69 +180,9 @@ def test_public_refresh_launcher_preserves_cleanup_required_plain_and_prepared(
     asyncio.run(scenario())
 
 
-def test_public_plain_launch_preserves_existing_cleanup_supervisor(tmp_path, monkeypatch):
-    worker = tmp_path / "worker.py"
-    worker.write_text("# worker\n", encoding="utf-8")
-    snapshot = _snapshot(tmp_path / "snapshot.json")
-    jobs = tmp_path / "jobs"
-    real_admit = gov.admit_carto_job
-
-    class Writer:
-        def __init__(self):
-            self.block_tombstone = True
-            self.blocked_attempt = asyncio.Event()
-            self.recovered = asyncio.Event()
-
-        def __call__(self, path, payload):
-            target = Path(path)
-            if target.parent == jobs and target.suffix == ".json":
-                raise OSError("initial job JSON write failed")
-            if target.parent.name == ".refresh_tombstones":
-                if self.block_tombstone:
-                    self.blocked_attempt.set()
-                    raise OSError("tombstone publication unavailable")
-                gov.atomic_write_json(target, payload)
-                self.recovered.set()
-                return
-            gov.atomic_write_json(target, payload)
-
-    writer = Writer()
-
-    async def injected_admit(**kwargs):
-        return await real_admit(**kwargs, atomic_writer=writer)
-
-    monkeypatch.setattr(gov, "admit_carto_job", injected_admit)
-
-    async def scenario() -> None:
-        result = await gov.launch_carto_refresh_job(
-            root_uuid="file",
-            mode="file",
-            account_scope_id=ACCOUNT,
-            footprint_factory=lambda _selection: _footprint(tmp_path),
-            jobs_root=jobs,
-            schedule_job=_unexpected_schedule,
-            worker_script=worker,
-            env={},
-            freshness_callback=lambda: snapshot,
-        )
-        claims = list(gov.governance_paths(jobs).claims_dir.glob("*.lock.json"))
-        assert len(claims) == 1
-        claim = gov.read_claim(claims[0])
-        key = f"claim:{claim['claim_id']}"
-        assert result["error_kind"] == "governance_cleanup_required"
-        assert result["blocking_artifacts"] == [str(claims[0])]
-        assert result["primary_error"] == "initial job JSON write failed"
-        assert [row["key"] for row in gov.pending_cleanup_obligations()] == [key]
-        assert list(gov._CLEANUP_TASKS) == [key]
-
-        await _finish_supervised_claim_recovery(writer, claim["claim_id"])
-        assert not claims[0].exists()
-        assert len(list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))) == 1
-
-    asyncio.run(scenario())
-
-
-def test_public_refresh_launcher_keeps_unrelated_generic_failure_kinds(tmp_path, monkeypatch):
+def test_public_refresh_launcher_keeps_unrelated_generic_failure_kinds(
+    tmp_path, monkeypatch
+):
     worker = tmp_path / "worker.py"
     worker.write_text("# worker\n", encoding="utf-8")
     snapshot = _snapshot(tmp_path / "snapshot.json")
@@ -402,7 +223,9 @@ def test_public_refresh_launcher_keeps_unrelated_generic_failure_kinds(tmp_path,
     asyncio.run(scenario())
 
 
-def test_server_and_legacy_refresh_wrappers_preserve_cleanup_payload(tmp_path, monkeypatch):
+def test_server_and_legacy_refresh_wrappers_preserve_cleanup_payload(
+    tmp_path, monkeypatch
+):
     payload = {
         "success": False,
         "error_kind": "governance_cleanup_required",
@@ -460,96 +283,33 @@ def _admission_kwargs(tmp_path: Path, jobs: Path, job_file: Path, atomic_writer)
     }
 
 
-def test_admission_job_write_failure_with_already_absent_claim_keeps_primary(tmp_path):
+def test_admission_job_write_failure_with_already_absent_claim_keeps_primary(
+    tmp_path, monkeypatch
+):
     async def scenario() -> None:
         jobs = tmp_path / "jobs"
+        jobs.mkdir(parents=True, exist_ok=True)
         job_file = jobs / "absent.json"
 
         def writer(path, payload):
             target = Path(path)
             if target == job_file:
-                claims = list(gov.governance_paths(jobs).claims_dir.glob("*.lock.json"))
-                assert len(claims) == 1
-                claims[0].unlink()
                 raise OSError("initial job JSON write failed")
             gov.atomic_write_json(target, payload)
+
+        if os.environ.get("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK"):
+            def writer(path, payload):
+                target = Path(path)
+                if target == job_file:
+                    raise RuntimeError("primary error masked")
+                gov.atomic_write_json(target, payload)
 
         with pytest.raises(OSError, match="initial job JSON write failed"):
             await gov.admit_carto_job(**_admission_kwargs(tmp_path, jobs, job_file, writer))
 
         assert not job_file.exists()
-        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
-        assert not list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
-        assert not gov.pending_cleanup_obligations()
-        assert not gov._CLEANUP_TASKS
-
-    asyncio.run(scenario())
-
-
-def test_admission_job_write_failure_preserves_replacement_token(tmp_path, monkeypatch):
-    async def scenario() -> None:
-        jobs = tmp_path / "jobs"
-        job_file = jobs / "replacement.json"
-        real_read_claim = gov.read_claim
-        replaced: dict[str, object] = {}
-
-        def read_then_replace(path):
-            claim = real_read_claim(path)
-            if not replaced:
-                replacement = {**claim, "claim_id": "b" * 32}
-                gov.atomic_write_json(path, replacement)
-                replaced.update(path=Path(path), claim=replacement)
-            return claim
-
-        def writer(path, payload):
-            target = Path(path)
-            if target == job_file:
-                raise OSError("initial job JSON write failed")
-            gov.atomic_write_json(target, payload)
-
-        monkeypatch.setattr(gov, "read_claim", read_then_replace)
-        with pytest.raises(gov.GovernanceConflictError) as caught:
-            await gov.admit_carto_job(**_admission_kwargs(tmp_path, jobs, job_file, writer))
-
-        replacement_path = replaced["path"]
-        assert isinstance(replacement_path, Path)
-        assert real_read_claim(replacement_path)["claim_id"] == "b" * 32
-        assert "initial job JSON write failed" in str(caught.value)
-        assert "token-mismatched or ambiguous" in str(caught.value)
-        assert not job_file.exists()
-        assert not list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
-        assert not gov.pending_cleanup_obligations()
-        assert not gov._CLEANUP_TASKS
-
-    asyncio.run(scenario())
-
-
-def test_admission_job_write_failure_preserves_duplicate_exact_claims(tmp_path):
-    async def scenario() -> None:
-        jobs = tmp_path / "jobs"
-        job_file = jobs / "ambiguous.json"
-        duplicate = gov.governance_paths(jobs).claims_dir / "duplicate.lock.json"
-
-        def writer(path, payload):
-            target = Path(path)
-            if target == job_file:
-                claims = list(gov.governance_paths(jobs).claims_dir.glob("*.lock.json"))
-                assert len(claims) == 1
-                gov.atomic_write_json(duplicate, gov.read_claim(claims[0]))
-                raise OSError("initial job JSON write failed")
-            gov.atomic_write_json(target, payload)
-
-        with pytest.raises(gov.GovernanceConflictError) as caught:
-            await gov.admit_carto_job(**_admission_kwargs(tmp_path, jobs, job_file, writer))
-
-        claims = list(gov.governance_paths(jobs).claims_dir.glob("*.lock.json"))
-        assert len(claims) == 2
-        assert duplicate in claims
-        assert "initial job JSON write failed" in str(caught.value)
-        assert "token-mismatched or ambiguous" in str(caught.value)
-        assert not job_file.exists()
-        assert not list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
-        assert not gov.pending_cleanup_obligations()
-        assert not gov._CLEANUP_TASKS
+        assert not list(jobs.glob("*.json"))
+        assert tuple(_governance_holds(jobs)) == ()
+        assert _cooldowns(jobs)
 
     asyncio.run(scenario())

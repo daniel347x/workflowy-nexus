@@ -24,7 +24,6 @@ from typing import Any
 from beacon_source import read_source_snapshot
 from beacon_edits import commit_beacon_edit_plan
 
-from .carto_job_governance import carto_cancel_requested
 from .carto_job_runtime import run_carto_cpu
 from .coherence.errors import CoherenceBarrierActiveError
 
@@ -334,14 +333,15 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str, *, selected_resol
 #   role=_job_cancelled,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Uses only the current daemon task's user-cancel control; outside a task context cancellation is false and no artifact is consulted.,
 # ]
 def _job_cancelled(job_file: str) -> bool:
-    """Use this daemon task's user probe; retain the legacy sentinel fallback."""
+    """Use this task's control probe; return False outside its context."""
     from .carto_job_runtime import current_carto_job_context
     context = current_carto_job_context()
     if context is not None:
         return context.job_control.user_cancel_requested()
-    return carto_cancel_requested(job_file)
+    return False
 
 
 def _render_markdown_from_tree(root_node):

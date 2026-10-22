@@ -14,9 +14,10 @@ L2 — clock-step scenario locks x4, parametrized step in {-1 s, 0, +1 s}
      ``psutil._pslinux.boot_time`` fixed, stamp the live holder, inject the
      step; each lock FIRST asserts the injection is live, so a post-fix pass
      is causal and on pre-fix code the same injection fails the scenario).
-L3 — genuine death, PID reuse and boot mismatch still classify dead
-     end-to-end through the real sweep paths.
-L4 — legacy (pre-upgrade, no stable fields) fail-closed policy.
+L3 — retired with the deleted sweep at CUT-2B 2B-2; the classifier itself
+     (L1) and L5 stay until 2B-5.
+L4 — retired at CUT-2B 2B-2 with the deleted argv verifier and claim
+     builders (``build_claim``/``write_claim``).
 L5 — platform probe (runs on Linux and Windows).
 L6 — identity unreadable at STAMP time: refusal before persist, never
      fabrication.
@@ -44,13 +45,7 @@ if sys.platform.startswith("linux"):
 else:  # the btime injection exists only on Linux
     psutil_linux = None
 
-from mutation_lease_harness import (
-    ACCOUNT_A,
-    cache_of,
-    dead_identity,
-    live_identity,
-    make_lease_env,
-)
+from mutation_lease_harness import ACCOUNT_A
 
 LINUX_ONLY = pytest.mark.skipif(psutil_linux is None, reason="btime injection is Linux-specific")
 
@@ -175,128 +170,10 @@ class _ClockStep:
 # ---------------------------------------------------------------------------
 
 
-def test_l3_genuinely_dead_owner_reaped_through_real_sweep(tmp_path):
-    _prove_q3_owner_reaping(tmp_path, dead_identity())
-
-
-def _q3_owner_reaping_witness(root, owner):
-    env = make_lease_env(root, ACCOUNT_A)
-    lease = gov.build_q3_lease(
-        lease_id="3" * 32, account_scope_id=env.account,
-        footprint=gov.compute_footprint(None, "file", cache_of(("vault", None), ("repo", "vault"), ("file", "repo")), kind="file"),
-        pid=owner.pid, pid_create_time=owner.create_time,
-        pid_start_ticks=owner.start_ticks, pid_boot_id=owner.boot_id,
-    )
-    path = gov.write_q3_lease(lease, env.jobs_root)
-    sweep = gov.sweep_region_governance(env.jobs_root)
-    assert lease["lease_id"] in sweep.reaped_lease_ids
-    assert not path.exists()
-
-
-def _prove_q3_owner_reaping(root, owner):
-    original = gov.classify_owner_liveness
-
-    def planted_alive(stored, **kwargs):
-        if (stored.pid, stored.start_ticks, stored.boot_id) == (owner.pid, owner.start_ticks, owner.boot_id):
-            return "alive"
-        return original(stored, **kwargs)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(gov, "classify_owner_liveness", planted_alive)
-        with pytest.raises(AssertionError):
-            _q3_owner_reaping_witness(root / "neutralized", owner)
-    _q3_owner_reaping_witness(root / "restored", owner)
-
-
-def test_l3_pid_reuse_is_dead_end_to_end(tmp_path):
-    """Same pid, different incarnation (start ticks differ) -> dead."""
-    current = live_identity()
-    reused = gov.ProcessIdentity(
-        pid=current.pid,
-        start_ticks=current.start_ticks + 1,
-        boot_id=current.boot_id,
-        create_time=current.create_time,
-    )
-    _prove_q3_owner_reaping(tmp_path, reused)
-
-
-@LINUX_ONLY
-def test_l3_different_boot_id_is_dead_end_to_end(tmp_path):
-    """Same pid and ticks, different boot -> dead (Linux boot token)."""
-    current = live_identity()
-    other_boot = gov.ProcessIdentity(
-        pid=current.pid,
-        start_ticks=current.start_ticks,
-        boot_id="0" * 36,
-        create_time=current.create_time,
-    )
-    _prove_q3_owner_reaping(tmp_path, other_boot)
-
-
 # ---------------------------------------------------------------------------
-# L4 — legacy (pre-upgrade) fail-closed policy
+# L4 — retired at CUT-2B 2B-2 with its argv verifier and claim builders
+# (``build_claim``/``write_claim``); no legacy claim kill path remains.
 # ---------------------------------------------------------------------------
-
-
-def test_l4_legacy_claim_kill_verification_decides_on_argv_and_pid(tmp_path):
-    """A pre-upgrade claim (NO stable fields) authorizes a force-kill on pid
-    existence + exact argv match alone."""
-    jobs = tmp_path / "jobs"
-    jobs.mkdir(parents=True)
-    job_file = jobs / "legacy.json"
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import time; time.sleep(60)",
-            "--carto-job-file",
-            str(job_file),
-        ]
-    )
-    try:
-        child = gov.read_process_identity(process.pid)
-        claim = gov.build_claim(
-            job_id="legacy",
-            job_type="CARTO_REFRESH",
-            dedupe_key="c" * 64,
-            account_scope_id=ACCOUNT_A,
-            footprint={
-                "kind": "file",
-                "path": str(tmp_path / "f"),
-                "root_uuid": "file-a",
-                "ancestor_chain": ["file-a"],
-            },
-            launcher="agent",
-            parent_job_id=None,
-            launcher_pid=os.getpid(),
-            pid=child.pid,
-            pid_create_time=child.create_time,
-            handoff_state="running",
-            spawn_started_at=None,
-            execution_owner="detached_worker",
-        )
-        gov.write_claim(claim, jobs)
-        job_file.write_text(
-            json.dumps(
-                {
-                    "id": "legacy",
-                    "type": "CARTO_REFRESH",
-                    "status": "running",
-                    "claim_id": claim["claim_id"],
-                    "pid": child.pid,
-                }
-            ),
-            encoding="utf-8",
-        )
-        result = asyncio.run(
-            gov.cancel_carto_job(job_file, requested_by="test", cooperative_timeout_seconds=0)
-        )
-        assert result["outcome"] == "forced"
-        process.wait(timeout=5)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
 
 
 # ---------------------------------------------------------------------------

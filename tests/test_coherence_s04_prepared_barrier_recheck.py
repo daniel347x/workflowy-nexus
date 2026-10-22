@@ -293,8 +293,8 @@ async def test_f12_on_ast_prepared_recheck_refuses_after_second_process_raises_b
     assert "coherence_barrier_active" in str(job["error"])
     # Exact-token claim finalization through the existing path.
     assert mocks["finalize_calls"] == [str(job["claim_id"])]
-    claims_dir = gov.governance_paths(jobs_root).claims_dir
-    assert list(claims_dir.glob("*.lock.json")) == []
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(jobs_root) == ()
     # The barrier is genuinely active (raised by the subprocess).
     boundary = read_manifest(client._coherence_paths(), required=True)
     assert boundary.dirty_status.active is True
@@ -417,8 +417,8 @@ async def test_f12p4_prepared_recheck_refuses_after_second_process_raises_barrie
     assert job["status"] == "failed"
     assert job["error_kind"] == "coherence_barrier_active"
     assert mocks["finalize_calls"] == [str(job["claim_id"])]
-    claims_dir = gov.governance_paths(jobs_root).claims_dir
-    assert list(claims_dir.glob("*.lock.json")) == []
+    from workflowy_mcp import mutation_locks as locks
+    assert locks._governance_holds(jobs_root) == ()
     boundary = read_manifest(client._coherence_paths(), required=True)
     assert boundary.dirty_status.active is True
 

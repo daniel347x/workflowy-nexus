@@ -651,8 +651,9 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
             await bounded(finalizing.wait())
             assert order == ["write:file-0", "refresh:file-0", "finalizer:start"]
             assert not exits and not task.done()
-            claim_files = list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
-            assert len(claim_files) == 1  # Region ownership survives terminalization wait.
+            claim_files = [hold for hold in mutation_locks._governance_holds(jobs)
+                           if hold["job_id"] == launched["job_id"]]
+            assert len(claim_files) == 1 and claim_files[0]["finalized"] is False  # Region ownership survives terminalization wait.
             payload = json.loads(Path(launched["carto_job_file"]).read_text())
             assert payload["status"] == "cancelling" and payload["result_summary"]["node_updates"] == 1
             finish_finalization.set()
@@ -661,7 +662,8 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
         payload = json.loads(Path(launched["carto_job_file"]).read_text())
         assert payload["status"] == ("cancelled" if groups > 1 else "completed")
         assert payload["result_summary"]["files_refreshed"] == 1 and payload["result_summary"]["node_updates"] == 1
-        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+        assert not [hold for hold in mutation_locks._governance_holds(jobs)
+                    if hold["job_id"] == launched["job_id"]]
         assert order[-1] == "exit" and exits == [True]
         assert not server._carto_inprocess_tasks and not server._inprocess_restart_stops
         if groups == 1:
@@ -669,34 +671,35 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("restart_stop", "expected"), [(False, "failed"), (True, "cancelled")])
-def test_finalizer_default_and_explicit_boundary_persist_before_release(monkeypatch, isolated_controller_environment, restart_stop, expected):
+@pytest.mark.parametrize("restart_stop", [False, True])
+def test_finalizer_default_and_explicit_boundary_persist_before_release(monkeypatch, isolated_controller_environment, restart_stop):
     from workflowy_mcp import carto_job_governance as gov
 
     jobs = isolated_controller_environment.root / "finalizer-proof"
     jobs.mkdir()
     path = jobs / "n06-finalizer.json"
     path.write_text(json.dumps({
-        "id": "n06-finalizer", "type": "CARTO_BULK_APPLY", "status": "cancelling", "error": None,
+        "id": "n06-finalizer", "type": "CARTO_BULK_APPLY", "status": "cancelled", "error": None,
         "result_summary": {"node_updates": 7}, "cache_refresh_required": True,
     }), encoding="utf-8")
     observed = []
     async def release(claim_id, root, **kwargs):
         record = json.loads(path.read_text(encoding="utf-8"))
         observed.append(record["status"])
-        assert record["status"] == expected, "terminal status must be persisted BEFORE claim release"
-        assert not gov.cancellation_sentinel_path("n06-finalizer", jobs).exists()
+        assert record["status"] == "cancelled", "terminal status must be persisted BEFORE claim release"
     monkeypatch.setattr(gov, "finalize_claim_async", release)
     async def run():
-        # Default really omits the new argument: the old missing-sentinel
-        # failure is retained, not silently reclassified for user cancellation.
+        # Default really omits the new argument; the observed user/restart stop
+        # is memory finalization only, with no sentinel-derived outcome.
         proof = {"restart_boundary_stop": True} if restart_stop else {}
         result = await gov.finalize_cancelled_job_claim_async(path, "test-claim", jobs_root=jobs, **proof)
-        assert result == expected and observed == [expected]
+        assert result == "cancelled" and observed == ["cancelled"]
     asyncio.run(run())
     record = json.loads(path.read_text(encoding="utf-8"))
     assert record["result_summary"] == {"node_updates": 7} and record["cache_refresh_required"] is True
-    assert record.get("error") == (None if restart_stop else "cancellation sentinel vanished before finalization")
+    assert record.get("error") is None
+    assert not hasattr(gov, "cancellation_sentinel_path")
+    assert not hasattr(gov, "allow_legacy_cancelled")
 
 
 @pytest.mark.timing
@@ -1343,11 +1346,9 @@ def test_real_server_lifespan_registers_one_controller_and_identity_without_seco
         async def close(self):
             events.append("close")
     monkeypatch.setattr(server, "WorkFlowyClient", FakeClient)
-    async def sweep(*args):
-        events.append("sweep")
     async def idle():
         await asyncio.Event().wait()
-    monkeypatch.setattr(server, "_sweep_carto_governance", sweep)
+    assert not hasattr(server, "_sweep_carto_governance"), "retired startup sweep is still importable"
     monkeypatch.setattr(server, "connect_to_broker", idle)
     monkeypatch.setattr(server, "_carto_jobs_watcher_loop", idle)
     async def run():
@@ -1374,7 +1375,7 @@ def test_real_server_lifespan_registers_one_controller_and_identity_without_seco
             assert failed["error"]["reason"] == "control_failed" and ctl.phase == "running"
         assert lifecycle.active_lifecycle() is None
     asyncio.run(run())
-    assert events == ["guard", "client", "sweep", "close"]
+    assert events == ["guard", "client", "close"]
 
 
 @pytest.mark.timing

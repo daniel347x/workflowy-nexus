@@ -219,22 +219,6 @@ def is_carto_job_active(status: Any) -> bool:
     return not is_carto_job_terminal(status)
 
 
-def _carto_cancel_sentinel_exists(
-    job_path: Path,
-    payload: dict[str, Any],
-    on_disk: dict[str, Any] | None,
-) -> bool:
-    """Read the job-scoped cancellation authority without importing governance."""
-
-    job_id = str(payload.get("id") or (on_disk or {}).get("id") or job_path.stem or "").strip()
-    if not job_id or any(
-        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-        for char in job_id
-    ):
-        return False
-    return (job_path.parent / ".cancel_requests" / f"{job_id}.cancel").exists()
-
-
 def _select_carto_status(disk_status: str, incoming_status: str) -> str:
     """Apply the exact Phase-D persisted-status precedence table."""
 
@@ -265,17 +249,15 @@ _CARTO_JOB_STATUS_WRITE_LOCK = threading.RLock()
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Sentinel-sealed guarded CARTO status merge-write serializes the entire read merge replace and corrective cleanup in-process; exact terminal cancelling warning and sentinel rules remain best-effort and the scanner overlay remains the guarantee across processes.,
+#   comment=One existing process-local RLock serializes job-status read/merge/replace, retaining exact terminal/cancelling precedence and warning accumulation. Cancellation authority is loop control; JSON is presentation only.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
-    """Best-effort atomic CARTO status merge with sentinel sealing.
+    """Best-effort atomic CARTO status merge under the existing data-writer lock.
 
     Persisted precedence is exact: failed/cancelled are sticky; warnings beat
     completed/non-terminal writes; completed beats non-terminal writes; and
-    cancelling beats every non-terminal write.  Before any non-terminal write
-    the job-scoped cancellation sentinel forces ``cancelling``; one bounded
-    post-replace recheck narrows the remaining race. Writes are serialized
-    in-process; the scanner overlay is still the guarantee across processes.
+    cancelling beats every non-terminal write. Loop-owned control supplies
+    current task truth independently of this presentation transaction.
     Returns False instead of raising.
     """
     with _CARTO_JOB_STATUS_WRITE_LOCK:
@@ -291,16 +273,7 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
         except Exception:
             on_disk = None
 
-        # Seal non-terminal writes against the durable cancellation authority before
-        # applying persisted-status precedence.  Status is presentation only; the
-        # scanner overlay remains the correctness guarantee if another writer wins.
         incoming_status = str(payload.get("status") or "").strip().lower()
-        if not is_carto_job_terminal(incoming_status) and _carto_cancel_sentinel_exists(
-            job_path, payload, on_disk
-        ):
-            payload = dict(payload)
-            payload["status"] = "cancelling"
-            incoming_status = "cancelling"
 
         if on_disk is not None:
             disk_status = str(on_disk.get("status") or "").strip().lower()
@@ -350,35 +323,11 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
                 json.dump(payload, jf, indent=2)
             os.replace(tmp_path, job_path)
 
-            # One bounded corrective pass narrows the race where the sentinel is
-            # created after the precheck but before our replace.  A true terminal
-            # write is never rewritten; terminal precedence remains authoritative.
-            written_status = str(payload.get("status") or "").strip().lower()
-            if not is_carto_job_terminal(written_status) and _carto_cancel_sentinel_exists(
-                job_path, payload, payload
-            ):
-                try:
-                    with job_path.open("r", encoding="utf-8") as jf:
-                        latest = json.load(jf)
-                except Exception:
-                    latest = dict(payload)
-                latest_status = str(latest.get("status") or "").strip().lower()
-                if not is_carto_job_terminal(latest_status):
-                    corrected = dict(latest)
-                    corrected["status"] = "cancelling"
-                    corrective_tmp = job_path.with_name(
-                        f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.cancel-corrective.tmp"
-                    )
-                    with corrective_tmp.open("w", encoding="utf-8") as jf:
-                        json.dump(corrected, jf, indent=2)
-                    os.replace(corrective_tmp, job_path)
             return True
         except Exception:
             try:
                 if "tmp_path" in locals() and tmp_path.exists():
                     tmp_path.unlink()
-                if "corrective_tmp" in locals() and corrective_tmp.exists():
-                    corrective_tmp.unlink()
             except Exception:
                 pass
             return False
