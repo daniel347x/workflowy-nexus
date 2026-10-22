@@ -44,6 +44,16 @@ ADOPTION = {"adopt_manifest_head", "_adopt_coherence_head"}
 ADOPTION_CALLS = Counter()
 WORKER_REFERENCES = set()
 RETIRED |= ADOPTION | {"pin_worker_operation_cache", "_launch_phase8_refresh_via_authority"}
+# §6.5 2B-5: the cjg owner-identity family is deleted together with every
+# consumer (sweep/claim/cancel/Q3/startup). A reintroduced definition, helper,
+# attribute or import is a retired carrier, whatever the path.
+OWNER_IDENTITY_RETIRED = {
+    "ProcessIdentityError", "ProcessIdentity", "_linux_process_identity",
+    "_windows_process_identity", "read_process_identity", "current_process_identity",
+    "StoredOwnerIdentity", "classify_owner_liveness", "_stored_identity_matches_current",
+    "_caller_identity_or_defaults", "classify_legacy_pid_liveness",
+}
+RETIRED |= OWNER_IDENTITY_RETIRED
 READERS = {
     (RA, "_store_publication_record"), (RA, "_acquire_or_join"),
     (RA, "_join_refresh"), (CP, "_acquire_checkpoint_claim"), (EP, "publish_epoch"),
@@ -392,6 +402,13 @@ CUT2B_GOVERNANCE_DELETIONS = {
     "_raise_for_sweep_blockers", "negative_exact_intent_gate_locked", "negative_exact_intent_gate",
     "_validated_continuation_parent", "admit_carto_job_locked", "admit_carto_job",
     "_persist_governance_cleanup_failure",
+    # 2B-5 (§6.5 / §14 A 929): the eleven owner-identity definitions retire with
+    # their sweep/claim/cancel/Q3/startup consumers; no definition or adapter
+    # (from_lease/from_claim_dict) is pinned here any more.
+    "ProcessIdentityError", "ProcessIdentity", "_linux_process_identity",
+    "_windows_process_identity", "read_process_identity", "current_process_identity",
+    "StoredOwnerIdentity", "classify_owner_liveness", "_stored_identity_matches_current",
+    "_caller_identity_or_defaults", "classify_legacy_pid_liveness",
     "load_usable_nodes_export_snapshot",
     "acquire_os_lock_async",
 }
@@ -511,13 +528,10 @@ def _preservation_parts(sources):
         name + "\n" + _without_docstrings(node)
         for name, (node, _text) in sorted(gov.items())
         if "." not in name
-        and name not in {"StoredOwnerIdentity", "admit_carto_job"}
+        and name not in {"admit_carto_job"}
         | CUT2B_GOVERNANCE_DELETIONS | GOVERNANCE_ADDED_DEFINITIONS
         | GOVERNANCE_RETAINED_SHAPE_CHANGED
     )
-    identity = copy.deepcopy(gov["StoredOwnerIdentity"][0])
-    identity.body = [n for n in identity.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) or n.name != "from_refresh_claim"]
-    parts["governance:identity except removed adapter"] = _without_docstrings(identity)
     compat = _definitions(sources[RA])["run_compat_patch"][1]
     parts["compat materialization/patch computation"] = compat[compat.index("        # 2. Materialize"):compat.index("        # 4. Serialize")]
     for path, names in (
@@ -578,10 +592,12 @@ def _preservation_parts(sources):
 # Populated from git show b1c6f35b:<path>, not from the changed tree. CUT-2B
 # re-derives only the exact removed worker/adoption sites, the named 2B-4
 # deferrals (`load_usable_nodes_export_snapshot`, `_select_manifest_linked_snapshot`),
-# the named cleanup-branch change in `_carto_scheduling_failure_result`, and
-# dated transition prose from 7afe1f4: the other pins below remain the original
-# independent pins. Values hash LF-normalized UTF-8 bytes except the named
-# docstring-free AST pins.
+# 2B-5's eleven deleted cjg owner-identity definitions (§6.5 — the derived
+# `governance:other` aggregate is byte-identical at b1c6f35b, 7afe1f4 and the
+# changed tree with exactly those names excluded), the named cleanup-branch
+# change in `_carto_scheduling_failure_result`, and dated transition prose from
+# 7afe1f4: the other pins below remain the original independent pins. Values
+# hash LF-normalized UTF-8 bytes except the named docstring-free AST pins.
 BASE_PINS = {
     "candidate lineage validation site": "46fa724fe041b94a013687a493b2b114d0140e1fd70929952845810cd9233d6b",
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
@@ -602,8 +618,7 @@ BASE_PINS = {
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
     "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
-    "governance:identity except removed adapter": "339033f4b0428800248d9201336d74db1237a8229bc4166e65e934f6aa3a4342",
-    "governance:other definitions": "b8f3e64eb1f6612e8b96f8f385fd2136e786a92ab332ee1e21823c4cdab1b226",
+    "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     "server:other definitions": "b313a7463e7e5210fa7409a648aec96315e00251a633b89902f7b924f20ddb3d",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
@@ -794,6 +809,7 @@ INJECTIONS = (
     (CLIENT, '\nclass RetiredAdapter:\n    async def _adopt_coherence_head(self):\n        pass\n', "retired definition"),
     (PACKAGE + "markdown_generate_pipeline.py", '\nasync def _launch_phase8_refresh_via_authority():\n    pass\n', "retired definition"),
     (PACKAGE + "weave_worker.py", '\nasync def main():\n    pass\n', "retired module"),
+    (PACKAGE + "carto_job_governance.py", '\nclass StoredOwnerIdentity:\n    pid: object\n', "retired definition"),
 )
 
 
@@ -802,6 +818,7 @@ INJECTIONS = (
     "second-record-file", "refresh-liveness-alias", "capture-adoption", "server-method-alias",
     "retry-literal-getattr", "capture-import-alias", "record-serializer", "cut-version", "second-lock",
     "retired-worker-pin", "retired-adapter", "retired-phase8-launcher", "retired-worker-module",
+    "retired-owner-class",
 ))
 def test_cut_2a_fence_rejects_reintroduced_carriers(path, injection, offender):
     sources = _sources()
@@ -823,6 +840,9 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         (CP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
         (EP, "validate_snapshot_lineage(", "omitted_snapshot_lineage(", "candidate lineage validation site"),
         (PACKAGE + "server_bootstrap.py", "_writer_guard = gov.acquire_os_lock(location, timeout_seconds=0)", "_writer_guard = omitted_os_lock(location, timeout_seconds=0)", "retained OS-lock authority calls"),
+        # The re-derived governance aggregate is still a closed BASE pin: an
+        # unrelated definition edited in the same file must fail it.
+        (PACKAGE + "carto_job_governance.py", "def _busy_errnos(", "def omitted_busy_errnos(", "governance:other definitions"),
         (PACKAGE + "models/config.py", "interval_seconds: float = Field(1.0, gt=0)", "interval_seconds: float = Field(0.5, gt=0)", "models/config.py:WriteGovernorConfiguration"),
         (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:other methods"),
     ):

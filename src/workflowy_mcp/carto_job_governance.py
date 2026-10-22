@@ -31,7 +31,6 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-import psutil
 
 from .config import get_cartographer_jobs_dir, get_server_config, merge_write_carto_job_status
 
@@ -951,302 +950,6 @@ def build_tombstone_from_claim(
             "job_id": claim["job_id"],
         }
     )
-
-
-class ProcessIdentityError(RuntimeError):
-    """A process identity could not be read or was malformed (never fabricated)."""
-
-
-@dataclass(frozen=True)
-class ProcessIdentity:
-    """Clock-independent identity of one process incarnation (U01).
-
-    The AUTHORITY fields are ``start_ticks`` and ``boot_id``, derived ONLY
-    from clock-independent sources: Linux — ``/proc/<pid>/stat`` field 22
-    (unsigned clock ticks since boot) plus ``/proc/sys/kernel/random/boot_id``;
-    Windows — the kernel process creation time as an exact 100-nanosecond
-    integer (no boot token exists there).  ``create_time`` is the legacy
-    psutil epoch float, carried as write-only provenance and NEVER consulted
-    as authority anywhere (the retired 1 ms epoch-epsilon comparison was the
-    live-owner false-death defect repaired in U01).
-    """
-
-    pid: int
-    start_ticks: int | None
-    boot_id: str | None
-    create_time: float | None
-
-
-def _linux_process_identity(pid: int) -> ProcessIdentity:
-    try:
-        process = psutil.Process(pid)
-    except psutil.NoSuchProcess:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fail closed, never fabricate
-        raise ProcessIdentityError(f"process {pid} identity unreadable: {exc}") from exc
-    try:
-        epoch_create_time = float(process.create_time())
-    except psutil.NoSuchProcess:
-        raise
-    except Exception as exc:  # noqa: BLE001 — provenance is required on artifacts
-        raise ProcessIdentityError(
-            f"process {pid} create-time provenance unreadable: {exc}"
-        ) from exc
-    try:
-        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise psutil.NoSuchProcess(pid) from None
-    except OSError as exc:
-        raise ProcessIdentityError(f"process {pid} /proc stat unreadable: {exc}") from exc
-    # Field 22 (starttime, clock ticks since boot) follows the comm, which may
-    # itself contain spaces/parens: parse AFTER the LAST ')' — the remaining
-    # space-separated fields are fields 3.., so field 22 is index 19.
-    close = stat_text.rfind(")")
-    fields = stat_text[close + 1 :].split() if close >= 0 else []
-    if len(fields) < 20:
-        raise ProcessIdentityError(f"process {pid} /proc stat malformed")
-    try:
-        start_ticks = int(fields[19])
-    except ValueError as exc:
-        raise ProcessIdentityError(f"process {pid} start ticks malformed") from exc
-    try:
-        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise ProcessIdentityError(f"boot_id unreadable: {exc}") from exc
-    if not boot_id:
-        raise ProcessIdentityError("boot_id empty")
-    return ProcessIdentity(
-        pid=pid,
-        start_ticks=start_ticks,
-        boot_id=boot_id,
-        create_time=epoch_create_time,
-    )
-
-
-def _windows_process_identity(pid: int) -> ProcessIdentity:
-    try:
-        process = psutil.Process(pid)
-    except psutil.NoSuchProcess:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fail closed, never fabricate
-        raise ProcessIdentityError(f"process {pid} identity unreadable: {exc}") from exc
-    try:
-        epoch_create_time = float(process.create_time())
-    except psutil.NoSuchProcess:
-        raise
-    except Exception as exc:  # noqa: BLE001 — provenance is required on artifacts
-        raise ProcessIdentityError(
-            f"process {pid} create-time provenance unreadable: {exc}"
-        ) from exc
-    return ProcessIdentity(
-        pid=pid,
-        # The kernel creation time is absolute and clock-independent: keep it
-        # as an exact 100-ns integer so comparison is integral, never float.
-        start_ticks=int(round(epoch_create_time * 10_000_000)),
-        boot_id=None,
-        create_time=epoch_create_time,
-    )
-
-
-def read_process_identity(pid: int) -> ProcessIdentity:
-    """Probe one process's clock-independent identity (fresh OS reads; NO caching).
-
-    Raises ``psutil.NoSuchProcess`` when the process is absent (reused, so
-    existing ``except psutil.NoSuchProcess`` handlers keep working) and
-    ``ProcessIdentityError`` when the identity is unreadable or malformed.
-    """
-
-    try:
-        parsed = int(pid)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ProcessIdentityError(f"malformed pid {pid!r}") from exc
-    if parsed <= 0:
-        raise ProcessIdentityError(f"malformed pid {parsed}")
-    if sys.platform.startswith("linux"):
-        return _linux_process_identity(parsed)
-    if sys.platform == "win32":
-        return _windows_process_identity(parsed)
-    raise ProcessIdentityError(f"unsupported platform {sys.platform!r}")
-
-
-def current_process_identity() -> ProcessIdentity:
-    """Stamp this process's clock-independent identity; raises instead of fabricating."""
-
-    try:
-        return read_process_identity(os.getpid())
-    except psutil.NoSuchProcess as exc:  # the current process always exists
-        raise ProcessIdentityError(f"current process identity unreadable: {exc}") from exc
-
-
-@dataclass(frozen=True)
-class StoredOwnerIdentity:
-    """The owner-identity fields read back from one governed artifact (U01).
-
-    ``pid_create_time`` is the legacy epoch provenance field: carried through,
-    NEVER consulted as authority.  ``start_ticks``/``boot_id`` are the stable
-    fields; an artifact lacking them is LEGACY and fails closed.
-    """
-
-    pid: Any
-    pid_create_time: Any
-    start_ticks: Any
-    boot_id: Any
-
-    @classmethod
-    def from_claim_dict(cls, claim: Mapping[str, Any]) -> StoredOwnerIdentity:
-        """Read the stored owner identity off a CARTO-claim or Q3-lease mapping."""
-
-        return cls(
-            pid=claim.get("pid"),
-            pid_create_time=claim.get("pid_create_time"),
-            start_ticks=claim.get("pid_start_ticks"),
-            boot_id=claim.get("pid_boot_id"),
-        )
-
-
-# @beacon[
-#   id=carto-governance@pid-liveness,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,
-#   kind=ast,
-#   comment=THE one clock-independent owner-liveness classifier (U01): exact integer start-ticks and boot-id comparison, no epsilon (the retired 1 ms epoch-epsilon classifier is gone); the stored epoch create_time is never consulted; unknown (legacy artifact, unreadable identity, unprobeable current) is treated as live by every caller.,
-# ]
-def classify_owner_liveness(
-    stored: StoredOwnerIdentity,
-    *,
-    identity_reader: Callable[[int], ProcessIdentity] = read_process_identity,
-) -> Literal["dead", "alive", "unknown"]:
-    """Implement the one U01 dead/alive/unknown owner-liveness truth table.
-
-    Clock-independent, exact comparison, no epsilon (the retired 1 ms
-    epoch-epsilon comparison is gone):
-
-    - probe ``psutil.NoSuchProcess`` -> ``dead``;
-    - probe ``ProcessIdentityError`` or any other exception -> ``unknown``;
-    - probed ``start_ticks is None`` -> ``unknown``;
-    - stored ``start_ticks is None`` (LEGACY artifact) -> ``unknown`` — the
-      epoch field is NEVER consulted, so a legacy artifact with a live pid is
-      never reaped (fail closed);
-    - stored ticks present and != current ticks -> ``dead`` (PID reuse);
-    - both boot ids present and != -> ``dead`` (different boot);
-    - otherwise -> ``alive``.
-    """
-
-    try:
-        pid = int(stored.pid)
-        if pid <= 0:
-            raise ValueError("non-positive pid")
-    except (TypeError, ValueError, OverflowError):
-        return "unknown"
-    try:
-        current = identity_reader(pid)
-    except psutil.NoSuchProcess:
-        return "dead"
-    except Exception:  # noqa: BLE001 — unverifiable is live (invariant 18)
-        return "unknown"
-    if current.start_ticks is None:
-        return "unknown"
-    if stored.start_ticks is None:
-        return "unknown"
-    try:
-        stored_ticks = int(stored.start_ticks)
-        if stored_ticks < 0:
-            raise ValueError("negative start ticks")
-    except (TypeError, ValueError, OverflowError):
-        return "unknown"
-    if stored_ticks != current.start_ticks:
-        return "dead"  # same pid, different incarnation — PID reuse
-    if (
-        stored.boot_id is not None
-        and current.boot_id is not None
-        and stored.boot_id != current.boot_id
-    ):
-        return "dead"  # different boot
-    return "alive"
-
-
-def _stored_identity_matches_current(
-    stored: StoredOwnerIdentity, current: ProcessIdentity
-) -> bool:
-    """R2 self-authority comparison (kill verification, phase advance, adoption).
-
-    pid equal AND the artifact's stable fields — WHEN PRESENT — exactly equal
-    the current identity.  A legacy artifact (no stored start ticks) decides
-    on pid equality alone; the epoch create-time is never consulted.
-    """
-
-    try:
-        stored_pid = int(stored.pid)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if stored_pid != current.pid:
-        return False
-    if stored.start_ticks is None:
-        return True
-    try:
-        stored_ticks = int(stored.start_ticks)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if current.start_ticks is None or stored_ticks != current.start_ticks:
-        return False
-    if stored.boot_id is not None and stored.boot_id != current.boot_id:
-        return False
-    return True
-
-
-def _caller_identity_or_defaults(
-    *,
-    pid: int | None,
-    pid_create_time: float | None,
-    pid_start_ticks: int | None,
-    pid_boot_id: str | None,
-) -> ProcessIdentity:
-    """Resolve one stamp-site caller identity (U01).
-
-    With no explicit ``pid`` the CURRENT process's full identity is read.
-    With an explicit ``pid`` the identity comes ENTIRELY from the kwargs —
-    never mixed with the current process's fields: an artifact whose ``pid``
-    and ``pid_start_ticks``/``pid_boot_id`` described different processes
-    would be a spec violation.
-    """
-
-    if pid is None:
-        return current_process_identity()
-    if pid_create_time is None:
-        raise ProcessIdentityError(
-            "an explicit owner pid requires its matching pid_create_time provenance; "
-            "identity fields are never mixed across processes"
-        )
-    return ProcessIdentity(
-        pid=int(pid),
-        start_ticks=pid_start_ticks,
-        boot_id=pid_boot_id,
-        create_time=float(pid_create_time),
-    )
-
-
-def classify_legacy_pid_liveness(
-    pid: Any, *, psutil_module: Any = psutil
-) -> Literal["dead", "alive", "unknown"]:
-    """Degraded claimless-job classifier: PID absence is the sole death proof."""
-
-    try:
-        parsed_pid = int(pid)
-        if parsed_pid <= 0:
-            return "unknown"
-    except (TypeError, ValueError, OverflowError):
-        return "unknown"
-    try:
-        psutil_module.Process(parsed_pid)
-    except psutil_module.NoSuchProcess:
-        return "dead"
-    except Exception:
-        return "unknown"
-    return "alive"
-
-
-# @beacon-close[
-#   id=carto-governance@pid-liveness,
-# ]
 
 
 def _emit(
@@ -2230,10 +1933,7 @@ __all__ = [
     "GovernanceStateUnclassifiableError",
     "MutexWaitCancelledError",
     "PHASE_C_ORIGIN_MATRIX",
-    "ProcessIdentity",
-    "ProcessIdentityError",
     "Q3LeaseAcquisitionError",
-    "StoredOwnerIdentity",
     "TOMBSTONE_REQUIRED_FIELDS",
     "acquire_os_lock",
     "acquire_q3_leases_async",
@@ -2245,10 +1945,7 @@ __all__ = [
     "cancel_carto_job",
     "canonical_json_array",
     "canonicalize_path",
-    "classify_legacy_pid_liveness",
-    "classify_owner_liveness",
     "compute_footprint",
-    "current_process_identity",
     "derive_account_scope_id",
     "derive_artifact_key",
     "derive_dedupe_key",
@@ -2263,7 +1960,6 @@ __all__ = [
     "negative_exact_intent_gate",
     "negative_exact_intent_gate_locked",
     "normalize_api_base_url",
-    "read_process_identity",
     "release_q3_leases_async",
     "utc_now_iso",
     "validate_footprint",

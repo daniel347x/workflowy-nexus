@@ -1064,8 +1064,11 @@ async def test_registered_cancel_branch_ignores_terminal_json_and_pid(scrubbed_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "false", "raise"])
 async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_serving(scrubbed_runtime, monkeypatch, failure):
+    """W12 marks all old CARTO models/statuses, preserving terminal/non-CARTO data."""
     import json
+    import os
     import threading
+    from pathlib import Path
     from types import MappingProxyType
     from workflowy_mcp import server, carto_job_governance as gov
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
@@ -1077,7 +1080,18 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     terminal = {**interrupted, "id": "terminal", "status": "completed"}
     legacy = {"id": "legacy-adopted", "type": "CARTO_REFRESH", "status": "running",
               "execution_owner": "worker", "detached": True, "pid": 12345}
-    for value in (interrupted, terminal, legacy):
+    old_rows = [interrupted, legacy]
+    for model in (None, "", "foreign-worker"):
+        for status in (None, "", "future-status", "preparing", "cancelling"):
+            row = {**legacy, "id": f"old-{len(old_rows)}", "status": status}
+            if model is not None:
+                row["execution_model"] = model
+            old_rows.append(row)
+    unrelated = {**interrupted, "id": "other-kind", "type": "ETCH"}
+    missing_type = {"id": "no-type", "execution_model": "daemon_task", "status": "running"}
+    terminal_rows = [{**legacy, "id": f"terminal-{status}", "status": status}
+                     for status in ("completed", "completed_with_warnings", "failed", "cancelled")]
+    for value in (*old_rows, terminal, *terminal_rows, unrelated, missing_type):
         (jobs / f"{value['id']}.json").write_text(json.dumps(value))
     (jobs / "broken.json").write_text("not JSON")
     original = server.merge_write_carto_job_status
@@ -1099,10 +1113,34 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
     monkeypatch.setattr(server, "log_event", lambda message, category: warnings.append(message))
     monkeypatch.setattr(server, "_schedule_carto_job", forbidden)
+    if os.getenv("CUT2B_NEUTRALIZE_W12_LEGACY_EXCLUSION"):
+        # Test-only old-exclusion carrier: hide exactly the non-daemon rows
+        # from the real disk pass; no mutated product source is executed.
+        original_pass, original_iterdir = server._read_and_mark_abandoned_carto_tasks, Path.iterdir
+        def excluded_pass(base):
+            def visible(directory):
+                rows = original_iterdir(directory)
+                if directory != jobs:
+                    return rows
+                return (path for path in rows if path.name not in {
+                    f"{row['id']}.json" for row in old_rows
+                    if row.get("execution_model") != "daemon_task"})
+            with monkeypatch.context() as traps:
+                traps.setattr(Path, "iterdir", visible)
+                return original_pass(base)
+        monkeypatch.setattr(server, "_read_and_mark_abandoned_carto_tasks", excluded_pass)
     for name in ("inspect_carto_job_liveness", "carto_cancel_requested", "create_cancellation_sentinel"):
         assert not hasattr(server if name == "inspect_carto_job_liveness" else gov, name)
     await server._mark_abandoned_carto_tasks_at_startup()  # Failure MUST NOT escape this call.
-    assert writes == ["interrupted"]
+    assert set(writes) == {row["id"] for row in old_rows}, "W12 excluded legacy/unknown CARTO history"
+    assert len(writes) == len(old_rows)
+    for row in old_rows:
+        marked = server._carto_startup_failed_jobs[row["id"]]
+        assert marked["status"] == "failed" and marked["error_kind"] == "daemon_restarted"
+        persisted_row = json.loads((jobs / f"{row['id']}.json").read_text())
+        assert persisted_row["status"] == (row["status"] if failure else "failed")
+    for row in (terminal, *terminal_rows, unrelated, missing_type):
+        assert json.loads((jobs / f"{row['id']}.json").read_text()) == row
     memory = server._carto_startup_failed_jobs["interrupted"]
     assert memory["status"] == "failed" and memory["error_kind"] == "daemon_restarted"
     assert memory["error"] == "The previous daemon ended before this job completed. The job was not resumed; refresh the cache and re-run if needed."
@@ -1113,13 +1151,11 @@ async def test_startup_marks_prior_daemon_tasks_without_resuming_or_blocking_ser
     persisted = json.loads((jobs / "interrupted.json").read_text())
     assert persisted["status"] == ("running" if failure else "failed")
     assert json.loads((jobs / "terminal.json").read_text()) == terminal
-    assert json.loads((jobs / "legacy-adopted.json").read_text()) == legacy
-    assert len(warnings) == (2 if failure else 1) and all("WARNING" in message for message in warnings)
+    assert len(warnings) == (1 + len(old_rows) if failure else 1) and all("WARNING" in message for message in warnings)
     assert any("broken.json" in message and "unknown" in message for message in warnings)
     if failure:
         assert any("interrupted" in message and str(jobs / "interrupted.json") in message for message in warnings)
-    # Status and cancel honor startup memory even when disk remains nonterminal;
-    # remove unrelated legacy records before poisoning their classifier too.
+    # Status and cancel honor startup memory even when disk remains nonterminal.
     (jobs / "legacy-adopted.json").unlink()
     (jobs / "terminal.json").unlink()
     result = await server._system_job_status_impl(job_id="interrupted")
@@ -1160,7 +1196,9 @@ async def test_startup_marks_abandoned_tasks_failed_without_resuming(scrubbed_ru
 
 @pytest.mark.asyncio
 async def test_startup_directory_read_failure_warns_and_lifespan_orders_mark_before_jobs(scrubbed_runtime, monkeypatch):
+    """CF-45 resolver and directory failures each warn once and keep serving."""
     import ast
+    import os
     from pathlib import Path
     from types import MappingProxyType
     from workflowy_mcp import server
@@ -1173,6 +1211,27 @@ async def test_startup_directory_read_failure_warns_and_lifespan_orders_mark_bef
     await server._mark_abandoned_carto_tasks_at_startup()
     assert not server._carto_startup_failed_jobs and len(warnings) == 1
     assert "WARNING" in warnings[0] and "unknown" in warnings[0] and str(broken) in warnings[0]
+    warnings.clear()
+    def unavailable_root():
+        raise OSError("fixture jobs root resolution failed")
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", unavailable_root)
+    mark_startup = server._mark_abandoned_carto_tasks_at_startup
+    if os.getenv("CUT2B_NEUTRALIZE_STARTUP_RESOLVER_TRY"):
+        async def outside_try():
+            server._get_carto_jobs_base_dir()
+            await mark_startup()
+        invoke = outside_try
+    else:
+        invoke = mark_startup
+    escaped = None
+    try:
+        await invoke()
+    except OSError as exc:
+        escaped = exc
+    assert escaped is None, "startup resolver escaped warn-and-serve boundary"
+    assert not server._carto_startup_failed_jobs and len(warnings) == 1
+    assert "WARNING" in warnings[0] and "<jobs root unavailable>" in warnings[0]
+    assert "fixture jobs root resolution failed" in warnings[0]
     tree = ast.parse(Path(server.__file__).read_text())
     lifespan = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "lifespan")
     sweep = [node.lineno for node in ast.walk(lifespan) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_sweep_carto_governance"]

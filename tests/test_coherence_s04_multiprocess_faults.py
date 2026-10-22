@@ -1,18 +1,14 @@
-"""S04 §12.1/§12.2 — crash/fault completion: subprocess kill points at every
-atomic transition of the barrier and the checkpoint, plus cross-actor
-concurrency (barrier vs append, one-flight checkpoint, atomic readers).
+"""S04 §12.1/§12.2 — fault completion over TEST-ONLY named durable seams.
 
-═══════════════════════════════════════════════════════════════════════════
-§11.6/§12.2 PROCESS-DEATH MATRIX (S04 Remediation Chain 3, work-order item 4)
-═══════════════════════════════════════════════════════════════════════════
-Every locked checkpoint death point mapped to its ACTUAL deterministic test
-seam and expected old-or-new lineage.  All kills are REAL subprocess
-``os._exit`` at injected harness seams (fault/exit ops, discriminated unlink,
-or module-attribute seams patched inside the subprocess driver) — zero
-production test-only behavior.  Shipped post-publish order is claim-terminal
+Every former process-death point is a named seam that captures the isolated
+root's relative-path→bytes durable image BEFORE raising
+:class:`InjectedFault`; the invocation unwinds and the successor fixture is
+rebuilt from that image with fresh in-memory authority. No subprocess or
+process exit participates, and the post-unwind files are never asserted as
+hard death.  Shipped post-publish order is claim-terminal (memory-only)
 BEFORE journal retirement (S04 Remediation Chain 1, deviation 1: both orders
-satisfy the invariants — post-publish steps are independent; crash residue
-is harmless and retried).
+satisfy the invariants — post-publish steps are independent; residue is
+harmless and retried).
 
 §11.6 death point              → seam / test coverage → expected lineage
 ───────────────────────────────────────────────────────────────────────────
@@ -21,7 +17,7 @@ after checkpoint claim         → basis_capture (state-equivalent: no durable
   during private replay          basis-capture lock) + private_replay —
                                  test_kill_during_basis_capture_or_replay:
                                  OLD epoch wholly authoritative; dead claim
-                                 recovered; successor publishes E+1.
+                                 memory discarded; successor publishes E+1.
 after candidate fsync          → candidate_fsynced seam (post-temp-fsync/
   (§12.2 after_checkpoint_       pre-replace) in test_kill_before_epoch_
    candidate_fsync)              publish_leaves_old_lineage
@@ -48,36 +44,33 @@ after tail capture             → same pre-publish state class (tail capture
 before epoch publish           → manifest_replace seam [before_epoch_
   (§12.2 before_checkpoint_      publish]: OLD epoch.
    epoch_publish)
-after epoch publish            → claim_replace:3 (the terminal 'completed'
-  (§12.2 after_checkpoint_       write — publish durable, terminal absent) in
-   epoch_publish; §11.6          test_kill_after_publish_before_terminal_
-   'before claim terminal        recovers_completed: NEW epoch wholly
-   update' — same window in      authoritative; dead-owner classification
-   the shipped order)            stays exact-token/target-epoch based
-                                 (classified completed).
-before journal retirement      → unlink seam (exit at the first unlink
+after epoch publish            → no durable seam: the terminal claim status is
+  (§12.2 after_checkpoint_       in-memory only.  Publication is the epoch's
+   epoch_publish; §11.6          whole durable boundary; the captured image
+   'before claim terminal        holds the NEW epoch.  A successor rotation
+   update')                      sees it as authoritative.
+before journal retirement      → record_unlink seam, times=1 (first unlink
   (§12.2 before_journal_         attempt = retirement start; durable state
    retirement)                   identical to the pre-retirement window) in
                                  test_kill_during_journal_retirement_leaves_
                                  retryable_residue: NEW epoch; zero
                                  deletions; next maintenance retires.
-mid-retirement                 → retire_after_first seam (first journal
-  (§12.2 during_journal_         unlink LANDS, exit at the second) in
+mid-retirement                 → record_unlink seam, times=2 (first journal
+  (§12.2 during_journal_         unlink LANDS, the seam fires at the second) in
    retirement)                   test_kill_mid_retirement_partial_residue:
                                  NEW epoch; PARTIAL residue; next
                                  maintenance retires it; the active tail
                                  (seq >= floor) is NEVER deleted.
 §12.2 after_retirement_        → UNREACHABLE in the shipped order (terminal
-before_claim_terminal            write precedes retirement — Chain-1
+before_claim_terminal            status precedes retirement — Chain-1
                                  deviation 1); both orders satisfy the
                                  invariants.  No seam exists to dishonestly
                                  name after it.
 
-Every test asserts: old-or-new epoch wholly authoritative (never a half
-epoch), no torn manifest (strict read), no torn candidate (every envelope
-on disk parses), no active-tail deletion, and dead-owner classification by
-exact token / manifest target identity.
-═══════════════════════════════════════════════════════════════════════════
+Every test asserts from the PRE-RAISE image: old-or-new epoch wholly
+authoritative (never a half epoch), no torn manifest (strict read), no torn
+candidate (every envelope on disk parses), no active-tail deletion, and the
+successor fixture recovering with fresh memory.
 """
 
 from __future__ import annotations
@@ -91,10 +84,15 @@ from pathlib import Path
 import pytest
 from coherence_harness import (
     ACCOUNT_A,
+    InjectedFault,
+    SeamCapture,
     make_coherence_root,
+    reset_fixture_memory,
+    restore_successor,
     run_reader_loop,
-    run_subprocess,
+    s02_exit_ops,
     s02_node,
+    s04_append,
     s04_append_n,
     s04_checkpoint_config,
     s04_install_base_manifest,
@@ -110,158 +108,26 @@ from workflowy_mcp.coherence import (
     read_manifest,
     run_checkpoint_rotation,
 )
-from test_cut_2a_publication import _publication_records_cleanup
 
-_KILL_CHECKPOINT_DRIVER = r"""
-import asyncio
-import sys
+_KILL_CHECKPOINT_SEAMS = [
+    "candidate_temp_write",
+    "candidate_fsynced",
+    "candidate_replace",
+    "manifest_temp_write",
+    "manifest_replace",
+]
 
-sys.path.insert(0, sys.argv[3] + "/tests")
-from pathlib import Path
-
-from coherence_harness import (
-    ACCOUNT_A,
-    make_coherence_root,
-    s02_exit_ops,
-    s02_node,
-    s04_append_n,
-    s04_checkpoint_config,
-    s04_install_base_manifest,
-    s04_write_base_snapshot,
-)
-from workflowy_mcp.coherence import DurableFileOps, run_checkpoint_rotation
-
-
-def main() -> None:
-    seam = sys.argv[1]
-    root = Path(sys.argv[2])
-    paths = make_coherence_root(root, ACCOUNT_A)
-    snapshot_dir = root / "nodes_export_cache"
-    base = s04_write_base_snapshot(
-        paths, snapshot_dir, [s02_node("a")], epoch_number=0, epoch_id="b" * 32
-    )
-    s04_install_base_manifest(paths, base_snapshot_path=base, epoch_id="b" * 32)
-    s04_append_n(paths, 3)
-
-    if seam in ("unlink", "retire_after_first"):
-        from workflowy_mcp.carto_job_governance import (
-            _default_mkdir,
-            _default_replace,
-            _default_tmp_name,
-            _default_unlink,
-            _default_write_fsync,
-        )
-
-        import os
-
-        state = {"journal_unlinks": 0}
-        limit = 1 if seam == "unlink" else 2
-
-        def _exit_unlink(path):
-            # Exit ONLY on the Nth journal-record unlink (retirement); the
-            # atomic writer's own-temp cleanups pass through to the real
-            # unlink.  "unlink" kills at the FIRST attempt (retirement
-            # start); "retire_after_first" lets the first incorporated
-            # record retire and kills at the second (partial retirement).
-            if getattr(path, "parent", None) is not None and path.parent.name == "journal":
-                state["journal_unlinks"] += 1
-                if state["journal_unlinks"] >= limit:
-                    os._exit(42)
-            _default_unlink(path)
-
-        fs_ops = DurableFileOps(
-            write_fsync=_default_write_fsync,
-            replace=_default_replace,
-            mkdir=_default_mkdir,
-            unlink=_exit_unlink,
-            tmp_name=_default_tmp_name,
-        )
-    elif seam in ("basis_capture", "private_replay"):
-        import os
-
-        import workflowy_mcp.coherence.checkpoint as _checkpoint_module
-
-        if seam == "basis_capture":
-            # Kill INSIDE the basis-capture locked region (claim acquired,
-            # due revalidated, no durable lineage mutation yet) — §11.6
-            # 'before/after basis capture' (and the state-equivalent 'after
-            # checkpoint claim' point).
-            def _exit_read_records(*args, **kwargs):
-                os._exit(42)
-
-            _checkpoint_module.read_journal_records = _exit_read_records
-        else:
-            # Kill during private materialization (after basis capture,
-            # before the candidate write) — §11.6 'during private replay'.
-            def _exit_materialize(*args, **kwargs):
-                os._exit(42)
-
-            _checkpoint_module.materialize_payload_with_records = _exit_materialize
-        fs_ops = None
-    else:
-        times = 1
-        point = seam
-        fs_ops = s02_exit_ops(point, times=times)
-    asyncio.run(
-        run_checkpoint_rotation(
-            paths,
-            snapshot_dir=snapshot_dir,
-            config=s04_checkpoint_config(record_threshold=2),
-            fs_ops=fs_ops,
-        )
-    )
-
-
-main()
-"""
-
-_KILL_BARRIER_DRIVER = r"""
-import sys
-
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-
-from coherence_harness import (
-    ACCOUNT_A,
-    make_coherence_root,
-    s02_exit_ops,
-    s04_raise_barrier,
-)
-
-
-def main() -> None:
-    root = Path(sys.argv[1])
-    paths = make_coherence_root(root, ACCOUNT_A)
-    s04_raise_barrier(
-        paths, transaction_id="tx-kill", fs_ops=s02_exit_ops("manifest_replace")
-    )
-
-
-main()
-"""
-
-_KILL_SEAL_DRIVER = r"""
-import sys
-
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-
-from coherence_harness import (
-    ACCOUNT_A,
-    make_coherence_root,
-    s02_exit_ops,
-    s04_append,
-)
-
-
-def main() -> None:
-    root = Path(sys.argv[1])
-    paths = make_coherence_root(root, ACCOUNT_A)
-    s04_append(paths, transaction_id="tx-kill", fs_ops=s02_exit_ops("record_replace"))
-
-
-main()
-"""
+#: ``seam -> (candidate temp durable, manifest temp durable)`` at the
+#: PRE-RAISE instant.  The atomic writer's ``finally`` unlinks its own temp on
+#: unwind, so these are the artifacts that distinguish the captured death
+#: image from the post-unwind files.
+_KILL_TEMP_EXPECTATIONS = {
+    "candidate_temp_write": (False, False),
+    "candidate_fsynced": (True, False),
+    "candidate_replace": (True, False),
+    "manifest_temp_write": (False, False),
+    "manifest_replace": (False, True),
+}
 
 
 def _snapshot_dir(root: Path) -> Path:
@@ -273,6 +139,15 @@ def _based_manifest(paths, root: Path) -> None:
         paths, _snapshot_dir(root), [s02_node("a")], epoch_number=0, epoch_id="b" * 32
     )
     s04_install_base_manifest(paths, base_snapshot_path=base, epoch_id="b" * 32)
+
+
+def _kill_fixture(root: Path):
+    """Epoch-0 based fixture with three active records for a seam test."""
+
+    paths = make_coherence_root(root, ACCOUNT_A)
+    _based_manifest(paths, root)
+    s04_append_n(paths, 3)
+    return paths
 
 
 def _journal_sequences(paths) -> list[int]:
@@ -302,19 +177,25 @@ def _rotate(paths, root: Path, *, threshold: int = 2):
 
 
 # ---------------------------------------------------------------------------
-# §12.2 checkpoint kill matrix
+# §12.2 checkpoint fault matrix
 # ---------------------------------------------------------------------------
+
+
+def _restart_after_seam(tmp_path, capture: SeamCapture, root: Path, *, image=None):
+    """Explicit seam+image assertion, then a fresh-memory successor fixture."""
+
+    assert capture.images, "the selected named seam never tripped (no image)"
+    reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+    selected = capture.restart_image() if image is None else image
+    successor_root = root
+    paths = restore_successor(selected, successor_root, ACCOUNT_A)
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
+    return paths, successor_root
 
 
 @pytest.mark.parametrize(
     "seam",
-    [
-        "candidate_temp_write",
-        "candidate_fsynced",
-        "candidate_replace",
-        "manifest_temp_write",
-        "manifest_replace",
-    ],
+    _KILL_CHECKPOINT_SEAMS,
     ids=[
         "before_candidate_write",
         "after_candidate_fsync",
@@ -324,21 +205,43 @@ def _rotate(paths, root: Path, *, threshold: int = 2):
     ],
 )
 def test_kill_before_epoch_publish_leaves_old_lineage(tmp_path, seam):
-    """Kills from the first candidate touch through the manifest publish
-    attempt: the OLD epoch is wholly authoritative at every point.  Honest
-    id↔seam map (S04 Remediation Chain 3): ``candidate_replace`` trips
+    """Faults from the first candidate touch through the manifest publish
+    attempt: the OLD epoch is wholly authoritative in the PRE-RAISE image.
+    Honest id↔seam map (S04 Remediation Chain 3): ``candidate_replace`` trips
     BEFORE the replace (id ``before_candidate_replace`` — previously
     mislabeled 'after'); the true post-candidate-replace/pre-publication
     point is the ``manifest_temp_write`` seam (id
     ``after_candidate_replace``); ``candidate_fsynced`` is the true
     post-temp-fsync/pre-replace point."""
-    root = tmp_path / "kill"
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_CHECKPOINT_DRIVER, seam, str(root), str(Path.cwd()), timeout=120.0
+    paths = _kill_fixture(root)
+    capture = SeamCapture(root)
+    asyncio.run(
+        run_checkpoint_rotation(
+            paths,
+            snapshot_dir=_snapshot_dir(root),
+            config=s04_checkpoint_config(record_threshold=2),
+            fs_ops=s02_exit_ops(seam, capture=capture),
+        )
     )
-    assert completed.returncode != 0  # the os._exit kill landed
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    image = capture.restart_image()
+    candidate_temps = [
+        relative
+        for relative in image.files
+        if "nodes_export_cache/." in relative and relative.endswith(".tmp")
+    ]
+    manifest_temps = [
+        relative
+        for relative in image.files
+        if ".manifest.json." in relative and relative.endswith(".tmp")
+    ]
+    expected_candidate_temp, expected_manifest_temp = _KILL_TEMP_EXPECTATIONS[seam]
+    assert bool(candidate_temps) is expected_candidate_temp, (seam, candidate_temps)
+    assert bool(manifest_temps) is expected_manifest_temp, (seam, manifest_temps)
+    paths, successor_root = _restart_after_seam(
+        tmp_path, capture, root, image=image
+    )
     manifest = read_manifest(paths, required=True)
     # Old epoch wholly authoritative — never a half epoch, never torn.
     assert manifest.epoch_number == 0
@@ -346,62 +249,96 @@ def test_kill_before_epoch_publish_leaves_old_lineage(tmp_path, seam):
     assert manifest.base_incorporated_through_seq == 0
     assert manifest.journal_head_seq == 3
     assert _journal_sequences(paths) == [1, 2, 3]
-    _assert_snapshot_envelopes_parse(root)
-    # Dead-owner recovery on the next rotation: the failed claim is recovered
-    # and a successor publishes E+1 cleanly.
-    result = _rotate(paths, root)
+    _assert_snapshot_envelopes_parse(successor_root)
+    # A fresh-memory rotation publishes E+1 cleanly over the saved state.
+    result = _rotate(paths, successor_root)
     assert result.status == "published", result.warnings
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1
     assert manifest.base_incorporated_through_seq == 3
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 @pytest.mark.parametrize("seam", ["basis_capture", "private_replay"])
-def test_kill_during_basis_capture_or_replay_matches_pre_write_outcome(tmp_path, seam):
-    """§11.6 basis-capture / private-replay death points (and the
-    state-equivalent 'after checkpoint claim' point): nothing durable has
-    mutated lineage at any of them, so each is outcome-equivalent to
-    ``before_candidate_write`` — this test IS that equivalence proof
-    (work-order item 4: 'show which existing atomic seam makes them
-    equivalent and test that equivalence')."""
-    root = tmp_path / "kill"
+def test_kill_during_basis_capture_or_replay_matches_pre_write_outcome(tmp_path, seam, monkeypatch):
+    """§11.6 basis-capture / private-replay points (and the state-equivalent
+    'after checkpoint claim' point): nothing durable has mutated lineage at
+    any of them, so each is outcome-equivalent to ``before_candidate_write``
+    — this test IS that equivalence proof (work-order item 4: 'show which
+    existing atomic seam makes them equivalent and test that equivalence').
+    The seam is a test-only wrapper over the module functions the checkpoint
+    body actually calls; it captures then raises."""
+    import workflowy_mcp.coherence.checkpoint as checkpoint_module
+
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_CHECKPOINT_DRIVER, seam, str(root), str(Path.cwd()), timeout=120.0
-    )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    paths = _kill_fixture(root)
+    capture = SeamCapture(root)
+
+    real_read_records = checkpoint_module.read_journal_records
+    real_materialize = checkpoint_module.materialize_payload_with_records
+
+    def trip(*args, **kwargs):
+        if os.environ.get("CUT2B_NEUTRALIZE_FAULT_SEAM"):
+            # Probe: the selected seam never fires — delegate to the real
+            # function so the failure is the missing pre-raise image.
+            real = (
+                real_read_records if seam == "basis_capture" else real_materialize
+            )
+            return real(*args, **kwargs)
+        capture.capture(seam)
+        raise InjectedFault(seam)
+
+    with monkeypatch.context() as seam_patch:
+        if seam == "basis_capture":
+            seam_patch.setattr(checkpoint_module, "read_journal_records", trip)
+        else:
+            seam_patch.setattr(
+                checkpoint_module, "materialize_payload_with_records", trip
+            )
+        asyncio.run(
+            run_checkpoint_rotation(
+                paths,
+                snapshot_dir=_snapshot_dir(root),
+                config=s04_checkpoint_config(record_threshold=2),
+            )
+        )
+    paths, successor_root = _restart_after_seam(tmp_path, capture, root)
     manifest = read_manifest(paths, required=True)
     # The same outcome class as before_candidate_write: OLD epoch wholly
-    # authoritative; claim recovered as failed by manifest target identity.
+    # authoritative; the failed claim lived only in the dead invocation's
+    # memory, so the successor reads clean lineage.
     assert manifest.epoch_number == 0
     assert manifest.epoch_id == "b" * 32
     assert manifest.base_incorporated_through_seq == 0
     assert manifest.journal_head_seq == 3
     assert _journal_sequences(paths) == [1, 2, 3]
-    result = _rotate(paths, root)
+    result = _rotate(paths, successor_root)
     assert result.status == "published", result.warnings
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1
     assert manifest.base_incorporated_through_seq == 3
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 def test_kill_mid_retirement_partial_residue_retired_by_next_maintenance(tmp_path):
     """§11.6 mid-retirement / §12.2 during_journal_retirement: the FIRST
-    incorporated record retires, then the owner dies before the remainder —
-    a genuine PARTIAL retirement.  The next maintenance pass removes the
-    residue and NEVER deletes the active tail (seq >= floor)."""
-    root = tmp_path / "kill"
+    incorporated record retires, then the seam fires before the remainder —
+    a genuine PARTIAL retirement in the captured image.  The next maintenance
+    pass removes the residue and NEVER deletes the active tail (seq >= floor)."""
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_CHECKPOINT_DRIVER,
-        "retire_after_first",
-        str(root),
-        str(Path.cwd()),
-        timeout=120.0,
+    paths = _kill_fixture(root)
+    capture = SeamCapture(root)
+    asyncio.run(
+        run_checkpoint_rotation(
+            paths,
+            snapshot_dir=_snapshot_dir(root),
+            config=s04_checkpoint_config(record_threshold=2),
+            fs_ops=s02_exit_ops("record_unlink", times=2, capture=capture),
+        )
     )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    paths, successor_root = _restart_after_seam(tmp_path, capture, root)
     manifest = read_manifest(paths, required=True)
     # New epoch authoritative; retirement died after exactly ONE unlink:
     # record 1 retired, records 2 and 3 survive as partial residue.
@@ -422,66 +359,86 @@ def test_kill_mid_retirement_partial_residue_retired_by_next_maintenance(tmp_pat
     )
     assert _journal_sequences(paths) == [2, 3, 4]
     # The next maintenance pass retires ONLY the below-floor residue.
-    result = _rotate(paths, root, threshold=500)
+    result = _rotate(paths, successor_root, threshold=500)
     assert result.status == "not_due"
     assert _journal_sequences(paths) == [4]
     manifest = read_manifest(paths, required=True)
     assert manifest.journal_head_seq == 4
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 def test_kill_during_journal_retirement_leaves_retryable_residue(tmp_path):
-    """§12.2 before_journal_retirement: the kill lands at the first unlink
+    """§12.2 before_journal_retirement: the seam fires at the first unlink
     ATTEMPT (retirement start) — durable state identical to the
     pre-retirement window: terminal durable, zero deletions."""
-    root = tmp_path / "kill"
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_CHECKPOINT_DRIVER, "unlink", str(root), str(Path.cwd()), timeout=120.0
+    paths = _kill_fixture(root)
+    capture = SeamCapture(root)
+    asyncio.run(
+        run_checkpoint_rotation(
+            paths,
+            snapshot_dir=_snapshot_dir(root),
+            config=s04_checkpoint_config(record_threshold=2),
+            fs_ops=s02_exit_ops("record_unlink", capture=capture),
+        )
     )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    paths, successor_root = _restart_after_seam(tmp_path, capture, root)
     manifest = read_manifest(paths, required=True)
-    # New epoch authoritative; retirement died mid-flight (residue remains).
+    # New epoch authoritative; retirement had not removed anything yet.
     assert manifest.epoch_number == 1
     assert _journal_sequences(paths) == [1, 2, 3]
     # The next maintenance pass retires the residue (even a not-due rotation
     # retries below-floor cleanup at start).
-    result = _rotate(paths, root, threshold=500)
+    result = _rotate(paths, successor_root, threshold=500)
     assert result.status == "not_due"
     assert _journal_sequences(paths) == []
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 # ---------------------------------------------------------------------------
-# §12.1 barrier / seal kill points
+# §12.1 barrier / seal fault points
 # ---------------------------------------------------------------------------
 
 
 def test_kill_during_barrier_manifest_write_raises_nothing(tmp_path):
-    root = tmp_path / "kill"
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_BARRIER_DRIVER, str(root), str(Path.cwd()), timeout=60.0
-    )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    paths = make_coherence_root(root, ACCOUNT_A)
+    capture = SeamCapture(root)
+    with pytest.raises(InjectedFault):
+        s04_raise_barrier(
+            paths,
+            transaction_id="tx-kill",
+            fs_ops=s02_exit_ops("manifest_replace", capture=capture),
+        )
+    paths, successor_root = _restart_after_seam(tmp_path, capture, root)
     manifest = read_manifest(paths, required=True)
     # The barrier was never durably written; the manifest is intact.
     assert manifest.dirty_status.active is False
     assert manifest.dirty_status.generation == 0
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 def test_kill_at_record_write_commits_nothing_and_raises_no_barrier(tmp_path):
-    root = tmp_path / "kill"
+    root = tmp_path / "death"
     root.mkdir()
-    completed = run_subprocess(
-        _KILL_SEAL_DRIVER, str(root), str(Path.cwd()), timeout=60.0
-    )
-    assert completed.returncode != 0
-    paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+    paths = make_coherence_root(root, ACCOUNT_A)
+    capture = SeamCapture(root)
+    with pytest.raises(InjectedFault):
+        s04_append(
+            paths,
+            transaction_id="tx-kill",
+            fs_ops=s02_exit_ops("record_replace", capture=capture),
+        )
+    paths, successor_root = _restart_after_seam(tmp_path, capture, root)
     manifest = read_manifest(paths, required=True)
+    # The PRE-RAISE image: nothing committed and NO barrier substituted from
+    # the sealer's post-unwind barrier write.
     assert manifest.journal_head_seq == 0
     assert manifest.dirty_status.active is False
     assert _journal_sequences(paths) == []
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 # ---------------------------------------------------------------------------

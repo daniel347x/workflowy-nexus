@@ -1,25 +1,35 @@
-"""S01 §13.6 — multi-process / fault-injection harness tests."""
+"""S01 §13.6 — fault-injection harness tests.
+
+The durable-writer faults are TEST-ONLY named seams (:class:`InjectedFault`)
+with a pre-raise relative-path→bytes image; the only subprocess left is the
+ordinary isolated import child.
+"""
 
 from __future__ import annotations
 
 import os
 import threading
-from pathlib import Path
 
 import pytest
 from coherence_harness import (
     ACCOUNT_A,
     FAULT_POINTS,
+    InjectedFault,
+    SeamCapture,
     TransportOutcome,
     TransportScript,
+    exit_ops,
     launch_subprocess,
     make_coherence_root,
+    reset_fixture_memory,
+    restore_successor,
     run_reader_loop,
     write_malformed,
     write_unknown_version,
 )
 
 from workflowy_mcp.coherence import (
+    JournalProducer,
     SemanticEffect,
     append_journal_transaction,
     inspect_journal,
@@ -35,8 +45,6 @@ from workflowy_mcp.coherence.errors import (
 from workflowy_mcp.coherence.paths import coherence_paths
 from workflowy_mcp.coherence.schema import initialize_manifest_if_absent
 
-TESTS_DIR = Path(__file__).resolve().parent
-
 # Expected post-kill state per named fault point:
 #   point -> (head_after_kill, orphan_seqs_above_head)
 _KILL_EXPECTATIONS = {
@@ -50,64 +58,93 @@ _KILL_EXPECTATIONS = {
     "after_manifest_replace": (1, []),
 }
 
-_CHILD_CODE = """
-import sys
-sys.path.insert(0, sys.argv[3])
-from coherence_harness import exit_ops, make_coherence_root
-from workflowy_mcp.coherence import (
-    JournalProducer, SemanticEffect, append_journal_transaction, coherence_paths,
-)
-import os
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-producer = JournalProducer(pid=os.getpid(), pid_create_time=1.0,
-                           owner_kind='process', ownership_kind='none')
-append_journal_transaction(
-    paths,
-    operation_kind='test',
-    effects=[SemanticEffect.tombstone(['x'])],
-    producer=producer,
-    fs_ops=exit_ops(sys.argv[4], 42),
-)
-print('SURVIVED')
-"""
+#: ``point -> (record temp file durable, manifest temp file durable)`` at the
+#: PRE-RAISE instant.  The atomic writer's ``finally`` unlinks its own temp on
+#: unwind, so these are exactly the artifacts that distinguish the captured
+#: death image from the post-unwind files.
+_KILL_TEMP_EXPECTATIONS = {
+    "before_record_temp_write": (False, False),
+    "after_record_file_fsync": (True, False),
+    "before_record_replace": (True, False),
+    "after_record_replace_before_manifest": (False, False),
+    "before_manifest_temp_write": (False, False),
+    "after_manifest_file_fsync": (False, True),
+    "before_manifest_replace": (False, True),
+    "after_manifest_replace": (False, False),
+}
 
 
 @pytest.mark.parametrize("point", FAULT_POINTS)
 def test_kill_at_every_named_fault_point(tmp_path, point):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    jobs_root = str(paths.account_root.parent.parent)
-    proc = launch_subprocess(_CHILD_CODE, ACCOUNT_A, jobs_root, str(TESTS_DIR), point)
-    try:
-        out, err = proc.communicate(timeout=60)
-    except BaseException:
-        proc.kill()
-        proc.communicate(timeout=10)
-        raise
-    assert proc.returncode == 42, (out, err)
-    assert "SURVIVED" not in out
+    """FAULT at every named seam; the PRE-RAISE image is the death state.
 
-    expected_head, expected_orphans = _KILL_EXPECTATIONS[point]
-    manifest = read_manifest(paths)
-    assert manifest.journal_head_seq == expected_head, point
-    report = inspect_journal(paths, manifest)
-    assert report["above_head"] == expected_orphans, point
-
-    if expected_orphans:
-        # deterministic recovery: the next locked append adopts the orphan
-        # exactly once, then continues the contiguous stream.
-        from workflowy_mcp.coherence import JournalProducer
-
-        producer = JournalProducer(
-            pid=os.getpid(), pid_create_time=1.0, owner_kind="process", ownership_kind="none"
-        )
-        record, new_manifest = append_journal_transaction(
+    CUT-2B: the seam raises :class:`InjectedFault` after capturing the
+    isolated root's image.  The invocation unwinds; the successor fixture is
+    reconstructed from that image with fresh in-memory authority.  The
+    post-unwind files are never treated as hard death.
+    """
+    root = tmp_path / "death"
+    root.mkdir()
+    paths = make_coherence_root(root, ACCOUNT_A)
+    capture = SeamCapture(root)
+    with pytest.raises(InjectedFault) as raised:
+        append_journal_transaction(
             paths,
             operation_kind="test",
-            effects=[SemanticEffect.tombstone(["y"])],
-            producer=producer,
+            effects=[SemanticEffect.tombstone(["x"])],
+            producer=JournalProducer(
+                pid=os.getpid(), pid_create_time=1.0,
+                owner_kind="process", ownership_kind="none",
+            ),
+            fs_ops=exit_ops(point, capture=capture),
         )
-        assert new_manifest.journal_head_seq == 2
-        assert record.sequence == 2 and record.previous_sequence == 1
+    # Explicit: the exact named seam was reached before the raise.
+    assert raised.value.point == point
+    assert capture.images, f"named seam {point} never tripped"
+    assert capture.image.point == point
+
+    successor_root = root
+    image = capture.restart_image()
+    record_temps = [
+        relative
+        for relative in image.files
+        if "/journal/." in relative and relative.endswith(".tmp")
+    ]
+    manifest_temps = [
+        relative
+        for relative in image.files
+        if ".manifest.json." in relative and relative.endswith(".tmp")
+    ]
+    expected_record_temp, expected_manifest_temp = _KILL_TEMP_EXPECTATIONS[point]
+    assert bool(record_temps) is expected_record_temp, (point, record_temps)
+    assert bool(manifest_temps) is expected_manifest_temp, (point, manifest_temps)
+    reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+    paths = restore_successor(image, successor_root, ACCOUNT_A)
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
+    try:
+        expected_head, expected_orphans = _KILL_EXPECTATIONS[point]
+        manifest = read_manifest(paths)
+        assert manifest.journal_head_seq == expected_head, point
+        report = inspect_journal(paths, manifest)
+        assert report["above_head"] == expected_orphans, point
+
+        if expected_orphans:
+            # deterministic recovery: the next locked append adopts the orphan
+            # exactly once, then continues the contiguous stream.
+            record, new_manifest = append_journal_transaction(
+                paths,
+                operation_kind="test",
+                effects=[SemanticEffect.tombstone(["y"])],
+                producer=JournalProducer(
+                    pid=os.getpid(), pid_create_time=1.0,
+                    owner_kind="process", ownership_kind="none",
+                ),
+            )
+            assert new_manifest.journal_head_seq == 2
+            assert record.sequence == 2 and record.previous_sequence == 1
+    finally:
+        reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+        reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 def test_reader_loop_observes_only_complete_old_or_new_json(tmp_path):

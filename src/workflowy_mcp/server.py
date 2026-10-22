@@ -1479,7 +1479,9 @@ def _read_and_mark_abandoned_carto_tasks(base):
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
             job_id = job.get("id")
-            if job.get("execution_model") != "daemon_task" or is_carto_job_terminal(job.get("status")):
+            if not isinstance(job.get("type"), str) or not job["type"].startswith("CARTO_"):
+                continue
+            if is_carto_job_terminal(job.get("status")):
                 continue
             if not isinstance(job_id, str) or not job_id:
                 raise ValueError("daemon task has no job identity")
@@ -1499,15 +1501,16 @@ def _read_and_mark_abandoned_carto_tasks(base):
 #   id=carto-runtime@mark-abandoned-tasks,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Before scheduling jobs joins the W12 persisted failed mark for prior daemon tasks; read or write failures warn and serving continues with immutable startup status memory. Legacy adopted workers and terminal history are never rewritten and no job is resumed.,
+#   comment=Before new jobs, mark every nonterminal CARTO history row failed/daemon_restarted; warn and continue serving on directory/read/write failure. No job resumes and no owner liveness is consulted.,
 # ]
 async def _mark_abandoned_carto_tasks_at_startup():
     global _carto_startup_failed_jobs
-    base = _get_carto_jobs_base_dir()
+    base = None
     try:
+        base = _get_carto_jobs_base_dir()
         records, warnings = await run_carto_cpu("startup-job-mark", _read_and_mark_abandoned_carto_tasks, base)
     except Exception as exc:
-        records, warnings = MappingProxyType({}), [(None, str(base), str(exc))]
+        records, warnings = MappingProxyType({}), [(None, str(base) if base is not None else '<jobs root unavailable>', str(exc))]
     _carto_startup_failed_jobs = records
     for job_id, path, error in warnings:
         log_event(f"WARNING: Cartographer startup mark job={job_id or 'unknown'} path={path}: {error}", "CARTO")

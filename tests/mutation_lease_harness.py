@@ -169,15 +169,6 @@ def make_lease_env(
     )
 
 
-# ---------------------------------------------------------------------------
-# Owner identities
-# ---------------------------------------------------------------------------
-
-
-def live_identity() -> gov.ProcessIdentity:
-    return gov.current_process_identity()
-
-
 def append_tx(
     env: SimpleNamespace,
     transaction_id: str,

@@ -416,7 +416,7 @@ def test_static_actor_sink_coverage():
         }
     assert 2 in synthetic_sinks, "synthetic actor sink missed"
     paths = sorted((REPO / "tests").glob("test_stage2_*.py"))
-    paths += [REPO / "tests/mutation_lease_harness.py", REPO / "tests/test_owner_identity_clock_step.py"]
+    paths += [REPO / "tests/mutation_lease_harness.py"]
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         expected = set()
@@ -453,7 +453,13 @@ def _class_fields(path, name, source=None):
     }
 
 
-RETIRED_STRUCTURAL_TYPES = {"SweepResult", "CleanupAttemptResult", "_PostClaimAdmissionFailure"}
+RETIRED_STRUCTURAL_TYPES = {
+    "SweepResult", "CleanupAttemptResult", "_PostClaimAdmissionFailure",
+    # §6.5 2B-5: the whole owner-identity class retires with every consumer; the
+    # class absence (not just its removed from_lease/from_claim_dict adapters)
+    # is what this fence now requires.
+    "StoredOwnerIdentity",
+}
 
 
 def _retired_structural_offenders(defined_names):
@@ -463,13 +469,19 @@ def _retired_structural_offenders(defined_names):
 
 
 def test_retired_structural_surface_rejects_source_copy():
-    source = "class GovernancePaths:\n    jobs_root: str\n    claim_dir: str\n"
-    fields = _class_fields("workflowy_mcp/carto_job_governance.py", "GovernancePaths", source=source)
+    copy_source = (
+        "class GovernancePaths:\n    jobs_root: str\n    claim_dir: str\n"
+        "class StoredOwnerIdentity:\n    pid: object\n"
+        "class SweepResult:\n    pass\n"
+        "class CleanupAttemptResult:\n    pass\n"
+        "class _PostClaimAdmissionFailure:\n    pass\n"
+    )
+    fields = _class_fields("workflowy_mcp/carto_job_governance.py", "GovernancePaths", source=copy_source)
+    defined = {node.name for node in ast.parse(copy_source).body if isinstance(node, ast.ClassDef)}
+    found = _retired_structural_offenders(defined)
     if os.environ.get("CUT2B_NEUTRALIZE_STRUCTURAL_ABSENCE"):
-        defined, fields = set(), {"jobs_root"}
-    else:
-        defined = {"SweepResult", "CleanupAttemptResult", "_PostClaimAdmissionFailure"}
-    assert _retired_structural_offenders(defined) == sorted(defined)
+        found, fields = [], {"jobs_root"}
+    assert set(found) == RETIRED_STRUCTURAL_TYPES, found
     assert fields != {"jobs_root"}, "GovernancePaths claim-path field probe missed"
 
 
@@ -490,11 +502,13 @@ def test_retired_structural_surface_n1_n7():
         (refresh_authority.RefreshOutcome, {"barrier_required_cleared", "barrier_required_clear_failed"}),
     ):
         assert forbidden.isdisjoint(cls.__dataclass_fields__)
-    # The whole owner family stays until 2B-5; only its removed file adapter is
-    # absent now (§9.9.1's class-absence conversion defers with that family).
-    from workflowy_mcp import carto_job_governance as gov
-
-    assert not hasattr(gov.StoredOwnerIdentity, "from_lease")
+    # §6.5/§9.9.1: the whole owner-identity family retires with every consumer.
+    # The class itself — not only its removed from_lease/from_claim_dict
+    # adapters — has no definition or reference left in production.
+    assert "StoredOwnerIdentity" not in _defined_names()
+    gov_source = (SRC / "workflowy_mcp/carto_job_governance.py").read_text(encoding="utf-8")
+    assert not re.search(r"StoredOwnerIdentity|from_claim_dict|from_lease", gov_source)
+    assert not re.search(r"\bpsutil\b|classify_owner_liveness", gov_source)
     assert list(inspect.signature(refresh_authority._cut_covers).parameters) == ["cut", "req_hard", "req_external"]
     assert "skip_if_lease_token_covered" not in inspect.signature(barrier.raise_global_dirty_barrier_async).parameters
     assert "admission_mutex" not in inspect.getsource(refresh_authority._acquire_or_join)

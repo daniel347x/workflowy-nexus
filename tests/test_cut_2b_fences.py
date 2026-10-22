@@ -17,6 +17,51 @@ import sys
 
 import pytest
 
+
+def test_fault_image_is_captured_before_unwind_cleanup(tmp_path):
+    """§6.5: restored temps/base bytes and memory come from the death image."""
+    from coherence_harness import (
+        ACCOUNT_A, InjectedFault, SeamCapture, exit_ops, make_coherence_root,
+        reset_fixture_memory, restore_successor, seed_publication_record,
+        snapshot_fault_image, s02_node, s04_install_base_manifest,
+        s04_producer, s04_write_base_snapshot,
+    )
+    from workflowy_mcp.coherence import (
+        SemanticEffect, append_journal_transaction, read_manifest,
+    )
+    from workflowy_mcp.coherence import refresh_authority as authority
+    root = tmp_path / "isolated-death-image"
+    paths = make_coherence_root(root, ACCOUNT_A)
+    base = Path(s04_write_base_snapshot(
+        paths, root / "snapshots", [s02_node("base")],
+        epoch_number=0, epoch_id="b" * 32))
+    s04_install_base_manifest(paths, base_snapshot_path=str(base), epoch_id="b" * 32)
+    seed_publication_record(paths)
+    capture = SeamCapture(root)
+    with pytest.raises(InjectedFault):
+        append_journal_transaction(
+            paths, operation_kind="test", effects=[SemanticEffect.tombstone(["x"])],
+            producer=s04_producer(), fs_ops=exit_ops("after_record_file_fsync", capture=capture))
+    captured = capture.image
+    assert any(name.endswith(".tmp") for name in captured.files)
+    assert not any(name.endswith(".tmp") for name in snapshot_fault_image(root).files)
+    selected = capture.restart_image()
+    assert any(name.endswith(".tmp") for name in selected.files), "restart used post-unwind cleanup instead of the pre-raise image"
+    # A restored manifest's absolute base pointer must not reach abandoned
+    # post-unwind bytes in another fixture root.
+    original_base = captured.files[base.relative_to(root).as_posix()]
+    base.write_bytes(b"post-unwind poison; not a captured snapshot")
+    reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+    destination = tmp_path / "wrong-successor-root" if os.getenv("CUT2B_NEUTRALIZE_RESTORE_ORIGIN") else root
+    restored = restore_successor(selected, destination, ACCOUNT_A)
+    try:
+        assert Path(read_manifest(restored).base_snapshot_path).read_bytes() == original_base, "successor base pointer read post-unwind bytes outside the restored image"
+        assert snapshot_fault_image(destination).files == captured.files
+        assert authority._read_publication_record(restored) is None, "successor inherited old publication ownership"
+    finally:
+        reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+        reset_fixture_memory(destination, accounts=(ACCOUNT_A,))
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "src/workflowy_mcp/"
 ALIASES = {
@@ -312,6 +357,150 @@ RETIRED_ARTIFACT_LITERALS = (
     "refresh_publication", ".mutation_leases",
     "write_slot.mutex",
 )
+# ---------------------------------------------------------------------------
+# 2B-5 whole-unit closure (§6.5/§6.6/§14 A–B): the complete file-qualified
+# delete roster.  Every value is a BASE (`git show 7afe1f4:<path>`)
+# definition/assignment line, so the expected set is measured from BASE, never
+# inferred from the implementing tree.  The digest pins the exact
+# (file, name, line) roster: dropping a delete row from the assertion changes
+# it, which keeps an omitted deletion from quietly disappearing.
+# ---------------------------------------------------------------------------
+CUT2B_BASE_REV = "7afe1f4"
+
+CUT2B_RETIRED_BASE = {
+    "src/workflowy_mcp/carto_job_governance.py": {
+        "DEFAULT_START_GRACE_SECONDS": 46, "DEFAULT_SPAWN_GRACE_SECONDS": 47,
+        "DEFAULT_ORPHAN_GRACE_SECONDS": 48, "CLAIM_REQUIRED_FIELDS": 133,
+        "CANCELLATION_SENTINEL_REQUIRED_FIELDS": 167, "Q3_LEASE_REQUIRED_FIELDS": 168,
+        "CleanupAttemptResult": 256, "SpawnRollbackResult": 270,
+        "_PostClaimAdmissionFailure": 319, "SweepResult": 378,
+        "acquire_os_lock_async": 566, "os_lock": 614, "async_os_lock": 636, "validate_claim": 959,
+        "validate_cancellation_sentinel": 1025, "validate_q3_lease": 1036,
+        "_artifact_key_for_record": 1245, "build_claim": 1250, "claim_path_for": 1292,
+        "write_claim": 1300, "read_claim": 1313, "_InteractiveClaimSnapshot": 1318,
+        "_INTERACTIVE_CLAIM_CACHE": 1325, "_interactive_claim_paths": 1328,
+        "_claim_directory_stamp": 1335, "_project_interactive_claim": 1343,
+        "_warn_interactive_claim_problems": 1367, "read_interactive_carto_claims": 1384,
+        "invalidate_interactive_carto_claims": 1425, "publish_interactive_carto_claims": 1430,
+        "tombstone_path_for": 1481, "write_tombstone_max_merge": 1490, "read_tombstone": 1507,
+        "cancellation_sentinel_path": 1511, "create_cancellation_sentinel": 1518,
+        "read_cancellation_sentinel": 1533, "delete_cancellation_sentinel": 1542,
+        "build_q3_lease": 1548, "q3_lease_path_for": 1573, "write_q3_lease": 1582,
+        "read_q3_lease": 1594, "ProcessIdentityError": 1598, "ProcessIdentity": 1603,
+        "_linux_process_identity": 1622, "_windows_process_identity": 1668,
+        "read_process_identity": 1693, "current_process_identity": 1714,
+        "StoredOwnerIdentity": 1724, "classify_owner_liveness": 1755,
+        "_stored_identity_matches_current": 1809, "_caller_identity_or_defaults": 1838,
+        "classify_legacy_pid_liveness": 1869, "_find_claim_files": 1905, "_find_lease_files": 1911,
+        "_find_tombstone_files": 1917, "_read_carto_jobs": 1923, "_job_by_id": 1937,
+        "_finalize_claim_locked_outcome": 1952, "finalize_claim_locked": 2068,
+        "finalize_claim": 2092, "_claim_spawn_grace_active": 2126, "_persist_reaped_status": 2135,
+        "_legacy_job_age": 2163, "sweep_region_governance_locked": 2178,
+        "sweep_region_governance": 2326, "_claim_candidates_for_job": 2347,
+        "inspect_carto_job_liveness": 2368, "carto_cancel_requested": 2461,
+        "finalize_cancelled_job_claim": 2481, "_exact_job_file_in_cmdline": 2562,
+        "cleanup_carto_auxiliary_artifacts_locked": 2804,
+        "cleanup_carto_auxiliary_artifacts": 2856, "acquire_q3_leases": 2998,
+        "acquire_q3_leases_locked": 3007, "_release_q3_leases_locked_outcomes": 3072,
+        "_release_q3_leases_impl": 3115,
+        "_CLEANUP_OBLIGATIONS": 3151, "_CLEANUP_TASKS": 3152, "_CLEANUP_WAKE_EVENTS": 3153,
+        "DEFAULT_CLEANUP_RETRY_ATTEMPTS": 3154, "DEFAULT_CLEANUP_RETRY_DELAY_SECONDS": 3155,
+        "DEFAULT_CLEANUP_LATER_DELAY_SECONDS": 3156, "DEFAULT_CLEANUP_BACKOFF_MAX_SECONDS": 3157,
+        "pending_cleanup_obligations": 3160,
+        "_clear_cleanup_obligation": 3166, "_cleanup_obligation_supervisor": 3173,
+        "_cleanup_supervisor_done": 3209, "_schedule_cleanup_obligation": 3233,
+        "release_q3_leases": 3266, "release_q3_leases_locked": 3275,
+        "_queue_q3_release_obligations": 3284, "_queue_claim_finalize_obligation": 3308,
+        "_safe_claim_id": 3565, "retry_cleanup_obligations_async": 3572,
+        "_find_job_file_by_id": 3652, "_raise_for_sweep_blockers": 3692,
+        "_validated_continuation_parent": 3777, "load_usable_nodes_export_snapshot": 4197,
+        "_merge_job_identity": 4240, "_persist_governance_cleanup_failure": 4268,
+        "_transition_to_spawning": 4288, "_find_spawn_claim_locked": 4324,
+        "_detached_worker_owns_claim": 4342, "_record_spawned_worker": 4346,
+        "_rollback_spawn_failure_if_launcher_owned": 4400, "_spawn_governed_worker": 4499,
+        "adopt_carto_worker_claim": 4873,
+    },
+    "src/workflowy_mcp/client/api_client_core.py": {
+        "_adopt_coherence_head": 741,
+    },
+    "src/workflowy_mcp/coherence/operation_cache.py": {
+        "pin_worker_operation_cache": 418,
+    },
+    "src/workflowy_mcp/coherence/paths.py": {
+        "_MUTEX_NAME": 40, "coherence_mutex": 61, "coherence_lock": 215,
+    },
+    "src/workflowy_mcp/coherence/schema.py": {
+        "_ensure_mutex_seed": 894,
+    },
+    "src/workflowy_mcp/coherence/snapshot_store.py": {
+        "CandidateSnapshotProof": 341, "_stat_identity": 362, "read_candidate_snapshot_proof": 373,
+        "verify_candidate_snapshot_identity": 415, "_is_terminal_job_status": 632,
+    },
+    "src/workflowy_mcp/config.py": {
+        "_carto_cancel_sentinel_exists": 222,
+    },
+    "src/workflowy_mcp/markdown_generate_pipeline.py": {
+        "_launch_phase8_refresh_via_authority": 812, "_adopt_phase8": 872,
+    },
+    "src/workflowy_mcp/server.py": {
+        "CARTO_HEARTBEAT_STALE_SECONDS": 1283,
+        "_read_carto_heartbeat_diagnostic": 1292, "_sweep_carto_governance": 2329,
+        "_select_manifest_linked_snapshot": 10848, "_carto_account_scope_and_env": 10994,
+    },
+    "tests/mutation_lease_harness.py": {
+        "live_identity": 177,
+    },
+}
+
+# Whole modules the unit deletes; their top-level definitions retire with the
+# file and may never reappear at that former path.
+RETIRED_MODULE_BASE = {
+    "src/workflowy_mcp/coherence/adoption.py": {
+        "UNPOPULATED_EPOCH_ID": 77,
+        "unpopulated_cache_view": 80, "is_unpopulated_view": 93, "CacheAdoptionResult": 111,
+        "_LocalEpochAdvanced": 135, "_markers": 145, "_result": 149,
+        "_check_local_manifest_compatibility": 172, "_has_above_head_records": 222,
+        "_cas_publish": 244, "_replay_tail_onto": 289, "_publish_tail_replay": 311,
+        "_materialize_reload": 387, "_publish_epoch_view": 398, "_reload_from_manifest": 457,
+        "adopt_manifest_head": 513, "_adopt_once": 546, "_manifest_advanced_past": 708,
+        "_reload_with_rotation_restart": 718, "_recover_from_base": 753,
+    },
+    "src/workflowy_mcp/weave_worker.py": {
+        "_merge_write_carto_job_status": 37, "_carto_relpath_memo": 68,
+        "HEARTBEAT_INTERVAL_SECONDS": 70, "HEARTBEAT_JOIN_TIMEOUT_SECONDS": 71,
+        "log_worker": 57, "CartoHeartbeatController": 80,
+        "_start_carto_heartbeat_after_adoption": 162,
+        "_resolve_carto_file_relpath_for_progress": 219, "main": 280,
+    },
+    "tests/stage2_harness.py": {
+        "REPO": 35, "TESTS_DIR": 36,
+        "launch_actor": 50, "run_actor": 56, "pid_marker_code": 76, "read_pid": 82,
+        "collect_distinct_pids": 98, "write_result": 124, "read_result": 129, "finish_actor": 140,
+    },
+}
+
+CUT2B_RETIRED = {
+    path: frozenset(row)
+    for path, row in {**CUT2B_RETIRED_BASE, **RETIRED_MODULE_BASE}.items()
+}
+OWNER_IDENTITIES = frozenset({
+    "ProcessIdentityError", "ProcessIdentity", "_linux_process_identity",
+    "_windows_process_identity", "read_process_identity", "current_process_identity",
+    "StoredOwnerIdentity", "classify_owner_liveness", "_stored_identity_matches_current",
+    "_caller_identity_or_defaults", "classify_legacy_pid_liveness",
+})
+RETIRED_MODULE_IMPORTS = (
+    r"\bimport\s+(?:workflowy_mcp\.)?weave_worker\b",
+    r"\bfrom\s+(?:workflowy_mcp\.)?weave_worker\b",
+    r"\bimport\s+(?:workflowy_mcp\.coherence\.)?adoption\b",
+    r"\bfrom\s+(?:workflowy_mcp\.coherence\.)?adoption\s+import\b",
+    r"\bfrom\s+workflowy_mcp\.coherence\s+import\s+adoption\b",
+    r"\bimport\s+stage2_harness\b",
+    r"\bfrom\s+stage2_harness\s+import\b",
+)
+RETIRED_PROCESS_HARNESS_SEAMS = ("exit_ops", "s02_exit_ops")
+CUT2B_RETIRED_DIGEST = "df03ecf177cc965d1789f4bf88b7ec8ff77bef2d1ef445060562cf54534f17cd"
+
 RETAINED_DURABLE_WRITERS = {
     "src/workflowy_mcp/carto_job_governance.py": {"atomic_write_text", "atomic_write_json"},
     "src/workflowy_mcp/config.py": {"merge_write_carto_job_status"},
@@ -346,47 +535,238 @@ def _production_sources():
     }
 
 
-def _retired_identity_offenders(sources):
+def _retired_identity_offenders(sources, roster=None):
+    """§9.9.3: definitions at the former file, imports/aliases/calls anywhere.
+
+    A name's *definition* is file-qualified (that is the retired identity);
+    any import, alias, ``__all__`` export, dynamic ``getattr`` or executable
+    reference of a retired name anywhere in production is a reintroduction.
+    """
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_IDENTITIES"):
+        return []  # Test-only fence sensitivity.
+    roster = CUT2B_RETIRED_2B2 if roster is None else roster
+    # Whole-module identities are file-qualified: `main` and the moved
+    # sentinel functions also legitimately exist elsewhere. Their import/call
+    # origins are closed by _retired_module_reference_offenders, not a global
+    # bare-name prohibition.
+    names = set().union(*(names for path, names in roster.items()
+                          if path not in RETIRED_MODULE_BASE)) if roster else set()
     offenders = []
-    for relative in DELETED_MODULE_FILES:
-        if relative in sources or (ROOT / relative).exists():
-            offenders.append((relative, "retired module"))
-    for relative, names in CUT2B_RETIRED_2B2.items():
-        source = sources.get(relative)
-        if source is None:
-            continue
+    for relative, source in sorted(sources.items()):
         tree = ast.parse(source, filename=relative)
+        former = roster.get(relative, frozenset())
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name in names:
+                if node.name in former:
                     offenders.append((relative, node.name, "retired definition"))
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                if any((alias.asname or alias.name.rsplit(".", 1)[-1]) in names for alias in node.names):
-                    offenders.append((relative, "retired import"))
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names:
+                for alias in node.names:
+                    leaf = alias.name.rsplit(".", 1)[-1]
+                    if leaf in names or (alias.asname and alias.asname in names):
+                        offenders.append((relative, leaf, "retired import"))
+            elif isinstance(node, ast.Name) and node.id in names:
                 offenders.append((relative, node.id, "retired reference"))
             elif isinstance(node, ast.Attribute) and node.attr in names:
                 offenders.append((relative, node.attr, "retired reference"))
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+            ):
+                for element in ast.walk(node.value):
+                    if isinstance(element, ast.Constant) and element.value in names:
+                        offenders.append((relative, element.value, "retired export"))
+            elif isinstance(node, ast.Call):
+                leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                if leaf in {"getattr", "hasattr", "setattr"}:
+                    for argument in node.args[1:]:
+                        if isinstance(argument, ast.Constant) and argument.value in names:
+                            offenders.append((relative, argument.value, "retired dynamic reference"))
     return offenders
 
 
-def _retired_actor_offenders(test_sources=None):
-    """Executable `-c` payloads in tests may not name a retired identity."""
+def _retired_module_offenders(sources=None):
+    """A deleted module file must be absent, and its definitions may not return."""
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_MODULES"):
+        return []  # Test-only fence sensitivity.
+    sources = {} if sources is None else sources
+    offenders = []
+    for relative, definitions in RETIRED_MODULE_BASE.items():
+        if relative not in sources and not (ROOT / relative).exists():
+            continue
+        offenders.append((relative, "retired module"))
+        text = sources.get(relative)
+        if text is None:
+            path = ROOT / relative
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+        for node in ast.walk(ast.parse(text, filename=relative)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in definitions:
+                offenders.append((relative, node.name, "retired definition"))
+    return offenders
+
+
+def _retired_module_reference_offenders(sources):
+    """Deleted module origins remain forbidden through aliases/dynamic imports."""
+    if os.getenv("CUT2B_NEUTRALIZE_RETIRED_MODULE_REFERENCES"):
+        return []
+    offenders = []
+    for relative, source in sources.items():
+        for node in ast.walk(ast.parse(source)):
+            modules = []
+            if isinstance(node, ast.Import):
+                modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                modules.append(node.module or "")
+                modules.extend((node.module or "") + "." + alias.name for alias in node.names)
+            elif isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id == "__import__")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+            ):
+                modules.extend(arg.value for arg in node.args[:1]
+                               if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
+            for module in modules:
+                normalized = module.lstrip(".")
+                retired = normalized in {
+                    "weave_worker", "workflowy_mcp.weave_worker", "stage2_harness",
+                    "coherence.adoption", "workflowy_mcp.coherence.adoption",
+                }
+                if normalized == "adoption" and isinstance(node, ast.ImportFrom):
+                    retired = bool(node.level and "/coherence/" in relative)
+                if retired:
+                    offenders.append((relative, module, "retired module import"))
+    return offenders
+
+
+@pytest.mark.parametrize("source", [
+    "from .coherence.adoption import adopt_manifest_head as engine\nengine(client)\n",
+    "from .weave_worker import main as actor\nactor()\n",
+    "import importlib\nactor = importlib.import_module('workflowy_mcp.weave_worker')\n",
+    "from .coherence import adoption as old\nold.adopt_manifest_head(client)\n",
+])
+def test_cut2b_retired_module_imports_and_aliases_are_rejected(source):
+    found = _retired_module_reference_offenders({PACKAGE + "server.py": source})
+    assert any(row[-1] == "retired module import" for row in found), found
+
+
+def _enclosing_function(node, parents):
+    cursor = node
+    while cursor in parents:
+        cursor = parents[cursor]
+        if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cursor.name
+    return "<module>"
+
+
+def _native_owner_offenders(sources):
+    """§6.5/§6.6: no psutil identity plane and no CARTO process spawner."""
+    if os.environ.get("CUT2B_NEUTRALIZE_NATIVE_OWNER"):
+        return []  # Test-only fence sensitivity.
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        tree = ast.parse(source, filename=relative)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any((alias.name or "").split(".")[0] == "psutil" for alias in node.names):
+                    offenders.append((relative, "psutil import"))
+            elif isinstance(node, (ast.Name, ast.Attribute)):
+                leaf = getattr(node, "id", None) or getattr(node, "attr", None)
+                if leaf == "psutil":
+                    offenders.append((relative, "psutil reference"))
+    governance = "src/workflowy_mcp/carto_job_governance.py"
+    source = sources.get(governance)
+    if source is not None:
+        tree = ast.parse(source, filename=governance)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                (alias.name or "").split(".")[0] == "subprocess" for alias in node.names
+            ):
+                offenders.append((governance, "subprocess import"))
+            elif isinstance(node, ast.Call):
+                leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                if leaf in {"Popen", "spawn", "posix_spawn", "fork"}:
+                    offenders.append((governance, f"CARTO spawner {leaf}"))
+    return offenders
+
+
+def _os_primitive_offenders(sources):
+    """§6.6: `msvcrt`/`fcntl` live only in the kept OS-lock authority."""
+    if os.environ.get("CUT2B_NEUTRALIZE_OS_PRIMITIVES"):
+        return []  # Test-only fence sensitivity.
+    authority = "src/workflowy_mcp/carto_job_governance.py"
+    allowed_scopes = {"_try_lock_handle", "_unlock_handle"}
+    offenders = []
+    for relative, source in sorted(sources.items()):
+        tree = ast.parse(source, filename=relative)
+        if relative != authority:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    if {alias.name.split(".")[0] for alias in node.names} & {"msvcrt", "fcntl"}:
+                        offenders.append((relative, node.lineno, "foreign OS primitive import"))
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                        and node.value.id in {"msvcrt", "fcntl"}:
+                    offenders.append((relative, node.lineno, "foreign OS primitive call"))
+            continue
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and {
+                alias.name.split(".")[0] for alias in node.names
+            } & {"msvcrt", "fcntl"}:
+                if _enclosing_function(node, parents) not in allowed_scopes:
+                    offenders.append((relative, node.lineno, "OS primitive outside the kept authority"))
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                    and node.value.id in {"msvcrt", "fcntl"}:
+                if _enclosing_function(node, parents) not in allowed_scopes:
+                    offenders.append((relative, node.lineno, "OS primitive outside the kept authority"))
+    return offenders
+
+
+def _sole_os_acquirer_offenders(sources):
+    """§6.6: the one production OS-lock acquirer is the singleton guard."""
+    if os.environ.get("CUT2B_NEUTRALIZE_OS_CALLERS"):
+        return []  # Test-only fence sensitivity.
+    sites = []
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith("src/"):
+            continue
+        module = relative[len("src/"):-3].replace("/", ".")
+        tree = ast.parse(source, filename=relative)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                leaf = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                if leaf == "acquire_os_lock":
+                    sites.append((module, _enclosing_function(node, parents)))
+    if sites != [("workflowy_mcp.server_bootstrap", "acquire_single_writer_guard")]:
+        return [("os-lock acquirers", tuple(sites))]
+    return []
+
+
+def _retired_inventory_drift(inventory=None, modules=None):
+    """The expected delete roster is the BASE-measured literal, digest-pinned."""
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_INVENTORY"):
+        return []  # Test-only fence sensitivity.
+    inventory = CUT2B_RETIRED_BASE if inventory is None else inventory
+    modules = RETIRED_MODULE_BASE if modules is None else modules
+    triples = [(path, name, line) for path, row in inventory.items() for name, line in row.items()]
+    triples += [("module:" + path, name, line) for path, row in modules.items() for name, line in row.items()]
+    digest = hashlib.sha256(json.dumps(sorted(triples), separators=(",", ":")).encode("utf-8")).hexdigest()
+    if digest != CUT2B_RETIRED_DIGEST:
+        return [("retired inventory", "digest", digest)]
+    return []
+
+
+def _executable_test_sources():
+    """Every executable test; both frozen corpora are excluded by path parts."""
+    sources = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "tests").rglob("*.py"))
+        if not any(path.relative_to(ROOT).as_posix().startswith(corpus) for corpus in CORPORA)
+    }
+    assert not any(relative.startswith(CORPORA) for relative in sources), "corpus entered census"
+    return sources
+
+
+def _actor_payloads(test_sources):
     from test_mutation_leases_s05_fences import _actor_sources
 
-    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_ACTORS"):
-        return []  # Test-only fence sensitivity.
-
-    names = set().union(*CUT2B_RETIRED_2B2.values())
-    offenders = []
-    if test_sources is None:
-        test_sources = {
-            path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
-            for path in sorted((ROOT / "tests").rglob("*.py"))
-            if not any(
-                path.relative_to(ROOT).as_posix().startswith(corpus) for corpus in CORPORA
-            )
-        }
     for relative, text in sorted(test_sources.items()):
         try:
             tree = ast.parse(text)
@@ -396,9 +776,39 @@ def _retired_actor_offenders(test_sources=None):
         for line, payload in _actor_sources(tree, with_origins=True):
             if line in exempt:
                 continue
-            for name in names:
-                if re.search(rf"\b{re.escape(name)}\b", payload):
-                    offenders.append((relative, name))
+            yield relative, payload
+
+
+def _retired_actor_offenders(test_sources=None, roster=None):
+    """Executable `-c` payloads in tests may not name a retired identity."""
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_ACTORS"):
+        return []  # Test-only fence sensitivity.
+    roster = CUT2B_RETIRED_2B2 if roster is None else roster
+    names = set().union(*(names for path, names in roster.items()
+                          if path not in RETIRED_MODULE_BASE)) if roster else set()
+    test_sources = _executable_test_sources() if test_sources is None else test_sources
+    offenders = []
+    for relative, payload in _actor_payloads(test_sources):
+        offenders += _retired_module_reference_offenders({relative: payload})
+        for name in names:
+            if re.search(rf"\b{re.escape(name)}\b", payload):
+                offenders.append((relative, name, "retired actor"))
+    return offenders
+
+
+def _process_harness_actor_offenders(test_sources=None):
+    """§6.5: no executable actor runs the retired process/fault harness."""
+    if os.environ.get("CUT2B_NEUTRALIZE_PROCESS_HARNESS"):
+        return []  # Test-only fence sensitivity.
+    test_sources = _executable_test_sources() if test_sources is None else test_sources
+    offenders = []
+    for relative, payload in _actor_payloads(test_sources):
+        for pattern in RETIRED_MODULE_IMPORTS:
+            if re.search(pattern, payload):
+                offenders.append((relative, pattern, "retired module actor"))
+        for seam in RETIRED_PROCESS_HARNESS_SEAMS:
+            if re.search(rf"\b{re.escape(seam)}\b", payload):
+                offenders.append((relative, seam, "process harness actor"))
     return offenders
 
 
@@ -507,23 +917,45 @@ def test_cut2b_2b2_negative_postconditions():
         assert not (ROOT / relative).exists(), f"retired module is present: {relative}"
 
 
-@pytest.mark.parametrize(
-    "relative,name",
-    [
-        (relative, name)
-        for relative, names in sorted(CUT2B_RETIRED_2B2.items())
-        for name in sorted(names)
-    ],
-)
-def test_cut2b_reintroduction_mutations_are_rejected(relative, name):
-    if name in {"coherence_mutex"}:
-        injection = "\n\ndef injected(paths):\n    return paths.coherence_mutex\n"
+CUT2B_REINTRODUCTION_ROWS = [
+    (relative, name, "definition")
+    for relative, names in sorted(CUT2B_RETIRED.items())
+    for name in sorted(names)
+] + [
+    ("src/workflowy_mcp/client/api_client_core.py", name, "owner-import")
+    for name in sorted(OWNER_IDENTITIES)
+] + [
+    ("src/workflowy_mcp/server.py", "acquire_os_lock", "os-lock-outside-guard"),
+    ("tests/injected_process_actor.py", "stage2_harness", "process-harness-actor"),
+    ("tests/injected_process_actor.py", "exit_ops", "process-harness-actor"),
+]
+
+
+@pytest.mark.parametrize("relative,name,kind", CUT2B_REINTRODUCTION_ROWS)
+def test_cut2b_reintroduction_mutations_are_rejected(relative, name, kind):
+    if kind == "definition":
+        if name == "coherence_mutex":
+            injection = "\n\ndef injected(paths):\n    return paths.coherence_mutex\n"
+        else:
+            injection = f"\n\ndef {name}():\n    pass\n"
+        found = _retired_identity_offenders({relative: injection}, CUT2B_RETIRED)
+        knob = "CUT2B_NEUTRALIZE_RETIRED_IDENTITIES"
+    elif kind == "owner-import":
+        injection = f"from .carto_job_governance import {name} as alive\n"
+        found = _retired_identity_offenders({relative: injection}, CUT2B_RETIRED)
+        knob = "CUT2B_NEUTRALIZE_RETIRED_IDENTITIES"
+    elif kind == "os-lock-outside-guard":
+        injection = "def foreign_writer(path):\n    return acquire_os_lock(path, timeout_seconds=0)\n"
+        found = _os_lock_caller_offenders({relative: injection})
+        knob = "CUT2B_NEUTRALIZE_OS_CALLERS"
     else:
-        injection = f"\n\ndef {name}():\n    pass\n"
-    found = _retired_identity_offenders({relative: injection})
-    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_IDENTITIES"):
+        payload = "import stage2_harness\n" if name == "stage2_harness" else "from coherence_harness import exit_ops\n"
+        injection = f"PAYLOAD = {payload!r}\nsubprocess.Popen([sys.executable, '-c', PAYLOAD])\n"
+        found = _process_harness_actor_offenders({"tests/injected_process_actor.py": injection})
+        knob = "CUT2B_NEUTRALIZE_PROCESS_HARNESS"
+    if os.environ.get(knob):
         found = []  # Test-only fence sensitivity.
-    assert any(name in str(row) for row in found), (relative, name, found)
+    assert any(name in str(row) for row in found), (relative, name, kind, found)
 
 
 def test_cut2b_retired_actor_sink_rejects_source_copy():
@@ -837,6 +1269,117 @@ def test_cut2b_persisted_file_writers_are_closed():
     assert fields == {"jobs_root"}, sorted(fields)
 
 
+# ---------------------------------------------------------------------------
+# 2B-5 whole-unit negatives (§6.5/§6.6/§9.9.3): the final, closed subtraction.
+# ---------------------------------------------------------------------------
+def _whole_unit_negative_offenders(sources=None, *, tests=True):
+    if os.environ.get("CUT2B_NEUTRALIZE_FINAL_NEGATIVES"):
+        return []  # Test-only fence sensitivity.
+    sources = _production_sources() if sources is None else sources
+    offenders = []
+    offenders += _retired_identity_offenders(sources, CUT2B_RETIRED)
+    offenders += _retired_module_offenders(sources)
+    offenders += _retired_module_reference_offenders(sources)
+    offenders += _native_owner_offenders(sources)
+    offenders += _os_lock_caller_offenders(sources)
+    offenders += _sole_os_acquirer_offenders(sources)
+    offenders += _os_primitive_offenders(sources)
+    offenders += _retired_literal_offenders(sources)
+    offenders += _retired_inventory_drift()
+    if tests:
+        executable = _executable_test_sources()
+        fixtures = {path: executable[path] for path in CUT2B_RETIRED
+                    if path.startswith("tests/") and path in executable}
+        offenders += _retired_identity_offenders(fixtures, CUT2B_RETIRED)
+        offenders += _retired_actor_offenders(executable, roster=CUT2B_RETIRED)
+        offenders += _process_harness_actor_offenders(executable)
+    return offenders
+
+
+def test_cut2b_final_negative_postconditions():
+    """§9.9.3: the complete §6/§14 delete closure from the BASE-measured roster.
+
+    The expected set is CUT2B_RETIRED/CUT2B_RETIRED_BASE: file-qualified names
+    measured from BASE 7afe1f4 and digest-pinned, never inferred from this tree,
+    so an omitted deletion cannot disappear from the assertion.  Definitions,
+    imports, aliases and executable references are checked in production; actor
+    programs in executable tests exclude both frozen corpora; deleted files must
+    be physically absent, not merely unimported.
+    """
+    assert CUT2B_BASE_REV == "7afe1f4"
+    assert len(CUT2B_RETIRED) == 13 and len(RETIRED_MODULE_BASE) == 3
+    assert _retired_inventory_drift() == []
+    assert set().union(*CUT2B_RETIRED_2B2.values()) <= set().union(*CUT2B_RETIRED.values())
+    assert _whole_unit_negative_offenders() == []
+
+
+def test_cut2b_final_negative_sensitivity():
+    """A reintroduced owner identity in a source copy is caught by the closure."""
+    injected = {
+        "src/workflowy_mcp/carto_job_governance.py":
+            "def classify_owner_liveness(identity):\n    return True\n"
+    }
+    found = _whole_unit_negative_offenders(injected, tests=False)
+    if os.environ.get("CUT2B_NEUTRALIZE_FINAL_NEGATIVES"):
+        found = []
+    assert any("classify_owner_liveness" in str(row) for row in found), found
+
+
+def test_cut2b_retired_inventory_rejects_omitted_delete_row():
+    """Dropping a row from the BASE roster changes the pinned digest."""
+    shrunken = copy.deepcopy(CUT2B_RETIRED_BASE)
+    shrunken["src/workflowy_mcp/carto_job_governance.py"].pop("classify_legacy_pid_liveness")
+    found = _retired_inventory_drift(shrunken)
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_INVENTORY"):
+        found = []
+    assert any(row[1] == "digest" for row in found), found
+
+
+def test_cut2b_retired_module_tripwire_rejects_source_copy():
+    found = _retired_module_offenders(
+        {"src/workflowy_mcp/weave_worker.py": "async def main():\n    pass\n"}
+    )
+    if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_MODULES"):
+        found = []
+    assert any("weave_worker.py" in str(row) and "retired module" in str(row) for row in found), found
+
+
+def test_cut2b_native_owner_tripwire_rejects_psutil_and_spawner():
+    found = _native_owner_offenders({
+        "src/workflowy_mcp/carto_job_governance.py":
+            "import psutil\n\n"
+            "def classify(pid):\n    return psutil.Process(pid)\n"
+            "\n\nasync def launch(spec):\n    subprocess.Popen(spec.argv)\n"
+    })
+    if os.environ.get("CUT2B_NEUTRALIZE_NATIVE_OWNER"):
+        found = []
+    assert any("psutil" in str(row) for row in found), found
+    assert any("Popen" in str(row) for row in found), found
+
+
+def test_cut2b_os_primitive_tripwire_rejects_foreign_takeover():
+    found = _os_primitive_offenders({
+        "src/workflowy_mcp/carto_job_governance.py":
+            "def _try_lock_handle(handle):\n"
+            "    import msvcrt\n"
+            "    return msvcrt.locking(handle, 1, 1)\n",
+        "src/workflowy_mcp/server.py":
+            "def another_writer(handle):\n"
+            "    import fcntl\n"
+            "    return fcntl.flock(handle, 1)\n",
+    })
+    if os.environ.get("CUT2B_NEUTRALIZE_OS_PRIMITIVES"):
+        found = []
+    assert any("server.py" in str(row) for row in found), found
+    sole = _sole_os_acquirer_offenders({
+        "src/workflowy_mcp/server.py":
+            "def another_writer(path):\n    return acquire_os_lock(path, timeout_seconds=0)\n"
+    })
+    if os.environ.get("CUT2B_NEUTRALIZE_OS_CALLERS"):
+        sole = []
+    assert sole, "sole OS acquirer probe missed"
+
+
 def _admission_scope_offenders(sources, *, inventory=True):
     """§6.2.1: an admission span is synchronous loop work, never IO or a wait."""
     if os.environ.get("CUT2B_NEUTRALIZE_ADMISSION_SCOPE"):
@@ -1067,3 +1610,97 @@ def test_cut2b_j_register_rejects_extra_exception_and_retired_definition(mutant)
         expected = "fourth J disposition"
     with pytest.raises(AssertionError, match=expected):
         verify_j_register(sources, manifest)
+
+
+# ---------------------------------------------------------------------------
+# §10.2 independent computation preservation: 17 kept bodies hashed from BASE
+# 7afe1f4 (continuation 2), with only the first string-expression docstring
+# removed recursively and `ast.dump(include_attributes=False)`; comments and
+# line shifts are irrelevant.  These values are not read from the mutable
+# manifest or regenerated from the implementing tree.
+# ---------------------------------------------------------------------------
+KEPT_COMPUTATION_PINS = {
+    "coherence/refresh_authority.py::_cut_covers":
+        "f5606914cea444c2929a5056aadee403ea20f5bb7fcaf50e9bee3461ec457949",
+    "coherence/refresh_authority.py::RefreshOutcome":
+        "680ae8f5fcfe9f63c4e8f2ad2ca3f77927be1dced345e70481c8a726bce9dbfd",
+    "coherence/transition_effects.py::TransitionEffect":
+        "4611fecf53f8564086b14aa28b6c2868dce2736c1f04cd30344cf0bb3e434216",
+    "coherence/transition_effects.py::TransitionEffectPolicy":
+        "42a82308d8a23e2755bf70783ba433a60a951c8faa4772fc1e20204c0874b2ad",
+    "coherence/transition_effects.py::derive_transition_effects":
+        "64099ff46198174aa06052f666876329b0cfc8f22f26d050cc406ef073226b2a",
+    "coherence/transition_effects.py::compose_transition_effect":
+        "8ff1247ea4d51f1999cc45da39903613d0b6dbb88e72fc2b4146e532b30bb27d",
+    "coherence/transition_effects.py::merge_offer_with_transition_effects":
+        "5b361172c33783ccc82cf92020e3f721e4a14cbf9c11dc2bccfcc7c515035b7a",
+    "coherence/operation_cache.py::publish_local_cache_view":
+        "11f213dc7d22d7f4edfa10b9f5d58707313f7ec3c9c46c1cbeeac1ddf2d5a19c",
+    "coherence/operation_cache.py::capture_operation_cache":
+        "57fe59e899919c72a312a479c2375cc6c0d81644fa661579ea203ec415b16a91",
+    "client/api_client_core.py::WorkFlowyClientCore._publish_lineage_view":
+        "5677c6a8faa3457ad1a9972ca252736ae29cd2427f3a64e4f738c8e8011863d3",
+    "client/api_client_core.py::WorkFlowyClientCore._load_nodes_export_cache_from_disk":
+        "afd922e95e68f0f1b9a267f2093e4cc8a165d0c26057b5e7553104cd36384860",
+    "mutation_lease_governance.py::MutationRegion":
+        "7b7060f8559198e8cdcfaf5e7ada3308c1f648f64861d8af260ee0ff877fd8b5",
+    "mutation_lease_governance.py::regions_intersect":
+        "a3f49dd811e9baca37e02f5eb9b468d0089c7237308ef46ee693589a28e45052",
+    "mutation_lease_governance.py::mutation_regions_intersect_carto_claim":
+        "ad4715f9008e11ad4cb9d50367fd9c65518835e76a5bf3a66a0a9d185f09edc6",
+    "server.py::_dispatch_ws_work":
+        "ebe00b58727752470c817315e189f675135967ffecd336ff2e8b811fb5068f22",
+    "server.py::_carto_job_regions":
+        "1f92e32652a6c0d17149fc3ecfc464b215a9f799419c9122995f018c24eeb1be",
+    "server.py::_carto_job_incarnation":
+        "3e31f67fcb14d47fb11b8da0a27d9529149541cb92b2ed83329dd808dca837eb",
+}
+
+
+def _docstring_free_ast_hash(source, qualname):
+    node = copy.deepcopy(qualified_definitions(source)[qualname])
+    for part in ast.walk(node):
+        if isinstance(part, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and part.body:
+            first = part.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) \
+                    and isinstance(first.value.value, str):
+                part.body.pop(0)
+    return hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()
+
+
+def _kept_computation_sources():
+    return {
+        path: (ROOT / PACKAGE / path).read_text(encoding="utf-8")
+        for path in sorted({key.split("::", 1)[0] for key in KEPT_COMPUTATION_PINS})
+    }
+
+
+def _kept_computation_mismatches(sources):
+    return {
+        key: _docstring_free_ast_hash(sources[key.split("::", 1)[0]], key.split("::", 1)[1])
+        for key in KEPT_COMPUTATION_PINS
+        if _docstring_free_ast_hash(sources[key.split("::", 1)[0]], key.split("::", 1)[1])
+        != KEPT_COMPUTATION_PINS[key]
+    }
+
+
+def test_cut2b_kept_computations_match_base():
+    sources = _kept_computation_sources()
+    assert len(KEPT_COMPUTATION_PINS) == 17
+    mismatches = _kept_computation_mismatches(sources)
+    if os.environ.get("CUT2B_NEUTRALIZE_COMPUTATION_PINS"):
+        mismatches = {}  # Test-only fence sensitivity.
+    assert mismatches == {}
+
+
+@pytest.mark.parametrize("key", tuple(KEPT_COMPUTATION_PINS))
+def test_cut2b_kept_computation_fence_rejects_mutants(key):
+    path, qualname = key.split("::", 1)
+    source = (ROOT / PACKAGE / path).read_text(encoding="utf-8")
+    node = qualified_definitions(source)[qualname]
+    lines = source.splitlines(keepends=True)
+    lines.insert(node.body[0].lineno - 1, " " * node.body[0].col_offset + "pass  # cut2b body mutant\n")
+    actual = _docstring_free_ast_hash("".join(lines), qualname)
+    if os.environ.get("CUT2B_NEUTRALIZE_COMPUTATION_PINS"):
+        actual = KEPT_COMPUTATION_PINS[key]
+    assert actual != KEPT_COMPUTATION_PINS[key], f"computation pin missed {key}"

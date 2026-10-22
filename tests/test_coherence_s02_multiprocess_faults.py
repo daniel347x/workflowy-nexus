@@ -1,29 +1,33 @@
-"""S02 §16.1/§14.3 — real multi-process and crash/fault-injection tests."""
+"""S02 §16.1/§14.3 — fault-injection tests over the named durable seams.
+
+CUT-2B: the former process crash matrix is now a TEST-ONLY named-seam
+exception matrix.  Each seam captures the isolated root's relative-path→bytes
+durable image BEFORE raising; the invocation unwinds and the successor is
+reconstructed from that image with fresh in-memory authority.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
-import sys
-import time
 from functools import wraps
 from pathlib import Path
 
 import pytest
-from test_cut_2a_publication import _publication_records_cleanup
 from coherence_harness import (
     ACCOUNT_A,
+    InjectedFault,
     RecordedSleep,
+    SeamCapture,
     make_coherence_root,
-    run_subprocess,
+    reset_fixture_memory,
+    restore_successor,
+    s02_exit_ops,
     s02_fetch,
     s02_make_export,
     s02_node,
     s02_set_barrier,
     s02_set_external_dirt,
-    touch,
-    wait_for_file,
 )
 
 from workflowy_mcp.coherence import (
@@ -32,8 +36,6 @@ from workflowy_mcp.coherence import (
     read_manifest,
     run_full_refresh,
 )
-
-TESTS_DIR = Path(__file__).resolve().parent
 
 
 def async_test(function):
@@ -48,10 +50,6 @@ def _snapshot_dir(tmp_path: Path) -> Path:
     target = tmp_path / "snapshots"
     target.mkdir(parents=True, exist_ok=True)
     return target
-
-
-def _jobs_root(paths) -> str:
-    return str(paths.account_root.parent.parent)
 
 
 # ---------------------------------------------------------------------------
@@ -103,29 +101,17 @@ async def test_two_processes_concurrent_refresh_one_fetch(tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# Subprocess crash matrix (§14.3) — fresh ownership memory + lineage integrity
+# Named-seam fault matrix (§14.3) — pre-raise image + fresh-memory successor
 # ---------------------------------------------------------------------------
 
-
-def _crash_code(fault_point: str, times: int) -> str:
-    return """
-import asyncio, sys
-from pathlib import Path
-sys.path.insert(0, {tests_dir!r})
-from coherence_harness import s02_exit_ops
-from workflowy_mcp.coherence import coherence_paths, run_full_refresh
-
-account, jobs_root, snapshot_dir = sys.argv[1:4]
-paths = coherence_paths(account, jobs_root=jobs_root)
-
-async def fetch():
-    return {"nodes": [{"id": "n1", "name": "x"}]}
-
-asyncio.run(run_full_refresh(
-    paths=paths, fetch=fetch, settle_seconds=0, snapshot_dir=snapshot_dir,
-    poll_seconds=0.05, fs_ops=s02_exit_ops({fault!r}, times={times}),
-))
-""".replace("{tests_dir!r}", repr(str(TESTS_DIR))).replace("{fault!r}", repr(fault_point)).replace("{times}", str(times))
+#: ``fault_point -> (candidate temp durable, manifest temp durable)`` at the
+#: PRE-RAISE instant (the atomic writer unlinks its own temp on unwind).
+_S02_TEMP_EXPECTATIONS = {
+    "candidate_temp_write": (False, False),
+    "manifest_temp_write": (False, False),
+    "manifest_replace": (False, True),
+    "dirt_replace": (False, False),
+}
 
 
 @pytest.mark.parametrize(
@@ -138,71 +124,140 @@ asyncio.run(run_full_refresh(
     ids=["before_candidate", "before_manifest_write", "at_manifest_replace"],
 )
 def test_dead_owner_crash_recovers_and_succeeds(tmp_path, fault_point, times, expect_published):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    result = run_subprocess(
-        _crash_code(fault_point, times),
-        ACCOUNT_A,
-        _jobs_root(paths),
-        str(_snapshot_dir(tmp_path)),
-        timeout=60,
-    )
-    assert result.returncode == 42, result.stderr
-    # The child exited; its ownership memory is gone. A fresh refresh succeeds.
-    outcome = asyncio.run(
-        run_full_refresh(
+    """Historical name: a named seam replaces the dead process owner.
+
+    The failed invocation's memory dies with it (fresh successor); the
+    successor fixture is built from the PRE-RAISE image, never from the
+    post-unwind files.
+    """
+    root = tmp_path / "death"
+    root.mkdir()
+    paths = make_coherence_root(root, ACCOUNT_A)
+    capture = SeamCapture(root)
+
+    async def crashed() -> None:
+        await run_full_refresh(
             paths=paths,
-            fetch=s02_fetch(s02_make_export([s02_node("fresh")])),
+            fetch=s02_fetch(s02_make_export([s02_node("crashed")])),
             settle_seconds=0,
-            snapshot_dir=_snapshot_dir(tmp_path),
-            sleep=RecordedSleep(),
-            poll_seconds=0.02,
+            snapshot_dir=_snapshot_dir(root),
+            poll_seconds=0.05,
+            fs_ops=s02_exit_ops(fault_point, times=times, capture=capture),
         )
-    )
-    assert outcome.status == "published"
-    manifest = read_manifest(paths, required=True)
-    if expect_published:
-        # The crashed owner DID publish its epoch before dying; the successor
-        # manifest survived, and our new refresh advanced past it.
-        assert manifest.epoch_number == 2
-    else:
-        # The crashed owner never published; our refresh is the first epoch.
-        assert manifest.epoch_number == 1
-    report = inspect_journal(paths, manifest)
-    assert report["contiguous_active_range"]
+
+    with pytest.raises(InjectedFault):
+        asyncio.run(crashed())
+    assert capture.images, f"named seam {fault_point} never tripped"
+
+    image = capture.restart_image()
+    candidate_temps = [
+        relative
+        for relative in image.files
+        if "snapshots/." in relative and relative.endswith(".tmp")
+    ]
+    manifest_temps = [
+        relative
+        for relative in image.files
+        if ".manifest.json." in relative and relative.endswith(".tmp")
+    ]
+    expected_candidate_temp, expected_manifest_temp = _S02_TEMP_EXPECTATIONS[fault_point]
+    assert bool(candidate_temps) is expected_candidate_temp, (fault_point, candidate_temps)
+    assert bool(manifest_temps) is expected_manifest_temp, (fault_point, manifest_temps)
+
+    successor_root = root
+    reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+    paths = restore_successor(image, successor_root, ACCOUNT_A)
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
+    try:
+        # The old invocation's ownership memory died with it; a fresh refresh
+        # over the captured durable state succeeds.
+        outcome = asyncio.run(
+            run_full_refresh(
+                paths=paths,
+                fetch=s02_fetch(s02_make_export([s02_node("fresh")])),
+                settle_seconds=0,
+                snapshot_dir=_snapshot_dir(successor_root),
+                sleep=RecordedSleep(),
+                poll_seconds=0.02,
+            )
+        )
+        assert outcome.status == "published"
+        manifest = read_manifest(paths, required=True)
+        if expect_published:
+            # The interrupted owner DID publish its epoch before the seam;
+            # the successor manifest survived, and the new refresh advanced.
+            assert manifest.epoch_number == 2
+        else:
+            # The interrupted owner never published; this refresh is epoch 1.
+            assert manifest.epoch_number == 1
+        report = inspect_journal(paths, manifest)
+        assert report["contiguous_active_range"]
+    finally:
+        reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+        reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 def test_crash_after_manifest_publish_before_dirt_clear_keeps_dirt(tmp_path):
-    """Owner dies after manifest publish but before the external-dirt clear:
-    the new epoch is valid and the post-cut-eligible dirt survives."""
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    """The seam lands after manifest publish but before the external-dirt
+    clear: the captured death image keeps the new epoch valid and the
+    post-cut-eligible dirt active."""
+    root = tmp_path / "death"
+    root.mkdir()
+    paths = make_coherence_root(root, ACCOUNT_A)
     s02_set_external_dirt(paths, 1, active=True)
-    result = run_subprocess(
-        _crash_code("dirt_replace", 1),
-        ACCOUNT_A,
-        _jobs_root(paths),
-        str(_snapshot_dir(tmp_path)),
-        timeout=60,
-    )
-    assert result.returncode == 42, result.stderr
-    manifest = read_manifest(paths, required=True)
-    # The epoch published.
-    assert manifest.epoch_number == 1
-    # The dirt was NOT cleared (the clearing write was the crash point).
-    dirt = read_external_dirt(paths)
-    assert dirt is not None and dirt.active is True
-    # A follow-up refresh (cut covers gen 1) clears it.
-    outcome = asyncio.run(
-        run_full_refresh(
+    capture = SeamCapture(root)
+
+    async def crashed() -> object:
+        return await run_full_refresh(
             paths=paths,
-            fetch=s02_fetch(s02_make_export([s02_node("fresh")])),
+            fetch=s02_fetch(s02_make_export([s02_node("crashed")])),
             settle_seconds=0,
-            snapshot_dir=_snapshot_dir(tmp_path),
-            sleep=RecordedSleep(),
-            poll_seconds=0.02,
+            snapshot_dir=_snapshot_dir(root),
+            poll_seconds=0.05,
+            fs_ops=s02_exit_ops("dirt_replace", capture=capture),
         )
-    )
-    assert outcome.external_dirt_cleared is True
-    assert read_external_dirt(paths).active is False
+
+    # The dirt-clear step is advisory inside publish_epoch: the seam's
+    # exception is converted to the existing external_dirt_clear_failed
+    # advisory AFTER the image was captured — the epoch itself published.
+    outcome = asyncio.run(crashed())
+    assert capture.images, "named seam dirt_replace never tripped"
+    assert outcome.external_dirt_clear_failed is True
+    image = capture.restart_image()
+    dirt_temps = [
+        relative
+        for relative in image.files
+        if ".external_dirt.json." in relative and relative.endswith(".tmp")
+    ]
+    assert dirt_temps, "the dirt temp was not durable at the pre-raise instant"
+
+    successor_root = root
+    reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+    paths = restore_successor(image, successor_root, ACCOUNT_A)
+    reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
+    try:
+        manifest = read_manifest(paths, required=True)
+        # The epoch published before the interrupted dirt clear.
+        assert manifest.epoch_number == 1
+        # The dirt was NOT cleared (the clearing write was the seam point).
+        dirt = read_external_dirt(paths)
+        assert dirt is not None and dirt.active is True
+        # A follow-up refresh (cut covers gen 1) clears it.
+        outcome = asyncio.run(
+            run_full_refresh(
+                paths=paths,
+                fetch=s02_fetch(s02_make_export([s02_node("fresh")])),
+                settle_seconds=0,
+                snapshot_dir=_snapshot_dir(successor_root),
+                sleep=RecordedSleep(),
+                poll_seconds=0.02,
+            )
+        )
+        assert outcome.external_dirt_cleared is True
+        assert read_external_dirt(paths).active is False
+    finally:
+        reset_fixture_memory(root, accounts=(ACCOUNT_A,))
+        reset_fixture_memory(successor_root, accounts=(ACCOUNT_A,))
 
 
 # ---------------------------------------------------------------------------

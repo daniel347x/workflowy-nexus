@@ -1,9 +1,18 @@
-"""Reusable multi-process / fault-injection harness for the coherence program.
+"""Reusable fault-injection harness for the coherence program.
 
 S01 §11 scaffolding: importable WITHOUT server startup or credentials; no
 real Workflowy, browser, network, or user runtime directories.  Used by
 S01's own tests lightly and by S02–S05 (and S08's deterministic Profile C
 failover matrix) as the shared fault surface.
+
+CUT-2B: the durable-writer fault actors are TEST-ONLY NAMED SEAMS.  A seam
+raises :class:`InjectedFault` after capturing the isolated test root's
+relative-path→bytes durable-state image BEFORE the raise
+(:class:`SeamCapture`); the invocation unwinds, the successor fixture is
+rebuilt from that image with fresh in-memory authority.  No harness seam
+calls a process exit or launches a process. The converted S01/S02/S04 fault
+suites retain only their ordinary isolated import child; shared child runners
+remain for the unchanged singleton-guard/startup and other retained fixtures.
 """
 
 from __future__ import annotations
@@ -11,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -310,12 +320,156 @@ FAULT_POINTS = (
 )
 
 
+@dataclass(frozen=True)
+class FaultImage:
+    """One isolated test root's durable state, captured AT a named seam.
+
+    ``files`` maps POSIX relative paths (from the fixture root) to exact
+    bytes.  A successor fixture is reconstructed from this pre-raise image;
+    never from the files an exception's own cleanup left behind.
+    """
+
+    point: str
+    root: Path
+    files: dict[str, bytes]
+
+
+# @beacon[
+#   id=auto-beacon@snapshot_fault_image-9x2k,
+#   role=snapshot_fault_image,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+#   comment=Capture a test-only relative-path to bytes durable-state image of one isolated root; called BEFORE a named seam raises so the successor fixture restarts from the death state, never from post-unwind cleanup.,
+# ]
+def snapshot_fault_image(root: str | Path, *, point: str = "") -> FaultImage:
+    """Capture an isolated test root's relative-path→bytes durable image."""
+
+    base = Path(root)
+    files = {
+        entry.relative_to(base).as_posix(): entry.read_bytes()
+        for entry in sorted(base.rglob("*"))
+        if entry.is_file()
+    }
+    return FaultImage(point=point, root=base, files=files)
+
+
+class SeamCapture:
+    """Test-only slot holding the image a named seam captured before raising."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root)
+        self.images: list[FaultImage] = []
+
+    def capture(self, point: str) -> FaultImage:
+        image = snapshot_fault_image(self.root, point=point)
+        self.images.append(image)
+        return image
+
+    @property
+    def image(self) -> FaultImage:
+        assert self.images, "no named seam tripped; no pre-raise image captured"
+        return self.images[0]
+
+    def restart_image(self) -> FaultImage:
+        """The death image; the wrong-image probe substitutes POST-unwind bytes.
+
+        ``CUT2B_NEUTRALIZE_FAULT_IMAGE`` is the spec's test-only counterfactual
+        proving a fault exception is not asserted equivalent to hard death
+        without the pre-unwind observation: wherever exception cleanup or a
+        sealer's follow-up barrier changed bytes, the post-unwind image must
+        fail the test's durable-state matrix.
+        """
+
+        image = self.image
+        if os.environ.get("CUT2B_NEUTRALIZE_FAULT_IMAGE"):
+            return snapshot_fault_image(self.root, point=image.point)
+        return image
+
+
+# @beacon[
+#   id=auto-beacon@restore_fault_image-2m4v,
+#   role=restore_fault_image,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+#   comment=Restore the isolated fixture's captured bytes before constructing its fresh-memory successor; same-root restoration preserves absolute snapshot references without reading post-unwind state.,
+# ]
+def restore_fault_image(root: str | Path, image: FaultImage) -> Path:
+    """Restore captured bytes; reuse the origin to preserve absolute base paths."""
+
+    target = Path(root)
+    if target.exists() and any(target.iterdir()):
+        if target != image.root:
+            raise ValueError(f"successor root is not empty: {target}")
+        # The old invocation has joined before this test-only reset. Restore
+        # the SAME isolated root: manifest absolute base paths must resolve
+        # to captured bytes, never to the abandoned post-unwind fixture.
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    for relative, data in image.files.items():
+        path = target / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return target
+
+
+def restore_successor(
+    image: FaultImage,
+    destination: str | Path,
+    account: str = ACCOUNT_A,
+) -> CoherencePaths:
+    """Rebuild the isolated fixture over a captured image (fresh memory)."""
+
+    root = restore_fault_image(destination, image)
+    return make_coherence_root(root, account, bootstrap=False)
+
+
+# @beacon[
+#   id=auto-beacon@reset-fixture-memory-7v1q,
+#   role=reset_fixture_memory,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+#   comment=Drop only one fixture root's publication/lock/governance/checkpoint-scheduler memory after its old tasks joined; the successor fixture starts with no inherited authority.,
+# ]
+def reset_fixture_memory(
+    root: str | Path, *, accounts: Iterable[str] = ()
+) -> None:
+    """Drop ONLY this fixture root's in-memory authority carriers."""
+
+    from workflowy_mcp import carto_job_governance as gov
+    from workflowy_mcp.coherence import checkpoint as checkpoint_module
+    from workflowy_mcp.coherence import paths as lock_paths
+    from workflowy_mcp.coherence import refresh_authority as ra
+
+    prefix = os.path.normcase(os.path.abspath(os.fspath(root))) + os.sep
+
+    def belongs(key: object) -> bool:
+        text = os.path.normcase(os.path.abspath(os.fspath(key)))
+        return text == prefix[:-1] or text.startswith(prefix)
+
+    for registry in (
+        ra._PUBLICATION_RECORDS,
+        lock_paths._COHERENCE_LOCKS,
+        gov._ADMISSION_LOCKS,
+    ):
+        for key in tuple(registry):
+            if isinstance(key, str) and belongs(key):
+                if registry is not ra._PUBLICATION_RECORDS:
+                    assert not registry[key].locked(), "old fixture lock still held at restart"
+                registry.pop(key, None)
+    for account in accounts:
+        task = checkpoint_module._CHECKPOINT_TASKS.get(account)
+        assert task is None or task.done(), "old fixture checkpoint task has not joined"
+        checkpoint_module._CHECKPOINT_TASKS.pop(account, None)
+
+
 class InjectedFault(JournalPublicationError):
     """Raised by the harness's injected durable-writer fault seams.
 
     A JournalPublicationError subclass so the durable writer re-raises it
     UNWRAPPED (its own publication-failure type), letting fault tests
-    assert the exact injected seam.
+    assert the exact injected seam.  This is a NAMED SEAM EXCEPTION, never
+    a process exit: the fixture's durable image is captured before the
+    raise and its successor is reconstructed from that image.
     """
 
     def __init__(self, point: str) -> None:
@@ -324,25 +478,38 @@ class InjectedFault(JournalPublicationError):
 
 
 class _BoundaryOps:
-    """Wrap the durable writer's seams so a named boundary raises or exits.
+    """Wrap the durable writer's seams so a named boundary raises.
 
     The two artifact classes are distinguished by filename: the record temp
     file targets the journal directory (20-digit sequence name); the
     manifest temp targets ``manifest.json``.
     """
 
-    def __init__(self, fail_at: str | None, *, exit_instead: bool = False, exit_code: int = 42) -> None:
+    def __init__(
+        self,
+        fail_at: str | None,
+        *,
+        times: int | None = None,
+        capture: SeamCapture | None = None,
+    ) -> None:
         if fail_at is not None and fail_at not in FAULT_POINTS:
             raise ValueError(f"unknown fault point {fail_at!r}")
         self.fail_at = fail_at
-        self.exit_instead = exit_instead
-        self.exit_code = exit_code
+        self.times = None if times is None else max(1, int(times))
+        self.capture = capture
+        self._seen = 0
 
     def _trip(self, point: str) -> None:
         if point != self.fail_at:
             return
-        if self.exit_instead:
-            os._exit(self.exit_code)
+        if os.environ.get("CUT2B_NEUTRALIZE_FAULT_SEAM"):
+            return  # test-only probe: the selected named seam never fires
+        if self.times is not None:
+            self._seen += 1
+            if self._seen != self.times:
+                return  # exit_ops fires once; fault_ops retains repeated faults
+        if self.capture is not None:
+            self.capture.capture(point)
         raise InjectedFault(point)
 
     @staticmethod
@@ -410,11 +577,22 @@ def fault_ops(fail_at: str | None) -> DurableFileOps:
 #   role=exit_ops,
 #   slice_labels=mci-harness-faults,
 #   kind=ast,
+#   comment=Named-seam EXCEPTION factory (historical name): raises InjectedFault at fail_at and optionally captures the isolated root's pre-raise image. No process exit or process launcher.,
 # ]
-def exit_ops(fail_at: str, exit_code: int = 42) -> DurableFileOps:
-    """Durable-writer seams that ``os._exit`` at ``fail_at`` (kill simulation)."""
+def exit_ops(
+    fail_at: str,
+    *,
+    times: int = 1,
+    capture: SeamCapture | None = None,
+) -> DurableFileOps:
+    """Durable-writer seams that raise :class:`InjectedFault` at ``fail_at``.
 
-    return _BoundaryOps(fail_at, exit_instead=True, exit_code=exit_code).ops()
+    CUT-2B: a test-only named seam, NOT a process exit.  The optional
+    ``capture`` slot records the fixture's relative-path→bytes durable image
+    BEFORE the raise, so the restart fixture is built from the death state.
+    """
+
+    return _BoundaryOps(fail_at, times=times, capture=capture).ops()
 
 
 # ---------------------------------------------------------------------------
@@ -702,27 +880,32 @@ def _s02_artifact_of(path: Path) -> str:
 
 
 class _S02BoundaryOps:
-    """Raise or os._exit at one artifact-classified durable boundary."""
+    """Raise at one artifact-classified durable boundary (test-only seam)."""
 
     def __init__(
-        self, fail_at: str | None, *, times: int = 1, exit_instead: bool = False, exit_code: int = 42
+        self,
+        fail_at: str | None,
+        *,
+        times: int = 1,
+        capture: SeamCapture | None = None,
     ) -> None:
         if fail_at is not None and fail_at not in S02_FAULT_POINTS:
             raise ValueError(f"unknown S02 fault point {fail_at!r}")
         self.fail_at = fail_at
         self.times = max(1, int(times))
-        self.exit_instead = exit_instead
-        self.exit_code = exit_code
+        self.capture = capture
         self._seen = 0
 
     def _trip(self, point: str) -> None:
         if point != self.fail_at:
             return
+        if os.environ.get("CUT2B_NEUTRALIZE_FAULT_SEAM"):
+            return  # test-only probe: the selected named seam never fires
         self._seen += 1
         if self._seen != self.times:
             return  # fire exactly ONCE at the Nth matching seam
-        if self.exit_instead:
-            os._exit(self.exit_code)
+        if self.capture is not None:
+            self.capture.capture(point)
         raise InjectedFault(point)
 
     def ops(self) -> DurableFileOps:
@@ -775,11 +958,23 @@ def s02_fault_ops(fail_at: str | None, *, times: int = 1) -> DurableFileOps:
 #   role=s02_exit_ops,
 #   slice_labels=mci-harness-faults,
 #   kind=ast,
+#   comment=Artifact-classified named-seam EXCEPTION factory (historical name): raises InjectedFault at the Nth matching boundary and optionally captures the isolated root's pre-raise image. No process exit or process launcher.,
 # ]
-def s02_exit_ops(fail_at: str, *, times: int = 1, exit_code: int = 42) -> DurableFileOps:
-    """Artifact-classified os._exit seams (subprocess kill simulation)."""
+def s02_exit_ops(
+    fail_at: str,
+    *,
+    times: int = 1,
+    capture: SeamCapture | None = None,
+) -> DurableFileOps:
+    """Artifact-classified seams that raise :class:`InjectedFault` at a seam.
 
-    return _S02BoundaryOps(fail_at, times=times, exit_instead=True, exit_code=exit_code).ops()
+    CUT-2B: a test-only named seam, NOT a process exit.  The vocabulary stays
+    ``{record, manifest, dirt, candidate} × {temp_write, fsynced, replace,
+    unlink}``; ``capture`` records the isolated root's durable image BEFORE
+    the raise.
+    """
+
+    return _S02BoundaryOps(fail_at, times=times, capture=capture).ops()
 
 
 # ---------------------------------------------------------------------------
