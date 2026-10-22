@@ -1210,6 +1210,8 @@ def _retired_literal_offenders(sources):
 
 
 def _os_lock_caller_offenders(sources):
+    """Close direct calls and authority-value aliases/callbacks to the guard."""
+    from test_cut_2a_fences import _aliases, _resolve, _walk
     if os.environ.get("CUT2B_NEUTRALIZE_OS_CALLERS"):
         return []  # Test-only fence sensitivity.
     allowed = {
@@ -1235,7 +1237,31 @@ def _os_lock_caller_offenders(sources):
                 visit(child, scope)
 
         visit(tree, ())
+        rows = list(_walk(tree))
+        bindings = _aliases(rows)
+        for node, owner in rows:
+            value = node.func if isinstance(node, ast.Call) else node
+            is_reference = (
+                isinstance(value, (ast.Name, ast.Attribute)) and isinstance(value.ctx, ast.Load)
+            ) or (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                  and value.func.id == "getattr")
+            if is_reference:
+                leaf = _resolve(value, owner, bindings).rsplit(".", 1)[-1]
+                if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (module, owner) not in allowed:
+                    offenders.append((relative, node.lineno, leaf, "OS authority alias/callback escape"))
     return offenders
+
+
+@pytest.mark.parametrize("source", [
+    "from .carto_job_governance import acquire_os_lock as lane\ndef rogue(path):\n    return lane(path)\n",
+    "from . import carto_job_governance as gov\ndef rogue(path):\n    lane = gov.acquire_os_lock\n    factory = lane\n    return factory(path)\n",
+    "from . import carto_job_governance as gov\ndef rogue(path):\n    callback = getattr(gov, 'acquire_os_lock')\n    return forward(callback, path)\n",
+    "from . import carto_job_governance as gov\ndef rogue(path):\n    callbacks = {'lane': gov.acquire_os_lock}\n    return forward(callbacks['lane'], path)\n",
+])
+def test_cut2b_os_lock_alias_and_callback_reintroduction_rejected(source):
+    """The sole kept OS authority cannot escape through aliases/callback values."""
+    found = _os_lock_caller_offenders({PACKAGE + "server.py": source})
+    assert any("acquire_os_lock" in str(row) for row in found), found
 
 
 def test_cut2b_persisted_file_writers_are_closed():
