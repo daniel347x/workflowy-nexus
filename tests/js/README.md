@@ -3,6 +3,7 @@
 The repo's dependency-free JavaScript harnesses live here:
 
 - `test_dock_source_view.js` — docked Markdown Source-view + find-in-source.
+- `test_md_render_fixture.js` — shared GlimpseMd API and real dock delegates against immutable pre-extraction HTML/search-state data using the extension's marked/KaTeX; CSS migration, manifest order and single-owner checks.
 - `test_lens_modal_parity.js` — LensSpec modal carrier/timeout parity.
 - `test_carto_heartbeat_widget.js` — compact CARTO heartbeat triage and old-payload compatibility.
 - `test_saved_tabs_export_import.js` — Saved Tabs (Tier-0) export/import pure functions: the one-payload-format assembly (`{alias,title,spec}` — no page url since U02; older url-carrying payloads still parse) byte-diffed against the 10 harvested tab specs, the 4-way row classification, tolerant import parse, label derivation, and the exact-match group_id pre-validation.
@@ -16,6 +17,7 @@ The repo's dependency-free JavaScript harnesses live here:
 
 ```
 node tests/js/test_dock_source_view.js
+node tests/js/test_md_render_fixture.js
 node tests/js/test_lens_modal_parity.js
 node tests/js/test_carto_heartbeat_widget.js
 node tests/js/test_saved_tabs_export_import.js
@@ -51,3 +53,8 @@ a module, so it can't be `require`d. The harness instead:
 A rename or signature change in the client fails **loudly** (extraction
 throws), never silently. One file per feature area; keep harnesses
 dependency-free.
+
+Shared modules such as `glimpse-md-render.js` are loaded directly in a Node VM.
+`fixtures/md-render/baseline.json` is immutable output captured from commit
+`8dd6e0f` before extraction (provenance, source SHA-256 and capture command are
+inside); it is not regenerated from the shared implementation during tests.

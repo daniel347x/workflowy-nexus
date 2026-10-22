@@ -15939,10 +15939,7 @@
   }
 
   function escapeHtmlForPreview(text) {
-    return String(text == null ? '' : text)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    return GlimpseMd.escapeHtml(text);
   }
 
   // Maximum size (in characters) of the composed Markdown handed to
@@ -16797,7 +16794,7 @@
   //   id=glimpse-md-dock@ensure-panel,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, the render-divergence fine-print info row, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
+  //   comment=Builds the docked split MD-preview panel DOM once and wires splitter drag + arrow-key list nav; keeps host panel/list styles and geometry here while the retained render ID also carries .glimpse-md-render for the shared render-only stylesheet.,
   // ]
   function ensureDockedMarkdownPanel() {
     if (dockedPanelEl) return dockedPanelEl;
@@ -17667,6 +17664,7 @@
     // ---- Render region (bottom) ----
     const render = document.createElement('div');
     render.id = 'glimpse-md-dock-render';
+    render.classList.add('glimpse-md-render');
     render.style.flex = '1 1 auto';
     render.style.overflowY = 'auto';
     render.style.overflowX = 'auto';
@@ -17811,20 +17809,13 @@
     statusFooter.style.userSelect = 'text';
     panel.appendChild(statusFooter);
 
-    // Inject scoped style for list rows + reuse the md-preview render styles
-    // (the render region shares the #glimpse-md-preview-popup style family by
-    // also carrying that id-equivalent class via a dedicated selector set).
+    // Inject host-owned panel/list styles. Render rules live only in
+    // glimpse-md-render.css, loaded by the manifest for .glimpse-md-render.
     if (!document.getElementById('glimpse-md-dock-style')) {
       const style = document.createElement('style');
       style.id = 'glimpse-md-dock-style';
       style.textContent = [
         '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
-        // The rendered Markdown region is read-only but TEXT-SELECTABLE so the
-        // user can highlight + copy any portion (the whole-section copy is the
-        // ribbon ‘Copy MD’ button). The flat node LIST and ribbon stay
-        // non-selectable (user-select:none set inline) so list navigation /
-        // ribbon clicks don’t start text selections.
-        '#glimpse-md-dock-render, #glimpse-md-dock-render * { user-select: text; -webkit-user-select: text; }',
         '#glimpse-md-dock-panel .glimpse-md-dock-row {',
         // white-space:pre + no wrap: long node text runs off to the right (by
         // design). The list region scrolls horizontally (overflow-x:auto on
@@ -17908,59 +17899,6 @@
         '#glimpse-md-dock-panel .glimpse-md-dock-marker {',
         '  display: inline-block; width: 10px; color: #66b3ff;',
         '}',
-        // Render region inherits the same rich Markdown styling as the popup.
-        '#glimpse-md-dock-render h1 { font-size: 1.5em; }',
-        '#glimpse-md-dock-render h2 { font-size: 1.35em; }',
-        '#glimpse-md-dock-render h3 { font-size: 1.2em; }',
-        '#glimpse-md-dock-render h4 { font-size: 1.08em; }',
-        '#glimpse-md-dock-render h1,#glimpse-md-dock-render h2,#glimpse-md-dock-render h3,',
-        '#glimpse-md-dock-render h4,#glimpse-md-dock-render h5,#glimpse-md-dock-render h6 {',
-        '  margin: 1.1em 0 0.5em 0; font-weight: 600; line-height: 1.25; color: #f5f6f8;',
-        '}',
-        '#glimpse-md-dock-render > *:first-child { margin-top: 0; }',
-        '#glimpse-md-dock-render p { margin: 0 0 0.9em 0; }',
-        '#glimpse-md-dock-render pre { margin: 0 0 0.9em 0; padding: 0.7em 0.9em;',
-        '  background: rgba(0,0,0,0.35); border-radius: 4px; overflow-x: auto;',
-        '  font-size: 0.92em; line-height: 1.4; }',
-        '#glimpse-md-dock-render :not(pre) > code { background: rgba(255,255,255,0.08);',
-        '  padding: 0.05em 0.35em; border-radius: 3px; color: #f0d2a0; }',
-        '#glimpse-md-dock-render code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 0.92em; }',
-        '#glimpse-md-dock-render pre > code { background: transparent; padding: 0; color: inherit; }',
-        '#glimpse-md-dock-render blockquote { margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
-        '  border-left: 3px solid rgba(158,203,255,0.4); color: #c9ccd1;',
-        '  background: rgba(255,255,255,0.03); border-radius: 0 3px 3px 0; }',
-        '#glimpse-md-dock-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;',
-        '  table-layout: fixed; width: 100%; }',
-        '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);',
-        '  overflow-wrap: break-word; }',
-        // Resizable columns (Dan, 2026): drag any header cell's bottom-right corner.
-        // resize needs overflow != visible to show the handle; table-layout:fixed is
-        // what makes a th's width own its column. Cells wrap instead of widening.
-        '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600;',
-        '  resize: horizontal; overflow: auto; }',
-        '#glimpse-md-dock-render ul,#glimpse-md-dock-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
-        // Restore real list markers + item spacing. Workflowy's own app CSS
-        // globally resets list-style:none (its whole UI is nested ULs with
-        // custom-drawn bullets), so without these rules our injected <ul>/<ol>
-        // render markerless -- items run together with only the padding-left
-        // above as a hint. Depth-varying glyphs (disc/circle/square) make
-        // nesting legible; nested-list margins stay tight so a sub-list does
-        // not double the 0.9em block gap.
-        '#glimpse-md-dock-render ul { list-style: disc outside; }',
-        '#glimpse-md-dock-render ul ul { list-style: circle; }',
-        '#glimpse-md-dock-render ul ul ul { list-style: square; }',
-        '#glimpse-md-dock-render ol { list-style: decimal outside; }',
-        '#glimpse-md-dock-render li { margin: 0.25em 0; }',
-        '#glimpse-md-dock-render li > ul,#glimpse-md-dock-render li > ol { margin: 0.25em 0; }',
-        '#glimpse-md-dock-render a { color: #9ecbff; text-decoration: underline; }',
-        '#glimpse-md-dock-render img { max-width: 100%; height: auto; }',
-        '#glimpse-md-dock-render hr { margin: 1.2em 0; border: 0; border-top: 1px solid rgba(255,255,255,0.12); }',
-        // SOURCE VIEW find-in-source highlight marks (Dan, 2026). The marks
-        // live inside the <pre> text paints (source view + native raw_text).
-        '#glimpse-md-dock-render mark.glimpse-dock-src-hit { background: rgba(255,213,79,0.40);',
-        '  color: inherit; border-radius: 2px; padding: 0 1px; }',
-        '#glimpse-md-dock-render mark.glimpse-dock-src-hit--current { background: #ffb300;',
-        '  color: #1a1a1a; outline: 1px solid #ffd54f; }',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -19057,33 +18995,23 @@
   // currently-visible subtree. The Markdown is composed on the SERVER (the
   // canonical Python composer) and rendered to HTML here via marked.parse.
   // Falls back to plain text for non-Markdown nodes.
-  // Render a composed Markdown string to HTML via marked (with a safe plain
-  // fallback). Shared by the live and frozen render paths.
+  // Delegate composed Markdown rendering to the shared owner, binding the
+  // dock's presentation/search state. Shared by live and frozen render paths.
   // @beacon[
   //   id=carto-rev-md-modal@composed-md-to-html,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths. SOURCE-VIEW branch (Dan, 2026): when the dock's dockedSourceViewMode is 'source', the SAME string is painted as escaped plain text through the dockedSourceHtml <pre> choke (find-in-source highlights applied) instead of marked.parse -- a strictly client-side presentation toggle; NOTHING upstream of this function changes (no spec / render_scope / wire field). MATH (2026): inline $...$ and display $$...$$ render via KaTeX -- a small pandoc-flavored marked extension defined in marked-katex-init.js is registered on the global marked instance at content-script load (throwOnError:false), so THIS call site stays byte-unchanged.,
+  //   comment=Thin dock delegate to GlimpseMd.toHtml: binds dockedSourceViewMode and dockedSourceSearchRegex and copies callback count/current into the dock find UI state. Shared module owns marked/KaTeX rendering and source/fallback HTML; live and frozen callers remain unchanged.,
   // ]
   function composedMarkdownToHtml(composed) {
-    // SOURCE VIEW (Dan, 2026): client-only presentation toggle. Paint the
-    // composer's IDENTICAL string AS SOURCE (escaped <pre> + find-in-source
-    // highlights via the ONE dockedSourceHtml choke) instead of rendering it.
-    if (dockedSourceViewMode === 'source') {
-      return dockedSourceHtml(composed || '');
-    }
-    try {
-      if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-        // breaks: true — treat single '\n' as <br> so line-oriented Workflowy
-        // note bodies (bullet lists, numbered lists, multi-line text) render
-        // each line on its own line instead of collapsing into one run-on
-        // paragraph (CommonMark's default soft-break behavior).
-        return marked.parse(composed, { breaks: true });
-      }
-    } catch (err) {
-      /* fall through to plain */
-    }
-    return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+    return GlimpseMd.toHtml(composed, {
+      view: dockedSourceViewMode,
+      findRegex: dockedSourceSearchRegex,
+      onSearchState: ({ count, current }) => {
+        dockedSourceSearchCount = count;
+        dockedSourceSearchCurrent = current;
+      },
+    });
   }
 
   // CONTENT-FORMAT dispatcher (Dan, Aug 2026 — Lightning Rod). The docked pane
@@ -19153,94 +19081,26 @@
   //   id=md-dock@source-view-compile-search,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Find-in-source query compiler for the dock Source view -- the HIGHLIGHT-only JS mini-twin of the server's build_search_predicate smart grammar (lightning_rod_search.py; twins-by-one-grammar, the SinceCodec-pair precedent). Tokenizes whitespace with "quoted phrase" support (unbalanced quote = loud {ok:false}), skips the OR/AND keywords and negated (- / !) terms (negation is meaningful for node FILTERING but not for highlight-in-place; ignored in v1), escapes every regex metacharacter then restores the * / ? GLOB wildcards, drops patterns that could match the empty string (a bare '*' would yield an infinite zero-length-match stream), and returns ONE combined case-insensitive alternation RegExp. Returns {ok:true, regex:null} for a blank/all-negated query (= clear highlights). Keep in lockstep with the server grammar's positive-term subset.,
+  //   comment=Thin dock query-compiler delegate to GlimpseMd.compileSourceSearch; the shared owner preserves the positive-term smart-highlight grammar and blank/malformed results.,
   // ]
   function compileDockSourceSearch(query) {
-    const q = (typeof query === 'string') ? query.trim() : '';
-    if (!q) return { ok: true, regex: null };
-    // Tokenize: whitespace-delimited, but keep "quoted phrases" as one token.
-    // An unbalanced quote is a loud error (mirrors the server's shlex failure).
-    const tokens = [];
-    let cur = '';
-    let inQuotes = false;
-    for (let i = 0; i < q.length; i++) {
-      const ch = q[i];
-      if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
-      if (!inQuotes && (ch === ' ' || ch === '\t')) {
-        if (cur) { tokens.push(cur); cur = ''; }
-        continue;
-      }
-      cur += ch;
-    }
-    if (inQuotes) return { ok: false, error: 'unbalanced quotes' };
-    if (cur) tokens.push(cur);
-    // Collect POSITIVE terms only (see beacon: OR/AND + negation skipped).
-    const pats = [];
-    for (const tok of tokens) {
-      const upper = tok.toUpperCase();
-      if (upper === 'OR' || upper === 'AND') continue;
-      if (tok.startsWith('-') || tok.startsWith('!')) continue;
-      let term = tok;
-      if (term.length >= 2 && term.startsWith('"') && term.endsWith('"')) {
-        term = term.slice(1, -1);
-      }
-      if (!term) continue;
-      // Escape every regex metachar, then restore the two GLOB wildcards.
-      let p = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      p = p.replace(/\\\*/g, '.*').replace(/\\\?/g, '.');
-      // Skip a pattern that could match the empty string (defensive; a bare
-      // '*' is the realistic offender).
-      let emptyOk = false;
-      try { emptyOk = new RegExp('^' + p + '$').test(''); } catch (e) { emptyOk = true; }
-      if (emptyOk) continue;
-      pats.push(p);
-    }
-    if (pats.length === 0) return { ok: true, regex: null };
-    let rx = null;
-    try {
-      rx = new RegExp('(' + pats.join('|') + ')', 'gi');
-    } catch (e) {
-      return { ok: false, error: 'bad query' };
-    }
-    return { ok: true, regex: rx };
+    return GlimpseMd.compileSourceSearch(query);
   }
 
   // @beacon[
   //   id=md-dock@source-view-html-choke,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single <pre> paint choke for the dock's TEXT views: the Source-view branch of composedMarkdownToHtml AND the native raw_text content format (composedContentToHtml) both route through here. Escapes the composer string (escapeHtmlForPreview) and, when a find-in-source regex is armed, wraps every match in mark.glimpse-dock-src-hit (the FIRST match also gets the --current class), recording dockedSourceSearchCount/Current for the nav buttons. Re-runs on EVERY paint, so highlights re-apply automatically after row clicks / Refresh / Apply / push. SAME escapeHtmlForPreview + glimpse-md-preview-plain idiom the marked-failure fallback always used -- no new rendering path.,
+  //   comment=Thin dock text-view delegate to GlimpseMd.sourceHtml: binds the current find regex and copies callback count/current into the dock nav state; the shared owner alone escapes text and builds pre/find marks.,
   // ]
   function dockedSourceHtml(text) {
-    const src = text || '';
-    const rx = dockedSourceSearchRegex;
-    let inner;
-    if (!rx) {
-      inner = escapeHtmlForPreview(src);
-      dockedSourceSearchCount = 0;
-      dockedSourceSearchCurrent = -1;
-    } else {
-      let out = '';
-      let last = 0;
-      let count = 0;
-      rx.lastIndex = 0;
-      let m;
-      while ((m = rx.exec(src)) !== null) {
-        if (m.index > last) out += escapeHtmlForPreview(src.slice(last, m.index));
-        const cls = (count === 0)
-          ? 'glimpse-dock-src-hit glimpse-dock-src-hit--current'
-          : 'glimpse-dock-src-hit';
-        out += '<mark class="' + cls + '">' + escapeHtmlForPreview(m[0]) + '</mark>';
-        count += 1;
-        last = m.index + m[0].length;
-        if (m[0].length === 0) rx.lastIndex += 1;  // defensive zero-length guard
-      }
-      if (last < src.length) out += escapeHtmlForPreview(src.slice(last));
-      inner = out;
-      dockedSourceSearchCount = count;
-      dockedSourceSearchCurrent = (count > 0) ? 0 : -1;
-    }
-    return `<pre class="glimpse-md-preview-plain">${inner}</pre>`;
+    return GlimpseMd.sourceHtml(text, {
+      findRegex: dockedSourceSearchRegex,
+      onSearchState: ({ count, current }) => {
+        dockedSourceSearchCount = count;
+        dockedSourceSearchCurrent = current;
+      },
+    });
   }
 
   // Apply (or clear) the find-in-source query: compile, record, re-paint.
