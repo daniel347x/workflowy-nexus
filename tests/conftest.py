@@ -35,6 +35,20 @@ _TEST_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="workflowy-mcp-test-runtime-"))
 
 
 @pytest.fixture(autouse=True)
+def _isolate_write_schedules():
+    """Reset only newly created test-root schedules after their tasks joined."""
+    module = sys.modules.get("workflowy_mcp.carto_write_governor")
+    before = set(getattr(module, "_WRITE_SCHEDULES", {}))
+    yield
+    module = sys.modules.get("workflowy_mcp.carto_write_governor")
+    if module is not None:
+        for key in set(module._WRITE_SCHEDULES) - before:
+            assert not module._WRITE_SCHEDULES[key].lock.locked(), (
+                f"test left a scheduler short lock held: {key}")
+            del module._WRITE_SCHEDULES[key]
+
+
+@pytest.fixture(autouse=True)
 def _isolate_coherence_short_locks():
     """Drop only this test's isolated-root locks after its tasks have joined.
 

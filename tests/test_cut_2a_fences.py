@@ -296,8 +296,8 @@ MUTATION_LOCKS_PINNED = (
     "mutation_node_locks", "held_mutation_lock_regions", "held_mutation_lock_keys",
     "registry_held_keys",
 )
-# 2B-2 (§14.2): only AdmissionConfiguration evolves; every other config class
-# stays byte-pinned, and the config file's imports may gain the validator import.
+# Admission evolves only as named; scheduler normalization below permits only
+# its one caller-window default literal and dated docstring.
 CONFIG_EVOLVED = {"AdmissionConfiguration"}
 CONFIG_PINNED = (
     "APIConfiguration", "PathsConfiguration", "WebSocketConfiguration",
@@ -393,6 +393,7 @@ CUT2B_GOVERNANCE_DELETIONS = {
     "_validated_continuation_parent", "admit_carto_job_locked", "admit_carto_job",
     "_persist_governance_cleanup_failure",
     "load_usable_nodes_export_snapshot",
+    "acquire_os_lock_async",
 }
 
 
@@ -435,6 +436,17 @@ def _normalized_admission_members(source):
     return _without_docstrings(node)
 
 
+def _normalized_write_governor(source):
+    """Normalize only the §14.1 caller-window default to its BASE literal."""
+    node = copy.deepcopy(_definitions(source)["WriteGovernorConfiguration"][0])
+    member = next(n for n in node.body if isinstance(n, ast.AnnAssign)
+                  and isinstance(n.target, ast.Name) and n.target.id == "max_wait_before_refusal_seconds")
+    assert isinstance(member.value, ast.Call) and isinstance(member.value.func, ast.Name) and member.value.func.id == "Field"
+    assert len(member.value.args) == 1 and member.value.args[0].value in {30.0, 3600.0}
+    member.value.args[0] = ast.Constant(30.0)
+    return _without_docstrings(node)
+
+
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
@@ -452,7 +464,10 @@ def _preservation_parts(sources):
     config = _definitions(sources[PACKAGE + "models/config.py"])
     for name in CONFIG_PINNED:
         assert name not in CONFIG_EVOLVED, name
-        parts["models/config.py:" + name] = config[name][1]
+        parts["models/config.py:" + name] = (
+            _normalized_write_governor(sources[PACKAGE + "models/config.py"])
+            if name == "WriteGovernorConfiguration" else config[name][1]
+        )
     parts["models/config.py:admission retained members"] = _normalized_admission_members(
         sources[PACKAGE + "models/config.py"]
     )
@@ -481,7 +496,12 @@ def _preservation_parts(sources):
         | SERVER_RETAINED_SHAPE_CHANGED
     )
     client = _definitions(sources[CLIENT])
-    parts["client:other methods"] = "".join(name + "\n" + text for name, (node, text) in sorted(client.items()) if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1 and name.split(".")[-1] not in CLIENT_MODIFIED)
+    parts["client:other methods"] = "".join(
+        name + "\n" + (_without_docstrings(node) if name == "WorkFlowyClientCore.__init__" else text)
+        for name, (node, text) in sorted(client.items())
+        if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1
+        and name.split(".")[-1] not in CLIENT_MODIFIED
+    )
     for name in CLIENT_MODIFIED - {"_gc_nodes_export_snapshots_diagnostic", "_adopt_coherence_head"}:
         parts["client:algorithm:" + name] = _without_docstrings(client["WorkFlowyClientCore." + name][0])
     parts["operation boundary algorithm"] = _without_docstrings(_definitions(sources[OP])["cache_operation_boundary"][0])
@@ -512,11 +532,9 @@ def _preservation_parts(sources):
     coherence_calls, os_authority_calls, toctou, enforced = [], [], [], []
     # §14 A 930 / §6.2.1: the in-process coherence facade keeps its exact held
     # spans; the two OS-acquisition context wrappers retire with their last
-    # caller, while the retained OS authority itself keeps exactly these two
-    # callers (the N06 singleton guard and, until 2B-3, the governor's slot).
+    # caller; the retained OS authority has only the N06 singleton guard.
     OS_AUTHORITY_CALLERS = {
         (PACKAGE + "server_bootstrap.py", "acquire_single_writer_guard"),
-        (PACKAGE + "carto_write_governor.py", "CartoWriteGovernor._write_slot_lock"),
     }
     for path, source in sources.items():
         if not path.startswith(PACKAGE):
@@ -569,7 +587,7 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
-    "client:other methods": "c1a3e3ed494db51bce55bf017923a64eeb37d99a1287f8adb6f52ac0ff30962c",
+    "client:other methods": "dc6efad0568f58b636b469d67fb1c939607c0be5be203c91842f775257855915",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -585,7 +603,7 @@ BASE_PINS = {
     "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:identity except removed adapter": "339033f4b0428800248d9201336d74db1237a8229bc4166e65e934f6aa3a4342",
-    "governance:other definitions": "8b72ea334243cf64f5a29997b10bdcb6f680a7ce4e2595defa5f34127c01b536",
+    "governance:other definitions": "b8f3e64eb1f6612e8b96f8f385fd2136e786a92ab332ee1e21823c4cdab1b226",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     "server:other definitions": "b313a7463e7e5210fa7409a648aec96315e00251a633b89902f7b924f20ddb3d",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
@@ -617,7 +635,7 @@ BASE_PINS = {
     'models/config.py:ServerConfig': '40acf0dddd107ba08d2ee3fdd14adc7688a638ba69f3e7f5566b63067075ec66',
     'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
     'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',
-    'models/config.py:WriteGovernorConfiguration': '69d4bce398db37555f105855fce27ea6f2f861d282265d52f51ae01f5bf24b61',
+    'models/config.py:WriteGovernorConfiguration': '0e8a8b673fe532b1824bb5db095cace89b8522104a0fa45415a3f725c743cf0d',
     'models/config.py:admission retained members': '270341aa438817509a8f745d9ab0b337adb0ac68cd16007da10023f30a47a3da',
     'mutation_locks.py:MutationRegionGrant': '5e244708e574fd13a10c629ab6bc6cd5b5eeda08c8dcc0776532d8263cd7a97b',
     'mutation_locks.py:MutationSerializationConflictError': '2ec8825a5cc9aa64b9db6242df769579b52d1eedc0ea79daf0d94cde9bff9ba4',
@@ -645,7 +663,7 @@ BASE_PINS = {
     'mutation_locks.py:held_mutation_lock_regions': '1c8703a97d8245b656bd710058e105208799f015af62056b1d37d22d866818f8',
     'mutation_locks.py:mutation_node_locks': '63ec81eadd3c8c5726afef51c4b55d85c2df325011ef5688da592eaee1a67743',
     'mutation_locks.py:registry_held_keys': 'e0607c38404ad31a4797022205dabc736345ff797a4979407a81a71ab06b052d',
-    'retained OS-lock authority calls': 'ef5d1816f104f62516947b070e029ddba99729d5be8157fec30ef0efd77b5086',
+    'retained OS-lock authority calls': '759d09cdeb5b418a26c5337211cafba7fdaf22e2c9ab96dddc36c7fe92c83118',
 }
 
 
@@ -658,6 +676,8 @@ def _preservation_offenders(sources):
             or hashlib.sha256(parts[name].encode("utf-8")).hexdigest() != BASE_PINS[name]]
     if os.environ.get("CUT2B_NEUTRALIZE_CANDIDATE_LINEAGE_PIN"):
         found = [name for name in found if name != "candidate lineage validation site"]
+    if os.environ.get("CUT2B_NEUTRALIZE_SCHEDULER_PIN"):
+        found = [name for name in found if name != os.environ["CUT2B_NEUTRALIZE_SCHEDULER_PIN"]]
     return found
 
 
@@ -674,15 +694,15 @@ def _mutation_locks_inventory_offenders(sources):
     return sorted(current ^ declared)
 
 
-RETIRED_LOCK_SURFACE = {"os_lock", "async_os_lock", "coherence_lock", "_ensure_mutex_seed"}
-RETIRED_LOCK_PATHS = {"admission_mutex", "coherence_mutex"}
+RETIRED_LOCK_SURFACE = {"os_lock", "async_os_lock", "acquire_os_lock_async", "coherence_lock", "_ensure_mutex_seed"}
+RETIRED_LOCK_PATHS = {"admission_mutex", "coherence_mutex", "write_slot_mutex"}
 
 
 def _retired_lock_surface_offenders(sources):
     """§14 A 920/930: every retired lock facade, wrapper or pathname is gone.
 
     Retained OS authority is `acquire_os_lock` (N06 guard) plus the governor's
-    `acquire_os_lock_async` slot until 2B-3; neither is a context wrapper.
+    Only `acquire_os_lock` remains, for the lifetime single-writer guard.
     """
     if os.environ.get("CUT2B_NEUTRALIZE_RETIRED_LOCK_SURFACE"):
         return []  # Test-only fence sensitivity; never a production exception.
@@ -803,6 +823,8 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         (CP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
         (EP, "validate_snapshot_lineage(", "omitted_snapshot_lineage(", "candidate lineage validation site"),
         (PACKAGE + "server_bootstrap.py", "_writer_guard = gov.acquire_os_lock(location, timeout_seconds=0)", "_writer_guard = omitted_os_lock(location, timeout_seconds=0)", "retained OS-lock authority calls"),
+        (PACKAGE + "models/config.py", "interval_seconds: float = Field(1.0, gt=0)", "interval_seconds: float = Field(0.5, gt=0)", "models/config.py:WriteGovernorConfiguration"),
+        (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:other methods"),
     ):
         damaged = dict(sources)
         assert old in damaged[path], path

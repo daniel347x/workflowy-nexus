@@ -89,6 +89,12 @@ class FakeClock:
         self.value += float(seconds)
 
 
+@pytest.fixture(autouse=True)
+def scheduler_mutants(monkeypatch):
+    from test_cut_2b_governor import _install_governor_mutants
+    _install_governor_mutants(monkeypatch)
+
+
 class RecordingGovernor:
     def __init__(self, *, recheck_error: Exception | None = None):
         self.settings = WriteGovernorSettings(
@@ -516,16 +522,37 @@ async def test_429_max_merge_never_regresses_later_queue(tmp_path):
         return httpx.Response(429, headers={"Retry-After": "10"}, request=request)
 
     client, governor, clock = _real_governed_client(tmp_path, handler)
-    await governor.snapshot()
-    governor.paths.governor_state.write_text(
-        json.dumps({"next_slot_at": clock.value + 100.0}, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    await governor.defer_global_writes_until(100.0)
     try:
         await client._send_workflowy_write("POST", "/nodes/x", operation="max-merge")
         assert (await governor.snapshot())["governor"]["next_slot_at"] == clock.value + 10.0
     finally:
         await client.close()
+
+    # Keep the original fake-clock advance above. Separately make QUEUE and
+    # MAX consequential while the real authority has an HTTP request in flight.
+    async def queued_handler(request):
+        for _ in range(20):
+            await queued_governor.acquire_write_slot("in-flight backlog", sleep_fn=lambda *_: None)
+        return httpx.Response(429, headers={"Retry-After": "10"}, request=request)
+    queued_client, queued_governor, queued_clock = _real_governed_client(tmp_path / "queued", queued_handler)
+    try:
+        await queued_client._send_workflowy_write("POST", "/nodes/x", operation="queued-429")
+        assert (await queued_governor.snapshot())["governor"]["next_slot_at"] == queued_clock.value + 21, "429 shortened the later memory queue"
+        assert json.loads(queued_governor.paths.governor_state.read_text()) == {"next_slot_at": queued_clock.value + 10}
+    finally:
+        await queued_client.close()
+
+    async def floor_handler(request):
+        await floor_governor.defer_global_writes_until(100)
+        return httpx.Response(429, headers={"Retry-After": "10"}, request=request)
+    floor_client, floor_governor, floor_clock = _real_governed_client(tmp_path / "floor", floor_handler)
+    try:
+        await floor_client._send_workflowy_write("POST", "/nodes/x", operation="standing-floor-429")
+        assert (await floor_governor.snapshot())["governor"]["next_slot_at"] == floor_clock.value + 100
+        assert json.loads(floor_governor.paths.governor_state.read_text()) == {"next_slot_at": floor_clock.value + 100}, "429 shortened the durable floor"
+    finally:
+        await floor_client.close()
 
 
 @async_test

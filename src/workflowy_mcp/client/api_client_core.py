@@ -67,7 +67,8 @@ from ..mutation_lease_governance import build_region_exact_node
 # issue ~12 writes/second against the API. The prior value was explicitly
 # marked EXPERIMENTAL; it is not worth the risk.
 #
-# Phase B now supplies the cross-process write governor. This legacy constant is
+# Phase B supplies the one in-process write scheduler and persisted breaker.
+# This legacy constant is
 # retained only for the two per-process CRUD read loops and /nodes-export read
 # pacing; mutating sites must never reintroduce it alongside governed tickets.
 API_RATE_LIMIT_DELAY = 1.0
@@ -347,10 +348,9 @@ class WorkFlowyClientCore:
         self.base_url = config.base_url
         self._client: httpx.AsyncClient | None = None
 
-        # The governor owns account-scope hashing and derives its filesystem
-        # paths through A1's authoritative get_cartographer_jobs_dir() chain.
-        # The client supplies only credentials plus the exact closed config
-        # models; raw credentials are never persisted.
+        # The governor derives the retained breaker/deferral paths through the
+        # authoritative jobs-root and account-scope helpers; ordinary ticket
+        # accounting is memory-only. Credentials are never persisted.
         write_config = write_governor_config or WriteGovernorConfiguration()
         mutex_config = governance_config or GovernanceConfiguration()
         self._write_governor = CartoWriteGovernor(

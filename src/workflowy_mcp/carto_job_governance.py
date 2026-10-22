@@ -250,7 +250,7 @@ class _HeldOSLock:
 #   id=carto-governance@os-lock,
 #   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
-#   comment=Cross-platform OS mutex authority with per-attempt handles, non-blocking errno-aware contention classification, bounded cancellation-aware sync/async polling, and Windows one-byte locking.,
+#   comment=Cross-platform synchronous OS-lock authority for the lifetime single-writer guard only; per-attempt handles, errno-aware contention and Windows one-byte locking stay unchanged. Short transactions are in-process.,
 # ]
 def get_jobs_root(jobs_root: str | os.PathLike[str] | None = None) -> Path:
     """Return the exact Cartographer jobs root, never its runtime parent."""
@@ -389,53 +389,6 @@ def acquire_os_lock(
                 ) from exc
             _check_cancel(cancel_check, lock_path)
             time.sleep(max(0.0, min(float(poll_seconds), deadline - time.monotonic())))
-
-
-async def acquire_os_lock_async(
-    path: str | os.PathLike[str],
-    *,
-    timeout_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
-    poll_seconds: float = DEFAULT_MUTEX_POLL_SECONDS,
-    cancel_check: Callable[[], Any] | None = None,
-) -> _HeldOSLock:
-    """Acquire one OS mutex without ever blocking the asyncio event loop."""
-
-    lock_path = Path(path)
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-    while True:
-        await _check_cancel_async(cancel_check, lock_path)
-        handle = None
-        try:
-            handle = _open_lock_handle(lock_path)
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                raise
-            raise AdmissionUnavailableError(
-                f"Admission mutex is unavailable at '{lock_path}': {exc}",
-                path=lock_path,
-            ) from exc
-        try:
-            _try_lock_handle(handle)
-            return _HeldOSLock(lock_path, handle)
-        except BaseException as exc:
-            try:
-                handle.close()
-            except Exception:
-                pass
-            if not _is_busy_lock_error(exc):
-                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                    raise
-                raise AdmissionUnavailableError(
-                    f"Admission mutex is unavailable at '{lock_path}': {exc}",
-                    path=lock_path,
-                ) from exc
-            if time.monotonic() >= deadline:
-                raise AdmissionBusyTimeoutError(
-                    f"Admission mutex remained busy past {timeout_seconds:g}s: '{lock_path}'.",
-                    path=lock_path,
-                ) from exc
-            await _check_cancel_async(cancel_check, lock_path)
-            await asyncio.sleep(max(0.0, min(float(poll_seconds), deadline - time.monotonic())))
 
 
 # @beacon-close[
@@ -2283,7 +2236,6 @@ __all__ = [
     "StoredOwnerIdentity",
     "TOMBSTONE_REQUIRED_FIELDS",
     "acquire_os_lock",
-    "acquire_os_lock_async",
     "acquire_q3_leases_async",
     "admit_carto_job",
     "admit_carto_job_locked",

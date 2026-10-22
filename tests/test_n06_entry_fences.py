@@ -265,7 +265,7 @@ def test_cf29_old_scanner_accepts_new_shapes_but_current_rejects(fault):
         assert_entry_fences(planted)
 
 
-RETIRED_LOCK_WRAPPERS = ("os_lock", "async_os_lock")
+RETIRED_LOCK_WRAPPERS = ("os_lock", "async_os_lock", "acquire_os_lock_async")
 
 
 def _lock_wrapper_definitions(source):
@@ -299,28 +299,25 @@ def _async_os_authority_callers(sources):
 
 
 def test_retired_lock_wrappers_absent_while_guard_and_governor_authority_survive():
-    """§14 A 930: the context wrappers retire; the singleton guard stays and the
-    governor keeps the async OS acquire until the 2B-3 scheduler conversion."""
+    """Historical name: the guard stays; wrappers and governor OS lane are absent."""
     source = (PACKAGE / "carto_job_governance.py").read_text(encoding="utf-8")
     mutation = os.environ.get("N06_TEST_MUTATION", "")
     if mutation == "fence_lock_wrapper":
         source += "\n\ndef os_lock(path, **kwargs):\n    raise AssertionError('restored')\n"
     elif mutation == "fence_retire_governor_acquire":
-        source = source.replace(
-            "async def acquire_os_lock_async", "async def retired_os_acquire"
-        )
+        source += "\nasync def acquire_os_lock_async(path):\n    pass\n"
     elif mutation == "fence_foreign_os_caller":
         source += "\n\ndef illegal(scope):\n    acquire_os_lock_async(scope)\n"
     defined = _lock_wrapper_definitions(source)
     assert defined == [], f"retired lock wrapper definition: {defined}"
-    assert "def acquire_os_lock_async" in source, "the governor's OS acquire left early"
+    assert "def acquire_os_lock(" in source, "the singleton OS authority disappeared"
     callers = _async_os_authority_callers({
         "src/workflowy_mcp/server_bootstrap.py": (PACKAGE / "server_bootstrap.py").read_text(encoding="utf-8"),
         "src/workflowy_mcp/carto_write_governor.py": (PACKAGE / "carto_write_governor.py").read_text(encoding="utf-8"),
         "src/workflowy_mcp/carto_job_governance.py": source,
         "src/workflowy_mcp/server.py": (PACKAGE / "server.py").read_text(encoding="utf-8"),
     })
-    assert callers == {("workflowy_mcp.carto_write_governor", "CartoWriteGovernor._write_slot_lock")}, callers
+    assert callers == set(), f"retired asynchronous OS authority caller: {callers}"
 
 
 def test_retired_lock_wrapper_absence_rejects_source_copy():

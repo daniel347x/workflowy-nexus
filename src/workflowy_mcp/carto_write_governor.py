@@ -1,14 +1,12 @@
-"""Dependency-light account-scoped Workflowy write governance substrate.
-
-Phase A2 implements durable cross-process ticket pacing and the WFB(3)
-circuit-breaker state machine.  It deliberately does not import the API client
-or wire any HTTP call site; Phase B owns that integration.  Every runtime path
-is derived from A1's authoritative Cartographer jobs-root and account-scope
-primitives, and every transaction reuses A1's OS lock and atomic JSON writer.
+"""One account-scoped in-process Workflowy write scheduler with persisted WFB
+breaker and Retry-After deferral. All sends enter through the Phase-B client
+authority. Ordinary ticket reservations are memory-only; retained state uses
+the existing atomic JSON writer.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -24,10 +22,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from .carto_job_governance import (
-    AdmissionBusyTimeoutError,
-    AdmissionUnavailableError,
-    MutexWaitCancelledError,
-    acquire_os_lock_async,
+    _check_cancel_async,
     atomic_write_json,
     derive_account_scope_id,
     get_jobs_root,
@@ -42,7 +37,7 @@ from .models.errors import (
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_WRITE_INTERVAL_SECONDS = 1.0
-DEFAULT_MAX_WAIT_BEFORE_REFUSAL_SECONDS = 30.0
+DEFAULT_MAX_WAIT_BEFORE_REFUSAL_SECONDS = 3600.0
 DEFAULT_BREAKER_INITIAL_COOLDOWN_SECONDS = 900.0
 DEFAULT_BREAKER_MAX_COOLDOWN_SECONDS = 7200.0
 DEFAULT_PROBE_LEASE_SECONDS = 120.0
@@ -59,7 +54,9 @@ _PROBE_OUTCOMES = frozenset(
 
 @dataclass(frozen=True)
 class WriteGovernorSettings:
-    """Closed Phase-A2 settings with the exact v14 defaults."""
+    """Stable scheduler and breaker settings; the caller window is lengthened
+    without changing pacing or backoff defaults.
+    """
 
     interval_seconds: float = DEFAULT_WRITE_INTERVAL_SECONDS
     max_wait_before_refusal_seconds: float = DEFAULT_MAX_WAIT_BEFORE_REFUSAL_SECONDS
@@ -104,7 +101,6 @@ class WriteGovernancePaths:
     jobs_root: Path
     account_scope_id: str
     account_dir: Path
-    write_slot_mutex: Path
     governor_state: Path
     breaker_state: Path
 
@@ -147,7 +143,6 @@ def account_write_governance_paths(
         jobs_root=root,
         account_scope_id=scope,
         account_dir=account_dir,
-        write_slot_mutex=account_dir / "write_slot.mutex",
         governor_state=account_dir / "write_governor.json",
         breaker_state=account_dir / "write_breaker.json",
     )
@@ -203,8 +198,28 @@ def _validate_breaker_state(value: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# @beacon[
+#   id=carto-governance@inprocess-write-schedule,
+#   slice_labels=carto-governance,mci-lease-governor,ra-carto-jobs,
+#   kind=ast,
+#   comment=One shared memory ticket cursor per account/root; startup reads the retained Retry-After floor, while breaker state remains durable. No OS lane, per-ticket file writes or background maintenance.,
+# ]
+@dataclass
+class _WriteSchedule:
+    """Process-lifetime pacing cursor and conservative failed-write fallback."""
+
+    lock: asyncio.Lock
+    initialized: bool = False
+    next_slot_at: float = 0.0
+    deferral_until: float = 0.0
+    breaker_fallback: dict[str, Any] | None = None
+
+
+_WRITE_SCHEDULES: dict[tuple[str, str], _WriteSchedule] = {}
+
+
 class CartoWriteGovernor:
-    """Account-scoped cross-process write governor and WFB circuit breaker."""
+    """Account-scoped in-process write scheduler and persisted WFB circuit breaker."""
 
     def __init__(
         self,
@@ -227,6 +242,11 @@ class CartoWriteGovernor:
         self.settings = settings or WriteGovernorSettings()
         self._clock = clock
         self._atomic_writer = atomic_writer
+        key = (
+            os.path.normcase(os.path.abspath(os.fspath(self.paths.jobs_root))),
+            self.paths.account_scope_id,
+        )
+        self._schedule = _WRITE_SCHEDULES.setdefault(key, _WriteSchedule(asyncio.Lock()))
 
     def _now(self) -> float:
         now = float(self._clock())
@@ -256,36 +276,17 @@ class CartoWriteGovernor:
         }
 
     def _write_state(self, path: Path, payload: Mapping[str, Any]) -> None:
+        """Persist retained state; a failed OPEN write remains conservative locally."""
         try:
             self._atomic_writer(path, payload)
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
+            if path == self.paths.breaker_state and payload.get("state") == "open":
+                self._schedule.breaker_fallback = dict(payload)
             raise WriteGovernorUnavailableError(str(path), str(exc)) from exc
-
-    def _quarantine_and_reinitialize(
-        self,
-        path: Path,
-        default: dict[str, Any],
-        exc: BaseException,
-    ) -> dict[str, Any]:
-        quarantine = path.with_name(
-            f"{path.name}.corrupt.{int(self._now() * 1000)}.{os.getpid()}.{uuid4().hex}"
-        )
-        try:
-            os.replace(path, quarantine)
-        except BaseException as rename_exc:
-            if isinstance(rename_exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            raise WriteGovernorUnavailableError(str(path), str(rename_exc)) from rename_exc
-        LOGGER.error(
-            "Quarantined corrupt write-governance state %s as %s: %s",
-            path,
-            quarantine,
-            exc,
-        )
-        self._write_state(path, default)
-        return dict(default)
+        if path == self.paths.breaker_state:
+            self._schedule.breaker_fallback = None
 
     def _load_state(
         self,
@@ -294,6 +295,7 @@ class CartoWriteGovernor:
         default: dict[str, Any],
         validator: Callable[[Mapping[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
+        """Read retained state without seeding missing files or moving corrupt ones."""
         try:
             with path.open("r", encoding="utf-8") as handle:
                 value = json.load(handle)
@@ -301,16 +303,34 @@ class CartoWriteGovernor:
                 raise ValueError("state JSON must contain an object")
             return validator(value)
         except FileNotFoundError:
-            self._write_state(path, default)
             return dict(default)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
-            return self._quarantine_and_reinitialize(path, default, exc)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
+            LOGGER.error("Unreadable write-governance state at %s", path)
+            if path != self.paths.breaker_state:
+                return dict(default)
+            conservative = dict(default)
+            conservative.update(
+                state="open",
+                blocked_until=self._now() + self.settings.breaker_initial_cooldown_seconds,
+                cooldown_s=float(self.settings.breaker_initial_cooldown_seconds),
+                probe_claim_id=None,
+                probe_lease_expires_at=0.0,
+                reason="Unreadable breaker state; recovery probe follows the existing cooldown.",
+                evidence_excerpt="",
+            )
+            self._schedule.breaker_fallback = dict(conservative)
+            try:
+                self._write_state(path, conservative)
+            except WriteGovernorUnavailableError:
+                LOGGER.error("Could not persist conservative breaker recovery at %s", path)
+            return conservative
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             raise WriteGovernorUnavailableError(str(path), str(exc)) from exc
 
     def _load_governor(self) -> dict[str, Any]:
+        """Read the legacy/durable floor once during shared-schedule initialization."""
         return self._load_state(
             self.paths.governor_state,
             default=self._default_governor(),
@@ -318,6 +338,9 @@ class CartoWriteGovernor:
         )
 
     def _load_breaker(self) -> dict[str, Any]:
+        """Fresh durable breaker state, unless a fixed failed-OPEN fallback applies."""
+        if self._schedule.breaker_fallback is not None:
+            return dict(self._schedule.breaker_fallback)
         return self._load_state(
             self.paths.breaker_state,
             default=self._default_breaker(),
@@ -326,25 +349,31 @@ class CartoWriteGovernor:
 
     @asynccontextmanager
     async def _write_slot_lock(self, *, cancel_check: Callable[[], Any] | None = None):
+        """The one cancel-aware short transaction, with lazy read-once floor load."""
+        lock = self._schedule.lock
+        deadline = time.monotonic() + self.settings.mutex_wait_seconds
+        while True:
+            await _check_cancel_async(cancel_check, self.paths.account_dir)
+            if not lock.locked():
+                await lock.acquire()
+                break
+            if time.monotonic() >= deadline:
+                raise WriteSlotBusyTimeoutError(
+                    str(self.paths.account_dir), self.settings.mutex_wait_seconds
+                )
+            await _check_cancel_async(cancel_check, self.paths.account_dir)
+            await asyncio.sleep(max(0.0, min(
+                self.settings.mutex_poll_seconds, deadline - time.monotonic()
+            )))
         try:
-            held = await acquire_os_lock_async(
-                self.paths.write_slot_mutex,
-                timeout_seconds=self.settings.mutex_wait_seconds,
-                poll_seconds=self.settings.mutex_poll_seconds,
-                cancel_check=cancel_check,
-            )
-        except AdmissionBusyTimeoutError as exc:
-            raise WriteSlotBusyTimeoutError(
-                str(self.paths.write_slot_mutex), self.settings.mutex_wait_seconds
-            ) from exc
-        except AdmissionUnavailableError as exc:
-            raise WriteGovernorUnavailableError(str(self.paths.write_slot_mutex), str(exc)) from exc
-        except MutexWaitCancelledError:
-            raise
-        try:
+            if not self._schedule.initialized:
+                floor = self._load_governor()["next_slot_at"]
+                self._schedule.deferral_until = floor
+                self._schedule.next_slot_at = floor
+                self._schedule.initialized = True
             yield
         finally:
-            held.release()
+            lock.release()
 
     def _blocked_error(
         self,
@@ -375,7 +404,7 @@ class CartoWriteGovernor:
     #   id=carto-governance@write-ticket,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,mci-lease-governor,
     #   kind=ast,
-    #   comment=Account-wide ticket issuance with breaker/probe decision in one write-slot transaction, bounded no-advance refusal, and cancel-aware sleeping only after mutex release.,
+    #   comment=One shared in-process ticket stream with breaker/probe checks, no-advance refusal, and cancel-aware sleep after the short lock; ticket reservations never write disk.,
     # ]
     async def acquire_write_slot(
         self,
@@ -388,7 +417,6 @@ class CartoWriteGovernor:
 
         async with self._write_slot_lock(cancel_check=cancel_check):
             breaker = self._load_breaker()
-            governor = self._load_governor()
             now = self._now()
 
             if breaker["state"] == "open" and breaker["blocked_until"] > now:
@@ -413,7 +441,7 @@ class CartoWriteGovernor:
                     }
                 )
 
-            my_slot = max(now, governor["next_slot_at"])
+            my_slot = max(now, self._schedule.next_slot_at, self._schedule.deferral_until)
             slot_wait = max(0.0, my_slot - now)
             if slot_wait > self.settings.max_wait_before_refusal_seconds:
                 raise WriteGovernorDeferredError(
@@ -422,10 +450,9 @@ class CartoWriteGovernor:
                     reason="global write slot is beyond the bounded caller-wait window",
                 )
 
-            governor["next_slot_at"] = my_slot + self.settings.interval_seconds
             if proposed_breaker is not None:
                 self._write_state(self.paths.breaker_state, proposed_breaker)
-            self._write_state(self.paths.governor_state, governor)
+            self._schedule.next_slot_at = my_slot + self.settings.interval_seconds
             ticket = WriteSlotTicket(
                 slot_at=my_slot,
                 issued_at=now,
@@ -478,18 +505,21 @@ class CartoWriteGovernor:
         operation: str = "Workflowy write",
         cancel_check: Callable[[], Any] | None = None,
     ) -> float:
-        """Max-merge one normalized Retry-After delay into next_slot_at."""
+        """Max-merge a positive Retry-After into the retained durable floor and
+        memory schedule; zero is a no-write no-op.
+        """
 
         delay = _nonnegative_finite(delay_seconds, "delay_seconds")
         async with self._write_slot_lock(cancel_check=cancel_check):
-            governor = self._load_governor()
             if delay == 0:
-                return governor["next_slot_at"]
+                return self._schedule.next_slot_at
             now = self._now()
-            merged = max(governor["next_slot_at"], now + delay)
-            if merged != governor["next_slot_at"]:
-                governor["next_slot_at"] = merged
-                self._write_state(self.paths.governor_state, governor)
+            new_deferral = max(self._schedule.deferral_until, now + delay)
+            merged = max(self._schedule.next_slot_at, new_deferral)
+            self._schedule.next_slot_at = merged
+            if new_deferral > self._schedule.deferral_until:
+                self._write_state(self.paths.governor_state, {"next_slot_at": new_deferral})
+                self._schedule.deferral_until = new_deferral
             LOGGER.warning(
                 "Deferred account writes: delay=%ss next_slot_at=%s scope=%s operation=%s",
                 delay,
@@ -503,7 +533,7 @@ class CartoWriteGovernor:
     #   id=carto-governance@breaker-transitions,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,mci-lease-governor,
     #   kind=ast,
-    #   comment=Token-safe WFB breaker transitions and exhaustive probe outcomes, including atomic matching-probe 429 close plus governor max-merge under one write-slot hold.,
+    #   comment=Token-safe persisted breaker transitions; a matching 429 durably max-merges changed Retry-After before closing the breaker, with no per-ticket file lane.,
     # ]
     async def trip_wfb(
         self,
@@ -653,17 +683,19 @@ class CartoWriteGovernor:
                 )
                 next_slot_at: float | None = None
                 if outcome == "rate_limited":
-                    governor = self._load_governor()
                     assert parsed_delay is not None
                     if parsed_delay > 0:
-                        governor["next_slot_at"] = max(governor["next_slot_at"], now + parsed_delay)
-                    next_slot_at = governor["next_slot_at"]
+                        new_deferral = max(self._schedule.deferral_until, now + parsed_delay)
+                        self._schedule.next_slot_at = max(self._schedule.next_slot_at, new_deferral)
+                        if new_deferral > self._schedule.deferral_until:
+                            self._write_state(self.paths.governor_state, {"next_slot_at": new_deferral})
+                            self._schedule.deferral_until = new_deferral
+                    next_slot_at = self._schedule.next_slot_at
                     # A two-file atomic commit is unavailable. Publish the
                     # account-wide defer first, then close the breaker. Every
                     # failure boundary therefore remains conservative: either
                     # the breaker still blocks, or the required defer is already
                     # durable before observers can see breaker=closed.
-                    self._write_state(self.paths.governor_state, governor)
                     self._write_state(self.paths.breaker_state, updated)
                     return BreakerTransitionResult(True, updated, next_slot_at)
                 self._write_state(self.paths.breaker_state, updated)
@@ -685,11 +717,13 @@ class CartoWriteGovernor:
     async def snapshot(
         self, *, cancel_check: Callable[[], Any] | None = None
     ) -> dict[str, dict[str, Any]]:
-        """Read initialized governor and breaker state under the write-slot mutex."""
+        """Report the memory ticket cursor and current breaker state under the
+        in-process scheduler lock.
+        """
 
         async with self._write_slot_lock(cancel_check=cancel_check):
             return {
-                "governor": self._load_governor(),
+                "governor": {"next_slot_at": self._schedule.next_slot_at},
                 "breaker": self._load_breaker(),
             }
 

@@ -28,6 +28,7 @@ Resolution order (first match wins):
 | `websocket` | object | no | GLIMPSE WebSocket server settings (currently hardcoded to localhost:8765 on the server side; this section is reserved for future configurability). |
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
+| `write_governor` | object | no | One in-process write scheduler and persisted breaker/Retry-After settings; subkeys use the snake_case names below. |
 | `admission` | object | no | Configurable post-terminal CARTO memory cooldown. |
 | `governance` | object | no | Existing short governor-lock budget and unchanged Cartographer deletion thresholds. |
 | `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
@@ -93,6 +94,21 @@ The post-terminal CARTO cooldown lives only in memory and is lost on daemon rest
 | `mutex_wait_seconds` | float | `10.0` | Positive; the existing short governor-lock budget, not a job or hold lifetime. |
 | `cartoFolderFileDeleteThreshold` | int | `10` | Nonnegative; unchanged alias of `carto_folder_file_delete_threshold`. |
 | `cartoReconcileDeleteThreshold` | int | `100` | Nonnegative; unchanged alias of `carto_reconcile_delete_threshold`. |
+
+### `write_governor`
+
+All optional; these are JSON subkeys, with no new environment overrides.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `interval_seconds` | float | `1.0` | Positive; one shared paced ticket stream for Workflowy writes. |
+| `max_wait_before_refusal_seconds` | float | `3600.0` | Nonnegative; existing caller-wait window, lengthened from 30 s. Longer slot/429 delays return the existing typed retry advice; the full Retry-After remains persisted, never clamped. Explicit configured values remain honored. |
+| `breaker_initial_cooldown_seconds` | float | `900.0` | Positive; initial WFB recovery cooldown. |
+| `breaker_max_cooldown_seconds` | float | `7200.0` | Positive, at least the initial cooldown; matching failed probes double only to this cap. |
+| `probe_lease_seconds` | float | `120.0` | Positive; the existing persisted half-open probe window, not a Cartographer hold TTL. |
+| `retry_after_fallback_seconds` | float | `60.0` | Nonnegative; existing fallback for missing or malformed Retry-After. |
+
+The existing `governance.mutex_wait_seconds` (positive, default `10.0`) remains the short in-process acquisition budget, not a job or hold lifetime. Under the account governance directory, `write_breaker.json` retains breaker state and `write_governor.json` retains only the Retry-After floor under its existing `next_slot_at` key. The latter is read once at scheduler initialization; ordinary tickets do not write it, and editing/deleting it during a running daemon does not reset its memory schedule. No cleanup is required for old coordination files.
 
 ## Environment variable overrides
 

@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import multiprocessing
-import time
+import os
 from pathlib import Path
 
 import pytest
 
 from workflowy_mcp.carto_job_governance import (
     MutexWaitCancelledError,
-    acquire_os_lock,
 )
 from workflowy_mcp.carto_write_governor import (
     CartoWriteGovernor,
@@ -55,48 +53,17 @@ def _json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _ticket_process(jobs_root: str, scope: str, interval: float, out_queue) -> None:
-    async def run() -> None:
-        governor = CartoWriteGovernor(
-            account_scope_id=scope,
-            jobs_root=jobs_root,
-            settings=WriteGovernorSettings(interval_seconds=interval),
-        )
-
-        async def sleeper(seconds: float, _operation: str) -> None:
-            await asyncio.sleep(seconds)
-
-        ticket = await governor.acquire_write_slot("subprocess", sleep_fn=sleeper)
-        out_queue.put((ticket.slot_at, time.time()))
-
-    asyncio.run(run())
-
-
-def _hold_lock_process(lock_path: str, ready, release) -> None:
-    held = acquire_os_lock(lock_path, timeout_seconds=5.0, poll_seconds=0.01)
-    ready.set()
-    release.wait(10.0)
-    held.release()
-
-
-def _crash_after_ticket_process(jobs_root: str, scope: str, marker: str) -> None:
-    async def run() -> None:
-        governor = CartoWriteGovernor(account_scope_id=scope, jobs_root=jobs_root)
-
-        async def sleeper(_seconds: float, _operation: str) -> None:
-            Path(marker).write_text("ticket-issued", encoding="utf-8")
-            await asyncio.sleep(60.0)
-
-        await governor.acquire_write_slot("crash-holder", sleep_fn=sleeper)
-
-    asyncio.run(run())
+@pytest.fixture(autouse=True)
+def scheduler_mutants(monkeypatch):
+    from test_cut_2b_governor import _install_governor_mutants
+    _install_governor_mutants(monkeypatch)
 
 
 def test_a2_paths_reuse_jobs_root_and_account_scope(tmp_path):
     paths = account_write_governance_paths(_SCOPE, tmp_path)
     assert paths.jobs_root == tmp_path
     assert paths.account_dir == tmp_path / ".governance" / _SCOPE
-    assert paths.write_slot_mutex == paths.account_dir / "write_slot.mutex"
+    assert not hasattr(paths, "write_slot_mutex")
     assert paths.governor_state == paths.account_dir / "write_governor.json"
     assert paths.breaker_state == paths.account_dir / "write_breaker.json"
 
@@ -115,9 +82,11 @@ def test_a2_paths_reuse_jobs_root_and_account_scope(tmp_path):
 
 def test_closed_config_defaults_and_no_extra_keys():
     config = ServerConfig.model_validate({"WORKFLOWY_API_KEY": "test-key"})
+    if os.environ.get("CUT2B_NEUTRALIZE_CALLER_WINDOW_DEFAULT"):
+        config.write_governor.max_wait_before_refusal_seconds = 30.0
     assert config.write_governor.model_dump() == {
         "interval_seconds": 1.0,
-        "max_wait_before_refusal_seconds": 30.0,
+        "max_wait_before_refusal_seconds": 3600.0,
         "breaker_initial_cooldown_seconds": 900.0,
         "breaker_max_cooldown_seconds": 7200.0,
         "probe_lease_seconds": 120.0,
@@ -163,29 +132,16 @@ def test_retired_admission_timing_keys_are_read_discard_only():
 
 
 def test_two_real_processes_issue_globally_ordered_spaced_tickets(tmp_path):
-    context = multiprocessing.get_context("spawn")
-    out_queue = context.Queue()
-    interval = 0.25
-    processes = [
-        context.Process(
-            target=_ticket_process,
-            args=(str(tmp_path), _SCOPE, interval, out_queue),
-        )
-        for _ in range(2)
-    ]
-    for process in processes:
-        process.start()
-    results = [out_queue.get(timeout=10.0) for _ in processes]
-    for process in processes:
-        process.join(10.0)
-        assert process.exitcode == 0
-
-    slots = sorted(result[0] for result in results)
-    assert slots[1] - slots[0] >= interval - 0.005
-    assert (
-        _json(account_write_governance_paths(_SCOPE, tmp_path).governor_state)["next_slot_at"]
-        >= slots[1] + interval - 0.005
-    )
+    """Historical name: two loop tasks/objects share the real 1.0 s stream."""
+    async def run():
+        clock = FakeClock()
+        governors = [CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock) for _ in range(2)]
+        tickets = await asyncio.gather(*(g.acquire_write_slot("task", sleep_fn=_no_sleep) for g in governors))
+        slots = sorted(ticket.slot_at for ticket in tickets)
+        assert slots == [clock.value, clock.value + 1.0]
+        assert (await governors[0].snapshot())["governor"]["next_slot_at"] == clock.value + 2
+        assert not governors[0].paths.governor_state.exists()
+    asyncio.run(run())
 
 
 def test_account_scopes_pace_independently_and_identical_scopes_share(tmp_path):
@@ -209,30 +165,30 @@ def test_account_scopes_pace_independently_and_identical_scopes_share(tmp_path):
 
 
 def test_busy_timeout_is_distinct_from_broken_and_contention_is_never_broken(tmp_path):
-    paths = account_write_governance_paths(_SCOPE, tmp_path)
-    context = multiprocessing.get_context("spawn")
-    ready = context.Event()
-    release = context.Event()
-    holder = context.Process(
-        target=_hold_lock_process,
-        args=(str(paths.write_slot_mutex), ready, release),
-    )
-    holder.start()
-    assert ready.wait(5.0)
-    try:
+    async def run():
         governor = CartoWriteGovernor(
             account_scope_id=_SCOPE,
             jobs_root=tmp_path,
             settings=WriteGovernorSettings(mutex_wait_seconds=0.1, mutex_poll_seconds=0.01),
         )
-        with pytest.raises(WriteSlotBusyTimeoutError) as caught:
-            asyncio.run(governor.snapshot())
-        assert caught.value.governance_path == str(paths.write_slot_mutex)
-        assert not isinstance(caught.value, WriteGovernorUnavailableError)
-    finally:
-        release.set()
-        holder.join(5.0)
-        assert holder.exitcode == 0
+        await governor._schedule.lock.acquire()
+        async def release_later():
+            await asyncio.sleep(0.2)
+            if governor._schedule.lock.locked():
+                governor._schedule.lock.release()
+        releaser = asyncio.create_task(release_later())
+        try:
+            with pytest.raises(WriteSlotBusyTimeoutError) as caught:
+                await governor.snapshot()
+            assert caught.value.governance_path == str(governor.paths.account_dir)
+            assert not isinstance(caught.value, WriteGovernorUnavailableError)
+            assert not governor._schedule.initialized
+        finally:
+            if governor._schedule.lock.locked():
+                governor._schedule.lock.release()
+            await releaser
+        assert (await governor.snapshot())["governor"]["next_slot_at"] == 0
+    asyncio.run(run())
 
 
 def test_broken_governance_path_fails_closed_and_names_exact_path(tmp_path):
@@ -241,7 +197,7 @@ def test_broken_governance_path_fails_closed_and_names_exact_path(tmp_path):
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=broken_root)
     with pytest.raises(WriteGovernorUnavailableError) as caught:
         asyncio.run(governor.snapshot())
-    assert caught.value.governance_path == str(governor.paths.write_slot_mutex)
+    assert caught.value.governance_path == str(governor.paths.governor_state)
 
 
 def test_unwritable_state_writer_fails_closed_and_names_state_path(tmp_path):
@@ -254,21 +210,12 @@ def test_unwritable_state_writer_fails_closed_and_names_state_path(tmp_path):
         atomic_writer=broken_writer,
     )
     with pytest.raises(WriteGovernorUnavailableError) as caught:
-        asyncio.run(governor.snapshot())
+        asyncio.run(governor.defer_global_writes_until(75))
     assert caught.value.governance_path == str(governor.paths.governor_state)
 
 
 def test_cancellation_during_mutex_wait_closes_pending_handle(tmp_path):
-    paths = account_write_governance_paths(_SCOPE, tmp_path)
-    context = multiprocessing.get_context("spawn")
-    ready = context.Event()
-    release = context.Event()
-    holder = context.Process(
-        target=_hold_lock_process,
-        args=(str(paths.write_slot_mutex), ready, release),
-    )
-    holder.start()
-    assert ready.wait(5.0)
+    """Historical handle name: a cancelled memory wait leaves no late acquire."""
     calls = 0
 
     def cancelled() -> bool:
@@ -276,21 +223,19 @@ def test_cancellation_during_mutex_wait_closes_pending_handle(tmp_path):
         calls += 1
         return calls >= 3
 
-    governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
-    try:
-        with pytest.raises(MutexWaitCancelledError):
-            asyncio.run(
-                governor.acquire_write_slot(
-                    "cancel-lock", sleep_fn=_no_sleep, cancel_check=cancelled
-                )
-            )
-    finally:
-        release.set()
-        holder.join(5.0)
-        assert holder.exitcode == 0
-
-    # The cancelled attempt leaked no handle/lock.
-    asyncio.run(governor.snapshot())
+    async def run():
+        governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path,
+            settings=WriteGovernorSettings(mutex_wait_seconds=0.1, mutex_poll_seconds=0.005))
+        await governor._schedule.lock.acquire()
+        try:
+            with pytest.raises(MutexWaitCancelledError):
+                await governor.acquire_write_slot("cancel-lock", sleep_fn=_no_sleep, cancel_check=cancelled)
+        finally:
+            governor._schedule.lock.release()
+        assert governor._schedule.next_slot_at == 0
+        await governor.snapshot()
+        assert not governor._schedule.lock.locked()
+    asyncio.run(run())
 
 
 def test_cancellation_during_ticket_sleep_raises_promptly_after_state_advance(tmp_path):
@@ -303,7 +248,8 @@ def test_cancellation_during_ticket_sleep_raises_promptly_after_state_advance(tm
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(governor.acquire_write_slot("second", sleep_fn=cancelled_sleep))
-    assert _json(governor.paths.governor_state)["next_slot_at"] == clock.value + 2.0
+    assert asyncio.run(governor.snapshot())["governor"]["next_slot_at"] == clock.value + 2.0
+    assert not governor.paths.governor_state.exists()
 
 
 def test_no_ticket_sleep_occurs_while_write_slot_mutex_is_held(tmp_path):
@@ -314,13 +260,10 @@ def test_no_ticket_sleep_occurs_while_write_slot_mutex_is_held(tmp_path):
 
     async def sleeper(_seconds: float, _operation: str) -> None:
         nonlocal acquired_during_sleep
-        held = acquire_os_lock(
-            governor.paths.write_slot_mutex,
-            timeout_seconds=0.0,
-            poll_seconds=0.0,
-        )
+        assert not governor._schedule.lock.locked(), "paced sleep held the short scheduler lock"
+        await governor._schedule.lock.acquire()
         acquired_during_sleep = True
-        held.release()
+        governor._schedule.lock.release()
 
     asyncio.run(governor.acquire_write_slot("second", sleep_fn=sleeper))
     assert acquired_during_sleep
@@ -334,70 +277,83 @@ def test_bounded_wait_refuses_before_state_advance_and_leaves_bytes_unchanged(tm
         clock=clock,
         settings=WriteGovernorSettings(max_wait_before_refusal_seconds=30.0),
     )
-    asyncio.run(governor.snapshot())
+    governor.paths.account_dir.mkdir(parents=True)
     governor.paths.governor_state.write_text(
         json.dumps({"next_slot_at": clock.value + 31.0}, separators=(",", ":")),
         encoding="utf-8",
     )
     before = governor.paths.governor_state.read_bytes()
+    before_cursor = asyncio.run(governor.snapshot())["governor"]["next_slot_at"]
     with pytest.raises(WriteGovernorDeferredError) as caught:
         asyncio.run(governor.acquire_write_slot("too-far", sleep_fn=_no_sleep))
     assert caught.value.retry_after == 31.0
     assert caught.value.deferred_until == clock.value + 31.0
     assert governor.paths.governor_state.read_bytes() == before
+    assert asyncio.run(governor.snapshot())["governor"]["next_slot_at"] == before_cursor
+    implicit = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path / "implicit", clock=clock)
+    asyncio.run(implicit.defer_global_writes_until(60))
+    assert asyncio.run(implicit.acquire_write_slot("default-window", sleep_fn=_no_sleep)).slot_at == clock.value + 60
 
 
 def test_crash_after_ticket_issuance_safely_wastes_slot(tmp_path):
-    paths = account_write_governance_paths(_SCOPE, tmp_path)
-    paths.account_dir.mkdir(parents=True)
-    future = time.time() + 5.0
-    paths.governor_state.write_text(
-        json.dumps({"next_slot_at": future}, separators=(",", ":")), encoding="utf-8"
-    )
-    marker = tmp_path / "ticket-marker"
-    context = multiprocessing.get_context("spawn")
-    process = context.Process(
-        target=_crash_after_ticket_process,
-        args=(str(tmp_path), _SCOPE, str(marker)),
-    )
-    process.start()
-    deadline = time.time() + 8.0
-    while not marker.exists() and time.time() < deadline:
-        time.sleep(0.02)
-    assert marker.exists()
-    issued_next_slot = _json(paths.governor_state)["next_slot_at"]
-    process.terminate()
-    process.join(5.0)
-    assert process.exitcode is not None
-
-    governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
-    ticket = asyncio.run(governor.acquire_write_slot("after-crash", sleep_fn=_no_sleep))
-    assert ticket.slot_at >= issued_next_slot
+    """Historical crash name: cancelled sleep wastes memory, not durable safety."""
+    from test_cut_2b_governor import _reset_schedule
+    async def run():
+        clock = FakeClock()
+        governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
+        await governor.defer_global_writes_until(5)
+        entered = asyncio.Event()
+        async def parked(delay, operation):
+            entered.set()
+            await asyncio.Event().wait()
+        task = asyncio.create_task(governor.acquire_write_slot("cancel-sleeper", sleep_fn=parked))
+        await entered.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert governor._schedule.next_slot_at == 1006.0
+        assert (await governor.acquire_write_slot("same-process", sleep_fn=_no_sleep)).slot_at == 1006.0
+        assert _json(governor.paths.governor_state) == {"next_slot_at": 1005.0}
+        _reset_schedule(governor)
+        restarted = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
+        assert (await restarted.acquire_write_slot("restart", sleep_fn=_no_sleep)).slot_at == 1005.0
+    asyncio.run(run())
 
 
 def test_missing_manual_deletion_and_malformed_governor_state_self_heal(tmp_path):
+    """Missing/malformed startup floors need no file repair; live edits do not reload."""
+    from test_cut_2b_governor import _reset_schedule
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
     first = asyncio.run(governor.snapshot())
     assert first["governor"] == {"next_slot_at": 0.0}
+    assert not governor.paths.governor_state.exists()
+    governor.paths.account_dir.mkdir(parents=True)
     governor.paths.governor_state.write_text("{bad json", encoding="utf-8")
+    _reset_schedule(governor)
+    governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
     healed = asyncio.run(governor.snapshot())
     assert healed["governor"] == {"next_slot_at": 0.0}
-    assert list(governor.paths.account_dir.glob("write_governor.json.corrupt.*"))
+    assert governor.paths.governor_state.read_text() == "{bad json"
+    assert not list(governor.paths.account_dir.glob("write_governor.json.corrupt.*"))
 
+    cursor = asyncio.run(governor.defer_global_writes_until(75))
     governor.paths.governor_state.unlink()
     ticket = asyncio.run(governor.acquire_write_slot("after-delete", sleep_fn=_no_sleep))
-    assert ticket.slot_at > 0
+    assert ticket.slot_at == cursor, "live deletion reset the memory schedule"
+    _reset_schedule(governor)
+    restarted = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
+    assert asyncio.run(restarted.snapshot())["governor"] == {"next_slot_at": 0.0}
 
 
 def test_retry_after_defer_is_monotonic_max_merge_and_zero_is_noop(tmp_path):
     clock = FakeClock()
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
-    asyncio.run(governor.snapshot())
+    governor.paths.account_dir.mkdir(parents=True)
     governor.paths.governor_state.write_text(
         json.dumps({"next_slot_at": clock.value + 100.0}, separators=(",", ":")),
         encoding="utf-8",
     )
     assert asyncio.run(governor.defer_global_writes_until(10.0)) == clock.value + 100.0
+    assert _json(governor.paths.governor_state) == {"next_slot_at": clock.value + 100.0}
     before = governor.paths.governor_state.read_bytes()
     assert asyncio.run(governor.defer_global_writes_until(0.0)) == clock.value + 100.0
     assert governor.paths.governor_state.read_bytes() == before
@@ -448,6 +404,7 @@ def test_state_agnostic_live_probe_guard_blocks_expired_open_word(tmp_path):
     clock = FakeClock()
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
     asyncio.run(governor.snapshot())
+    governor.paths.account_dir.mkdir(parents=True, exist_ok=True)
     governor.paths.breaker_state.write_text(
         json.dumps(
             {
@@ -486,9 +443,10 @@ def test_probe_claim_and_ticket_are_persisted_in_one_transactional_acquire(tmp_p
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
     ticket = _claim_probe(governor, clock)
     breaker = _json(governor.paths.breaker_state)
-    pacing = _json(governor.paths.governor_state)
+    pacing = asyncio.run(governor.snapshot())["governor"]
     assert breaker["probe_claim_id"] == ticket.probe_claim_id
     assert pacing["next_slot_at"] == ticket.slot_at + 1.0
+    assert not governor.paths.governor_state.exists()
 
 
 def test_probe_holder_recheck_passes_and_pretrip_reservation_is_blocked(tmp_path):
@@ -527,14 +485,11 @@ def test_matching_probe_2xx_and_non_wfb_4xx_close(outcome, tmp_path):
     assert result.breaker["probe_claim_id"] is None
 
 
-def test_matching_probe_429_closes_and_max_merges_defer_atomically(tmp_path):
+def test_matching_probe_429_closes_and_max_merges_defer_atomically(tmp_path, monkeypatch):
     clock = FakeClock()
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
     probe = _claim_probe(governor, clock)
-    governor.paths.governor_state.write_text(
-        json.dumps({"next_slot_at": clock.value + 300}, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    asyncio.run(governor.defer_global_writes_until(300))
     result = asyncio.run(
         governor.record_probe_result(
             probe.probe_claim_id,
@@ -547,17 +502,34 @@ def test_matching_probe_429_closes_and_max_merges_defer_atomically(tmp_path):
     assert result.next_slot_at == clock.value + 300
     assert _json(governor.paths.governor_state)["next_slot_at"] == clock.value + 300
 
+    # The covered +300/+10 case needs no new floor write. Exercise ORDER on
+    # a genuinely increasing floor too, never by restoring redundant writes.
+    changed = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path / "changed-floor", clock=clock)
+    next_probe = _claim_probe(changed, clock)
+    writes = []
+    original = changed._write_state
+    def ordered_write(path, payload):
+        writes.append(Path(path).name)
+        return original(path, payload)
+    monkeypatch.setattr(changed, "_write_state", ordered_write)
+    result = asyncio.run(changed.record_probe_result(next_probe.probe_claim_id, "rate_limited", retry_after_seconds=10))
+    assert result.applied and result.breaker["state"] == "closed"
+    assert writes == ["write_governor.json", "write_breaker.json"], "changed deferral was not durable before close"
+    assert _json(changed.paths.governor_state) == {"next_slot_at": clock.value + 10}
+
 
 def test_matching_probe_429_zero_delay_closes_with_explicit_noop_defer(tmp_path):
     clock = FakeClock()
     governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
     probe = _claim_probe(governor, clock)
-    before = _json(governor.paths.governor_state)["next_slot_at"]
+    before = asyncio.run(governor.snapshot())["governor"]["next_slot_at"]
+    before_file = governor.paths.governor_state.read_bytes() if governor.paths.governor_state.exists() else None
     result = asyncio.run(
         governor.record_probe_result(probe.probe_claim_id, "rate_limited", retry_after_seconds=0)
     )
     assert result.breaker["state"] == "closed"
     assert result.next_slot_at == before
+    assert (governor.paths.governor_state.read_bytes() if governor.paths.governor_state.exists() else None) == before_file
 
 
 @pytest.mark.parametrize("outcome", ["server_error", "timeout", "network_error"])
@@ -650,12 +622,19 @@ def test_probe_cancellation_or_death_does_not_proactively_release_and_lease_reco
 
 
 def test_malformed_breaker_state_is_quarantined_and_manual_delete_is_safe(tmp_path):
-    governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path)
+    """Historical quarantine name: one fixed conservative cooldown, no sidecar."""
+    clock = FakeClock()
+    governor = CartoWriteGovernor(account_scope_id=_SCOPE, jobs_root=tmp_path, clock=clock)
     asyncio.run(governor.snapshot())
+    governor.paths.account_dir.mkdir(parents=True)
     governor.paths.breaker_state.write_text("[]", encoding="utf-8")
     healed = asyncio.run(governor.snapshot())["breaker"]
-    assert healed["state"] == "closed"
-    assert list(governor.paths.account_dir.glob("write_breaker.json.corrupt.*"))
+    assert healed["state"] == "open" and healed["blocked_until"] == clock.value + 900
+    assert not list(governor.paths.account_dir.glob("write_breaker.json.corrupt.*"))
+    clock.advance(900)
+    probe = asyncio.run(governor.acquire_write_slot("recovery", sleep_fn=_no_sleep))
+    asyncio.run(governor.record_probe_result(probe.probe_claim_id, "success"))
+    assert asyncio.run(governor.snapshot())["breaker"]["state"] == "closed"
     governor.paths.breaker_state.unlink()
     assert asyncio.run(governor.snapshot())["breaker"]["state"] == "closed"
 

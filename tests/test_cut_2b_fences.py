@@ -273,7 +273,7 @@ CUT2B_RETIRED_2B2 = {
         "_queue_claim_finalize_obligation", "_safe_claim_id", "retry_cleanup_obligations_async",
         "_find_job_file_by_id", "_raise_for_sweep_blockers", "_validated_continuation_parent",
         "_merge_job_identity", "_persist_governance_cleanup_failure",
-        "os_lock", "async_os_lock",
+        "os_lock", "async_os_lock", "acquire_os_lock_async",
     }),
     "src/workflowy_mcp/server.py": frozenset({
         "_read_carto_heartbeat_diagnostic", "_sweep_carto_governance",
@@ -305,11 +305,12 @@ SNAPSHOT_RETIRED = {
 }
 for _snapshot_file, _snapshot_names in SNAPSHOT_RETIRED.items():
     CUT2B_RETIRED_2B2[_snapshot_file] = CUT2B_RETIRED_2B2.get(_snapshot_file, frozenset()) | _snapshot_names
-# §6.6/§9.9.3 literal census. write_slot.mutex stays until the 2B-3 scheduler.
+# §6.6/§9.9.3 literal census; the scheduler's file lane is retired too.
 RETIRED_ARTIFACT_LITERALS = (
     "coherence.mutex", "admission.mutex", ".refresh_locks", ".q3_leases",
     ".refresh_tombstones", ".cancel_requests", ".heartbeats", ".refresh_claims",
     "refresh_publication", ".mutation_leases",
+    "write_slot.mutex",
 )
 RETAINED_DURABLE_WRITERS = {
     "src/workflowy_mcp/carto_job_governance.py": {"atomic_write_text", "atomic_write_json"},
@@ -781,7 +782,6 @@ def _os_lock_caller_offenders(sources):
         return []  # Test-only fence sensitivity.
     allowed = {
         ("workflowy_mcp.server_bootstrap", "acquire_single_writer_guard"),
-        ("workflowy_mcp.carto_write_governor", "CartoWriteGovernor._write_slot_lock"),
     }
     offenders = []
     for relative, source in sorted(sources.items()):

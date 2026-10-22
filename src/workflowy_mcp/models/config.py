@@ -163,13 +163,13 @@ class RetentionConfiguration(BaseModel):
 #   id=carto-governance@config-models,
 #   slice_labels=ra-carto-jobs,nexus--config,nexus-loading-flow,
 #   kind=ast,
-#   comment=Closed v14 configuration schema for account write pacing, region admission timing, and shared governance mutex waits.,
+#   comment=Closed configuration for the in-process write schedule and persisted breaker/Retry-After; pacing and validation stay unchanged while the default caller window is lengthened.,
 # ]
 class WriteGovernorConfiguration(BaseModel):
-    """Account-scoped write governor and WFB breaker settings."""
+    """Account-scoped in-process scheduler and durable recovery settings."""
 
     interval_seconds: float = Field(1.0, gt=0)
-    max_wait_before_refusal_seconds: float = Field(30.0, ge=0)
+    max_wait_before_refusal_seconds: float = Field(3600.0, ge=0)
     breaker_initial_cooldown_seconds: float = Field(900.0, gt=0)
     breaker_max_cooldown_seconds: float = Field(7200.0, gt=0)
     probe_lease_seconds: float = Field(120.0, gt=0)
