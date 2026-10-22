@@ -4946,7 +4946,7 @@ def resolve_cartographer_path_from_node(
 #   role=resolve_cartographer_file_relpath,
 #   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=THE ONE repository-relative path composition (U1, MasterSpec §5.4): the body of weave_worker._resolve_carto_file_relpath_for_progress moved here (beside resolve_cartographer_path_from_node), so the repository view and the CARTO progress worker share ONE composition -- the resolver over a passed nodes_by_id + _portable_relpath, with the basename fallback for legacy absolute-Path file nodes with no Root: ancestor. Returns (relative_path_or_basename_or_None, root_abs); the weave worker keeps its memo and delegates. Pure read over the cache dict; the only _portable_relpath call site in src/.,
+#   comment=THE ONE repository-relative path composition (U1, MasterSpec §5.4): resolve_cartographer_path_from_node over a passed nodes_by_id plus _portable_relpath, with the basename fallback for legacy absolute-Path file nodes with no Root: ancestor. Returns (relative_path_or_basename_or_None, root_abs). Pure read over the cache dict; the only _portable_relpath call site in src/.,
 # ]
 def resolve_cartographer_file_relpath(
     *,
