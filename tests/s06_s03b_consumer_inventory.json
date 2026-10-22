@@ -23,8 +23,7 @@
       "src/workflowy_mcp/coherence/operation_cache.py": 1
     },
     "_publish_lineage_view(": {
-      "src/workflowy_mcp/client/api_client_core.py": 4,
-      "src/workflowy_mcp/server.py": 1
+      "src/workflowy_mcp/client/api_client_core.py": 4
     },
     "load_nodes_by_id_from_cache(": {
       "src/workflowy_mcp/client/api_client_nexus.py": 8,

@@ -57,6 +57,10 @@ class _RealSeamClient(acn.WorkFlowyClientNexus):
 
     def __init__(self, nodes):  # noqa: D401 - deliberately skips the real ctor
         self.nodes = nodes
+        # Admission borrows the daemon governor's scalar account identity.
+        self._write_governor = SimpleNamespace(
+            paths=SimpleNamespace(account_scope_id="a" * 32)
+        )
 
     def _get_nodes_export_cache_nodes(self):
         return list(self.nodes)
@@ -235,15 +239,26 @@ def test_cancel_mid_commit_releases_lease_only_after_the_write(tmp_path, monkeyp
 
     async def main():
         task = asyncio.create_task(srv._lightning_rod_mutate_beacons(spec=_spec(["alpha", "beta"])))
-        while not entered.is_set():
-            await asyncio.sleep(0.01)
-        task.cancel()
-        await asyncio.sleep(0.2)
-        # Cancelled, but the write is still in flight: the lease is NOT released.
-        assert events == [] and leases.held
-        proceed.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            deadline = asyncio.get_running_loop().time() + 5
+            while not entered.is_set():
+                if task.done():
+                    # task.result() also exposes an early exception directly.
+                    pytest.fail(f"batch finished before entering the writer: {task.result()!r}")
+                assert asyncio.get_running_loop().time() < deadline, "writer gate was not entered within 5s"
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.2)
+            # Cancelled, but the write is still in flight: the lease is NOT released.
+            assert events == [] and leases.held
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            proceed.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(main())
     assert events == ["write_done", "release"]

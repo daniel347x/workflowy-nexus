@@ -144,5 +144,15 @@ def test_t15_atomic_write_json_delegates_and_one_loop_exists():
             path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
         ):
             if "os.replace(" in line:
-                hits.append(f"{path}: {number}")
-    assert len(hits) == 6, f"expected exactly six os.replace( sites, found {hits}"
+                hits.append((path.relative_to(REPO_SRC).as_posix(), number))
+    # CUT-2B removed the governor's quarantine rename (2B-3) and config's
+    # cancellation-sentinel corrective rewrite (2B-2), not the durable loop.
+    expected_owners = [
+        "workflowy_mcp/carto_job_governance.py",
+        "workflowy_mcp/coherence/journal_store.py",
+        "workflowy_mcp/config.py",
+        "workflowy_mcp/server.py",
+    ]
+    assert [owner for owner, _ in hits] == expected_owners, (
+        f"expected exactly four owned os.replace( sites, found {hits}"
+    )

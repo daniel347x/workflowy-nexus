@@ -754,6 +754,10 @@ class _PipelineClient:
         self, *, nodes, candidates, jit_fail=(), commit_fail=(), force_preflight_actionable=False
     ):
         self.nodes = list(nodes)
+        # Admission borrows the daemon governor's scalar account identity.
+        self._write_governor = SimpleNamespace(
+            paths=SimpleNamespace(account_scope_id="b" * 32)
+        )
         self.cache_by_id = {str(n["id"]): n for n in self.nodes}
         self.candidates = dict(candidates)
         self.jit_fail = set(jit_fail)
