@@ -1,26 +1,8 @@
-"""Stage2-16 (Waypoint A locked work order) — reduce the 0.20 s under-mutex
-candidate validation span.
+"""Stage2-16: single strict parse outside the short in-process coherence lock.
 
-The full candidate-envelope reparse (~27 MB JSON, the measured ~0.20 s
-span at 27.6 MB / 25,501 nodes — S02 ledger item 12, CF-S05-A3) moved OUT
-of the coherence mutex.  Under the lock, ``publish_epoch`` now verifies
-only the immutable candidate file identity (device/inode/size/mtime_ns
-TOCTOU proof) before pure in-memory lineage validation on the already
-parsed envelope.
-
-Proof obligations discharged here:
-- validation is NOT weakened: swap/delete of the candidate between the
-  outside validation read and the in-lock publication fails loudly
-  (TOCTOU guard), and the outside read itself is stability-bracketed
-  (stat → read → stat);
-- error precedence is byte-for-byte the prior shape (claim/manifest
-  guards fire before a candidate error; a missing candidate is the same
-  CoherenceStateMissingError);
-- the structural regression lock: zero candidate file reads occur under
-  the coherence mutex, and the in-lock identity verification DOES run;
-- publisher-contention latency/regression proof on real OS processes:
-  a large-candidate publisher plus a concurrent journal appender, with
-  the publisher's in-lock window measured inside the actor.
+Retain error precedence, actual epoch/base publication, exactly one open,
+zero candidate stat/read under the lock, original large-envelope ratio and
+six real same-loop appends. The retired TOCTOU identity oracle is absent.
 """
 
 from __future__ import annotations
@@ -47,14 +29,9 @@ from coherence_harness import (
     touch,
     wait_for_file,
 )
-from stage2_harness import (
-    collect_distinct_pids,
-    finish_actor,
-    launch_actor,
-    read_result,
-)
 
 import workflowy_mcp.coherence.epoch_publisher as epoch_publisher
+from workflowy_mcp.coherence import refresh_authority as ra
 from workflowy_mcp.coherence import (
     new_epoch_id,
     publish_epoch,
@@ -137,21 +114,40 @@ async def _publish(paths, claim, candidate, *, incorporated: int = 0, claim_id=N
 
 
 @async_test
-async def test_publish_succeeds_with_outside_lock_candidate_validation(tmp_path):
+async def test_publish_succeeds_with_outside_lock_candidate_validation(tmp_path, monkeypatch):
     """Baseline: publication through the restructured span succeeds and the
     epoch advances exactly once."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     claim = _plant_full_refresh_claim(paths)
     candidate = _write_candidate(paths, _snapshot_dir(tmp_path), claim, nodes=[s02_node("a")])
+    reads = []
+    real_read = epoch_publisher.read_snapshot_envelope
+
+    def counted_read(path):
+        reads.append(str(path))
+        return real_read(path)
+
+    monkeypatch.setattr(epoch_publisher, "read_snapshot_envelope", counted_read)
+    if os.environ.get("CUT2B_NEUTRALIZE_SINGLE_PARSE"):
+        real_lock = epoch_publisher.coherence_lock_async
+
+        @asynccontextmanager
+        async def doubled_read(paths_arg):
+            counted_read(candidate)
+            async with real_lock(paths_arg):
+                yield
+
+        monkeypatch.setattr(epoch_publisher, "coherence_lock_async", doubled_read)
     result = await _publish(paths, claim, candidate)
     manifest = read_manifest(paths, required=True)
     assert result.epoch_number == 1
     assert manifest.epoch_number == 1
     assert manifest.base_snapshot_path == candidate
+    assert reads == [candidate], f"candidate must parse exactly once: {reads}"
 
 
 @async_test
-async def test_missing_candidate_keeps_state_missing_vocabulary(tmp_path):
+async def test_missing_candidate_keeps_state_missing_vocabulary(tmp_path, monkeypatch):
     """The Stage2-09 shape: the candidate is gone BEFORE publish_epoch is
     entered — the failure is the same CoherenceStateMissingError as when
     the read lived inside the lock."""
@@ -159,6 +155,11 @@ async def test_missing_candidate_keeps_state_missing_vocabulary(tmp_path):
     claim = _plant_full_refresh_claim(paths)
     candidate = _write_candidate(paths, _snapshot_dir(tmp_path), claim, nodes=[s02_node("a")])
     os.unlink(candidate)
+    if os.environ.get("CUT2B_NEUTRALIZE_MISSING_CANDIDATE"):
+        from workflowy_mcp.coherence.snapshot_store import read_snapshot_envelope
+        saved = _write_candidate(paths, _snapshot_dir(tmp_path), claim, nodes=[s02_node("a")])
+        envelope = read_snapshot_envelope(saved)
+        monkeypatch.setattr(epoch_publisher, "read_snapshot_envelope", lambda path: envelope)
     with pytest.raises(CoherenceStateMissingError):
         await _publish(paths, claim, candidate)
     assert read_manifest(paths, required=True).epoch_number == 0
@@ -178,107 +179,6 @@ async def test_claim_guards_fire_before_candidate_error(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# TOCTOU guard — swap / delete between outside validation and in-lock publish
-# ---------------------------------------------------------------------------
-
-
-def _swap_after_proof(original, replacement_writer):
-    """Wrap epoch_publisher.read_candidate_snapshot_proof: return the real
-    proof, then mutate the candidate file (the TOCTOU interleaving)."""
-
-    def _wrapper(candidate, *args, **kwargs):
-        proof = original(candidate, *args, **kwargs)
-        replacement_writer(candidate)
-        return proof
-
-    return _wrapper
-
-
-@async_test
-async def test_toctou_atomic_replacement_fails_loudly(tmp_path):
-    """A second writer atomically replaces the candidate after the outside
-    validation read: the in-lock identity check rejects the publication,
-    the manifest never advances, and the failure is loud."""
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    claim = _plant_full_refresh_claim(paths)
-    snap_dir = _snapshot_dir(tmp_path)
-    candidate = _write_candidate(paths, snap_dir, claim, nodes=[s02_node("a")])
-
-    def _replace(path: str) -> None:
-        write_snapshot_candidate(
-            path,  # same path: atomic os.replace -> new inode + mtime
-            {"nodes": [s02_node("tampered")]},
-            account_scope_id=ACCOUNT_A,
-            epoch_number=claim.target_epoch_number,
-            epoch_id=claim.target_epoch_id,
-            incorporated_through_seq=0,
-            publication_kind="full_refresh",
-        )
-
-    original = epoch_publisher.read_candidate_snapshot_proof
-    monkey = pytest.MonkeyPatch()
-    with monkey.context() as m:
-        m.setattr(
-            epoch_publisher,
-            "read_candidate_snapshot_proof",
-            _swap_after_proof(original, _replace),
-        )
-        with pytest.raises(CoherenceSchemaError, match="TOCTOU"):
-            await _publish(paths, claim, candidate)
-    manifest = read_manifest(paths, required=True)
-    assert manifest.epoch_number == 0
-    assert manifest.epoch_id == claim.cut_token.epoch_id
-
-
-@async_test
-async def test_toctou_mid_publish_deletion_fails_loudly(tmp_path):
-    """A GC-style deletion landing AFTER the outside validation read but
-    before the in-lock publish is caught by the guard (a hole the old
-    in-lock-read shape could not see between its read and the manifest
-    CAS)."""
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    claim = _plant_full_refresh_claim(paths)
-    candidate = _write_candidate(paths, _snapshot_dir(tmp_path), claim, nodes=[s02_node("a")])
-
-    def _delete(path: str) -> None:
-        os.unlink(path)
-
-    original = epoch_publisher.read_candidate_snapshot_proof
-    monkey = pytest.MonkeyPatch()
-    with monkey.context() as m:
-        m.setattr(
-            epoch_publisher,
-            "read_candidate_snapshot_proof",
-            _swap_after_proof(original, _delete),
-        )
-        with pytest.raises(CoherenceStateMissingError, match="TOCTOU"):
-            await _publish(paths, claim, candidate)
-    assert read_manifest(paths, required=True).epoch_number == 0
-
-
-@async_test
-async def test_identical_rewrite_before_entry_is_no_false_positive(tmp_path):
-    """An atomic rewrite with byte-identical content BEFORE publish_epoch
-    is entered re-reads cleanly (the proof is taken at entry) — no false
-    TOCTOU rejection."""
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    claim = _plant_full_refresh_claim(paths)
-    snap_dir = _snapshot_dir(tmp_path)
-    candidate = _write_candidate(paths, snap_dir, claim, nodes=[s02_node("a")])
-    write_snapshot_candidate(
-        candidate,
-        {"nodes": [s02_node("a")]},
-        account_scope_id=ACCOUNT_A,
-        epoch_number=claim.target_epoch_number,
-        epoch_id=claim.target_epoch_id,
-        incorporated_through_seq=0,
-        publication_kind="full_refresh",
-    )
-    result = await _publish(paths, claim, candidate)
-    assert result.epoch_number == 1
-
-
-# ---------------------------------------------------------------------------
 # Structural regression lock — no candidate read under the coherence mutex
 # ---------------------------------------------------------------------------
 
@@ -289,12 +189,10 @@ async def test_identical_rewrite_before_entry_is_no_false_positive(tmp_path):
 #   role=test_no_candidate_read_under_coherence_mutex,
 #   slice_labels=mci-harness-tests,
 #   kind=ast,
+#   comment=Exactly one strict candidate open outside the in-process coherence lock and no candidate stat/read inside; actual publication retains its epoch/base oracle.,
 # ]
 async def test_no_candidate_read_under_coherence_mutex(tmp_path, monkeypatch):
-    """THE regression lock: during publish_epoch, ZERO opens of the
-    candidate file occur while the coherence mutex is held, and the
-    in-lock identity stat DOES run.  Claim/manifest/journal file reads
-    under the lock are legitimate and excluded by path."""
+    """Exactly one candidate open outside the lock; zero candidate stats."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     claim = _plant_full_refresh_claim(paths)
     snap_dir = _snapshot_dir(tmp_path)
@@ -305,12 +203,14 @@ async def test_no_candidate_read_under_coherence_mutex(tmp_path, monkeypatch):
 
     @asynccontextmanager
     async def _recording_lock(paths_arg):
-        state["held"] = True
-        try:
-            async with real_lock(paths_arg):
+        async with real_lock(paths_arg):
+            state["held"] = True
+            try:
+                if os.environ.get("CUT2B_NEUTRALIZE_PARSE_INSIDE_LOCK"):
+                    epoch_publisher.read_snapshot_envelope(candidate)
                 yield
-        finally:
-            state["held"] = False
+            finally:
+                state["held"] = False
 
     real_open = Path.open
     real_stat = Path.stat
@@ -331,10 +231,8 @@ async def test_no_candidate_read_under_coherence_mutex(tmp_path, monkeypatch):
 
     result = await _publish(paths, claim, candidate)
     assert result.epoch_number == 1
-    assert state["stats"] and any(state["stats"]), (
-        "the in-lock TOCTOU identity stat never ran"
-    )
-    assert not any(state["opens"]), (
+    assert state["stats"] == [], f"candidate stat returned: {state['stats']}"
+    assert state["opens"] == [False], (
         f"candidate file was read under the coherence mutex: {state['opens']}"
     )
 
@@ -360,29 +258,31 @@ async def test_in_lock_span_dwarfs_outside_read_span(tmp_path, monkeypatch):
 
     spans = {"outside_read": 0.0, "in_lock": 0.0}
     real_lock = epoch_publisher.coherence_lock_async
-    real_proof = epoch_publisher.read_candidate_snapshot_proof
+    real_read = epoch_publisher.read_snapshot_envelope
 
     @asynccontextmanager
     async def _timed_lock(paths_arg):
         start = time.perf_counter()
         async with real_lock(paths_arg):
+            if os.environ.get("CUT2B_NEUTRALIZE_PARSE_INSIDE_LOCK"):
+                real_read(candidate)
             yield
         spans["in_lock"] += time.perf_counter() - start
 
-    def _timed_proof(candidate_arg):
+    def _timed_read(candidate_arg):
         start = time.perf_counter()
-        proof = real_proof(candidate_arg)
+        envelope = real_read(candidate_arg)
         spans["outside_read"] += time.perf_counter() - start
-        return proof
+        return envelope
 
     monkeypatch.setattr(epoch_publisher, "coherence_lock_async", _timed_lock)
-    monkeypatch.setattr(epoch_publisher, "read_candidate_snapshot_proof", _timed_proof)
+    monkeypatch.setattr(epoch_publisher, "read_snapshot_envelope", _timed_read)
 
     result = await _publish(paths, claim, candidate)
     assert result.epoch_number == 1
     assert spans["outside_read"] > 0 and spans["in_lock"] > 0
     # The pre-Stage2-16 shape held the mutex for ~the full parse.  The new
-    # in-lock section (small claim/manifest reads + stat + CAS write) must
+    # in-lock section (small record/manifest reads + CAS write) must
     # stay below 10% of the outside reparse — a 10x margin that cannot
     # flake against machine speed, only against a genuine regression (a
     # candidate read back under the lock pushes the ratio toward 1x).
@@ -398,7 +298,7 @@ async def test_in_lock_span_dwarfs_outside_read_span(tmp_path, monkeypatch):
 
 @async_test
 async def test_real_two_process_publisher_contention(tmp_path, monkeypatch):
-    """Historical name: two tasks rendezvous after proof, before actual lock.
+    """Historical name: two tasks rendezvous after parse, before actual lock.
 
     Six real appends, original span/latency bounds and zero candidate opens
     under the coherence mutex remain the oracles; only PID geometry retires.
@@ -406,20 +306,24 @@ async def test_real_two_process_publisher_contention(tmp_path, monkeypatch):
     root = tmp_path / "share"
     root.mkdir(parents=True)
     paths = make_coherence_root(root / "w", ACCOUNT_A)
-    proof_ready, first_append = asyncio.Event(), asyncio.Event()
+    parse_ready, first_append = asyncio.Event(), asyncio.Event()
     state = {"held": False, "in_lock": 0.0, "candidate_opens_under_lock": 0}
     real_lock = epoch_publisher.coherence_lock_async
     real_open = Path.open
 
     @asynccontextmanager
     async def timed_lock(paths_arg):
-        # publish_epoch has finished its outside proof at this exact seam.
-        proof_ready.set()
+        # publish_epoch has finished its single strict parse at this seam.
+        parse_ready.set()
         await first_append.wait()
         start = time.perf_counter()
         state["held"] = True
         try:
             async with real_lock(paths_arg):
+                if os.environ.get("CUT2B_NEUTRALIZE_PARSE_INSIDE_LOCK"):
+                    epoch_publisher.read_snapshot_envelope(
+                        ra._read_publication_record(paths_arg).candidate_snapshot_path
+                    )
                 yield
         finally:
             state["held"] = False
@@ -434,7 +338,7 @@ async def test_real_two_process_publisher_contention(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "open", counted_open)
 
     async def append_six():
-        await proof_ready.wait()
+        await parse_ready.wait()
         elapsed = []
         for _ in range(6):
             start = time.perf_counter()
@@ -475,6 +379,5 @@ async def test_real_two_process_publisher_contention(tmp_path, monkeypatch):
         assert app["max_elapsed"] < 2.0
 
     finally:
-        from workflowy_mcp.coherence import refresh_authority as ra
         await asyncio.gather(publisher, appender, return_exceptions=True)
         ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)

@@ -2,7 +2,7 @@
   "manifest": "S03-B machine inventory (§11) — boundary owners, H2 allowlist, consumer dispositions, accessor/spawn sites",
   "baseline_commit": "06cd024",
   "registry_file": "tests/coherence_s03b_registry.json",
-  "allowlist_size": 28,
+  "allowlist_size": 27,
   "allowlist": [
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.__init__",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._apply_create_to_nodes_export_cache",
@@ -30,8 +30,7 @@
     "src/workflowy_mcp/coherence/operation_cache.py::cache_operation_boundary",
     "src/workflowy_mcp/coherence/operation_cache.py::capture_operation_cache",
     "src/workflowy_mcp/coherence/operation_cache.py::publish_local_cache_view",
-    "src/workflowy_mcp/server.py::_manifest_base_usable",
-    "src/workflowy_mcp/server.py::_select_manifest_linked_snapshot"
+    "src/workflowy_mcp/server.py::_manifest_base_usable"
   ],
   "consumer_dispositions": {
     "beacon_refresh_support.prepare_beacon_source": "cache-free (caller owns claim; delegates disk hygiene/map/check, no cache access or Workflowy execution)",
@@ -112,7 +111,6 @@
     "src/workflowy_mcp/server.py::_start_background_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (job:<kind>)",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
     "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch(21 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary); the generic-failure long handlers (the two F12 refresh actions + U4's open_node_in_windsurf / materialize_markdown_file / bulk_materialize_markdown / bulk_generate_markdown) spawn through the module-level _spawn_ws_result_handler helper, which carries the former inline clauses' failure-frame semantics; U4 also task-dispatched the bare-spawn envelope owners (bulk_apply_visible_nodes / generate_markdown_file / render_markdown_modal) and the two lifted cache-free carto handlers (carto_clear_job_history / carto_cancel_job)",
-    "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation": "new_operation_fresh_context (long-lived cleanup supervisor; cache_free)",
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
@@ -202,7 +200,6 @@
   ],
   "task_spawn_sites": [
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory [create_isolated_context_task]",
-    "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation [create_isolated_context_task]",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write [create_task]",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node [create_task]",
     "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due [create_isolated_context_task]",

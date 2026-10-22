@@ -238,7 +238,7 @@ UNCHANGED_FILES = (
 )
 PROTECTED = {
     RA: ("_cut_covers", "RefreshOutcome", "bootstrap_coherence_from_legacy", "_required_generations"),
-    PACKAGE + "coherence/snapshot_store.py": ("CandidateSnapshotProof", "read_candidate_snapshot_proof", "verify_candidate_snapshot_identity", "validate_snapshot_lineage"),
+    PACKAGE + "coherence/snapshot_store.py": ("validate_snapshot_lineage",),
     SCHEMA: ("_reject_unknown_keys", "manifest_with_updates", "write_manifest", "initialize_manifest_if_absent", "new_claim_id"),
     OP: ("establish_admission_snapshot", "_capture_current_admission_snapshot", "rebase_during_admission", "publish_local_cache_view", "create_isolated_context_task"),
     CP: ("request_checkpoint_if_due", "_scheduled_checkpoint"),
@@ -262,11 +262,9 @@ SERVER_REMOVED_OR_MODIFIED = MARKERS | {
     "_carto_job_cancel_requested", "_system_job_cancel_impl", "_lightning_rod_mutate_beacons",
     "_acquire_single_beacon_q3_lease", "_beacon_fix_impl", "_release_q3_leases_preserving_primary",
     "_handle_carto_cancel_job", "build_system_registry", "_run_carto_job_gc_pass", "lifespan",
+    "_select_manifest_linked_snapshot",
 }
-# §14 A's snapshot-selector row retains `_select_manifest_linked_snapshot` until 2B-4: it is not
-# a 2B-2 deletion, so its BASE body stays inside the `server:other definitions`
-# pin below (not excluded from it); only its own §6.2.5 GC/three-caller switch
-# retires it later.
+# §6.4 deletes the selector; all other BASE definitions remain independently pinned.
 # 2B-2 (§14 A 928): the one registry's own six converted definitions. Every
 # other definition in mutation_locks.py keeps its BASE bytes.
 MUTATION_LOCKS_EVOLVED = {
@@ -394,10 +392,8 @@ CUT2B_GOVERNANCE_DELETIONS = {
     "_raise_for_sweep_blockers", "negative_exact_intent_gate_locked", "negative_exact_intent_gate",
     "_validated_continuation_parent", "admit_carto_job_locked", "admit_carto_job",
     "_persist_governance_cleanup_failure",
+    "load_usable_nodes_export_snapshot",
 }
-# §14 A's snapshot rows retain `load_usable_nodes_export_snapshot` until 2B-4: 2B-2
-# deletes neither it nor its caller's next-gate selector, so both BASE bodies
-# stay inside `governance:other definitions` (never blessed from this tree).
 
 
 def _module_assignments(source, names):
@@ -504,8 +500,6 @@ def _preservation_parts(sources):
     parts["governance:identity except removed adapter"] = _without_docstrings(identity)
     compat = _definitions(sources[RA])["run_compat_patch"][1]
     parts["compat materialization/patch computation"] = compat[compat.index("        # 2. Materialize"):compat.index("        # 4. Serialize")]
-    collector = _definitions(sources[PACKAGE + "coherence/snapshot_store.py"])["collect_protected_snapshot_paths"][1]
-    parts["retained job-basis GC edge"] = collector[collector.index("    # 3. Active CARTO"):]
     for path, names in (
         (SCHEMA, {"REFRESH_KINDS", "FULL_REFRESH_KINDS", "COMPAT_PATCH_KIND", "REFRESH_CLAIM_STATUSES", "REFRESH_CLAIM_TERMINAL_STATUSES", "_OWNER_KINDS"}),
         (RA, {"DEFAULT_SETTLE_SECONDS", "DEFAULT_POLL_SECONDS", "DEFAULT_MAX_WAIT_SECONDS"}),
@@ -542,7 +536,7 @@ def _preservation_parts(sources):
                     coherence_calls.append((path, owner, ast.dump(node)))
                 if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (path, owner) in OS_AUTHORITY_CALLERS:
                     os_authority_calls.append((path, owner, leaf, ast.dump(node)))
-                if path == EP and owner == "publish_epoch" and leaf in {"read_candidate_snapshot_proof", "verify_candidate_snapshot_identity", "validate_snapshot_lineage"}:
+                if path == EP and owner == "publish_epoch" and leaf == "validate_snapshot_lineage":
                     cursor, under_lock = node, False
                     while cursor in parents:
                         cursor = parents[cursor]
@@ -555,7 +549,7 @@ def _preservation_parts(sources):
                     enforced.append((path, owner, dumped))
     parts["coherence async lock sites"] = repr(sorted(coherence_calls))
     parts["retained OS-lock authority calls"] = repr(sorted(os_authority_calls))
-    parts["TOCTOU invocation and span sites"] = repr(sorted(toctou))
+    parts["candidate lineage validation site"] = repr(sorted(toctou))
     parts["existing enforced-mode syntax"] = repr(sorted(enforced))
     parts["unchanged remaining-budget floor"] = repr(sorted(ast.dump(node) for node in ast.walk(ast.parse(sources[RA]))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "max"
@@ -571,7 +565,7 @@ def _preservation_parts(sources):
 # independent pins. Values hash LF-normalized UTF-8 bytes except the named
 # docstring-free AST pins.
 BASE_PINS = {
-    "TOCTOU invocation and span sites": "33544d725a1c1f8e4ff585da54c6fcdb493669b9cb7a24090e693c16a18789bb",
+    "candidate lineage validation site": "46fa724fe041b94a013687a493b2b114d0140e1fd70929952845810cd9233d6b",
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
@@ -591,10 +585,9 @@ BASE_PINS = {
     "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:identity except removed adapter": "339033f4b0428800248d9201336d74db1237a8229bc4166e65e934f6aa3a4342",
-    "governance:other definitions": "67412e279fb0cdd17a1aa2cacaea8ffeb9ee47f44331390446ccf6a319d4e227",
+    "governance:other definitions": "8b72ea334243cf64f5a29997b10bdcb6f680a7ce4e2595defa5f34127c01b536",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "retained job-basis GC edge": "191b404726a086c6d545cbb438e40f9b9a4746727579b88ff9f0c34cb3599818",
-    "server:other definitions": "ab405effc0047310b3ce198331d8090b5f22bbb807c864a23d79d98ad951f465",
+    "server:other definitions": "b313a7463e7e5210fa7409a648aec96315e00251a633b89902f7b924f20ddb3d",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -611,10 +604,7 @@ BASE_PINS = {
     "src/workflowy_mcp/coherence/schema.py:manifest_with_updates": "555320239f7eedbf3b352041d7eb5cbd8516d75eb1c0b303f497c8f11c6a4823",
     "src/workflowy_mcp/coherence/schema.py:new_claim_id": "2fffd70936b1e46d4c4c5b850a8f09e0bb0b1426627517ed8ab5f0d1d902d6f5",
     "src/workflowy_mcp/coherence/schema.py:write_manifest": "1ad3df5bfe11ab39d90a4e83b20ff7a5744dee405650051ebe63f71b06ce7ce1",
-    "src/workflowy_mcp/coherence/snapshot_store.py:CandidateSnapshotProof": "456fe50e22fbf0f8b7104b7c92eff7e4b5a93a4eff3694ea6dfe25035cbf49ec",
-    "src/workflowy_mcp/coherence/snapshot_store.py:read_candidate_snapshot_proof": "44cbf8b3341a28d224f7a2d95b7a70ab1de5b5d5b2c8320807504eeeb457e95c",
     "src/workflowy_mcp/coherence/snapshot_store.py:validate_snapshot_lineage": "b5363edf5ed9ebea64d94f9d62f07b156867592daaf74ee905de9ba36b1ed02d",
-    "src/workflowy_mcp/coherence/snapshot_store.py:verify_candidate_snapshot_identity": "595cf7ae955df718387569166b14489f472b6b4c824b8f907289a7fbe60a6b1e",
     "src/workflowy_mcp/coherence/refresh_authority.py:retained constants": "ad6ca87c3d2ffa73a5e1ca8d124765fcfa893d2d85db08d02b86a72e1c2fce21",
     "src/workflowy_mcp/coherence/schema.py:retained constants": "5025fe56deb69e0da261ae2c881f00b5008fe8b4ce0716848b6e34ad8e67a978",
     "unchanged remaining-budget floor": "1d973399f4394474ab13cd714675201d0c403b82eec176b005c5ef96583e9bb6",
@@ -663,9 +653,12 @@ def _preservation_offenders(sources):
     if os.environ.get("CUT2B_NEUTRALIZE_CUT2A_COHERENCE_BRIDGE"):
         return []  # Test-only sensitivity of the BASE-derived bridge.
     parts = _preservation_parts(sources)
-    return [name for name in sorted(parts.keys() | BASE_PINS.keys())
+    found = [name for name in sorted(parts.keys() | BASE_PINS.keys())
             if name not in parts or name not in BASE_PINS
             or hashlib.sha256(parts[name].encode("utf-8")).hexdigest() != BASE_PINS[name]]
+    if os.environ.get("CUT2B_NEUTRALIZE_CANDIDATE_LINEAGE_PIN"):
+        found = [name for name in found if name != "candidate lineage validation site"]
+    return found
 
 
 def _mutation_locks_inventory_offenders(sources):
@@ -804,11 +797,11 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
     assert _retired_lock_surface_offenders(sources) == []
     assert _admission_order_offenders(sources[PACKAGE + "carto_job_governance.py"]) == []
     # Independent named source-copy deletions prove these are effective pins,
-    # not an assertion that a guard/TOCTOU call happens to still exist today.
+    # not an assertion that a guard/lineage call happens to still exist today.
     for path, old, new, witness in (
         (EP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
         (CP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
-        (EP, "verify_candidate_snapshot_identity(candidate, proof)", "omitted_candidate_identity(candidate, proof)", "TOCTOU invocation and span sites"),
+        (EP, "validate_snapshot_lineage(", "omitted_snapshot_lineage(", "candidate lineage validation site"),
         (PACKAGE + "server_bootstrap.py", "_writer_guard = gov.acquire_os_lock(location, timeout_seconds=0)", "_writer_guard = omitted_os_lock(location, timeout_seconds=0)", "retained OS-lock authority calls"),
     ):
         damaged = dict(sources)

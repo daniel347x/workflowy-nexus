@@ -1006,6 +1006,8 @@ _S06_DELETED = {
     "adopt_manifest_head",
     "_launch_phase8_refresh_via_authority",
     "weave_worker",
+    "_select_manifest_linked_snapshot",
+    "_schedule_cleanup_obligation",
 }
 
 
@@ -1028,6 +1030,10 @@ def test_allowlist_is_function_scoped_and_closed() -> None:
         assert str(entry["retirement_session"]).strip(), (
             f"allowlist entry needs a retirement session: {entry}"
         )
+    for identity in REGISTRY.get("task_spawns", {}):
+        assert not any(deleted in identity for deleted in _S06_DELETED), (
+            f"allowlist references a deleted task-spawn identity: {identity}"
+        )
 
 
 def test_allowlist_entries_reference_real_files_and_functions() -> None:
@@ -1047,18 +1053,23 @@ def test_allowlist_entries_reference_real_files_and_functions() -> None:
 
 
 @pytest.mark.parametrize("retired", ["_adopt_coherence_head", "pin_worker_operation_cache",
-    "adopt_manifest_head", "_launch_phase8_refresh_via_authority", "weave_worker.main"])
+    "adopt_manifest_head", "_launch_phase8_refresh_via_authority", "weave_worker.main",
+    "_select_manifest_linked_snapshot", "_schedule_cleanup_obligation"])
 def test_cut2b_registry_tripwire_rejects_deleted_identity(monkeypatch, retired):
     import copy
     import os
     registry = copy.deepcopy(REGISTRY)
     registry["allowlist"].append({"file": "src/workflowy_mcp/fake.py", "function": retired,
         "access_kind": "publisher_write", "reason": "synthetic retired identity", "retirement_session": "never"})
+    if retired == "_schedule_cleanup_obligation":
+        registry["allowlist"].pop()
+        registry["task_spawns"]["src/workflowy_mcp/carto_job_governance.py::" + retired] = "synthetic retired task spawn"
     monkeypatch.setitem(globals(), "REGISTRY", registry)
     if os.environ.get("CUT2B_NEUTRALIZE_REGISTRY_TRIPWIRE"):
         monkeypatch.setitem(globals(), "_S06_DELETED", _S06_DELETED - {
             "_adopt_coherence_head", "pin_worker_operation_cache", "adopt_manifest_head",
-            "_launch_phase8_refresh_via_authority", "weave_worker"})
+            "_launch_phase8_refresh_via_authority", "weave_worker", "_select_manifest_linked_snapshot",
+            "_schedule_cleanup_obligation"})
     with pytest.raises(AssertionError, match="allowlist references"):
         test_allowlist_is_function_scoped_and_closed()
 

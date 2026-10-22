@@ -295,13 +295,16 @@ DELETED_MODULE_FILES = (
     "src/workflowy_mcp/weave_worker.py",
     "src/workflowy_mcp/coherence/adoption.py",
 )
-# §14 A's snapshot/selector rows defer these bodies to 2B-4. They are NOT
-# 2B-2 retired identities: 2B-2 neither removes them nor blesses their absence,
-# and test_cut_2a_fences keeps each body pinned against BASE until gate 4.
-RETAINED_UNTIL_2B4 = {
+SNAPSHOT_RETIRED = {
     "src/workflowy_mcp/carto_job_governance.py": frozenset({"load_usable_nodes_export_snapshot"}),
     "src/workflowy_mcp/server.py": frozenset({"_select_manifest_linked_snapshot"}),
+    "src/workflowy_mcp/coherence/snapshot_store.py": frozenset({
+        "CandidateSnapshotProof", "_stat_identity", "read_candidate_snapshot_proof",
+        "verify_candidate_snapshot_identity", "_is_terminal_job_status",
+    }),
 }
+for _snapshot_file, _snapshot_names in SNAPSHOT_RETIRED.items():
+    CUT2B_RETIRED_2B2[_snapshot_file] = CUT2B_RETIRED_2B2.get(_snapshot_file, frozenset()) | _snapshot_names
 # §6.6/§9.9.3 literal census. write_slot.mutex stays until the 2B-3 scheduler.
 RETIRED_ARTIFACT_LITERALS = (
     "coherence.mutex", "admission.mutex", ".refresh_locks", ".q3_leases",
@@ -416,31 +419,82 @@ def _cf16_witness_lines(tree):
     return lines
 
 
-def _future_scope_offenders(sources):
-    """§14 A's selector/loader rows stay present until gates 2B-3/2B-4/2B-5."""
-    if os.environ.get("CUT2B_NEUTRALIZE_FUTURE_SCOPE"):
-        return []  # Test-only fence sensitivity.
-
+def _snapshot_offenders(sources):
+    """§6.4: physical proof/selector absence, one parse, no job GC edge."""
+    if os.environ.get("CUT2B_NEUTRALIZE_SNAPSHOT_FENCE"):
+        return []
+    retired = set().union(*SNAPSHOT_RETIRED.values())
     offenders = []
-    for relative, names in RETAINED_UNTIL_2B4.items():
-        source = sources.get(relative)
-        if source is None:
-            offenders.append((relative, sorted(names), "missing file"))
-            continue
-        defined = {
-            node.name for node in ast.walk(ast.parse(source))
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-        missing = names - defined
-        if missing:
-            offenders.append((relative, sorted(missing)))
+    for relative, source in sources.items():
+        tree = ast.parse(source)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in retired:
+                offenders.append(f"retired snapshot identity {relative}:{node.name}")
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name.rsplit('.', 1)[-1] in retired:
+                        offenders.append(f"retired snapshot identity {relative}:{alias.name}")
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                name = getattr(node, "id", None) or getattr(node, "attr", None)
+                if name in retired:
+                    offenders.append(f"retired snapshot identity {relative}:{name}")
+            if isinstance(node, ast.Call) and any(
+                kw.arg == "publication_kind" and isinstance(kw.value, ast.Constant) and kw.value.value == "job_basis"
+                for kw in node.keywords
+            ):
+                offenders.append(f"job-basis producer {relative}:{node.lineno}")
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if relative.endswith("coherence/epoch_publisher.py") and function.name == "publish_epoch":
+                reads = []
+                for node in ast.walk(function):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                    if name not in {"read_snapshot_envelope", "open", "stat", "read_bytes", "read_text"}:
+                        continue
+                    reads.append(node)
+                    cursor = node
+                    while cursor in parents:
+                        cursor = parents[cursor]
+                        if isinstance(cursor, ast.AsyncWith):
+                            offenders.append(f"in-lock candidate read/stat {relative}:{node.lineno}")
+                            break
+                if len(reads) != 1 or (getattr(reads[0].func, "id", None) != "read_snapshot_envelope"):
+                    offenders.append(f"single candidate parse {relative}: {len(reads)}")
+            if relative.endswith("coherence/snapshot_store.py") and function.name == "collect_protected_snapshot_paths":
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Call):
+                        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                        if name in {"glob", "rglob", "_read_job_payload", "_is_terminal_job_status"}:
+                            offenders.append(f"job scan {relative}:{node.lineno}")
+                    if isinstance(node, ast.Constant) and node.value in {"snapshot_path", "status"}:
+                        offenders.append(f"job scan {relative}:{node.lineno}")
     return offenders
 
 
-def test_cut2b_future_scope_retained_definitions_reject_premature_deletion():
-    """The 2B-4 selector/loader bodies are still alive and explicitly required."""
-    found = _future_scope_offenders({relative: "" for relative in RETAINED_UNTIL_2B4})
-    assert found, "future-scope retention probe missed"
+def test_cut2b_snapshot_negative_postconditions():
+    assert _snapshot_offenders(_production_sources()) == []
+
+
+@pytest.mark.parametrize("relative,name", [(path, name) for path, names in SNAPSHOT_RETIRED.items() for name in sorted(names)])
+def test_cut2b_snapshot_deleted_identity_tripwire(relative, name):
+    found = _snapshot_offenders({relative: f"def {name}():\n    pass\n"})
+    assert any("retired snapshot identity" in row and name in row for row in found), (name, found)
+
+
+@pytest.mark.parametrize("relative,source,offender", [
+    ("src/workflowy_mcp/coherence/epoch_publisher.py", "async def publish_epoch(paths):\n    envelope = read_snapshot_envelope(candidate)\n    async with coherence_lock_async(paths):\n        again = read_snapshot_envelope(candidate)\n", "in-lock candidate read/stat"),
+    ("src/workflowy_mcp/coherence/epoch_publisher.py", "async def publish_epoch(paths):\n    pass\n", "single candidate parse"),
+    ("src/workflowy_mcp/coherence/epoch_publisher.py", "from .snapshot_store import read_candidate_snapshot_proof as parse\n", "retired snapshot identity"),
+    ("src/workflowy_mcp/server.py", "write_snapshot_candidate(path, payload, publication_kind='job_basis')\n", "job-basis producer"),
+    ("src/workflowy_mcp/coherence/snapshot_store.py", "def collect_protected_snapshot_paths(root):\n    return root.glob('*.json')\n", "job scan"),
+])
+def test_cut2b_snapshot_reintroduction_mutations_are_rejected(relative, source, offender):
+    found = _snapshot_offenders({relative: source})
+    assert any(offender in row for row in found), (offender, found)
 
 
 def test_cut2b_2b2_negative_postconditions():
@@ -448,7 +502,6 @@ def test_cut2b_2b2_negative_postconditions():
     sources = _production_sources()
     assert _retired_identity_offenders(sources) == []
     assert _retired_actor_offenders() == []
-    assert _future_scope_offenders(sources) == []
     for relative in DELETED_MODULE_FILES:
         assert not (ROOT / relative).exists(), f"retired module is present: {relative}"
 

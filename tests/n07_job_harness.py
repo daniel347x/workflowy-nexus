@@ -342,8 +342,6 @@ async def real_job_environment(scrubbed_runtime, monkeypatch):
         raise AssertionError("real N07 job reached a second client or legacy worker route")
     # The retired job-environment snapshot adapter is absent in production; the
     # capability fence asserts that absence rather than patching a dead name.
-    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     monkeypatch.setattr(nexus.WorkFlowyClientNexus, "__init__", forbidden)
     monkeypatch.setattr(core.WorkFlowyClientCore, "__init__", forbidden)
     monkeypatch.setattr(client, "set_operation_cancel_callback", forbidden)
@@ -570,8 +568,6 @@ def claimed_task_environment(task_core_environment, monkeypatch):
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancelled)
     def forbidden(*args, **kwargs):
         raise AssertionError("daemon task reached a worker env, snapshot bootstrap or spawner")
-    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     return env
 
 

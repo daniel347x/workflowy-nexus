@@ -911,7 +911,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic,
     #   slice_labels=mci-epoch-seams,
     #   kind=ast,
-    #   comment=Synchronous manifest-aware GC consumes an immutable active-candidate projection; manifest and retained CARTO job protection and age/count policy are unchanged.,
+    #   comment=Protect manifest bases and the immutable active-candidate projection under existing age/count policy; no job-basis or publication-ownership file is read.,
     # ]
     def _gc_nodes_export_snapshots_diagnostic(
         self,
@@ -921,12 +921,12 @@ class WorkFlowyClientCore:
         """Manifest-aware snapshot GC with a diagnostic return (S02 §11.2).
 
         Protected (never deleted, regardless of age): every account
-        manifest's referenced active base, active memory candidates, and any
-        snapshot named by an active CARTO job. A malformed/unreadable manifest
+        manifest's referenced active base and active memory candidates.
+        A malformed/unreadable manifest
         aborts the sweep
         conservatively (nothing is deleted).  Unreferenced candidates remain
         subject to the ordinary max-count/min-age rules.  GC never edits
-        manifests, journals, job claims, or external dirt.
+        manifests, journals, job JSON, or external dirt.
         """
         result: dict[str, Any] = {
             "deleted": [],

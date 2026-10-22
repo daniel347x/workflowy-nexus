@@ -2006,49 +2006,6 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
             raise
 
 
-def load_usable_nodes_export_snapshot(
-    path: str | os.PathLike[str],
-    *,
-    expected_lineage: Mapping[str, Any] | None = None,
-    allow_legacy: bool = False,
-) -> dict[str, Any]:
-    """Load one launcher-selected snapshot or fail before mutation/spawn.
-
-    S02 §13.2: S02 lineage wrappers are strictly validated and their lineage
-    metadata is returned under ``snapshot_lineage``.  Legacy lineage-less
-    wrappers are accepted ONLY with ``allow_legacy=True`` (the one-time
-    coherence bootstrap path); every governed worker/job load must carry
-    lineage.  When ``expected_lineage`` is supplied, the wrapper's
-    account/epoch/watermark must match it exactly.
-    """
-
-    from .coherence.snapshot_store import read_snapshot_envelope, validate_snapshot_lineage
-
-    envelope = read_snapshot_envelope(path, allow_legacy=allow_legacy)
-    if expected_lineage is not None:
-        validate_snapshot_lineage(
-            envelope,
-            account_scope_id=str(expected_lineage.get("account_scope_id") or ""),
-            epoch_number=expected_lineage.get("epoch_number"),
-            epoch_id=expected_lineage.get("epoch_id"),
-            incorporated_through_seq=expected_lineage.get("incorporated_through_seq"),
-        )
-    nodes = envelope.nodes_export.get("nodes", [])
-    if not isinstance(nodes, list):
-        raise ValueError(f"Snapshot '{path}' has no usable nodes list.")
-    result: dict[str, Any] = {
-        "snapshot_path": envelope.path,
-        "payload": {
-            "snapshot_timestamp": envelope.snapshot_timestamp,
-            "nodes_export": envelope.nodes_export,
-        },
-        "nodes": nodes,
-    }
-    if not envelope.legacy:
-        result["snapshot_lineage"] = envelope.lineage_dict()
-    return result
-
-
 def _persist_terminal_job(
     job_file: Path, status: str, error: str | None = None, **extra: Any
 ) -> None:
@@ -2351,7 +2308,6 @@ __all__ = [
     "get_jobs_root",
     "governance_paths",
     "launch_carto_refresh_job",
-    "load_usable_nodes_export_snapshot",
     "negative_exact_intent_gate",
     "negative_exact_intent_gate_locked",
     "normalize_api_base_url",

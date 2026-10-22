@@ -192,10 +192,6 @@ async def test_carto_select_snapshot_never_uses_latest_timestamp(tmp_path, monke
     """§13.1/N07: select the daemon's live view, never a newer disk file."""
     from coherence_harness import publish_fixture_head
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("live-basis selection bootstrapped a worker snapshot")
-    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
     publish_fixture_head(client, client._coherence_paths())
@@ -238,10 +234,6 @@ async def test_optional_skip_selects_manifest_base(tmp_path, monkeypatch):
     """§8/§13.1/N07: skip only freshness; borrow the live manifest-linked view."""
     from coherence_harness import publish_fixture_head
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("skipped live basis loaded a worker snapshot")
-    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     await _publish_base_via_refresh(client, tmp_path, [s02_node("base-node")])
     publish_fixture_head(client, client._coherence_paths())
@@ -269,10 +261,6 @@ async def test_skip_without_usable_manifest_base_still_refreshes(tmp_path, monke
     required anyway (the toggle never suppresses into emptiness)."""
     from coherence_harness import publish_fixture_head
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("required live basis loaded a worker snapshot")
-    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     client, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
     # No manifest base exists (bootstrap state).
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -352,18 +340,16 @@ async def test_recovery_and_widget_requests_ignore_the_toggle(tmp_path, monkeypa
 
 
 # ---------------------------------------------------------------------------
-# Job lineage metadata + worker validation
+# Diagnostic job lineage metadata (no per-job basis writer)
 # ---------------------------------------------------------------------------
 
 
 @async_test
 async def test_launch_job_carries_lineage_metadata(tmp_path):
-    """§13.1: a launched job records the selected snapshot's lineage."""
+    """§13.1: base metadata remains diagnostic; launch writes no job basis."""
     jobs_root = tmp_path / "jobs"
     snapshot_dir = tmp_path / "snapshots"
     snapshot_dir.mkdir(parents=True)
-    worker = tmp_path / "worker.py"
-    worker.write_text("# worker\n", encoding="utf-8")
     snapshot_path = write_snapshot_candidate(
         snapshot_dir / "20260101-000000-000000_pid1_nodes_export_snapshot.json",
         {"nodes": [s02_node("file")]},
@@ -391,14 +377,11 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
         ),
         jobs_root=jobs_root,
         schedule_job=capture_task,
-        worker_script=worker,
         env={},
         freshness_callback=freshness,
-        popen_factory=lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("stop after admission")
-        ),
     )
-    # The launch may fail at spawn (intended); the JOB FILE must carry lineage.
+    assert list(snapshot_dir.glob("*.json")) == [Path(snapshot_path)]
+    # The job status carries base metadata, never independent execution state.
     job_files = list(jobs_root.glob("*.json"))
     assert job_files
     payload = json.loads(job_files[0].read_text(encoding="utf-8"))
@@ -408,60 +391,6 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
     assert lineage["epoch_id"] == "f" * 32
     assert lineage["incorporated_through_seq"] == 7
     assert payload.get("snapshot_path")
-
-
-def test_worker_load_validates_exact_lineage(tmp_path):
-    """§13.2/§13.3: expected-lineage validation accepts exact matches and
-    rejects mismatches before any mutation."""
-    snapshot_dir = tmp_path / "snapshots"
-    snapshot_dir.mkdir(parents=True)
-    snapshot_path = write_snapshot_candidate(
-        snapshot_dir / "20260101-000000-000000_pid1_nodes_export_snapshot.json",
-        {"nodes": [s02_node("a")]},
-        account_scope_id=ACCOUNT_A,
-        epoch_number=3,
-        epoch_id="f" * 32,
-        incorporated_through_seq=9,
-        publication_kind="full_refresh",
-    )
-    good = {
-        "account_scope_id": ACCOUNT_A,
-        "epoch_number": 3,
-        "epoch_id": "f" * 32,
-        "incorporated_through_seq": 9,
-    }
-    usable = gov.load_usable_nodes_export_snapshot(snapshot_path, expected_lineage=good)
-    assert usable["snapshot_lineage"]["epoch_number"] == 3
-    from workflowy_mcp.coherence.errors import (
-        CoherenceAccountMismatchError,
-        CoherenceSchemaError,
-    )
-
-    for mismatch, error_type in (
-        ({**good, "epoch_number": 4}, CoherenceSchemaError),
-        ({**good, "epoch_id": "0" * 32}, CoherenceSchemaError),
-        ({**good, "incorporated_through_seq": 8}, CoherenceSchemaError),
-        ({**good, "account_scope_id": "b" * 32}, CoherenceAccountMismatchError),
-    ):
-        with pytest.raises(error_type):
-            gov.load_usable_nodes_export_snapshot(
-                snapshot_path, expected_lineage=mismatch
-            )
-
-
-def test_worker_load_rejects_legacy_wrapper(tmp_path):
-    """§13.2: legacy wrappers are bootstrap-only; worker runtime rejects them."""
-    from workflowy_mcp.coherence.errors import CoherenceSchemaError
-
-    legacy = tmp_path / "legacy_nodes_export_snapshot.json"
-    legacy.write_text(
-        json.dumps({"snapshot_timestamp": NOW, "nodes_export": {"nodes": []}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(CoherenceSchemaError):
-        gov.load_usable_nodes_export_snapshot(legacy)
-    usable = gov.load_usable_nodes_export_snapshot(legacy, allow_legacy=True)
-    assert usable["nodes"] == []
 
 
 @async_test
@@ -572,7 +501,6 @@ async def test_phase8_inline_inherits_parent_without_refresh(tmp_path, monkeypat
         raise AssertionError("inline phase8 requested freshness, a child or file bootstrap")
     monkeypatch.setattr(server, "_carto_select_snapshot", forbidden)
     monkeypatch.setattr(gov, "launch_carto_refresh_job", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
     control = CartoJobControl(task=asyncio.current_task())
     context = CartoJobContext(tmp_path / "parent.json", tmp_path, None, control, claim_id="parent-claim")
     with carto_job_scope(context):

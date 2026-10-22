@@ -458,7 +458,8 @@ def test_gc_protects_active_claim_candidate_and_active_job_snapshot(tmp_path, mo
         result=None,
         candidate_snapshot_path=normalize_snapshot_path(candidate),
     )
-    # Active CARTO job naming a snapshot (the lexically newest name).
+    # Historical job metadata no longer pins a snapshot. A newer decoy
+    # keeps max_keep from independently retaining this job-only candidate.
     job_snapshot = _make_snapshot_file(
         snapshot_dir, "20260104-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
     )
@@ -472,10 +473,24 @@ def test_gc_protects_active_claim_candidate_and_active_job_snapshot(tmp_path, mo
         ),
         encoding="utf-8",
     )
+    _make_snapshot_file(
+        snapshot_dir, "20260105-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
+    )
+    if os.environ.get("CUT2B_NEUTRALIZE_JOB_BASIS_GC"):
+        from workflowy_mcp.coherence import snapshot_store
+        real_collect = snapshot_store.collect_protected_snapshot_paths
+
+        def job_pin(*args, **kwargs):
+            protected, diagnostics = real_collect(*args, **kwargs)
+            protected.add(normalize_snapshot_path(job_snapshot))
+            return protected, diagnostics
+
+        monkeypatch.setattr(snapshot_store, "collect_protected_snapshot_paths", job_pin)
     result = client._gc_nodes_export_snapshots_diagnostic(max_keep=1, min_age_seconds=1)
     assert result["aborted"] is False
     assert candidate.exists()
-    assert job_snapshot.exists()
+    assert not job_snapshot.exists(), "historical job-only snapshot must be eligible for GC"
+    assert job_snapshot.name in result["deleted"]
     assert not unreferenced.exists()
     assert unreferenced.name in result["deleted"]
 
@@ -549,9 +564,26 @@ def test_collect_protected_snapshot_paths_never_edits_state(tmp_path, monkeypatc
     client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
     base = _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
     before = {path: path.read_bytes() for path in jobs_root.rglob("*.json")}
-    protected, diagnostics = collect_protected_snapshot_paths(
-        jobs_root, active_candidate_paths=_active_candidate_snapshot_paths(jobs_root),
-    )
+    job = jobs_root / "job-forbidden-read.json"
+    job.write_text(json.dumps({"status": "running", "snapshot_path": base}), encoding="utf-8")
+    before[job] = job.read_bytes()
+    real_open = Path.open
+    opened_jobs = []
+
+    def watched_open(path, *args, **kwargs):
+        if path.parent == jobs_root and path.suffix == ".json":
+            opened_jobs.append(path.name)
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(Path, "open", watched_open)
+        if os.environ.get("CUT2B_NEUTRALIZE_NO_JOB_OPEN"):
+            job.read_text(encoding="utf-8")
+        protected, diagnostics = collect_protected_snapshot_paths(
+            jobs_root, active_candidate_paths=_active_candidate_snapshot_paths(jobs_root),
+        )
+    assert opened_jobs == [], f"collector opened job JSON: {opened_jobs}"
+    assert diagnostics["jobs_read"] == 0
     assert {path: path.read_bytes() for path in jobs_root.rglob("*.json")} == before
     assert diagnostics["abort"] is False
     assert normalize_snapshot_path(base) in protected

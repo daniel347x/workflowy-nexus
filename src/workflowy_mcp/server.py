@@ -80,7 +80,6 @@ from .carto_job_governance import (  # noqa: E402
     finalize_cancelled_job_claim_async,
     finalize_claim_async,
     launch_carto_refresh_job,
-    load_usable_nodes_export_snapshot,
     negative_exact_intent_gate,
     release_q3_leases_async,
 )
@@ -10617,74 +10616,6 @@ def _manifest_base_usable(client) -> bool:
         return True
     except Exception:  # noqa: BLE001 - any lineage fault means refresh required
         return False
-
-
-def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> dict[str, Any]:
-    """Select the manifest-linked snapshot lineage for a governed launch.
-
-    S02 §13.1: reads the current manifest, materializes its base + active
-    journal to head, and returns the explicit snapshot path + epoch +
-    watermark + cache map.  When the active journal tail must be folded into
-    a file basis for the worker, a manifest-linked ``job_basis`` snapshot is
-    materialized (never a manifest base; never advances epoch/floor/head).
-    Newest-timestamp selection is never consulted.
-    Local adoption consumes the materialized payload; the returned worker
-    map uses the independent selected-file read, never published aliases.
-    """
-    from .coherence.schema import read_manifest
-    from .coherence.snapshot_store import (
-        materialize_current_payload,
-        new_snapshot_candidate_path,
-        write_snapshot_candidate,
-    )
-
-    paths = client._coherence_paths()
-    manifest = read_manifest(paths, required=True)
-    assert manifest is not None
-    if manifest.base_snapshot_path is None:
-        raise RuntimeError(
-            "No manifest base snapshot exists; run a cache refresh first."
-        )
-    view = materialize_current_payload(paths, manifest)
-    snapshot_path = view.base_snapshot_path
-    if view.adopted_sequence > view.incorporated_through_seq:
-        snapshot_path = write_snapshot_candidate(
-            new_snapshot_candidate_path(client._get_nodes_export_snapshot_dir()),
-            view.payload,
-            account_scope_id=manifest.account_scope_id,
-            epoch_number=manifest.epoch_number,
-            epoch_id=manifest.epoch_id,
-            incorporated_through_seq=view.adopted_sequence,
-            publication_kind="job_basis",
-        )
-    # The selected lineage is the exact basis consumed by preparation and
-    # handed to the worker, including the skipped-freshness path.  S03: the
-    # launcher's process-local cache adopts it through the ONE lineage-view
-    # adapter (never a direct attribute assignment).
-    client._publish_lineage_view(
-        view.payload,
-        epoch_number=view.epoch_number,
-        epoch_id=view.epoch_id,
-        adopted_sequence=view.adopted_sequence,
-        snapshot_timestamp=view.snapshot_timestamp,
-        account_scope_id=manifest.account_scope_id,
-        clear_dirty=True,
-        ownership="transferred",
-    )
-    usable = load_usable_nodes_export_snapshot(snapshot_path)
-    cache_by_id = {
-        str(node["id"]): node
-        for node in usable["nodes"]
-        if isinstance(node, dict) and node.get("id")
-    }
-    if not cache_by_id:
-        raise RuntimeError("The manifest base snapshot contains no usable nodes.")
-    return {
-        **usable,
-        "cache_by_id": cache_by_id,
-        "freshness_disposition": freshness_disposition,
-        "snapshot_lineage": usable.get("snapshot_lineage"),
-    }
 
 
 # @beacon[

@@ -39,10 +39,11 @@ def _snapshot(path: Path) -> dict:
         "nodes_export": {"nodes": list(_cache().values())},
     }
     gov.atomic_write_json(path, payload)
-    usable = gov.load_usable_nodes_export_snapshot(path)
-    usable["cache_by_id"] = _cache()
-    usable["freshness_disposition"] = "performed"
-    return usable
+    # Selection fixture only: live jobs borrow the publisher map, not a
+    # production worker-loader adapter. Keep metadata needed by this test.
+    return {"snapshot_path": str(path), "payload": payload,
+            "nodes": payload["nodes_export"]["nodes"], "cache_by_id": _cache(),
+            "freshness_disposition": "performed"}
 
 
 def _footprint(tmp_path: Path, name: str = "repo/a.py", root: str = "file", kind: str = "file") -> dict:

@@ -134,7 +134,7 @@ def _fail(message: str, *, path: Any = None) -> None:
 #   id=coherence@snapshot-store,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-snapshot,
 #   kind=ast,
-#   comment=S02 snapshot envelope authority: durable candidate writes, strict v1 lineage validation (legacy accepted bootstrap-only), manifest-base materialization with journal replay, GC protected-set computation, CARTO job lineage dictionaries.,
+#   comment=Durable snapshot-envelope writes, strict lineage validation, manifest-base materialization through S2, and manifest/active-candidate GC protection; no per-job basis snapshot is produced.,
 # ]
 def write_snapshot_candidate(
     path: str | os.PathLike[str],
@@ -326,125 +326,6 @@ def validate_snapshot_lineage(
     return envelope
 
 
-# ---------------------------------------------------------------------------
-# Candidate TOCTOU proof (Waypoint A Stage2-16)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-# @beacon[
-#   id=auto-beacon@CandidateSnapshotProof-8z2n,
-#   role=CandidateSnapshotProof,
-#   slice_labels=mci-epoch-snapshot,
-#   kind=ast,
-# ]
-class CandidateSnapshotProof:
-    """A parsed candidate envelope plus its durable file-identity token.
-
-    The identity token (device, inode, size, mtime_ns) binds the parsed
-    envelope to exactly one on-disk file incarnation: any atomic replace
-    (new inode), in-place rewrite (new mtime), or content change (new
-    size/mtime) produces a different token.  The token is captured AFTER a
-    stability bracket (stat → full read → stat must agree), so the read
-    itself is proven to have observed one consistent file.
-    """
-
-    envelope: SnapshotEnvelope
-    device: int
-    inode: int
-    size: int
-    mtime_ns: int
-
-    def identity(self) -> tuple[int, int, int, int]:
-        return (self.device, self.inode, self.size, self.mtime_ns)
-
-
-def _stat_identity(target: Path) -> tuple[int, int, int, int]:
-    stat = target.stat()
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-
-
-# @beacon[
-#   id=coherence@snapshot-proof,
-#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-snapshot,
-#   kind=ast,
-#   comment=Stage2-16 candidate TOCTOU proof: full candidate-envelope reparse moved OUT of the coherence mutex (the 0.20 s under-mutex span); the mutex verifies only the immutable file identity (device/inode/size/mtime_ns) before lineage validation on the already-parsed envelope — publication is byte-identical to validation, with fail-closed mismatch/deletion detection and error precedence preserved by deferred re-raise.,
-# ]
-def read_candidate_snapshot_proof(
-    path: str | os.PathLike[str],
-) -> CandidateSnapshotProof:
-    """Read and strictly validate a candidate envelope OUTSIDE the mutex.
-
-    Stability bracket: stat → full strict read → stat.  If the file changes
-    across the bracket, fail closed (the caller restarts from a fresh
-    basis).  Returns the parsed envelope bound to its file-identity token;
-    ``verify_candidate_snapshot_identity`` re-checks that token cheaply
-    under the coherence mutex at publication time.
-    """
-
-    target = Path(path)
-    try:
-        before = _stat_identity(target)
-    except OSError as exc:
-        raise CoherenceStateMissingError(
-            "snapshot file does not exist", path=target
-        ) from exc
-    envelope = read_snapshot_envelope(target)
-    after = _stat_identity(target)
-    if after != before:
-        raise CoherenceSchemaError(
-            "candidate snapshot changed during the validation read; discard "
-            "and restart from a fresh basis",
-            path=target,
-        )
-    return CandidateSnapshotProof(
-        envelope=envelope,
-        device=after[0],
-        inode=after[1],
-        size=after[2],
-        mtime_ns=after[3],
-    )
-
-
-# @beacon[
-#   id=auto-beacon@verify_candidate_snapshot_identity-2wlo,
-#   role=verify_candidate_snapshot_identity,
-#   slice_labels=mci-epoch-snapshot,
-#   kind=ast,
-# ]
-def verify_candidate_snapshot_identity(
-    path: str | os.PathLike[str], proof: CandidateSnapshotProof
-) -> None:
-    """In-lock TOCTOU guard: the file about to be published is the exact
-    file incarnation that was validated outside the lock.
-
-    Within the V1 rubric the only actors who could replace the candidate in
-    the validation→publication window are (a) GC / cleanup races — caught
-    by inode/mtime/size change — and (b) a second writer to the
-    claim-owned, timestamp+pid-unique path — none exists by construction.
-    Deliberate metadata-preserving content forgery is manual governance
-    artifact tampering (Tier 3, unsupported).  A deletion is caught by the
-    stat itself.  Fail closed; never weaken validation to save the span.
-    """
-
-    target = Path(path)
-    try:
-        current = _stat_identity(target)
-    except OSError as exc:
-        raise CoherenceStateMissingError(
-            "candidate snapshot was deleted between validation and "
-            "publication (TOCTOU guard); discard and restart from a fresh basis",
-            path=target,
-        ) from exc
-    if current != proof.identity():
-        raise CoherenceSchemaError(
-            "candidate snapshot identity changed between validation and "
-            "publication (TOCTOU guard): the candidate was replaced or "
-            "deleted mid-publish; discard and restart from a fresh basis",
-            path=target,
-        )
-
-
 def load_manifest_base_envelope(
     paths: CoherencePaths, manifest: CoherenceManifest
 ) -> SnapshotEnvelope:
@@ -629,27 +510,12 @@ def select_legacy_bootstrap_candidate(
 # ---------------------------------------------------------------------------
 
 
-def _is_terminal_job_status(status: Any) -> bool:
-    """Terminal classification reuses the audited CARTO status authority."""
-
-    try:
-        return bool(gov.is_carto_job_terminal(status))
-    except Exception:
-        # Conservative fallback: unknown statuses keep snapshots protected.
-        return str(status or "").strip().lower() in {
-            "completed",
-            "completed_with_warnings",
-            "failed",
-            "cancelled",
-        }
-
-
 # @beacon[
 #   id=auto-beacon@collect_protected_snapshot_paths-40iu,
 #   role=collect_protected_snapshot_paths,
 #   slice_labels=mci-epoch-snapshot,
 #   kind=ast,
-#   comment=Protects manifest bases, an immutable active-candidate projection and retained CARTO job bases; never reads publication-ownership files or edits state.,
+#   comment=Protect manifest bases and the immutable active-candidate projection under existing age/count policy; no job-basis or publication-ownership file is read.,
 # ]
 def collect_protected_snapshot_paths(
     jobs_root: str | os.PathLike[str],
@@ -661,11 +527,10 @@ def collect_protected_snapshot_paths(
     Protects:
     - every account manifest's referenced active base (regardless of age);
     - active memory candidates supplied as an immutable projection;
-    - any snapshot named by an active (non-terminal) CARTO job.
 
     A malformed/unreadable manifest makes the whole computation
     conservative: ``diagnostics["abort"]`` is True and callers must delete
-    NOTHING. GC never edits manifests, journals, job claims, or external dirt.
+    NOTHING. GC never opens job JSON or edits durable coherence state.
     """
 
     protected: set[str] = set(active_candidate_paths)
@@ -713,22 +578,4 @@ def collect_protected_snapshot_paths(
                 diagnostics["abort"] = True
                 diagnostics["errors"].append(f"manifest unreadable: {manifest_path}: {exc}")
 
-    # 3. Active CARTO job selected snapshots.
-    try:
-        job_files = sorted(root.glob("*.json")) if root.exists() else []
-    except Exception:  # noqa: BLE001
-        job_files = []
-    for job_file in job_files:
-        try:
-            with job_file.open("r", encoding="utf-8") as handle:
-                job = json.load(handle)
-        except Exception:
-            continue  # not a parseable job file; cannot name a snapshot
-        if not isinstance(job, Mapping):
-            continue
-        status = job.get("status")
-        snapshot_path = job.get("snapshot_path")
-        if status and not _is_terminal_job_status(status) and isinstance(snapshot_path, str) and snapshot_path:
-            protected.add(normalize_snapshot_path(snapshot_path))
-            diagnostics["jobs_read"] += 1
     return protected, diagnostics

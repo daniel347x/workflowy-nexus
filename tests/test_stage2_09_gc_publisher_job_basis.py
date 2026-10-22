@@ -1,8 +1,7 @@
-"""Stage2-09: GC/publisher tasks share the memory candidate projection.
+"""Stage2-09: three GC passes protect old base, active candidate, new base.
 
-The separate job-owner actor and its data-only job-basis edge remain for
-CUT-2B. Three passes still distinguish base, active candidate and job basis
-protection; the empty-projection probe deletes the parked candidate.
+Historical job-basis test names remain; no job-owner process or job GC pin.
+The rendezvous precedes the real publisher's single strict candidate read.
 """
 
 from __future__ import annotations
@@ -12,7 +11,6 @@ import json
 import os
 
 from coherence_harness import make_coherence_root, s02_node, s04_install_base_manifest
-from stage2_harness import REPO, collect_distinct_pids, finish_actor, launch_actor, touch, wait_for_file
 from test_coherence_s02_bootstrap_gc import _make_client
 from test_coherence_s02_refresh_claim import async_test
 
@@ -26,7 +24,6 @@ _API_KEY = "test-key-1234"
 _B0_NAME = "20250101-000000-000001_1_nodes_export_snapshot.json"
 _GARBAGE1_NAME = "20250101-000000-000002_1_nodes_export_snapshot.json"
 _GARBAGE2_NAME = "20250101-000000-000003_1_nodes_export_snapshot.json"
-_JOB_BASIS_NAME = "20250101-000000-000004_1_nodes_export_snapshot.json"
 _GARBAGE3_NAME = "99999999-999999-999999_99999_nodes_export_snapshot.json"
 
 
@@ -35,7 +32,7 @@ def _account() -> str:
 
 
 def _seed(root):
-    """Epoch-0 lineage + controlled-name garbage + the job-basis file."""
+    """Epoch-0 lineage plus controlled-name unreferenced garbage."""
     account = _account()
     paths = make_coherence_root(root, account)
     snapshot_dir = root / "nodes_export_cache"
@@ -45,48 +42,14 @@ def _seed(root):
         str(b0), {"nodes": [s02_node("base")]}, account_scope_id=account,
         epoch_number=0, epoch_id="b" * 32, incorporated_through_seq=0, publication_kind="full_refresh",
     )
-    for name in (_GARBAGE1_NAME, _GARBAGE2_NAME, _JOB_BASIS_NAME):
+    for name in (_GARBAGE1_NAME, _GARBAGE2_NAME):
         (snapshot_dir / name).write_text(json.dumps({"nodes": []}), encoding="utf-8")
     s04_install_base_manifest(paths, base_snapshot_path=str(b0), epoch_id="b" * 32)
-    return paths, snapshot_dir, snapshot_dir / _JOB_BASIS_NAME
-
-
-# The retained job-owner actor writes only the data-only active CARTO job
-# record; its claim/tombstone artifacts retired with CUT-2B 2B-2 (until 2B-4).
-_JOB_OWNER = (
-    "import os, sys, time\n"
-    "from pathlib import Path\n"
-    "import json\n"
-    "from workflowy_mcp import carto_job_governance as gov\n"
-    "root = Path(sys.argv[1])\n"
-    f"BASIS = {_JOB_BASIS_NAME!r}\n"
-    + """
-jobs_root = root / "cartographer_jobs"
-jobs_root.mkdir(parents=True, exist_ok=True)
-basis_path = root / "nodes_export_cache" / BASIS
-job = {
-    "id": "job-basis-job",
-    "kind": "CARTO_REFRESH",
-    "status": "running",
-    "snapshot_path": str(basis_path),
-    "updated_at": gov.utc_now_iso(),
-}
-(jobs_root / "job-basis-job.json").write_text(json.dumps(job), encoding="utf-8")
-(root / "pid_job").write_text(str(os.getpid()), encoding="utf-8")
-(root / "job_ready").write_text("ready", encoding="utf-8")
-end = time.monotonic() + 300
-while not (root / "test_done").exists():
-    if time.monotonic() > end:
-        raise RuntimeError("job-basis actor wait timed out")
-    time.sleep(0.02)
-"""
-)
+    return paths, snapshot_dir
 
 
 async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
-    paths, snapshot_dir, basis_path = _seed(root)
-    touch(root / "pid_parent", str(os.getpid()))
-    job = launch_actor(_JOB_OWNER, str(root), str(REPO))
+    paths, snapshot_dir = _seed(root)
     client = publisher = gc = None
     release_fetch, release_publish = asyncio.Event(), asyncio.Event()
     fetching, publishing = asyncio.Event(), asyncio.Event()
@@ -95,12 +58,11 @@ async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
     done = {index: asyncio.Event() for index in passes}
     results = {}
     try:
-        assert wait_for_file(root / "job_ready", timeout=60)
         client, jobs_root, _ = _make_client(root, monkeypatch)
         monkeypatch.setattr(client, "_get_nodes_export_snapshot_dir", lambda: str(snapshot_dir))
         assert jobs_root == root / "cartographer_jobs"
         if neutralize or os.environ.get("STAGE2_NEUTRALIZE_CLAIM_EDGE"):
-            # Test-only: remove just the candidate projection; base/job edges stay.
+            # Test-only: remove just the candidate projection; base stays.
             monkeypatch.setattr(ra, "_active_candidate_snapshot_paths", lambda jobs_root: frozenset())
         real_publish = ra.publish_epoch
 
@@ -150,7 +112,6 @@ async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
             run[3].set()
             await asyncio.wait_for(done[3].wait(), 120)
         await gc
-        assert len(set(collect_distinct_pids(root, ["parent", "job"]).values())) == 2
         return paths, b1_name, results, pub
     finally:
         release_fetch.set()
@@ -158,8 +119,6 @@ async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
         for event in run.values():
             event.set()
         await asyncio.gather(*(task for task in (publisher, gc) if task is not None), return_exceptions=True)
-        touch(root / "test_done")
-        finish_actor(job, label="retained job owner")
         if client is not None:
             await client.close()
         ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
@@ -170,28 +129,26 @@ async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
 #   role=test_gc_protects_bases_and_job_basis_across_epoch_publication,
 #   slice_labels=mci-harness-tests,
 #   kind=ast,
-#   comment=GC and publisher tasks prove all three base/candidate/job protection passes; the job owner and durable job-basis edge remain a separate process.,
+#   comment=Three GC passes protect old manifest base, active memory candidate before its single parse, and new manifest base; no job-basis owner or GC pin remains.,
 # ]
 @async_test
 async def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path, monkeypatch):
-    """B0 before publish, memory candidate mid-publish, B1 after; job basis throughout."""
+    """Historical name: B0 before publish, candidate before parse, B1 after."""
     paths, b1_name, runs, pub = await _run_gc_publication(tmp_path / "share", monkeypatch)
     run1, run2, run3 = runs[1], runs[2], runs[3]
     assert run1["aborted"] is False
     assert _B0_NAME in run1["protected"]
-    assert sorted(run1["deleted"]) == sorted([_GARBAGE1_NAME, _GARBAGE2_NAME])
-    assert _JOB_BASIS_NAME in run1["kept_recent"] + run1["protected"]
+    assert run1["deleted"] == [_GARBAGE1_NAME]
+    assert _GARBAGE2_NAME in run1["kept_recent"]
     assert run2["aborted"] is False
     assert b1_name in run2["protected"]
     assert _B0_NAME in run2["protected"]
-    assert _JOB_BASIS_NAME in run2["protected"]
-    assert run2["deleted"] == []
+    assert run2["deleted"] == [_GARBAGE2_NAME]
     assert pub["published"] is True
     assert pub["epoch_number"] == 1
     assert read_manifest(paths).epoch_number == 1
     assert run3["aborted"] is False
     assert _B0_NAME in run3["deleted"]
-    assert _JOB_BASIS_NAME in run3["protected"]
     assert b1_name in run3["protected"] + run3["kept_recent"]
 
 
@@ -200,7 +157,7 @@ async def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path
 #   role=test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish,
 #   slice_labels=mci-harness-tests,
 #   kind=ast,
-#   comment=Empty active-candidate projection deletes the parked candidate at GC pass two and the real publisher fails; manifest and retained job-basis edges remain protected.,
+#   comment=Empty active-candidate projection deletes the candidate before the real publisher's single read; publication fails while the old manifest base and epoch survive.,
 # ]
 @async_test
 async def test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish(tmp_path, monkeypatch):
@@ -209,11 +166,10 @@ async def test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_pu
     run1, run2 = runs[1], runs[2]
     assert run1["aborted"] is False
     assert _B0_NAME in run1["protected"]
-    assert sorted(run1["deleted"]) == sorted([_GARBAGE1_NAME, _GARBAGE2_NAME])
+    assert run1["deleted"] == [_GARBAGE1_NAME]
     assert run2["aborted"] is False
     assert b1_name in run2["deleted"]
     assert _B0_NAME in run2["protected"]
-    assert _JOB_BASIS_NAME in run2["protected"]
     assert pub["published"] is False
     assert pub["error"]
     assert read_manifest(paths).epoch_number == 0

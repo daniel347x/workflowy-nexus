@@ -3375,7 +3375,7 @@ async def test_task_core_malformed_result_still_finalizes_exactly_once(task_core
 async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(scrubbed_runtime, monkeypatch):
     from types import SimpleNamespace
     from coherence_harness import make_coherence_root
-    from workflowy_mcp import server
+    from workflowy_mcp import server, carto_job_governance as gov
     from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher
     from workflowy_mcp.coherence.schema import read_manifest, manifest_with_updates, write_manifest
     from workflowy_mcp.coherence import snapshot_store
@@ -3401,8 +3401,8 @@ async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(sc
                              _cache_view_publisher=publisher, _capture_view_and_dirty=capture)
     def forbidden(*args, **kwargs):
         raise AssertionError("live basis loaded or wrote an independent execution snapshot")
-    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
-    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    assert not hasattr(server, "_select_manifest_linked_snapshot")
+    assert not hasattr(gov, "load_usable_nodes_export_snapshot")
     monkeypatch.setattr(snapshot_store, "write_snapshot_candidate", forbidden)
     selected = await server._carto_select_live_basis(client, "skipped")
     assert captured == [view]  # Exactly one welded local capture, no adoption adapter.
@@ -3519,10 +3519,11 @@ async def test_live_basis_uses_one_publisher_without_worker_bootstrap(claimed_ta
     monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", fresh)
     def forbidden(*args, **kwargs):
         raise AssertionError("C08 reached a client constructor or independent worker snapshot bootstrap")
+    assert not hasattr(server, "_select_manifest_linked_snapshot")
+    assert not hasattr(gov, "load_usable_nodes_export_snapshot")
     monkeypatch.setattr(server, "WorkFlowyClient", forbidden)
-    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
-    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
-    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    from workflowy_mcp.coherence import snapshot_store
+    monkeypatch.setattr(snapshot_store, "read_snapshot_envelope", forbidden)
     async def work(**kwargs):
         context = runtime.current_carto_job_context()
         pin = current_operation_cache()
@@ -3599,14 +3600,17 @@ async def test_c08_witness_rejects_bootstrap_and_pin_neutralizations(claimed_tas
     from workflowy_mcp import server
     from workflowy_mcp.coherence import operation_cache
     if mechanism == "worker-bootstrap":
-        # The retired env adapter stays absent; the selector itself is still a
-        # real subject until 2B-4, so the original negative witness remains live.
+        # Retired bootstrap remains a source-copy mutation, never a stub
+        # installed back onto production modules.
         assert not hasattr(server, "_carto_account_scope_and_env"), (
             "retired worker bootstrap env adapter is importable")
-        async def legacy_basis(authority, freshness_disposition):
-            return server._select_manifest_linked_snapshot(authority, freshness_disposition=freshness_disposition)
-        monkeypatch.setattr(server, "_carto_select_live_basis", legacy_basis)
-        message = "independent worker snapshot bootstrap"
+        from test_n07_carto_fences import _job_capability_offenders
+        source = "async def _run_carto_job(spec):\n    return _select_manifest_linked_snapshot(client, freshness_disposition='performed')\n"
+        found = _job_capability_offenders({"src/workflowy_mcp/server.py": source})
+        if os.environ.get("CUT2B_NEUTRALIZE_C08_BOOTSTRAP_TRIPWIRE"):
+            found = []
+        assert any("bootstrap authority" in str(row) for row in found), found
+        return
     elif mechanism == "no-own-overlay":
         monkeypatch.setattr(operation_cache, "_advance_task_snapshot", lambda *args, **kwargs: None)
         message = "C08 own cache write was not visible"

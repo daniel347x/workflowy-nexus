@@ -286,6 +286,8 @@ def test_production_transfer_and_single_engine_ast_fence():
         source = path.read_text(encoding="utf-8")
         if os.environ.get("CUT2B_REINTRODUCE_ADOPTION_BUILDER") and path.name == "cache_view.py":
             source += '\ndef retired_adopter():\n    return CacheView.build(ownership="transferred")\n'
+        if os.environ.get("CUT2B_REINTRODUCE_SNAPSHOT_SELECTOR") and path.name == "server.py":
+            source += '\ndef _select_manifest_linked_snapshot(client):\n    return client._publish_lineage_view(payload, ownership="transferred")\n'
         tree = ast.parse(source)
         assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) and "n01_reference" in ast.unparse(n) for n in ast.walk(tree))
         for node in ast.walk(tree):
@@ -298,7 +300,7 @@ def test_production_transfer_and_single_engine_ast_fence():
                     assert any(k.arg == "ownership" and isinstance(k.value, ast.Constant) and k.value.value == "transferred" for k in node.keywords)
     # Two engine-only builders retired; the sentinel's one build moved intact.
     assert len(builders) == 6
-    assert len(callers) == 4
+    assert len(callers) == 3
     source = ast.parse((root / "coherence" / "snapshot_store.py").read_text())
     s2 = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "materialize_payload_with_records")
     loops = [n for n in ast.walk(s2) if isinstance(n, ast.For)]
@@ -395,19 +397,6 @@ def test_racing_lineage_offer_keeps_local_effect_and_lazy_unrelated_identity(tmp
     assert result.nodes_by_id["a"]["name"] == "own"
     assert result.nodes_by_id["b"]["note"] == "server"
     assert "a" in client._nodes_export_dirty_ids
-
-
-def test_selected_file_basis_is_detached_from_current_cow_chain(tmp_path, monkeypatch):
-    from test_coherence_s03_transition_cow import _make_lineage_client
-    from workflowy_mcp.server import _select_manifest_linked_snapshot
-    client, paths = _make_lineage_client(tmp_path, monkeypatch, nodes=[{"id": "a", "name": "file", "data": {"x": [1]}}])
-    client.publish_local_cache_view(lambda work: work.update(nodes=[dict(work["nodes"][0], name="local")]), reason="selected basis")
-    current = client._cache_view_publisher.capture()
-    selected = _select_manifest_linked_snapshot(client, freshness_disposition="skipped")
-    assert client._cache_view_publisher.capture() is current
-    assert selected["cache_by_id"]["a"]["name"] == "file"
-    selected["cache_by_id"]["a"]["data"]["x"].append(2)
-    assert current.nodes_by_id["a"]["data"]["x"] == [1]
 
 
 @pytest.mark.parametrize("count", [200, 500])

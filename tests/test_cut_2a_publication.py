@@ -699,18 +699,17 @@ with pytest.MonkeyPatch.context() as patch:
 
 @async_test
 async def test_gc_consumes_frozen_active_candidate_projection(tmp_path, monkeypatch):
-    """T09: a thread gets frozen strings only; all three protection edges remain."""
+    """T09: data-only GC gets frozen strings; manifest/candidate edges remain.
+
+    CUT-2B retires only the job-basis pin and its JOB_EDGE neutralization.
+    """
     import json
     from test_coherence_s02_bootstrap_gc import _gc_fixture, _publish_base, _make_snapshot_file
     from workflowy_mcp.coherence import refresh_authority as ra, snapshot_store as store
 
     client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
     base = _publish_base(paths, snapshot_dir, "20250101-000000-000001_pid1_nodes_export_snapshot.json")
-    job_basis = _make_snapshot_file(snapshot_dir, "20250101-000000-000002_pid1_nodes_export_snapshot.json", age_seconds=90000)
     unrelated = _make_snapshot_file(snapshot_dir, "20250101-000000-000003_pid1_nodes_export_snapshot.json", age_seconds=90000)
-    (jobs_root / "active-job.json").write_text(json.dumps({
-        "id": "active-job", "status": "running", "snapshot_path": str(job_basis),
-    }))
     holding, release = asyncio.Event(), asyncio.Event()
     real_publish = ra.publish_epoch
     async def park(**kwargs):
@@ -736,15 +735,9 @@ async def test_gc_consumes_frozen_active_candidate_projection(tmp_path, monkeypa
         _make_snapshot_file(snapshot_dir, "99999999-999999-999999_pid1_nodes_export_snapshot.json")
         def forbidden_accessor(*args, **kwargs):
             raise AssertionError("collector accessed the publication registry")
-        real_collect = store.collect_protected_snapshot_paths
-        def without_job(*args, **kwargs):
-            protected, diagnostic = real_collect(*args, **kwargs)
-            return protected - {store.normalize_snapshot_path(job_basis)}, diagnostic
         with monkeypatch.context() as patch:
             patch.setattr(ra, "_read_publication_record", forbidden_accessor)
             patch.setattr(ra, "_active_candidate_snapshot_paths", lambda root: frozen)
-            if os.environ.get("CUT2A_NEUTRALIZE_GC_JOB_EDGE"):
-                patch.setattr(store, "collect_protected_snapshot_paths", without_job)
             protected, diagnostic = await asyncio.to_thread(
                 store.collect_protected_snapshot_paths, jobs_root, active_candidate_paths=frozen,
             )
@@ -753,7 +746,6 @@ async def test_gc_consumes_frozen_active_candidate_projection(tmp_path, monkeypa
             assert "claims_read" not in diagnostic
             assert candidate.exists() and candidate.name in result["protected"]
             assert Path(base).exists() and store.normalize_snapshot_path(base) in protected
-            assert job_basis.exists() and store.normalize_snapshot_path(job_basis) in protected
             assert not unrelated.exists() and unrelated.name in result["deleted"]
         release.set()
         assert (await owner).status == "published"
