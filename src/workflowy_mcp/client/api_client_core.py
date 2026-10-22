@@ -60,12 +60,10 @@ from ..mutation_lease_governance import build_region_exact_node
 # Workflowy's rate limits are generous but undefined.
 #
 # RESTORED TO 1.0s (2026-08-20) after a write-volume incident: an agent fired
-# several PARALLEL F12 refreshes, each in its own detached worker process, and
-# Workflowy began returning `403 ... code WFB(3)` on every WRITE (create/update)
-# while reads continued to work. This constant is PER-PROCESS, so N detached
-# workers multiply the true write rate by N -- at 0.25s, three workers could
-# issue ~12 writes/second against the API. The prior value was explicitly
-# marked EXPERIMENTAL; it is not worth the risk.
+# parallel F12 refreshes exceeded the account's write rate and Workflowy began
+# returning `403 ... code WFB(3)` on every WRITE while reads still worked.
+# Every daemon task using the shared publisher now uses the same account
+# scheduler; this legacy read-pacing constant is not a second write lane.
 #
 # Phase B supplies the one in-process write scheduler and persisted breaker.
 # This legacy constant is
@@ -73,9 +71,9 @@ from ..mutation_lease_governance import build_region_exact_node
 # pacing; mutating sites must never reintroduce it alongside governed tickets.
 API_RATE_LIMIT_DELAY = 1.0
 
-# Task-local cancellation seam for in-process governed jobs. Detached workers
-# continue to use the client-level callback; a future claimed in-process job can
-# install this probe without cancelling unrelated work that shares the client.
+# Task-local cancellation for a daemon task using the shared publisher:
+# its probe never cancels unrelated work sharing that client. The client-level
+# callback remains available to ordinary API callers.
 _AMBIENT_OPERATION_CANCEL_PROBE: ContextVar[Callable[[], Any] | None] = ContextVar(
     "workflowy_operation_cancel_probe", default=None
 )
@@ -330,10 +328,8 @@ class WorkFlowyClientCore:
         cache **for that instance only** when possible and otherwise mark
         affected UUIDs as dirty.
 
-        Detached workers and other processes (e.g. the MCP server vs a
-        background WEAVE/CARTO worker) maintain separate cache instances.
-        They do not share cache state; each must explicitly refresh or load
-        its own /nodes-export snapshot.
+        A daemon task using the shared publisher sees that publisher's current
+        view. Independently constructed clients still own separate publishers.
     """
 
     def __init__(
@@ -383,9 +379,9 @@ class WorkFlowyClientCore:
         # now READ-ONLY compatibility DERIVATIONS of the publisher's current
         # view (see the properties below) — they are never independently
         # assigned or separately synchronized.  The publisher starts on the
-        # UNPOPULATED sentinel view ("no cache"); warm start, refresh
-        # adoption, job-basis selection, and worker bootstrap publish real
-        # lineage views through ``_publish_lineage_view``, and the surviving
+        # UNPOPULATED sentinel view ("no cache"); warm start and local refresh
+        # publication install real lineage views through ``_publish_lineage_view``,
+        # and the surviving
         # legacy eager patchers publish copy-on-write successors through
         # ``publish_local_cache_view`` (S03 §6.2).
         #
@@ -400,9 +396,9 @@ class WorkFlowyClientCore:
         # effects (before/after field masks over the owned vocabulary,
         # canonical created records, tombstones) accumulated from legacy
         # eager-patch COW publications.  EVERY epoch/lineage publication
-        # route (this client's `_publish_lineage_view` AND the adoption
-        # engine's `_publish_epoch_view`, via the publisher-attached
-        # policy) rebases strict-newer offers through the ONE shared merge
+        # route through this client's `_publish_lineage_view` and its
+        # publisher-attached policy rebases strict-newer offers through the
+        # ONE shared merge
         # authority, so a refresh/epoch publication can never silently
         # erase a just-verified local write, and a later legitimate server
         # value can never be masked forever (every non-clean resolution
@@ -506,7 +502,7 @@ class WorkFlowyClientCore:
     #   id=coherence@client-lineage-adoption,
     #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
     #   kind=ast,
-    #   comment=One lineage-adoption adapter: forward explicit payload ownership into CacheView construction, preserve account/equal-marker/no-regression rules and identity-CAS. Strict-newer offers use the one sparse transition merge; timestamp, dirty evidence and surviving effect store commit atomically with the swap, with publication-kind CREATE evidence unchanged.,
+    #   comment=One local lineage publisher: forward explicit payload ownership into CacheView construction, preserve account/equal-marker/no-regression rules and identity-CAS. Strict-newer offers use the one sparse transition merge; timestamp, dirty evidence and surviving effect store commit atomically with the swap, with publication-kind CREATE evidence unchanged.,
     # ]
     def _publish_lineage_view(
         self,
@@ -522,11 +518,11 @@ class WorkFlowyClientCore:
         discard_dirty: tuple[str, ...] = (),
         ownership: Literal["borrowed", "transferred"] = "borrowed",
     ) -> CacheView:
-        """REAL adoption integration: publish a lineage view with NEW markers.
+        """Publish a local lineage view with NEW markers.
 
-        The one adapter for warm start, the S02 refresh / compat-patch
-        local adoption, CARTO job-basis selection, and worker bootstrap
-        (H2 classes c/e).  Publication is regression-guarded: a locally
+        The one publisher for warm start and S02 refresh / compat-patch
+        publication, shared by every daemon task using the shared publisher.
+        Publication is regression-guarded: a locally
         newer view (higher ``(epoch_number, adopted_sequence)``) is never
         overwritten by an older lineage payload.  The snapshot timestamp
         and any dirty-set bookkeeping commit atomically with the swap.
@@ -1530,12 +1526,11 @@ class WorkFlowyClientCore:
         await self.close()
 
     def set_operation_cancel_callback(self, callback: Any | None) -> None:
-        """Retained process-local probe for legacy detached-worker retry waits.
+        """Client-level cancellation probe retained for ordinary API callers.
 
-        Since N07 daemon Cartographer tasks never call this shared setter:
-        their owning task uses operation_cancel_scope with its own user probe.
-        Legacy worker primitives still set their job-JSON reader here; ordinary
-        MCP/API calls leave it unset, preserving the existing retry behavior.
+        A daemon task using the shared publisher uses operation_cancel_scope
+        with its own user probe, never this shared setter. Ordinary MCP/API
+        calls leave it unset, preserving the existing retry behavior.
         """
         self._operation_cancel_callback = callback
 
@@ -2050,16 +2045,15 @@ class WorkFlowyClientCore:
     #   id=carto-rev-mat@update_cached_node_note,
     #   slice_labels=ra-reconcile,ra-workflowy-cache,carto-rev-markdown-materialize,
     #   kind=ast,
-    #   comment=Patch a single node's NOTE in the in-memory /nodes-export cache WITHOUT calling the Workflowy API. Sibling of update_cached_node_name. Used by F12+4 so the detached CARTO worker (which warm-starts from the on-disk cache snapshot) sees the freshly-written 'Path:' FILE header without a rate-limited /nodes-export refresh. Returns True iff a node was patched.,
+    #   comment=Patch a single node's NOTE in the in-memory /nodes-export cache WITHOUT calling the Workflowy API. Sibling of update_cached_node_name. Used by F12+4 so a daemon task using the shared publisher sees the freshly-written 'Path:' FILE header without a /nodes-export refresh. Returns True iff a node was patched.,
     # ]
     async def update_cached_node_note(self, node_id: str, new_note: str) -> bool:
         """Update the note for a single node in the cached /nodes-export snapshot.
 
         Like ``update_cached_node_name`` but for the note field. Does NOT call
         the Workflowy API; only patches the in-memory cache so that subsequent
-        operations (notably the detached F12+1 CARTO worker, which warm-starts
-        from the on-disk cache snapshot once it is saved) see the up-to-date
-        note without a full /nodes-export refresh.
+        operations, including a daemon task using the shared publisher, see
+        the up-to-date note without a full /nodes-export refresh.
 
         Returns True if a node was updated, False if the cache is missing or
         node_id was not found.
@@ -2582,10 +2576,9 @@ class WorkFlowyClientCore:
 
         Cache semantics:
             This method eagerly updates the /nodes-export cache **for this
-            WorkFlowyClientCore instance only**. Detached workers and other
-            processes have their own in-memory cache snapshots; they will not
-            see this change until they explicitly refresh or load their own
-            cache.
+            WorkFlowyClientCore instance only**. A daemon task using the shared
+            publisher sees the updated view; independently constructed clients
+            retain their own publishers.
         """
         import asyncio
         import time
@@ -2865,9 +2858,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         Cache semantics:
             Best-effort patch of the /nodes-export cache **for this
-            WorkFlowyClientCore instance only**. Other processes (including
-            detached workers) maintain their own cache instances and must
-            refresh separately.
+            WorkFlowyClientCore instance only**. A daemon task using the shared
+            publisher sees the updated view; independently constructed clients
+            retain their own publishers.
         """
         logger = _ClientLogger()
 
@@ -3856,8 +3849,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         Cache semantics:
             Best-effort patch of completion state into the /nodes-export cache
-            **for this WorkFlowyClientCore instance only**. Detached workers and
-            other processes have separate caches.
+            **for this WorkFlowyClientCore instance only**. A daemon task using
+            the shared publisher sees that view; independently constructed
+            clients retain separate publishers.
         """
         logger = _ClientLogger()
         retry_count = 0
@@ -3960,8 +3954,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         Cache semantics:
             Best-effort patch of completion state into the /nodes-export cache
-            **for this WorkFlowyClientCore instance only**. Detached workers and
-            other processes have separate caches.
+            **for this WorkFlowyClientCore instance only**. A daemon task using
+            the shared publisher sees that view; independently constructed
+            clients retain separate publishers.
         """
         logger = _ClientLogger()
         retry_count = 0

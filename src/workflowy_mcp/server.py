@@ -747,12 +747,11 @@ async def _send_ws_json_best_effort(payload: dict[str, Any]) -> bool:
 # pre-flight /nodes-export FRESHNESS reads (PRE/B0/GESTURE) AND post-op cache
 # refreshes are bypassed for the duration of the timer -- freshness ONLY: claim
 # admission, Q3 leases, the write governor, and the breaker are never skipped,
-# and a usable existing snapshot is still required. The detached workers
-# themselves are NOT modified;
-# they still write `cache_refresh_required=true` to their job JSON files. The
+# and a usable existing snapshot is still required. A daemon task using the
+# shared publisher still writes `cache_refresh_required=true` to its job JSON. The
 # server-side `_refresh_carto_job_tracker_once` and `_request_nodes_export_
 # cache_refresh_async` simply no-op while the toggle is active, so completed
-# workers' refresh requests are dropped on the floor by design.
+# tasks' refresh requests are dropped on the floor by design.
 #
 # MULTI-SERVER STATE (June 2026): the skip toggle must be GLOBAL across every
 # MCP server, because under the GLIMPSE broker the server that receives the
@@ -1260,7 +1259,7 @@ async def _await_nodes_export_cache_quiescent(reason: str) -> None:
 #   kind=ast,
 # ]
 def _get_carto_jobs_base_dir() -> str:
-    """Return the detached CARTO job directory.
+    """Return the daemon-task CARTO history directory.
 
     Resolution order:
     1. workflowy_nexus JSON config (`paths.cartographerJobsDir`)
@@ -1622,7 +1621,7 @@ def _carto_job_incarnation(job, job_path):
 #   kind=ast,
 # ]
 def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
-    """Return True when a detached CARTO job should trigger final cache sync."""
+    """Return True when a CARTO task should trigger final cache sync."""
     if "cache_refresh_required" in job:
         # An invalid flag cannot opt a formerly relevant job out of inventory.
         return job.get("cache_refresh_required") is not False
@@ -9826,7 +9825,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     except Exception:  # noqa: BLE001
         pass
 
-    # Reset detached CARTO watcher state on startup so repeated connector
+    # Reset CARTO task watcher state on startup so repeated connector
     # restarts within the same process do not inherit stale in-memory state.
     async with _carto_jobs_lock:
         _carto_jobs_tracker_initialized = False

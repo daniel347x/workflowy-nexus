@@ -363,6 +363,13 @@ BEACON_PROGRAM_EVOLUTION = {
     "update_beacon_from_node",
 }
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
+# §14.3 CF-47/53: only these seven method docstrings lose false worker
+# consumers. Preserve their complete executable AST from the recorded BASE;
+# every other method retains its existing byte pin.
+CLIENT_PROSE_ONLY = frozenset({
+    "_publish_lineage_view", "set_operation_cancel_callback", "update_cached_node_note",
+    "create_node", "update_node", "complete_node", "uncomplete_node",
+})
 CUT2B_GOVERNANCE_DELETIONS = {
     "SpawnRollbackResult", "finalize_cancelled_job_claim", "_merge_job_identity",
     "_transition_to_spawning", "_find_spawn_claim_locked", "_detached_worker_owns_claim",
@@ -514,7 +521,9 @@ def _preservation_parts(sources):
     )
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(
-        name + "\n" + (_without_docstrings(node) if name == "WorkFlowyClientCore.__init__" else text)
+        name + "\n" + (_without_docstrings(node)
+                      if name == "WorkFlowyClientCore.__init__" or name.split(".")[-1] in CLIENT_PROSE_ONLY
+                      else text)
         for name, (node, text) in sorted(client.items())
         if name.startswith("WorkFlowyClientCore.") and name.count(".") == 1
         and name.split(".")[-1] not in CLIENT_MODIFIED
@@ -603,7 +612,7 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
-    "client:other methods": "dc6efad0568f58b636b469d67fb1c939607c0be5be203c91842f775257855915",
+    "client:other methods": "b25f6ea48374e977d0577736dc0c8d60bf1284b87788aee55c7b9c6ef0685f98",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -873,3 +882,14 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         "_governance_cooldowns(jobs_root=paths.jobs_root, now_epoch=now, cooldown_seconds=cooldown_seconds)",
     )
     assert _admission_order_offenders(damaged[gov_path]), "decision-order probe missed"
+
+
+@pytest.mark.parametrize("method", sorted(CLIENT_PROSE_ONLY))
+def test_cut2a_prose_normalization_keeps_executable_bodies_pinned(method):
+    """Each prose-only method still rejects an independent source-copy body edit."""
+    sources = _sources()
+    sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
+    found = _preservation_offenders(sources)
+    if os.getenv("CUT2B_NEUTRALIZE_PROSE_COMPUTATION_PIN"):
+        found = []
+    assert "client:other methods" in found, (method, found)
