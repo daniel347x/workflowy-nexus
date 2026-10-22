@@ -9,7 +9,11 @@ const read = file => fs.readFileSync(path.join(dir,file),'utf8');
 const bytes = fs.readFileSync(path.join(__dirname,'fixtures/md-row-list/baseline.json'));
 const baseline = JSON.parse(bytes);
 let checks = 0;
-function check(label,fn) { fn(); checks++; console.log('ok   '+label); }
+const only = process.argv.find(s=>s.startsWith('--only='));
+function check(label,fn) {
+  if (only && !label.includes(only.slice(7))) return;
+  fn(); checks++; console.log('ok   '+label);
+}
 check('fixed locale/timezone',()=>{
   assert.strictEqual(new Intl.DateTimeFormat().resolvedOptions().locale,'en-US');
   assert.strictEqual(process.env.TZ,baseline.provenance.timezone);
@@ -30,6 +34,10 @@ if (legacy) {
   check('one added export',()=>{
     assert(Object.isFrozen(ctx.GlimpseMd));
     assert.deepStrictEqual(Object.keys(ctx.GlimpseMd).sort(),['compileSourceSearch','escapeHtml','renderRowList','sourceHtml','toHtml']);
+    assert.strictEqual(ctx.GlimpseMd.renderRowList(null,[],{}),undefined);
+    const empty = {innerHTML:'stale'};
+    assert.strictEqual(ctx.GlimpseMd.renderRowList(empty,[],{}),undefined);
+    assert.strictEqual(empty.innerHTML,'');
   });
   for (const c of baseline.cases) {
     check('shared oracle: '+c.name,()=>assert.deepStrictEqual(run(client,c,shared),c.expected));
@@ -54,6 +62,13 @@ if (legacy) {
     assert.strictEqual(shared.split('function renderRowList(').length-1,1);
     assert(!hostCss(client).includes('.glimpse-md-dock-'));
     assert(!client.includes("'#glimpse-md-dock-panel .glimpse-md-dock-"));
+  });
+  check('dock delegate state binding',()=>{
+    const body = extract(client,'renderDockedList');
+    for (const text of ['GlimpseMd.renderRowList(dockedListEl, dockedListRows, {',
+      'sortBy: getMdPreviewSortBy()', 'sortDir: getMdPreviewSortDir()',
+      'selected: dockedSelectedIndices', 'primary: dockedSelectedIndex',
+      'onClick: handleDockRowClick', 'markdownEmoji: MARKDOWN_EMOJI']) assert(body.includes(text),text);
   });
   check('scope class and manifest',()=>{
     assert(client.includes("list.classList.add('glimpse-md-row-list');"));

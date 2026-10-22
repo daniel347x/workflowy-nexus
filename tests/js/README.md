@@ -4,6 +4,7 @@ The repo's dependency-free JavaScript harnesses live here:
 
 - `test_dock_source_view.js` — docked Markdown Source-view + find-in-source.
 - `test_md_render_fixture.js` — shared GlimpseMd API and real dock delegates against immutable pre-extraction HTML/search-state data using the extension's marked/KaTeX; CSS migration, manifest order and single-owner checks.
+- `test_md_row_list_fixture.js` — shared row painter, real dock delegate and canonical-name alias against immutable pre-move DOM/event/reference/CSS data; one owner, guides, scope class and load order.
 - `test_lens_modal_parity.js` — LensSpec modal carrier/timeout parity.
 - `test_carto_heartbeat_widget.js` — compact CARTO heartbeat triage and old-payload compatibility.
 - `test_saved_tabs_export_import.js` — Saved Tabs (Tier-0) export/import pure functions: the one-payload-format assembly (`{alias,title,spec}` — no page url since U02; older url-carrying payloads still parse) byte-diffed against the 10 harvested tab specs, the 4-way row classification, tolerant import parse, label derivation, and the exact-match group_id pre-validation.
@@ -18,6 +19,7 @@ The repo's dependency-free JavaScript harnesses live here:
 ```
 node tests/js/test_dock_source_view.js
 node tests/js/test_md_render_fixture.js
+node tests/js/test_md_row_list_fixture.js
 node tests/js/test_lens_modal_parity.js
 node tests/js/test_carto_heartbeat_widget.js
 node tests/js/test_saved_tabs_export_import.js
@@ -58,3 +60,11 @@ Shared modules such as `glimpse-md-render.js` are loaded directly in a Node VM.
 `fixtures/md-render/baseline.json` is immutable output captured from commit
 `8dd6e0f` before extraction (provenance, source SHA-256 and capture command are
 inside); it is not regenerated from the shared implementation during tests.
+
+`fixtures/md-row-list/baseline.json` similarly captures the untouched `0c56c96`
+row painter/helpers and emitted row CSS before their move. Its capture script
+also supplies the dependency-free document shim and extraction utilities (no
+copied production painter). See its README for fixed locale/timezone, immutable
+hash, original replay and event/reference coverage. Row styles now live only
+under `.glimpse-md-row-list` in the shared CSS; the original B1 host inventory
+is still checked as retained panel rules plus these scope-normalized row rules.

@@ -44,3 +44,14 @@ delegate and single-owner checks fail before extraction. After extraction the
 normal harness compares shared API, real delegate and canonical-name inputs
 against the same immutable data. This proves offline fidelity, not physical
 iPhone acceptance or the presence of live-DOM icons on canonical daemon rows.
+
+Explicit sensitivity/replay command (not part of the normal fixture run):
+
+```
+node tests/js/fixtures/md-row-list/check-mutations.js
+```
+
+It changes only ignored throwaway copies under `tests/.runs/s2-row-mutations`, kills guide,
+depth-spacing, selection-marker, tooltip, day-separator and delegate-state
+mutants, and independently checks pre-move API/delegate/owner/class/CSS failures
+alongside passing original-byte replay. Logs remain in that ignored directory.

@@ -55,7 +55,7 @@ const dockFactory = new Function('GlimpseMd', 'state', `
     state:()=>({count:dockedSourceSearchCount,current:dockedSourceSearchCurrent})};`);
 check('frozen shared API', () => {
   assert(Object.isFrozen(api));
-  assert.deepStrictEqual(Object.keys(api).sort(), ['compileSourceSearch','escapeHtml','sourceHtml','toHtml']);
+  assert.deepStrictEqual(Object.keys(api).sort(), ['compileSourceSearch','escapeHtml','renderRowList','sourceHtml','toHtml']);
 });
 for (const c of fixture.cases) {
   context.marked = c.marked === 'absent' ? undefined : c.marked === 'throw' ? {parse(){throw Error('fixture');}} : marked;
@@ -129,12 +129,15 @@ const arrayStart = client.indexOf('style.textContent = [', styleStart) + 'style.
 const arrayEnd = client.indexOf("].join('\\n')", arrayStart) + "].join('\\n')".length;
 const hostCss = vm.runInNewContext(client.slice(arrayStart, arrayEnd));
 check('render CSS migration: only ID to class; box sizing explicit', () => {
-  const rules = cssRules(read('glimpse-md-render.css'));
+  const rules = cssRules(read('glimpse-md-render.css')).filter(r=>!r.includes('.glimpse-md-row-list'));
   assert.strictEqual(rules.shift(), '.glimpse-md-render, .glimpse-md-render * { box-sizing: border-box; }');
   assert.strictEqual(rules.join('\n'), fixture.renderCss.replace(/#glimpse-md-dock-render/g, '.glimpse-md-render'));
 });
 check('host rules unchanged; no render rules left in injected array', () => {
-  assert.strictEqual(cssRules(hostCss).join('\n'), fixture.hostCss);
+  const rowRules = cssRules(read('glimpse-md-render.css'))
+    .filter(r=>r.includes('.glimpse-md-row-list .glimpse-md-dock-'))
+    .map(r=>r.replace(/\.glimpse-md-row-list/g, '#glimpse-md-dock-panel'));
+  assert.strictEqual([...cssRules(hostCss), ...rowRules].join('\n'), fixture.hostCss);
   assert(!/glimpse-md-dock-render|glimpse-md-render|glimpse-dock-src-hit/.test(hostCss));
 });
 check('render class, retained ID, inline host geometry', () => {

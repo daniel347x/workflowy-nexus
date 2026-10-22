@@ -16794,7 +16794,7 @@
   //   id=glimpse-md-dock@ensure-panel,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Builds the docked split MD-preview panel DOM once and wires splitter drag + arrow-key list nav; keeps host panel/list styles and geometry here while the retained render ID also carries .glimpse-md-render for the shared render-only stylesheet.,
+  //   comment=Builds the docked split MD-preview panel DOM once and wires splitter drag + arrow-key list nav; keeps panel box sizing and host geometry here with .glimpse-md-render and .glimpse-md-row-list scopes for the shared render/row stylesheet.,
   // ]
   function ensureDockedMarkdownPanel() {
     if (dockedPanelEl) return dockedPanelEl;
@@ -17643,6 +17643,7 @@
 
     // ---- List region (top) ----
     const list = document.createElement('div');
+    list.classList.add('glimpse-md-row-list');
     list.style.overflowY = 'auto';
     // Horizontal scrollbar appears when node text runs off the right (no word
     // wrap by design). Cheap to enable; gives a bottom scrollbar for free.
@@ -17809,96 +17810,13 @@
     statusFooter.style.userSelect = 'text';
     panel.appendChild(statusFooter);
 
-    // Inject host-owned panel/list styles. Render rules live only in
-    // glimpse-md-render.css, loaded by the manifest for .glimpse-md-render.
+    // Inject only panel-wide box sizing. Render and row-list rules live in
+    // glimpse-md-render.css under .glimpse-md-render / .glimpse-md-row-list.
     if (!document.getElementById('glimpse-md-dock-style')) {
       const style = document.createElement('style');
       style.id = 'glimpse-md-dock-style';
       style.textContent = [
         '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row {',
-        // white-space:pre + no wrap: long node text runs off to the right (by
-        // design). The list region scrolls horizontally (overflow-x:auto on
-        // the list container) so a bottom scrollbar appears when needed.
-        '  display: block; white-space: pre; cursor: pointer; font-size: 12.5px;',
-        '  padding: 1px 8px 1px 0;',
-        '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
-        '  color: #cdd2d8; border-left: 3px solid transparent;',
-        // position:relative makes the row the containing block for its
-        // ::before indent-guide overlay (below). No effect on the row's own
-        // layout; no positioned descendants existed before this.
-        '  position: relative;',
-        '}',
-        // INDENT GUIDES (Dan, 2026): dim per-depth vertical lines in the
-        // tree-view list so the eye can track when deeply-nested content
-        // backs out to a shallower level (and line up peers vs children
-        // without scrolling). Drawn on a row ::before overlay spanning the
-        // full row height (top:0/bottom:0 -> perfectly continuous lines down
-        // a block); its width is depth * 14px via the --glimpseDockDepth
-        // custom property set per row in renderDockedList (INDENT_PX there
-        // must stay 14 to match the gradient period here -- keep in sync).
-        // left:10px skips the 10px selection-marker column. A 6-HUE SUBDUED
-        // RAINBOW (Dan, 2026 follow-up: same dimness, one muted color per
-        // level so the eye can follow a single guide down a deep block):
-        // six repeating gradients, each an 84px (6-level) period with its
-        // 1px line at its own level offset -- level N's hue cycles every 6
-        // levels. A soft neutral brighter tick every 4th level (56px
-        // cadence) rides on top, preserving the brightness rhythm without
-        // erasing the hues. Purely
-        // presentational: pointer-events:none, zero layout impact, and a
-        // pseudo-element is NOT a DOM child, so row identity, click
-        // handling, marker querySelectors, and child structure are all
-        // untouched. Depth-0 rows get width 0 (no guides), which is correct.
-        '#glimpse-md-dock-panel .glimpse-md-dock-row::before {',
-        '  content: ""; position: absolute; top: 0; bottom: 0; pointer-events: none;',
-        '  left: 10px; width: calc(var(--glimpseDockDepth, 0) * 14px);',
-        '  background-image:',
-        // Brighter neutral tick every 4th level (56px cadence), kept ON TOP
-        // (first layer) at a soft alpha so it lifts every 4th guide without
-        // erasing the hue beneath it.
-        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, rgba(205,216,232,0.20) 55px, rgba(205,216,232,0.20) 56px),',
-        // 6-hue subdued rainbow: each layer is an 84px period (6 levels x
-        // 14px) with its 1px line at its own level offset, so level N gets
-        // hue (N mod 6). Muted pastels at ~the same low alpha as before, so
-        // the overall dimness is unchanged -- only the hue varies per level.
-        '    repeating-linear-gradient(to right, transparent 0, transparent 13px, hsla(205,48%,66%,0.20) 13px, hsla(205,48%,66%,0.20) 14px, transparent 14px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 27px, hsla(150,40%,60%,0.20) 27px, hsla(150,40%,60%,0.20) 28px, transparent 28px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 41px, hsla(45,45%,62%,0.20) 41px, hsla(45,45%,62%,0.20) 42px, transparent 42px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, hsla(15,50%,66%,0.20) 55px, hsla(15,50%,66%,0.20) 56px, transparent 56px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 69px, hsla(275,40%,70%,0.20) 69px, hsla(275,40%,70%,0.20) 70px, transparent 70px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 83px, hsla(185,40%,58%,0.20) 83px, hsla(185,40%,58%,0.20) 84px);',
-        '}',
-        // Markdown-heading bullet glyph: slightly smaller, dimmer, with a
-        // guaranteed trailing space so it never abuts the node text.
-        '#glimpse-md-dock-panel .glimpse-md-dock-bullet {',
-        '  font-size: 0.8em; color: #8a9099;',
-        '}',
-        // Haloed bullet: node has HIDDEN descendants. We draw a soft glowing
-        // ring around the bullet (mimicking Workflowy's own halo) using a
-        // radial-style box-shadow + a brighter bullet color, instead of a
-        // different glyph. inline-block + tight padding gives the shadow room
-        // to form a ring rather than a smear.
-        '#glimpse-md-dock-panel .glimpse-md-dock-bullet--halo {',
-        '  color: #cfe6ff;',
-        '  border-radius: 50%;',
-        '  box-shadow: 0 0 0 3px rgba(102,179,255,0.35), 0 0 4px 2px rgba(102,179,255,0.45);',
-        '}',
-        '#glimpse-md-dock-panel .glimpse-md-dock-icon {',
-        '  display: inline-block; margin-right: 5px;',
-        '}',
-        // The markdown-file icon should not be shrunk (emoji renders better at
-        // full size); only the plain bullet is reduced via the bullet class.
-        '#glimpse-md-dock-panel .glimpse-md-dock-label { }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row:hover { background: rgba(255,255,255,0.05); }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row.selected {',
-        '  background: rgba(102,179,255,0.16); color: #f5f6f8;',
-        '  border-left: 3px solid #66b3ff;',
-        '}',
-        // The column-0 selection marker glyph: a small glowing ball pinned at
-        // absolute character zero, replacing reliance on Workflowy's caret.
-        '#glimpse-md-dock-panel .glimpse-md-dock-marker {',
-        '  display: inline-block; width: 10px; color: #66b3ff;',
-        '}',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -18406,213 +18324,21 @@
     }
   }
 
-  // TIMELINE / HOVER helpers (Feature 1+2, Dan 2026). Presentation-only: they
-  // format a node's own timestamp for the row hover tooltip and compute the
-  // LOCAL-day ordinal/label that drives the leaf-driven day-change separators
-  // in renderDockedList. Timestamps are epoch-SECONDS (server-joined from the
-  // /nodes-export cache); NOTHING here touches selection/occurrence identity.
-  function formatDockTimestamp(epochSec, label) {
-    try {
-      const d = new Date(epochSec * 1000);
-      const s = d.toLocaleString(undefined, {
-        year: 'numeric', month: 'short', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      return label ? (label + ': ' + s) : s;
-    } catch (e) { return ''; }
-  }
-  function localDayOrdinal(epochSec) {
-    // Days since epoch in the viewer's LOCAL timezone (so a day boundary is
-    // local midnight). Used only for the monotonic 'has the day advanced?'
-    // comparison that gates a separator; never for identity.
-    const ms = epochSec * 1000;
-    const d = new Date(ms);
-    return Math.floor((ms - d.getTimezoneOffset() * 60000) / 86400000);
-  }
-  function localDayLabel(epochSec) {
-    try {
-      return new Date(epochSec * 1000).toLocaleDateString(undefined, {
-        weekday: 'short', year: 'numeric', month: 'short', day: '2-digit',
-      });
-    } catch (e) { return ''; }
-  }
-
-  // Render the flat list rows into the list region. Each row is indented by
-  // its depth and carries a column-0 marker slot (the glowing ball appears on
-  // the selected row only). Clicking a row selects it (never enters edit
-  // mode — the list is inert).
+  // Delegate row painting to the shared owner; selection and DOM enrichment
+  // stay host-owned, with the same row references and click callback.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedList-oxcg,
   //   role=__lambdao_1.renderDockedList,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
+  //   comment=Delegates row painting to GlimpseMd.renderRowList with the dock's list/sort/selection/click/emoji state; shared painter preserves DOM and _rowEl effects.,
   // ]
   function renderDockedList() {
     if (!dockedListEl) return;
-    dockedListEl.innerHTML = '';
-    const INDENT_PX = 14;
-    // TIMELINE/HOVER sort context (Feature 1+2). The hover tooltip shows each
-    // node's OWN timestamp on the active axis (created sort -> created;
-    // modified sort -> modified; unsorted -> created). The day-change timeline
-    // is drawn ONLY under a chronological sort, and ONLY leaf rows drive it.
-    const _tlSortBy = getMdPreviewSortBy();     // 'none' | 'created' | 'modified'
-    const _tlSortDir = getMdPreviewSortDir();   // 'asc' | 'desc'
-    const _tlOn = (_tlSortBy === 'created' || _tlSortBy === 'modified');
-    let _tlLastDayOrd = null;                    // monotonic day cursor
-    dockedListRows.forEach((row, idx) => {
-      const rowEl = document.createElement('div');
-      rowEl.className = 'glimpse-md-dock-row';
-      // Row layout (left → right):
-      //   [marker]  selection dot, pinned at TRUE column 0 (NOT indented)
-      //   [indent]  per-depth spacer
-      //   [icon]    \ud83d\udcd8 for md-file, bullet for md heading node, blank otherwise
-      //   [label]   raw node text (no wrap; overflows right)
-      // paddingLeft stays 0 so the marker truly sits at column 0; indentation
-      // is achieved by an inline spacer span instead.
-      rowEl.style.paddingLeft = '0';
-
-      const marker = document.createElement('span');
-      marker.className = 'glimpse-md-dock-marker';
-      // PHASE 1 MULTI-SELECT (ap:MULTISEL): a list REBUILD must restore the
-      // FULL multi-selection, not just the primary row. Paint the marker from
-      // dockedSelectedIndices (the set) exactly as updateDockRowMarkers does --
-      // filled dot for the primary (dockedSelectedIndex), hollow dot for other
-      // selected rows, blank otherwise -- and re-apply the '.selected' CLASS to
-      // every set member. Previously this line consulted ONLY
-      // dockedSelectedIndex, so any rebuild between gestures silently dropped
-      // every non-primary selection's marker AND class (and left the fresh
-      // rowEl without the .selected class entirely), desyncing the set from the
-      // DOM -- the root of the 'picked 4, DOM shows 2' bug and the downstream
-      // focus:null whole-tree fallback.
-      const _isSelInSet = (dockedSelectedIndices && dockedSelectedIndices.has(idx));
-      const _isPrimary = (idx === dockedSelectedIndex);
-      marker.textContent = _isPrimary ? '\u25CF' : (_isSelInSet ? '\u25CB' : '\u00A0');
-
-      const indent = document.createElement('span');
-      indent.className = 'glimpse-md-dock-indent';
-      indent.style.display = 'inline-block';
-      indent.style.width = `${row.depth * INDENT_PX}px`;
-      // INDENT GUIDES: hand the row's depth to the ::before guide overlay via
-      // a custom property (see the .glimpse-md-dock-row::before CSS rule).
-      // INDENT_PX (14) must stay in sync with that rule's 14px/56px periods.
-      rowEl.style.setProperty('--glimpseDockDepth', String(row.depth || 0));
-
-      const icon = document.createElement('span');
-      icon.className = 'glimpse-md-dock-icon';
-      // row.collapsed is really "has HIDDEN descendants" (see
-      // detectCollapsedChildren). When true we add the halo ring class onto
-      // WHATEVER icon glyph this row uses, so the haloed-bullet visual is
-      // consistent across ALL node kinds, not just in-file Markdown headings.
-      var hasHidden = !!row.collapsed;
-      if (row.kind === 'mdfile') {
-        // Markdown FILE node: keep the file icon; add the halo when it has
-        // hidden descendants too.
-        icon.textContent = MARKDOWN_EMOJI;
-        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
-      } else if (row.kind === 'mdnode') {
-        // In-file Markdown heading node: a normal small bullet, haloed when
-        // it has hidden descendants (mimicking Workflowy's haloed bullet).
-        icon.textContent = '\u2022';
-        icon.classList.add('glimpse-md-dock-bullet');
-        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
-      } else {
-        // Non-Markdown node: normally NO icon. But if it has hidden
-        // descendants, show a dimmer bullet WITH the halo so hidden content
-        // is indicated consistently here too. Leaf / fully-shown non-md
-        // nodes stay icon-free.
-        if (hasHidden) {
-          icon.textContent = '\u2022';
-          icon.classList.add('glimpse-md-dock-bullet');
-          icon.classList.add('glimpse-md-dock-bullet--halo');
-        } else {
-          icon.textContent = '';
-        }
-      }
-
-      const label = document.createElement('span');
-      label.className = 'glimpse-md-dock-label';
-      label.textContent = row.text || '\u00A0';
-
-      // Re-apply the selection highlight class on rebuild for EVERY set member
-      // (see the multi-select marker note above).
-      if (_isSelInSet || _isPrimary) rowEl.classList.add('selected');
-      rowEl.appendChild(marker);
-      rowEl.appendChild(indent);
-      rowEl.appendChild(icon);
-      rowEl.appendChild(label);
-      rowEl.addEventListener('click', (e) => {
-        e.stopPropagation();
-        // PHASE 1 MULTI-SELECT (ap:MULTISEL): a modified click (Ctrl/Cmd toggle
-        // or Shift range) enters/extends a multi-selection in SLICE mode; a
-        // plain click is single-select (byte-for-byte the prior behavior).
-        handleDockRowClick(idx, e);
-        if (dockedListEl) dockedListEl.focus();
-      });
-      // HOVER TOOLTIP (Feature 1): the node's OWN timestamp on the active axis,
-      // human-readable down to the second. Applies to ALL rows -- a branch row
-      // correctly shows its own (possibly months-old) timestamp. Unsorted
-      // defaults to the creation timestamp.
-      const _hoverTs = (_tlSortBy === 'modified') ? row.modified : row.created;
-      if (typeof _hoverTs === 'number' && _hoverTs > 0) {
-        rowEl.title = formatDockTimestamp(
-          _hoverTs, (_tlSortBy === 'modified') ? 'Modified' : 'Created');
-      }
-
-      // TIMELINE DAY-SEPARATOR (Feature 2): LEAF rows ONLY, chronological sort
-      // ONLY. A leaf is a row with no deeper row immediately following it (the
-      // established contiguous-depth-run rule -- see frozenSubtreeHasFollowing
-      // Node). When a leaf's LOCAL day advances in the sort direction, insert a
-      // thin full-width rule with a tiny left-aligned day label IMMEDIATELY
-      // BEFORE that leaf -- never keyed to or positioned around branch rows.
-      // The separator is PURELY PRESENTATIONAL: it is NOT an entry in
-      // dockedListRows, has no _rowEl / click handler, and never affects
-      // selection, occurrence, multi-select, or per-row re-projection. The
-      // monotonic 'advanced' guard makes the timeline immune to any
-      // non-monotonic blip (e.g. a modified-sort leaf whose own mtime trails
-      // its branch-max sort key) -- it can never render a backward day line.
-      if (_tlOn) {
-        const _next = dockedListRows[idx + 1];
-        const _isLeaf = !_next ||
-          (typeof _next.depth === 'number' && _next.depth <= row.depth);
-        const _tlTs = (_tlSortBy === 'modified') ? row.modified : row.created;
-        if (_isLeaf && typeof _tlTs === 'number' && _tlTs > 0) {
-          const _ord = localDayOrdinal(_tlTs);
-          let _advanced;
-          if (_tlLastDayOrd === null) _advanced = true;
-          else _advanced = (_tlSortDir === 'desc')
-            ? (_ord < _tlLastDayOrd) : (_ord > _tlLastDayOrd);
-          if (_advanced) {
-            const sep = document.createElement('div');
-            sep.className = 'glimpse-md-dock-daysep';
-            sep.style.display = 'flex';
-            sep.style.alignItems = 'center';
-            sep.style.gap = '6px';
-            sep.style.margin = '5px 0 1px 0';
-            sep.style.pointerEvents = 'none';
-            sep.style.userSelect = 'none';
-            const lab = document.createElement('span');
-            lab.className = 'glimpse-md-dock-daysep-label';
-            lab.textContent = localDayLabel(_tlTs);
-            lab.style.flex = '0 0 auto';
-            lab.style.fontSize = '9px';
-            lab.style.fontWeight = '600';
-            lab.style.whiteSpace = 'nowrap';
-            lab.style.color = 'rgba(120,140,170,0.95)';
-            lab.style.letterSpacing = '0.3px';
-            const line = document.createElement('span');
-            line.style.flex = '1 1 auto';
-            line.style.height = '0';
-            line.style.borderTop = '1px solid rgba(120,140,170,0.4)';
-            sep.appendChild(lab);
-            sep.appendChild(line);
-            dockedListEl.appendChild(sep);
-            _tlLastDayOrd = _ord;
-          }
-        }
-      }
-
-      row._rowEl = rowEl;
-      dockedListEl.appendChild(rowEl);
+    GlimpseMd.renderRowList(dockedListEl, dockedListRows, {
+      sortBy: getMdPreviewSortBy(), sortDir: getMdPreviewSortDir(),
+      selected: dockedSelectedIndices, primary: dockedSelectedIndex,
+      onClick: handleDockRowClick, markdownEmoji: MARKDOWN_EMOJI,
     });
   }
 
