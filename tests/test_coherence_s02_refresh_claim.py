@@ -29,7 +29,6 @@ from workflowy_mcp.coherence import (
     run_full_refresh,
 )
 from workflowy_mcp.coherence.errors import RefreshClaimError
-from workflowy_mcp.coherence.paths import coherence_lock
 from workflowy_mcp.coherence.refresh_authority import (
     _read_publication_record,
     _store_publication_record,
@@ -339,10 +338,9 @@ async def test_exact_token_guard_rejects_foreign_phase_write(tmp_path):
     from workflowy_mcp.coherence.errors import ManifestConflictError
 
     with pytest.raises(ManifestConflictError):
-        with coherence_lock(paths):
-            _store_publication_record(
-                paths, replace(claim, status="settling"), expected_claim_id="not-the-claim"
-            )
+        _store_publication_record(
+            paths, replace(claim, status="settling"), expected_claim_id="not-the-claim"
+        )
 
 
 @async_test

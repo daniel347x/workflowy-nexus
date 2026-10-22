@@ -7,7 +7,7 @@ Two closed holes locked here:
    (an epoch publication + journal retirement landing BETWEEN the trigger's
    manifest observation and its record stats used to raise CheckpointError
    out of a durably sealed mutation).  The observation and the file facts
-   are now captured under ONE coherence-mutex hold.
+    are now adjacent run-to-completion observations on the daemon loop.
 2. ``seal_verified_journal_transaction`` never propagates checkpoint
    scheduling/maintenance failure once the journal record and manifest head
    are durable — the seal still reports published/recovered, a bounded
@@ -17,7 +17,9 @@ Two closed holes locked here:
 from __future__ import annotations
 
 import asyncio
-import threading
+import ast
+import inspect
+import os
 from pathlib import Path
 
 from coherence_harness import (
@@ -56,17 +58,10 @@ def _based_manifest(paths, tmp_path: Path, *, nodes=None):
 def test_epoch_publication_and_retirement_between_observation_and_stats_never_fails_seal(
     tmp_path: Path, monkeypatch
 ):
-    """Force an epoch publication + old-record retirement between the
-    trigger's manifest observation and its record stats: the seal returns
-    success, the journal head includes the transaction, and no barrier is
-    raised.
+    """A call_soon publisher cannot interleave inside the synchronous pair.
 
-    PRE-FIX: the trigger holds no mutex, so the cooperating rotation
-    completes and retires the observed records inside the stats window —
-    ``_light_tail_stats`` raises CheckpointError out of the sealer and the
-    durably sealed mutation FAILS.  POST-FIX: the observation+stats pair is
-    atomic under the coherence mutex, so the rotation can only land before
-    or after the pair; the seal succeeds either way.
+    Runtime ordering retains the durable seal/epoch/barrier observations;
+    the static half rejects introducing a scheduling suspension in the pair.
     """
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
@@ -75,37 +70,23 @@ def test_epoch_publication_and_retirement_between_observation_and_stats_never_fa
 
     real_stats = checkpoint_module._light_tail_stats
     armed = {"once": True}
-    rotation_done = threading.Event()
-
-    def _concurrent_rotation():
-        # A cooperating publisher: publishes epoch E+1 through the REAL
-        # rotation authority (which physically retires the incorporated
-        # records as part of its post-publish bookkeeping).  Post-fix it is
-        # EXCLUDED from the trigger's observation window by the held mutex
-        # and completes only after the pair is captured; a lock-busy outcome
-        # is an equally valid exclusion.
-        from workflowy_mcp.coherence.errors import CoherenceLockError
-
-        try:
-            asyncio.run(
-                run_checkpoint_rotation(
-                    paths, snapshot_dir=_snapshot_dir(tmp_path), config=config
-                )
-            )
-        except CoherenceLockError:
-            pass
-        finally:
-            rotation_done.set()
+    racers, events = [], []
+    async def _concurrent_rotation():
+        events.append("rotation")
+        return await run_checkpoint_rotation(paths, snapshot_dir=_snapshot_dir(tmp_path), config=config)
 
     def _racing_stats(p, manifest):
-        if armed["once"]:
+        first_observation = armed["once"]
+        if first_observation:
             armed["once"] = False
-            rotator = threading.Thread(target=_concurrent_rotation, daemon=True)
-            rotator.start()
-            # Pre-fix the rotation completes within this join; post-fix it is
-            # excluded by the held mutex until after the pair is captured.
-            rotator.join(timeout=3)
-        return real_stats(p, manifest)
+            asyncio.get_running_loop().call_soon(
+                lambda: racers.append(asyncio.create_task(_concurrent_rotation()))
+            )
+        result = real_stats(p, manifest)
+        if first_observation:
+            events.append("stats")
+            assert "rotation" not in events
+        return result
 
     monkeypatch.setattr(checkpoint_module, "_light_tail_stats", _racing_stats)
 
@@ -122,11 +103,14 @@ def test_epoch_publication_and_retirement_between_observation_and_stats_never_fa
         seal = s04_append(
             paths, transaction_id="tx-trigger-race", checkpoint_request=_hook
         )
+        events.append("seal")
         task = spawned[0] if spawned else None
         if task is not None:
             # The scheduled maintenance completes (any non-due/published/
             # deferred disposition is acceptable here).
             await task
+        await asyncio.sleep(0)
+        await asyncio.gather(*racers)
         return seal
 
     seal = asyncio.run(_scenario())
@@ -143,8 +127,12 @@ def test_epoch_publication_and_retirement_between_observation_and_stats_never_fa
         or (paths.journal_dir / "00000000000000000004.json").exists()
     )
     assert manifest.dirty_status.active is False
-    # Clean teardown of the racing rotation.
-    assert rotation_done.wait(timeout=15)
+    assert events.index("stats") < events.index("seal") < events.index("rotation")
+    source = inspect.getsource(request_checkpoint_if_due)
+    if os.environ.get("CUT2B_NEUTRALIZE_SPLIT_CHECKPOINT_OBSERVATION"):
+        source = source.replace("    stats = _light_tail_stats", "    await asyncio.sleep(0)\n    stats = _light_tail_stats", 1)
+    tree = ast.parse(source)
+    assert not any(isinstance(node, (ast.Await, ast.AsyncWith, ast.AsyncFor)) for node in ast.walk(tree)), "checkpoint observation can suspend"
 
 
 def test_checkpoint_hook_failure_never_propagates_and_never_dirties(

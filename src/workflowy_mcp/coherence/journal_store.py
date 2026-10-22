@@ -50,7 +50,6 @@ from .effects import (
 from .errors import (
     CoherenceAccountMismatchError,
     CoherenceError,
-    CoherenceLockError,
     CoherenceSchemaError,
     EffectValidationError,
     JournalIntegrityError,
@@ -58,7 +57,7 @@ from .errors import (
 )
 from .paths import (
     CoherencePaths,
-    coherence_lock,
+    _coherence_lock_for,
     journal_record_filename,
     parse_journal_record_filename,
 )
@@ -438,17 +437,11 @@ def inspect_active_journal_tail(
     )
 
 
-# The retirement path runs INLINE from async checkpoint/full-refresh/compat-
-# patch bodies. Its coherence-mutex attempt is nonblocking (one try, zero
-# wait); a busy mutex defers the warning-only pass without stalling the loop.
-_RETIREMENT_MUTEX_TIMEOUT_SECONDS = 0.0
-
-
 # @beacon[
 #   id=coherence@journal-retirement,
 #   slice_labels=ra-coherence,ra-coherence-journal,carto-governance,mci-journal-tail,
 #   kind=ast,
-#   comment=S04 physical journal retirement (§10.7): capture the CURRENT durable floor and exact below-floor paths under a nonblocking coherence-mutex attempt; a busy mutex defers the entire warning-only pass. Delete outside the mutex after exact-path/sequence recheck. The floor never moves backward; adopters hold the mutex while copying. Cleanup failure warns and leaves retryable residue, never hard-dirties an already coherent epoch. Applies to checkpoint, full-refresh and compat-patch cuts; CUT-1 removed lease-reference deferral and its admission-mutex stage.,
+#   comment=Captures the current durable floor without waiting; a held in-process coherence lock defers the warning-only pass. Exact below-floor paths are retired afterward; residue never hard-dirties an already coherent epoch.,
 # ]
 def retire_incorporated_journal_records(
     paths: CoherencePaths,
@@ -457,25 +450,11 @@ def retire_incorporated_journal_records(
 ) -> tuple[int, list[str]]:
     """Physically retire incorporated (below-floor) journal record files.
 
-    The SYNCHRONIZATION CONTRACT (§10.7/A5): under the coherence mutex, read
-    the CURRENT durable manifest floor and capture the exact below-floor
-    record paths eligible for retirement; release the mutex; delete those
-    immutable files outside it.  A sequence at or above the captured floor
-    is NEVER deleted (re-checked per file).  Safety: the floor never moves
-    backward; S03 adopters copy/read the records they require while HOLDING
-    the coherence mutex; a process entering adoption after publication sees
-    the new epoch/base; a Windows sharing failure merely leaves retryable
-    residue.
-
-    The coherence-mutex floor-capture attempt is
-    NON-BLOCKING (one try, zero wait).  This warning-only retirement path
-    is called inline from async checkpoint/full-refresh/compat-patch
-    bodies, and a synchronous wait behind a contended coherence mutex
-    would stall the event loop. A busy coherence mutex defers the ENTIRE pass (nothing is
-    retired; eligibility was never computed) with a distinct diagnostic;
-    the next checkpoint/refresh/seal-open pass retries.  Only BUSY is
-    handled in-band — a broken/unavailable mutex keeps its pre-existing
-    propagation into the callers' warning channels.
+    Observe the short in-process coherence lock without waiting. If held,
+    defer before any manifest or directory read. Otherwise current-floor and
+    eligible-path capture runs synchronously to completion on the loop; exact
+    below-floor deletion follows. The floor never moves backward and a
+    sequence at or above it is never deleted (re-checked per file).
 
     Crash after manifest publication but before retirement is harmless;
     crash before manifest publication retires nothing.  Cleanup failure
@@ -483,30 +462,20 @@ def retire_incorporated_journal_records(
     coherent.  Returns ``(retired_count, warnings)``.
     """
 
-    try:
-        with coherence_lock(
-            paths, timeout_seconds=_RETIREMENT_MUTEX_TIMEOUT_SECONDS
-        ):
-            manifest = read_manifest(paths, required=True)
-            assert manifest is not None
-            floor = manifest.journal_floor_seq
-            eligible: list[Path] = []
-            if paths.journal_dir.exists():
-                for entry in sorted(paths.journal_dir.iterdir()):
-                    sequence = parse_journal_record_filename(entry.name)
-                    if sequence is not None and sequence < floor:
-                        eligible.append(entry)
-    except CoherenceLockError as exc:
-        if exc.busy:
-            # Chain 2 (A1): busy — defer the ENTIRE warning-only pass to
-            # the next run rather than stalling an async caller's event
-            # loop behind the contention ceiling.  Fail-closed in effect:
-            # eligibility was never computed, so nothing is retired.
-            return 0, [
-                "journal retirement deferred: coherence.mutex busy; the "
-                "warning-only pass defers to the next run"
-            ]
-        raise
+    if _coherence_lock_for(paths).locked():
+        return 0, [
+            "journal retirement deferred: coherence lock busy; the "
+            "warning-only pass defers to the next run"
+        ]
+    manifest = read_manifest(paths, required=True)
+    assert manifest is not None
+    floor = manifest.journal_floor_seq
+    eligible: list[Path] = []
+    if paths.journal_dir.exists():
+        for entry in sorted(paths.journal_dir.iterdir()):
+            sequence = parse_journal_record_filename(entry.name)
+            if sequence is not None and sequence < floor:
+                eligible.append(entry)
     retired = 0
     warnings: list[str] = []
     for path in eligible:
@@ -535,7 +504,7 @@ def retire_incorporated_journal_records(
 #   id=coherence@journal-append,
 #   slice_labels=carto-governance,mci-journal-commit,
 #   kind=ast,
-#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3); the append's in-lock LINEAGE CONTEXT (actual pre-attempt manifest journal head + account/epoch, plus the attempted sequence as a distinct value) is stamped onto every caller-supplied failure so the sealer's DirtyBarrierPublicationError carries real lineage coordinates with no second manifest read (Remediation Chain 4).,
+#   comment=S01 physical journal commit protocol: single-loop run-to-completion validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3); the append's transaction LINEAGE CONTEXT (actual pre-attempt manifest journal head + account/epoch, plus the attempted sequence as a distinct value) is stamped onto every caller-supplied failure so the sealer's DirtyBarrierPublicationError carries real lineage coordinates with no second manifest read (Remediation Chain 4).,
 # ]
 def append_journal_transaction(
     paths: CoherencePaths,
@@ -552,141 +521,137 @@ def append_journal_transaction(
 ) -> tuple[JournalTransaction, CoherenceManifest]:
     """Append one verified semantic transaction to the journal.
 
-    S01 may create/append records only through tests or explicit internal
-    calls — no current CRUD/cache path is wired to this journal (S03
-    activates replay/adoption; S07+ activate mutation publication).
+    Synchronous single-loop transaction; no suspension separates validation,
+    recovery, allocation and publication. No current CRUD/cache path is wired
+    to this journal; N08a owns activation.
     """
 
-    with coherence_lock(paths):
-        manifest = read_manifest(paths, required=True)
-        assert manifest is not None
-        _validate_committed_range(paths, manifest)
-        manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
+    manifest = read_manifest(paths, required=True)
+    assert manifest is not None
+    _validate_committed_range(paths, manifest)
+    manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
 
-        next_sequence = manifest.journal_head_seq + 1
-        try:
-            validated_effects = validate_transaction_effects(effects, cache_by_id, mode=mode)
-            record = JournalTransaction(
-                schema_version=1,
-                account_scope_id=manifest.account_scope_id,
-                sequence=next_sequence,
-                previous_sequence=manifest.journal_head_seq,
-                transaction_id=transaction_id or new_transaction_id(),
-                published_epoch_id=manifest.epoch_id,
-                operation_kind=operation_kind,
-                committed_at=committed_at or utc_now(),
-                producer=producer,
-                verification=tuple(verification),
-                effects=validated_effects,
-            )
-        except (EffectValidationError, CoherenceSchemaError) as exc:
-            # Verified-record construction failure stamping (S04 Remediation
-            # Chain 3, work-order item 1): the failure arose from the
-            # CALLER's new-transaction validation/construction region —
-            # never from EXISTING manifest/journal lineage (the read /
-            # committed-range / orphan-recovery steps above carry NO stamp
-            # and propagate as their original typed errors, invariant 6).
-            # The sealer hard-dirties stamped failures as
-            # verified_effect_unpublishable BEFORE returning the failure;
-            # the exception TYPE is preserved.
-            exc.verified_record_construction_failed = True
-            # Lineage-context threading (S04 Remediation Chain 4, work-order
-            # item 4): the append already holds the strictly-read manifest
-            # under the lock, so stamp the ACTUAL pre-attempt manifest
-            # journal head + account/epoch and the ATTEMPTED sequence as a
-            # distinct value — the sealer's DirtyBarrierPublicationError can
-            # then carry real lineage coordinates with NO second manifest
-            # read or speculative rewrite.
-            exc.manifest_journal_head_seq = manifest.journal_head_seq
-            exc.manifest_account_scope_id = manifest.account_scope_id
-            exc.manifest_epoch_id = manifest.epoch_id
-            exc.attempted_journal_sequence = next_sequence
-            raise
+    next_sequence = manifest.journal_head_seq + 1
+    try:
+        validated_effects = validate_transaction_effects(effects, cache_by_id, mode=mode)
+        record = JournalTransaction(
+            schema_version=1,
+            account_scope_id=manifest.account_scope_id,
+            sequence=next_sequence,
+            previous_sequence=manifest.journal_head_seq,
+            transaction_id=transaction_id or new_transaction_id(),
+            published_epoch_id=manifest.epoch_id,
+            operation_kind=operation_kind,
+            committed_at=committed_at or utc_now(),
+            producer=producer,
+            verification=tuple(verification),
+            effects=validated_effects,
+        )
+    except (EffectValidationError, CoherenceSchemaError) as exc:
+        # Verified-record construction failure stamping (S04 Remediation
+        # Chain 3, work-order item 1): the failure arose from the
+        # CALLER's new-transaction validation/construction region —
+        # never from EXISTING manifest/journal lineage (the read /
+        # committed-range / orphan-recovery steps above carry NO stamp
+        # and propagate as their original typed errors, invariant 6).
+        # The sealer hard-dirties stamped failures as
+        # verified_effect_unpublishable BEFORE returning the failure;
+        # the exception TYPE is preserved.
+        exc.verified_record_construction_failed = True
+        # Lineage-context threading (S04 Remediation Chain 4, work-order
+        # item 4): the transaction retains the strictly-read manifest,
+        # so stamp the ACTUAL pre-attempt manifest journal head + account/epoch
+        # and the ATTEMPTED sequence as a distinct value — the sealer's
+        # DirtyBarrierPublicationError can carry real lineage coordinates
+        # with NO second manifest read or speculative rewrite.
+        exc.manifest_journal_head_seq = manifest.journal_head_seq
+        exc.manifest_account_scope_id = manifest.account_scope_id
+        exc.manifest_epoch_id = manifest.epoch_id
+        exc.attempted_journal_sequence = next_sequence
+        raise
 
-        # 6. Durably write the complete immutable record file FIRST.
-        record_path = paths.journal_dir / journal_record_filename(next_sequence)
-        try:
-            atomic_write_json_durable(record_path, record.to_dict(), fs_ops=fs_ops)
-        except JournalPublicationError as exc:
-            # Attempted-identity preservation (S04 Remediation Chain 2): the
-            # ATTEMPTED SEQUENCE must ride EVERY post-record append failure
-            # so the sealer's recovery can identify the exact transaction
-            # without depending on the durable layer's error shape (a bare
-            # JournalPublicationError — e.g. the harness's InjectedFault —
-            # does not reliably carry it).  The exception TYPE is preserved
-            # (S01 fault tests assert the exact injected seam).
-            exc.sequence = next_sequence
-            # Phase-aware exact-record durability evidence (Remediation
-            # Chain 2 Round 2, item 1): the failure surfaced from the
-            # record-write step, so the exact record is durable EXACTLY
-            # when its atomic replace landed.  The final path was absent
-            # before this write (orphan recovery ran under this same held
-            # lock and nothing exists above the head), so file presence
-            # here is proof that OUR record — never another transaction's —
-            # occupies the attempted sequence.  Sequence ALLOCATION alone
-            # is never durable ownership.
-            exc.record_durable = record_path.exists()
-            # Lineage-context threading (Remediation Chain 4, item 4): the
-            # ACTUAL pre-attempt manifest head + account/epoch ride the
-            # failure; exc.sequence remains the ATTEMPTED sequence.
-            exc.manifest_journal_head_seq = manifest.journal_head_seq
-            exc.manifest_account_scope_id = manifest.account_scope_id
-            exc.manifest_epoch_id = manifest.epoch_id
-            raise
-        except Exception as exc:
-            wrapped = JournalPublicationError(
-                f"journal record publication failed before durability: {exc}",
-                path=record_path,
-                epoch_id=manifest.epoch_id,
-                sequence=next_sequence,
-            )
-            wrapped.record_durable = record_path.exists()
-            # Lineage-context threading (Remediation Chain 4, item 4).
-            wrapped.manifest_journal_head_seq = manifest.journal_head_seq
-            wrapped.manifest_account_scope_id = manifest.account_scope_id
-            wrapped.manifest_epoch_id = manifest.epoch_id
-            raise wrapped from exc
+    # 6. Durably write the complete immutable record file FIRST.
+    record_path = paths.journal_dir / journal_record_filename(next_sequence)
+    try:
+        atomic_write_json_durable(record_path, record.to_dict(), fs_ops=fs_ops)
+    except JournalPublicationError as exc:
+        # Attempted-identity preservation (S04 Remediation Chain 2): the
+        # ATTEMPTED SEQUENCE must ride EVERY post-record append failure
+        # so the sealer's recovery can identify the exact transaction
+        # without depending on the durable layer's error shape (a bare
+        # JournalPublicationError — e.g. the harness's InjectedFault —
+        # does not reliably carry it).  The exception TYPE is preserved
+        # (S01 fault tests assert the exact injected seam).
+        exc.sequence = next_sequence
+        # Phase-aware exact-record durability evidence (Remediation
+        # Chain 2 Round 2, item 1): the failure surfaced from the
+        # record-write step, so the exact record is durable EXACTLY
+        # when its atomic replace landed. The final path was absent
+        # before this synchronous transaction, so file presence here proves
+        # OUR record — never another transaction's — occupies the sequence.
+        # Sequence ALLOCATION alone is never durable ownership.
+        exc.record_durable = record_path.exists()
+        # Lineage-context threading (Remediation Chain 4, item 4): the
+        # ACTUAL pre-attempt manifest head + account/epoch ride the
+        # failure; exc.sequence remains the ATTEMPTED sequence.
+        exc.manifest_journal_head_seq = manifest.journal_head_seq
+        exc.manifest_account_scope_id = manifest.account_scope_id
+        exc.manifest_epoch_id = manifest.epoch_id
+        raise
+    except Exception as exc:
+        wrapped = JournalPublicationError(
+            f"journal record publication failed before durability: {exc}",
+            path=record_path,
+            epoch_id=manifest.epoch_id,
+            sequence=next_sequence,
+        )
+        wrapped.record_durable = record_path.exists()
+        # Lineage-context threading (Remediation Chain 4, item 4).
+        wrapped.manifest_journal_head_seq = manifest.journal_head_seq
+        wrapped.manifest_account_scope_id = manifest.account_scope_id
+        wrapped.manifest_epoch_id = manifest.epoch_id
+        raise wrapped from exc
 
-        # 7. Only after record durability, advance the manifest head.
-        try:
-            new_manifest = write_manifest(
-                paths,
-                manifest_with_updates(manifest, journal_head_seq=next_sequence),
-                expected_epoch_id=manifest.epoch_id,
-                expected_head_seq=manifest.journal_head_seq,
-                fs_ops=fs_ops,
-            )
-        except JournalIntegrityError:
-            raise
-        except JournalPublicationError as exc:
-            # Same attempted-sequence preservation on the head-advancement
-            # failure (the record IS durable above head: leave it as
-            # recoverable evidence — a later locked open adopts it exactly
-            # once).  Type preserved for the S01/S02 injected-fault seams.
-            exc.sequence = next_sequence
-            # The record write COMPLETED before this failure: the exact
-            # record is durably occupied at the attempted sequence
-            # (phase-aware durability evidence, Remediation Chain 2
-            # Round 2, item 1).
-            exc.record_durable = True
-            # Lineage-context threading (Remediation Chain 4, item 4): the
-            # ACTUAL pre-attempt manifest head + account/epoch ride the
-            # failure; exc.sequence remains the ATTEMPTED sequence.
-            exc.manifest_journal_head_seq = manifest.journal_head_seq
-            exc.manifest_account_scope_id = manifest.account_scope_id
-            exc.manifest_epoch_id = manifest.epoch_id
-            raise
-        except Exception as exc:
-            wrapped = JournalPublicationError(
-                f"manifest head publication failed after durable record write: {exc}",
-                path=paths.manifest_path,
-                epoch_id=manifest.epoch_id,
-                sequence=next_sequence,
-            )
-            wrapped.record_durable = True
-            # Lineage-context threading (Remediation Chain 4, item 4).
-            wrapped.manifest_journal_head_seq = manifest.journal_head_seq
-            wrapped.manifest_account_scope_id = manifest.account_scope_id
-            wrapped.manifest_epoch_id = manifest.epoch_id
-            raise wrapped from exc
-        return record, new_manifest
+    # 7. Only after record durability, advance the manifest head.
+    try:
+        new_manifest = write_manifest(
+            paths,
+            manifest_with_updates(manifest, journal_head_seq=next_sequence),
+            expected_epoch_id=manifest.epoch_id,
+            expected_head_seq=manifest.journal_head_seq,
+            fs_ops=fs_ops,
+        )
+    except JournalIntegrityError:
+        raise
+    except JournalPublicationError as exc:
+        # Same attempted-sequence preservation on the head-advancement
+        # failure (the record IS durable above head: leave it as
+        # recoverable evidence — a later journal open adopts it exactly
+        # once). Type preserved for the S01/S02 injected-fault seams.
+        exc.sequence = next_sequence
+        # The record write COMPLETED before this failure: the exact
+        # record is durably occupied at the attempted sequence
+        # (phase-aware durability evidence, Remediation Chain 2
+        # Round 2, item 1).
+        exc.record_durable = True
+        # Lineage-context threading (Remediation Chain 4, item 4): the
+        # ACTUAL pre-attempt manifest head + account/epoch ride the
+        # failure; exc.sequence remains the ATTEMPTED sequence.
+        exc.manifest_journal_head_seq = manifest.journal_head_seq
+        exc.manifest_account_scope_id = manifest.account_scope_id
+        exc.manifest_epoch_id = manifest.epoch_id
+        raise
+    except Exception as exc:
+        wrapped = JournalPublicationError(
+            f"manifest head publication failed after durable record write: {exc}",
+            path=paths.manifest_path,
+            epoch_id=manifest.epoch_id,
+            sequence=next_sequence,
+        )
+        wrapped.record_durable = True
+        # Lineage-context threading (Remediation Chain 4, item 4).
+        wrapped.manifest_journal_head_seq = manifest.journal_head_seq
+        wrapped.manifest_account_scope_id = manifest.account_scope_id
+        wrapped.manifest_epoch_id = manifest.epoch_id
+        raise wrapped from exc
+    return record, new_manifest

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import pytest
 from test_cut_2a_publication import _publication_records_cleanup
 
@@ -248,47 +249,33 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path, monkeypatch):
         foreign = expected_claim_id is not None and (
             current is None or current.claim_id != expected_claim_id
         )
+        if os.environ.get("CUT2B_NEUTRALIZE_PUBLICATION_TOKEN"):
+            expected_claim_id = None
         result = real_store(paths_arg, record, expected_claim_id=expected_claim_id)
         if foreign:
             foreign_stores.append(expected_claim_id)
         return result
     monkeypatch.setattr(authority, "_store_publication_record", observe_store)
 
-    real_write = checkpoint_module.write_snapshot_candidate
+    real_phase = checkpoint_module._write_claim_status
     raced = {"done": False}
 
-    def _write_and_publish_refresh(*args, **kwargs):
-        if not raced["done"]:
+    async def _phase_and_publish_refresh(paths_arg, record, status, **changes):
+        # Existing async phase boundary, outside the short lock and after the
+        # candidate was written; no production seam or worker loop is added.
+        if status == "materializing" and changes.get("candidate_snapshot_path") and not raced["done"]:
             raced["done"] = True
-            import threading
-
             payload = s02_make_export([s02_node("a")])
+            current = _read_publication_record(paths)
+            assert current is not None
+            await real_phase(paths, current, "failed", result={"fixture_turnover": True})
+            await run_full_refresh(
+                paths=paths, fetch=s02_fetch(payload), refresh_kind="system",
+                settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path), sleep=RecordedSleep(),
+            )
+        return await real_phase(paths_arg, record, status, **changes)
 
-            def _refresh():
-                # Fixture turnover: terminalize the checkpoint's record, then
-                # win the next acquisition and publish E+1.
-                current = _read_publication_record(paths)
-                if current is not None:
-                    asyncio.run(_write_claim_status(
-                        paths, current, "failed", result={"fixture_turnover": True},
-                    ))
-                asyncio.run(
-                    run_full_refresh(
-                        paths=paths,
-                        fetch=s02_fetch(payload),
-                        refresh_kind="system",
-                        settle_seconds=0,
-                        snapshot_dir=_snapshot_dir(tmp_path),
-                        sleep=RecordedSleep(),
-                    )
-                )
-
-            thread = threading.Thread(target=_refresh)
-            thread.start()
-            thread.join()
-        return real_write(*args, **kwargs)
-
-    checkpoint_module.write_snapshot_candidate = _write_and_publish_refresh
+    checkpoint_module._write_claim_status = _phase_and_publish_refresh
     try:
         result = asyncio.run(
             run_checkpoint_rotation(
@@ -298,7 +285,7 @@ def test_stale_basis_epoch_rejection_discards_candidate(tmp_path, monkeypatch):
             )
         )
     finally:
-        checkpoint_module.write_snapshot_candidate = real_write
+        checkpoint_module._write_claim_status = real_phase
     # The raced checkpoint defers (its exact-token guard rejects the replaced
     # claim); the refresh's epoch is authoritative; nothing is hard dirt.
     assert result.status == "deferred_publisher_busy", result.warnings

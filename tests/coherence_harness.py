@@ -86,7 +86,6 @@ def seed_publication_record(
     **overrides: Any,
 ) -> Any:
     """Seed only the private memory carrier in an isolated fixture root."""
-    from workflowy_mcp.coherence.paths import coherence_lock
     from workflowy_mcp.coherence.refresh_authority import (
         _PublicationRecord,
         _store_publication_record,
@@ -101,37 +100,50 @@ def seed_publication_record(
         utc_now,
     )
 
-    with coherence_lock(paths):
-        manifest = read_manifest(paths, required=True)
-        dirt = read_external_dirt(paths)
-        if cut_token is None and refresh_kind in FULL_REFRESH_KINDS:
-            cut_token = RefreshCutToken(
-                account_scope_id=manifest.account_scope_id,
-                epoch_number=manifest.epoch_number,
-                epoch_id=manifest.epoch_id,
-                journal_head_seq=manifest.journal_head_seq,
-                hard_barrier_generation=manifest.dirty_status.generation,
-                external_dirt_generation=dirt.generation,
-                captured_at=utc_now(),
-            )
-        fields = dict(
+    manifest = read_manifest(paths, required=True)
+    dirt = read_external_dirt(paths)
+    if cut_token is None and refresh_kind in FULL_REFRESH_KINDS:
+        cut_token = RefreshCutToken(
             account_scope_id=manifest.account_scope_id,
-            claim_id=new_claim_id(),
-            refresh_kind=refresh_kind,
-            status=status,
-            cut_token=cut_token,
-            requested_hard_generation=manifest.dirty_status.generation if manifest.dirty_status.active else 0,
-            requested_external_generation=dirt.generation if dirt.active else 0,
-            target_epoch_number=manifest.epoch_number + 1,
-            target_epoch_id=new_epoch_id(),
-            started_at=utc_now(),
-            updated_at=utc_now(),
-            result=None,
-            candidate_snapshot_path=candidate_snapshot_path,
-            basis_head_seq=basis_head_seq,
+            epoch_number=manifest.epoch_number,
+            epoch_id=manifest.epoch_id,
+            journal_head_seq=manifest.journal_head_seq,
+            hard_barrier_generation=manifest.dirty_status.generation,
+            external_dirt_generation=dirt.generation,
+            captured_at=utc_now(),
         )
-        fields.update(overrides)
-        return _store_publication_record(paths, _PublicationRecord(**fields))
+    fields = dict(
+        account_scope_id=manifest.account_scope_id,
+        claim_id=new_claim_id(),
+        refresh_kind=refresh_kind,
+        status=status,
+        cut_token=cut_token,
+        requested_hard_generation=manifest.dirty_status.generation if manifest.dirty_status.active else 0,
+        requested_external_generation=dirt.generation if dirt.active else 0,
+        target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id=new_epoch_id(),
+        started_at=utc_now(),
+        updated_at=utc_now(),
+        result=None,
+        candidate_snapshot_path=candidate_snapshot_path,
+        basis_head_seq=basis_head_seq,
+    )
+    fields.update(overrides)
+    return _store_publication_record(paths, _PublicationRecord(**fields))
+
+
+def cut2b_neutralize_barrier_advance(monkeypatch) -> None:
+    """Test-only counterfactual of the real generation rule, never a product hook."""
+    if not os.environ.get("CUT2B_NEUTRALIZE_BARRIER_ADVANCE"):
+        return
+    import inspect
+    from workflowy_mcp.coherence import barrier
+    source = inspect.getsource(barrier._raise_global_dirty_barrier_locked)
+    old = "generation=active.generation + 1"
+    assert old in source
+    namespace = dict(vars(barrier))
+    exec(compile(source.replace(old, "generation=active.generation + 2", 1), "<cut2b-barrier-advance>", "exec"), namespace)
+    monkeypatch.setattr(barrier, "_raise_global_dirty_barrier_locked", namespace["_raise_global_dirty_barrier_locked"])
 
 
 def publish_fixture_head(client: Any, paths: CoherencePaths) -> Any:

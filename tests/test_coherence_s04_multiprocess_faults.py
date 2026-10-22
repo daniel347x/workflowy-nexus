@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -488,34 +489,32 @@ def test_kill_at_record_write_commits_nothing_and_raises_no_barrier(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_barrier_and_append_serialize_without_lost_state(tmp_path):
-    """IN-PROCESS THREAD serialization (honest label, S04 Remediation Chain 2):
-    useful thread-level coverage of the mutex discipline; the GENUINE
-    cross-process twin (barrier raiser + journal appender as separate live
-    subprocesses) lives in tests/test_coherence_s04_multiprocess_acceptance.py."""
+def test_barrier_and_append_serialize_without_lost_state(tmp_path, monkeypatch):
+    """Five synchronous appends and three barriers interleave only between tasks."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     errors: list[BaseException] = []
-    from coherence_harness import s04_append
+    from coherence_harness import cut2b_neutralize_barrier_advance, s04_append
+    cut2b_neutralize_barrier_advance(monkeypatch)
 
-    def _appends() -> None:
+    async def _appends() -> None:
         try:
             for _ in range(5):
                 s04_append(paths)
+                await asyncio.sleep(0)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    def _barriers() -> None:
+    async def _barriers() -> None:
         try:
             for index in range(3):
                 s04_raise_barrier(paths, transaction_id=f"tx-concurrent-{index}")
+                await asyncio.sleep(0)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    threads = [threading.Thread(target=_appends), threading.Thread(target=_barriers)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    async def scenario():
+        await asyncio.gather(_appends(), _barriers())
+    asyncio.run(scenario())
     assert errors == []
     manifest = read_manifest(paths, required=True)
     assert manifest.journal_head_seq == 5
@@ -525,28 +524,43 @@ def test_barrier_and_append_serialize_without_lost_state(tmp_path):
     assert _journal_sequences(paths) == [1, 2, 3, 4, 5]
 
 
-def test_concurrent_rotations_publish_exactly_once(tmp_path):
-    """IN-PROCESS THREAD one-flight coverage (honest label, S04 Remediation
-    Chain 2): the GENUINE cross-process twin (two checkpoint requesters as
-    separate live subprocesses sharing the fixed claim) lives in
-    tests/test_coherence_s04_multiprocess_acceptance.py."""
+def test_concurrent_rotations_publish_exactly_once(tmp_path, monkeypatch):
+    """Two loop tasks: one active record admits exactly one checkpoint owner."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
     outcomes: list = []
     errors: list[BaseException] = []
 
-    def _rotate_sync() -> None:
+    from workflowy_mcp.coherence import checkpoint as cp
+    real_phase = cp._write_claim_status
+    async def scenario():
+        parked, release = asyncio.Event(), asyncio.Event()
+        first = True
+        async def phase(paths_arg, record, status, **changes):
+            nonlocal first
+            if first and changes.get("candidate_snapshot_path"):
+                first = False
+                parked.set()
+                await release.wait()
+            return await real_phase(paths_arg, record, status, **changes)
+        monkeypatch.setattr(cp, "_write_claim_status", phase)
+        async def rotate():
+            return await cp.run_checkpoint_rotation(
+                paths, snapshot_dir=_snapshot_dir(tmp_path), config=s04_checkpoint_config(record_threshold=2),
+            )
+        owner = asyncio.create_task(rotate())
         try:
-            outcomes.append(_rotate(paths, tmp_path))
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    threads = [threading.Thread(target=_rotate_sync) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+            await parked.wait()
+            if os.environ.get("CUT2B_NEUTRALIZE_PUBLICATION_RECORD"):
+                monkeypatch.setattr(cp, "_read_publication_record", lambda paths: None)
+            contender = await rotate()
+            assert contender.status == "deferred_publisher_busy", "second task acquired while first record was active"
+            outcomes.append(contender)
+        finally:
+            release.set()
+            outcomes.append(await owner)
+    asyncio.run(scenario())
     assert errors == []
     statuses = sorted(result.status for result in outcomes)
     # Exactly ONE publication (the other racer either defers on the live

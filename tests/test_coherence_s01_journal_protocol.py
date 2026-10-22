@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -225,51 +226,40 @@ def test_manifest_fault_before_replace_keeps_orphan_evidence(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Concurrent real processes — one contiguous stream per account
+# Same-loop task interleaving — one contiguous stream per account
 # ---------------------------------------------------------------------------
 
 
-def test_concurrent_processes_append_one_contiguous_stream(tmp_path):
+def test_concurrent_processes_append_one_contiguous_stream(tmp_path, monkeypatch):
+    """Historical process carrier: three loop tasks retain all 12 real appends."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    jobs_root = str(paths.account_root.parent.parent)
-    code = """
-import os, sys
-from workflowy_mcp.coherence import (
-    JournalProducer, SemanticEffect, append_journal_transaction, coherence_paths,
-)
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-producer = JournalProducer(pid=os.getpid(), pid_create_time=1.0,
-                           owner_kind='process', ownership_kind='none')
-for _ in range(4):
-    append_journal_transaction(
-        paths,
-        operation_kind='test',
-        effects=[SemanticEffect.tombstone(['x'])],
-        producer=producer,
-        cache_by_id={'x': {'id': 'x'}},
-    )
-print('DONE')
-"""
-    workers = [
-        subprocess.Popen(
-            [sys.executable, "-c", code, ACCOUNT_A, jobs_root],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
-    try:
-        for worker in workers:
-            out, err = worker.communicate(timeout=60)
-            assert worker.returncode == 0, err
-            assert "DONE" in out
-    except BaseException:
-        for worker in workers:
-            worker.kill()
-        for worker in workers:
-            worker.communicate(timeout=10)
-        raise
+    from workflowy_mcp.coherence import journal_store as journal
+    if os.environ.get("CUT2B_NEUTRALIZE_APPEND_HEAD"):
+        import inspect
+        source = inspect.getsource(journal.append_journal_transaction)
+        old = "manifest_with_updates(manifest, journal_head_seq=next_sequence)"
+        assert old in source
+        namespace = dict(vars(journal))
+        exec(compile(source.replace(old, "manifest_with_updates(manifest, journal_head_seq=manifest.journal_head_seq)", 1), "<cut2b-append-head>", "exec"), namespace)
+        monkeypatch.setattr(journal, "append_journal_transaction", namespace["append_journal_transaction"])
+
+    async def scenario():
+        ready = asyncio.Event()
+        calls = []
+        async def writer(index):
+            await ready.wait()
+            for turn in range(4):
+                journal.append_journal_transaction(
+                    paths, operation_kind="test", effects=[SemanticEffect.tombstone(["x"])],
+                    producer=_producer(), cache_by_id={"x": {"id": "x"}},
+                )
+                calls.append((index, turn))
+                await asyncio.sleep(0)  # Between whole synchronous transactions only.
+        workers = [asyncio.create_task(writer(index)) for index in range(3)]
+        ready.set()
+        await asyncio.gather(*workers)
+        assert calls == [(index, turn) for turn in range(4) for index in range(3)]
+    asyncio.run(scenario())
     report = inspect_journal(paths, read_manifest(paths))
     assert read_manifest(paths).journal_head_seq == 12
     assert report["active_range_records"] == list(range(1, 13))

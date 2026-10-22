@@ -40,7 +40,6 @@ from workflowy_mcp.coherence.errors import (
     ManifestConflictError,
 )
 from workflowy_mcp.coherence.journal_store import _read_record_file
-from workflowy_mcp.coherence.paths import coherence_lock
 from workflowy_mcp.coherence.refresh_authority import (
     _read_publication_record,
     _store_publication_record,
@@ -276,8 +275,7 @@ async def test_stale_basis_epoch_cannot_publish(tmp_path, monkeypatch):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**_current_cut_dict(claim, manifest)),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -314,8 +312,7 @@ async def test_publish_rejects_job_basis_and_foreign_claim_tokens(tmp_path, monk
     claim = _read_publication_record(paths)
     reopened = _reopened(paths, manifest, claim)
     reopened = replace(reopened, cut_token=RefreshCutToken(**_current_cut_dict(claim, manifest)))
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -384,8 +381,7 @@ async def test_publish_rejects_incorporation_beyond_head(tmp_path):
         cut_token=RefreshCutToken(**_current_cut_dict(claim, manifest)),
         target_epoch_id=new_epoch_id(),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -491,8 +487,7 @@ async def test_forged_cut_cannot_clear_post_cut_barrier(tmp_path):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**_current_cut_dict(claim, manifest)),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     assert reopened.cut_token is not None
     assert reopened.cut_token.hard_barrier_generation == 0
     # A post-cut barrier at generation 1.
@@ -553,8 +548,7 @@ async def test_publish_kind_must_match_claim_kind(tmp_path, monkeypatch):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**_current_cut_dict(claim, manifest)),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -586,8 +580,7 @@ async def test_publish_kind_must_match_claim_kind(tmp_path, monkeypatch):
         status="publishing",
         cut_token=None,
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, compat_claim, expected_claim_id=reopened.claim_id)
+    _store_publication_record(paths, compat_claim, expected_claim_id=reopened.claim_id)
     candidate2 = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -640,8 +633,7 @@ def _reopened(paths, manifest, claim, *, status="publishing"):
         # masking the intended guard (false-positive risk).
         target_epoch_id=new_epoch_id(),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, reopened, expected_claim_id=claim.claim_id)
     return reopened
 
 
@@ -712,8 +704,7 @@ async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
         target_epoch_id=new_epoch_id(),
         cut_token=None,
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, compat_claim, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, compat_claim, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -765,8 +756,7 @@ async def test_persisted_cut_wrong_epoch_id_cannot_publish_or_clear(tmp_path):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**foreign_cut),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
     s02_set_barrier(paths, 1, active=True)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
@@ -814,8 +804,7 @@ async def test_persisted_cut_wrong_epoch_number_cannot_publish(tmp_path):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**wrong_number_cut),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},
@@ -862,8 +851,7 @@ async def test_persisted_cut_ahead_of_manifest_head_cannot_publish(tmp_path):
         target_epoch_id=new_epoch_id(),
         cut_token=RefreshCutToken(**ahead_cut),
     )
-    with coherence_lock(paths):
-        _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
+    _store_publication_record(paths, tampered, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
         new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
         {"nodes": []},

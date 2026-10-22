@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from workflowy_mcp.coherence import (
     JournalTransaction,
     SemanticEffect,
     VerificationEvidence,
-    coherence_lock,
+    coherence_lock_async,
     coherence_paths,
     effect_from_dict,
     initialize_manifest_if_absent,
@@ -343,7 +344,7 @@ def test_account_scope_validation_and_isolation(tmp_path):
         coherence_paths("g" * 32, jobs_root=tmp_path)
     a = coherence_paths(ACCOUNT_A, jobs_root=tmp_path)
     b = coherence_paths(ACCOUNT_B, jobs_root=tmp_path)
-    for attr in ("manifest_path", "external_dirt_path", "journal_dir", "quarantine_dir", "coherence_mutex"):
+    for attr in ("manifest_path", "external_dirt_path", "journal_dir", "quarantine_dir"):
         pa = getattr(a, attr)
         pb = getattr(b, attr)
         assert pa != pb
@@ -383,60 +384,75 @@ def test_missing_manifest_is_bootstrap_error(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Mutex — real subprocess contention
+# Short in-process lock — task contention, cancellation and no late body
 # ---------------------------------------------------------------------------
 
 
-def test_coherence_mutex_exclusion_and_taxonomy_across_subprocesses(tmp_path):
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    holder_marker = tmp_path / "holder_acquired"
-    holder_code = """
-import sys, time
-from pathlib import Path
-from workflowy_mcp.coherence import coherence_paths, coherence_lock
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-with coherence_lock(paths, timeout_seconds=5):
-    Path(sys.argv[3]).write_text('1')
-    time.sleep(2.0)
-"""
-    contender_code = """
-import sys
-from workflowy_mcp.coherence import coherence_paths, coherence_lock
-from workflowy_mcp.coherence.errors import CoherenceLockError
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-try:
-    with coherence_lock(paths, timeout_seconds=0.2, poll_seconds=0.02):
-        print('WRONGLY_ACQUIRED')
-except CoherenceLockError as exc:
-    print('BUSY' if exc.busy else 'BROKEN')
-"""
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, ACCOUNT_A, str(paths.account_root.parent.parent), str(holder_marker)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = __import__("time").monotonic() + 10
-        import time as _time
+def test_coherence_mutex_exclusion_and_taxonomy_across_subprocesses(tmp_path, monkeypatch):
+    """Historical name: same-loop wait/busy/cancel, without a file or late acquire."""
+    from workflowy_mcp import carto_job_governance as gov
+    from workflowy_mcp.coherence import paths as locks
+    from workflowy_mcp.coherence.errors import CoherenceLockError
+    paths = coherence_paths(ACCOUNT_A, jobs_root=tmp_path / "jobs")
+    if os.environ.get("CUT2B_NEUTRALIZE_COHERENCE_ACQUIRE"):
+        monkeypatch.setattr(locks, "_coherence_lock_for", lambda paths: asyncio.Lock())
+    if os.environ.get("CUT2B_NEUTRALIZE_CANCEL_WAIT"):
+        async def no_cancel(*args):
+            return None
+        monkeypatch.setattr(gov, "_check_cancel_async", no_cancel)
 
-        while not holder_marker.exists() and _time.monotonic() < deadline:
-            _time.sleep(0.02)
-        assert holder_marker.exists(), "holder never acquired"
-        result = subprocess.run(
-            [sys.executable, "-c", contender_code, ACCOUNT_A, str(paths.account_root.parent.parent)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert "BUSY" in result.stdout, result.stdout + result.stderr
-        assert "WRONGLY_ACQUIRED" not in result.stdout
-    finally:
+    async def scenario():
+        ticks = []
+        stop = asyncio.Event()
+        async def ticker():
+            while not stop.is_set():
+                ticks.append(True)
+                await asyncio.sleep(.001)
+        clock = asyncio.create_task(ticker())
+        bodies = []
+        async def contender():
+            async with coherence_lock_async(paths, timeout_seconds=.2, poll_seconds=.001):
+                bodies.append("late")
         try:
-            holder.wait(timeout=10)
-        except Exception:
-            holder.kill()
-            holder.wait(timeout=10)
+            async with coherence_lock_async(paths, timeout_seconds=0):
+                before = len(ticks)
+                with pytest.raises(CoherenceLockError, match="coherence lock busy") as caught:
+                    async with coherence_lock_async(paths, timeout_seconds=.03, poll_seconds=.001):
+                        bodies.append("busy")
+                assert caught.value.busy and caught.value.path == str(paths.account_root)
+                assert len(ticks) > before
+                for awaitable in (False, True):
+                    checked = []
+                    def cancel():
+                        checked.append(True)
+                        return True
+                    async def async_cancel():
+                        await asyncio.sleep(0)
+                        return cancel()
+                    with pytest.raises(gov.MutexWaitCancelledError):
+                        async with coherence_lock_async(
+                            paths, timeout_seconds=.03, poll_seconds=.001,
+                            cancel_check=async_cancel if awaitable else cancel,
+                        ):
+                            bodies.append("cancel")
+                    assert checked, "cancellation probe was not observed"
+                task = asyncio.create_task(contender())
+                await asyncio.sleep(.01)
+                assert not task.done() and bodies == []
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await asyncio.sleep(0)
+            assert bodies == [], "cancelled acquisition ran after holder released"
+            beat = []
+            asyncio.get_running_loop().call_soon(lambda: beat.append(True))
+            async with coherence_lock_async(paths, timeout_seconds=0):
+                assert beat == [], "uncontended immediate attempt yielded"
+        finally:
+            stop.set()
+            await clock
+    asyncio.run(scenario())
+    assert not paths.account_root.exists(), "short lock created a filesystem artifact"
 
 
 # ---------------------------------------------------------------------------
@@ -444,43 +460,24 @@ except CoherenceLockError as exc:
 # ---------------------------------------------------------------------------
 
 
-def test_concurrent_first_manifest_initialization(tmp_path):
-    """A1: N racing initializers all return the ONE persisted first manifest."""
+def test_concurrent_first_manifest_initialization(tmp_path, monkeypatch):
+    """A1: two loop tasks return the one run-to-completion first manifest."""
     jobs_root = tmp_path / "jobs"
     jobs_root.mkdir()
-    code = """
-import sys
-from workflowy_mcp.coherence import (
-    coherence_paths, initialize_manifest_if_absent, new_bootstrap_manifest,
-)
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-manifest = initialize_manifest_if_absent(paths, new_bootstrap_manifest(sys.argv[1]))
-print(manifest.epoch_id)
-"""
-    workers = [
-        subprocess.Popen(
-            [sys.executable, "-c", code, ACCOUNT_A, str(jobs_root)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(8)
-    ]
-    epochs: list[str] = []
-    try:
-        for worker in workers:
-            out, err = worker.communicate(timeout=60)
-            assert worker.returncode == 0, err
-            epochs.append(out.strip().splitlines()[-1])
-    except BaseException:
-        for worker in workers:
-            worker.kill()
-        for worker in workers:
-            worker.communicate(timeout=10)
-        raise
+    from workflowy_mcp.coherence import schema
+    if os.environ.get("CUT2B_NEUTRALIZE_INITIALIZE_EXISTING"):
+        monkeypatch.setattr(schema, "read_manifest", lambda *a, **k: None)
+    paths = coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+    async def scenario():
+        async def initialize():
+            await asyncio.sleep(0)
+            return initialize_manifest_if_absent(paths, new_bootstrap_manifest(ACCOUNT_A)).epoch_id
+        return await asyncio.gather(initialize(), initialize())
+    epochs = asyncio.run(scenario())
     assert len(set(epochs)) == 1, f"distinct epochs returned: {set(epochs)}"
     persisted = read_manifest(coherence_paths(ACCOUNT_A, jobs_root=jobs_root))
     assert epochs[0] == persisted.epoch_id
+    assert not (paths.account_root / "coherence.mutex").exists()
 
 
 def test_wrong_account_artifacts_under_path_rejected(tmp_path):
@@ -684,17 +681,6 @@ def test_extended_prefix_normalization():
     )
 
 
-def test_locked_body_errors_propagate_unwrapped_sync(tmp_path):
-    """F-6.2 pin: an AdmissionBusyTimeoutError raised by the caller's LOCKED
-    BODY is never mis-wrapped as a coherence-mutex failure."""
-    from workflowy_mcp.carto_job_governance import AdmissionBusyTimeoutError
-
-    paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    with pytest.raises(AdmissionBusyTimeoutError):
-        with coherence_lock(paths):
-            raise AdmissionBusyTimeoutError("nested busy", path=paths.coherence_mutex)
-
-
 def test_locked_body_errors_propagate_unwrapped_async(tmp_path):
     from workflowy_mcp.carto_job_governance import AdmissionBusyTimeoutError
     from workflowy_mcp.coherence import coherence_lock_async
@@ -704,7 +690,7 @@ def test_locked_body_errors_propagate_unwrapped_async(tmp_path):
     async def _run():
         with pytest.raises(AdmissionBusyTimeoutError):
             async with coherence_lock_async(paths):
-                raise AdmissionBusyTimeoutError("nested busy", path=paths.coherence_mutex)
+                raise AdmissionBusyTimeoutError("nested busy", path=paths.account_root)
 
     import asyncio
 

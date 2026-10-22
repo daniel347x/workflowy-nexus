@@ -12,7 +12,7 @@ Hard rules (§1/§10):
 
 - checkpoint NEVER clears hard dirt or external dirt — it is not recovery
   and its result must never imply otherwise (invariant 12);
-- the coherence mutex is never held through full-snapshot serialization or
+- the in-process coherence lock is never held through full-snapshot serialization or
   replay: basis capture under the lock, materialization outside it,
   revalidate-and-publish under the lock with bounded head catch-up
   (invariant 13, §10.4);
@@ -51,7 +51,6 @@ from .journal_store import (
 )
 from .paths import (
     CoherencePaths,
-    coherence_lock,
     coherence_lock_async,
     journal_record_filename,
 )
@@ -254,7 +253,7 @@ async def _terminalize_checkpoint_quiet(
 #   id=coherence@checkpoint-rotation,
 #   slice_labels=ra-coherence,ra-coherence-journal,carto-governance,mci-epoch-compaction,
 #   kind=ast,
-#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE in-memory publication-record lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER record acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
+#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE in-memory publication-record lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER record acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the in-process coherence lock, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
 # ]
 async def run_checkpoint_rotation(
     paths: CoherencePaths,
@@ -599,7 +598,7 @@ async def _scheduled_checkpoint(
 #   id=coherence@checkpoint-trigger,
 #   slice_labels=ra-coherence,ra-coherence-journal,carto-governance,mci-epoch-compaction,
 #   kind=ast,
-#   comment=S04 §9.3 process-local one-flight checkpoint trigger: due evaluation runs OUTSIDE every filesystem mutex after a successful seal, but the manifest observation AND the record file facts are captured under ONE coherence-mutex hold (Remediation Chain 1 item 2 — the manifest→record-stat TOCTOU that could fail a durably sealed mutation is closed); the mutating caller never waits for compaction and scheduling failure never propagates out of the sealer.,
+#   comment=Unarmed one-flight checkpoint trigger: adjacent synchronous manifest and tail-stat observation cannot interleave with another loop task. Due evaluation and task scheduling remain maintenance outside publication; failures never invalidate a durable seal. N08a owns arming and local publication.,
 # ]
 def request_checkpoint_if_due(
     paths: CoherencePaths,
@@ -608,35 +607,23 @@ def request_checkpoint_if_due(
     config: Any,
     fs_ops: DurableFileOps | None = None,
 ) -> asyncio.Task | None:
-    """Evaluate due state and spawn ONE process-local checkpoint task.
+    """Unarmed one-flight maintenance trigger; N08a owns production arming.
 
-    §9.3: after a successful production journal seal, due state is
-    evaluated OUTSIDE all filesystem mutexes and a checkpoint is requested
-    through this process-local one-flight scheduler, spawned with the S03
-    fresh-operation-context helper.  The mutating caller never waits for
-    compaction and never treats compaction failure as mutation failure.
-
-    Returns the active/new task, or None when not due.  Requires a running
-    event loop (the S07+ production sealers and the tests call it from
-    async contexts).
+    Adjacent synchronous manifest and tail-stat observation runs to completion
+    on the loop. Returns the active/new task, or None when not due. The caller
+    never waits for compaction or treats its failure as mutation failure.
     """
 
     account = paths.account_root.name
     existing = _CHECKPOINT_TASKS.get(account)
     if existing is not None and not existing.done():
         return existing  # one-flight: dedupe onto the in-flight rotation
-    # S04 Remediation Chain 1 (work-order item 2): the manifest observation
-    # AND the record file facts are captured under ONE coherence-mutex hold,
-    # so a cooperating epoch publication + journal retirement can land only
-    # BEFORE or AFTER the pair — never BETWEEN them (the lock-free
-    # manifest→record-stat TOCTOU that could raise CheckpointError out of a
-    # durably sealed mutation).  The hold is brief (manifest read + file
-    # stats only; no replay, no serialization under the mutex).
-    with coherence_lock(paths):
-        manifest = read_manifest(paths, required=False)
-        if manifest is None:
-            return None
-        stats = _light_tail_stats(paths, manifest)
+    # No suspension separates these observations, so another loop task can
+    # publish/retire only before or after the pair, never between them.
+    manifest = read_manifest(paths, required=False)
+    if manifest is None:
+        return None
+    stats = _light_tail_stats(paths, manifest)
     if not checkpoint_is_due(stats, config):
         return None
     from .operation_cache import create_isolated_context_task

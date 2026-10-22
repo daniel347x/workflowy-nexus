@@ -25,12 +25,31 @@ Two guarantees for the whole suite:
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
 _TEST_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="workflowy-mcp-test-runtime-"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_coherence_short_locks():
+    """Drop only this test's isolated-root locks after its tasks have joined.
+
+    The production table is process-lifetime; no client-close/startup reset is
+    added. Preserve pre-existing keys rather than hiding another fixture's state.
+    """
+    module = sys.modules.get("workflowy_mcp.coherence.paths")
+    before = set(module._COHERENCE_LOCKS) if module is not None else set()
+    yield
+    module = sys.modules.get("workflowy_mcp.coherence.paths")
+    if module is not None:
+        for key in set(module._COHERENCE_LOCKS) - before:
+            lock = module._COHERENCE_LOCKS[key]
+            assert not lock.locked(), f"test left a coherence short lock held: {key}"
+            del module._COHERENCE_LOCKS[key]
 
 
 def pytest_configure(config):  # noqa: ARG001 - pytest hook signature

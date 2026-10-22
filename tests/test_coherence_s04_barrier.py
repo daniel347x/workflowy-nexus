@@ -8,7 +8,8 @@ write-fault honesty.
 
 from __future__ import annotations
 
-import threading
+import asyncio
+import os
 
 import pytest
 from coherence_harness import (
@@ -92,21 +93,29 @@ def test_distinct_events_produce_contiguous_monotonic_generations(tmp_path):
     assert fourth.disposition == "raised"
 
 
-def test_concurrent_distinct_raisers_serialize_without_lost_generations(tmp_path):
+def test_concurrent_distinct_raisers_serialize_without_lost_generations(tmp_path, monkeypatch):
+    """Four loop-task transactions retain contiguous, lossless generations."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     errors: list[BaseException] = []
+    from workflowy_mcp.coherence import barrier
+    if os.environ.get("CUT2B_NEUTRALIZE_BARRIER_ADVANCE"):
+        import inspect
+        source = inspect.getsource(barrier._raise_global_dirty_barrier_locked)
+        assert "generation=active.generation + 1" in source
+        namespace = dict(vars(barrier))
+        exec(compile(source.replace("generation=active.generation + 1", "generation=active.generation + 2", 1), "<cut2b-barrier-advance>", "exec"), namespace)
+        monkeypatch.setattr(barrier, "_raise_global_dirty_barrier_locked", namespace["_raise_global_dirty_barrier_locked"])
 
-    def _raise(index: int) -> None:
+    async def _raise(index: int) -> None:
+        await asyncio.sleep(0)
         try:
-            s04_raise_barrier(paths, transaction_id=f"tx-thread-{index}")
+            s04_raise_barrier(paths, transaction_id=f"tx-task-{index}")
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    threads = [threading.Thread(target=_raise, args=(i,)) for i in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    async def scenario():
+        await asyncio.gather(*(_raise(index) for index in range(4)))
+    asyncio.run(scenario())
     assert errors == []
     manifest = read_manifest(paths, required=True)
     # Four distinct events: exactly four contiguous generations, none lost.

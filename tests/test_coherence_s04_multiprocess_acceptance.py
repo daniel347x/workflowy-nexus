@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 from test_coherence_s02_refresh_claim import async_test
@@ -123,99 +124,39 @@ def _based_root(root: Path, *, nodes: list[dict] | None = None, records: int = 3
 
 
 # ---------------------------------------------------------------------------
-# 1. Barrier raiser + journal appender as separate live subprocesses —
-#    (a) deterministic INTERLEAVING coverage (retained from Round 2,
-#        honestly relabeled — NOT mutex-contention evidence);
-#    (b) GENUINE cross-process coherence-MUTEX contention coverage
-#        (Round 3, work-order item 1).
+# 1. Same-loop append/barrier ordering, plus a deliberate short-lock contender.
+#    The synchronous transaction ordering is NOT lock-contention evidence;
+#    the separate test-held async lock proves the poll/no-entry observation.
 # ---------------------------------------------------------------------------
 
-_APPEND_ACTOR = r"""
-import sys
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-from coherence_harness import ACCOUNT_A, make_coherence_root, s04_append_n, touch, wait_for_file
-
-root = Path(sys.argv[1])
-paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-touch(root / "ready_appender")
-assert wait_for_file(root / "go", timeout=60)
-# Two appends, then HARD-PARK at the mid-run crossing: the barrier raiser's
-# first raise provably lands while THIS actor is live and mid-run.
-s04_append_n(paths, 2)
-touch(root / "app_mid")
-assert wait_for_file(root / "go_app", timeout=60)
-s04_append_n(paths, 3)
-touch(root / "append_done")
-print("appended")
-"""
-
-_BARRIER_ACTOR = r"""
-import sys
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-from coherence_harness import ACCOUNT_A, make_coherence_root, s04_raise_barrier, touch, wait_for_file
-
-root = Path(sys.argv[1])
-paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-touch(root / "ready_raiser")
-assert wait_for_file(root / "go", timeout=60)
-# HARD-PARK at the same crossing until the appender is provably mid-run.
-assert wait_for_file(root / "app_mid", timeout=60)
-touch(root / "raise_ready")
-assert wait_for_file(root / "go_raise", timeout=60)
-s04_raise_barrier(paths, transaction_id="tx-actor-0")
-touch(root / "go_app")
-s04_raise_barrier(paths, transaction_id="tx-actor-1")
-s04_raise_barrier(paths, transaction_id="tx-actor-2")
-touch(root / "barrier_done")
-print("barriers raised")
-"""
-
-
-def test_barrier_raiser_and_journal_appender_deterministic_interleaving(tmp_path):
-    """Two REAL processes — one appending journal records, one raising
-    barriers — driven into a DETERMINISTIC INTERLEAVING on ONE coherence
-    root: an actor-ready rendezvous gates the shared go signal, then a
-    forced mid-run crossing HARD-PARKS both actors mid-run (the parent
-    verifies both are unfinished at the crossing), so the raiser's first
-    barrier provably lands between the appender's 2nd and 3rd append.
-    HONEST SCOPE (Round 3): this is deterministic INTERLEAVING coverage,
-    NOT mutex-contention evidence — the appender waits on go_app OUTSIDE
-    the coherence mutex and the raiser completes s04_raise_barrier before
-    releasing go_app, so the two actors' coherence-lock acquisitions
-    never overlap; a broken cross-process mutex could pass this test.
-    It is retained as useful artifact-serialization coverage: the
-    cross-process mutex serializes every artifact, the journal tail is
-    complete and contiguous, distinct barrier events produce strictly
-    increasing generations, and no valid append clears or masks the
-    barrier (§11.2).  The GENUINE mutex-contention evidence is
-    test_barrier_raiser_and_journal_appender_genuine_mutex_contention."""
-
-    root = tmp_path / "share"
-    paths = make_coherence_root(root, ACCOUNT_A)
-    appender = launch_subprocess(_APPEND_ACTOR, str(root), str(REPO))
-    raiser = launch_subprocess(_BARRIER_ACTOR, str(root), str(REPO))
-    # Actor-ready rendezvous: BOTH actors must signal ready before the
-    # shared go signal is released.
-    assert wait_for_file(root / "ready_appender", timeout=60), "appender never ready"
-    assert wait_for_file(root / "ready_raiser", timeout=60), "raiser never ready"
-    touch(root / "go")
-    # The forced mid-run crossing: the appender signals mid-run; the raiser
-    # then signals it is parked at the crossing too.  Both actors are
-    # provably LIVE and UNFINISHED at this moment (both hard-parked on
-    # sentinels the other side has not released).
-    assert wait_for_file(root / "app_mid", timeout=60), "appender never reached mid-run"
-    assert wait_for_file(root / "raise_ready", timeout=60), "raiser never reached the crossing"
-    assert not (root / "append_done").exists()
-    assert not (root / "barrier_done").exists()
-    # Release the raiser: barrier-0 lands while the appender is still
-    # parked; go_app then releases the appender and the remainder races.
-    touch(root / "go_raise")
-    out_a, err_a = appender.communicate(timeout=120)
-    out_b, err_b = raiser.communicate(timeout=120)
-    assert appender.returncode == 0, f"appender failed:\n{err_a}"
-    assert raiser.returncode == 0, f"raiser failed:\n{err_b}"
+def test_barrier_raiser_and_journal_appender_deterministic_interleaving(tmp_path, monkeypatch):
+    """Barrier zero lands between append two and three; no contention claim."""
+    from coherence_harness import cut2b_neutralize_barrier_advance, s04_raise_barrier
+    cut2b_neutralize_barrier_advance(monkeypatch)
+    paths = make_coherence_root(tmp_path / "share", ACCOUNT_A)
+    async def scenario():
+        mid, raiser_ready, go_raise, go_app = (asyncio.Event() for _ in range(4))
+        async def append():
+            s04_append_n(paths, 2)
+            mid.set()
+            await go_app.wait()
+            s04_append_n(paths, 3)
+        async def raise_barriers():
+            await mid.wait()
+            raiser_ready.set()
+            await go_raise.wait()
+            s04_raise_barrier(paths, transaction_id="tx-actor-0")
+            go_app.set()
+            await asyncio.sleep(0)
+            s04_raise_barrier(paths, transaction_id="tx-actor-1")
+            s04_raise_barrier(paths, transaction_id="tx-actor-2")
+        appender, raiser = asyncio.create_task(append()), asyncio.create_task(raise_barriers())
+        await raiser_ready.wait()
+        assert not appender.done() and not raiser.done()
+        assert read_manifest(paths).journal_head_seq == 2
+        go_raise.set()
+        await asyncio.gather(appender, raiser)
+    asyncio.run(scenario())
     manifest = read_manifest(paths, required=True)
     assert manifest.journal_head_seq == 5
     assert _journal_sequences(paths) == [1, 2, 3, 4, 5]
@@ -224,159 +165,58 @@ def test_barrier_raiser_and_journal_appender_deterministic_interleaving(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# 1b. GENUINE mutex contention — the appender parked INSIDE the held
-#     coherence mutex while the barrier raiser acknowledges the busy
-#     acquisition/retry path (Round 3, work-order item 1)
+# 1b. Deliberate test-held async lock and real task polling, then the
+#     unchanged append/barrier durable-state outcome.
 # ---------------------------------------------------------------------------
 
-_HOLDING_APPEND_ACTOR = r"""
-import os
-import sys
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-from coherence_harness import ACCOUNT_A, make_coherence_root, s04_append, s04_append_n, touch, wait_for_file
-from workflowy_mcp.carto_job_governance import (
-    _default_mkdir,
-    _default_replace,
-    _default_tmp_name,
-    _default_unlink,
-    _default_write_fsync,
-)
-from workflowy_mcp.coherence import DurableFileOps, SemanticEffect
-
-root = Path(sys.argv[1])
-paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-
-_parked = {"done": False}
-
-
-def write_fsync(path, text):
-    # HOLDER SEAM (the load-bearing proof): append #3's journal-record
-    # write fires UNDER the held coherence mutex (append_journal_transaction
-    # writes the record inside the locked region).  Park INSIDE it: this
-    # actor provably OWNS the coherence mutex while paused here — paused
-    # only AFTER acquiring the mutex and while still owning it.
-    if not _parked["done"] and path.parent.name == "journal":
-        _parked["done"] = True
-        touch(root / "holder_parked", str(os.getpid()))
-        assert wait_for_file(root / "release_holder", timeout=90)
-    _default_write_fsync(path, text)
-
-
-fs_ops = DurableFileOps(
-    write_fsync=write_fsync,
-    replace=_default_replace,
-    mkdir=_default_mkdir,
-    unlink=_default_unlink,
-    tmp_name=_default_tmp_name,
-)
-touch(root / "ready_appender")
-assert wait_for_file(root / "go", timeout=60)
-s04_append_n(paths, 2)  # appends 1-2, uncontended
-# Append 3 parks INSIDE the held coherence mutex at its record write.
-s04_append(paths, effects=[SemanticEffect.tombstone(["s04-holder-park"])], fs_ops=fs_ops)
-s04_append_n(paths, 2)  # appends 4-5 after the release
-touch(root / "append_done")
-print("appended")
-"""
-
-_CONTENDING_BARRIER_ACTOR = r"""
-import json
-import sys
-import time as _time
-sys.path.insert(0, sys.argv[2] + "/tests")
-from pathlib import Path
-from coherence_harness import ACCOUNT_A, make_coherence_root, s04_raise_barrier, touch, wait_for_file
-
-root = Path(sys.argv[1])
-paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-
-_real_sleep = _time.sleep
-_acked = {"done": False}
-
-
-def ack_sleep(seconds):
-    # CONTENTION ACK (test-only, from the mutex RETRY path): after the
-    # patch point below, the FIRST sleep in this process is reachable
-    # ONLY from acquire_os_lock's busy-retry branch (it sleeps exactly
-    # there, after a BUSY lock attempt) — the raise path performs no
-    # other sleep.  Firing therefore proves this actor OBSERVED the busy
-    # coherence mutex and ENTERED the contended acquisition/retry path.
-    # A pre-call "attempting" marker would prove nothing (work order).
-    if not _acked["done"]:
-        _acked["done"] = True
-        touch(root / "contender_contending", repr(seconds))
-    _real_sleep(seconds)
-
-
-touch(root / "ready_raiser")
-assert wait_for_file(root / "go", timeout=60)
-# Begin the raise only once the holder is PROVABLY parked inside the held
-# mutex — the first acquisition attempt is then guaranteed busy.
-assert wait_for_file(root / "holder_parked", timeout=90)
-_time.sleep = ack_sleep
-try:
-    result = s04_raise_barrier(paths, transaction_id="tx-contender")
-finally:
-    _time.sleep = _real_sleep
-touch(root / "raise_done")
-print(json.dumps({"generation": result.state.generation, "disposition": result.disposition}))
-"""
-
-
-def test_barrier_raiser_and_journal_appender_genuine_mutex_contention(tmp_path):
-    """Two REAL processes — one appending journal records, one raising
-    barriers — forced into GENUINE cross-process coherence-MUTEX
-    contention on ONE coherence root (Round 3, work-order item 1).  The
-    appender (HOLDER) is paused ONLY AFTER acquiring the coherence mutex
-    and WHILE it still owns it: an injected DurableFileOps write/fsync
-    seam at append #3's journal-record write (the record write runs
-    under the locked region in append_journal_transaction).  The barrier
-    raiser (CONTENDER) launches its raise only after the holder is
-    parked, so its first lock attempt is guaranteed busy; a test-only
-    sleep hook on the mutex RETRY path (acquire_os_lock sleeps only
-    after a BUSY attempt) acknowledges its entry into the contended
-    acquisition path.  BEFORE releasing the holder the parent asserts:
-    the holder still owns the contested operation (parked inside the
-    seam, mid-append), the contender acknowledged the busy path, and
-    NEITHER actor has completed.  After the release both must finish
-    successfully, and the final state must show no lost append, no
-    masked barrier, and no torn or missing committed record: journal
-    head 5 with a contiguous 1..5 range, and the contender's barrier
-    durable at generation 1."""
-
-    root = tmp_path / "share"
-    paths = make_coherence_root(root, ACCOUNT_A)
-    appender = launch_subprocess(_HOLDING_APPEND_ACTOR, str(root), str(REPO))
-    raiser = launch_subprocess(_CONTENDING_BARRIER_ACTOR, str(root), str(REPO))
-    # Actor-ready rendezvous before the shared go signal.
-    assert wait_for_file(root / "ready_appender", timeout=60), "appender never ready"
-    assert wait_for_file(root / "ready_raiser", timeout=60), "raiser never ready"
-    touch(root / "go")
-    # The HOLDER parks INSIDE the held coherence mutex (mid-append-3).
-    assert wait_for_file(root / "holder_parked", timeout=90), (
-        "holder never parked inside the held coherence mutex"
-    )
-    # The CONTENDER must acknowledge the busy acquisition/retry path
-    # BEFORE the holder is released.
-    assert wait_for_file(root / "contender_contending", timeout=60), (
-        "contender never acknowledged the contended acquisition path "
-        "(no busy-mutex retry observed)"
-    )
-    # PRE-RELEASE ASSERTIONS (work-order item 1): the holder still owns
-    # the contested operation (it is parked inside the seam and cannot
-    # proceed without the release), the contender has acknowledged the
-    # busy acquisition path (above), and NEITHER actor has completed.
-    assert not (root / "append_done").exists()
-    assert not (root / "raise_done").exists()
-    # Release the holder: the record write lands, the mutex frees, the
-    # contender's retry acquires it, and both actors finish.
-    touch(root / "release_holder")
-    out_a, err_a = appender.communicate(timeout=120)
-    out_b, err_b = raiser.communicate(timeout=120)
-    assert appender.returncode == 0, f"appender failed:\n{err_a}"
-    assert raiser.returncode == 0, f"raiser failed:\n{err_b}"
-    r_raise = json.loads(out_b.strip().splitlines()[-1])
+def test_barrier_raiser_and_journal_appender_genuine_mutex_contention(tmp_path, monkeypatch):
+    """A real contender polls a held async lock; synchronous writes never park fsync."""
+    from workflowy_mcp import carto_job_governance as gov
+    from workflowy_mcp.coherence import barrier, paths as locks
+    paths = make_coherence_root(tmp_path / "share", ACCOUNT_A)
+    s04_append_n(paths, 2)
+    entered, checks, ticks = [], [], []
+    real_check, real_body = gov._check_cancel_async, barrier._raise_global_dirty_barrier_locked
+    contender = None
+    async def check(cancel, location):
+        if asyncio.current_task() is contender:
+            checks.append(location)
+        return await real_check(cancel, location)
+    def body(*args, **kwargs):
+        entered.append(True)
+        return real_body(*args, **kwargs)
+    monkeypatch.setattr(gov, "_check_cancel_async", check)
+    monkeypatch.setattr(barrier, "_raise_global_dirty_barrier_locked", body)
+    if os.environ.get("CUT2B_NEUTRALIZE_COHERENCE_ACQUIRE"):
+        monkeypatch.setattr(locks, "_coherence_lock_for", lambda paths: asyncio.Lock())
+    async def scenario():
+        nonlocal contender
+        async def ticker():
+            while True:
+                ticks.append(True)
+                await asyncio.sleep(0)
+        clock = asyncio.create_task(ticker())
+        try:
+            async with locks.coherence_lock_async(paths):
+                contender = asyncio.create_task(barrier.raise_global_dirty_barrier_async(
+                    paths, reason_code="journal_publication_failed", transaction_id="tx-contender",
+                ))
+                await asyncio.sleep(0)
+                assert entered == [], "barrier entered while test-held coherence lock was parked"
+                assert len(checks) >= 2, "contender never entered its busy-poll branch"
+                assert not contender.done() and ticks
+            result = await contender
+            s04_append_n(paths, 3)
+            return {"generation": result.state.generation, "disposition": result.disposition}
+        finally:
+            if contender is not None:
+                await asyncio.gather(contender, return_exceptions=True)
+            clock.cancel()
+            try:
+                await clock
+            except asyncio.CancelledError:
+                pass
+    r_raise = asyncio.run(scenario())
     assert r_raise == {"generation": 1, "disposition": "raised"}, r_raise
     manifest = read_manifest(paths, required=True)
     assert manifest.journal_head_seq == 5

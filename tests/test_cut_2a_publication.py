@@ -508,7 +508,6 @@ async def test_in_memory_cut_preserves_post_cut_generations(tmp_path, monkeypatc
     """T07a: signals arriving during settle or fetch postdate the one memory cut."""
     from coherence_harness import ACCOUNT_A, make_coherence_root, s02_set_barrier, s02_set_external_dirt
     from workflowy_mcp.coherence import refresh_authority as ra
-    from workflowy_mcp.coherence.paths import coherence_lock
     from workflowy_mcp.coherence.schema import read_external_dirt
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     setter = s02_set_barrier if signal == "hard" else s02_set_external_dirt
@@ -528,8 +527,7 @@ async def test_in_memory_cut_preserves_post_cut_generations(tmp_path, monkeypatc
                 hard_barrier_generation=read_manifest(paths).dirty_status.generation,
                 external_dirt_generation=read_external_dirt(paths).generation,
             )
-            with coherence_lock(paths):
-                ra._store_publication_record(paths, replace(record, cut_token=late), expected_claim_id=record.claim_id)
+            ra._store_publication_record(paths, replace(record, cut_token=late), expected_claim_id=record.claim_id)
             # Supply the SAME forged late token: the equality guard cannot mask it.
             kwargs.update(
                 refresh_cut=late, clear_hard_through_generation=late.hard_barrier_generation,
@@ -771,7 +769,6 @@ async def test_publication_record_has_only_memory_shape(tmp_path, monkeypatch):
     from coherence_harness import ACCOUNT_A, make_coherence_root, seed_publication_record
     from workflowy_mcp.coherence import epoch_publisher as ep, refresh_authority as ra
     from workflowy_mcp.coherence.errors import CoherenceSchemaError, CoherenceStateMissingError, ManifestConflictError
-    from workflowy_mcp.coherence.paths import coherence_lock
     from workflowy_mcp.coherence.schema import RefreshCutToken
     from workflowy_mcp.coherence.snapshot_store import new_snapshot_candidate_path, write_snapshot_candidate
 
@@ -818,11 +815,10 @@ async def test_publication_record_has_only_memory_shape(tmp_path, monkeypatch):
         (record, {"refresh_cut": replace(record.cut_token, hard_barrier_generation=1)}, ManifestConflictError, "does not equal the record cut"),
         (record, {"basis_epoch_id": "f" * 32}, ManifestConflictError, "basis epoch changed"),
     ):
-        with coherence_lock(paths):
-            if shape is None:
-                ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
-            else:
-                ra._store_publication_record(paths, shape)
+        if shape is None:
+            ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
+        else:
+            ra._store_publication_record(paths, shape)
         with pytest.raises(error, match=message) as caught:
             await ep.publish_epoch(**{**kwargs, **changed})
         assert "refresh_publication" not in str(caught.value)
@@ -832,11 +828,10 @@ async def test_publication_record_has_only_memory_shape(tmp_path, monkeypatch):
         replace(record, refresh_kind="checkpoint", cut_token=None)
     with pytest.raises(CoherenceSchemaError, match="checkpoint-only"):
         replace(record, basis_head_seq=0)
-    with coherence_lock(paths):
-        ra._store_publication_record(paths, record)
-        with pytest.raises(ManifestConflictError, match="token changed underneath writer") as caught:
-            ra._store_publication_record(paths, record, expected_claim_id="foreign-token")
-        assert caught.value.path is None
+    ra._store_publication_record(paths, record)
+    with pytest.raises(ManifestConflictError, match="token changed underneath writer") as caught:
+        ra._store_publication_record(paths, record, expected_claim_id="foreign-token")
+    assert caught.value.path is None
     result = {"private": True}
     updated = await ra._write_claim_status(paths, record, "settling", result=result)
     result["later"] = "not shared"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -19,6 +20,7 @@ from coherence_harness import (
 
 from workflowy_mcp.coherence import (
     CoherenceManifest,
+    coherence_paths,
     read_manifest,
 )
 from workflowy_mcp.coherence.refresh_authority import (
@@ -132,7 +134,8 @@ def test_bootstrap_adopts_newest_usable_legacy_snapshot(tmp_path):
     assert json.loads(older.read_text(encoding="utf-8")).get("snapshot_schema_version") is None
 
 
-def test_bootstrap_concurrent_processes_converge_on_one_manifest(tmp_path):
+def test_bootstrap_concurrent_processes_converge_on_one_manifest(tmp_path, monkeypatch):
+    """Historical carrier: loop tasks converge; a later initializer cannot replace it."""
     jobs_root = tmp_path / "cartographer_jobs"
     jobs_root.mkdir(parents=True)
     snapshot_dir = tmp_path / "snapshots"
@@ -141,37 +144,21 @@ def test_bootstrap_concurrent_processes_converge_on_one_manifest(tmp_path):
         snapshot_dir, "20260102-000000-000000_pid1_nodes_export_snapshot.json",
         [s02_node("new")],
     )
-    code = """
-import sys
-from workflowy_mcp.coherence import coherence_paths
-from workflowy_mcp.coherence.refresh_authority import bootstrap_coherence_from_legacy
-
-paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
-manifest = bootstrap_coherence_from_legacy(paths, snapshot_dir=sys.argv[3])
-print(manifest.epoch_id)
-"""
-    workers = [
-        subprocess.Popen(
-            [sys.executable, "-c", code, ACCOUNT_A, str(jobs_root), str(snapshot_dir)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
-    outputs = []
-    try:
-        for worker in workers:
-            out, err = worker.communicate(timeout=60)
-            assert worker.returncode == 0, err
-            outputs.append(out.strip().splitlines()[-1])
-    except BaseException:
-        for worker in workers:
-            worker.kill()
-            worker.communicate(timeout=10)
-        raise
-    # All three processes converged on the ONE persisted manifest.
+    from workflowy_mcp.coherence import schema
+    if os.environ.get("CUT2B_NEUTRALIZE_INITIALIZE_EXISTING"):
+        monkeypatch.setattr(schema, "read_manifest", lambda *a, **k: None)
+    paths = coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+    async def scenario():
+        async def bootstrap():
+            await asyncio.sleep(0)
+            return bootstrap_coherence_from_legacy(paths, snapshot_dir=snapshot_dir).epoch_id
+        return await asyncio.gather(bootstrap(), bootstrap(), bootstrap())
+    outputs = asyncio.run(scenario())
+    # All three tasks converged on the ONE persisted manifest.
     assert len(set(outputs)) == 1
+    first = read_manifest(paths)
+    later = schema.initialize_manifest_if_absent(paths, schema.new_bootstrap_manifest(ACCOUNT_A))
+    assert later == first and read_manifest(paths) == first, "initializer overwrote bootstrap lineage"
 
 
 def test_bootstrap_skips_unusable_legacy_and_takes_next_older(tmp_path):

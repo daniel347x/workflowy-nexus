@@ -48,6 +48,155 @@ J_DELETED = {"ww.main", "mgp._launch_phase8_refresh_via_authority"}
 J_CHANGED = "mgp.run_markdown_generate_pipeline"
 J_LAUNCHER_FULL = "e1eae5325392596d22991c9fd088365ee07e4ace5b27d7cb888f40551cb083f3"
 
+# Measured by git-show 7afe1f4 + exactly the six §6.2.1 wrapper dispositions.
+# Never generated from the implementing tree. Retirement pins its unchanged
+# exact-path/below-floor deletion tail; its new nonwaiting prefix is runtime tested.
+COHERENCE_BASE_PINS = {
+    "coherence/schema.py::initialize_manifest_if_absent": "47d84130ef531c941068b3f11a914bfe9276f904e10090b4156607e8df1b396b",
+    "coherence/barrier.py::raise_global_dirty_barrier": "0b14e20d1f83944c7711d9e6197898c4f0533eae64343724921ae019118821cc",
+    "coherence/barrier.py::_seal_recovery_or_barrier": "3c69408234f37b97e348517a6bfa08e03176461407a65f346cc7fbc233468961",
+    "coherence/journal_store.py::append_journal_transaction": "226355742bac619e887641859af8bf1af767dc3fc53115d9c248a19356d457d0",
+    "coherence/journal_store.py::retire_incorporated_journal_records": "c1402773b76820c25daed6998b8981056748cb37f6fa79fc6c0fdad15dfe73b7",
+    "coherence/checkpoint.py::request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
+}
+
+
+def _coherence_base_fingerprint(source, name):
+    node = copy.deepcopy(qualified_definitions(source)[name])
+    if name == "retire_incorporated_journal_records":
+        index = next(i for i, stmt in enumerate(node.body) if isinstance(stmt, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "retired" for t in stmt.targets))
+        node.body = node.body[index:]
+    for part in ast.walk(node):
+        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and part.body:
+            first = part.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                part.body.pop(0)
+    return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("key", COHERENCE_BASE_PINS)
+def test_cut2b_coherence_transactions_preserve_base(key):
+    path, name = key.split("::")
+    source = (ROOT / PACKAGE / path).read_text(encoding="utf-8")
+    assert _coherence_base_fingerprint(source, name) == COHERENCE_BASE_PINS[key], key
+
+
+@pytest.mark.parametrize("key", COHERENCE_BASE_PINS)
+def test_cut2b_coherence_base_pins_reject_mutants(key):
+    path, name = key.split("::")
+    source = (ROOT / PACKAGE / path).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    target = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    target.body.append(ast.parse("_unregistered_computation()", mode="exec").body[0])
+    fingerprint = _coherence_base_fingerprint(ast.unparse(tree), name)
+    if os.environ.get("CUT2B_NEUTRALIZE_COHERENCE_PINS"):
+        fingerprint = COHERENCE_BASE_PINS[key]
+    assert fingerprint != COHERENCE_BASE_PINS[key], f"coherence BASE pin missed {key}"
+
+
+def _coherence_plane_offenders(sources):
+    offenders = []
+    for path, source in sources.items():
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in {"coherence_lock", "_ensure_mutex_seed"}:
+                offenders.append(f"retired coherence definition {path}:{node.name}")
+            if isinstance(node, (ast.Name, ast.Attribute)) and (getattr(node, "id", None) or getattr(node, "attr", None)) == "coherence_mutex":
+                offenders.append(f"retired coherence path {path}")
+            if isinstance(node, ast.Constant) and node.value == "coherence.mutex":
+                offenders.append(f"retired coherence path {path}")
+            if isinstance(node, (ast.ImportFrom, ast.Import)) and any(a.name == "coherence_lock" for a in node.names):
+                offenders.append(f"retired coherence import {path}")
+    return offenders
+
+
+def test_cut2b_coherence_plane_is_physically_absent():
+    sources = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8")
+               for p in (ROOT / PACKAGE / "coherence").glob("*.py")}
+    assert _coherence_plane_offenders(sources) == []
+
+
+@pytest.mark.parametrize("injection,offender", [
+    ("def coherence_lock(paths):\n    pass\n", "retired coherence definition"),
+    ("def _ensure_mutex_seed(paths):\n    pass\n", "retired coherence definition"),
+    ("_path = 'coherence.mutex'\n", "retired coherence path"),
+    ("_path = paths.coherence_mutex\n", "retired coherence path"),
+    ("from .paths import coherence_lock\n", "retired coherence import"),
+])
+def test_cut2b_coherence_absence_tripwire_rejects_reintroduction(injection, offender):
+    found = _coherence_plane_offenders({"source-copy.py": injection})
+    if os.environ.get("CUT2B_NEUTRALIZE_COHERENCE_ABSENCE"):
+        found = []
+    assert any(offender in row for row in found), (offender, found)
+
+
+def _coherence_scope_offenders(sources, *, inventory=True):
+    offenders, sites = [], {}
+    forbidden = {"_send_workflowy_write", "run_carto_cpu", "to_thread", "run_in_executor", "sleep", "send", "send_json"}
+    for path, source in sources.items():
+        tree = ast.parse(source)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncWith) or not any(
+                isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name)
+                and item.context_expr.func.id == "coherence_lock_async" for item in node.items
+            ):
+                continue
+            cursor, owner = node, "<module>"
+            while cursor in parents:
+                cursor = parents[cursor]
+                if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    owner = cursor.name
+                    break
+            key = path + "::" + owner
+            sites[key] = sites.get(key, 0) + 1
+            for statement in node.body:
+                for child in ast.walk(statement):
+                    if isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
+                        offenders.append(f"await in coherence span {key}")
+                    if isinstance(child, ast.Call):
+                        leaf = getattr(child.func, "id", None) or getattr(child.func, "attr", None)
+                        if leaf in forbidden:
+                            offenders.append(f"forbidden work in coherence span {key}:{leaf}")
+            cursor = node
+            while cursor in parents:
+                cursor = parents[cursor]
+                if isinstance(cursor, (ast.With, ast.AsyncWith)) and any(
+                    "publisher" in ast.unparse(item.context_expr) or "_mutex" in ast.unparse(item.context_expr)
+                    for item in cursor.items
+                ):
+                    offenders.append(f"reverse coherence/publisher order {key}")
+    expected = {
+        "barrier.py::hard_stop_state": 1, "barrier.py::raise_global_dirty_barrier_async": 1,
+        "checkpoint.py::_acquire_checkpoint_claim": 1, "checkpoint.py::run_checkpoint_rotation": 3,
+        "refresh_authority.py::_write_claim_status": 1, "refresh_authority.py::_acquire_or_join": 1,
+        "refresh_authority.py::_own_full_refresh": 1, "refresh_authority.py::run_compat_patch": 1,
+        "epoch_publisher.py::publish_epoch": 1,
+    }
+    if inventory and sites != expected:
+        offenders.append(f"coherence site inventory: {sites}")
+    return offenders
+
+
+def test_cut2b_short_lock_order_and_scope():
+    """Coherence subpiece; admission/scheduler closure joins with their gates."""
+    sources = {p.name: p.read_text(encoding="utf-8") for p in (ROOT / PACKAGE / "coherence").glob("*.py")}
+    assert _coherence_scope_offenders(sources) == []
+
+
+@pytest.mark.parametrize("body,offender", [
+    ("async with coherence_lock_async(paths):\n        await io()", "await in coherence span"),
+    ("async with coherence_lock_async(paths):\n        run_carto_cpu('work', callback)", "forbidden work in coherence span"),
+    ("with publisher._mutex:\n        async with coherence_lock_async(paths):\n            pass", "reverse coherence/publisher order"),
+])
+def test_cut2b_coherence_scope_rejects_await_io_and_reverse_order(body, offender):
+    source = "async def injected(paths, publisher):\n    " + body + "\n"
+    found = _coherence_scope_offenders({"source-copy.py": source}, inventory=False)
+    if os.environ.get("CUT2B_NEUTRALIZE_LOCK_SCOPE"):
+        found = []
+    assert any(offender in row for row in found), (offender, found)
+
 
 def assert_worker_absent(path):
     """Shared exact absence tripwire for the normalized S06/N06/force inventories."""

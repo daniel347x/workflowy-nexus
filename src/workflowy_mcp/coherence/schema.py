@@ -36,7 +36,7 @@ from .errors import (
     ManifestConflictError,
     UnsupportedCoherenceSchemaError,
 )
-from .paths import CoherencePaths, coherence_lock, validate_account_scope_id
+from .paths import CoherencePaths, validate_account_scope_id
 
 SCHEMA_VERSION = 1
 
@@ -790,39 +790,33 @@ def write_manifest(
 def initialize_manifest_if_absent(
     paths: CoherencePaths, manifest: CoherenceManifest
 ) -> CoherenceManifest:
-    """Lock-protected first-writer initialization.
-
-    Creates the coherence directory skeleton, seeds the mutex, then — under
-    the held coherence mutex — writes the manifest ONLY when absent.  Every
-    concurrent initializer returns the ONE persisted first manifest (never
-    its own discarded candidate), so bootstrap lineage is deterministic
-    across processes (audit amendment A1).
+    """First-manifest initialization runs to completion on the daemon loop
+    before publication can interleave; returns the existing validated manifest
+    or durably writes the first one. No mutex file is seeded.
     """
 
     from .paths import ensure_coherence_directories
 
     ensure_coherence_directories(paths)
-    _ensure_mutex_seed(paths)
     if manifest.account_scope_id != _account_from_paths(paths):
         raise CoherenceAccountMismatchError(
             "manifest account does not match the coherence paths account root",
             path=paths.manifest_path,
             account_scope_id=manifest.account_scope_id,
         )
-    with coherence_lock(paths):
-        existing = read_manifest(paths, required=False)
-        if existing is not None:
-            if existing.account_scope_id != manifest.account_scope_id:
-                raise CoherenceAccountMismatchError(
-                    "existing manifest belongs to another account scope",
-                    path=paths.manifest_path,
-                    account_scope_id=manifest.account_scope_id,
-                )
-            return existing
-        from .durable_io import atomic_write_json_durable
+    existing = read_manifest(paths, required=False)
+    if existing is not None:
+        if existing.account_scope_id != manifest.account_scope_id:
+            raise CoherenceAccountMismatchError(
+                "existing manifest belongs to another account scope",
+                path=paths.manifest_path,
+                account_scope_id=manifest.account_scope_id,
+            )
+        return existing
+    from .durable_io import atomic_write_json_durable
 
-        atomic_write_json_durable(paths.manifest_path, manifest.to_dict())
-        return manifest
+    atomic_write_json_durable(paths.manifest_path, manifest.to_dict())
+    return manifest
 
 
 # ---------------------------------------------------------------------------
@@ -889,29 +883,6 @@ def write_external_dirt(
         )
     atomic_write_json_durable(paths.external_dirt_path, state.to_dict(), fs_ops=fs_ops)
     return state
-
-
-def _ensure_mutex_seed(paths: CoherencePaths) -> None:
-    """Seed the coherence mutex file with its lock byte at initialization.
-
-    msvcrt byte-range locking cannot lock an empty file, and the audited
-    ``_open_lock_handle`` writes the seed byte when the file is empty — so
-    seeding at initialization keeps first-use contention from racing the
-    seed write itself.  Race-safe by construction: append-mode open never
-    truncates, a concurrent seeder writes the same single byte, and any
-    OS-level contention (e.g. another process already holding the lock) is
-    advisory-swallowed — the audited opener also seeds on open when empty.
-    """
-
-    import os as _os
-
-    try:
-        with paths.coherence_mutex.open("ab") as handle:
-            handle.seek(0, _os.SEEK_END)
-            if handle.tell() < 1:
-                handle.write(b"\0")
-    except OSError:
-        pass
 
 
 def _account_from_paths(paths: CoherencePaths) -> str:

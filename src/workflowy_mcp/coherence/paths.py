@@ -7,7 +7,6 @@ initialization/write functions create directories.
 Canonical layout::
 
     <jobs_root>/.coherence/<account_scope_id>/
-        coherence.mutex
         writer.lock
         manifest.json
         external_dirt.json
@@ -16,16 +15,18 @@ Canonical layout::
             ...
         quarantine/
 
-Separate accounts never share manifest, journal, external dirt, or mutex
-files.  Account derivation itself stays with
+Separate accounts never share manifest, journal, external dirt, or writer-lock
+files. Short coherence serialization is in process. Account derivation stays with
 ``carto_job_governance.derive_account_scope_id`` — this module never
 re-implements the account hash and never persists credentials.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,7 +38,6 @@ _ACCOUNT_RE = re.compile(r"^[0-9a-f]{32}$")
 _COHERENCE_DIRNAME = ".coherence"
 _MANIFEST_NAME = "manifest.json"
 _EXTERNAL_DIRT_NAME = "external_dirt.json"
-_MUTEX_NAME = "coherence.mutex"
 _JOURNAL_DIRNAME = "journal"
 _QUARANTINE_DIRNAME = "quarantine"
 _WRITER_LOCK_NAME = "writer.lock"
@@ -47,7 +47,7 @@ _WRITER_LOCK_NAME = "writer.lock"
 #   id=coherence@paths,
 #   slice_labels=carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=Account-scoped durable coherence and lifetime writer-lock paths; publication ownership has no path. Validated containment and pure path computation create no directories.,
+#   comment=Account-scoped durable coherence and lifetime writer-lock paths; short coherence serialization and publication ownership have no filesystem path. Pure path computation creates no directories.,
 # ]
 @dataclass(frozen=True)
 class CoherencePaths:
@@ -58,7 +58,6 @@ class CoherencePaths:
     external_dirt_path: Path
     journal_dir: Path
     quarantine_dir: Path
-    coherence_mutex: Path
     writer_lock_path: Path
 
 
@@ -144,7 +143,6 @@ def coherence_paths(
         external_dirt_path=account_root / _EXTERNAL_DIRT_NAME,
         journal_dir=account_root / _JOURNAL_DIRNAME,
         quarantine_dir=account_root / _QUARANTINE_DIRNAME,
-        coherence_mutex=account_root / _MUTEX_NAME,
         writer_lock_path=_resolve_physical_normalized(account_root / _WRITER_LOCK_NAME),
     )
     for path in (
@@ -152,7 +150,6 @@ def coherence_paths(
         paths.external_dirt_path,
         paths.journal_dir,
         paths.quarantine_dir,
-        paths.coherence_mutex,
         paths.writer_lock_path,
     ):
         normalized = Path(os.path.normpath(str(path)))
@@ -184,85 +181,45 @@ def ensure_coherence_directories(paths: CoherencePaths) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Coherence mutex — §5.2 lock doctrine
+# In-process coherence lock — §5.2 lock doctrine
 # ---------------------------------------------------------------------------
 #
 # Fixed lock order for all current and future code:
 #
-#     cross-process coherence mutex
+#     in-process coherence lock
 #         → process-local CacheView publisher mutex
 #
-# The reverse order is forbidden.  Filesystem mutex scope must contain only
+# The reverse order is forbidden. Short lock scope must contain only
 # bounded local reads, validation, atomic publication, and reference swaps —
 # never HTTP, WebSocket, subprocess waiting, large snapshot serialization, or
-# sleep-based backoff.  (Durable ownership artifacts introduced in later
-# sessions — leases/claims — are a different category and legitimately span
-# network I/O; they are not held mutexes.)
+# sleep-based backoff. Long-lived typed-region holds are a different category
+# and legitimately span network I/O. Synchronous no-await transactions run to
+# completion on the daemon loop without taking this lock.
 
-from collections.abc import AsyncIterator, Callable, Iterator  # noqa: E402
-from contextlib import asynccontextmanager, contextmanager  # noqa: E402
+from collections.abc import AsyncIterator, Callable  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
 
 from .errors import CoherenceLockError  # noqa: E402
 
 
+_COHERENCE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _coherence_lock_for(paths: CoherencePaths) -> asyncio.Lock:
+    """Return the one short lock for a normalized absolute account root."""
+    key = os.path.normcase(os.path.abspath(os.fspath(paths.account_root)))
+    if key not in _COHERENCE_LOCKS:
+        _COHERENCE_LOCKS[key] = asyncio.Lock()
+    return _COHERENCE_LOCKS[key]
+
+
 # @beacon[
-#   id=coherence@lock-facades,
+#   id=coherence@inprocess-lock,
 #   slice_labels=carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=S01 sync/async cross-process coherence mutex facades over the audited os_lock authority; busy-vs-broken taxonomy preserved through CoherenceLockError; fixed lock order documented (coherence mutex -> CacheView publisher mutex; no network I/O under a filesystem mutex).,
+#   comment=One in-process coherence lock per account root with existing cancel-aware wait budget; synchronous no-await transactions run to completion, and coherence precedes the publisher mutex. No file lock or network I/O.,
 # ]
-@contextmanager
-def coherence_lock(
-    paths: CoherencePaths,
-    *,
-    timeout_seconds: float | None = None,
-    poll_seconds: float | None = None,
-    cancel_check: Callable[[], object] | None = None,
-) -> Iterator[object]:
-    """Synchronous cross-process coherence mutex facade.
-
-    Delegates to the audited :func:`carto_job_governance.os_lock` authority;
-    busy-vs-broken detail is preserved through :class:`CoherenceLockError`.
-    """
-
-    kwargs: dict[str, object] = {}
-    if timeout_seconds is not None:
-        kwargs["timeout_seconds"] = timeout_seconds
-    if poll_seconds is not None:
-        kwargs["poll_seconds"] = poll_seconds
-    if cancel_check is not None:
-        kwargs["cancel_check"] = cancel_check
-    # Exception mapping covers ACQUISITION ONLY (F-6.2): errors raised by
-    # the caller's locked body must never be mis-wrapped as mutex failures.
-    try:
-        held = gov.acquire_os_lock(paths.coherence_mutex, **kwargs)
-    except gov.AdmissionBusyTimeoutError as exc:
-        raise CoherenceLockError(
-            "coherence mutex busy",
-            busy=True,
-            detail=str(exc),
-            path=paths.coherence_mutex,
-        ) from exc
-    except gov.AdmissionUnavailableError as exc:
-        raise CoherenceLockError(
-            "coherence mutex unavailable/broken",
-            busy=False,
-            detail=str(exc),
-            path=paths.coherence_mutex,
-        ) from exc
-    try:
-        yield held
-    finally:
-        held.release()
-
-
 @asynccontextmanager
-# @beacon[
-#   id=auto-beacon@coherence_lock_async-ospw,
-#   role=coherence_lock_async,
-#   slice_labels=mci-epoch-paths,
-#   kind=ast,
-# ]
 async def coherence_lock_async(
     paths: CoherencePaths,
     *,
@@ -270,34 +227,23 @@ async def coherence_lock_async(
     poll_seconds: float | None = None,
     cancel_check: Callable[[], object] | None = None,
 ) -> AsyncIterator[object]:
-    """Async cross-process coherence mutex facade (non-blocking attempts only)."""
-
-    kwargs: dict[str, object] = {}
-    if timeout_seconds is not None:
-        kwargs["timeout_seconds"] = timeout_seconds
-    if poll_seconds is not None:
-        kwargs["poll_seconds"] = poll_seconds
-    if cancel_check is not None:
-        kwargs["cancel_check"] = cancel_check
-    # Exception mapping covers ACQUISITION ONLY (F-6.2): errors raised by
-    # the caller's locked body must never be mis-wrapped as mutex failures.
+    """Acquire the short lock with no queued or late acquisition transaction."""
+    timeout = gov.DEFAULT_MUTEX_WAIT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    poll = gov.DEFAULT_MUTEX_POLL_SECONDS if poll_seconds is None else float(poll_seconds)
+    deadline = time.monotonic() + max(0.0, timeout)
+    lock = _coherence_lock_for(paths)
+    while True:
+        await gov._check_cancel_async(cancel_check, paths.account_root)
+        if not lock.locked():
+            await lock.acquire()  # An unlocked asyncio acquire cannot suspend.
+            break
+        if time.monotonic() >= deadline:
+            raise CoherenceLockError(
+                "coherence lock busy", busy=True, path=paths.account_root
+            )
+        await gov._check_cancel_async(cancel_check, paths.account_root)
+        await asyncio.sleep(max(0.0, min(poll, deadline - time.monotonic())))
     try:
-        held = await gov.acquire_os_lock_async(paths.coherence_mutex, **kwargs)
-    except gov.AdmissionBusyTimeoutError as exc:
-        raise CoherenceLockError(
-            "coherence mutex busy",
-            busy=True,
-            detail=str(exc),
-            path=paths.coherence_mutex,
-        ) from exc
-    except gov.AdmissionUnavailableError as exc:
-        raise CoherenceLockError(
-            "coherence mutex unavailable/broken",
-            busy=False,
-            detail=str(exc),
-            path=paths.coherence_mutex,
-        ) from exc
-    try:
-        yield held
+        yield lock
     finally:
-        held.release()
+        lock.release()

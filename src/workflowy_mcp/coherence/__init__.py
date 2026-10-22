@@ -117,7 +117,6 @@ from .operation_cache import (
 )
 from .paths import (
     CoherencePaths,
-    coherence_lock,
     coherence_lock_async,
     coherence_paths,
     ensure_coherence_directories,
@@ -261,7 +260,6 @@ __all__ = [
     "capture_operation_cache",
     "checkpoint_is_due",
     "coherence_advisory_payload",
-    "coherence_lock",
     "coherence_lock_async",
     "coherence_paths",
     "collect_protected_snapshot_paths",
