@@ -489,7 +489,7 @@ async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_envir
             disk_release.set()
             await task
     terminal = control.terminal_result
-    expected = ({"failed"} if family == "folder" else {"completed", "completed_with_warnings"}) if abandon else {"cancelled"}
+    expected = ({"completed_with_warnings"} if family == "folder" else {"completed", "completed_with_warnings"}) if abandon else {"cancelled"}
     assert terminal["status"] in expected, json.dumps(terminal, default=str)
     assert control.restart_state["observed"] is (not abandon)
     assert not control.user_requested and not control.user_observed and control.cpu_future is None

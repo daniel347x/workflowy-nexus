@@ -25,8 +25,19 @@ def install_j_counterfactual(monkeypatch):
         owner, symbol = acn, "_prepare_carto_source_file"
     elif name == "drop_physical_duplicates":
         owner, symbol = acn, "_detect_duplicate_source_beacon_ids"
-    elif name == "drop_new_failure_row":
+    elif name in {"drop_new_failure_row", "drop_local_attribution"}:
         owner, symbol = acn.WorkFlowyClientNexus, "refresh_folder_cartographer_sync"
+    elif name in {"promote_local_errors", "drop_terminal_warning_status"}:
+        from workflowy_mcp import server
+        owner, symbol = server, "_carto_terminal_payload_data"
+    elif name == "drop_saved_result":
+        from workflowy_mcp import server
+        owner, symbol = server, "_carto_task_terminal_payload"
+    elif name == "legacy_noop_completion":
+        from workflowy_mcp import server
+        owner, symbol = server, "_handle_refresh_file_node"
+    elif name in {"blanket_noop_failure", "blanket_noop_success"}:
+        owner, symbol = acn, "_apply_beacon_from_node_data"
     else:
         raise AssertionError(f"unknown J counterfactual: {name}")
     original = getattr(owner, symbol)
@@ -60,8 +71,15 @@ def install_j_counterfactual(monkeypatch):
                 'beacon_refresh_projection({**prepared, "map": source_root},',
                 'beacon_refresh_projection(prepared,'),
             "drop_new_failure_row": (
-                '                    new_file_outcomes.append(row)',
-                '                    if policy["reconcile_children"] is not None:\n                        new_file_outcomes.append(row)'),
+                'aggregate_beacon_outcomes(rows, events=',
+                'aggregate_beacon_outcomes([r for r in rows if not (r.get("new_file") and r.get("status") == "failed")], events='),
+            "drop_local_attribution": ('row["local_cpu_failure"] =', 'row["unused_local_cpu_failure"] ='),
+            "promote_local_errors": ('structured = isinstance(summary.get("files"), list) and "successful" in summary', 'structured = False'),
+            "drop_terminal_warning_status": ('summary.get("status") if structured', '"completed" if structured'),
+            "drop_saved_result": ('result = saved.get("result_summary") if isinstance(saved, Mapping) else None', 'result = None'),
+            "legacy_noop_completion": ('"status": "failed",\n            "error": value.get("error")', '"status": "completed" if operation == "noop" else "failed",\n            "error": value.get("error")'),
+            "blanket_noop_failure": ('result = beacon_legacy_outcome(result)', 'result = beacon_legacy_outcome(result)\n    if result.get("operation") == "noop":\n        result["success"] = False'),
+            "blanket_noop_success": ('result = beacon_legacy_outcome(result)', 'result = beacon_legacy_outcome(result)\n    if result.get("operation") == "noop":\n        result["success"] = True'),
         }[name]
         assert source.count(old) == 1, (name, "mutation seam changed")
         source = source.replace(old, new, 1)

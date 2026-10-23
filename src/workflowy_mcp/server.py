@@ -3011,11 +3011,11 @@ async def _maybe_create_ast_beacon_from_tags(
 #   role=⚡ _handle_refresh_file_node(data, websocket),
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Classifies FILE versus AST and freezes preparation bytes; AST claim geometry is its containing FILE before B0 and the common daemon task holds that complete subtree through preparation refresh and finalization.,
+#   comment=Classifies FILE versus AST and freezes preparation under the containing FILE grant; only classified successful mutations or explicitly satisfied noops pass the single-F12 gate. Refused preparation keeps its exact evidence and launches no refresh.,
 # ]
 @_ws_cache_boundary("ws:refresh_file_node")
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
-    """Classify L1/L3, claim the real FILE, then schedule one whole-life task."""
+    """Claim the real FILE and gate AST preparation on R7 classified success."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
     if not node_id:
         await websocket.send(
@@ -3157,26 +3157,16 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
                 "result_summary": {"preparation": value, "refresh_launched": False},
             }
         operation = value.get("operation")
-        if value.get("success") is False and operation in {None, "noop"}:
-            return {
-                "proceed": False,
-                "status": "completed",
-                "result_summary": {
-                    "preparation": value,
-                    "refresh_launched": False,
-                    "message": "Nothing was synchronized and no FILE refresh was launched. The region is under ordinary cooldown; retry after cooldown, or use F12+2 Bulk Apply for several nodes.",
-                },
-            }
-        if value.get("success") is True and operation in {
+        if value.get("success") is True and (operation in {
             "updated_beacon",
             "created_beacon",
             "deleted_beacon",
-        }:
+        } or (operation == "noop" and value.get("satisfied") is True)):
             return {"proceed": True}
         return {
             "proceed": False,
             "status": "failed",
-            "error": "Beacon preparation did not report a recognized safe named disk mutation; zero refresh launched.",
+            "error": value.get("error") or value.get("noop_reason") or value.get("reason") or "Beacon preparation did not report a recognized mutation or explicitly satisfied noop; zero refresh launched.",
             "result_summary": {"preparation": value, "refresh_launched": False},
         }
 
@@ -11113,14 +11103,41 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
         raise OSError("Could not persist Cartographer task status")
 
 
+# @beacon[
+#   id=carto-runtime@task-terminal-payload,
+#   slice_labels=ra-carto-jobs,ra-logging,
+#   kind=ast,
+#   comment=Recovers the same job saved work before terminal projection and attributes caught mapper CPU failures by exact file phase type and message while retaining the latch; unattributed typed and run-wide errors remain fatal.,
+# ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
-    """Capture scalar/typed loop diagnostics; never send an exception or control."""
+    """Retain complete saved work and exact local CPU attribution at one exit.
+
+    A caught mapper exception stays latched but is local only when its exact
+    file/phase/type/message provenance survives in that file's failed row.
+    Unattributed and typed failures remain fatal; no exception/control crosses
+    into the data worker.
+    """
+    original_phase = control.phase
+    result = outcome.get("result")
+    if not isinstance(result, Mapping):
+        saved = await run_carto_cpu("terminal-saved-result", _read_carto_job_payload, str(spec.job_file))
+        result = saved.get("result_summary") if isinstance(saved, Mapping) else None
     exception = outcome.get("exception")
     if control.cpu_failure is not None:
         phase, cpu_exception = control.cpu_failure
-        exception = exception or cpu_exception
+        from .carto_job_governance import GovernanceError
+        identity = {"phase": phase, "exception_type": type(cpu_exception).__name__, "message": str(cpu_exception)}
+        local = (isinstance(cpu_exception, Exception) and not isinstance(cpu_exception, GovernanceError)
+                 and not hasattr(cpu_exception, "refusal_extra") and not getattr(cpu_exception, "code", None)
+                 and phase in {"file:source", "file:plan", "folder:new-source", "folder:new-retention"}
+                 and isinstance(result, Mapping) and any(
+                     row.get("status") == "failed" and row.get("error")
+                     and row.get("local_cpu_failure") == {**identity, "file": row.get("file")}
+                     for row in result.get("files") or []))
+        if not local:
+            exception = exception or cpu_exception
     else:
-        phase = control.phase
+        phase = original_phase
     exception_data = None
     if exception is not None:
         kind = "scheduling_failed" if outcome.get("scheduling_failed") else "carto_job_exception"
@@ -11141,31 +11158,37 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
                 "restart_observed": control.restart_state["observed"], "exception": exception_data,
                 "scheduling_failed": bool(outcome.get("scheduling_failed")), "updated_at": datetime.utcnow().isoformat()}
     outcome_data = {key: outcome.get(key) for key in ("status", "error", "result_summary")}
-    return await run_carto_cpu("terminal-normalize", _carto_terminal_payload_data, metadata, outcome.get("result"), outcome_data)
+    return await run_carto_cpu("terminal-normalize", _carto_terminal_payload_data, metadata, result, outcome_data)
 
 
 # @beacon[
 #   id=carto-runtime@terminal-payload-data,
 #   slice_labels=ra-carto-jobs,ra-logging,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Formats owned result diagnostics and summaries off-loop from scalar task metadata and plain typed error fields; preserves failure warning cancellation restart and exact message precedence without an exception traceback client control publisher or registry in the worker.,
+#   comment=Projects complete structured file outcomes and saved partial work through the existing terminal vocabulary with full warning counts; local historical errors do not become run-wide exceptions while typed failures and observed stops keep precedence. Legacy unjoined results retain their fallback.,
 # ]
 def _carto_terminal_payload_data(metadata, result, outcome):
-    """Data-only normalization, including arbitrarily large returned error lists."""
+    """Carry the whole structured outcome; retain legacy fallback and typed errors."""
     exception = metadata["exception"]
     stopped = metadata["stopped"]
     result = dict(result) if isinstance(result, Mapping) else {}
     errors = result.get("refresh_errors") or result.get("errors") or (result.get("result_summary") or {}).get("errors")
-    returned_failure = exception is None and (result.get("success") is False or result.get("status") == "failed" or errors)
+    summary = dict(outcome.get("result_summary") or result.get("result_summary") or result)
+    structured = isinstance(summary.get("files"), list) and "successful" in summary
+    if structured and (exception is not None or stopped):
+        from .beacon_refresh_support import beacon_job_outcome
+        summary = beacon_job_outcome(summary, infrastructure_error=exception, cancelled=stopped)
+    returned_failure = exception is None and ((summary.get("success") is False or summary.get("status") == "failed")
+                                              if structured else (result.get("success") is False or result.get("status") == "failed" or errors))
     if returned_failure:
         exception = {"type": "RuntimeError", "text": str(result.get("error") or errors or "Cartographer work returned failure"),
                      "kind": "scheduling_failed" if metadata["scheduling_failed"] else "carto_job_exception",
                      "extra": {}, "coherence_prefix": False}
         if result.get("error_kind"):
             exception.update(kind=result["error_kind"], extra=result.get("error_extra") or result.get("coherence_admission") or {})
-    warnings = result.get("warnings") or (result.get("result_summary") or {}).get("warnings")
+    warnings = summary.get("warnings") or result.get("warnings") or []
     status = ("cancelled" if stopped else "failed" if exception is not None else
-              str(outcome.get("status") or ("completed_with_warnings" if warnings or result.get("completed_with_warnings") else "completed")))
+              str((summary.get("status") if structured else outcome.get("status")) or ("completed_with_warnings" if warnings or result.get("completed_with_warnings") else "completed")))
     extra = {"job_id": metadata["job_id"], "phase": metadata["phase"],
              "may_have_workflowy_effects": metadata["may_have_workflowy_effects"]}
     payload = {"id": metadata["job_id"], "type": metadata["job_type"], "mode": metadata["mode"],
@@ -11174,7 +11197,8 @@ def _carto_terminal_payload_data(metadata, result, outcome):
                "detached": False, "pid": metadata["pid"], "status": status,
                "updated_at": metadata["updated_at"],
                "cache_refresh_required": metadata["may_have_workflowy_effects"],
-               "result_summary": dict(outcome.get("result_summary") or result.get("result_summary") or result),
+               "result_summary": summary, "warnings": warnings,
+               "warning_count": summary.get("warnings_total", len(warnings)),
                "error": outcome.get("error")}
     if exception is not None and not stopped:
         extra["exception_type"] = exception["type"]

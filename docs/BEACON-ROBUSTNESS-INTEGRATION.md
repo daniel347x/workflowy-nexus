@@ -10,10 +10,15 @@ and unreadable new files return failed-file data instead of sentinel FILE trees.
 Optional alias/group hygiene exceptions remain nonfatal diagnostic/repair data
 (contract amendment NE35OC); C0, cancellation and CAS semantics are unchanged.
 
-**J-2 through J-4 remain pending:** job-level aggregation/terminal status and R7,
-bulk R4, then single-publication R5 and phase-8 R6. J-1 file results do not claim
-those terminal/publication joins. No runtime marker, setup or warning gate is
-added. Deployment is separate from these source changes.
+**J-2 joins complete folder outcomes, terminal propagation and R7.** Each attempted
+file is represented, including new-file failures; useful mixed work completes
+with warnings and exact counts. Caught mapper exceptions keep their CPU latch
+and explicit file/phase/type/message provenance without failing useful neighbours.
+Unattributed and typed run-wide failures remain fatal. Saved complete rows survive
+cancellation. Single-F12 accepts only real successful writes or explicitly
+satisfied noops, retaining refusal evidence otherwise. **J-3/J-4 remain pending:**
+bulk R4, single-publication R5 and phase-8 R6. No setup or warning gate is added;
+deployment is separate.
 
 U09's **component-ready** delivery and the historical branch/main tables below
 are preserved as history, not current activation evidence. Real J-1 witnesses
@@ -120,20 +125,26 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 |---|---|---|
 | acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
-## Current J-1 measurements (base 481c27e)
+## Current J-1/J-2 measurements (base 481c27e)
 
-Body hashes use the convention below. All present acn protected merged records
-and every moved live program-symbol row are remeasured in the same change.
+Body hashes use the convention below. All present protected merged records in
+edited files and every moved live program-symbol row are remeasured together.
 
 | Current symbol | def–end | body SHA-256 |
 |---|---|---|
 | acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
 | acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16733–17333 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17479–18174 | `74cc186bc3671618a249bfdf17c58d5a044975e3932d0bb5bd983af57f1e7229` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16734–17334 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17482–18266 | `a0174b1a1e3b7adb6d31d2ca03c88778da5ae3774333b3f16cbdbf338dd1e000` |
 | acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data (moved, unchanged) | 7484–7558 | `ac81d4fe9e69efefc01fd8879f3bad63c3cd680eced8426914621553884c9f0b` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node (moved, unchanged) | 17342–17379 | `07d9566c296a3e096804606db2b6c1033ecd7e91cf8ad304211d236599128814` |
+| acn._apply_beacon_from_node_data | 7484–7559 | `c9d2893c1711dde60655f080da6923a24e659174b46c5c34b4bc9f25b08d71df` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17343–17382 | `735e0ff90058e4efa86141992e33a41b03a2a6674d10faa9da3ec0dd964a7a1a` |
+| srv._carto_task_terminal_payload | 11112–11161 | `171185bbd215b833b6fd30f3ad1cc1219bac2cf8473c1c6f07d635c6259bfc9a` |
+| srv._handle_refresh_file_node | 3017–3194 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
+| srv._carto_terminal_payload_data | 11170–11216 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
+| srv._start_carto_refresh_job (unchanged) | 11337–11419 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job (unchanged) | 12646–12943 | `f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877` |
+| srv._start_carto_bulk_visible_apply_job (unchanged) | 12953–13104 | `4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013` |
 | support.prepare_beacon_source (NE35OC companion) | 72–192 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
 
 `u09_symbols.current` remains original cf77d0d-time evidence, including the two
@@ -178,7 +189,7 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 | ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da`; CUT-2B: absent; worker/adoption retirement |
 
 CUT-2B historically re-anchored only the two retired worker/adoption bodies and
-the CF-44 pipeline exception path. J-1's current changes are above; J-2 through
+the CF-44 pipeline exception path. J-1/J-2 current changes are above; J-3 and
 J-4 remain outstanding.
 
 ### Allowed seams and transfer measurement

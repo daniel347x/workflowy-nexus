@@ -700,8 +700,8 @@ async def _assert_runner_force(env, monkeypatch, *, mode, force):
     assert ack["success"], ack
     await env.tasks[ack["job_id"]]
     assert calls == [force]
-    # J-1 exposes broken.py as a failed refresh; R3 terminal joining is J-2.
-    expected = {"failed"} if mode == "folder" else {"completed", "completed_with_warnings"}
+    # J-2 retains the local failed row without failing useful folder work.
+    expected = {"completed_with_warnings"} if mode == "folder" else {"completed", "completed_with_warnings"}
     assert env.controls[ack["job_id"]].terminal_result["status"] in expected
     assert env.probe.sends and not env.probe.violations
 

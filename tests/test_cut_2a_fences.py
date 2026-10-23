@@ -343,7 +343,7 @@ ADMISSION_DECISION_STAGES = (
 
 # 2026-10-20: the separately authorized note-report/text-file feature evolves
 # these content/parameter definitions, not CUT-2A's preserved CARTO planes.
-# The remaining server pin is recomputed from the SAME b1c6f35b baseline with
+# The remaining server pin is derived from the merged pre-J 481c27e bytes with
 # only these named definitions excluded, never blessed from the changed tree.
 NOTE_WRITE_EVOLUTION = {
     "_resolve_note_diff_mode", "_note_diff_small_changes", "_note_diff_change_spans",
@@ -353,7 +353,7 @@ NOTE_WRITE_EVOLUTION = {
 # 2026-10-21: the separately certified Beacon integrity check and Beacon
 # Robustness programs, merged with main 9fbf777, add or evolve these beacon
 # verb/front definitions plus J's data-only bulk inner-loop seam, not CUT-2A's
-# preserved CARTO planes. Same rule: the pin is recomputed from b1c6f35b with
+# preserved CARTO planes. Same rule: the pin is recomputed from merged 481c27e with
 # only these named definitions excluded.
 BEACON_PROGRAM_EVOLUTION = {
     "_beacon_check_impl", "_beacon_check_run", "_beacon_fix_impl",
@@ -361,6 +361,10 @@ BEACON_PROGRAM_EVOLUTION = {
     "_beacon_tags_mutate_impl", "_bulk_apply_per_file_inner_loop", "_check_disk_target_uniqueness",
     "_lightning_rod_mutate_beacons", "_read_text_snippet_result_impl", "build_beacon_registry",
     "update_beacon_from_node",
+}
+# J-2's named data/gate joins only. The unchanged refresh launcher stays pinned.
+J_SERVER_EVOLUTION = {
+    "_handle_refresh_file_node", "_carto_task_terminal_payload", "_carto_terminal_payload_data",
 }
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
@@ -536,7 +540,7 @@ def _preservation_parts(sources):
         for name, (node, _text) in sorted(server.items())
         if "." not in name
         and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
-        | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS
+        | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED
     )
     client = _definitions(sources[CLIENT])
@@ -618,7 +622,8 @@ def _preservation_parts(sources):
     return parts
 
 
-# Populated from git show b1c6f35b:<path>, not from the changed tree. CUT-2B
+# Original pins use git show b1c6f35b:<path>, not the changed tree; the server
+# remainder uses merged pre-J 481c27e with exactly the named exclusions. CUT-2B
 # re-derives only the exact removed worker/adoption sites, the named 2B-4
 # deferrals (`load_usable_nodes_export_snapshot`, `_select_manifest_linked_snapshot`),
 # 2B-5's eleven deleted cjg owner-identity definitions (§6.5 — the derived
@@ -649,7 +654,7 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "server:other definitions": "e3817986c80b86d7e123d50dcf03295b4e9deeabcedb4bbbc07c9aebfe88dcd7",
+    "server:other definitions": "e1629577e8631d49bc4b5a9873320455608722985b1fa6d7ec46faf51a93ede5",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

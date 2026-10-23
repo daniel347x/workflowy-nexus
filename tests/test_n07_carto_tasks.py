@@ -147,8 +147,8 @@ async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environmen
     task, control = env.tasks[job_id], env.controls[job_id]
     await asyncio.wait_for(task, 20)
     await asyncio.sleep(0)
-    # J-1 retains broken.py as a failed file; R3 terminal aggregation is J-2.
-    expected_status = {"failed"} if family == "folder" else {"completed", "completed_with_warnings"}
+    # J-2 keeps broken.py local while useful folder work completes honestly.
+    expected_status = {"completed_with_warnings"} if family == "folder" else {"completed", "completed_with_warnings"}
     assert control.terminal_result["status"] in expected_status, json.dumps(control.terminal_result, default=str)
     assert not env.probe.violations, env.probe.violations
     assert env.probe.sends, "fixture did not reach a real write"
@@ -302,7 +302,7 @@ async def test_every_launch_form_uses_one_daemon_task(real_job_environment, monk
     # Real register call's lifetime reference, not a synthetic task roster.
     assert env.controller._job_stops[job_id][1] is task
     await asyncio.wait_for(task, 20)
-    expected = {"failed"} if front == "folder" else {"completed", "completed_with_warnings"}
+    expected = {"completed_with_warnings"} if front == "folder" else {"completed", "completed_with_warnings"}
     assert control.terminal_result["status"] in expected, json.dumps(control.terminal_result, default=str)
     assert control.terminal_result["detached"] is False
     assert control.terminal_result["pid"] == __import__("os").getpid()

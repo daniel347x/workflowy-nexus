@@ -1,7 +1,7 @@
 """J joined witnesses enter real daemon FILE paths; historical controls are labeled.
 
-J-1 covers real source preparation, retention and physical duplicate evidence.
-The component-only controls do not claim activation of pending J-2 through J-4.
+J-1/J-2 cover preparation, retention, folder outcomes and the single-F12 gate.
+The component-only controls do not claim activation of pending J-3/J-4.
 """
 from __future__ import annotations
 
@@ -390,7 +390,9 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
     from test_cut_2b_fences import J_CHANGED, j_sources, verify_j_register
     assert J_CHANGED == {"mgp.run_markdown_generate_pipeline", "acn.refresh_file_node_beacons",
                          "acn._prepare_carto_source_file", "acn._plan_carto_file_refresh",
-                         "acn.refresh_folder_cartographer_sync"}
+                          "acn.refresh_folder_cartographer_sync", "acn.update_beacon_from_node",
+                          "acn._apply_beacon_from_node_data", "srv._handle_refresh_file_node",
+                          "srv._carto_task_terminal_payload"}
     verify_j_register(j_sources(), manifest)
     for row in manifest["protected"]:
         versions = row["versions"]
@@ -671,7 +673,7 @@ async def test_r2_discovered_file_uses_claimed_preparation_and_keeps_unreadable_
     ack = await launch_real_job(env, "folder")
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
-    outcomes = {Path(row["file"]).name: row for row in rows[-1]["new_file_outcomes"]}
+    outcomes = {Path(row["file"]).name: row for row in rows[-1]["files"] if row.get("new_file")}
     assert outcomes[bad.name]["status"] == "failed" and outcomes[bad.name]["error_kind"] == "not_utf8"
     assert outcomes[bad.name]["findings"][0]["code"] == "file_unreadable"
     assert _state(bad) == before
@@ -784,3 +786,194 @@ async def test_br09_existing_markdown_file_retention_uses_real_job_claim(real_jo
     assert any(acn._is_cartographer_parse_error_sentinel(n["name"]) for n in prepared_rows[0]["map"]["children"])
     assert seeds == [] and env.probe.sends == [] and env.probe.nodes == old and _state(path) == before
     assert env.controls[ack["job_id"]].cpu_failure is None and not env.probe.violations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["new", "existing", "all-failed"])
+async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(real_job_environment, monkeypatch, target):
+    """Real folder/claim/terminal; only the mapper boundary raises."""
+    env = real_job_environment
+    path = env.repo / ("zz_mapper_escape.py" if target == "new" else "source.py")
+    if target == "new":
+        path.write_text("def boundary():\n    return 1\n", encoding="utf-8")
+    if target == "all-failed":
+        (env.repo / "missing.py").write_text("def missing():\n    pass\n", encoding="utf-8")
+    original = nmc.map_source_snapshot
+    def mapped(snapshot, **kwargs):
+        if target == "all-failed" or Path(snapshot.canonical_path) == path:
+            raise RuntimeError("J-2 exact mapper boundary")
+        return original(snapshot, **kwargs)
+    monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
+    ack = await launch_real_job(env, "folder")
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    control = env.controls[ack["job_id"]]
+    terminal = control.terminal_result
+    summary = terminal["result_summary"]
+    assert terminal["status"] == ("failed" if target == "all-failed" else "completed_with_warnings"), terminal
+    assert control.cpu_failure is not None and str(control.cpu_failure[1]) == "J-2 exact mapper boundary"
+    assert summary["failed"] >= 1
+    row = next(r for r in summary["files"] if Path(r["file"]) == path)
+    assert row["status"] == "failed" and row["local_cpu_failure"]["message"] == "J-2 exact mapper boundary"
+    assert row["local_cpu_failure"]["file"] == row["file"]
+    if target != "all-failed":
+        assert summary["successful"] >= 3 and summary["partial_success"]
+        assert any("file_refresh_failed" == w.get("type") for w in terminal["warnings"])
+    assert terminal["warning_count"] == summary["warnings_total"] == len(summary["warnings"])
+    assert not env.probe.violations
+
+
+@pytest.mark.asyncio
+async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_environment, monkeypatch):
+    env = real_job_environment
+    (env.repo / "unreadable.md").write_bytes(b"\xffnot utf8")
+    _write(env.repo / "corrupt.py", corrupt("python", 1) + ["def useful():", "    pass"])
+    ack = await launch_real_job(env, "folder")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    summary = terminal["result_summary"]
+    by_file = {Path(r["file"]).name: r for r in summary["files"]}
+    assert set(by_file) == {"source.py", "other.py", "broken.py", "doc.md", "missing.py", "new.py", "corrupt.py", "unreadable.md"}
+    assert len(summary["files"]) == 8
+    assert summary["successful"] == 6 and summary["failed"] == 2 and summary["skipped"] == 0
+    assert terminal["status"] == summary["status"] == "completed_with_warnings"
+    assert summary["partial_success"] and by_file["corrupt.py"]["findings"]
+    assert by_file["unreadable.md"]["error_kind"] == "not_utf8"
+    assert by_file["new.py"]["status"] == "refreshed" and "new_file_outcomes" not in summary
+    detail = await srv._system_job_status_impl(ack["job_id"])
+    assert "unreadable.md" in json.dumps(detail)
+    live = srv._carto_live_job_projection()
+    jobs = await asyncio.to_thread(srv._scan_carto_job_files, str(env.jobs), live_projection=live)
+    widget = json.loads(srv._project_carto_widget_reply(jobs, set()))
+    shown = next(r for r in widget["jobs"] if r["job_id"] == ack["job_id"])
+    assert shown["status"] == "completed_with_warnings"
+    assert shown["warning_count"] == summary["warnings_total"] and shown["warnings"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["typed", "system-exit"])
+async def test_r3_runwide_mapper_escape_retains_prior_work_and_typed_failure(real_job_environment, monkeypatch, failure):
+    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+    env = real_job_environment
+    (env.repo / "zz_runwide.py").write_text("def boundary():\n    pass\n", encoding="utf-8")
+    error = (CoherenceBarrierActiveError("J-2 typed barrier", dirty_generation=17,
+              reason_code="journal_publication_failed", transaction_id="j2-runwide",
+              account_scope_id=env.paths.account_root.name, operation="j2:mapper")
+             if failure == "typed" else SystemExit("J-2 job-only escape"))
+    original = nmc.map_source_snapshot
+    def mapped(snapshot, **kwargs):
+        if Path(snapshot.canonical_path).name == "zz_runwide.py":
+            raise error
+        return original(snapshot, **kwargs)
+    monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
+    ack = await launch_real_job(env, "folder")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    control = env.controls[ack["job_id"]]
+    terminal = control.terminal_result
+    summary = terminal["result_summary"]
+    assert terminal["status"] == summary["status"] == "failed"
+    assert summary["successful"] >= 3 and summary["partial_success"]
+    row = next(r for r in summary["files"] if Path(r["file"]).name == "zz_runwide.py")
+    assert row["status"] == "failed" and "local_cpu_failure" not in row
+    assert control.cpu_failure[1] is error
+    assert summary["infrastructure_error"]["type"] == type(error).__name__
+    assert terminal["error_kind"] == (getattr(error, "code", "coherence_barrier_active") if failure == "typed" else "carto_job_exception")
+    assert terminal["error_extra"]["phase"] == "folder:new-source"
+
+
+@pytest.mark.asyncio
+async def test_r3_terminal_honors_findings_only_status_and_exact_preview(real_job_environment, monkeypatch):
+    from beacon_findings import make_beacon_finding
+    env = real_job_environment
+    (env.repo / "broken.py").write_text("def now_ok():\n    pass\n", encoding="utf-8")
+    original = support.analyze_beacon_snapshot
+    def analyze(snapshot, **kwargs):
+        if Path(snapshot.canonical_path).name == "source.py":
+            return [make_beacon_finding(snapshot.canonical_path, i + 1, "duplicate_id", None,
+                    "advisory", {}, snapshot=snapshot, producer="beacon.refresh") for i in range(250)]
+        return original(snapshot, **kwargs)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyze)
+    ack = await launch_real_job(env, "folder")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    summary = terminal["result_summary"]
+    assert terminal["status"] == summary["status"] == "completed_with_warnings"
+    assert summary["warnings"] == []
+    assert len(summary["findings"]) == 200
+    total = sum(len(r["findings"]) for r in summary["files"])
+    assert summary["findings_total"] == total and summary["findings_truncated"] == total - 200
+    assert summary["findings_by_code"]["duplicate_id"] == 250
+    assert len(next(r for r in summary["files"] if Path(r["file"]).name == "source.py")["findings"]) == 250
+
+
+@pytest.mark.asyncio
+async def test_r3_folder_cancellation_recovers_saved_complete_rows(real_job_environment, monkeypatch):
+    env = real_job_environment
+    original = acn.WorkFlowyClientNexus.refresh_file_node_beacons
+    completed = []
+    async def observed(*args, **kwargs):
+        value = await original(*args, **kwargs)
+        completed.append(value)
+        if value.get("success"):
+            next(iter(env.controls.values())).request_user_cancel()
+        return value
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons", observed)
+    ack = await launch_real_job(env, "folder")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    assert terminal["status"] == "cancelled", terminal
+    assert terminal["result_summary"]["cancelled"] is True
+    assert terminal["result_summary"]["successful"] == 1
+    assert terminal["result_summary"]["files"][0]["file"] == completed[0]["file"]
+    assert terminal["result_summary"]["files"][0]["status"] == "refreshed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["satisfied", "absent", "unknown", "rejected"])
+async def test_r7_joined_single_f12_gate_uses_real_writer_classification(real_job_environment, monkeypatch, case):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    _write(path, block("python", "existing") + ["def existing():", "    return 2"])
+    note = "AST_QUALNAME: existing\nBEACON (AST)\nid: existing\ncomment: Own existing.\n"
+    name = "existing #one #two" if case in {"satisfied", "rejected"} else "existing"
+    if case == "absent":
+        assert nmc.update_beacon_from_node_python(str(path), name, note)["operation"] == "deleted_beacon"
+    if case == "satisfied":
+        nmc.update_beacon_from_node_python(str(path), name, note)
+    if case == "unknown":
+        name, note = "missing #one", "AST_QUALNAME: missing\nBEACON (AST)\nid: missing\n"
+    if case == "rejected":
+        name = "existing #newlabel"
+        commit = nmc.commit_beacon_edit_plan
+        def external_save(plan, **kwargs):
+            path.write_bytes(path.read_bytes() + b"\n# external edit\n")
+            return commit(plan, **kwargs)
+        monkeypatch.setattr(nmc, "commit_beacon_edit_plan", external_save)
+    rows = _observe_joined_file(monkeypatch)
+    writer_rows = []
+    original = acn.WorkFlowyClientNexus.update_beacon_from_node
+    async def writer(*args, **kwargs):
+        value = await original(*args, **kwargs)
+        writer_rows.append(value)
+        return value
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", writer)
+    class Socket:
+        async def send(self, data):
+            self.reply = json.loads(data)
+    socket = Socket()
+    await srv._handle_refresh_file_node({"node_id": env.ids["symbol"], "node_name": name, "node_note": note}, socket)
+    ack = socket.reply
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    value = writer_rows[-1]
+    allowed = case in {"satisfied", "absent"}
+    assert value["success"] is allowed and value["satisfied"] is allowed
+    assert bool(rows) is allowed
+    if allowed:
+        assert value["operation"] == "noop" and value["noop_reason"] in {"already_satisfied", "already_absent"}
+        assert terminal["status"] in {"completed", "completed_with_warnings"}
+    else:
+        assert terminal["status"] == "failed"
+        assert terminal["result_summary"]["preparation"] == value
+        assert terminal["result_summary"]["refresh_launched"] is False

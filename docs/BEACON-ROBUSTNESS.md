@@ -32,8 +32,13 @@ One final observation supplies mapping and findings; unreadable or unidentifiabl
 outlines retain existing symbols, and identifiable failed Vue sections stay
 intact while healthy sections proceed. Optional alias/group cleanup exceptions
 are warning/repair data, not a reason to stop a usable refresh. U09's original
-component-ready delivery is history. J-2 through J-4 still own terminal/folder
-aggregation, R7, bulk R4 and Markdown R5/R6; no deployment is claimed here.
+component-ready delivery is history. **J-2 joins folder/terminal aggregation and
+R7:** every attempted file keeps its result, useful mixed work completes with
+warnings, and cancellation retains saved work. A caught mapper exception keeps
+its exact CPU-latch provenance as local data; unattributed/typed run-wide errors
+remain failures. Only explicit satisfied/safe-absence noops allow single-F12
+follow-up refresh. J-3/J-4 still own bulk R4 and Markdown R5/R6; no deployment
+is claimed here.
 
 ## Using findings without blocking independent work
 
@@ -59,13 +64,13 @@ TTL, heartbeat or cooldown pretends to close that race.
 
 | Operation | Observation/check cadence | Activation note |
 |---|---|---|
-| Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 FILE/new-file preparation and retention joined; job-level folder aggregation remains J-2 |
+| Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 preparation/retention and J-2 folder/terminal aggregation joined |
 | Writers (`tags.*`, sync, legacy, fix) | Target-local planning/after-state proof at each commit plus one final touched-file observation (fix: written files); no per-item full analysis in tags plans or repository-wide integrity gate | Tags aggregate all resolved files' final findings with per-beacon row subsets; fix aggregates written files' final findings with per-affected-id committed-row subsets and retains the acted-on finding; legacy/sync observation remains current disk after the writer |
 | F12+2 | Per-file final analysis, not per candidate; retain ordered node outcomes and follow-up refresh findings | Inner-loop additive evidence active; protected per-file final analysis/aggregation/trigger joins require J R2/R4/R7 |
 | F12+3 | Analyze after assembled text and phase8; preserve publication and refresh as separate outcomes | U08 pure preparation/one publisher active; whole-gesture early-write removal and terminal joins require J R5/R6 |
 | Check/list/snippet/dry run | Read-only, current snapshot; a per-file analyzer failure becomes data and safe neighbours continue | Check paging and snippet text/JSON are active components/fronts |
 
-Only the named J-1 callers implement the joined cadence so far; remaining rows
+Only the named J-1/J-2 callers implement the joined cadence so far; remaining rows
 state the component contracts still to be consumed.
 
 ## Integration component envelope
@@ -99,7 +104,9 @@ the existing freshness checks.
 `tests/test_beacon_refresh_support.py` tests component cadence/retention/counts;
 `tests/test_beacon_integration_contract.py` tests the real J-1 joins,
 front acknowledgement projection and four-corrupt-shape × four-operation
-locality matrix. Component-only controls do not establish pending J-2–J-4
+locality matrix. Real J-2 witnesses cover folder counts/status, exact mapper
+attribution, saved cancellation and single-F12 noop classification.
+Component-only controls do not establish pending J-3/J-4
 activation. Repository-local disposition/touch/expected
 change registers keep attribution, exact deltas and named external destinations.
 The Conductor owns full-tier committed-tree evidence and verify; worker targeted
@@ -114,4 +121,4 @@ relocation evidence too; the JS last-line marker currently hides no later beacon
 Do not treat old fixture/docstring rows as live beacons. None of these real
 placements is curated by this implementation.
 
-What the curation run depends on: the beacon-module fixes (U01–U08) and the thin front edits, whose public signatures remain compatible. What only J adds: J-1 now keeps mapped nodes when their outline fails and returns preparation findings in FILE/new-file results (R1/R2). Remaining J-2–J-4 work carries those data through folder/bulk/terminal results (R3/R4/R6), publishes F12+3 once (R5) and reports only explicitly satisfied no-ops as success (R7). Report component readiness and each joined gate separately; Dan decides whether the curation run waits for the remaining gates.
+What the curation run depends on: the beacon-module fixes (U01–U08) and the thin front edits, whose public signatures remain compatible. What only J adds: J-1 retains failed outlines and returns preparation findings (R1/R2); J-2 carries complete folder/terminal outcomes (R3) and accepts only explicitly satisfied noops (R7). Remaining J-3/J-4 join bulk outcomes (R4), publish F12+3 once (R5) and retain committed disk beside phase-8 refresh outcomes (R6). Report component readiness and each joined gate separately; Dan decides whether curation waits for the remaining gates.
