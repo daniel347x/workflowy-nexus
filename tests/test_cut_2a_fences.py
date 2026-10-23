@@ -362,9 +362,10 @@ BEACON_PROGRAM_EVOLUTION = {
     "_lightning_rod_mutate_beacons", "_read_text_snippet_result_impl", "build_beacon_registry",
     "update_beacon_from_node",
 }
-# J-2's named data/gate joins only. The unchanged refresh launcher stays pinned.
+# J-2/J-3's named data/gate/bulk joins only; refresh launcher stays pinned.
 J_SERVER_EVOLUTION = {
     "_handle_refresh_file_node", "_carto_task_terminal_payload", "_carto_terminal_payload_data",
+    "_run_carto_bulk_visible_apply_job", "_start_carto_bulk_visible_apply_job",
 }
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
@@ -654,7 +655,7 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "server:other definitions": "e1629577e8631d49bc4b5a9873320455608722985b1fa6d7ec46faf51a93ede5",
+    "server:other definitions": "402f3845114f77c2d17a4b572adc544236d5b1d074f6b3ea739e42d13e9721cb",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

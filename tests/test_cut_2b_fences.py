@@ -74,19 +74,19 @@ ALIASES = {
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
-    "srv._start_carto_bulk_visible_apply_job": "4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013",
-    "srv._run_carto_bulk_visible_apply_job": "f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877",
-    "srv._carto_task_terminal_payload": "34041f40e4c03edf54bbca182a14d240980f3fd6608e44fc8435612813667f8a",
+    "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
+    "srv._run_carto_bulk_visible_apply_job": "b3cbd7d9e242c5346bcbf3e49308d41b5ff15b8be4257a26fc68f574872bf281",
+    "srv._carto_task_terminal_payload": "7d451e2a669eb470071305659b2d8a87fae73512a4c21a624048c7fc4246030a",
     "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f",
-    "acn.WorkFlowyClientNexus.update_beacon_from_node": "735e0ff90058e4efa86141992e33a41b03a2a6674d10faa9da3ec0dd964a7a1a",
-    "acn._apply_beacon_from_node_data": "c9d2893c1711dde60655f080da6923a24e659174b46c5c34b4bc9f25b08d71df",
+    "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
+    "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
     "acn._prepare_carto_source_file": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",
     "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
     "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff",
     "mgp._write_generated_markdown": "b3db34e382cd683ac29a2fc85597fca39ff6228c26da21e4aac8054824fe81e7",
     "mgp._run_phase8_refresh_inline": "a3bd6e0f45b42b59a5edad6bfb3529a10233f697407ea958dba0f9f7ed4db945",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
-    "srv._bulk_apply_per_file_inner_loop": "ea059d4ad7cafc37aca60001613491d29d2a1efe3e87bf1dc7c1f5ba100ee212",
+    "srv._bulk_apply_per_file_inner_loop": "3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4",
     "srv.update_beacon_from_node": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
     "acn._detect_duplicate_source_beacon_ids": "0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f",
 }
@@ -99,6 +99,7 @@ J_CHANGED = {
     "acn.refresh_folder_cartographer_sync",
     "acn.update_beacon_from_node", "acn._apply_beacon_from_node_data",
     "srv._handle_refresh_file_node", "srv._carto_task_terminal_payload",
+    "srv._run_carto_bulk_visible_apply_job", "srv._start_carto_bulk_visible_apply_job",
 }
 J_LAUNCHER_FULL = "e1eae5325392596d22991c9fd088365ee07e4ace5b27d7cb888f40551cb083f3"
 

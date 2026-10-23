@@ -742,13 +742,13 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
     original = nexus._apply_beacon_from_node_data
     context = job_context(env.path, runtime.CartoJobControl(task=owner))
 
-    def phase(nodes_by_id, node_id, name, note):
+    def phase(nodes_by_id, node_id, name, note, receipt_holder=None):
         assert threading.get_ident() != loop_thread, "beacon phase ran on loop"
         assert current_operation_cache(required=False) is None
         assert mutation_locks.MUTATION_LOCK_STATE.get() is None
         assert runtime.current_carto_job_context() is None
         phase_calls.append(nodes_by_id)
-        return original(nodes_by_id, node_id, name, note)
+        return original(nodes_by_id, node_id, name, note, receipt_holder)
 
     def disk_helper(source_path, name, note, **kwargs):
         assert threading.get_ident() != loop_thread
@@ -1662,6 +1662,7 @@ async def test_bulk_candidate_decisions_are_data_work_with_original_loop_order(t
             raise ValueError("fixture cache patch unavailable")
     async def disk(**kwargs):
         loop()
+        assert kwargs.pop("receipt_holder") == {}
         assert kwargs == {"node_id": node_uuid("symbol"), "name": candidate["name"], "note": note}
         events.append("disk")
         if mode == "non-dict":
@@ -2052,7 +2053,10 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         await asyncio.gather(task, return_exceptions=True)
     stored = json.loads(path.read_text())
     summary, progress = stored["result_summary"], stored["progress"]
-    assert summary["warnings"] == ["fixture grouping one", "fixture grouping two"]
+    assert summary["warnings"][:2] == ["fixture grouping one", "fixture grouping two"]
+    assert len(summary["warnings"]) == (3 if outcome == "refresh-error" else 2)
+    if outcome == "refresh-error":
+        assert summary["warnings"][-1] == {"type": "file_refresh_failed", "error": "fixture refresh failed"}
     log_text = log.read_text()
     assert log_text.index("WARNING: fixture grouping one") < log_text.index("WARNING: fixture grouping two") < log_text.index("Starting bulk")
     if outcome == "empty":
@@ -2067,7 +2071,10 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         assert events == ["cache", "disk", "refresh"] and summary["node_updates"] == 1
         assert summary["files_refreshed"] == (0 if outcome == "refresh-error" else 1)
         assert progress["nodes_created"] == (0 if outcome == "refresh-error" else 2)
-        assert stored["status"] == ("failed" if outcome == "refresh-error" else "completed")
+        # The deliberately contradictory fake still returns success=True WITH
+        # an error. Legacy counters/trigger/callbacks above remain unchanged;
+        # R4's evidence correctly classifies that file failed, not clean work.
+        assert stored["status"] == "failed"
     assert control.cpu_failure is None and control.cpu_future is None
     assert runtime.current_carto_job_context() is None
 

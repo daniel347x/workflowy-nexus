@@ -7479,13 +7479,15 @@ def _index_carto_export_nodes(all_nodes):
 #   id=carto-runtime@apply-beacon-from-node-data,
 #   slice_labels=ra-carto-jobs,ra-reconcile,beacon-writeback,
 #   kind=ast,
-#   comment=Runs the disk-only resolver and language writer on owned data then preserves its evidence through the precise satisfied-noop classifier; unknown or rejected noops remain failures and no client or Workflowy send enters this phase.,
+#   comment=Runs the disk-only resolver and language writer on owned data then classifies explicit satisfied noops; an optional owned receipt holder retains the real returned result before the CPU cancellation checkpoint without a client task callback or second write.,
 # ]
-def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note):
+def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note, receipt_holder=None):
     """Disk-only writer with R7 classification; never holds a client.
 
     Only explicit already-satisfied/safely-absent noops succeed. Preserve the
     raw writer success and all diagnostics alongside that classification.
+    A caller-owned plain holder carries that same result across a cancellation
+    checkpoint after this joined worker has finished; it is not another writer.
     """
     wf_node = nodes_by_id.get(str(node_id))
     if not wf_node:
@@ -7537,6 +7539,8 @@ def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note):
     result = beacon_legacy_outcome(result)
     result.setdefault("node_id", node_id)
     result.setdefault("source_path", source_path)
+    if receipt_holder is not None:
+        receipt_holder["result"] = result
     log_event(
         "update_beacon_from_node helper_result "
         f"(op={result.get('operation')}, "
@@ -17338,13 +17342,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
     #   slice_labels=ra-reconcile,nexus-path-resolution-logic,nexus--tags,beacon-writeback,
     #   kind=ast,
-    #   comment=Captures the validated loop snapshot and returns the joined disk writer classification intact including satisfied noop raw writer success and findings; never installs a shared cancel callback or publishes Workflowy cache state.,
+    #   comment=Captures the validated loop snapshot and returns the joined disk writer classification intact; optionally forwards an owned receipt holder so bulk cancellation retains a committed result before the existing CPU checkpoint. No shared callback or cache publication.,
     # ]
     async def update_beacon_from_node(
         self,
         node_id: str,
         name: str,
         note: str,
+        *,
+        receipt_holder: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Update/create/delete a Cartographer beacon from a single Workflowy node.
 
@@ -17360,6 +17366,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This low-level primitive is literally disk-only. It performs no
         /nodes-export cache patch and no automatic Workflowy reconciliation;
+        the optional plain receipt_holder preserves this call's returned disk
+        evidence when the existing joined CPU checkpoint observes cancellation;
         the owning boundary decides whether a claimed refresh follows. After
         the loop snapshot checks the resolver/language/ordinal work is joined
         off-loop with only explicit immutable/owned data, never this client.
@@ -17379,7 +17387,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # Retained boundary-less/fake-export primitive callers: build their
             # already-returned rows off-loop too, never scan them in this task.
             nodes_by_id = await run_carto_cpu("beacon:index", _index_carto_export_nodes, raw.get("nodes", []) or [])
-        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note)
+        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note, receipt_holder)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,

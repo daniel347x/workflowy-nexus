@@ -38,7 +38,9 @@ warnings, and cancellation retains saved work. A caught mapper exception keeps
 its exact CPU-latch provenance as local data, including ordinary coded file errors;
 unattributed/typed run-wide errors
 remain failures. Only explicit satisfied/safe-absence noops allow single-F12
-follow-up refresh. J-3/J-4 still own bulk R4 and Markdown R5/R6; no deployment
+follow-up refresh. J-3 joins bulk R4 and keeps real in-flight commit receipts
+on cancellation without changing successful-call counters or stop timing.
+J-4 still owns Markdown R5/R6; no deployment
 is claimed here.
 
 ## Using findings without blocking independent work
@@ -67,11 +69,11 @@ TTL, heartbeat or cooldown pretends to close that race.
 |---|---|---|
 | Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 preparation/retention and J-2 folder/terminal aggregation joined |
 | Writers (`tags.*`, sync, legacy, fix) | Target-local planning/after-state proof at each commit plus one final touched-file observation (fix: written files); no per-item full analysis in tags plans or repository-wide integrity gate | Tags aggregate all resolved files' final findings with per-beacon row subsets; fix aggregates written files' final findings with per-affected-id committed-row subsets and retains the acted-on finding; legacy/sync observation remains current disk after the writer |
-| F12+2 | Per-file final analysis, not per candidate; retain ordered node outcomes and follow-up refresh findings | Inner-loop additive evidence active; protected per-file final analysis/aggregation/trigger joins require J R2/R4/R7 |
+| F12+2 | Per-file final analysis, not per candidate; retain ordered node outcomes, actual commit receipts and follow-up refresh findings | J-3 joins protected bulk outcomes; satisfied noops may refresh but do not count as changed disk files; rejected nodes remain visible beside useful work |
 | F12+3 | Analyze after assembled text and phase8; preserve publication and refresh as separate outcomes | U08 pure preparation/one publisher active; whole-gesture early-write removal and terminal joins require J R5/R6 |
 | Check/list/snippet/dry run | Read-only, current snapshot; a per-file analyzer failure becomes data and safe neighbours continue | Check paging and snippet text/JSON are active components/fronts |
 
-Only the named J-1/J-2 callers implement the joined cadence so far; remaining rows
+Only the named J-1/J-2/J-3 callers implement the joined cadence so far; remaining rows
 state the component contracts still to be consumed.
 
 ## Integration component envelope

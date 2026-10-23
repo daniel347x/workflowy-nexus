@@ -30,9 +30,17 @@ def install_j_counterfactual(monkeypatch):
     elif name in {"promote_local_errors", "drop_terminal_warning_status"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_terminal_payload_data"
-    elif name == "drop_saved_result":
+    elif name in {"drop_saved_result", "bulk_nested_provenance"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_task_terminal_payload"
+    elif name == "drop_bulk_receipt":
+        owner, symbol = acn, "_apply_beacon_from_node_data"
+    elif name in {"drop_bulk_warnings", "drop_bulk_rows"}:
+        from workflowy_mcp import server
+        owner, symbol = server, "_run_carto_bulk_visible_apply_job"
+    elif name == "overwrite_bulk_writer_success":
+        from workflowy_mcp import server
+        owner, symbol = server, "_bulk_apply_per_file_inner_loop"
     elif name == "legacy_noop_completion":
         from workflowy_mcp import server
         owner, symbol = server, "_handle_refresh_file_node"
@@ -78,14 +86,22 @@ def install_j_counterfactual(monkeypatch):
             "promote_local_errors": ('structured = isinstance(summary.get("files"), list) and "successful" in summary', 'structured = False'),
             "drop_terminal_warning_status": ('summary.get("status") if structured', '"completed" if structured'),
             "drop_saved_result": ('result = saved.get("result_summary") if isinstance(saved, Mapping) else None', 'result = None'),
+            "drop_bulk_receipt": ('receipt_holder["result"] = result', 'receipt_holder["lost_result"] = result'),
+            "bulk_nested_provenance": ('(result.get("result_summary") or result).get("files")', 'result.get("files")'),
+            "drop_bulk_rows": ('aggregate_beacon_outcomes(rows, warnings=group_warnings,', 'aggregate_beacon_outcomes([], warnings=group_warnings,'),
+            "drop_bulk_warnings": ('refresh_data = dict(refresh_result or {})', 'refresh_data = dict(refresh_result or {})\n                    refresh_data["warnings"] = []'),
+            "overwrite_bulk_writer_success": ('"writer_success": node_result.get("writer_success", node_result.get("success"))', '"writer_success": node_result.get("success")'),
             "legacy_noop_completion": ('"status": "failed",\n            "error": value.get("error")', '"status": "completed" if operation == "noop" else "failed",\n            "error": value.get("error")'),
             "blanket_noop_failure": ('result = beacon_legacy_outcome(result)', 'result = beacon_legacy_outcome(result)\n    if result.get("operation") == "noop":\n        result["success"] = False'),
             "blanket_noop_success": ('result = beacon_legacy_outcome(result)', 'result = beacon_legacy_outcome(result)\n    if result.get("operation") == "noop":\n        result["success"] = True'),
         }[name]
         assert source.count(old) == 1, (name, "mutation seam changed")
         source = source.replace(old, new, 1)
-    namespace = dict(original.__globals__)
-    exec(compile(source, original.__code__.co_filename, "exec"), namespace)
+    # Keep the real module's LIVE globals: job fixtures patch transports and
+    # get_client after this autouse fixture. A copied globals dictionary would
+    # make runner mutants fail before work, falsely proving warning retention.
+    namespace = {}
+    exec(compile(source, original.__code__.co_filename, "exec"), original.__globals__, namespace)
     monkeypatch.setattr(owner, symbol, namespace[symbol])
 
 

@@ -17,8 +17,11 @@ and explicit file/phase/type/message provenance without failing useful neighbour
 Unattributed and typed run-wide failures remain fatal. Saved complete rows survive
 cancellation; a generic exception code alone does not make a file error run-wide.
 Single-F12 accepts only real successful writes or explicitly
-satisfied noops, retaining refusal evidence otherwise. **J-3/J-4 remain pending:**
-bulk R4, single-publication R5 and phase-8 R6. No setup or warning gate is added;
+satisfied noops, retaining refusal evidence otherwise. **J-3 joins bulk R4:**
+ordered node evidence, actual disk-change accounting, final-file findings and
+refresh warnings survive; in-flight commit receipts also survive cancellation
+without changing the existing checkpoint or successful-call counters.
+**J-4 remains pending:** single-publication R5 and phase-8 R6. No setup or warning gate is added;
 deployment is separate.
 
 U09's **component-ready** delivery and the historical branch/main tables below
@@ -126,7 +129,7 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 |---|---|---|
 | acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
-## Current J-1/J-2 measurements (base 481c27e)
+## Current J-1/J-2/J-3 measurements (base 481c27e)
 
 Body hashes use the convention below. All present protected merged records in
 edited files and every moved live program-symbol row are remeasured together.
@@ -135,17 +138,18 @@ edited files and every moved live program-symbol row are remeasured together.
 |---|---|---|
 | acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
 | acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16734–17334 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17482–18268 | `80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16738–17338 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17490–18276 | `80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff` |
 | acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data | 7484–7559 | `c9d2893c1711dde60655f080da6923a24e659174b46c5c34b4bc9f25b08d71df` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 17343–17382 | `735e0ff90058e4efa86141992e33a41b03a2a6674d10faa9da3ec0dd964a7a1a` |
-| srv._carto_task_terminal_payload | 11112–11164 | `34041f40e4c03edf54bbca182a14d240980f3fd6608e44fc8435612813667f8a` |
+| acn._apply_beacon_from_node_data | 7484–7563 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17347–17390 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
+| srv._carto_task_terminal_payload | 11112–11165 | `7d451e2a669eb470071305659b2d8a87fae73512a4c21a624048c7fc4246030a` |
 | srv._handle_refresh_file_node | 3017–3194 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
-| srv._carto_terminal_payload_data | 11173–11219 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
-| srv._start_carto_refresh_job (unchanged) | 11340–11422 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job (unchanged) | 12649–12946 | `f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877` |
-| srv._start_carto_bulk_visible_apply_job (unchanged) | 12956–13107 | `4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013` |
+| srv._carto_terminal_payload_data | 11174–11220 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
+| srv._start_carto_refresh_job (unchanged) | 11341–11423 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job | 12664–13085 | `b3cbd7d9e242c5346bcbf3e49308d41b5ff15b8be4257a26fc68f574872bf281` |
+| srv._start_carto_bulk_visible_apply_job | 13095–13250 | `6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66` |
+| srv._bulk_apply_per_file_inner_loop | 12259–12442 | `3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4` |
 | support.prepare_beacon_source (NE35OC companion) | 72–192 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
 
 `u09_symbols.current` remains original cf77d0d-time evidence, including the two
@@ -190,8 +194,8 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 | ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da`; CUT-2B: absent; worker/adoption retirement |
 
 CUT-2B historically re-anchored only the two retired worker/adoption bodies and
-the CF-44 pipeline exception path. J-1/J-2 current changes are above; J-3 and
-J-4 remain outstanding.
+the CF-44 pipeline exception path. J-1/J-2/J-3 current changes are above;
+J-4 remains outstanding.
 
 ### Allowed seams and transfer measurement
 

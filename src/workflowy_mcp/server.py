@@ -11107,13 +11107,14 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
 #   id=carto-runtime@task-terminal-payload,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Recovers saved work and attributes mapper failures by exact file phase type and message without clearing the CPU latch; ordinary coded file errors stay local while unattributed coherence governor breaker and other named run-wide failures remain fatal.,
+#   comment=Recovers saved work including nested bulk job summaries and attributes mapper failures by exact file phase type and message without clearing the CPU latch; ordinary coded file errors stay local while unattributed and named run-wide failures remain fatal.,
 # ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
     """Retain complete saved work and exact local CPU attribution at one exit.
 
     A caught mapper exception, including a coded file error, is local only when
     file/phase/type/message provenance survives in that file's failed row.
+    Nested bulk job JSON uses its same result_summary.files provenance.
     Unattributed and named run-wide failures stay fatal; no exception/control crosses
     into the data worker.
     """
@@ -11136,7 +11137,7 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
                  and isinstance(result, Mapping) and any(
                      row.get("status") == "failed" and row.get("error")
                      and row.get("local_cpu_failure") == {**identity, "file": row.get("file")}
-                     for row in result.get("files") or []))
+                      for row in (result.get("result_summary") or result).get("files") or []))
         if not local:
             exception = exception or cpu_exception
     else:
@@ -12253,7 +12254,7 @@ def _bulk_result_log_text(node_id, node_result):
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
 #   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=One shared candidate loop under its caller complete grant; each writer result first gains the shared per-node finding and noop projection plus a distinct satisfied count without changing fail-closed counters or the returned refresh trigger; loop callbacks retain result-log then counter then progress order while daemon result formatting and serialization run in the joined owned artifact batch before another candidate or send. Legacy arbitrary callbacks remain on-loop.,
+#   comment=One shared candidate loop preserves raw writer success and optional owned commit receipts on cancellation as additive node evidence; successful-call counters errors triggers and callback order remain unchanged and artifact work stays joined before the next candidate.,
 # ]
 async def _bulk_apply_per_file_inner_loop(
     client: Any,
@@ -12269,7 +12270,10 @@ async def _bulk_apply_per_file_inner_loop(
 ) -> tuple[int, bool]:
     """Run the per-candidate inner loop for ONE file. Single-source-of-truth.
 
-    The shared no-IO projection keeps each writer's findings and noop reason.
+    The shared no-IO projection keeps each writer's findings, noop reason and
+    original writer_success. A plain per-call receipt holder preserves a result
+    lost to the post-worker cancellation checkpoint without incrementing legacy
+    successful-call counters or running callbacks for that unreturned call.
     ``node_outcomes`` and ``nodes_satisfied`` are additive data, not a change
     to the fail-closed errors, skipped counters or returned refresh trigger.
     Full current analysis belongs once after the file's final write, not here
@@ -12385,18 +12389,24 @@ async def _bulk_apply_per_file_inner_loop(
             if flush_artifacts is not None:
                 await flush_artifacts()
 
+        receipt_holder = {}
+        receipt_recorded = False
         try:
             node_result = await client.update_beacon_from_node(
                 node_id=node_id,
                 name=node_name,
                 note=node_note,
+                receipt_holder=receipt_holder,
             )
             if isinstance(node_result, dict):
                 from .beacon_refresh_support import beacon_legacy_outcome
 
                 # Add data only here; the writer's own success stays the trigger.
-                node_result = {**beacon_legacy_outcome(node_result), "success": node_result.get("success", True)}
+                node_result = {**beacon_legacy_outcome(node_result),
+                               "writer_success": node_result.get("writer_success", node_result.get("success")),
+                               "success": node_result.get("success", True)}
                 summary.setdefault("node_outcomes", []).append({"node_id": node_id, **node_result})
+                receipt_recorded = True
                 if node_result["satisfied"]:
                     summary["nodes_satisfied"] = summary.get("nodes_satisfied", 0) + 1
             if log_result is not None:
@@ -12415,6 +12425,11 @@ async def _bulk_apply_per_file_inner_loop(
             except Exception as e:  # noqa: BLE001
                 # Progress reporting must never break the loop.
                 log(f"WARNING: progress_tick raised for {node_id}: {e}")
+        except asyncio.CancelledError:
+            if not receipt_recorded and isinstance(receipt_holder.get("result"), dict):
+                summary.setdefault("node_outcomes", []).append(
+                    {"node_id": node_id, **receipt_holder["result"], "returned_to_caller": False})
+            raise
         except Exception as e:  # noqa: BLE001
             msg = f"Node update failed for {node_id} ({node_name!r}): {e}"
             summary["errors"].append(msg)
@@ -12644,20 +12659,105 @@ def _write_bulk_job_artifacts(job_file, log_file, batch):
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Runs frozen groups under one complete grant with joined explicit-path log and status batches; loop callbacks snapshot real counters before the next candidate checkpoint and complete-group restart boundary. Data workers own serialization only and user probes never contain restart state.,
+#   comment=Runs frozen groups under one grant retaining ordered node receipts actual disk effects and one final finding set per touched file; complete refresh warnings and local failures feed R3 while saved owned summaries survive cancellation before the common exit. Existing counters callbacks and group boundaries remain.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str, *,
     prepared_groups: Mapping[str, Any] | None = None,
     grouping_warnings=(), skipped_unchanged=0,
 ) -> None:
-    """Complete each current file group; honor restart stop only at safe group heads."""
+    """Join bulk node history and final-file evidence without another writer.
+
+    Actual disk receipts, not successful-call or graph counters, own changed
+    files. The existing artifact join persists complete rows before its safe
+    checkpoint, including a committed receipt returned only through the holder.
+    """
     client = get_client()
     context = current_carto_job_context()
     job = await run_carto_cpu("bulk-artifact:read", _read_carto_job_payload, job_file) or {}
     log_file = job.get("logs_path")
 
     pending_artifacts = []
+    file_outcomes = {}
+    active_file = None
+    active_base_nodes = {}
+    active_node_start = active_error_start = 0
+
+    def sync_active_file():
+        if active_file is not None:
+            nodes = result_summary.get("node_outcomes", [])[active_node_start:]
+            by_path = {active_file["file"]: []}
+            for node in nodes:
+                path = node.get("source_path") or node.get("file_path") or active_file["file"]
+                path = os.path.realpath(path) if path != active_file["file"] else path
+                by_path.setdefault(path, []).append(node)
+            for path, path_nodes in by_path.items():
+                row = file_outcomes.setdefault(path, {"file": path, "status": "completed", "changed": False,
+                    "findings": [], "warnings": [], "events": []})
+                previous = active_base_nodes.get(path, [])
+                if len(row.get("node_outcomes", [])) != len(previous) + len(path_nodes):
+                    row["final_observation"] = False
+                row["node_outcomes"] = [*previous, *path_nodes]
+                row["nodes_satisfied"] = sum(bool(r.get("satisfied")) for r in row["node_outcomes"])
+                row["changed"] = bool(row.get("changed") or any(
+                    r.get("changed") and not r.get("error") for r in path_nodes))
+                rejected = [r for r in path_nodes if r.get("success") is False or r.get("error")]
+                if rejected:
+                    row.update(status="failed", success=False,
+                        error=rejected[-1].get("error") or rejected[-1].get("noop_reason") or "Node write not satisfied")
+            failures = errors[active_error_start:]
+            if failures:
+                active_file.update(status="failed", success=False, error=failures[-1], node_errors=list(failures))
+
+    def save_bulk_batch(path, logs, batch, state, rows, group_warnings):
+        # Owned values only: aggregate and publish in the SAME joined worker,
+        # before its cancellation checkpoint can unwind the owning task.
+        from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
+        summary = beacon_job_outcome(aggregate_beacon_outcomes(rows, warnings=group_warnings,
+            events=[{"type": "bulk_error", "error": e} for e in state["result_summary"].get("errors", [])]))
+        if not rows:
+            summary.update(success=True, status="completed")
+        state["result_summary"].update(summary)
+        _write_bulk_job_artifacts(path, logs, batch)
+        _write_carto_job_payload(path, state)
+        return state["result_summary"]
+
+    async def record_file_failure(row, error):
+        row.update(status="failed", success=False, error=str(error))
+        row.setdefault("warnings", []).append({"type": "file_refresh_failed", "error": str(error)})
+        chain = []
+        current = error
+        from .carto_job_governance import GovernanceError
+        while current is not None and all(current is not item for item in chain):
+            chain.append(current)
+            if (isinstance(current, GovernanceError) or hasattr(current, "refusal_extra")
+                    or getattr(current, "code", None) in {
+                        "mutation_region_error", "mutation_serialization_conflict", "mutation_serialization_timeout",
+                        "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
+                        "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR"}):
+                await persist()
+                raise current
+            current = current.__cause__
+        latch = context.job_control.cpu_failure if context is not None else None
+        if latch is not None:
+            phase, failure = latch
+            if (isinstance(failure, Exception) and any(failure is item for item in chain)
+                    and phase in {"file:source", "file:plan"}):
+                row["local_cpu_failure"] = {"file": row["file"], "phase": phase,
+                    "exception_type": type(failure).__name__, "message": str(failure)}
+
+    async def observe_only(row, path):
+        from .client.api_client_nexus import _prepare_carto_source_file
+        try:
+            parsed = await run_carto_cpu("file:source", _prepare_carto_source_file,
+                path, os.path.dirname(path), dry_run=True, claimed=None)
+            row.update({k: v for k, v in parsed["prepared"].items()
+                if k not in {"map", "snapshot", "analysis_inputs", "changed", "status"}})
+            if parsed["prepared"].get("status") == "failed":
+                row.update(status="failed", success=False)
+        except Exception as error:  # noqa: BLE001
+            await record_file_failure(row, error)
+        row["final_observation"] = True
 
     def queue_status():
         pending_artifacts.append(("status", _bulk_job_snapshot(job)))
@@ -12676,8 +12776,13 @@ async def _run_carto_bulk_visible_apply_job(
                                 job_file, log_file, batch)
 
     async def persist():
+        nonlocal pending_artifacts
         queue_status()
-        await flush_artifacts()
+        sync_active_file()
+        batch, pending_artifacts = pending_artifacts, []
+        summary = await run_carto_cpu("bulk-artifact:summary", save_bulk_batch,
+            job_file, log_file, batch, _bulk_job_snapshot(job), list(file_outcomes.values()), warnings)
+        result_summary.update(summary)
 
     async def append(message):
         queue_log(message)
@@ -12695,6 +12800,8 @@ async def _run_carto_bulk_visible_apply_job(
     # Distinct from "nodes_skipped" which counts errors/missing-id cases.
     result_summary.setdefault("nodes_skipped_in_sync", 0)
     result_summary.setdefault("workflowy_nodes_updated", 0)
+    result_summary.setdefault("node_outcomes", [])
+    result_summary.setdefault("nodes_satisfied", 0)
 
     progress = job.setdefault("progress", {})
     progress.setdefault("total_files", 0)
@@ -12743,10 +12850,10 @@ async def _run_carto_bulk_visible_apply_job(
             await append("Cancellation observed before batch execution; stopping.")
             return
 
+        from .coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=False)
+        nodes_by_id_cache = snapshot.nodes_by_id if snapshot is not None else {}
         if prepared_groups is None:
-            from .coherence.operation_cache import current_operation_cache
-            snapshot = current_operation_cache(required=False)
-            nodes_by_id_cache = snapshot.nodes_by_id if snapshot is not None else {}
             grouped_files, grouping_warnings, skipped_unchanged = await run_carto_cpu(
                 "bulk-collection", _collect_bulk_visible_apply_groups, root_node,
                 nodes_by_id_cache=nodes_by_id_cache,
@@ -12803,6 +12910,17 @@ async def _run_carto_bulk_visible_apply_job(
             file_node = file_group.get("file_node") or {}
             file_name = str(file_node.get("name") or file_id)
             candidate_nodes = file_group.get("nodes") or []
+            from .client.api_client_nexus import resolve_cartographer_path_from_node
+            resolved = await run_carto_cpu("bulk:file-path", resolve_cartographer_path_from_node,
+                node_id=str(file_id), nodes_by_id=nodes_by_id_cache)
+            source_path = str(resolved.get("abs_path") or "")
+            canonical = os.path.realpath(source_path) if source_path else str(file_id)
+            active_file = file_outcomes.setdefault(canonical, {"file": canonical, "file_node_id": str(file_id),
+                "status": "failed", "changed": False, "findings": [], "warnings": [], "events": [],
+                "error": "File attempt interrupted before completion"})
+            active_node_start = len(result_summary["node_outcomes"])
+            active_error_start = len(errors)
+            active_base_nodes = {p: list(r.get("node_outcomes", [])) for p, r in file_outcomes.items()}
             if context is not None:
                 context.job_control.may_have_workflowy_effects = True
 
@@ -12843,6 +12961,9 @@ async def _run_carto_bulk_visible_apply_job(
                 flush_artifacts=flush_artifacts,
                 log_result=queue_result,
             )
+            active_file.update(status="completed", success=True)
+            active_file.pop("error", None)
+            sync_active_file()
 
             if was_cancelled:
                 job["status"] = "cancelling"
@@ -12864,6 +12985,13 @@ async def _run_carto_bulk_visible_apply_job(
                         dry_run=False,
                         carto_claim_id=str(job.get("claim_id") or ""),
                     )
+                    refresh_data = dict(refresh_result or {})
+                    active_file.update({k: v for k, v in refresh_data.items()
+                                        if k not in {"changed", "file", "node_outcomes", "nodes_satisfied"}})
+                    active_file["refresh_outcome"] = refresh_data
+                    active_file["changed"] = bool(active_file["changed"] or any(
+                        r.get("success") and r.get("changed") for r in refresh_data.get("repair_outcomes") or []))
+                    sync_active_file()
                     if isinstance(refresh_result, dict) and not refresh_result.get("success", True):
                         raise RuntimeError(
                             refresh_result.get("error")
@@ -12889,10 +13017,22 @@ async def _run_carto_bulk_visible_apply_job(
                 except Exception as e:  # noqa: BLE001
                     msg = f"FILE refresh failed for {file_name} ({file_id}): {e}"
                     errors.append(msg)
+                    await record_file_failure(active_file, e)
                     await append(f"ERROR: {msg}")
             else:
                 result_summary["files_skipped"] += 1
+                if source_path:
+                    await observe_only(active_file, source_path)
                 await append(f"No successful node updates for {file_name}; skipping FILE refresh.")
+
+            # Frozen GUI grouping may include an actual writer target in another
+            # FILE. Preserve grouping/refresh triggers, but observe each physical
+            # touched file once rather than attributing its bytes to a neighbour.
+            for path in list(file_outcomes):
+                other = file_outcomes[path]
+                if path != canonical and other.get("node_outcomes") and not other.get("final_observation"):
+                    await observe_only(other, path)
+            active_file["final_observation"] = True
 
             # Per-file summary line so the GLIMPSE widget log makes the
             # in-sync filter behavior visible.
@@ -12907,18 +13047,16 @@ async def _run_carto_bulk_visible_apply_job(
             progress["current_file"] = None
             job["updated_at"] = datetime.utcnow().isoformat()
             await persist()
+            active_file = None
 
         if not _carto_job_cancel_requested(job_file) and not restart_stopped:
             progress["current_phase"] = "done"
             progress["current_file"] = None
             job["cache_refresh_required"] = (context.job_control.may_have_workflowy_effects
                                              if context is not None else successful_file_refreshes > 0)
-            if errors:
-                job["status"] = "failed"
-                job["error"] = errors[-1]
-            else:
-                job["status"] = "completed"
-                job["error"] = None
+            await persist()
+            job["status"] = result_summary["status"]
+            job["error"] = errors[-1] if job["status"] == "failed" and errors else None
 
         job["updated_at"] = datetime.utcnow().isoformat()
         await persist()
@@ -12941,6 +13079,7 @@ async def _run_carto_bulk_visible_apply_job(
         job["updated_at"] = datetime.utcnow().isoformat()
         await persist()
         await append(f"ERROR: {msg}")
+        raise
     finally:
         await flush_artifacts()
         await _refresh_carto_job_tracker_once()
@@ -12951,7 +13090,7 @@ async def _run_carto_bulk_visible_apply_job(
 #   role=⚡ _start_carto_bulk_visible_apply_job(),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Freezes existing visible membership and grouping off-loop then admits one common daemon task; the actual proof recomputes its complete FILE union and exact patch targets and the same long grant covers every group and the common exit door. Reverse claim protection is replaced only by these actual typed holds.,
+#   comment=Freezes existing visible membership and grouping then admits one common daemon task with initialized per-file and node evidence; actual proof still recomputes the complete FILE union and exact patch targets and one grant covers every group through the common exit.,
 # ]
 async def _start_carto_bulk_visible_apply_job(
     *,
@@ -12960,7 +13099,7 @@ async def _start_carto_bulk_visible_apply_job(
     visible_tree_payload: dict[str, Any],
     selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Admit the frozen bulk intent; the common scheduler owns its complete hold."""
+    """Admit frozen bulk intent with additive evidence; scheduling/holds stay unchanged."""
     from uuid import uuid4
     from .carto_job_runtime import _freeze_job_payload
 
@@ -13050,6 +13189,10 @@ async def _start_carto_bulk_visible_apply_job(
                 "workflowy_nodes_updated": 0,
                 "warnings": [],
                 "errors": [],
+                "files": [],
+                "node_outcomes": [],
+                "nodes_satisfied": 0,
+                "files_changed": [],
             },
             "error": None,
             "logs_path": str(log_file),

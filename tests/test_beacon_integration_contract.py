@@ -1,7 +1,7 @@
 """J joined witnesses enter real daemon FILE paths; historical controls are labeled.
 
-J-1/J-2 cover preparation, retention, folder outcomes and the single-F12 gate.
-The component-only controls do not claim activation of pending J-3/J-4.
+J-1/J-2/J-3 cover preparation, retention, folder/bulk outcomes and writer gates.
+The component-only controls do not claim activation of pending J-4.
 """
 from __future__ import annotations
 
@@ -199,7 +199,7 @@ def test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not(tmp
 
 def test_r4_allowed_bulk_projection_keeps_failclosed_trigger_and_all_node_data(monkeypatch):
     results = [
-        {"success": True, "operation": "updated_beacon", "findings": [{"code": "duplicate_id"}]},
+        {"success": True, "writer_success": None, "operation": "updated_beacon", "findings": [{"code": "duplicate_id"}]},
         {"success": False, "operation": "noop", "noop_reason": "already_absent", "findings": [{"code": "orphan_close"}]},
         {"success": False, "operation": "noop", "noop_reason": "beacon_id_not_found_on_disk"},
     ]
@@ -217,11 +217,12 @@ def test_r4_allowed_bulk_projection_keeps_failclosed_trigger_and_all_node_data(m
     assert summary["nodes_skipped"] == 2 and len(summary["errors"]) == 2
     assert summary["nodes_satisfied"] == 1 and len(summary["node_outcomes"]) == 3
     assert summary["node_outcomes"][1]["success"] is False
+    assert summary["node_outcomes"][0]["writer_success"] is None
     assert summary["node_outcomes"][1]["noop_reason"] == "already_absent"
     assert [r["findings"] for r in summary["node_outcomes"]] == [r.get("findings", []) for r in results]
 
 
-def test_r4_r7_joined_bulk_keeps_refresh_warning_and_partial_success():
+def test_component_only_r4_r7_bulk_projection_control():
     """J retargets at the protected job; this exercises supplied adapters only."""
     raw = [{"success": True, "operation": "updated_beacon"},
            {"success": False, "operation": "noop", "noop_reason": "already_absent"},
@@ -235,6 +236,208 @@ def test_r4_r7_joined_bulk_keeps_refresh_warning_and_partial_success():
     assert result["status"] == "completed_with_warnings" and result["partial_success"]
     assert result["warnings_by_type"] == {"duplicate_source_beacon_id": 1}
     assert (result["successful"], result["failed"]) == (1, 1)
+
+
+async def _joined_bulk_job(env, candidates):
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    async with cache_operation_boundary(env.client, "j:joined-bulk-front"):
+        ack = await srv._start_carto_bulk_visible_apply_job(root_uuid=env.ids["file"], mode="file",
+            visible_tree_payload={"root": {"id": env.ids["file"], "name": "source.py", "note": "Path: source.py"},
+                                  "children": candidates})
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    assert not env.probe.violations, env.probe.violations
+    return env.controls[ack["job_id"]].terminal_result
+
+
+@pytest.mark.asyncio
+async def test_r4_r7_joined_bulk_keeps_refresh_warning_and_partial_success(real_job_environment, monkeypatch):
+    """Real writers/FILE/terminal; rejected nodes share the successful file."""
+    env = real_job_environment
+    path = env.repo / "source.py"
+    original_commit = nmc.commit_beacon_edit_plan
+    commits, analyses, writer_rows = [], [], []
+    def commit(plan, **kwargs):
+        if commits:
+            path.write_bytes(path.read_bytes() + b"\n# external save\n")
+        result = original_commit(plan, **kwargs)
+        commits.append(result)
+        return result
+    def optional_failure(*args, **kwargs):
+        raise ValueError("j3 optional alias diagnostic")
+    analyze = support.analyze_beacon_snapshot
+    def analyzed(snapshot, **kwargs):
+        analyses.append(snapshot.sha256)
+        return analyze(snapshot, **kwargs)
+    writer = acn.WorkFlowyClientNexus.update_beacon_from_node
+    async def written(*args, **kwargs):
+        row = await writer(*args, **kwargs)
+        writer_rows.append(row)
+        return row
+    monkeypatch.setattr(nmc, "commit_beacon_edit_plan", commit)
+    monkeypatch.setattr(nmc, "normalize_beacon_comment_field_aliases_in_file", optional_failure)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyzed)
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", written)
+    rows = _observe_joined_file(monkeypatch)
+    terminal = await _joined_bulk_job(env, [
+        {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"},
+        {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"},
+        {"id": env.ids["obsolete"], "name": "missing #j3", "note": "AST_QUALNAME: missing\nBEACON (AST)\nid: missing\n"},
+        {"id": env.ids["obsolete"], "name": "existing #rejected", "note": "AST_QUALNAME: existing"},
+    ])
+    summary = terminal["result_summary"]
+    assert terminal["status"] == "completed_with_warnings", terminal
+    assert summary["partial_success"] and (summary["successful"], summary["failed"]) == (0, 1)
+    assert summary["files_changed"] == [str(path.resolve())]
+    assert summary["node_updates"] == 2 and summary["nodes_skipped"] == 2
+    assert summary["nodes_satisfied"] == 1 and len(summary["node_outcomes"]) == 4
+    row = summary["files"][0]
+    assert row["status"] == "failed" and row["changed"]
+    assert row["node_outcomes"] == summary["node_outcomes"]
+    assert [r["writer_success"] for r in row["node_outcomes"]] == [r["writer_success"] for r in writer_rows]
+    assert len(rows) == len(analyses) == 1
+    assert row["findings"] == json.loads(json.dumps(rows[0]["findings"]))
+    assert row["refresh_outcome"]["warnings"] == json.loads(json.dumps(rows[0]["warnings"]))
+    assert any("j3 optional alias diagnostic" in str(w) for w in summary["warnings"])
+    assert commits[0]["success"] and commits[1]["error_kind"] == "source_changed_since_plan"
+    assert terminal["warning_count"] == summary["warnings_total"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,unknown", [(533, False), (1, True)], ids=["many-satisfied", "unknown-only"])
+async def test_r4_final_observation_and_precise_refresh_trigger(real_job_environment, monkeypatch, count, unknown):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    if not unknown:
+        nmc.update_beacon_from_node_python(str(path), "existing #j3", "AST_QUALNAME: existing")
+    before = _state(path)
+    analyses = []
+    analyze = support.analyze_beacon_snapshot
+    def analyzed(snapshot, **kwargs):
+        analyses.append(snapshot.sha256)
+        return analyze(snapshot, **kwargs)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyzed)
+    rows = _observe_joined_file(monkeypatch)
+    candidate = {"id": env.ids["symbol"], "name": "missing #j3" if unknown else "existing #j3",
+                 "note": "AST_QUALNAME: missing\nBEACON (AST)\nid: missing\n" if unknown else "AST_QUALNAME: existing"}
+    terminal = await _joined_bulk_job(env, [dict(candidate) for _ in range(count)])
+    summary = terminal["result_summary"]
+    assert len(analyses) == 1 and len(rows) == (0 if unknown else 1)
+    assert _state(path) == before and summary["files_changed"] == []
+    assert len(summary["node_outcomes"]) == count
+    assert summary["nodes_satisfied"] == (0 if unknown else count)
+    assert summary["node_updates"] == (0 if unknown else count)
+    assert terminal["status"] == ("failed" if unknown else "completed_with_warnings")
+    if not unknown:
+        assert summary["failed"] == 0 and summary["findings_by_code"] == {"empty_comment": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True], ids=["control", "cancel-inflight-commit"])
+async def test_r4_inflight_commit_receipt_survives_cpu_checkpoint(real_job_environment, monkeypatch, stop):
+    """A stop during the SECOND real commit retains both actual node effects."""
+    import threading
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    env = real_job_environment
+    path = env.repo / "source.py"
+    before = path.read_bytes()
+    entered, release = threading.Event(), threading.Event()
+    commits = []
+    commit = nmc.commit_beacon_edit_plan
+    def publish(plan, **kwargs):
+        if commits:
+            entered.set()
+            assert release.wait(15), "test did not release publisher"
+        result = commit(plan, **kwargs)
+        commits.append(result)
+        return result
+    monkeypatch.setattr(nmc, "commit_beacon_edit_plan", publish)
+    async with cache_operation_boundary(env.client, "j:r4-cancel-front"):
+        ack = await srv._start_carto_bulk_visible_apply_job(root_uuid=env.ids["file"], mode="file",
+            visible_tree_payload={"root": {"id": env.ids["file"], "name": "source.py", "note": "Path: source.py"},
+                "children": [
+                    {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"},
+                    {"id": env.ids["symbol"], "name": "existing #j3second", "note": "AST_QUALNAME: existing"}]})
+    assert ack["success"], ack
+    control, task = env.controls[ack["job_id"]], env.tasks[ack["job_id"]]
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 15), 16)
+        if stop:
+            control.request_user_cancel()
+            assert not control.user_observed and not task.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(task, 60)
+    terminal = control.terminal_result
+    summary = terminal["result_summary"]
+    assert len(commits) == 2 and all(r["success"] and r["changed"] for r in commits)
+    assert path.read_bytes() != before and not env.probe.violations
+    assert summary["files_changed"] == [str(path.resolve())]
+    assert len(summary["node_outcomes"]) == len(summary["files"][0]["node_outcomes"]) == 2
+    assert summary["node_updates"] == (1 if stop else 2)
+    assert [r["after_sha256"] for r in summary["node_outcomes"]] == [r["after_sha256"] for r in commits]
+    assert terminal["status"] == ("cancelled" if stop else "completed_with_warnings")
+    if not stop:
+        assert summary["failed"] == 0 and summary["findings_by_code"] == {"empty_comment": 1}
+    if stop:
+        assert control.user_observed and summary["node_outcomes"][-1]["returned_to_caller"] is False
+    stored = json.loads(Path(ack["carto_job_file"]).read_text())
+    assert stored["result_summary"]["files_changed"] == summary["files_changed"]
+
+
+@pytest.mark.asyncio
+async def test_r4_nested_bulk_local_mapper_provenance_is_not_runwide(real_job_environment, monkeypatch):
+    env = real_job_environment
+    def mapped(*args, **kwargs):
+        raise RuntimeError("j3 exact local mapper failure")
+    monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
+    terminal = await _joined_bulk_job(env, [
+        {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"}])
+    summary = terminal["result_summary"]
+    assert terminal["status"] == "completed_with_warnings", terminal
+    row = summary["files"][0]
+    assert row["local_cpu_failure"] == {"file": str((env.repo / "source.py").resolve()),
+        "phase": "file:source", "exception_type": "RuntimeError", "message": "j3 exact local mapper failure"}
+    assert summary["files_changed"] and summary["partial_success"]
+    control = next(iter(env.controls.values()))
+    assert control.cpu_failure[1].args == ("j3 exact local mapper failure",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("map_failure", [False, True], ids=["clean-observation", "local-observation-failure"])
+async def test_r4_actual_physical_files_keep_independent_outcomes(real_job_environment, monkeypatch, map_failure):
+    """Actual cache ancestry wins for evidence without changing frozen GUI groups."""
+    env = real_job_environment
+    observations = []
+    analyze = support.analyze_beacon_snapshot
+    def analyzed(snapshot, **kwargs):
+        observations.append(snapshot.canonical_path)
+        return analyze(snapshot, **kwargs)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyzed)
+    mapped = nmc.map_source_snapshot
+    def map_one(snapshot, **kwargs):
+        if map_failure and Path(snapshot.canonical_path).name == "other.py":
+            raise RuntimeError("j3 other-file final observation failed")
+        return mapped(snapshot, **kwargs)
+    monkeypatch.setattr(nmc, "map_source_snapshot", map_one)
+    rows = _observe_joined_file(monkeypatch)
+    terminal = await _joined_bulk_job(env, [
+        {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"},
+        {"id": env.ids["obsolete"], "name": "missing #j3", "note": "AST_QUALNAME: missing\nBEACON (AST)\nid: missing\n"},
+        {"id": env.ids["other-symbol"], "name": "other #j3", "note": "AST_QUALNAME: other"},
+    ])
+    summary = terminal["result_summary"]
+    assert terminal["status"] == "completed_with_warnings" and summary["partial_success"]
+    assert (summary["successful"], summary["failed"]) == ((0, 2) if map_failure else (1, 1))
+    expected = {str((env.repo / p).resolve()) for p in ("source.py", "other.py")}
+    assert set(summary["files_changed"]) == expected
+    assert set(observations) == (expected - {str((env.repo / "other.py").resolve())} if map_failure else expected)
+    assert len(observations) == (1 if map_failure else 2) and len(rows) == 1
+    per_file = {r["file"]: r for r in summary["files"]}
+    assert len(per_file[str((env.repo / "source.py").resolve())]["node_outcomes"]) == 2
+    assert len(per_file[str((env.repo / "other.py").resolve())]["node_outcomes"]) == 1
+    if map_failure:
+        assert per_file[str((env.repo / "other.py").resolve())]["local_cpu_failure"]["message"] == "j3 other-file final observation failed"
 
 
 def test_component_only_r5_r6_publication_control(component_only, tmp_path, monkeypatch):
@@ -392,7 +595,8 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
                          "acn._prepare_carto_source_file", "acn._plan_carto_file_refresh",
                           "acn.refresh_folder_cartographer_sync", "acn.update_beacon_from_node",
                           "acn._apply_beacon_from_node_data", "srv._handle_refresh_file_node",
-                          "srv._carto_task_terminal_payload"}
+                          "srv._carto_task_terminal_payload", "srv._run_carto_bulk_visible_apply_job",
+                          "srv._start_carto_bulk_visible_apply_job"}
     verify_j_register(j_sources(), manifest)
     for row in manifest["protected"]:
         versions = row["versions"]
