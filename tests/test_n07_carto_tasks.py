@@ -134,7 +134,9 @@ async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environmen
     original_cpu = runtime.run_carto_cpu
     async def observed_cpu(phase, function, *args, **kwargs):
         context = runtime.current_carto_job_context()
-        if context is not None and str(phase).startswith(("file:", "folder:", "materialize-write", "beacon:", "markdown-write", "markdown-render")):
+        if context is not None and str(phase).startswith((
+                "file:", "folder:", "materialize-write", "beacon:", "markdown-write", "markdown-render",
+                "markdown-observe", "markdown-prepare", "markdown-result")):
             event = env.trace("data-entry", phase)
             assert event["task"] is context.job_control.task
             sources.append(event)
@@ -1711,9 +1713,11 @@ async def test_bulk_candidate_decisions_are_data_work_with_original_loop_order(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["clean", "warnings", "dedup-error", "render-error", "phase8-error", "broken-log"])
+@pytest.mark.parametrize("outcome", ["clean", "warnings", "publish-error", "render-error", "phase8-error", "broken-log"])
 async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(task_core_environment, monkeypatch, outcome):
-    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
+    from workflowy_mcp import markdown_generate_pipeline as pipeline, beacon_refresh_support as support
     from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
     from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
@@ -1725,9 +1729,11 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
         log.mkdir()
     path.write_text(json.dumps({"id": "markdown", "status": "preparing", "logs_path": str(log),
                                 "progress": {}, "result_summary": {}}))
-    events, artifacts, writes, plans = [], [], [], []
+    import markdown_roundtrip as mdr
+    events, artifacts, writes, plans, receipts = [], [], [], [], []
     originals = (pipeline._markdown_job_artifact, pipeline._write_generated_markdown,
-                 pipeline._render_markdown_from_tree, pipeline._markdown_warning_artifact)
+                 pipeline._render_markdown_from_tree)
+    original_prepare, original_aggregate = mdr.prepare_generated_markdown_beacons, support.aggregate_beacon_outcomes
     def worker():
         assert threading.get_ident() != loop_thread, "Markdown data phase ran on loop"
         assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
@@ -1758,22 +1764,24 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
         if outcome == "render-error":
             raise ValueError("fixture renderer failed")
         return originals[2](root)
+    def prepare(raw, forest, previous, **kwargs):
+        worker()
+        return original_prepare(raw, forest, previous, **kwargs)
+    def aggregate(rows, **kwargs):
+        worker()
+        return original_aggregate(rows, **kwargs)
     def disk(target, text=None, **kwargs):
         worker()
         operation = kwargs.get("operation", "write")
         events.append(operation)
-        if operation == "reapply":
-            return ([{"success": True}], [{"name": "Skipped", "error": "fixture skip", "md_path": ["A", "B"]}]
-                    if outcome == "warnings" else [])
-        if operation == "deduplicate" and outcome == "warnings":
-            return {"changed": True, "renamed_count": 1,
-                    "duplicates": [{"beacon_id": "md@same", "count": 2, "renamed": [{"to": "md@same--dup2"}]}]}
-        if operation == "deduplicate" and outcome == "dedup-error":
-            return {"changed": False, "error": "fixture dedup unavailable"}
+        if operation == "publish":
+            holder = kwargs.get("receipt_holder")
+            assert type(holder) is dict and holder == {}
+            if outcome == "publish-error":
+                return {"success": False, "error_kind": "plan_mismatch",
+                        "error": "fixture publication refused", "evidence": {"injected": True}}
+            receipts.append(holder)
         return originals[1](target, text, **kwargs)
-    def warning(*args):
-        worker()
-        return originals[3](*args)
     async def exported(**kwargs):
         assert asyncio.current_task() is owner and current_operation_cache().operation_id == operation_id
         return {"nodes": [{"id": node_uuid("file"), "name": "file", "parent_id": None},
@@ -1784,13 +1792,21 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
         assert json.loads(path.read_text())["progress"]["current_phase"] == "phase8-refresh"
         kwargs["job_context"].progress.update({"nodes_created": 1, "nodes_updated": 2, "nodes_moved": 3, "nodes_deleted": 4})
         events.append("inline")
-        return {"status": "failed" if outcome == "phase8-error" else "completed", "result": {"success": outcome != "phase8-error"}}
+        if outcome == "phase8-error":
+            raise RuntimeError("fixture phase8 failed after committed disk")
+        row = {"file": os.path.realpath(str(output)), "status": "failed" if outcome == "warnings" else "refreshed",
+               "success": outcome != "warnings", "changed": False, "findings": []}
+        if outcome == "warnings":
+            row.update(error="fixture refresh failed", warnings=[{"type": "file_refresh_failed", "error": "fixture refresh failed"}])
+        return {"execution": "inline", "status": "failed" if outcome == "warnings" else "completed",
+                "success": outcome != "warnings", "error": row.get("error"), "warnings": [], "files": [row], "result": row}
     monkeypatch.setattr(pipeline, "_markdown_job_artifact", artifact)
     monkeypatch.setattr(pipeline, "_markdown_job_snapshot", snapshot)
     monkeypatch.setattr(pipeline, "_set_phase", phase)
     monkeypatch.setattr(pipeline, "_render_markdown_from_tree", render)
     monkeypatch.setattr(pipeline, "_write_generated_markdown", disk)
-    monkeypatch.setattr(pipeline, "_markdown_warning_artifact", warning)
+    monkeypatch.setattr(mdr, "prepare_generated_markdown_beacons", prepare)
+    monkeypatch.setattr(support, "aggregate_beacon_outcomes", aggregate)
     monkeypatch.setattr(pipeline, "_run_phase8_refresh_inline", inline)
     monkeypatch.setattr(nexus, "resolve_cartographer_path_from_node", lambda **kwargs: {"abs_path": str(output)})
     env.client.export_nodes = exported
@@ -1803,25 +1819,35 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
                 hold_mode="long_lived", expected_duration_seconds=None):
                 result = await pipeline.run_markdown_generate_pipeline(client=env.client, root_uuid=node_uuid("file"), job_file=str(path))
     stored = json.loads(path.read_text())
-    assert artifacts[0] == "read" and artifacts.count("status") == (5 if outcome == "render-error" else 7)
+    assert artifacts[0] == "read" and artifacts.count("status") == (5 if outcome in {"render-error", "publish-error"} else 6)
     assert writes[:2] == ["starting", "phase-2-resolve-path"]
-    assert result["success"] is (outcome not in {"render-error", "phase8-error"})
-    assert stored["status"] == ("failed" if not result["success"] else "completed_with_warnings" if outcome in {"warnings", "dedup-error"} else "completed")
+    assert result["success"] is (outcome not in {"render-error", "publish-error", "phase8-error"})
+    assert stored["status"] == ("failed" if not result["success"] else "completed_with_warnings" if outcome == "warnings" else "completed")
+    expected = ["phase-2-resolve-path", "phase-5-re-export", "phase-6-write-markdown"]
     if outcome != "render-error":
+        expected += ["phase-7-reapply-beacons", "publish"]
+    if outcome in {"clean", "warnings", "phase8-error", "broken-log"}:
+        expected += ["phase8-refresh", "inline"]
         assert {key: stored["progress"][key] for key in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted")} == {
             "nodes_created": 1, "nodes_updated": 2, "nodes_moved": 3, "nodes_deleted": 4,
         }, "Markdown terminal artifact overwrote its inline FILE progress"
-        assert events == ["phase-2-resolve-path", "phase-5-re-export", "phase-6-write-markdown", "write",
-                          "phase-7-reapply-beacons", "reapply", "deduplicate", "eof", "phase8-refresh", "inline"]
         assert output.read_text() == "# Heading\n\nBody\n"
+    assert events == expected
+    assert len(receipts) == (0 if outcome in {"render-error", "publish-error"} else 1)
+    if receipts:
+        assert result["publication"] == receipts[0]["publication"] and receipts[0]["publication"]["success"]
     if outcome == "warnings":
-        assert stored["warning_count"] == 2 and result["ast_beacons_skipped"] == 2
-        assert stored["warnings"][1]["operation"] == "disambiguated_duplicate_beacon_id"
+        assert stored["warning_count"] == 2 and result["ast_beacons_skipped"] == 0
+        assert result["phase8"]["success"] is False and result["partial_success"]
+        assert stored["warnings"][1]["type"] == "phase8_refresh_failed"
         text = log.read_text()
-        assert text.index("Reapplied 1") < text.index("WARNING: repaired 1") < text.index("WARNING: 2 phase") < text.index("[phase=phase8-refresh]")
-        assert "renamed extras to: md@same--dup2" in text and "md_path=A / B" in text
-    elif outcome == "dedup-error":
-        assert stored["warning_count"] == 1 and stored["warnings"][0]["type"] == "duplicate_beacon_id_disambiguation_failed"
+        assert text.index("[phase=phase-7-reapply-beacons]") < text.index("[phase=phase8-refresh]")
+    elif outcome == "publish-error":
+        assert stored["error"] == "fixture publication refused" and not output.exists()
+    elif outcome == "phase8-error":
+        assert result["partial_success"] and result["publication"]["success"]
+        assert result["files_changed"] == [os.path.realpath(str(output))]
+        assert "fixture phase8 failed after committed disk" in stored["error"]
     if outcome == "render-error":
         assert control.cpu_failure[0] == "markdown-render" and stored["error"] == "fixture renderer failed"
     else:
@@ -1830,14 +1856,15 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["read", "status", "log", "warning-repairs", "warning-summary"])
+@pytest.mark.parametrize("target", ["read", "status", "log", "prepare", "publication", "aggregation"])
 async def test_markdown_artifact_boundary_witness_rejects_inline_work(task_core_environment, monkeypatch, target):
-    """Execute the exact integrated witness with one data boundary neutralized."""
+    """Retired warning phases are replaced by U08 preparation, publication and R3 save."""
     from workflowy_mcp import markdown_generate_pipeline as pipeline
     original = pipeline.run_carto_cpu
     async def inline(phase, function, *args, **kwargs):
-        selected = (phase == f"markdown-artifact:{target}" if target in {"read", "status", "log"}
-                    else phase == f"markdown-{target}")
+        selected = phase == {"read": "markdown-artifact:read", "status": "markdown-artifact:status",
+                            "log": "markdown-artifact:log", "prepare": "markdown-prepare",
+                            "publication": "markdown-write", "aggregation": "markdown-result"}[target]
         if selected:
             return function(*args, **kwargs)
         return await original(phase, function, *args, **kwargs)
@@ -2144,7 +2171,7 @@ async def test_disjoint_jobs_keep_cancel_progress_and_artifacts_task_local(task_
             assert peer_release.wait(10), "fixture did not release peer journal writer"
         return original_file(kind, data)
     def markdown_disk(path, text=None, **kwargs):
-        if cancel_kind == "markdown" and kwargs.get("operation", "write") == "write":
+        if cancel_kind == "markdown" and kwargs.get("operation", "write") in {"write", "publish"}:
             wait_data()
             try:
                 return original_markdown(path, text, **kwargs)

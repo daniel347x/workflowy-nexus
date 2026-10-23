@@ -342,7 +342,7 @@ _D01_POINTS = (
     "before-freshness", "after-freshness", "preparation", "after-preparation", "body-complete",
     "parse", "planning", *(f"reconcile-{phase}" for phase in range(6)),
     "folder-between", "bulk-between", "phase-2-resolve-path", "phase-5-re-export",
-    "phase-6-write-markdown", "phase-7-reapply-beacons", "phase-7.5-deduplicate",
+    "phase-6-write-markdown", "phase-7-reapply-beacons",
     "phase8-refresh", "send", "publication",
 )
 
@@ -457,9 +457,9 @@ async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_envir
     if family == "markdown":
         original = pipeline._write_generated_markdown
         def write(path, text=None, **kwargs):
-            if kwargs.get("operation", "write") == "write":
+            if kwargs.get("operation", "write") in {"write", "publish"}:
                 loop.call_soon_threadsafe(entered.set)
-                assert disk_release.wait(10), "fixture did not release Markdown phase6"
+                assert disk_release.wait(10), "fixture did not release the Markdown publication"
             return original(path, text, **kwargs)
         monkeypatch.setattr(pipeline, "_write_generated_markdown", write)
     else:

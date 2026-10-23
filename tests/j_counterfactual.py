@@ -30,7 +30,7 @@ def install_j_counterfactual(monkeypatch):
     elif name in {"promote_local_errors", "drop_terminal_warning_status"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_terminal_payload_data"
-    elif name in {"drop_saved_result", "bulk_nested_provenance"}:
+    elif name in {"drop_saved_result", "bulk_nested_provenance", "drop_phase8_attribution", "phase8_any_file"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_task_terminal_payload"
     elif name == "drop_bulk_receipt":
@@ -46,6 +46,15 @@ def install_j_counterfactual(monkeypatch):
         owner, symbol = server, "_handle_refresh_file_node"
     elif name in {"blanket_noop_failure", "blanket_noop_success"}:
         owner, symbol = acn, "_apply_beacon_from_node_data"
+    elif name in {"early_generation_publication", "phase8_to_runtimeerror", "unreadable_as_missing", "phase8_keep_old_findings", "drop_publication_evidence", "drop_generation_saved_work"}:
+        from workflowy_mcp import markdown_generate_pipeline
+        owner, symbol = markdown_generate_pipeline, "run_markdown_generate_pipeline"
+    elif name in {"drop_phase8_envelope", "drop_phase8_receipt"}:
+        from workflowy_mcp import markdown_generate_pipeline
+        owner, symbol = markdown_generate_pipeline, "_run_phase8_refresh_inline"
+    elif name == "drop_generation_receipt":
+        from workflowy_mcp import markdown_generate_pipeline
+        owner, symbol = markdown_generate_pipeline, "_write_generated_markdown"
     else:
         raise AssertionError(f"unknown J counterfactual: {name}")
     original = getattr(owner, symbol)
@@ -64,6 +73,10 @@ def install_j_counterfactual(monkeypatch):
         old = '            if outcome.get("error_kind") == "source_changed_since_plan":'
         assert source.count(old) == 1
         source = source.replace(old, '            if False:  # test-only pre-join CAS regression', 1)
+    elif name == "drop_phase8_envelope":
+        start = source.index('    envelope = {"execution": "inline"')
+        end = source.index('    if outcome_holder is not None:', start)
+        source = source[:start] + '    envelope = {"execution": "inline", "status": "failed" if failed else "completed", "result": row}\n' + source[end:]
     else:
         old, new = {
             "bypass_retention": (
@@ -87,7 +100,30 @@ def install_j_counterfactual(monkeypatch):
             "drop_terminal_warning_status": ('summary.get("status") if structured', '"completed" if structured'),
             "drop_saved_result": ('result = saved.get("result_summary") if isinstance(saved, Mapping) else None', 'result = None'),
             "drop_bulk_receipt": ('receipt_holder["result"] = result', 'receipt_holder["lost_result"] = result'),
-            "bulk_nested_provenance": ('(result.get("result_summary") or result).get("files")', 'result.get("files")'),
+            "bulk_nested_provenance": ('summary = (result.get("result_summary") or result) if isinstance(result, Mapping) else {}', 'summary = result if isinstance(result, Mapping) else {}'),
+            "drop_phase8_attribution": ('for row in [*primary_rows, *phase8_rows]', 'for row in primary_rows'),
+            "phase8_any_file": ('if row.get("file") in primary_files', 'if True'),
+            "early_generation_publication": (
+                '        prepared = await run_carto_cpu("markdown-prepare",',
+                '        await run_carto_cpu("markdown-write", _write_generated_markdown, file_path, final_markdown)\n'
+                '        prepared = await run_carto_cpu("markdown-prepare",'),
+            "phase8_to_runtimeerror": (
+                '        progress["current_phase"] = "done"',
+                '        if phase8["status"] == "failed":\n'
+                '            raise RuntimeError("Inline phase8 refresh failed")\n'
+                '        progress["current_phase"] = "done"'),
+            "unreadable_as_missing": (
+                'return {"error": f"{type(error).__name__}: {error}", "error_kind": "source_observation_failed"}',
+                'return {"snapshot": source_snapshot_from_bytes(b"", os.path.realpath(path)), "source_exists": False}'),
+            "phase8_keep_old_findings": (
+                '        progress["current_phase"] = "done"',
+                '        for row in phase8.get("files") or []:\n'
+                '            row["findings"] = publication_row["findings"]\n'
+                '        progress["current_phase"] = "done"'),
+            "drop_generation_receipt": ('receipt_holder["publication"] = result', 'receipt_holder["lost_publication"] = result'),
+            "drop_publication_evidence": ('summary.update(file_path=row["file"], publication=publication,', 'summary.update(file_path=row["file"], publication={},'),
+            "drop_generation_saved_work": ('        _write_job_payload(job_file, job_snapshot)', '        if not stopping:\n            _write_job_payload(job_file, job_snapshot)'),
+            "drop_phase8_receipt": ('outcome_holder["phase8"] = envelope', 'outcome_holder["lost_phase8"] = envelope'),
             "drop_bulk_rows": ('aggregate_beacon_outcomes(rows, warnings=group_warnings,', 'aggregate_beacon_outcomes([], warnings=group_warnings,'),
             "drop_bulk_warnings": ('refresh_data = dict(refresh_result or {})', 'refresh_data = dict(refresh_result or {})\n                    refresh_data["warnings"] = []'),
             "overwrite_bulk_writer_success": ('"writer_success": node_result.get("writer_success", node_result.get("success"))', '"writer_success": node_result.get("success")'),

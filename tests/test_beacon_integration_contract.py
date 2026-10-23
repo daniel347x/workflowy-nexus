@@ -1,7 +1,7 @@
 """J joined witnesses enter real daemon FILE paths; historical controls are labeled.
 
-J-1/J-2/J-3 cover preparation, retention, folder/bulk outcomes and writer gates.
-The component-only controls do not claim activation of pending J-4.
+J-1 through J-4 cover the real protected joins. Component-only controls remain
+controls, not activation evidence for a daemon gesture.
 """
 from __future__ import annotations
 
@@ -464,6 +464,297 @@ def test_component_only_r5_r6_publication_control(component_only, tmp_path, monk
     assert result["status"] == "completed_with_warnings" and result["phase8"]["success"] is False
 
 
+def _markdown_fixture(env):
+    """Seed fake HTTP and its matching COW view with one tagged live heading."""
+    from n05_region_harness import publish_fixture_nodes
+    from test_beacon_markdown_preparation import note
+    nodes = [dict(n) for n in env.initial_nodes]
+    for node in nodes:
+        if node["id"] == env.ids["heading"]:
+            node.update(name="Heading #j4", note=note("j4-live", "live heading", path=["Heading"]))
+    env.probe.nodes = {n["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **n} for n in nodes}
+    publish_fixture_nodes(env.client, nodes)
+    return env.repo / "doc.md"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["existing", "missing", "local-refresh", "mapper-escape", "cas", "proof", "preparation-abort", "heading-failure", "unreadable"])
+async def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(real_job_environment, monkeypatch, case):
+    """Actual front/pipeline/dispatcher/U08/FILE/terminal; parser/disk fault boundaries only."""
+    import beacon_edits
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    env = real_job_environment
+    path = _markdown_fixture(env)
+    path.write_bytes(b"\xef\xbb\xbf# Old\r\nDisk-only prose.\r\n")
+    if case == "missing":
+        path.unlink()
+    if case == "unreadable":
+        path.write_bytes(b"\xffnot utf8")
+    before = _state(path) if path.exists() else None
+    commits, observations, prepared_rows, operations, rendered = [], [], [], [], []
+    prepare, publish, dispatch, render = (mdr.prepare_generated_markdown_beacons,
+        mdr.publish_generated_markdown_beacons, pipeline._write_generated_markdown, pipeline._render_markdown_from_tree)
+    def rendered_tree(root):
+        value = render(root)
+        rendered.append(value)
+        return value
+    def prepared(raw, forest, previous, **kwargs):
+        observations.append((previous, kwargs["source_exists"]))
+        assert forest is rendered[-1][1] and raw == rendered[-1][0].encode("utf-8")
+        assert (_state(path) if path.exists() else None) == before
+        if case == "preparation-abort":
+            def abort(*args, **kwargs):
+                raise RuntimeError("j4 preparation interrupted")
+            monkeypatch.setattr(mdr, "_markdown_eof_preparation", abort)
+        if case == "heading-failure":
+            def rejected(*args, **kwargs):
+                raise ValueError("j4 heading metadata failure")
+            monkeypatch.setattr(nmc, "plan_beacon_node_mutation", rejected)
+        result = prepare(raw, forest, previous, **kwargs)
+        prepared_rows.append(result)
+        return result
+    def published(plan, **kwargs):
+        assert (_state(path) if path.exists() else None) == before
+        if case == "cas":
+            kwargs["before_final_hash"] = lambda: path.write_bytes(b"# External\nSaved by Dan.\n")
+        if case == "proof":
+            monkeypatch.setattr(beacon_edits, "verify_beacon_edit_plan", lambda *a, **kw: {
+                "success": False, "error_kind": "plan_mismatch", "error": "j4 proof fault", "evidence": {"injected": True}})
+        result = publish(plan, **kwargs)
+        commits.append((result, path.read_bytes() if path.exists() else None))
+        return result
+    def dispatched(*args, **kwargs):
+        operations.append(kwargs.get("operation", "write"))
+        return dispatch(*args, **kwargs)
+    monkeypatch.setattr(mdr, "prepare_generated_markdown_beacons", prepared)
+    monkeypatch.setattr(mdr, "publish_generated_markdown_beacons", published)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", dispatched)
+    monkeypatch.setattr(pipeline, "_render_markdown_from_tree", rendered_tree)
+    if case in {"local-refresh", "mapper-escape"}:
+        def failed_map(snapshot, **kwargs):
+            if case == "mapper-escape":
+                raise RuntimeError("j4 caught mapper escape")
+            return nmc._source_file_error(snapshot.canonical_path, ValueError("j4 local parser failure"),
+                repo_root=kwargs.get("repo_root"), diagnostics=kwargs.get("diagnostics"))
+        monkeypatch.setattr(nmc, "map_source_snapshot", failed_map)
+    ack = await launch_real_job(env, "markdown")
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    control = env.controls[ack["job_id"]]
+    terminal = control.terminal_result
+    persisted = json.loads(Path(ack["job_file"]).read_text())
+    assert persisted["status"] == terminal["status"]
+    assert len(env.tasks) == 1 and not env.probe.violations
+    if case == "unreadable":
+        assert not observations and not commits and not operations and _state(path) == before
+        assert terminal["status"] == "failed"
+        assert terminal["result_summary"]["files"][0]["error_kind"] == "source_observation_failed"
+        return
+    assert len(observations) == 1 and observations[0][1] is (case != "missing")
+    if case == "preparation-abort":
+        assert not commits and not operations and _state(path) == before and terminal["status"] == "failed"
+        return
+    assert operations == ["publish"] and len(commits) == 1
+    summary, publication = terminal["result_summary"], commits[0][0]
+    assert summary["publication"] == publication
+    assert json.loads(json.dumps(summary["files"][0]["publication_policy"])) == json.loads(json.dumps(prepared_rows[0]["publication_policy"]))
+    if case in {"cas", "proof"}:
+        assert not publication["success"] and not summary.get("phase8")
+        assert terminal["status"] == "failed" and summary["files_changed"] == [] and not env.probe.sends
+        if case == "cas":
+            assert path.read_bytes() == b"# External\nSaved by Dan.\n" and publication["error_kind"] == "source_changed_since_plan"
+        else:
+            assert _state(path) == before and publication["error_kind"] == "plan_mismatch"
+        assert summary["ast_beacons_reapplied"] == 0
+        return
+    assert publication["success"] and commits[0][1] == prepared_rows[0]["final_bytes"]
+    assert path.read_bytes() == commits[0][1], "follow-up refresh unexpectedly republished the generated source"
+    assert summary["files_changed"] == [str(path.resolve())] and summary["files"][0]["status"] == "committed"
+    assert (summary["successful"], summary["failed"], summary["skipped"]) == (1, 0, 0)
+    assert summary["phase8"]["execution"] == "inline" and summary["phase8"]["files"]
+    assert summary["files"][0]["refresh_outcome"]["findings"] == summary["phase8"]["files"][0]["findings"]
+    if case in {"local-refresh", "mapper-escape"}:
+        assert terminal["status"] == "completed_with_warnings" and summary["partial_success"]
+        assert summary["phase8"]["success"] is False
+        if case == "mapper-escape":
+            assert control.cpu_failure and control.cpu_failure[0] == "file:source"
+            assert summary["phase8"]["files"][0]["local_cpu_failure"]["message"] == "j4 caught mapper escape"
+            # Rejection controls on the actual adapter and actual retained
+            # latch, after the real admitted job above. No fake terminal hook.
+            spec = SimpleNamespace(job_id=ack["job_id"], job_type=terminal["type"], mode="file",
+                root_uuid=env.ids["markdown"], claim_id=terminal["claim_id"], job_file=ack["job_file"])
+            for mismatch in ("file", "phase", "exception_type", "message"):
+                wrong = copy.deepcopy(summary)
+                wrong["files"][0].pop("refresh_outcome", None)
+                row = wrong["phase8"]["files"][0]
+                if mismatch == "file":
+                    row["file"] += ".other"
+                    row["local_cpu_failure"]["file"] = row["file"]
+                else:
+                    row["local_cpu_failure"][mismatch] = "not the caught exception"
+                denied = await srv._carto_task_terminal_payload(spec, control, {"result": wrong})
+                assert denied["status"] == "failed" and denied["error_kind"] == "carto_job_exception"
+    else:
+        assert summary["phase8"]["success"] is True
+    assert summary["ast_beacons_reapplied"] == (0 if case == "heading-failure" else 1)
+    assert summary["ast_beacons_skipped"] == (1 if case == "heading-failure" else 0)
+    if case != "heading-failure":
+        assert b"id=j4-live," in commits[0][1] and commits[0][1].endswith(b"\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [250, 0])
+async def test_phase8_current_findings_replace_old_version_without_losing_historic_events(real_job_environment, monkeypatch, count):
+    import beacon_findings
+    env = real_job_environment
+    path = _markdown_fixture(env)
+    from test_beacon_markdown_preparation import block as md_block
+    path.write_bytes(md_block("disk-only", "disk") + b"# Old\n")
+    fresh = [{"code": "j4_final", "finding_id": f"j4:{i}"} for i in range(count)]
+    old = [{"code": "j4_old", "finding_id": "j4:before-refresh"}]
+    analyze = beacon_findings.analyze_beacon_snapshot
+    def generated_findings(snapshot, **kwargs):
+        if kwargs.get("producer") == "markdown.generate":
+            return old
+        return analyze(snapshot, **kwargs)
+    monkeypatch.setattr(beacon_findings, "analyze_beacon_snapshot", generated_findings)
+    def findings(*args, **kwargs):
+        return fresh
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", findings)
+    ack = await launch_real_job(env, "markdown")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    summary = terminal["result_summary"]
+    assert summary["success"] and summary["findings_total"] == count
+    assert len(summary["findings"]) == min(200, count) and summary["findings_truncated"] == max(0, count - 200)
+    assert summary["phase8"]["files"][0]["findings"] == fresh
+    assert summary["files"][0]["findings"] == summary["files"][0]["refresh_outcome"]["findings"] == fresh
+    assert summary["files"][0]["omissions"] and summary["events"]
+    assert any(event.get("id") == "disk-only" for event in summary["events"])
+    assert summary["publication"]["success"] and summary["files_changed"] == [str(path.resolve())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unattributed", "coherence", "baseexception", "admission", "mutation", "breaker"])
+async def test_r6_runwide_and_unattributed_failures_keep_committed_disk(real_job_environment, monkeypatch, failure):
+    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+    env = real_job_environment
+    path = _markdown_fixture(env)
+    before = path.read_bytes()
+    if failure == "unattributed":
+        def bad_facts(*args, **kwargs):
+            raise RuntimeError("j4 unattributed facts failure")
+        monkeypatch.setattr(acn, "_prepare_carto_file_facts", bad_facts)
+    else:
+        def bad_map(*args, **kwargs):
+            if failure == "baseexception":
+                raise SystemExit("j4 baseexception")
+            if failure == "admission":
+                from workflowy_mcp.carto_job_governance import AdmissionRefusal
+                raise AdmissionRefusal("overlap_conflict", "j4 exact admission refusal", retry_after=3)
+            if failure == "mutation":
+                from workflowy_mcp.mutation_locks import MutationSerializationConflictError
+                raise MutationSerializationConflictError("j4 exact mutation refusal", retry_after=3,
+                    contended_keys=["j4"], holder_kind="test", holder_id="j4", reason="overlap")
+            if failure == "breaker":
+                from workflowy_mcp.models.errors import AccountWriteBlockedError
+                raise AccountWriteBlockedError(retry_after=3, blocked_until=17, reason="j4 breaker")
+            raise CoherenceBarrierActiveError("j4 typed mapper barrier", dirty_generation=17,
+                reason_code="journal_publication_failed", transaction_id="j4-typed")
+        monkeypatch.setattr(nmc, "map_source_snapshot", bad_map)
+    ack = await launch_real_job(env, "markdown")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    control = env.controls[ack["job_id"]]
+    terminal = control.terminal_result
+    assert terminal["status"] == "failed" and control.cpu_failure
+    assert terminal["result_summary"]["publication"]["success"]
+    assert terminal["result_summary"]["files_changed"] == [str(path.resolve())]
+    assert path.read_bytes() != before and b"id=j4-live," in path.read_bytes()
+    assert not env.probe.violations
+    if failure == "coherence":
+        assert terminal["error_kind"] == "coherence_barrier_active"
+        assert terminal["error_extra"]["transaction_id"] == "j4-typed"
+    elif failure in {"admission", "mutation"}:
+        assert terminal["error_kind"] == ("overlap_conflict" if failure == "admission" else "mutation_serialization_conflict")
+        assert terminal["error_extra"]["retry_after"] == 3
+    else:
+        assert terminal["error_kind"] == "carto_job_exception"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["publication", "phase8"])
+async def test_r5_r6_cancellation_keeps_real_publication_receipt(real_job_environment, monkeypatch, when):
+    import threading
+    from n07_job_harness import wait_job_gate
+    env = real_job_environment
+    path = _markdown_fixture(env)
+    before = path.read_bytes()
+    entered, release = threading.Event(), threading.Event()
+    refresh_entered, refresh_release = asyncio.Event(), asyncio.Event()
+    receipts = []
+    publish = mdr.publish_generated_markdown_beacons
+    def publisher(plan, **kwargs):
+        if when == "publication":
+            entered.set()
+            assert release.wait(15), "test did not release actual publisher"
+        value = publish(plan, **kwargs)
+        receipts.append(value)
+        return value
+    monkeypatch.setattr(mdr, "publish_generated_markdown_beacons", publisher)
+    async def send_gate(request):
+        refresh_entered.set()
+        await refresh_release.wait()
+    if when == "phase8":
+        env.send_gate = send_gate
+    ack = await launch_real_job(env, "markdown")
+    control, task = env.controls[ack["job_id"]], env.tasks[ack["job_id"]]
+    try:
+        if when == "publication":
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 15), 16)
+        else:
+            await wait_job_gate(env, refresh_entered, job_id=ack["job_id"])
+            saved = json.loads(Path(ack["job_file"]).read_text())
+            assert saved["result_summary"]["publication"]["success"]
+        control.request_user_cancel()
+        assert not control.user_observed and not task.done()
+    finally:
+        release.set()
+        refresh_release.set()
+    await asyncio.wait_for(task, 30)
+    terminal = control.terminal_result
+    assert terminal["status"] == "cancelled" and control.user_observed
+    assert len(receipts) == 1 and receipts[0]["success"] and receipts[0]["changed"]
+    assert path.read_bytes() != before and not env.probe.violations
+    assert terminal["result_summary"]["publication"] == receipts[0]
+    assert terminal["result_summary"]["files_changed"] == [str(path.resolve())]
+    assert json.loads(Path(ack["job_file"]).read_text())["result_summary"]["publication"] == receipts[0]
+
+
+@pytest.mark.asyncio
+async def test_phase8_completed_result_survives_return_checkpoint(real_job_environment, monkeypatch):
+    """The real FILE result exists before the inline helper's observed-stop checkpoint."""
+    from workflowy_mcp.carto_job_runtime import current_carto_job_context
+    env = real_job_environment
+    _markdown_fixture(env)
+    refresh = env.client.refresh_file_node_beacons
+    completed = []
+    async def returned(*args, **kwargs):
+        result = await refresh(*args, **kwargs)
+        completed.append(result)
+        current_carto_job_context().job_control.request_user_cancel()
+        return result
+    monkeypatch.setattr(env.client, "refresh_file_node_beacons", returned)
+    ack = await launch_real_job(env, "markdown")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    assert terminal["status"] == "cancelled" and len(completed) == 1 and completed[0]["success"]
+    summary = terminal["result_summary"]
+    assert summary["publication"]["success"] and summary["phase8"]["success"]
+    assert summary["phase8"]["files"][0]["findings"] == completed[0]["findings"]
+    assert summary["files"][0]["refresh_outcome"]["status"] == "refreshed"
+    assert json.loads(Path(ack["job_file"]).read_text())["result_summary"]["phase8"] == summary["phase8"]
+
+
 @pytest.mark.parametrize("shape,number", [("opening", 14), ("closing", 7), ("unterminated", 1), ("stray_bracket", 4)])
 @pytest.mark.parametrize("operation", ["tags.ensure", "claimed_preparation", "legacy_update", "folder_check"])
 def test_never_brittle_four_shapes_four_operations(setup_batch, shape, number, operation):
@@ -591,7 +882,8 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
     integration = (root / "docs/BEACON-ROBUSTNESS-INTEGRATION.md").read_text()
     # "worktree" and "main" are historical; "merged" is the joined live tree.
     from test_cut_2b_fences import J_CHANGED, j_sources, verify_j_register
-    assert J_CHANGED == {"mgp.run_markdown_generate_pipeline", "acn.refresh_file_node_beacons",
+    assert J_CHANGED == {"mgp.run_markdown_generate_pipeline", "mgp._write_generated_markdown",
+                         "mgp._run_phase8_refresh_inline", "acn.refresh_file_node_beacons",
                          "acn._prepare_carto_source_file", "acn._plan_carto_file_refresh",
                           "acn.refresh_folder_cartographer_sync", "acn.update_beacon_from_node",
                           "acn._apply_beacon_from_node_data", "srv._handle_refresh_file_node",

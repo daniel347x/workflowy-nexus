@@ -40,8 +40,11 @@ unattributed/typed run-wide errors
 remain failures. Only explicit satisfied/safe-absence noops allow single-F12
 follow-up refresh. J-3 joins bulk R4 and keeps real in-flight commit receipts
 on cancellation without changing successful-call counters or stop timing.
-J-4 still owns Markdown R5/R6; no deployment
-is claimed here.
+J-4 joins Markdown R5/R6: observe the prior target, prepare the complete document
+in memory, publish once, then report the inline refresh separately. A local
+refresh failure retains committed disk and completes with warnings; exactly
+attributed phase-8 mapper exceptions stay local without clearing the CPU latch.
+No deployment is claimed here.
 
 ## Using findings without blocking independent work
 
@@ -70,11 +73,11 @@ TTL, heartbeat or cooldown pretends to close that race.
 | Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 preparation/retention and J-2 folder/terminal aggregation joined |
 | Writers (`tags.*`, sync, legacy, fix) | Target-local planning/after-state proof at each commit plus one final touched-file observation (fix: written files); no per-item full analysis in tags plans or repository-wide integrity gate | Tags aggregate all resolved files' final findings with per-beacon row subsets; fix aggregates written files' final findings with per-affected-id committed-row subsets and retains the acted-on finding; legacy/sync observation remains current disk after the writer |
 | F12+2 | Per-file final analysis, not per candidate; retain ordered node outcomes, actual commit receipts and follow-up refresh findings | J-3 joins protected bulk outcomes; satisfied noops may refresh but do not count as changed disk files; rejected nodes remain visible beside useful work |
-| F12+3 | Analyze after assembled text and phase8; preserve publication and refresh as separate outcomes | U08 pure preparation/one publisher active; whole-gesture early-write removal and terminal joins require J R5/R6 |
+| F12+3 | Observe before mutation; prepare all heading/beacon/EOF bytes in memory; one atomic publication, then full phase8 findings | J-4 joins U08 and R6: publication, refusals, omissions/relocations and refresh outcomes stay separate; no retry or intermediate beacon-free write |
 | Check/list/snippet/dry run | Read-only, current snapshot; a per-file analyzer failure becomes data and safe neighbours continue | Check paging and snippet text/JSON are active components/fronts |
 
-Only the named J-1/J-2/J-3 callers implement the joined cadence so far; remaining rows
-state the component contracts still to be consumed.
+The named J-1 through J-4 callers implement the joined cadence; component-only
+tests remain complementary evidence, not daemon gesture activation witnesses.
 
 ## Integration component envelope
 
@@ -109,8 +112,9 @@ the existing freshness checks.
 front acknowledgement projection and four-corrupt-shape × four-operation
 locality matrix. Real J-2 witnesses cover folder counts/status, exact mapper
 attribution, saved cancellation and single-F12 noop classification.
-Component-only controls do not establish pending J-3/J-4
-activation. Repository-local disposition/touch/expected
+Real J-3/J-4 witnesses cover bulk node history, one generation publication,
+committed-disk/failed-refresh outcomes and saved work on cancellation.
+Component-only controls do not establish gesture activation. Repository-local disposition/touch/expected
 change registers keep attribution, exact deltas and named external destinations.
 The Conductor owns full-tier committed-tree evidence and verify; worker targeted
 results are not acceptance or deployment claims.
@@ -124,4 +128,4 @@ relocation evidence too; the JS last-line marker currently hides no later beacon
 Do not treat old fixture/docstring rows as live beacons. None of these real
 placements is curated by this implementation.
 
-What the curation run depends on: the beacon-module fixes (U01–U08) and the thin front edits, whose public signatures remain compatible. What only J adds: J-1 retains failed outlines and returns preparation findings (R1/R2); J-2 carries complete folder/terminal outcomes (R3) and accepts only explicitly satisfied noops (R7). Remaining J-3/J-4 join bulk outcomes (R4), publish F12+3 once (R5) and retain committed disk beside phase-8 refresh outcomes (R6). Report component readiness and each joined gate separately; Dan decides whether curation waits for the remaining gates.
+What the curation run depends on: the beacon-module fixes (U01–U08) and the thin front edits, whose public signatures remain compatible. What only J adds: J-1 retains failed outlines and returns preparation findings (R1/R2); J-2 carries complete folder/terminal outcomes (R3) and accepts only explicitly satisfied noops (R7); J-3 joins bulk outcomes (R4); J-4 publishes F12+3 once (R5) and retains committed disk beside phase-8 refresh outcomes (R6). Source joins, committed-tree certification and deployment remain separate claims; Dan decides when curation runs.

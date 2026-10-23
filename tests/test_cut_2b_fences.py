@@ -76,15 +76,15 @@ J_PINS = {
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
     "srv._run_carto_bulk_visible_apply_job": "b3cbd7d9e242c5346bcbf3e49308d41b5ff15b8be4257a26fc68f574872bf281",
-    "srv._carto_task_terminal_payload": "7d451e2a669eb470071305659b2d8a87fae73512a4c21a624048c7fc4246030a",
+    "srv._carto_task_terminal_payload": "e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6",
     "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
     "acn._prepare_carto_source_file": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",
     "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
     "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff",
-    "mgp._write_generated_markdown": "b3db34e382cd683ac29a2fc85597fca39ff6228c26da21e4aac8054824fe81e7",
-    "mgp._run_phase8_refresh_inline": "a3bd6e0f45b42b59a5edad6bfb3529a10233f697407ea958dba0f9f7ed4db945",
+    "mgp._write_generated_markdown": "324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b",
+    "mgp._run_phase8_refresh_inline": "a80b6e7b83c15a7acb80bc311935fb98a1d4c65d3b83a7da5ea5e5099c390503",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
     "srv._bulk_apply_per_file_inner_loop": "3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4",
     "srv.update_beacon_from_node": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
@@ -92,7 +92,8 @@ J_PINS = {
 }
 J_DELETED = {"ww.main", "mgp._launch_phase8_refresh_via_authority"}
 J_CHANGED = {
-    "mgp.run_markdown_generate_pipeline",  # CF-44, already joined by CUT-2B.
+    "mgp.run_markdown_generate_pipeline",  # CF-44 retained; J-4 one-publication join.
+    "mgp._write_generated_markdown", "mgp._run_phase8_refresh_inline",
     "acn.refresh_file_node_beacons",
     "acn._prepare_carto_source_file",
     "acn._plan_carto_file_refresh",

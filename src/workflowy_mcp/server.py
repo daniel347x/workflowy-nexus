@@ -11107,14 +11107,16 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
 #   id=carto-runtime@task-terminal-payload,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Recovers saved work including nested bulk job summaries and attributes mapper failures by exact file phase type and message without clearing the CPU latch; ordinary coded file errors stay local while unattributed and named run-wide failures remain fatal.,
+#   comment=Recovers saved work and attributes mapper failures on primary or same-file inline phase8 rows by exact catch-site file phase type and message without clearing the CPU latch; committed publication accounting stays separate while unattributed and named run-wide failures remain fatal.,
 # ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
     """Retain complete saved work and exact local CPU attribution at one exit.
 
     A caught mapper exception, including a coded file error, is local only when
     file/phase/type/message provenance survives in that file's failed row.
-    Nested bulk job JSON uses its same result_summary.files provenance.
+    Nested bulk job JSON uses its same result_summary.files provenance. Inline
+    phase8 failures may carry it in phase8.files for a primary canonical file;
+    that failed refresh never changes a committed publication into a failed row.
     Unattributed and named run-wide failures stay fatal; no exception/control crosses
     into the data worker.
     """
@@ -11128,6 +11130,11 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
         phase, cpu_exception = control.cpu_failure
         from .carto_job_governance import GovernanceError
         identity = {"phase": phase, "exception_type": type(cpu_exception).__name__, "message": str(cpu_exception)}
+        summary = (result.get("result_summary") or result) if isinstance(result, Mapping) else {}
+        primary_rows = summary.get("files") or []
+        primary_files = {row["file"] for row in primary_rows if row.get("file")}
+        phase8_rows = [row for row in (summary.get("phase8") or {}).get("files") or []
+                       if row.get("file") in primary_files]
         local = (isinstance(cpu_exception, Exception) and not isinstance(cpu_exception, (
                      GovernanceError, MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError))
                  and not hasattr(cpu_exception, "refusal_extra") and getattr(cpu_exception, "code", None) not in {
@@ -11137,7 +11144,7 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
                  and isinstance(result, Mapping) and any(
                      row.get("status") == "failed" and row.get("error")
                      and row.get("local_cpu_failure") == {**identity, "file": row.get("file")}
-                      for row in (result.get("result_summary") or result).get("files") or []))
+                      for row in [*primary_rows, *phase8_rows]))
         if not local:
             exception = exception or cpu_exception
     else:
