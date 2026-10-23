@@ -2,9 +2,9 @@
 // test_dock_source_view.js — the repo's FIRST JavaScript test harness.
 //
 // Covers the docked-Markdown-modal "Source view + find-in-source" feature
-// (glimpse-cache-client.js): compileDockSourceSearch (the highlight-only JS
+// (glimpse-md-render.js): compileSourceSearch (the highlight-only JS
 // mini-twin of the server's build_search_predicate smart grammar) and
-// dockedSourceHtml (the single <pre> paint choke for the dock's text views).
+// sourceHtml (the single <pre> paint choke for the dock's text views).
 //
 // RUN:   node tests/js/test_dock_source_view.js
 // EXIT:  0 = all pass, 1 = at least one failure. Zero dependencies — no npm
@@ -12,64 +12,28 @@
 //        (pytest only gathers test_*.py), so it can never interfere with the
 //        Python suite.
 //
-// HOW IT WORKS (the extraction idiom — reuse it for future JS harnesses):
-// the client is one big main-world page script, not a module, so we extract
-// the functions under test VERBATIM from the real file bytes (signature
-// search + brace matching) and evaluate them inside a `new Function` with
-// the handful of module-level locals they read injected as parameters. The
-// tests therefore run against the exact shipped source, and a rename or
-// signature change fails LOUDLY here (extraction throws), never silently.
+// Loads the actual shared API in a Node VM; legacy test names below are local
+// aliases only. Production dock adapters are covered by test_md_render_fixture.
 // ============================================================================
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
+const context = vm.createContext({});
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'glimpse-md-render.js'), 'utf8'), context);
 
-const CLIENT_FILE = path.join(__dirname, '..', '..',
-  'workflowy-glimpse-cache', 'glimpse-cache-client.js');
-const src = fs.readFileSync(CLIENT_FILE, 'utf8');
-
-function extractFunction(name) {
-  const idx = src.indexOf(`function ${name}(`);
-  if (idx < 0) throw new Error(`function not found in client file: ${name}`);
-  const start = src.indexOf('{', idx);
-  let depth = 0;
-  for (let i = start; i < src.length; i++) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}') {
-      depth--;
-      if (depth === 0) return src.slice(idx, i + 1);
-    }
-  }
-  throw new Error(`unbalanced braces extracting: ${name}`);
-}
-
-// The module-level locals the two functions under test read/write in the real
-// file. `state` seeds them per fresh closure (mirrors a page load).
 function makeApi(regex) {
   const state = { regex, count: 0, current: -1 };
-  const escapeHtmlForPreview = (t) => String(t)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const body = extractFunction('compileDockSourceSearch') + '\n'
-    + extractFunction('dockedSourceHtml');
-  const factory = new Function(
-    'escapeHtmlForPreview', 'state',
-    `let dockedSourceSearchRegex = state.regex;
-     let dockedSourceSearchCount = state.count;
-     let dockedSourceSearchCurrent = state.current;
-     function _sync() {
-       state.regex = dockedSourceSearchRegex;
-       state.count = dockedSourceSearchCount;
-       state.current = dockedSourceSearchCurrent;
-     }
-     ${body}
-     return {
-       compileDockSourceSearch,
-       dockedSourceHtml: (t) => { const r = dockedSourceHtml(t); _sync(); return r; },
-       _state: state,
-     };`
-  );
-  return factory(escapeHtmlForPreview, state);
+  return {
+    compileDockSourceSearch: context.GlimpseMd.compileSourceSearch,
+    dockedSourceHtml: t => context.GlimpseMd.sourceHtml(t, {
+      findRegex: regex,
+      onSearchState: s => Object.assign(state, s),
+    }),
+    _state: state,
+  };
 }
 
 let failures = 0;

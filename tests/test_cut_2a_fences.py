@@ -649,7 +649,7 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "server:other definitions": "b313a7463e7e5210fa7409a648aec96315e00251a633b89902f7b924f20ddb3d",
+    "server:other definitions": "e3817986c80b86d7e123d50dcf03295b4e9deeabcedb4bbbc07c9aebfe88dcd7",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

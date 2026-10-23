@@ -15939,10 +15939,7 @@
   }
 
   function escapeHtmlForPreview(text) {
-    return String(text == null ? '' : text)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    return GlimpseMd.escapeHtml(text);
   }
 
   // Maximum size (in characters) of the composed Markdown handed to
@@ -16797,7 +16794,7 @@
   //   id=glimpse-md-dock@ensure-panel,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, the render-divergence fine-print info row, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
+  //   comment=Builds the docked split MD-preview panel DOM once and wires splitter drag + arrow-key list nav; keeps panel box sizing and host geometry here with .glimpse-md-render and .glimpse-md-row-list scopes for the shared render/row stylesheet.,
   // ]
   function ensureDockedMarkdownPanel() {
     if (dockedPanelEl) return dockedPanelEl;
@@ -17646,6 +17643,7 @@
 
     // ---- List region (top) ----
     const list = document.createElement('div');
+    list.classList.add('glimpse-md-row-list');
     list.style.overflowY = 'auto';
     // Horizontal scrollbar appears when node text runs off the right (no word
     // wrap by design). Cheap to enable; gives a bottom scrollbar for free.
@@ -17667,6 +17665,7 @@
     // ---- Render region (bottom) ----
     const render = document.createElement('div');
     render.id = 'glimpse-md-dock-render';
+    render.classList.add('glimpse-md-render');
     render.style.flex = '1 1 auto';
     render.style.overflowY = 'auto';
     render.style.overflowX = 'auto';
@@ -17811,156 +17810,13 @@
     statusFooter.style.userSelect = 'text';
     panel.appendChild(statusFooter);
 
-    // Inject scoped style for list rows + reuse the md-preview render styles
-    // (the render region shares the #glimpse-md-preview-popup style family by
-    // also carrying that id-equivalent class via a dedicated selector set).
+    // Inject only panel-wide box sizing. Render and row-list rules live in
+    // glimpse-md-render.css under .glimpse-md-render / .glimpse-md-row-list.
     if (!document.getElementById('glimpse-md-dock-style')) {
       const style = document.createElement('style');
       style.id = 'glimpse-md-dock-style';
       style.textContent = [
         '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
-        // The rendered Markdown region is read-only but TEXT-SELECTABLE so the
-        // user can highlight + copy any portion (the whole-section copy is the
-        // ribbon ‘Copy MD’ button). The flat node LIST and ribbon stay
-        // non-selectable (user-select:none set inline) so list navigation /
-        // ribbon clicks don’t start text selections.
-        '#glimpse-md-dock-render, #glimpse-md-dock-render * { user-select: text; -webkit-user-select: text; }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row {',
-        // white-space:pre + no wrap: long node text runs off to the right (by
-        // design). The list region scrolls horizontally (overflow-x:auto on
-        // the list container) so a bottom scrollbar appears when needed.
-        '  display: block; white-space: pre; cursor: pointer; font-size: 12.5px;',
-        '  padding: 1px 8px 1px 0;',
-        '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
-        '  color: #cdd2d8; border-left: 3px solid transparent;',
-        // position:relative makes the row the containing block for its
-        // ::before indent-guide overlay (below). No effect on the row's own
-        // layout; no positioned descendants existed before this.
-        '  position: relative;',
-        '}',
-        // INDENT GUIDES (Dan, 2026): dim per-depth vertical lines in the
-        // tree-view list so the eye can track when deeply-nested content
-        // backs out to a shallower level (and line up peers vs children
-        // without scrolling). Drawn on a row ::before overlay spanning the
-        // full row height (top:0/bottom:0 -> perfectly continuous lines down
-        // a block); its width is depth * 14px via the --glimpseDockDepth
-        // custom property set per row in renderDockedList (INDENT_PX there
-        // must stay 14 to match the gradient period here -- keep in sync).
-        // left:10px skips the 10px selection-marker column. A 6-HUE SUBDUED
-        // RAINBOW (Dan, 2026 follow-up: same dimness, one muted color per
-        // level so the eye can follow a single guide down a deep block):
-        // six repeating gradients, each an 84px (6-level) period with its
-        // 1px line at its own level offset -- level N's hue cycles every 6
-        // levels. A soft neutral brighter tick every 4th level (56px
-        // cadence) rides on top, preserving the brightness rhythm without
-        // erasing the hues. Purely
-        // presentational: pointer-events:none, zero layout impact, and a
-        // pseudo-element is NOT a DOM child, so row identity, click
-        // handling, marker querySelectors, and child structure are all
-        // untouched. Depth-0 rows get width 0 (no guides), which is correct.
-        '#glimpse-md-dock-panel .glimpse-md-dock-row::before {',
-        '  content: ""; position: absolute; top: 0; bottom: 0; pointer-events: none;',
-        '  left: 10px; width: calc(var(--glimpseDockDepth, 0) * 14px);',
-        '  background-image:',
-        // Brighter neutral tick every 4th level (56px cadence), kept ON TOP
-        // (first layer) at a soft alpha so it lifts every 4th guide without
-        // erasing the hue beneath it.
-        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, rgba(205,216,232,0.20) 55px, rgba(205,216,232,0.20) 56px),',
-        // 6-hue subdued rainbow: each layer is an 84px period (6 levels x
-        // 14px) with its 1px line at its own level offset, so level N gets
-        // hue (N mod 6). Muted pastels at ~the same low alpha as before, so
-        // the overall dimness is unchanged -- only the hue varies per level.
-        '    repeating-linear-gradient(to right, transparent 0, transparent 13px, hsla(205,48%,66%,0.20) 13px, hsla(205,48%,66%,0.20) 14px, transparent 14px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 27px, hsla(150,40%,60%,0.20) 27px, hsla(150,40%,60%,0.20) 28px, transparent 28px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 41px, hsla(45,45%,62%,0.20) 41px, hsla(45,45%,62%,0.20) 42px, transparent 42px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, hsla(15,50%,66%,0.20) 55px, hsla(15,50%,66%,0.20) 56px, transparent 56px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 69px, hsla(275,40%,70%,0.20) 69px, hsla(275,40%,70%,0.20) 70px, transparent 70px, transparent 84px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 83px, hsla(185,40%,58%,0.20) 83px, hsla(185,40%,58%,0.20) 84px);',
-        '}',
-        // Markdown-heading bullet glyph: slightly smaller, dimmer, with a
-        // guaranteed trailing space so it never abuts the node text.
-        '#glimpse-md-dock-panel .glimpse-md-dock-bullet {',
-        '  font-size: 0.8em; color: #8a9099;',
-        '}',
-        // Haloed bullet: node has HIDDEN descendants. We draw a soft glowing
-        // ring around the bullet (mimicking Workflowy's own halo) using a
-        // radial-style box-shadow + a brighter bullet color, instead of a
-        // different glyph. inline-block + tight padding gives the shadow room
-        // to form a ring rather than a smear.
-        '#glimpse-md-dock-panel .glimpse-md-dock-bullet--halo {',
-        '  color: #cfe6ff;',
-        '  border-radius: 50%;',
-        '  box-shadow: 0 0 0 3px rgba(102,179,255,0.35), 0 0 4px 2px rgba(102,179,255,0.45);',
-        '}',
-        '#glimpse-md-dock-panel .glimpse-md-dock-icon {',
-        '  display: inline-block; margin-right: 5px;',
-        '}',
-        // The markdown-file icon should not be shrunk (emoji renders better at
-        // full size); only the plain bullet is reduced via the bullet class.
-        '#glimpse-md-dock-panel .glimpse-md-dock-label { }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row:hover { background: rgba(255,255,255,0.05); }',
-        '#glimpse-md-dock-panel .glimpse-md-dock-row.selected {',
-        '  background: rgba(102,179,255,0.16); color: #f5f6f8;',
-        '  border-left: 3px solid #66b3ff;',
-        '}',
-        // The column-0 selection marker glyph: a small glowing ball pinned at
-        // absolute character zero, replacing reliance on Workflowy's caret.
-        '#glimpse-md-dock-panel .glimpse-md-dock-marker {',
-        '  display: inline-block; width: 10px; color: #66b3ff;',
-        '}',
-        // Render region inherits the same rich Markdown styling as the popup.
-        '#glimpse-md-dock-render h1 { font-size: 1.5em; }',
-        '#glimpse-md-dock-render h2 { font-size: 1.35em; }',
-        '#glimpse-md-dock-render h3 { font-size: 1.2em; }',
-        '#glimpse-md-dock-render h4 { font-size: 1.08em; }',
-        '#glimpse-md-dock-render h1,#glimpse-md-dock-render h2,#glimpse-md-dock-render h3,',
-        '#glimpse-md-dock-render h4,#glimpse-md-dock-render h5,#glimpse-md-dock-render h6 {',
-        '  margin: 1.1em 0 0.5em 0; font-weight: 600; line-height: 1.25; color: #f5f6f8;',
-        '}',
-        '#glimpse-md-dock-render > *:first-child { margin-top: 0; }',
-        '#glimpse-md-dock-render p { margin: 0 0 0.9em 0; }',
-        '#glimpse-md-dock-render pre { margin: 0 0 0.9em 0; padding: 0.7em 0.9em;',
-        '  background: rgba(0,0,0,0.35); border-radius: 4px; overflow-x: auto;',
-        '  font-size: 0.92em; line-height: 1.4; }',
-        '#glimpse-md-dock-render :not(pre) > code { background: rgba(255,255,255,0.08);',
-        '  padding: 0.05em 0.35em; border-radius: 3px; color: #f0d2a0; }',
-        '#glimpse-md-dock-render code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 0.92em; }',
-        '#glimpse-md-dock-render pre > code { background: transparent; padding: 0; color: inherit; }',
-        '#glimpse-md-dock-render blockquote { margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
-        '  border-left: 3px solid rgba(158,203,255,0.4); color: #c9ccd1;',
-        '  background: rgba(255,255,255,0.03); border-radius: 0 3px 3px 0; }',
-        '#glimpse-md-dock-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;',
-        '  table-layout: fixed; width: 100%; }',
-        '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);',
-        '  overflow-wrap: break-word; }',
-        // Resizable columns (Dan, 2026): drag any header cell's bottom-right corner.
-        // resize needs overflow != visible to show the handle; table-layout:fixed is
-        // what makes a th's width own its column. Cells wrap instead of widening.
-        '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600;',
-        '  resize: horizontal; overflow: auto; }',
-        '#glimpse-md-dock-render ul,#glimpse-md-dock-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
-        // Restore real list markers + item spacing. Workflowy's own app CSS
-        // globally resets list-style:none (its whole UI is nested ULs with
-        // custom-drawn bullets), so without these rules our injected <ul>/<ol>
-        // render markerless -- items run together with only the padding-left
-        // above as a hint. Depth-varying glyphs (disc/circle/square) make
-        // nesting legible; nested-list margins stay tight so a sub-list does
-        // not double the 0.9em block gap.
-        '#glimpse-md-dock-render ul { list-style: disc outside; }',
-        '#glimpse-md-dock-render ul ul { list-style: circle; }',
-        '#glimpse-md-dock-render ul ul ul { list-style: square; }',
-        '#glimpse-md-dock-render ol { list-style: decimal outside; }',
-        '#glimpse-md-dock-render li { margin: 0.25em 0; }',
-        '#glimpse-md-dock-render li > ul,#glimpse-md-dock-render li > ol { margin: 0.25em 0; }',
-        '#glimpse-md-dock-render a { color: #9ecbff; text-decoration: underline; }',
-        '#glimpse-md-dock-render img { max-width: 100%; height: auto; }',
-        '#glimpse-md-dock-render hr { margin: 1.2em 0; border: 0; border-top: 1px solid rgba(255,255,255,0.12); }',
-        // SOURCE VIEW find-in-source highlight marks (Dan, 2026). The marks
-        // live inside the <pre> text paints (source view + native raw_text).
-        '#glimpse-md-dock-render mark.glimpse-dock-src-hit { background: rgba(255,213,79,0.40);',
-        '  color: inherit; border-radius: 2px; padding: 0 1px; }',
-        '#glimpse-md-dock-render mark.glimpse-dock-src-hit--current { background: #ffb300;',
-        '  color: #1a1a1a; outline: 1px solid #ffd54f; }',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -18468,213 +18324,21 @@
     }
   }
 
-  // TIMELINE / HOVER helpers (Feature 1+2, Dan 2026). Presentation-only: they
-  // format a node's own timestamp for the row hover tooltip and compute the
-  // LOCAL-day ordinal/label that drives the leaf-driven day-change separators
-  // in renderDockedList. Timestamps are epoch-SECONDS (server-joined from the
-  // /nodes-export cache); NOTHING here touches selection/occurrence identity.
-  function formatDockTimestamp(epochSec, label) {
-    try {
-      const d = new Date(epochSec * 1000);
-      const s = d.toLocaleString(undefined, {
-        year: 'numeric', month: 'short', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      return label ? (label + ': ' + s) : s;
-    } catch (e) { return ''; }
-  }
-  function localDayOrdinal(epochSec) {
-    // Days since epoch in the viewer's LOCAL timezone (so a day boundary is
-    // local midnight). Used only for the monotonic 'has the day advanced?'
-    // comparison that gates a separator; never for identity.
-    const ms = epochSec * 1000;
-    const d = new Date(ms);
-    return Math.floor((ms - d.getTimezoneOffset() * 60000) / 86400000);
-  }
-  function localDayLabel(epochSec) {
-    try {
-      return new Date(epochSec * 1000).toLocaleDateString(undefined, {
-        weekday: 'short', year: 'numeric', month: 'short', day: '2-digit',
-      });
-    } catch (e) { return ''; }
-  }
-
-  // Render the flat list rows into the list region. Each row is indented by
-  // its depth and carries a column-0 marker slot (the glowing ball appears on
-  // the selected row only). Clicking a row selects it (never enters edit
-  // mode — the list is inert).
+  // Delegate row painting to the shared owner; selection and DOM enrichment
+  // stay host-owned, with the same row references and click callback.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedList-oxcg,
   //   role=__lambdao_1.renderDockedList,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
+  //   comment=Delegates row painting to GlimpseMd.renderRowList with the dock's list/sort/selection/click/emoji state; shared painter preserves DOM and _rowEl effects.,
   // ]
   function renderDockedList() {
     if (!dockedListEl) return;
-    dockedListEl.innerHTML = '';
-    const INDENT_PX = 14;
-    // TIMELINE/HOVER sort context (Feature 1+2). The hover tooltip shows each
-    // node's OWN timestamp on the active axis (created sort -> created;
-    // modified sort -> modified; unsorted -> created). The day-change timeline
-    // is drawn ONLY under a chronological sort, and ONLY leaf rows drive it.
-    const _tlSortBy = getMdPreviewSortBy();     // 'none' | 'created' | 'modified'
-    const _tlSortDir = getMdPreviewSortDir();   // 'asc' | 'desc'
-    const _tlOn = (_tlSortBy === 'created' || _tlSortBy === 'modified');
-    let _tlLastDayOrd = null;                    // monotonic day cursor
-    dockedListRows.forEach((row, idx) => {
-      const rowEl = document.createElement('div');
-      rowEl.className = 'glimpse-md-dock-row';
-      // Row layout (left → right):
-      //   [marker]  selection dot, pinned at TRUE column 0 (NOT indented)
-      //   [indent]  per-depth spacer
-      //   [icon]    \ud83d\udcd8 for md-file, bullet for md heading node, blank otherwise
-      //   [label]   raw node text (no wrap; overflows right)
-      // paddingLeft stays 0 so the marker truly sits at column 0; indentation
-      // is achieved by an inline spacer span instead.
-      rowEl.style.paddingLeft = '0';
-
-      const marker = document.createElement('span');
-      marker.className = 'glimpse-md-dock-marker';
-      // PHASE 1 MULTI-SELECT (ap:MULTISEL): a list REBUILD must restore the
-      // FULL multi-selection, not just the primary row. Paint the marker from
-      // dockedSelectedIndices (the set) exactly as updateDockRowMarkers does --
-      // filled dot for the primary (dockedSelectedIndex), hollow dot for other
-      // selected rows, blank otherwise -- and re-apply the '.selected' CLASS to
-      // every set member. Previously this line consulted ONLY
-      // dockedSelectedIndex, so any rebuild between gestures silently dropped
-      // every non-primary selection's marker AND class (and left the fresh
-      // rowEl without the .selected class entirely), desyncing the set from the
-      // DOM -- the root of the 'picked 4, DOM shows 2' bug and the downstream
-      // focus:null whole-tree fallback.
-      const _isSelInSet = (dockedSelectedIndices && dockedSelectedIndices.has(idx));
-      const _isPrimary = (idx === dockedSelectedIndex);
-      marker.textContent = _isPrimary ? '\u25CF' : (_isSelInSet ? '\u25CB' : '\u00A0');
-
-      const indent = document.createElement('span');
-      indent.className = 'glimpse-md-dock-indent';
-      indent.style.display = 'inline-block';
-      indent.style.width = `${row.depth * INDENT_PX}px`;
-      // INDENT GUIDES: hand the row's depth to the ::before guide overlay via
-      // a custom property (see the .glimpse-md-dock-row::before CSS rule).
-      // INDENT_PX (14) must stay in sync with that rule's 14px/56px periods.
-      rowEl.style.setProperty('--glimpseDockDepth', String(row.depth || 0));
-
-      const icon = document.createElement('span');
-      icon.className = 'glimpse-md-dock-icon';
-      // row.collapsed is really "has HIDDEN descendants" (see
-      // detectCollapsedChildren). When true we add the halo ring class onto
-      // WHATEVER icon glyph this row uses, so the haloed-bullet visual is
-      // consistent across ALL node kinds, not just in-file Markdown headings.
-      var hasHidden = !!row.collapsed;
-      if (row.kind === 'mdfile') {
-        // Markdown FILE node: keep the file icon; add the halo when it has
-        // hidden descendants too.
-        icon.textContent = MARKDOWN_EMOJI;
-        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
-      } else if (row.kind === 'mdnode') {
-        // In-file Markdown heading node: a normal small bullet, haloed when
-        // it has hidden descendants (mimicking Workflowy's haloed bullet).
-        icon.textContent = '\u2022';
-        icon.classList.add('glimpse-md-dock-bullet');
-        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
-      } else {
-        // Non-Markdown node: normally NO icon. But if it has hidden
-        // descendants, show a dimmer bullet WITH the halo so hidden content
-        // is indicated consistently here too. Leaf / fully-shown non-md
-        // nodes stay icon-free.
-        if (hasHidden) {
-          icon.textContent = '\u2022';
-          icon.classList.add('glimpse-md-dock-bullet');
-          icon.classList.add('glimpse-md-dock-bullet--halo');
-        } else {
-          icon.textContent = '';
-        }
-      }
-
-      const label = document.createElement('span');
-      label.className = 'glimpse-md-dock-label';
-      label.textContent = row.text || '\u00A0';
-
-      // Re-apply the selection highlight class on rebuild for EVERY set member
-      // (see the multi-select marker note above).
-      if (_isSelInSet || _isPrimary) rowEl.classList.add('selected');
-      rowEl.appendChild(marker);
-      rowEl.appendChild(indent);
-      rowEl.appendChild(icon);
-      rowEl.appendChild(label);
-      rowEl.addEventListener('click', (e) => {
-        e.stopPropagation();
-        // PHASE 1 MULTI-SELECT (ap:MULTISEL): a modified click (Ctrl/Cmd toggle
-        // or Shift range) enters/extends a multi-selection in SLICE mode; a
-        // plain click is single-select (byte-for-byte the prior behavior).
-        handleDockRowClick(idx, e);
-        if (dockedListEl) dockedListEl.focus();
-      });
-      // HOVER TOOLTIP (Feature 1): the node's OWN timestamp on the active axis,
-      // human-readable down to the second. Applies to ALL rows -- a branch row
-      // correctly shows its own (possibly months-old) timestamp. Unsorted
-      // defaults to the creation timestamp.
-      const _hoverTs = (_tlSortBy === 'modified') ? row.modified : row.created;
-      if (typeof _hoverTs === 'number' && _hoverTs > 0) {
-        rowEl.title = formatDockTimestamp(
-          _hoverTs, (_tlSortBy === 'modified') ? 'Modified' : 'Created');
-      }
-
-      // TIMELINE DAY-SEPARATOR (Feature 2): LEAF rows ONLY, chronological sort
-      // ONLY. A leaf is a row with no deeper row immediately following it (the
-      // established contiguous-depth-run rule -- see frozenSubtreeHasFollowing
-      // Node). When a leaf's LOCAL day advances in the sort direction, insert a
-      // thin full-width rule with a tiny left-aligned day label IMMEDIATELY
-      // BEFORE that leaf -- never keyed to or positioned around branch rows.
-      // The separator is PURELY PRESENTATIONAL: it is NOT an entry in
-      // dockedListRows, has no _rowEl / click handler, and never affects
-      // selection, occurrence, multi-select, or per-row re-projection. The
-      // monotonic 'advanced' guard makes the timeline immune to any
-      // non-monotonic blip (e.g. a modified-sort leaf whose own mtime trails
-      // its branch-max sort key) -- it can never render a backward day line.
-      if (_tlOn) {
-        const _next = dockedListRows[idx + 1];
-        const _isLeaf = !_next ||
-          (typeof _next.depth === 'number' && _next.depth <= row.depth);
-        const _tlTs = (_tlSortBy === 'modified') ? row.modified : row.created;
-        if (_isLeaf && typeof _tlTs === 'number' && _tlTs > 0) {
-          const _ord = localDayOrdinal(_tlTs);
-          let _advanced;
-          if (_tlLastDayOrd === null) _advanced = true;
-          else _advanced = (_tlSortDir === 'desc')
-            ? (_ord < _tlLastDayOrd) : (_ord > _tlLastDayOrd);
-          if (_advanced) {
-            const sep = document.createElement('div');
-            sep.className = 'glimpse-md-dock-daysep';
-            sep.style.display = 'flex';
-            sep.style.alignItems = 'center';
-            sep.style.gap = '6px';
-            sep.style.margin = '5px 0 1px 0';
-            sep.style.pointerEvents = 'none';
-            sep.style.userSelect = 'none';
-            const lab = document.createElement('span');
-            lab.className = 'glimpse-md-dock-daysep-label';
-            lab.textContent = localDayLabel(_tlTs);
-            lab.style.flex = '0 0 auto';
-            lab.style.fontSize = '9px';
-            lab.style.fontWeight = '600';
-            lab.style.whiteSpace = 'nowrap';
-            lab.style.color = 'rgba(120,140,170,0.95)';
-            lab.style.letterSpacing = '0.3px';
-            const line = document.createElement('span');
-            line.style.flex = '1 1 auto';
-            line.style.height = '0';
-            line.style.borderTop = '1px solid rgba(120,140,170,0.4)';
-            sep.appendChild(lab);
-            sep.appendChild(line);
-            dockedListEl.appendChild(sep);
-            _tlLastDayOrd = _ord;
-          }
-        }
-      }
-
-      row._rowEl = rowEl;
-      dockedListEl.appendChild(rowEl);
+    GlimpseMd.renderRowList(dockedListEl, dockedListRows, {
+      sortBy: getMdPreviewSortBy(), sortDir: getMdPreviewSortDir(),
+      selected: dockedSelectedIndices, primary: dockedSelectedIndex,
+      onClick: handleDockRowClick, markdownEmoji: MARKDOWN_EMOJI,
     });
   }
 
@@ -19057,33 +18721,23 @@
   // currently-visible subtree. The Markdown is composed on the SERVER (the
   // canonical Python composer) and rendered to HTML here via marked.parse.
   // Falls back to plain text for non-Markdown nodes.
-  // Render a composed Markdown string to HTML via marked (with a safe plain
-  // fallback). Shared by the live and frozen render paths.
+  // Delegate composed Markdown rendering to the shared owner, binding the
+  // dock's presentation/search state. Shared by live and frozen render paths.
   // @beacon[
   //   id=carto-rev-md-modal@composed-md-to-html,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths. SOURCE-VIEW branch (Dan, 2026): when the dock's dockedSourceViewMode is 'source', the SAME string is painted as escaped plain text through the dockedSourceHtml <pre> choke (find-in-source highlights applied) instead of marked.parse -- a strictly client-side presentation toggle; NOTHING upstream of this function changes (no spec / render_scope / wire field). MATH (2026): inline $...$ and display $$...$$ render via KaTeX -- a small pandoc-flavored marked extension defined in marked-katex-init.js is registered on the global marked instance at content-script load (throwOnError:false), so THIS call site stays byte-unchanged.,
+  //   comment=Thin dock delegate to GlimpseMd.toHtml: binds dockedSourceViewMode and dockedSourceSearchRegex and copies callback count/current into the dock find UI state. Shared module owns marked/KaTeX rendering and source/fallback HTML; live and frozen callers remain unchanged.,
   // ]
   function composedMarkdownToHtml(composed) {
-    // SOURCE VIEW (Dan, 2026): client-only presentation toggle. Paint the
-    // composer's IDENTICAL string AS SOURCE (escaped <pre> + find-in-source
-    // highlights via the ONE dockedSourceHtml choke) instead of rendering it.
-    if (dockedSourceViewMode === 'source') {
-      return dockedSourceHtml(composed || '');
-    }
-    try {
-      if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-        // breaks: true — treat single '\n' as <br> so line-oriented Workflowy
-        // note bodies (bullet lists, numbered lists, multi-line text) render
-        // each line on its own line instead of collapsing into one run-on
-        // paragraph (CommonMark's default soft-break behavior).
-        return marked.parse(composed, { breaks: true });
-      }
-    } catch (err) {
-      /* fall through to plain */
-    }
-    return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+    return GlimpseMd.toHtml(composed, {
+      view: dockedSourceViewMode,
+      findRegex: dockedSourceSearchRegex,
+      onSearchState: ({ count, current }) => {
+        dockedSourceSearchCount = count;
+        dockedSourceSearchCurrent = current;
+      },
+    });
   }
 
   // CONTENT-FORMAT dispatcher (Dan, Aug 2026 — Lightning Rod). The docked pane
@@ -19153,94 +18807,26 @@
   //   id=md-dock@source-view-compile-search,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Find-in-source query compiler for the dock Source view -- the HIGHLIGHT-only JS mini-twin of the server's build_search_predicate smart grammar (lightning_rod_search.py; twins-by-one-grammar, the SinceCodec-pair precedent). Tokenizes whitespace with "quoted phrase" support (unbalanced quote = loud {ok:false}), skips the OR/AND keywords and negated (- / !) terms (negation is meaningful for node FILTERING but not for highlight-in-place; ignored in v1), escapes every regex metacharacter then restores the * / ? GLOB wildcards, drops patterns that could match the empty string (a bare '*' would yield an infinite zero-length-match stream), and returns ONE combined case-insensitive alternation RegExp. Returns {ok:true, regex:null} for a blank/all-negated query (= clear highlights). Keep in lockstep with the server grammar's positive-term subset.,
+  //   comment=Thin dock query-compiler delegate to GlimpseMd.compileSourceSearch; the shared owner preserves the positive-term smart-highlight grammar and blank/malformed results.,
   // ]
   function compileDockSourceSearch(query) {
-    const q = (typeof query === 'string') ? query.trim() : '';
-    if (!q) return { ok: true, regex: null };
-    // Tokenize: whitespace-delimited, but keep "quoted phrases" as one token.
-    // An unbalanced quote is a loud error (mirrors the server's shlex failure).
-    const tokens = [];
-    let cur = '';
-    let inQuotes = false;
-    for (let i = 0; i < q.length; i++) {
-      const ch = q[i];
-      if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
-      if (!inQuotes && (ch === ' ' || ch === '\t')) {
-        if (cur) { tokens.push(cur); cur = ''; }
-        continue;
-      }
-      cur += ch;
-    }
-    if (inQuotes) return { ok: false, error: 'unbalanced quotes' };
-    if (cur) tokens.push(cur);
-    // Collect POSITIVE terms only (see beacon: OR/AND + negation skipped).
-    const pats = [];
-    for (const tok of tokens) {
-      const upper = tok.toUpperCase();
-      if (upper === 'OR' || upper === 'AND') continue;
-      if (tok.startsWith('-') || tok.startsWith('!')) continue;
-      let term = tok;
-      if (term.length >= 2 && term.startsWith('"') && term.endsWith('"')) {
-        term = term.slice(1, -1);
-      }
-      if (!term) continue;
-      // Escape every regex metachar, then restore the two GLOB wildcards.
-      let p = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      p = p.replace(/\\\*/g, '.*').replace(/\\\?/g, '.');
-      // Skip a pattern that could match the empty string (defensive; a bare
-      // '*' is the realistic offender).
-      let emptyOk = false;
-      try { emptyOk = new RegExp('^' + p + '$').test(''); } catch (e) { emptyOk = true; }
-      if (emptyOk) continue;
-      pats.push(p);
-    }
-    if (pats.length === 0) return { ok: true, regex: null };
-    let rx = null;
-    try {
-      rx = new RegExp('(' + pats.join('|') + ')', 'gi');
-    } catch (e) {
-      return { ok: false, error: 'bad query' };
-    }
-    return { ok: true, regex: rx };
+    return GlimpseMd.compileSourceSearch(query);
   }
 
   // @beacon[
   //   id=md-dock@source-view-html-choke,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single <pre> paint choke for the dock's TEXT views: the Source-view branch of composedMarkdownToHtml AND the native raw_text content format (composedContentToHtml) both route through here. Escapes the composer string (escapeHtmlForPreview) and, when a find-in-source regex is armed, wraps every match in mark.glimpse-dock-src-hit (the FIRST match also gets the --current class), recording dockedSourceSearchCount/Current for the nav buttons. Re-runs on EVERY paint, so highlights re-apply automatically after row clicks / Refresh / Apply / push. SAME escapeHtmlForPreview + glimpse-md-preview-plain idiom the marked-failure fallback always used -- no new rendering path.,
+  //   comment=Thin dock text-view delegate to GlimpseMd.sourceHtml: binds the current find regex and copies callback count/current into the dock nav state; the shared owner alone escapes text and builds pre/find marks.,
   // ]
   function dockedSourceHtml(text) {
-    const src = text || '';
-    const rx = dockedSourceSearchRegex;
-    let inner;
-    if (!rx) {
-      inner = escapeHtmlForPreview(src);
-      dockedSourceSearchCount = 0;
-      dockedSourceSearchCurrent = -1;
-    } else {
-      let out = '';
-      let last = 0;
-      let count = 0;
-      rx.lastIndex = 0;
-      let m;
-      while ((m = rx.exec(src)) !== null) {
-        if (m.index > last) out += escapeHtmlForPreview(src.slice(last, m.index));
-        const cls = (count === 0)
-          ? 'glimpse-dock-src-hit glimpse-dock-src-hit--current'
-          : 'glimpse-dock-src-hit';
-        out += '<mark class="' + cls + '">' + escapeHtmlForPreview(m[0]) + '</mark>';
-        count += 1;
-        last = m.index + m[0].length;
-        if (m[0].length === 0) rx.lastIndex += 1;  // defensive zero-length guard
-      }
-      if (last < src.length) out += escapeHtmlForPreview(src.slice(last));
-      inner = out;
-      dockedSourceSearchCount = count;
-      dockedSourceSearchCurrent = (count > 0) ? 0 : -1;
-    }
-    return `<pre class="glimpse-md-preview-plain">${inner}</pre>`;
+    return GlimpseMd.sourceHtml(text, {
+      findRegex: dockedSourceSearchRegex,
+      onSearchState: ({ count, current }) => {
+        dockedSourceSearchCount = count;
+        dockedSourceSearchCurrent = current;
+      },
+    });
   }
 
   // Apply (or clear) the find-in-source query: compile, record, re-paint.

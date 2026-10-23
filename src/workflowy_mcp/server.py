@@ -17768,7 +17768,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. headings_only renders also carry dock.peek's four-field end-of-line vocabulary ([ap:UH0UOU]): the source_metrics index is built once here (build_render_source_metrics over this render's top-level root) and rides the policy; managed source lines (Cartographer/beacon markers) stay bare. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. NODE LIMIT ([ap:O3MDOY] half 2): the optional max_nodes/member_predicate pair -- passed ONLY by the search surfaces (slice_group.sift / lightning_rod.render_search headings tiers) -- caps the final forest to the first N MATCHING nodes AFTER the sort and the since prune via cap_forest_to_first_node_count, recomputes node_count/depth over what actually renders, and echoes node_limit_applied (the shaper's node-limit line composes from it); every other caller passes neither and stays byte-identical. LENS SCAFFOLD ([ap:I506WY], unit 5g): the optional lens_scaffold_ids set -- passed ONLY by the lens render tails (the caller folds the ancestor_notes opt-out) -- forwards the lens's connective scaffolding above the input roots to BOTH materialize calls' lens-scaffold-ancestor cause, so that ancestor path renders headings-only in Markdown AND full/UUID mode, document order included; every other caller passes nothing and stays byte-identical. Knows NOTHING about slice-group or root_uuid resolution. REPOSITORY VIEW (U1): with spec.repository_view the projection (_repository_view_forest) runs after the prepare/cap steps (a multi-root render refuses), the projected forest materializes with document order / no focus / no chronological suppression, D = composed + one final newline, the payload and the output_file ack carry the repository_view counts (+ document on the in-memory payload), and the file write delivers D exactly -- never the coherence advisory (§6.3).,
+#   comment=Shared cache-sourced STAGE-2 presentation tail: delegates sort/since/count preparation, optional matching-node cap, then materializes and composes Markdown or UUID preview with occurrence-exact focus, source metrics, chronological/deprecated/lens policies. ONE _build_modal_rows call per final scope root supplies canonical whole-list identities plus cache_by_id timestamps even on focused renders. Successful in-memory Markdown privately carries the SAME resolved spec to the opt-in public shaper; legacy public returns scrub it. source_meta/advisory and file-summary behavior remain unchanged. Repository view projects after prepare/cap and writes its clean document D (never the advisory); no membership/config/root resolution lives here.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -17835,6 +17835,9 @@ def render_stage2_filter_sort(
         it (byte-identical elsewhere).
 
     Knows NOTHING about slice-group config or root_uuid resolution.
+    Canonical rows retain the whole sorted/since-pruned scope even on focus;
+    cache_by_id supplies their timestamps. Successful in-memory Markdown
+    carries this SAME spec privately to the opt-in public shaper.
     """
     client = get_client()
 
@@ -17982,6 +17985,7 @@ def render_stage2_filter_sort(
         empty_payload.update(source_meta)
         if as_markdown:
             empty_payload["preview_markdown"] = ""
+            empty_payload["_resolved_render_spec"] = spec.to_render_spec_blob()
         else:
             empty_payload["preview_tree"] = []
         # Emit rows [] explicitly so the client clears the top-half list.
@@ -18383,20 +18387,22 @@ def render_stage2_filter_sort(
         payload["node_limit_applied"] = node_limit_applied
     if preview_markdown is not None:
         payload["preview_markdown"] = preview_markdown
+        payload["_resolved_render_spec"] = spec.to_render_spec_blob()
     else:
         payload["preview_tree"] = preview_tree
-    # ROWS from the SAME final (sorted + since-pruned) forest the composer
-    # rendered, so the caller's top-half tree-view list can never disagree with
-    # the bottom render on occurrence order (the Scoped Lightning Rod uses
-    # these instead of rebuilding rows from a pre-sort forest). Built via the
+    # ROWS from the whole final (sorted + since-pruned) scope forest, NOT
+    # the focused materializer's smaller render_forest: a tap keeps the same
+    # top-half list, as in the modal. The Scoped Lightning Rod uses these
+    # instead of rebuilding rows from a pre-sort forest. Built via the
     # ONE row-identity authority (_build_modal_rows -> _iter_markdown_focus_
     # rows), so occurrence indices match what the render produced. focus=None
     # on the Scoped path, so this is the whole re-rooted document's rows.
+    # Own-node timestamps use the modal's existing cache_by_id join.
     try:
         _out_rows: list[dict[str, Any]] = []
         for _fr in (_sorted_nodes or []):
             if isinstance(_fr, dict):
-                _out_rows.extend(client._build_modal_rows(_fr) or [])
+                _out_rows.extend(client._build_modal_rows(_fr, cache_by_id=cache_by_id) or [])
         payload["rows"] = _out_rows
     except Exception:
         payload["rows"] = []
@@ -25218,7 +25224,7 @@ def _stale_focus_error_result(result: dict[str, Any]) -> dict[str, Any]:
 #   id=slice-groups@_shape_glimpse_family_return,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders. STALE-FOCUS GUARD [ap:XDVDRG]: a Markdown/raw-text result that carries focus_unresolved is NEVER delivered raw -- its always-empty string would read as a legitimately empty view; the structured stale payload is returned instead (success flipped to false, the empty preview twins and modal rows dropped, error + focus_unresolved kept) so the shared family error boundary surfaces the loud stale-focus error. A legitimate empty (empty since-window, no focus_unresolved) still returns its raw '' when NO recency selection is active -- the (empty) stub then fires at the public funnel (9a); when a recency selection IS active ([ap:TVIIBN] 4e), the Markdown body is passed through the ONE empty-output stub (stub_empty_text_result, caveat C1) and the result opens with ONE '> Recency selection: ...' rule line naming what was chosen and teaching that sort_direction only orders (the structured full/UUID twin carries the same sentence as a top-level recency_header key, no quote marker). The header text is composed ONLY by _recency_header_sentence -- one composer, no second header writer; the browser modal / push / file paths never pass through here and are untouched by construction.,
+#   comment=THE ONE agent-facing output-contract finalizer for glimpse/lightning_rod/anchor Dock/slice render callers. Legacy Markdown and preview_text return raw strings; full/UUID retains preview_tree and metadata but drops redundant rows/text (headings-only also drops raw root/children); file summaries/errors/push acks pass unchanged. include_rows opt-in on run/Dock wraps only successful in-memory preview_markdown AFTER existing recency/node-limit/repository headers and advisory bytes, using the existing rows without rebuilding/sorting; echoes the SAME resolved projection spec when supplied privately. Private spec metadata is scrubbed on EVERY return and input dictionaries stay intact. Stale focus remains the loud structured error; preview_text/full/UUID/file/ack/error gain no new mode. The ONE empty-output stub handles blank Markdown inside the opt-in envelope as it does at the legacy public boundary. No modal/websocket/composer behavior changes.,
 # ]
 # [ap:TVIIBN] 4e: the ONE recency-header authority for the agent-facing
 # render return. When a `since`/`recent` selection is ACTIVE on a render
@@ -25340,10 +25346,15 @@ def _repository_view_sentence(result: dict[str, Any]) -> str | None:
     return "Repository view: " + "; ".join(clauses) + "."
 
 
-def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
+def _shape_glimpse_family_return(
+    result, *, output_file, headings_only: bool = False, include_rows: bool = False,
+):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 
-    MARKDOWN / raw-text modes -> the raw rendered STRING (nothing else).
+    MARKDOWN / raw-text modes -> the raw rendered STRING (nothing else),
+    except opt-in successful in-memory Markdown: wrap that exact finalized
+    string with the existing rows and resolved spec. Private spec handoff is
+    stripped on EVERY other return; no full/UUID/file/ack/error mode changes.
     FULL / UUID mode -> the structured dict WITH ``preview_tree`` and all the
     useful metadata (node_count, depth, _source, render_scope, since_applied,
     ...) but WITHOUT the redundant semantic-content twins (``rows`` and any
@@ -25356,6 +25367,10 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
     the structured payload with ``success: false`` so it can never read as a
     legitimate empty string. See the beacon above for the full contract.
     """
+    _resolved_spec = None
+    if isinstance(result, dict) and "_resolved_render_spec" in result:
+        result = dict(result)
+        _resolved_spec = result.pop("_resolved_render_spec")
     # output_file: the deliverable is the written file + its summary, not the
     # in-memory string. Pass through untouched.
     if output_file is not None:
@@ -25390,7 +25405,15 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
             if line is not None
         ]
         if _lines:
-            return "\n".join(_lines) + "\n" + stub_empty_text_result(_md)
+            _md = "\n".join(_lines) + "\n" + stub_empty_text_result(_md)
+        if include_rows and result.get("success") is not False and not result.get("error"):
+            envelope = {
+                "markdown": stub_empty_text_result(_md),
+                "rows": result.get("rows", []),
+            }
+            if _resolved_spec is not None:
+                envelope["render_spec"] = _resolved_spec
+            return envelope
         return _md
     _txt = result.get("preview_text")
     if isinstance(_txt, str):
@@ -26543,7 +26566,7 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 #   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
 #   slice_labels=nexus--md-preview,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged. [ap:EPR86W] part a: the raw-root cell honours recursive=False (root + direct children only, via the ONE shared walker's max_depth gate) and threads it to the push funnel; recursive=False on a slice-group scope or a live-DOM GLIMPSE is refused loudly at the boundary (and, for blobs, at the ONE spec normalizer).,
+#   comment=GLIMPSE ingress: modal sentinel then simple/formal grammar and the existing spec/grace/view-override/push/render path. Threads include_rows only to the public shaper: successful in-memory Markdown can carry canonical rows and the SAME resolved projection spec beside the finalized legacy string. Absent/false and full/UUID/file/push/error returns stay unchanged. Raw recursive=False uses the ONE walker's max_depth=1; slice/live-DOM depth caps remain refused.,
 # ]
 async def _glimpse_run_impl(
     output_file: str | None = None,
@@ -26575,13 +26598,15 @@ async def _glimpse_run_impl(
     # override seam (tri-state None = inherit the blob's own value, which
     # is always False by §3.6).
     repository_view: bool | None = None,
+    include_rows: bool = False,
 ) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
 
     RETURN CONTRACT (the GLIMPSE-family agent-facing shape, via
     ``_shape_glimpse_family_return``): in Markdown mode this returns the RAW
     Markdown STRING (real newlines, exactly like ``read_text_file`` -- no JSON
-    envelope, no ``rows``); in full/UUID mode it returns the structured dict
+    envelope, no ``rows``) unless include_rows opts into the existing rows
+    and resolved spec beside that exact Markdown; in full/UUID mode it returns the structured dict
     with ``preview_tree`` PLUS the useful metadata (node_count, depth,
     _source, render_scope, ...), minus only the redundant ``rows`` content
     twin; ``output_file`` writes and error/ack payloads return the structured
@@ -27050,7 +27075,7 @@ async def _glimpse_run_impl(
                 ov_since=_since_obj_for_guard,
                 ov_recent_by=recent_by,
             )
-            return _shape_glimpse_family_return(_mr, output_file=output_file, headings_only=headings_only)
+            return _shape_glimpse_family_return(_mr, output_file=output_file, headings_only=headings_only, include_rows=include_rows)
         # New surface spellings are interpreted once, before the unchanged
         # blob/grace/override/render path. The modal sentinel stays first.
         form = normalize_simple_form(render_spec, surface="glimpse_run")
@@ -27234,7 +27259,7 @@ async def _glimpse_run_impl(
         _br = await _glimpse_dispatch_spec(
             _spec, output_file=output_file, target_tab=target_tab
         )
-        return _shape_glimpse_family_return(_br, output_file=output_file, headings_only=headings_only)
+        return _shape_glimpse_family_return(_br, output_file=output_file, headings_only=headings_only, include_rows=include_rows)
 
     # SERVER-SIDE SCOPE MODEL (the (slice_group, root_uuid) truth table). The
     # PRESENCE of one or both of these two optional args is exactly what makes
@@ -27451,7 +27476,7 @@ async def _glimpse_run_impl(
             # REPOSITORY VIEW (U1, §5.2): the explicit slice path forwards.
             repository_view=bool(repository_view),
         )
-        return _shape_glimpse_family_return(_sr, output_file=output_file, headings_only=headings_only)
+        return _shape_glimpse_family_return(_sr, output_file=output_file, headings_only=headings_only, include_rows=include_rows)
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
     # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
@@ -27548,7 +27573,7 @@ async def _glimpse_run_impl(
             # REPOSITORY VIEW (U1, §5.2): the explicit root path forwards.
             repository_view=bool(repository_view),
         )
-        return _shape_glimpse_family_return(_rr, output_file=output_file, headings_only=headings_only)
+        return _shape_glimpse_family_return(_rr, output_file=output_file, headings_only=headings_only, include_rows=include_rows)
 
     client = get_client()
     # Grace wait: if the Chrome extension's service worker is currently in
@@ -27605,10 +27630,10 @@ async def _glimpse_run_impl(
         # (and root/children also stripped for headings_only UUID-harvest);
         # output_file / errors -> unchanged. This REPLACES the old hand-built mini-payload here so the
         # live-DOM path shapes identically to the cache/modal paths. (The
-        # live-DOM result never carries `rows`; the finalizer would drop it
-        # anyway.) SCRY-to-disk (output_file is not None) still carries the
+        # live-DOM result never carries `rows`; no new builder is introduced
+        # for include_rows.) SCRY-to-disk (output_file is not None) still carries the
         # full JSON tree on disk only.
-        return _shape_glimpse_family_return(result, output_file=output_file, headings_only=headings_only)
+        return _shape_glimpse_family_return(result, output_file=output_file, headings_only=headings_only, include_rows=include_rows)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
@@ -35115,7 +35140,7 @@ async def _anchor_search_impl(
 #   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, recent, headings_only, as_markdown, output_file, push_to_modal, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,nexus--anchors,
 #   kind=ast,
-#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge. [ap:EPR86W] part a: carries the traversal pair with EXACTLY dock.peek's names and values (defaults differ by design: recursive=True, descend_policy='stop_at_child_anchors' -- today's behavior unchanged); recursive=False renders the Dock + its DIRECT children (child Docks and plain nodes alike) and nothing deeper, with descend_policy moot, on both the content path (max_depth=1 through the ONE shared walker) and the push path (the flag rides the pushed spec blob).,
+#   comment=Named Dock raw-root preset using existing root projection/modal-push paths and SinceSpec recent edge. The shared render tail hands its SAME resolved spec to the registry shaper for include_rows; this impl adds no row construction or mode. Traversal matches dock.peek names/values (render defaults recursive=True and stop_at_child_anchors); recursive=False renders Dock plus direct children via the ONE walker's max_depth=1, boundary moot; push/file behavior is unchanged.,
 # ]
 async def _anchor_dock_render_impl(
     dock_handle: str,
@@ -35149,7 +35174,11 @@ async def _anchor_dock_render_impl(
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
 ) -> dict:
-    """Render one Dock as a raw-root preset bounded at every child Dock."""
+    """Dock raw-root preset; the shared tail hands its resolved spec to shaping.
+
+    The registry's include_rows switch affects only the public shaper, never
+    this projection, traversal boundary, file write or modal-push path.
+    """
 
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.render (dock_handle)"
@@ -37408,10 +37437,10 @@ async def _anchor_point_promote_impl(
 #   role=ƒ build_anchor_registry(),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, the Dock-scoped grep (anchor.search -- the ONE shared note-grep tail over a Dock boundary walk), and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.,
+#   comment=Assembly point for the public Anchor family: Dock/Point primitives, verified range extraction, peek/render presets, Dock grep and AP-ID allocation. Only dock.render registers include_rows (Boolean default false) and threads it to the ONE public shaper; the shared tail supplies canonical rows/resolved spec without changing the Dock projection or legacy modes. Registry remains the sole dispatch/describe/schema/effects authority.,
 # ]
 def build_anchor_registry() -> OperationRegistry:
-    """Build the public Anchor Dock / Anchor Point registry."""
+    """Anchor registry; only dock.render offers the opt-in Markdown row envelope."""
 
     registry = OperationRegistry(
         "anchor",
@@ -37672,10 +37701,13 @@ def build_anchor_registry() -> OperationRegistry:
         # Same agent-facing shaping the GLIMPSE family applies: Markdown mode
         # (the default) returns the rendered string raw; output_file returns
         # the write summary; as_markdown=False returns the structured dict.
+        # include_rows wraps only successful in-memory Markdown, using the
+        # SAME resolved raw-root spec supplied privately by the shared tail.
         return _shape_glimpse_family_return(
             result,
             output_file=params.get("output_file"),
             headings_only=params.get("headings_only", False),
+            include_rows=params.get("include_rows", False),
         )
 
     async def _capture(params: dict[str, Any]) -> dict:
@@ -38032,8 +38064,10 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent is a recency SELECTION: 'last N'/'newest N' keep the N NEWEST leaves by recent_by (the sort_by axis when it is a timestamp, else 'modified'), whatever the direction; 'bottom N' keeps the positional tail of the current order; '1w' etc. are windows back from the newest item in scope; 'curated' keeps everything newer than the curation cursor. sort_direction only orders (asc = oldest first) and never changes what was selected. Chronological renders (a sort_by date basis in either direction, or any recent selection) suppress ancestor notes automatically; ancestor_notes=true includes them. recursive=false renders this Dock and its direct children only (child Docks and plain nodes alike), with descend_policy moot; the pair's names and values are exactly dock.peek's (defaults differ: recursive defaults true, descend_policy stop_at_child_anchors).",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None],"description":_SORT_BY_DESCRIPTION},"sort_direction":{"type":"string","enum":["asc","desc"],"description":_SORT_DIRECTION_DESCRIPTION},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"include_archives":_INCLUDE_ARCHIVES_PROPERTY,"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. recursive=false walks one level: the Dock's own heading and note, then each direct child's heading and note, nothing deeper; the traversal pair matches dock.peek's names and values, with render's own defaults (recursive=true, descend_policy=stop_at_child_anchors). A legitimately empty result is delivered as the literal string '(empty)', never a bare blank string (the public funnel's empty-output stub)."},
+            params_schema={"type":"object","properties":{
+                "include_rows": {"type": "boolean", "default": False, "description": "Opt in to {markdown, rows, render_spec} for successful in-memory Markdown only; full/UUID, text-only, file, push and error results stay unchanged. Canonical modal rows and the SAME resolved projection spec support occurrence-exact row focus through glimpse.run."},
+                "dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None],"description":_SORT_BY_DESCRIPTION},"sort_direction":{"type":"string","enum":["asc","desc"],"description":_SORT_DIRECTION_DESCRIPTION},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"include_archives":_INCLUDE_ARCHIVES_PROPERTY,"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Raw Markdown string (as_markdown=true, the default); include_rows=true instead returns {markdown: exact legacy string, rows: canonical modal rows, render_spec: effective resolved projection spec} for successful in-memory Markdown only. Full/UUID, text-only, file, push and error results stay unchanged. recursive=false walks one level: the Dock's own heading and note, then each direct child's heading and note, nothing deeper; the traversal pair matches dock.peek's names and values, with render's own defaults (recursive=true, descend_policy=stop_at_child_anchors). A legitimately empty result is delivered as the literal string '(empty)', never a bare blank string (the public funnel's empty-output stub)."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recursive":False}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
             param_aliases={"since":"recent","tail":"recent"},
@@ -38825,7 +38859,7 @@ def _render_lens_empty_result(
     output_file: str | None,
     source_meta: dict[str, Any],
 ) -> dict[str, Any]:
-    """Return a successful format-aware empty lens artifact, never a fake root."""
+    """Empty lens artifact; hand the same spec to the opt-in Markdown shaper."""
 
     focus = spec.focus if isinstance(spec.focus, dict) else None
     if focus:
@@ -38961,6 +38995,7 @@ def _render_lens_empty_result(
         payload["document"] = ""
     if spec.as_markdown:
         payload["preview_markdown"] = placeholder
+        payload["_resolved_render_spec"] = spec.to_render_spec_blob()
     else:
         payload["preview_tree"] = []
     from .coherence.read_advisory import apply_coherence_read_advisory
@@ -42443,10 +42478,10 @@ def _render_selection_properties() -> dict[str, Any]:
 #   role=build_glimpse_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=GLIMPSE registry: run keeps the explicit-scope truth table and modal readback, with simple forms on render_spec; estate accepts parcels and named estates on handle (simple / qualified short+long / {lens} sugar / formal JSON) and owns the per-kind default reads (named groups render as the group defines; {tags}/{dock}/{subtree} bake headings-only on the estate surfaces; the plain-node fallback). ONE pure grammar, unchanged render funnel. Registry owns schema/describe/errors and the output-only reserved-tabs contract; default tag scope remains name-only.,
+#   comment=GLIMPSE registry: run keeps explicit scope/modal/simple/formal routing and alone registers/threads include_rows (Boolean default false) for the canonical-row/resolved-spec Markdown envelope. Estate remains row-less with unchanged parcel/named-estate defaults and reserved-tabs contract. ONE grammar and render funnel; registry owns schema/describe/errors and name-only default tag scope.,
 # ]
 def build_glimpse_registry() -> OperationRegistry:
-    """Build the public ``glimpse`` family registry (run + estate)."""
+    """GLIMPSE registry: run's optional Markdown rows; estate stays row-less."""
 
     registry = OperationRegistry(
         "glimpse",
@@ -42521,6 +42556,7 @@ def build_glimpse_registry() -> OperationRegistry:
             allow_anchor_dock=params.get("allow_anchor_dock", False),
             ancestor_notes=bool(params.get("ancestor_notes", False)),
             full_uuids=bool(params.get("full_uuids", False)),
+            include_rows=params.get("include_rows", False),
             # REPOSITORY VIEW (U1, §5.2): forwarded ONLY when the caller
             # passed it (A2: the absent-flag call forwards exactly today's
             # kwargs; None is the impl's own default).
@@ -42533,6 +42569,11 @@ def build_glimpse_registry() -> OperationRegistry:
         return _render_family_result_or_error(registry, "run", result)
 
     properties = {
+        "include_rows": {
+            "type": "boolean",
+            "default": False,
+            "description": "Opt in to {markdown, rows, render_spec} for successful in-memory Markdown only; full/UUID, text-only, file, push and error results stay unchanged. Rows use the modal's existing authority; explicit cache scopes echo their effective resolved spec for row focus.",
+        },
         "root_handle": {
             "type": "string",
             "description": "Raw-dump scope alone; slice-group override root with group_handle.",
@@ -42596,7 +42637,9 @@ def build_glimpse_registry() -> OperationRegistry:
                 "handle ({node} renders that node alone with its note; {subtree} every "
                 "descendant; see estate for the per-kind default reads). "
                 "Read slice groups (and also lenses) "
-                "through the same funnel; 'modal' remains the readback token."
+                "through the same funnel; 'modal' remains the readback token. "
+                "include_rows=true opts successful in-memory Markdown into an "
+                "envelope with canonical modal rows and the effective resolved spec."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -42608,6 +42651,7 @@ def build_glimpse_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
+                    "Only include_rows=true on successful in-memory Markdown returns {markdown: exact legacy string, rows: existing modal rows, render_spec: effective resolved projection spec when available}; full/UUID, text-only, file, push and errors stay unchanged. "
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
                     "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N' (the N NEWEST leaves by recent_by -- the sort_by axis when it is a timestamp, else 'modified' -- whatever the direction), 'bottom N' (the positional tail of the current order), a window like '1w' (measured back from the newest item in scope, not the clock), or 'curated' (requires group_handle and pivots on creation time). sort_direction only orders the selected set (asc = oldest first) and never changes which items were chosen. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Suppression and postfixes follow the same scope (under 'name' they count only in the trailing tag region; the global never-expand tag is trailing-only under every scope). Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
