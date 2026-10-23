@@ -133,6 +133,8 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         "ancestor_notes": False,
         # [ap:0M6VP8]: the heading-id form defaults False at the handler too.
         "full_uuids": False,
+        # Pane Views S1: the opt-in Markdown row envelope defaults off.
+        "include_rows": False,
     }
 
     # U6: an explicit ancestor_notes=true rides through to the impl (the
