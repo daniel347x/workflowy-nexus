@@ -549,6 +549,13 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
     target = scenario.root / "fixture.py"
     target.write_text("x = 1\n", encoding="utf-8")
     nodes = [{"id": "root"}, {"id": "file", "parent_id": "root"}]
+    # Bulk file evidence resolves each frozen group through the pinned cache.
+    # Give the synthetic group IDs real FILE paths, not a resolver bypass.
+    for i in range(groups):
+        group_target = scenario.root / f"fixture-{i}.py"
+        group_target.write_text("x = 1\n", encoding="utf-8")
+        nodes.append({"id": f"file-{i}", "parent_id": "root",
+                      "note": f"Path: {group_target}"})
     snapshot = make_base_snapshot(scenario.root, nodes)
     scope = gov.derive_account_scope_id(FAKE_URL, FAKE_KEY)
     footprint = gov.compute_footprint(target, "file", {node["id"]: node for node in nodes}, kind="file")
