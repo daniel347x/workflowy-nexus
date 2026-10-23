@@ -471,6 +471,24 @@ def _normalized_write_governor(source):
     return _without_docstrings(node)
 
 
+def _normalized_governance_members(source):
+    """W-2 / RGFF3N: omit only the added retired-lease validator from BASE text."""
+    node, text = _definitions(source)["GovernanceConfiguration"]
+    member = next((member for member in node.body
+                   if isinstance(member, ast.FunctionDef)
+                   and member.name == "_discard_retired_lease_fields"), None)
+    if member is None:
+        return text
+    lines = source.splitlines(keepends=True)
+    start = min([member.lineno, *(d.lineno for d in member.decorator_list)]) - 1
+    end = member.end_lineno
+    # Drop the added method's trailing separator, retaining the BASE separator
+    # before it. All retained members and the original text hash stay exact.
+    if end < len(lines) and not lines[end].strip():
+        end += 1
+    return "".join(lines[node.lineno - 1:start] + lines[end:node.end_lineno])
+
+
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
@@ -490,7 +508,9 @@ def _preservation_parts(sources):
         assert name not in CONFIG_EVOLVED, name
         parts["models/config.py:" + name] = (
             _normalized_write_governor(sources[PACKAGE + "models/config.py"])
-            if name == "WriteGovernorConfiguration" else config[name][1]
+            if name == "WriteGovernorConfiguration" else
+            _normalized_governance_members(sources[PACKAGE + "models/config.py"])
+            if name == "GovernanceConfiguration" else config[name][1]
         )
     parts["models/config.py:admission retained members"] = _normalized_admission_members(
         sources[PACKAGE + "models/config.py"]
