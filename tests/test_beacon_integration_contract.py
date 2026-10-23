@@ -790,7 +790,8 @@ async def test_br09_existing_markdown_file_retention_uses_real_job_claim(real_jo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["new", "existing", "all-failed"])
-async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(real_job_environment, monkeypatch, target):
+@pytest.mark.parametrize("error_type", [RuntimeError, acn.NetworkError])
+async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(real_job_environment, monkeypatch, target, error_type):
     """Real folder/claim/terminal; only the mapper boundary raises."""
     env = real_job_environment
     path = env.repo / ("zz_mapper_escape.py" if target == "new" else "source.py")
@@ -801,7 +802,7 @@ async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(rea
     original = nmc.map_source_snapshot
     def mapped(snapshot, **kwargs):
         if target == "all-failed" or Path(snapshot.canonical_path) == path:
-            raise RuntimeError("J-2 exact mapper boundary")
+            raise error_type("J-2 exact mapper boundary")
         return original(snapshot, **kwargs)
     monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
     ack = await launch_real_job(env, "folder")
@@ -851,15 +852,23 @@ async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_envi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["typed", "system-exit"])
+@pytest.mark.parametrize("failure", ["typed", "system-exit", "breaker", "governor", "admission"])
 async def test_r3_runwide_mapper_escape_retains_prior_work_and_typed_failure(real_job_environment, monkeypatch, failure):
     from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+    from workflowy_mcp.models.errors import AccountWriteBlockedError, WriteGovernorUnavailableError
+    from workflowy_mcp.carto_job_governance import AdmissionRefusal
     env = real_job_environment
     (env.repo / "zz_runwide.py").write_text("def boundary():\n    pass\n", encoding="utf-8")
     error = (CoherenceBarrierActiveError("J-2 typed barrier", dirty_generation=17,
               reason_code="journal_publication_failed", transaction_id="j2-runwide",
               account_scope_id=env.paths.account_root.name, operation="j2:mapper")
              if failure == "typed" else SystemExit("J-2 job-only escape"))
+    if failure == "breaker":
+        error = AccountWriteBlockedError(retry_after=12, blocked_until=24, reason="J-2 fixture breaker")
+    elif failure == "governor":
+        error = WriteGovernorUnavailableError(str(env.jobs), "J-2 fixture governor")
+    elif failure == "admission":
+        error = AdmissionRefusal("overlap_conflict", "J-2 fixture admission", retry_after=12)
     original = nmc.map_source_snapshot
     def mapped(snapshot, **kwargs):
         if Path(snapshot.canonical_path).name == "zz_runwide.py":
@@ -877,7 +886,9 @@ async def test_r3_runwide_mapper_escape_retains_prior_work_and_typed_failure(rea
     assert row["status"] == "failed" and "local_cpu_failure" not in row
     assert control.cpu_failure[1] is error
     assert summary["infrastructure_error"]["type"] == type(error).__name__
-    assert terminal["error_kind"] == (getattr(error, "code", "coherence_barrier_active") if failure == "typed" else "carto_job_exception")
+    expected_kind = (getattr(error, "code", "coherence_barrier_active") if failure == "typed" else
+                     "overlap_conflict" if failure == "admission" else "carto_job_exception")
+    assert terminal["error_kind"] == expected_kind
     assert terminal["error_extra"]["phase"] == "folder:new-source"
 
 

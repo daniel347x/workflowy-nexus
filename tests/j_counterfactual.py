@@ -25,7 +25,7 @@ def install_j_counterfactual(monkeypatch):
         owner, symbol = acn, "_prepare_carto_source_file"
     elif name == "drop_physical_duplicates":
         owner, symbol = acn, "_detect_duplicate_source_beacon_ids"
-    elif name in {"drop_new_failure_row", "drop_local_attribution"}:
+    elif name in {"drop_new_failure_row", "drop_local_attribution", "all_coded_errors_runwide"}:
         owner, symbol = acn.WorkFlowyClientNexus, "refresh_folder_cartographer_sync"
     elif name in {"promote_local_errors", "drop_terminal_warning_status"}:
         from workflowy_mcp import server
@@ -74,6 +74,7 @@ def install_j_counterfactual(monkeypatch):
                 'aggregate_beacon_outcomes(rows, events=',
                 'aggregate_beacon_outcomes([r for r in rows if not (r.get("new_file") and r.get("status") == "failed")], events='),
             "drop_local_attribution": ('row["local_cpu_failure"] =', 'row["unused_local_cpu_failure"] ='),
+            "all_coded_errors_runwide": ('or getattr(current, "code", None) in {', 'or getattr(current, "code", None) or False and None in {'),
             "promote_local_errors": ('structured = isinstance(summary.get("files"), list) and "successful" in summary', 'structured = False'),
             "drop_terminal_warning_status": ('summary.get("status") if structured', '"completed" if structured'),
             "drop_saved_result": ('result = saved.get("result_summary") if isinstance(saved, Mapping) else None', 'result = None'),

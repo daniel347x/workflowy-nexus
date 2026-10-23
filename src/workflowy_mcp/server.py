@@ -11107,14 +11107,14 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
 #   id=carto-runtime@task-terminal-payload,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Recovers the same job saved work before terminal projection and attributes caught mapper CPU failures by exact file phase type and message while retaining the latch; unattributed typed and run-wide errors remain fatal.,
+#   comment=Recovers saved work and attributes mapper failures by exact file phase type and message without clearing the CPU latch; ordinary coded file errors stay local while unattributed coherence governor breaker and other named run-wide failures remain fatal.,
 # ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
     """Retain complete saved work and exact local CPU attribution at one exit.
 
-    A caught mapper exception stays latched but is local only when its exact
+    A caught mapper exception, including a coded file error, is local only when
     file/phase/type/message provenance survives in that file's failed row.
-    Unattributed and typed failures remain fatal; no exception/control crosses
+    Unattributed and named run-wide failures stay fatal; no exception/control crosses
     into the data worker.
     """
     original_phase = control.phase
@@ -11127,8 +11127,11 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
         phase, cpu_exception = control.cpu_failure
         from .carto_job_governance import GovernanceError
         identity = {"phase": phase, "exception_type": type(cpu_exception).__name__, "message": str(cpu_exception)}
-        local = (isinstance(cpu_exception, Exception) and not isinstance(cpu_exception, GovernanceError)
-                 and not hasattr(cpu_exception, "refusal_extra") and not getattr(cpu_exception, "code", None)
+        local = (isinstance(cpu_exception, Exception) and not isinstance(cpu_exception, (
+                     GovernanceError, MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError))
+                 and not hasattr(cpu_exception, "refusal_extra") and getattr(cpu_exception, "code", None) not in {
+                     "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
+                     "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR"}
                  and phase in {"file:source", "file:plan", "folder:new-source", "folder:new-retention"}
                  and isinstance(result, Mapping) and any(
                      row.get("status") == "failed" and row.get("error")

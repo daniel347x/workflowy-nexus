@@ -17477,7 +17477,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder sync retains topology and grant boundaries while aggregating every attempted existing or discovered file through the shared outcome components; exact caught mapper provenance and saved cancellation work survive to the one terminal projection. Sends and stops stay loop-owned.,
+    #   comment=Folder sync retains topology and grants while aggregating every attempted file through shared outcomes; exact caught mapper provenance including ordinary coded file errors and saved cancellation work survive to one terminal projection. Named run-wide errors propagate and sends or stops stay loop-owned.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17504,8 +17504,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           creating intermediate FOLDER nodes as needed.
         - Newly discovered files use claimed preparation and return their
           complete findings; unavailable outlines never create sentinel FILEs.
-        - Every attempted file has one final result row; local failures retain
-          useful neighbours. Complete summaries are saved before safe stops.
+        - Every attempted file has one final result row; ordinary coded mapper
+          errors are local too. Complete summaries are saved before safe stops.
 
         This is effectively a "direct Cartographer sync" for the subtree
         rooted at folder_node_id.
@@ -17658,9 +17658,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             current = error
             while current is not None and all(current is not item for item in chain):
                 chain.append(current)
-                wrapper = isinstance(current, NetworkError) and current.__cause__ is not None
                 if (isinstance(current, GovernanceError) or hasattr(current, "refusal_extra")
-                        or (getattr(current, "code", None) and not wrapper)):
+                        or getattr(current, "code", None) in {
+                            "mutation_region_error", "mutation_serialization_conflict", "mutation_serialization_timeout",
+                            "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
+                            "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR"}):
                     await folder_boundary("folder:run-wide-failure")
                     raise current
                 current = current.__cause__

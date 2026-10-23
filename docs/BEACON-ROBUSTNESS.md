@@ -35,7 +35,8 @@ are warning/repair data, not a reason to stop a usable refresh. U09's original
 component-ready delivery is history. **J-2 joins folder/terminal aggregation and
 R7:** every attempted file keeps its result, useful mixed work completes with
 warnings, and cancellation retains saved work. A caught mapper exception keeps
-its exact CPU-latch provenance as local data; unattributed/typed run-wide errors
+its exact CPU-latch provenance as local data, including ordinary coded file errors;
+unattributed/typed run-wide errors
 remain failures. Only explicit satisfied/safe-absence noops allow single-F12
 follow-up refresh. J-3/J-4 still own bulk R4 and Markdown R5/R6; no deployment
 is claimed here.

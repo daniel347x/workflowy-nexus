@@ -15,7 +15,8 @@ file is represented, including new-file failures; useful mixed work completes
 with warnings and exact counts. Caught mapper exceptions keep their CPU latch
 and explicit file/phase/type/message provenance without failing useful neighbours.
 Unattributed and typed run-wide failures remain fatal. Saved complete rows survive
-cancellation. Single-F12 accepts only real successful writes or explicitly
+cancellation; a generic exception code alone does not make a file error run-wide.
+Single-F12 accepts only real successful writes or explicitly
 satisfied noops, retaining refusal evidence otherwise. **J-3/J-4 remain pending:**
 bulk R4, single-publication R5 and phase-8 R6. No setup or warning gate is added;
 deployment is separate.
@@ -135,16 +136,16 @@ edited files and every moved live program-symbol row are remeasured together.
 | acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
 | acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
 | acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16734–17334 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17482–18266 | `a0174b1a1e3b7adb6d31d2ca03c88778da5ae3774333b3f16cbdbf338dd1e000` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17482–18268 | `80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff` |
 | acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
 | acn._apply_beacon_from_node_data | 7484–7559 | `c9d2893c1711dde60655f080da6923a24e659174b46c5c34b4bc9f25b08d71df` |
 | acn.WorkFlowyClientNexus.update_beacon_from_node | 17343–17382 | `735e0ff90058e4efa86141992e33a41b03a2a6674d10faa9da3ec0dd964a7a1a` |
-| srv._carto_task_terminal_payload | 11112–11161 | `171185bbd215b833b6fd30f3ad1cc1219bac2cf8473c1c6f07d635c6259bfc9a` |
+| srv._carto_task_terminal_payload | 11112–11164 | `34041f40e4c03edf54bbca182a14d240980f3fd6608e44fc8435612813667f8a` |
 | srv._handle_refresh_file_node | 3017–3194 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
-| srv._carto_terminal_payload_data | 11170–11216 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
-| srv._start_carto_refresh_job (unchanged) | 11337–11419 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job (unchanged) | 12646–12943 | `f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877` |
-| srv._start_carto_bulk_visible_apply_job (unchanged) | 12953–13104 | `4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013` |
+| srv._carto_terminal_payload_data | 11173–11219 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
+| srv._start_carto_refresh_job (unchanged) | 11340–11422 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job (unchanged) | 12649–12946 | `f98fd065744c7f380bb69a3f3298af5bbe0dde644e09e5def107c434af4ce877` |
+| srv._start_carto_bulk_visible_apply_job (unchanged) | 12956–13107 | `4b637d0799b5383fe21b3d9960720c7ef92a6d2dc86745371bad510f9bf81013` |
 | support.prepare_beacon_source (NE35OC companion) | 72–192 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
 
 `u09_symbols.current` remains original cf77d0d-time evidence, including the two
