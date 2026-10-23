@@ -2,21 +2,25 @@
 
 ## Delivery boundary and cold start
 
-**Component-ready, not activated F12 protection.** U09 supplies executable data
-components and the allowed front edits. R1–R7 below are NOT wired into the
-protected bodies on this branch. J runs outside this program, at the separately
-authorized rebase, before merge. Dan may instead rule J into this program after
-MCI's wave lands; that is his call. No runtime marker, gate or warning enforces
-this build boundary. Main `9fbf777` has since been merged into this branch by
-an ordinary merge (no rebase); that merge applied only the allowed seams below
-and left R1–R7 unjoined.
+**J-1 joins R1/R2 and BR-09 on main's one-daemon paths.** FILE preparation uses
+one final map/check observation; failed scopes retain the FILE note and UUIDs
+before header completion or seeding. Identified failed Vue sections are protected
+while healthy sections reconcile. Discovered files use the existing live claim,
+and unreadable new files return failed-file data instead of sentinel FILE trees.
+Optional alias/group hygiene exceptions remain nonfatal diagnostic/repair data
+(contract amendment NE35OC); C0, cancellation and CAS semantics are unchanged.
 
-J applies R1–R7 to main's shape as re-measured at the rebase, each as one thin
-component call plus output propagation. It retargets the joined witnesses in
-`tests/test_beacon_integration_contract.py` at the real protected functions,
-with no mocks of the hook under test, and runs the full tier on the committed,
-rebased tree. The `joined` fixture currently supplies a clearly test-only
-`ComponentJoin`; its pass does not make a real-path test green.
+**J-2 through J-4 remain pending:** job-level aggregation/terminal status and R7,
+bulk R4, then single-publication R5 and phase-8 R6. J-1 file results do not claim
+those terminal/publication joins. No runtime marker, setup or warning gate is
+added. Deployment is separate from these source changes.
+
+U09's **component-ready** delivery and the historical branch/main tables below
+are preserved as history, not current activation evidence. Real J-1 witnesses
+in `tests/test_beacon_integration_contract.py` enter protected daemon FILE and
+folder paths with no mocks of the hook under test. Explicitly component-only
+controls do not establish a joined gesture. Targeted evidence is the worker's;
+the full tier and verify belong to the Conductor at the committed tree.
 
 Before edits: re-measure `git rev-parse main`, the named qualified symbols and
 body hashes below; compare branch/main AND `a345dc7`/main. **Stale line numbers
@@ -33,6 +37,9 @@ The components are in `workflowy_mcp.beacon_refresh_support` (support below),
 U08's preparation/publication in repository-root `markdown_roundtrip`.
 
 ## R1–R7 exact obligations
+
+The seed obligations and branch-behavior descriptions below are historical;
+the current gate and measurement table is the live progress record.
 
 > R1 acn _plan_carto_file_refresh/refresh_file_node_beacons → beacon_refresh_projection before sentinel promotion/reconcile; consume preserve_existing/failed-section identities, do not seed [] as a parse-error result.
 
@@ -113,7 +120,31 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 |---|---|---|
 | acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
-## Rebase coordinates and byte hashes
+## Current J-1 measurements (base 481c27e)
+
+Body hashes use the convention below. All present acn protected merged records
+and every moved live program-symbol row are remeasured in the same change.
+
+| Current symbol | def–end | body SHA-256 |
+|---|---|---|
+| acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
+| acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16733–17333 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17479–18174 | `74cc186bc3671618a249bfdf17c58d5a044975e3932d0bb5bd983af57f1e7229` |
+| acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
+| acn._apply_beacon_from_node_data (moved, unchanged) | 7484–7558 | `ac81d4fe9e69efefc01fd8879f3bad63c3cd680eced8426914621553884c9f0b` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node (moved, unchanged) | 17342–17379 | `07d9566c296a3e096804606db2b6c1033ecd7e91cf8ad304211d236599128814` |
+| support.prepare_beacon_source (NE35OC companion) | 72–192 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
+
+`u09_symbols.current` remains original cf77d0d-time evidence, including the two
+server rows (bulk inner loop and legacy tool), not current-disk measurements.
+`seam_transfer.base/current` equality is likewise transfer-time history. Current
+truth is `protected.versions.merged`, `program_symbols.current`, independent
+J pins and the implementation Result; the changed detector is pinned there,
+not by rewriting the transfer record. The component's amended current record
+is `program_symbols.current`; its U09 row remains historical.
+
+## Historical rebase coordinates and byte hashes
 
 Measured main: **`6df6b70cf4c98f402a57411fa12060f7ea845b8b`**. Re-measured when
 main `9fbf77753a35c0ebaceea98efa51f67534b22f7e` was merged into this branch:
@@ -146,7 +177,9 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 | cjg.launch_carto_refresh_job | 4451–4810 `db47419ee7bc78933ec983b44bfc18e441edb3ed43a0875786f02161a2ee0775` | 4668–4864 `782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98` |
 | ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da`; CUT-2B: absent; worker/adoption retirement |
 
-CUT-2B re-anchors only the two retired worker/adoption bodies and the CF-44 pipeline exception path; the other 14 protected bodies and all three seams remain unchanged, and J's R1–R7 joins remain outstanding.
+CUT-2B historically re-anchored only the two retired worker/adoption bodies and
+the CF-44 pipeline exception path. J-1's current changes are above; J-2 through
+J-4 remain outstanding.
 
 ### Allowed seams and transfer measurement
 
@@ -170,7 +203,7 @@ BR-07 informational: MCI rewrote both server Markdown materializers on main to w
 
 Run the retargeted R1–R7 scenarios, ordinary-FILE BR-09 with retention, the
 four-shape × four-operation matrix, front acknowledgements, inventories and
-governor/finalization fences. Then full tier on the committed rebased tree and
+governor/finalization fences. The Conductor then runs full tier on the committed tree and
 `python3 scripts/run_tests.py --verify --tier full`. Report the real function
 under test, claim context, raw bytes/mtime, retained UUIDs, exact counts and
 actual publication/refresh outcomes. No component-only pass substitutes for

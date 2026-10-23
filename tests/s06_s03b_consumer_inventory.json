@@ -45,6 +45,7 @@
     "refresh_file_node_beacons": [
       "beacon_obtain_code_snippet.py",
       "nexus_map_codebase.py",
+      "src/workflowy_mcp/beacon_refresh_support.py",
       "src/workflowy_mcp/carto_job_governance.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",

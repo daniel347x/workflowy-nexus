@@ -12,6 +12,12 @@ import nexus_map_codebase
 from workflowy_mcp.client import api_client_nexus, workflowy_move_reconcile
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
 
+
+@pytest.fixture(autouse=True)
+def _j_counterfactual(monkeypatch):
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
+
 _HYGIENE_FIXTURE = b"\n".join([
     b"# @beacon[", b"#   id=first,", b"#   slice_labels=alpha,", b"#   kind=ast,",
     b"#   comments=legacy alias,", b"# ]", b"# @beacon[", b"#   id=second,",
@@ -28,6 +34,7 @@ def _run_file_refresh(
     carto_claim_id: str | None,
     fixture: bytes = _HYGIENE_FIXTURE,
     suffix: str = ".py",
+    existing_children: tuple = (),
 ) -> tuple[Path, bytes, dict, dict]:
     source_path = tmp_path / ("fixture" + suffix)
     source_path.write_bytes(fixture)
@@ -37,11 +44,13 @@ def _run_file_refresh(
         "name": source_path.name,
         "note": f"Path: {source_path}",
     }
-    observed: dict = {"updates": [], "before_mtime_ns": source_path.stat().st_mtime_ns}
+    observed: dict = {"updates": [], "before_mtime_ns": source_path.stat().st_mtime_ns,
+                      "before_note": file_node["note"], "file_node": file_node,
+                      "children": list(existing_children)}
 
     async def fake_export_nodes_impl(_client, node_id=None, **_kwargs):
         assert node_id in (None, "FILE")
-        return {"nodes": [dict(file_node)]}
+        return {"nodes": [dict(file_node)] + [dict(child) for child in existing_children]}
 
     async def fake_update_node(_self, node_id, req):
         # Record the request and patch the in-memory note so a second run can
@@ -248,8 +257,15 @@ def test_claim_dry_language_matrix_keeps_gates_order_and_latest_snapshots(monkey
             return outcome
         return invoke
     for name in ("repair_markdown_c0_controls_on_disk", "normalize_beacon_comment_field_aliases_in_file",
-                 "normalize_duplicate_ast_beacons_in_file", "map_codebase"):
+                 "normalize_duplicate_ast_beacons_in_file"):
         monkeypatch.setattr(nexus_map_codebase, name, track(name, getattr(nexus_map_codebase, name)))
+    original_map = nexus_map_codebase.map_source_snapshot
+    def mapped(snapshot, **kwargs):
+        outcome = original_map(snapshot, **kwargs)
+        seen.append({"name": "map_source_snapshot", "before": snapshot.raw_bytes,
+                     "after": snapshot.raw_bytes, "outcome": outcome})
+        return outcome
+    monkeypatch.setattr(nexus_map_codebase, "map_source_snapshot", mapped)
     raw = _language_hygiene_fixture(suffix)
     path, before, result, observed = _run_file_refresh(
         monkeypatch, tmp_path, suffix=suffix, fixture=raw, dry_run=dry_run,
@@ -257,11 +273,11 @@ def test_claim_dry_language_matrix_keeps_gates_order_and_latest_snapshots(monkey
     assert result["success"], result
     assert observed["source_json"]["nodes"]
     if dry_run or not claimed:
-        assert [s["name"] for s in seen] == ["map_codebase"]
+        assert [s["name"] for s in seen] == ["map_source_snapshot"]
         assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, observed["before_mtime_ns"])
         return
     names = (["repair_markdown_c0_controls_on_disk"] if suffix == ".md" else []) + [
-        "normalize_beacon_comment_field_aliases_in_file", "normalize_duplicate_ast_beacons_in_file", "map_codebase"]
+        "normalize_beacon_comment_field_aliases_in_file", "normalize_duplicate_ast_beacons_in_file", "map_source_snapshot"]
     assert [s["name"] for s in seen] == names
     previous = before
     for step in seen[:-1]:
@@ -279,43 +295,50 @@ def test_claim_dry_language_matrix_keeps_gates_order_and_latest_snapshots(monkey
         assert b"\x07" not in previous and b"\\a" in previous
 
 
-def test_claimed_real_non_utf8_markdown_reaches_mapper_but_header_seam_is_deferred(monkeypatch, tmp_path):
-    """C03: ab0653d aborts before map; protected LINE COUNT still blocks reconcile.
-
-    This is not a completed-refresh witness. The requested success witness is
-    blocked by the untouched protected header seam, reported as stop-and-ask.
-    """
-    from workflowy_mcp.models.errors import NetworkError
+def test_claimed_real_non_utf8_markdown_retains_existing_scope_without_repair_abort(monkeypatch, tmp_path):
+    """C03 patch correspondence: diagnostic sentinel is data, not replacement symbols."""
     corpus = Path(__file__).parent / "beacon_robustness_corpus/area6/area6_inputs.json"
     raw = base64.b64decode(json.loads(corpus.read_text(encoding="utf-8"))["other_inputs"]["c0_case_bytes_base64"]["C03_latin1.md"])
-    outcomes, order, maps, states = [], [], [], []
+    outcomes, order, maps = [], [], []
     def track(name, original):
         def invoke(path, *args, **kwargs):
             order.append(name)
-            states.append((Path(path).read_bytes(), Path(path).stat().st_mtime_ns))
             outcome = original(path, *args, **kwargs)
-            states.append((Path(path).read_bytes(), Path(path).stat().st_mtime_ns))
-            if name != "map_codebase":
+            if name != "_source_file_error":
                 outcomes.append(outcome)
             else:
                 maps.append(outcome)
             return outcome
         return invoke
     names = ["repair_markdown_c0_controls_on_disk", "normalize_beacon_comment_field_aliases_in_file",
-             "normalize_duplicate_ast_beacons_in_file", "map_codebase"]
+             "normalize_duplicate_ast_beacons_in_file", "_source_file_error"]
     for name in names:
         monkeypatch.setattr(nexus_map_codebase, name, track(name, getattr(nexus_map_codebase, name)))
-    # Observe, do not bypass or weaken the protected header-freshness policy.
-    with pytest.raises(NetworkError) as raised:
-        _run_file_refresh(monkeypatch, tmp_path, suffix=".md", fixture=raw,
-                          dry_run=False, carto_claim_id="owned-carto-claim")
-    assert "no usable LINE COUNT header" in str(raised.value.__cause__)
+    def forbidden(*args, **kwargs):
+        pytest.fail("unreadable source entered decoded mapping or identity seeding")
+    for name in ("map_codebase", "map_source_snapshot", "reconcile_trees_cartographer"):
+        monkeypatch.setattr(nexus_map_codebase, name, forbidden)
+    children = ({"id": "old-heading", "parent_id": "FILE", "name": "Old heading", "note": "MD_PATH: Old heading"},
+                {"id": "old-child", "parent_id": "old-heading", "name": "Old child"})
+    path, before, result, observed = _run_file_refresh(
+        monkeypatch, tmp_path, suffix=".md", fixture=raw, dry_run=False,
+        carto_claim_id="owned-carto-claim", existing_children=children)
+    assert result["success"] is False and result["status"] == "failed"
+    assert result["error_kind"] == "not_utf8"
+    assert result["header_freshness"]["available"] is False
+    assert set(result["retained_uuids"]) == {"old-heading", "old-child"}
+    assert observed["updates"] == [] and "source_json" not in observed
+    assert observed["file_node"]["note"] == observed["before_note"]
+    assert observed["children"] == list(children)
+    assert result["findings"][0]["code"] == "file_unreadable"
+    assert len(result["repair_outcomes"]) == 3
     assert order == names
-    assert (tmp_path / "fixture.md").read_bytes() == raw
-    assert all(state == states[0] for state in states)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, observed["before_mtime_ns"])
     assert all(not o["success"] and not o["changed"] and o["error_kind"] == "not_utf8" and o["findings"] for o in outcomes)
     assert any("⚠️ Parse Error" in node["name"] for node in maps[0]["children"])
     assert "LINE COUNT:" not in maps[0]["note"]
+    assert api_client_nexus._is_cartographer_parse_error_sentinel("⚠️ MD Parse Error")
+
 
 
 def test_alias_cas_skip_still_maps_newest_source(monkeypatch, tmp_path):

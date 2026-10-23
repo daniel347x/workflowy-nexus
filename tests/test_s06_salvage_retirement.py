@@ -166,14 +166,16 @@ def test_identity_seed_preserve_ids_flow_but_emoji_adds_nothing(monkeypatch, tmp
 
 
 def test_parse_error_sentinel_still_promotes(monkeypatch, tmp_path) -> None:
-    _, observed = _run_refresh(
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
+    result, observed = _run_refresh(
         monkeypatch, tmp_path, _PY_BROKEN, "broken.py",
         diagnostic_parent_id="FOLDER",
     )
-    new_children = observed["source_json"]["nodes"]
-    # The sentinel child was REMOVED from the FILE subtree payload...
-    assert not any("parse error" in str(c.get("name", "")).casefold() for c in new_children)
-    # ...and a folder-level diagnostic was created.
+    # Diagnostics remain outside the retained FILE; there is no empty replacement.
+    assert result["status"] == "failed" and result["reconcile_children"] is None
+    assert "source_json" not in observed
+    assert observed["updates"] == observed["deletes"] == observed["moves"] == []
     assert observed["creates"], "no diagnostic create occurred"
     diag = observed["creates"][0]
     assert diag["parent_id"] == "FOLDER"

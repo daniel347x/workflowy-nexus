@@ -445,6 +445,8 @@ async def test_user_cancel_at_safe_points_never_interrupts_send(real_job_environ
 @pytest.mark.parametrize("abandon", [False, True])
 async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_environment, monkeypatch, family, abandon):
     """D03: real N06 registration, complete real work, no user sentinel/probe."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     import json
     import threading
     from workflowy_mcp import markdown_generate_pipeline as pipeline
@@ -487,7 +489,7 @@ async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_envir
             disk_release.set()
             await task
     terminal = control.terminal_result
-    expected = {"completed", "completed_with_warnings"} if abandon else {"cancelled"}
+    expected = ({"failed"} if family == "folder" else {"completed", "completed_with_warnings"}) if abandon else {"cancelled"}
     assert terminal["status"] in expected, json.dumps(terminal, default=str)
     assert control.restart_state["observed"] is (not abandon)
     assert not control.user_requested and not control.user_observed and control.cpu_future is None
@@ -497,7 +499,7 @@ async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_envir
     else:
         assert env.probe.sends and any(event["kind"] == "cache-after" for event in env.events)
     if family in {"folder", "bulk-groups"}:
-        assert terminal["result_summary"]["files_refreshed"] == (1 if not abandon else (2 if family == "bulk-groups" else 4))
+        assert terminal["result_summary"]["files_refreshed"] == (1 if not abandon else (2 if family == "bulk-groups" else 3))
     events = [event for event in env.events if event["job"] == job_id]
     assert events[-1]["kind"] == "grant-before-release" and events[-2]["kind"] == "finalizer-exit"
     assert all(event["held"] for event in events if event["kind"].startswith("finalizer"))

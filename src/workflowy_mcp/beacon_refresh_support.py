@@ -67,7 +67,7 @@ def _finding_totals(result, rows):
 #   id=beacon-refresh@prepare_beacon_source,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Prepares one final snapshot through claimed C0 alias and group hygiene then the shared map and finding core; projects physical duplicate evidence and retains actual events plus fresh external bytes after a refused commit without rerunning hygiene.,
+#   comment=Prepares one final snapshot through claimed C0 alias and group hygiene then the shared map and finding core; optional alias/group exceptions become repair and warning data while later passes continue. Retains physical duplicate evidence and fresh external bytes after a refused commit without rerunning hygiene.,
 # ]
 def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=None,
                           cancel_check=None, log_callback=None):
@@ -81,6 +81,9 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
     are in-process handoff values; aggregation omits them from serializable data.
     Physical duplicate occurrences project the existing core's verdict, including
     copies absent from the outline; no mapped-note count or extra read decides it.
+    Optional alias/group exceptions are diagnostic data, not failed preparation;
+    later passes and the single final observation still run. C0 and cancellation
+    retain their existing exception semantics.
     """
     source = _import_cartographer_module()
     path = os.path.realpath(os.fspath(file_path))
@@ -102,7 +105,22 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
             # Cancellation is infrastructure, never a content/analysis finding.
             if cancel_check is not None and cancel_check():
                 raise RuntimeError("Beacon preparation cancelled before optional hygiene.")
-            outcome = run()
+            if name in {"aliases", "groups"}:
+                try:
+                    outcome = run()
+                except Exception as error:
+                    detail = f"{type(error).__name__}: {error}"
+                    label = "comment-field alias" if name == "aliases" else "duplicate AST beacon"
+                    message = (f"refresh_file_node_beacons: {label} normalization failed "
+                               f"for {path}: {detail}")
+                    outcome = {"success": False, "changed": False, "error": detail,
+                               "error_kind": "optional_hygiene_failed"}
+                    result["warnings"].append({"type": "optional_hygiene_failed", "pass": name,
+                                               "file": path, "message": message, "error": detail})
+                    if log_callback is not None:
+                        log_callback(message)
+            else:
+                outcome = run()
             result["repair_outcomes"].append({"pass": name, **outcome})
             result["events"].extend(copy.deepcopy(outcome.get("events") or []))
             result["warnings"].extend(copy.deepcopy(outcome.get("findings") or []))

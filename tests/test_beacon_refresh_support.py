@@ -17,6 +17,12 @@ import nexus_map_codebase as nmc
 from workflowy_mcp import beacon_refresh_support as support
 
 
+@pytest.fixture(autouse=True)
+def _j_counterfactual(monkeypatch):
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
+
+
 def _source(language, *, alias=False):
     prefix = {"python": "#", "markdown": "", "shell": "#", "yaml": "#", "js_ts": "//"}[language]
     kind = "span" if language in {"shell", "yaml"} else "ast"
@@ -152,6 +158,42 @@ def test_check_exception_is_data_beside_valid_map_and_safe_neighbour(tmp_path, m
     assert bad["map"]["children"][0]["note"] == good["map"]["children"][0]["note"]
     assert support.beacon_refresh_projection(bad)["state"] == "valid"
     assert [_state(p) for p in paths] == before
+
+
+@pytest.mark.parametrize("failed", ["aliases", "groups"])
+def test_optional_hygiene_exception_is_data_and_final_observation_continues(tmp_path, monkeypatch, failed):
+    """NE35OC: removing the optional-pass wrap must raise instead of mapping."""
+    path = tmp_path / "optional.py"
+    path.write_bytes(_source("python"))
+    calls, messages = [], []
+    for name, label in (("normalize_beacon_comment_field_aliases_in_file", "aliases"),
+                        ("normalize_duplicate_ast_beacons_in_file", "groups")):
+        original = getattr(nmc, name)
+        def run(*args, _label=label, _original=original, **kwargs):
+            calls.append(_label)
+            if _label == failed:
+                raise ValueError("fixture hygiene unavailable")
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(nmc, name, run)
+    original_map, original_analyze = nmc.map_source_snapshot, support.analyze_beacon_snapshot
+    def mapped(*args, **kwargs):
+        calls.append("map")
+        return original_map(*args, **kwargs)
+    def analyzed(*args, **kwargs):
+        calls.append("analyze")
+        return original_analyze(*args, **kwargs)
+    monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyzed)
+    result = support.prepare_beacon_source(path, claim_id="owned", log_callback=messages.append)
+    assert calls == ["aliases", "groups", "map", "analyze"]
+    assert result["status"] == "prepared" and result["map"]["children"]
+    assert result["findings"] == [] and result["file_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    outcome = next(row for row in result["repair_outcomes"] if row["pass"] == failed)
+    assert outcome == {"pass": failed, "success": False, "changed": False,
+                       "error": "ValueError: fixture hygiene unavailable", "error_kind": "optional_hygiene_failed"}
+    assert len(result["warnings"]) == len(messages) == 1
+    assert result["warnings"][0]["message"] == messages[0]
+    assert "normalization failed" in messages[0]
 
 
 def test_parse_break_restore_retains_every_uuid_and_valid_empty_is_distinct(tmp_path):

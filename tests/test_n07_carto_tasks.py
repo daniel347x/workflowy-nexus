@@ -118,6 +118,8 @@ _C05_H_ORACLE = {
 @pytest.mark.parametrize("family", ["file", "ast", "folder", "persistent_new", "temp_override", "markdown", "bulk"])
 async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environment, monkeypatch, family):
     """C03: real parse/reconcile/HTTP/cache bridges, not a fake work method."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp import markdown_generate_pipeline as pipeline
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
@@ -145,7 +147,9 @@ async def test_job_hold_covers_actual_roots_and_every_effect(real_job_environmen
     task, control = env.tasks[job_id], env.controls[job_id]
     await asyncio.wait_for(task, 20)
     await asyncio.sleep(0)
-    assert control.terminal_result["status"] in {"completed", "completed_with_warnings"}, json.dumps(control.terminal_result, default=str)
+    # J-1 retains broken.py as a failed file; R3 terminal aggregation is J-2.
+    expected_status = {"failed"} if family == "folder" else {"completed", "completed_with_warnings"}
+    assert control.terminal_result["status"] in expected_status, json.dumps(control.terminal_result, default=str)
     assert not env.probe.violations, env.probe.violations
     assert env.probe.sends, "fixture did not reach a real write"
     actual = [event for event in env.events if event["job"] == job_id]
@@ -285,8 +289,10 @@ async def test_region_conflicts_both_directions_and_disjoint_progress(real_job_e
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("front", ["file", "ast", "folder", "persistent_new", "temp_override", "bulk-materialize", "map", "legacy", "markdown", "bulk-markdown", "public-bulk"])
-async def test_every_launch_form_uses_one_daemon_task(real_job_environment, front):
+async def test_every_launch_form_uses_one_daemon_task(real_job_environment, monkeypatch, front):
     """C01: all seven refresh ingress functions, both MD fronts and bulk."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     env = real_job_environment
     ack = await launch_real_job(env, front)
     assert ack.get("success", ack.get("state") == "queued"), ack
@@ -296,7 +302,8 @@ async def test_every_launch_form_uses_one_daemon_task(real_job_environment, fron
     # Real register call's lifetime reference, not a synthetic task roster.
     assert env.controller._job_stops[job_id][1] is task
     await asyncio.wait_for(task, 20)
-    assert control.terminal_result["status"] in {"completed", "completed_with_warnings"}, json.dumps(control.terminal_result, default=str)
+    expected = {"failed"} if front == "folder" else {"completed", "completed_with_warnings"}
+    assert control.terminal_result["status"] in expected, json.dumps(control.terminal_result, default=str)
     assert control.terminal_result["detached"] is False
     assert control.terminal_result["pid"] == __import__("os").getpid()
     assert control.terminal_result["execution_model"] == "daemon_task"
@@ -795,7 +802,10 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
 @pytest.mark.parametrize("dry_run,claimed", [(True, None), (True, "fixture-claim"), (False, None), (False, "fixture-claim")])
 async def test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(scrubbed_runtime, monkeypatch, extension, dry_run, claimed):
     """Source component gates; the separate FILE integration arm pins its caller."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp import beacon_refresh_support as support
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
     from workflowy_mcp import mutation_locks
     from test_carto_dry_run_byte_purity import _HYGIENE_FIXTURE
@@ -805,7 +815,7 @@ async def test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(scru
     path.write_bytes(before)
     loop_thread = threading.get_ident()
     calls = []
-    original_import = nexus._import_cartographer_module
+    original_import = support._import_cartographer_module
 
     def check_worker():
         assert threading.get_ident() != loop_thread, "source preparation ran on loop"
@@ -818,18 +828,18 @@ async def test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(scru
         calls.append("import")
         return original_import()
 
-    monkeypatch.setattr(nexus, "_import_cartographer_module", imported)
+    monkeypatch.setattr(support, "_import_cartographer_module", imported)
     for name, label in (("repair_markdown_c0_controls_on_disk", "c0"),
                         ("normalize_beacon_comment_field_aliases_in_file", "alias"),
                         ("normalize_duplicate_ast_beacons_in_file", "duplicates"),
-                        ("map_codebase", "parse")):
+                        ("map_source_snapshot", "parse")):
         original = getattr(cartographer, name)
         def traced(*args, _original=original, _label=label, **kwargs):
             check_worker()
             calls.append(_label)
             if _label == "c0":
                 assert kwargs["claim_id"] == claimed
-                assert "cancel_check" not in kwargs, "live cancellation probe crossed into disk worker"
+                assert kwargs.get("cancel_check") is None, "live cancellation probe crossed into disk worker"
             return _original(*args, **kwargs)
         monkeypatch.setattr(cartographer, name, traced)
     control = runtime.CartoJobControl(task=asyncio.current_task())
@@ -877,6 +887,8 @@ async def test_source_preparation_keeps_known_nonfatal_hygiene_diagnostics(scrub
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exception_type", [RuntimeError, SystemExit])
 async def test_source_preparation_parse_failure_is_latched_before_caller_catches(scrubbed_runtime, monkeypatch, exception_type):
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     import nexus_map_codebase as cartographer
     from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp.models import NetworkError
@@ -884,10 +896,10 @@ async def test_source_preparation_parse_failure_is_latched_before_caller_catches
     path.write_text("def function():\n    return 1\n", encoding="utf-8")
     def failed(*args, **kwargs):
         raise exception_type("fixture parser failure")
-    monkeypatch.setattr(cartographer, "map_codebase", failed)
+    monkeypatch.setattr(cartographer, "map_source_snapshot", failed)
     control = runtime.CartoJobControl(task=asyncio.current_task())
     with runtime.carto_job_scope(job_context(scrubbed_runtime, control)):
-        with pytest.raises(NetworkError if exception_type is RuntimeError else SystemExit, match="fixture parser failure"):
+        with pytest.raises(exception_type, match="fixture parser failure"):
             await runtime.run_carto_cpu("file:source", nexus._prepare_carto_source_file,
                                         str(path), None, dry_run=True, claimed=None)
     assert control.cpu_failure is not None and control.cpu_failure[0] == "file:source"
@@ -995,8 +1007,11 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["create", "update", "diagnostic-error", "seed-error", "header-error", "dry"])
+@pytest.mark.parametrize("case", ["create", "update", "diagnostic-error", "seed-error", "header-error", "dry", "valid"])
 async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed_runtime, monkeypatch, case):
+    """Failed scopes diagnose without seeding; usable maps retain failure order."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     from types import SimpleNamespace
     import nexus_map_codebase as cartographer
     from workflowy_mcp.client import api_client_nexus as nexus, workflowy_move_reconcile as driver
@@ -1011,9 +1026,11 @@ async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed
     owner, loop_thread = asyncio.current_task(), threading.get_ident()
     def parse(*args, **kwargs):
         assert threading.get_ident() != loop_thread
+        children = [{"name": "⚠️ User heading", "note": "ordinary child"}]
+        if case not in {"seed-error", "header-error", "valid"}:
+            children.insert(0, {"name": "⚠️ Parse Error", "note": "syntax diagnostic"})
         return {"note": "missing" if case == "header-error" else "LINE COUNT: 1",
-                "children": [{"name": "⚠️ Parse Error", "note": "syntax diagnostic"},
-                             {"name": "⚠️ User heading", "note": "ordinary child"}]}
+                "children": children}
     def seed(source, target):
         assert threading.get_ident() != loop_thread
         events.append("seed")
@@ -1040,7 +1057,7 @@ async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed
         assert kwargs["source_json"]["explicitly_preserved_ids"] == ["KEPT"]
         assert kwargs["source_json"]["carto_identity_seed_report"]["preserve_count"] == 1
         events.append("reconcile")
-    monkeypatch.setattr(cartographer, "map_codebase", parse)
+    monkeypatch.setattr(cartographer, "map_source_snapshot", parse)
     monkeypatch.setattr(cartographer, "reconcile_trees_cartographer", seed)
     monkeypatch.setattr(nexus, "export_nodes_impl", export)
     monkeypatch.setattr(nexus, "get_cartographer_file_refresh_dir", lambda: scrubbed_runtime / "artifacts")
@@ -1052,13 +1069,17 @@ async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed
             with pytest.raises(NetworkError) as raised:
                 await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(client, "FILE", diagnostic_parent_id="FOLDER")
             assert ("fixture seeding failed" if case == "seed-error" else "no usable LINE COUNT") in str(raised.value.details)
-            assert events == (["diagnostic", "seed"] if case == "seed-error" else [])
+            assert events == (["seed"] if case == "seed-error" else [])
         else:
             result = await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(
                 client, "FILE", diagnostic_parent_id="FOLDER", dry_run=case == "dry",
             )
-            assert result["success"] and result["warning_count"] == 1
-            assert events == (["seed", "reconcile"] if case == "dry" else ["diagnostic", "seed", "header", "reconcile"])
+            if case == "valid":
+                assert result["success"] and result["warning_count"] == 1
+                assert events == ["seed", "header", "reconcile"]
+            else:
+                assert result["success"] is False and result["reconcile_children"] is None
+                assert events == ([] if case == "dry" else ["diagnostic"])
             assert context.job_control.cpu_failure is None, "nonfatal diagnostic write promoted to planner failure"
 
 

@@ -682,6 +682,8 @@ def _rewrite_job_file(job_file: Path, **fields) -> None:
 
 async def _assert_runner_force(env, monkeypatch, *, mode, force):
     """Observe the actual refresh call while the full real daemon pipeline executes."""
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
     method = "refresh_folder_cartographer_sync" if mode == "folder" else "refresh_file_node_beacons"
     original = getattr(env.client, method)
@@ -698,7 +700,9 @@ async def _assert_runner_force(env, monkeypatch, *, mode, force):
     assert ack["success"], ack
     await env.tasks[ack["job_id"]]
     assert calls == [force]
-    assert env.controls[ack["job_id"]].terminal_result["status"] in {"completed", "completed_with_warnings"}
+    # J-1 exposes broken.py as a failed refresh; R3 terminal joining is J-2.
+    expected = {"failed"} if mode == "folder" else {"completed", "completed_with_warnings"}
+    assert env.controls[ack["job_id"]].terminal_result["status"] in expected
     assert env.probe.sends and not env.probe.violations
 
 

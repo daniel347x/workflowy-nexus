@@ -1,9 +1,7 @@
-"""U09 joined-component witnesses; NOT tests of activated protected gestures.
+"""J joined witnesses enter real daemon FILE paths; historical controls are labeled.
 
-J replaces the ``joined`` fixture with a driver calling the real R1-R7 hooks
-under the existing grant/claim, retaining these scenario assertions. Do not mock
-the real hook under test then: only disk/Workflowy execution boundaries may be
-doubles. ComponentJoin below is deliberately a TEST-ONLY orchestrator.
+J-1 covers real source preparation, retention and physical duplicate evidence.
+The component-only controls do not claim activation of pending J-2 through J-4.
 """
 from __future__ import annotations
 
@@ -17,6 +15,8 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from n07_job_harness import real_job_environment, scrubbed_runtime, launch_real_job
+from workflowy_mcp.client import api_client_nexus as acn
 
 import markdown_roundtrip as mdr
 import nexus_map_codebase as nmc
@@ -28,13 +28,19 @@ from test_beacon_batch_local_admission import setup_batch, _run
 from test_beacon_markdown_preparation import heading
 
 
+@pytest.fixture(autouse=True)
+def _j_counterfactual(monkeypatch):
+    from j_counterfactual import install_j_counterfactual
+    install_j_counterfactual(monkeypatch)
+
+
 def _ids(nodes):
     return {str(n["id"]) for n in nodes if n.get("id")} | set().union(
         *(_ids(n.get("children") or []) for n in nodes))
 
 
-class ComponentJoin:
-    """Exact call ordering and output propagation, never a production runner."""
+class ComponentOnlyControl:
+    """Historical component-only control, never a joined production witness."""
     def __init__(self):
         self.calls, self.deleted, self.created = [], [], []
         self.existing = {}
@@ -94,9 +100,8 @@ class ComponentJoin:
 
 
 @pytest.fixture
-def joined():
-    """Retarget ONLY this driver at J; current pass means component readiness."""
-    return ComponentJoin()
+def component_only():
+    return ComponentOnlyControl()
 
 
 def _write(path, rows):
@@ -107,7 +112,8 @@ def _state(path):
     return path.read_bytes(), path.stat().st_mtime_ns
 
 
-def test_r1_r2_retention_before_seed_and_uuid_recovery(joined, tmp_path):
+def test_component_only_r1_r2_retention_control(component_only, tmp_path):
+    joined = component_only
     path = tmp_path / "retain.py"
     rows = block("python", "keep") + ["def keep():", "    return 1"]
     _write(path, rows)
@@ -131,7 +137,8 @@ def test_r1_r2_retention_before_seed_and_uuid_recovery(joined, tmp_path):
     assert good["status"] == "completed"
 
 
-def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(joined, tmp_path):
+def test_component_only_r2_r3_folder_control(component_only, tmp_path):
+    joined = component_only
     clean, corrupt_file, unreadable, new = [tmp_path / n for n in ("clean.py", "corrupt.py", "unreadable.md", "new.py")]
     _write(clean, block("python", "clean") + ["def clean():", "    return 1"])
     _write(corrupt_file, corrupt("python", 1) + ["def bad():", "    return 1"] + block("python", "good") + ["def good():", "    return 2"])
@@ -230,7 +237,8 @@ def test_r4_r7_joined_bulk_keeps_refresh_warning_and_partial_success():
     assert (result["successful"], result["failed"]) == (1, 1)
 
 
-def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(joined, tmp_path, monkeypatch):
+def test_component_only_r5_r6_publication_control(component_only, tmp_path, monkeypatch):
+    joined = component_only
     path = tmp_path / "generated.md"
     path.write_bytes(b"old disk\r\n")
     before = _state(path)
@@ -378,8 +386,12 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
     assert {r["file"] for r in manifest["u09_symbols"]} == {
         "nexus_map_codebase.py", "src/workflowy_mcp/beacon_refresh_support.py", "src/workflowy_mcp/server.py"}
     integration = (root / "docs/BEACON-ROBUSTNESS-INTEGRATION.md").read_text()
-    # "worktree" is the certified branch record; "merged" is this tree after
-    # main merged in. Until J joins R1-R7, every protected body is main's.
+    # "worktree" and "main" are historical; "merged" is the joined live tree.
+    from test_cut_2b_fences import J_CHANGED, j_sources, verify_j_register
+    assert J_CHANGED == {"mgp.run_markdown_generate_pipeline", "acn.refresh_file_node_beacons",
+                         "acn._prepare_carto_source_file", "acn._plan_carto_file_refresh",
+                         "acn.refresh_folder_cartographer_sync"}
+    verify_j_register(j_sources(), manifest)
     for row in manifest["protected"]:
         versions = row["versions"]
         assert versions["a345dc7"].get("body_sha256") == versions["worktree"].get("body_sha256")
@@ -402,7 +414,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
             actual = definition_record((root / row["file"]).read_text(encoding="utf-8"), current["qualname"])
             for field in ("range", "body_sha256", "sha256", "ast_sha256"):
                 assert current[field] == actual[field], (row["key"], field)
-            if row["key"] == "mgp.run_markdown_generate_pipeline":
+            if row["key"] in J_CHANGED:
                 assert current["body_sha256"] != versions["main"]["body_sha256"], row["key"]
             else:
                 assert current["body_sha256"] == versions["main"]["body_sha256"], row["key"]
@@ -411,6 +423,14 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
     assert transfer["base"]["sha256"] == transfer["current"]["sha256"]
     assert "§3/§11.2" in transfer["destination"]
     by_file = {}
+    assert len(manifest["program_symbols"]) == 712
+    component_row = next(row for row in manifest["program_symbols"]
+                         if row["file"] == "src/workflowy_mcp/beacon_refresh_support.py"
+                         and row["symbol"] == "prepare_beacon_source")
+    component_actual = definition_record(Path(support.__file__).read_text(), "prepare_beacon_source")
+    assert component_actual["body_sha256"] == "4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec"
+    for field in ("range", "sha256", "body_sha256", "ast_sha256"):
+        assert component_row["current"][field] == component_actual[field]
     for row in manifest["program_symbols"]:
         assert row["units"] and row["disposition"] in {"added", "removed", "changed"}
         by_file.setdefault(row["file"], []).append(row)
@@ -441,12 +461,287 @@ def test_components_have_no_parallel_source_or_execution_authority_and_docs_matc
     assert not any(n.name.startswith(("parse_", "scan_", "plan_", "analyze_")) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
     docs = {p.name: p.read_text() for p in (root / "docs").glob("BEACON-*.md")}
     for name in ("BEACON-ROBUSTNESS.md", "BEACON-ROBUSTNESS-INTEGRATION.md"):
-        assert "component-ready" in docs[name].lower()
+        assert "component-ready" in docs[name].lower()  # historical U09 boundary
         flat = " ".join(docs[name].split())
-        assert "outside this program" in flat and "before merge" in flat
+        assert "J-1" in flat and "J-2" in flat and "J-4" in flat
     integration = docs["BEACON-ROBUSTNESS-INTEGRATION.md"]
     assert {int(n) for n in re.findall(r"^> R([1-7]) ", integration, flags=re.M)} == set(range(1, 8))
     assert "source_changed_since_plan" in docs["BEACON-ROBUSTNESS.md"]
     assert "no mocks of the hook under test" in integration
     assert "What the curation run depends on:" in docs["BEACON-ROBUSTNESS.md"]
     assert "What only J adds:" in docs["BEACON-ROBUSTNESS.md"]
+
+
+async def _joined_file_job(env, *, preparation=None):
+    """Real admission, scheduling, execution and one exit; only HTTP is fake."""
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp import carto_job_governance as gov
+    async with cache_operation_boundary(env.client, "j:joined-file-front"):
+        initial = gov.compute_footprint(str(env.repo / "source.py"), env.ids["file"],
+                                        current_operation_cache().view.nodes_by_id, kind="file") if preparation else None
+        ack = await srv._start_carto_refresh_job(env.ids["file"], "file", {"force": True},
+                                                preparation=preparation, initial_footprint=initial)
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    assert not env.probe.violations, env.probe.violations
+    return env.controls[ack["job_id"]].terminal_result
+
+
+def _observe_joined_file(monkeypatch):
+    """Pass-through observer: the original protected body executes every call."""
+    rows = []
+    original = acn.WorkFlowyClientNexus.refresh_file_node_beacons
+    async def observed(*args, **kwargs):
+        row = await original(*args, **kwargs)
+        rows.append(row)
+        return row
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons", observed)
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_r1_r2_retention_before_seed_and_uuid_recovery(real_job_environment, monkeypatch):
+    """Real FILE failure, restore and valid empty under one actual job claim."""
+    env = real_job_environment
+    path = env.repo / "source.py"
+    good = b"def existing():\n    return 1\n\ndef obsolete():\n    return 2\n"
+    path.write_bytes(good + b"def broken(:\n")
+    before = _state(path)
+    old = {key: copy.deepcopy(env.probe.nodes[env.ids[key]]) for key in ("file", "symbol", "obsolete")}
+    seeds = []
+    original_seed = nmc.reconcile_trees_cartographer
+    def seed(*args, **kwargs):
+        if kwargs.get("_run_identity_seed", True):
+            seeds.append(args[0])
+        return original_seed(*args, **kwargs)
+    monkeypatch.setattr(nmc, "reconcile_trees_cartographer", seed)
+    async def prepare(payload, selection):
+        claim = payload["_claim_id"]
+        failed = await env.client.refresh_file_node_beacons(env.ids["file"], carto_claim_id=claim, force=True)
+        assert failed["status"] == "failed" and failed["preserve_existing"]
+        assert failed["reconcile_children"] is None and seeds == [] and env.probe.sends == []
+        assert set(failed["retained_uuids"]) == {env.ids["symbol"], env.ids["obsolete"]}
+        assert any(f["code"] == "mapper_parse_error" for f in failed["findings"])
+        assert _state(path) == before
+        assert all(env.probe.nodes[env.ids[key]] == value for key, value in old.items())
+        path.write_bytes(good)
+        restored = await env.client.refresh_file_node_beacons(env.ids["file"], carto_claim_id=claim, force=True)
+        assert restored["success"] and restored["status"] == "refreshed"
+        assert env.ids["symbol"] in env.probe.nodes and env.ids["obsolete"] in env.probe.nodes
+        assert len(seeds) == 1 and restored["reconcile_report"] == seeds[0].get("_beacon_reconcile_report", {})
+        path.write_bytes(b"")
+        empty = await env.client.refresh_file_node_beacons(env.ids["file"], carto_claim_id=claim, force=True)
+        assert empty["reconcile_children"] == [] and empty["preserve_existing"] is False
+        assert env.ids["symbol"] not in env.probe.nodes and env.ids["obsolete"] not in env.probe.nodes
+    terminal = await _joined_file_job(env, preparation=prepare)
+    assert terminal["status"] in {"completed", "completed_with_warnings"}, terminal
+
+
+@pytest.mark.asyncio
+async def test_r2_physical_duplicate_delegate_includes_unmapped_copy(real_job_environment, monkeypatch):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    _write(path, block("python", "twice") + ["def existing():", "    return 1", ""] +
+           block("python", "twice") + ["value = 2"])
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    row = rows[-1]
+    occurrences = row["duplicate_source_beacon_ids"]["twice"]
+    assert len(occurrences) == 2 and occurrences[0]["line"] < occurrences[1]["line"]
+    warnings = [w for w in row["warnings"] if w.get("type") == "duplicate_source_beacon_id"]
+    assert len(warnings) == 1 and warnings[0]["matches"] == occurrences
+    assert any(f["code"] == "block_not_mapped" for f in row["findings"])
+
+
+@pytest.mark.asyncio
+async def test_real_seeded_root_ambiguity_report_reaches_file_result(real_job_environment, monkeypatch):
+    """Real mapper and U03 twins generate the report after preparation finished."""
+    from n05_region_harness import publish_fixture_nodes
+    env = real_job_environment
+    path = env.repo / "source.py"
+    _write(path, (block("python", "shared") + ["def twin():", "    return 1", ""]) * 2 +
+           ["def safe():", "    return 3"])
+    nodes = [dict(n) for n in env.initial_nodes]
+    for node in nodes:
+        if node["id"] in {env.ids["symbol"], env.ids["obsolete"]}:
+            node.update(name="ƒ twin() 🔱 #one #two", note="AST_QUALNAME: twin\n\nBEACON (AST)\nid: shared\n")
+    env.probe.nodes = {n["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **n} for n in nodes}
+    publish_fixture_nodes(env.client, nodes)
+    reports = []
+    original_seed = nmc.reconcile_trees_cartographer
+    def seeded(source, target, **kwargs):
+        value = original_seed(source, target, **kwargs)
+        if kwargs.get("_run_identity_seed", True):
+            reports.append(copy.deepcopy(source.get("_beacon_reconcile_report") or {}))
+        return value
+    monkeypatch.setattr(nmc, "reconcile_trees_cartographer", seeded)
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    row = rows[-1]
+    assert len(reports) == 1 and reports[0]["ambiguous_count"] == 2
+    assert row["success"] and row["ambiguous_count"] == 2
+    assert row["reconcile_report"] == reports[0]
+    assert row["reconcile_report"]["ambiguous_count"] == 2
+    assert row["ambiguities"] == row["reconcile_report"]["ambiguous"]
+    assert all(r["beacon_id"] == "shared" for r in row["ambiguities"])
+    assert any("safe()" in str(n["name"]) for n in env.probe.nodes.values())
+
+
+@pytest.mark.asyncio
+async def test_r2_final_map_check_and_advisory_error_share_one_observation(real_job_environment, monkeypatch):
+    env = real_job_environment
+    rows = _observe_joined_file(monkeypatch)
+    seen = []
+    original = nmc.map_source_snapshot
+    def mapped(snapshot, **kwargs):
+        seen.append(("map", snapshot.sha256))
+        return original(snapshot, **kwargs)
+    def check(snapshot, **kwargs):
+        seen.append(("check", snapshot.sha256))
+        raise ArithmeticError("joined advisory check failure")
+    monkeypatch.setattr(nmc, "map_source_snapshot", mapped)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", check)
+    await _joined_file_job(env)
+    row = rows[-1]
+    assert row["success"] and row["status"] == "refreshed"
+    assert seen == [("map", row["file_sha256"]), ("check", row["file_sha256"])]
+    assert row["analysis_error"]["exception"] == "ArithmeticError"
+    assert [f["code"] for f in row["findings"]] == ["check_failed"]
+    assert any(n["name"].startswith("ƒ added") for n in env.probe.nodes.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous,missing", [(False, False), (True, False), (False, True)],
+                         ids=["localized", "ambiguous-whole-file", "no-old-failed-section"])
+async def test_vue_joined_failure_keeps_failed_scope_and_updates_healthy_section(real_job_environment, monkeypatch, ambiguous, missing):
+    """Literal HTTP/cache fixture setup; real parse/seed/reconcile and sends."""
+    from n05_region_harness import node_uuid, publish_fixture_nodes
+    env = real_job_environment
+    path = env.repo / "sections.vue"
+    path.write_bytes(b"<script>\nfunction first() {}\n</script>\n<script setup>\nfunction second() {}\n</script>\n")
+    section, symbol, duplicate = [node_uuid("j-vue-" + name) for name in ("section", "symbol", "duplicate")]
+    nodes = [dict(n) for n in env.initial_nodes if n["id"] not in {env.ids["symbol"], env.ids["obsolete"]}]
+    next(n for n in nodes if n["id"] == env.ids["file"])["note"] = "Path: sections.vue"
+    if not missing:
+        nodes.extend([{"id": section, "name": "script", "note": "VUE_SECTION: script_element\nVUE_START_TAG: <script>", "parent_id": env.ids["file"]},
+                      {"id": symbol, "name": "first", "note": "AST_QUALNAME: first", "parent_id": section}])
+    if ambiguous:
+        nodes.append({"id": duplicate, "name": "other script", "note": "VUE_SECTION: script_element\nVUE_START_TAG: <script>", "parent_id": env.ids["file"]})
+    # Fixture construction only, before admission; no production hook is replaced.
+    env.probe.nodes = {n["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **n} for n in nodes}
+    publish_fixture_nodes(env.client, nodes)
+    old = copy.deepcopy(env.probe.nodes)
+    original = nmc.JsTsOutlineContext.from_source
+    def fail_one(**kwargs):
+        if "first" in kwargs["source_text"]:
+            raise ValueError("one joined section parser")
+        return original(**kwargs)
+    monkeypatch.setattr(nmc.JsTsOutlineContext, "from_source", fail_one)
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    row = rows[-1]
+    if not missing:
+        assert env.probe.nodes[section] == old[section] and env.probe.nodes[symbol] == old[symbol]
+    assert not any(acn._is_cartographer_parse_error_sentinel(str(n["name"])) for n in env.probe.nodes.values())
+    assert any(f["code"] == "mapper_parse_error" for f in row["findings"])
+    if ambiguous:
+        assert row["status"] == "failed" and row["preserve_existing"] and env.probe.sends == []
+        assert env.probe.nodes == old
+    else:
+        assert row["status"] == "partial_section"
+        assert row["sections"][0]["existing_uuid"] == (None if missing else section)
+        assert any("second()" in str(n["name"]) for n in env.probe.nodes.values())
+
+
+@pytest.mark.asyncio
+async def test_r2_discovered_file_uses_claimed_preparation_and_keeps_unreadable_row(real_job_environment, monkeypatch):
+    env = real_job_environment
+    bad, good = env.repo / "unreadable.md", env.repo / "hygiene.py"
+    bad.write_bytes(b"\xffnot UTF8\n")
+    _write(good, block("python", "fresh") + ["def fresh():", "    return 3"])
+    good.write_bytes(good.read_bytes().replace(b"comment=Own fresh.,", b"comments=Own fresh.,"))
+    before = _state(bad)
+    rows = []
+    original = acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync
+    async def observed(*args, **kwargs):
+        row = await original(*args, **kwargs)
+        rows.append(row)
+        return row
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "refresh_folder_cartographer_sync", observed)
+    ack = await launch_real_job(env, "folder")
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    outcomes = {Path(row["file"]).name: row for row in rows[-1]["new_file_outcomes"]}
+    assert outcomes[bad.name]["status"] == "failed" and outcomes[bad.name]["error_kind"] == "not_utf8"
+    assert outcomes[bad.name]["findings"][0]["code"] == "file_unreadable"
+    assert _state(bad) == before
+    assert not any(str(n["name"]).endswith("unreadable.md") for n in env.probe.nodes.values())
+    assert outcomes[good.name]["status"] == "refreshed" and outcomes[good.name]["repair_outcomes"]
+    assert b"comments=" not in good.read_bytes() and b"comment=Own fresh.," in good.read_bytes()
+    assert any(str(n["name"]).endswith("hygiene.py") for n in env.probe.nodes.values())
+    assert not env.probe.violations
+
+
+@pytest.mark.asyncio
+async def test_br02_joined_external_save_has_one_final_map_check_and_no_hygiene_retry(real_job_environment, monkeypatch):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    _write(path, block("python", "existing") + ["def existing():", "    return 1"])
+    path.write_bytes(path.read_bytes().replace(b"comment=", b"comments="))
+    external = b"def existing():\n    return 7\n\ndef editor_added():\n    return 8\n"
+    publish = nmc.commit_beacon_edit_plan
+    attempts, groups = [], []
+    def external_save(plan, **kwargs):
+        attempts.append(plan)
+        path.write_bytes(external)
+        return publish(plan, **kwargs)
+    def group(*args, **kwargs):
+        groups.append(args)
+        raise AssertionError("CAS refusal must end optional hygiene")
+    monkeypatch.setattr(nmc, "commit_beacon_edit_plan", external_save)
+    monkeypatch.setattr(nmc, "normalize_duplicate_ast_beacons_in_file", group)
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    row = rows[-1]
+    assert row["success"] and path.read_bytes() == external
+    assert len(attempts) == 1 and groups == []
+    assert row["repair_outcomes"][0]["error_kind"] == "source_changed_since_plan"
+    assert row["file_sha256"] == hashlib.sha256(external).hexdigest()
+    assert any("editor_added()" in str(n["name"]) for n in env.probe.nodes.values())
+
+
+@pytest.mark.asyncio
+async def test_many_candidates_joined_file_does_not_multiply_final_analysis(real_job_environment, monkeypatch):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    path.write_bytes(b"\n".join(("\n".join(block("python", f"many-{i}") +
+                                          [f"def many_{i}():", "    return 1", ""])).encode()
+                               for i in range(533)))
+    seen = []
+    original = support.analyze_beacon_snapshot
+    def analyze(snapshot, **kwargs):
+        seen.append(snapshot.sha256)
+        return original(snapshot, **kwargs)
+    monkeypatch.setattr(support, "analyze_beacon_snapshot", analyze)
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    assert rows[-1]["success"] and seen == [rows[-1]["file_sha256"]]
+    assert sum(str(n["name"]).startswith("ƒ many_") for n in env.probe.nodes.values()) == 533
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape,number", [("opening", 14), ("closing", 7), ("unterminated", 1), ("stray_bracket", 4)])
+async def test_claimed_file_four_corrupt_shapes_leave_healthy_mapping_usable(real_job_environment, monkeypatch, shape, number):
+    env = real_job_environment
+    path = env.repo / "source.py"
+    bad = corrupt("python", number)
+    _write(path, bad + ["def broken_metadata():", "    return 0", ""] +
+           block("python", "existing") + ["def existing():", "    return 1"])
+    before = _state(path)
+    rows = _observe_joined_file(monkeypatch)
+    await _joined_file_job(env)
+    row = rows[-1]
+    assert row["success"] and env.ids["symbol"] in env.probe.nodes
+    assert row["status"] == "refreshed" and _state(path) == before
+    if shape != "stray_bracket":
+        assert row["findings"] and any(f["beacon_id"] != "existing" for f in row["findings"])

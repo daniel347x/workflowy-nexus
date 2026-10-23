@@ -5379,54 +5379,13 @@ def _detect_duplicate_ether_beacon_ids(
 #   role=_detect_duplicate_source_beacon_ids(nodes),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,carto-fwd-source,
 #   kind=ast,
-#   comment=Current-disk duplicate-beacon-id detector for F12+1 warnings. Traverses the freshly parsed Cartographer source tree (not the pre-refresh Workflowy export) and groups generated BEACON ids so warnings describe this run's on-disk file state with no one-refresh lag.,
+#   comment=Delegates F12 duplicate warnings to the prepared final observation's physical occurrences including unmapped copies; no mapped-note walk or second source observation.,
 # ]
 def _detect_duplicate_source_beacon_ids(
-    nodes: list[dict[str, Any]] | dict[str, Any] | None,
+    prepared: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return duplicate beacon ids in the CURRENT disk-derived source tree.
-
-    This is the warning detector F12+1 actually needs. The older
-    ``_detect_duplicate_ether_beacon_ids`` reads the pre-refresh Workflowy
-    export, which can be one reconcile behind disk: it misses a duplicate that
-    was just introduced on disk, then reports that same duplicate one run later
-    after disk has already been fixed. Here we instead traverse the freshly
-    parsed Cartographer source tree (the tree built from disk for this run) and
-    group nodes by the BEACON id embedded in their generated note.
-    """
-    roots: list[dict[str, Any]]
-    if isinstance(nodes, dict):
-        roots = [nodes]
-    elif isinstance(nodes, list):
-        roots = nodes
-    else:
-        roots = []
-
-    groups: dict[str, list[dict[str, Any]]] = {}
-
-    def _walk(node: dict[str, Any], path: list[str]) -> None:
-        if not isinstance(node, dict):
-            return
-        name = str(node.get("name") or "")
-        cur_path = path + ([name] if name else [])
-        note = node.get("note") or node.get("no") or ""
-        bid = _extract_beacon_id_from_note_local(str(note))
-        if bid:
-            groups.setdefault(bid, []).append(
-                {
-                    "name": name,
-                    "path": " > ".join(cur_path),
-                }
-            )
-        for child in node.get("children") or []:
-            if isinstance(child, dict):
-                _walk(child, cur_path)
-
-    for root in roots:
-        if isinstance(root, dict):
-            _walk(root, [])
-
-    return {bid: rows for bid, rows in groups.items() if len(rows) > 1}
+    """Return the component's physical duplicate projection, or unavailable {}."""
+    return prepared.get("duplicate_source_beacon_ids") or {}
 
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
 # for the canonical, fuller explanation).
@@ -6394,10 +6353,10 @@ def _carto_list_node_values(nodes):
 #   id=carto-runtime@prepare-source-file,
 #   slice_labels=ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=Data-only source phase for the N07 file pipeline: lazily imports the existing parser and sequentially performs only real-run claimed C0 alias and duplicate hygiene then parsing and an owned children copy; known nonfatal normalization diagnostics return as data and no live cancel callback client or cache enters this worker.,
+#   comment=Delegates the joined data-only source phase to Beacon preparation once; returns the complete final observation and compatibility children beside owned messages with no live task client or cancellation callback in the CPU worker.,
 # ]
 def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
-    """Prepare owned parse data; the task observes cancellation around the join.
+    """Prepare one final map/check observation and complete findings as data.
 
     ``claimed`` is the existing opaque claim ID, not a new admission proof.
     The caller must hold the job's complete grant before this disk phase.
@@ -6405,42 +6364,14 @@ def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
     after the exact data future finishes, as required by N07's CPU contract.
     """
     import copy
-    try:
-        cartographer = _import_cartographer_module()
-    except Exception as e:  # noqa: BLE001
-        raise NetworkError(f"Failed to import nexus_map_codebase in incremental scaffold: {e}") from e
-
+    from ..beacon_refresh_support import prepare_beacon_source
     messages = []
-    if (not dry_run and claimed and str(path).lower().endswith((".md", ".markdown"))
-            and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")):
-        # This callback appends to this worker's owned data list, never to a
-        # live task/client. Cancellation cannot interrupt an in-flight disk phase.
-        cartographer.repair_markdown_c0_controls_on_disk(
-            path, claim_id=str(claimed), log_callback=messages.append,
-        )
-    try:
-        if not dry_run and claimed and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file"):
-            result = cartographer.normalize_beacon_comment_field_aliases_in_file(path)
-            if isinstance(result, dict) and result.get("changed"):
-                messages.append("refresh_file_node_beacons: normalized beacon key alias "
-                                f"comments= -> comment= in {path}")
-    except Exception as e:  # noqa: BLE001
-        messages.append("refresh_file_node_beacons: comment-field alias normalization failed "
-                        f"for {path}: {e}")
-    try:
-        if not dry_run and claimed and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file"):
-            result = cartographer.normalize_duplicate_ast_beacons_in_file(path)
-            if isinstance(result, dict) and result.get("changed"):
-                messages.append("refresh_file_node_beacons: normalized duplicate AST beacons "
-                                f"in {path}: {result}")
-    except Exception as e:  # noqa: BLE001
-        messages.append("refresh_file_node_beacons: duplicate AST beacon normalization failed "
-                        f"for {path}: {e}")
-    try:
-        file_map = cartographer.map_codebase(path, repo_root=repo_root)
-    except Exception as e:  # noqa: BLE001
-        raise NetworkError(f"Cartographer map_codebase failed for {path} (incremental scaffold): {e}") from e
-    return {"file_map": file_map, "new_children": copy.deepcopy(file_map.get("children") or []),
+    prepared = prepare_beacon_source(
+        path, dry_run=dry_run, claim_id=claimed, repo_root=repo_root,
+        log_callback=messages.append,
+    )
+    return {**prepared, "prepared": prepared, "file_map": prepared["map"],
+            "new_children": copy.deepcopy(prepared["map"].get("children") or []),
             "messages": messages}
 
 
@@ -6528,15 +6459,16 @@ def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, sourc
 #   id=carto-runtime@plan-file-refresh,
 #   slice_labels=ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=Runs FILE header comparisons parse-sentinel matching duplicate diagnostics and identity seeding on owned data; yields each existing diagnostic write before later seeding so the owning loop retains original send and failure order; returns the exact source plan without a client or callback.,
+#   comment=Projects prepared retention before FILE headers or seeding; failed scopes never become empty replacement plans and healthy sections retain failed UUIDs. Uses physical duplicate evidence and returns the actual seeded root's ambiguity report on owned data.,
 # ]
 def _plan_carto_file_refresh(parsed, ether_tree, metadata):
-    """Sequential data planner; fulfill each diagnostic yield before resuming.
+    """Project retention first, then sequentially plan only usable scopes.
 
     The yield preserves earlier diagnostic writes if later seeding fails. No
     client or write callback enters the frame, including on no-op/dry runs.
     """
     cartographer = _import_cartographer_module()
+    from ..beacon_refresh_support import beacon_refresh_projection
     file_map, new_children = parsed["file_map"], parsed["new_children"]
     file_node_id, file_node = metadata["file_node_id"], metadata["file_node"]
     note_text, source_path = metadata["note_text"], metadata["source_path"]
@@ -6557,24 +6489,12 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
     if ether_root is None:
         ether_root = {"id": str(file_node_id), "name": file_node.get("name"),
                       "note": note_text, "children": []}
+    prepared = parsed["prepared"]
+    policy = beacon_refresh_projection(prepared, existing_children=ether_root.get("children") or [])
+    if policy["reconcile_children"] is not None:
+        new_children = policy["reconcile_children"]
     pending_file_note = None
     merged_file_note = None
-    if eligible_file_header_refresh:
-        fresh_map_note = str(file_map.get("note") or "")
-        match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", fresh_map_note, re.MULTILINE)
-        if match is None:
-            raise NetworkError(
-                "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
-                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
-            )
-        merged_file_note = _merge_file_note_header(note_text, int(match.group(1)), pending_path_segment)
-        if merged_file_note is None:
-            raise NetworkError(
-                "refresh_file_node_beacons: FILE header merge refused the existing note "
-                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
-            )
-        if merged_file_note != note_text:
-            pending_file_note = merged_file_note
     if diagnostic_parent_id and new_children:
         parse_error_nodes, kept_children = [], []
         for child in new_children:
@@ -6601,6 +6521,26 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
                                 existing_id = str(node.get("id"))
                                 break
                     yield {"existing_id": existing_id, "diag_name": diag_name, "diag_note": diag_note}
+    if policy["reconcile_children"] is None:
+        return {"source_json": None, "pending_file_note": None,
+                "warnings": policy["warnings"], "projection": policy,
+                "header_freshness": {"available": False, "reason": "source_outline_unavailable"}}
+    if eligible_file_header_refresh:
+        fresh_map_note = str(file_map.get("note") or "")
+        match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", fresh_map_note, re.MULTILINE)
+        if match is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        merged_file_note = _merge_file_note_header(note_text, int(match.group(1)), pending_path_segment)
+        if merged_file_note is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: FILE header merge refused the existing note "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        if merged_file_note != note_text:
+            pending_file_note = merged_file_note
     source_root = {"name": file_node.get("name") or "",
                    "note": merged_file_note if merged_file_note is not None else note_text,
                    "children": new_children}
@@ -6613,7 +6553,7 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
             display_path = None
         if not display_path:
             display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
-        for beacon_id, rows in _detect_duplicate_source_beacon_ids(source_root).items():
+        for beacon_id, rows in _detect_duplicate_source_beacon_ids(prepared).items():
             message = (
                 f"Duplicate beacon id {beacon_id!r} appears {len(rows)} times in "
                 f"the current disk parse of {display_path}. F12 identity-matches "
@@ -6639,6 +6579,11 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
             cartographer.reconcile_trees(source_root, ether_root)
     except Exception as exc:  # noqa: BLE001
         raise NetworkError(f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {exc}") from exc
+    # The U03 report belongs to this seeded root, not the pre-seed file_map.
+    seeded_policy = beacon_refresh_projection({**prepared, "map": source_root},
+                                             existing_children=ether_root.get("children") or [])
+    policy.update({key: seeded_policy[key] for key in
+                   ("reconcile_report", "ambiguities", "ambiguous_count")})
     carto_identity_seed_report = {}
     try:
         seed_report = source_root.get("_carto_identity_seed_report")
@@ -6671,7 +6616,7 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
             f"for file_node_id={file_node_id}: {exc}", "BEACON",
         )
     original_ids_seen = {str(node.get("id")) for node in flat_nodes if node.get("id")}
-    explicitly_preserved_ids = set()
+    explicitly_preserved_ids = set(policy["retained_uuids"])
     try:
         for node_id in carto_identity_seed_report.get("preserve_ids", []) or []:
             if node_id:
@@ -6683,7 +6628,9 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
                    "original_ids_seen": sorted(original_ids_seen),
                    "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
                    "carto_identity_seed_report": carto_identity_seed_report}
-    return {"source_json": source_json, "pending_file_note": pending_file_note, "warnings": refresh_warnings}
+    return {"source_json": source_json, "pending_file_note": pending_file_note,
+            "warnings": policy["warnings"] + refresh_warnings, "projection": policy,
+            "header_freshness": {"available": True}}
 
 
 def _advance_carto_file_plan(plan):
@@ -16781,7 +16728,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Shared per-file F12+1 primitive joins facts hierarchy source planning list-model serialization and ordered task-local artifacts on its same-authority immutable view; original list sends remain on-loop then their exclusively returned values serialize off-loop. Paths-only sink and weave scope reset in finally. U5 root validity rerouting threshold force and eligible preserved-suffix header-count rules stay unchanged.,
+    #   comment=Prepares one final source observation and executes its retention policy before headers or descendant reconcile; keeps failed scopes and UUIDs intact while usable scopes proceed under the existing view and grant. Complete preparation findings and seeded ambiguity data return beside legacy counters.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16798,6 +16745,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """Incremental, beacon-aware per-file refresh (F12).
 
         CURRENT BEHAVIOR:
+        - Returns failed-source retention as structured data without updating
+          the FILE note or seeding/reconciling the failed scope; partial Vue
+          refreshes protect the identified failed section's existing UUIDs.
         - Builds a per-file NEXUS-style JSON (terrain/gem-like) shaped for
           ``workflowy_move_reconcile.reconcile_tree``.
         - Invokes ``reconcile_tree(...)`` with create/update/delete/move wrappers
@@ -16973,6 +16923,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             source_json = item["source_json"]
             pending_file_note = item["pending_file_note"]
             refresh_warnings = item["warnings"]
+            prepared_data = {key: value for key, value in parsed["prepared"].items()
+                             if key not in {"snapshot", "analysis_inputs", "map"}}
+            projection = item["projection"]
+            if source_json is None:
+                return {**prepared_data, **projection, "projection": projection,
+                        "success": False, "status": "failed", "dry_run": dry_run,
+                        "file_node_id": str(file_node_id), "source_path": source_path,
+                        "error": prepared_data.get("error") or "Source outline unavailable; existing symbols retained",
+                        "header_freshness": item["header_freshness"],
+                        "nodes_created": 0, "nodes_updated": 0, "nodes_deleted": 0,
+                        "nodes_moved": 0, "api_calls": 0,
+                        "warning_count": len(refresh_warnings)}
 
             # Task paths are explicit; a nonjob caller uses the ordinary default,
             # never another task's process environment. The owned source is not
@@ -17284,7 +17246,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except (APIResponseError, OperationCancelledError) as e:
             # A permanent API 4xx or explicit CARTO cancellation is not an
             # incremental-algorithm failure. No alternate rebuild path can heal
-            # it; propagate immediately so the detached job finalizes.
+            # it; propagate immediately so the owning daemon task finalizes.
             log_event(
                 "refresh_file_node_beacons incremental path stopped without fallback "
                 f"(file_node_id_effective={file_node_id}): {e}",
@@ -17297,7 +17259,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             tb = traceback.format_exc()
             # Fail loud. Preserve the complete probe and traceback on the raised
-            # error so the detached worker records actionable job diagnostics.
+            # error so the owning daemon task records actionable diagnostics.
             incremental_probe = {
                 "success": False,
                 "error": str(e),
@@ -17323,6 +17285,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # 8) The only successful terminal path returns the incremental result.
         if incremental_probe is not None and incremental_probe.get("success"):
             result: dict[str, Any] = {
+                **prepared_data,
+                **projection,
+                "projection": projection,
+                "status": "partial_section" if projection["state"] == "partial_section" else "refreshed",
                 "success": True,
                 "file_node_id": incremental_probe.get("file_node_id_effective"),
                 "source_path": incremental_probe.get("source_path"),
@@ -17331,6 +17297,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             }
             stats = incremental_probe.get("stats")
             if isinstance(stats, dict):
+                result["changed"] = bool(prepared_data.get("changed") or
+                                         any(stats.get(key) for key in
+                                             ("nodes_created", "nodes_updated", "nodes_deleted", "nodes_moved")))
                 result.update(
                     {
                         "nodes_created": stats.get("nodes_created"),
@@ -17342,7 +17311,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
             # Surface any non-fatal warnings (e.g. intra-file duplicate beacon
-            # ids) so the folder aggregator + weave_worker can escalate the
+            # ids) so the folder aggregator + terminal adapter can escalate the
             # CARTO job to completed_with_warnings for the widget status bar.
             if refresh_warnings:
                 result["warnings"] = refresh_warnings
@@ -17505,7 +17474,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder-subtree F12+1 sync joins owned topology migration ignore reload disk walk and create planning under its existing complete grant; sends and task-local progress or relpath state stay on-loop and restart stops only at complete group heads with real counters retained. Original root-validity threshold force dry-run and ignore rules remain; data workers never receive a client cache publisher or cancel callback.,
+    #   comment=Folder sync retains existing topology and grant boundaries; discovered files use the same claimed final source preparation and retention projection before subtree creation. New-file preparation and failure evidence survives beside existing counters; sends and cancellation remain loop-owned.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17530,6 +17499,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           using the Cartographer whitelist and creates FILE nodes in
           Workflowy for any on-disk files not represented in the subtree,
           creating intermediate FOLDER nodes as needed.
+        - Newly discovered files use claimed preparation and return their
+          complete findings; unavailable outlines never create sentinel FILEs.
 
         This is effectively a "direct Cartographer sync" for the subtree
         rooted at folder_node_id.
@@ -17600,7 +17571,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         refresh_errors = plan["refresh_errors"]
         # Aggregated non-fatal per-file WARNINGS (e.g. intra-file duplicate
         # beacon ids from refresh_file_node_beacons). Propagated into the folder
-        # result so the weave_worker can escalate the CARTO job to
+        # result so the terminal adapter can escalate the CARTO job to
         # completed_with_warnings for the widget status bar.
         refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
@@ -17662,6 +17633,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ignored_disk_files = 0
         new_files_created = 0
         new_folders_created = 0
+        new_file_outcomes = []
         folder_context = current_carto_job_context()
 
         async def folder_boundary(phase, *, restart_boundary=False, current_file=None):
@@ -18122,20 +18094,36 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             )
 
                     try:
-                        # H's new-file branch parsed without persistent claimed
-                        # hygiene; reuse the source phase with that same gate.
+                        from ..beacon_refresh_support import beacon_refresh_projection
                         parsed = await run_carto_cpu("folder:new-source", _prepare_carto_source_file,
-                                                     file_path, root_path, dry_run=False, claimed=None)
+                                                     file_path, root_path, dry_run=False, claimed=carto_claim_id)
+                        policy = await run_carto_cpu("folder:new-retention", beacon_refresh_projection,
+                                                     parsed["prepared"], existing_children=())
+                        row = {key: value for key, value in parsed["prepared"].items()
+                               if key not in {"snapshot", "analysis_inputs", "map"}}
+                        row.update(policy, new_file=True)
+                        new_file_outcomes.append(row)
+                        if policy["reconcile_children"] is None:
+                            row.update(status="failed", success=False)
+                            refresh_errors.append(f"Source outline unavailable for new file {file_path}; no FILE created")
+                            continue
                         file_map = parsed["file_map"]
+                        file_map["children"] = policy["reconcile_children"]
                     except Exception as e:  # noqa: BLE001
                         log_event(
                             f"refresh_folder_cartographer_sync: map_codebase failed for {file_path}: {e}",
                             "BEACON",
                         )
+                        new_file_outcomes.append({"file": str(file_path), "new_file": True,
+                                                  "status": "failed", "changed": False,
+                                                  "findings": [], "warnings": [], "events": [], "error": str(e)})
+                        refresh_errors.append(f"Source preparation failed for new file {file_path}: {e}")
                         continue
 
                     await _create_subtree(parent_uuid, file_map)
                     new_files_created += 1
+                    row.update(status="partial_section" if policy["state"] == "partial_section" else "refreshed",
+                               success=True, changed=True)
                     await folder_boundary("folder:create-file-complete")
 
                 # Mark nodes-export cache dirty for the folder subtree
@@ -18181,6 +18169,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "disk_files_only_on_disk": len(only_on_disk_keys) if disk_scan_performed else 0,
             "new_files_created": new_files_created,
             "new_folders_created": new_folders_created,
+            "new_file_outcomes": new_file_outcomes,
             "files_deleted": files_deleted,
         }
 
