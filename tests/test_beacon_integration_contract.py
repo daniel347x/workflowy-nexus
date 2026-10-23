@@ -745,3 +745,42 @@ async def test_claimed_file_four_corrupt_shapes_leave_healthy_mapping_usable(rea
     assert row["status"] == "refreshed" and _state(path) == before
     if shape != "stray_bracket":
         assert row["findings"] and any(f["beacon_id"] != "existing" for f in row["findings"])
+
+
+@pytest.mark.asyncio
+async def test_br09_existing_markdown_file_retention_uses_real_job_claim(real_job_environment, monkeypatch):
+    """C03 through real admission/claim/CPU/terminal, with all existing UUIDs."""
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    env = real_job_environment
+    path = env.repo / "doc.md"
+    path.write_bytes(b"# Doc\n\ncaf\xe9\n")
+    before, old = _state(path), copy.deepcopy(env.probe.nodes)
+    claims, prepared_rows, seeds = [], [], []
+    original_prepare, original_seed = acn._prepare_carto_source_file, nmc.reconcile_trees_cartographer
+    def prepare(*args, **kwargs):
+        value = original_prepare(*args, **kwargs)
+        claims.append(kwargs["claimed"])
+        prepared_rows.append(value["prepared"])
+        return value
+    def seeded(*args, **kwargs):
+        seeds.append(args[0])
+        return original_seed(*args, **kwargs)
+    monkeypatch.setattr(acn, "_prepare_carto_source_file", prepare)
+    monkeypatch.setattr(nmc, "reconcile_trees_cartographer", seeded)
+    rows = _observe_joined_file(monkeypatch)
+    async with cache_operation_boundary(env.client, "j:ordinary-markdown-c03-front"):
+        ack = await srv._start_carto_refresh_job(env.ids["markdown"], "file")
+    assert ack["success"], ack
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
+    terminal = env.controls[ack["job_id"]].terminal_result
+    assert len(rows) == 1 and rows[0]["success"] is False
+    row = rows[0]
+    assert terminal["status"] == row["status"] == "failed"
+    assert len(claims) == 1 and claims[0] == terminal["claim_id"] and claims[0]
+    assert row["error_kind"] == "not_utf8" and row["header_freshness"]["available"] is False
+    assert set(row["retained_uuids"]) == {env.ids["heading"], env.ids["temporary"]}
+    assert row["findings"][0]["code"] == "file_unreadable" and len(row["repair_outcomes"]) == 3
+    assert prepared_rows[0]["snapshot"] is None
+    assert any(acn._is_cartographer_parse_error_sentinel(n["name"]) for n in prepared_rows[0]["map"]["children"])
+    assert seeds == [] and env.probe.sends == [] and env.probe.nodes == old and _state(path) == before
+    assert env.controls[ack["job_id"]].cpu_failure is None and not env.probe.violations
