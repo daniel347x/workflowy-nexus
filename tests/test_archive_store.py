@@ -463,13 +463,17 @@ def test_overlay_record_marker_provenance_and_verbatim(store_env):
 
 
 def test_overlay_record_freezes_under_deep_freeze(store_env):
-    from workflowy_mcp.coherence.cache_view import set_test_deep_freeze
+    from workflowy_mcp.coherence.cache_view import (
+        is_test_deep_freeze_active,
+        set_test_deep_freeze,
+    )
 
     tmp_path, store = store_env
     (tmp_path / "f.json").write_bytes(
         _archive_bytes([_rec("R", name="root")], node_id="R")
     )
     overlay = store.overlay_for(_live_view([]))
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(True)
     try:
         view = overlay.augmented_view
@@ -478,7 +482,7 @@ def test_overlay_record_freezes_under_deep_freeze(store_env):
         with pytest.raises(TypeError):
             view.nodes_export["nodes"][-1]["note"] = "mutated"
     finally:
-        set_test_deep_freeze(False)
+        set_test_deep_freeze(previous)
 
 
 # ---------------------------------------------------------------------------

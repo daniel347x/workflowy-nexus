@@ -185,12 +185,37 @@ def _cf_a01_deep_freeze_cache_views():
     in subprocess actors inheriting the test environment.
     """
 
-    from workflowy_mcp.coherence.cache_view import set_test_deep_freeze
+    from workflowy_mcp.coherence.cache_view import (
+        is_test_deep_freeze_active,
+        set_test_deep_freeze,
+    )
 
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(True)
-    yield
-    set_test_deep_freeze(False)
-    os.environ.pop("WORKFLOWY_MCP_TEST_DEEP_FREEZE", None)
+    try:
+        yield
+    finally:
+        set_test_deep_freeze(previous)
+        os.environ.pop("WORKFLOWY_MCP_TEST_DEEP_FREEZE", None)
+
+
+_CF_A01_PRECEDING_TEST = "<session start>"
+
+
+@pytest.fixture(autouse=True)
+def _cf_a01_assert_deep_freeze(request, _cf_a01_deep_freeze_cache_views):
+    """Detect a leaked freeze toggle before the next test can run unfrozen."""
+    from workflowy_mcp.coherence.cache_view import is_test_deep_freeze_active
+
+    global _CF_A01_PRECEDING_TEST
+    assert is_test_deep_freeze_active(), (
+        "CF-A01 deep-freeze is disabled at test start; "
+        f"preceding test: {_CF_A01_PRECEDING_TEST}; current test: {request.node.nodeid}"
+    )
+    try:
+        yield
+    finally:
+        _CF_A01_PRECEDING_TEST = request.node.nodeid
 
 
 @pytest.fixture(autouse=True, scope="session")

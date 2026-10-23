@@ -45,17 +45,23 @@ CF_A01_MARK = "CF-A01 test deep-freeze"
 
 @pytest.fixture
 def freeze_on():
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(True)
-    assert is_test_deep_freeze_active()
-    yield
-    set_test_deep_freeze(True)  # restore the session-wide default (conftest)
+    try:
+        assert is_test_deep_freeze_active()
+        yield
+    finally:
+        set_test_deep_freeze(previous)
 
 
 @pytest.fixture
 def freeze_off():
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(False)
-    yield
-    set_test_deep_freeze(True)  # restore the session-wide default (conftest)
+    try:
+        yield
+    finally:
+        set_test_deep_freeze(previous)
 
 
 def _node(node_id: str, **fields) -> dict:

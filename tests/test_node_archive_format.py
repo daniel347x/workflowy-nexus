@@ -13,7 +13,11 @@ import json
 import pytest
 
 from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
-from workflowy_mcp.coherence.cache_view import CacheView, set_test_deep_freeze
+from workflowy_mcp.coherence.cache_view import (
+    CacheView,
+    is_test_deep_freeze_active,
+    set_test_deep_freeze,
+)
 from workflowy_mcp.node_archive import (
     ARCHIVE_FORMAT,
     ARCHIVE_FORMAT_VERSION,
@@ -524,6 +528,7 @@ def test_t12_build_and_serialize_succeed_under_deep_freeze():
         _rec("a", name="a", data={"layoutMode": "bullets"}),
         _rec("b", name="b", parent_id="a"),
     ]
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(True)
     try:
         view = CacheView.build(
@@ -546,7 +551,7 @@ def test_t12_build_and_serialize_succeed_under_deep_freeze():
         parsed = parse_archive(text.encode("utf-8"), nest=_nest)
         assert parsed == document
     finally:
-        set_test_deep_freeze(False)
+        set_test_deep_freeze(previous)
 
 
 # ---------------------------------------------------------------------------

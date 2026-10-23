@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -218,6 +219,25 @@ class GovernanceConfiguration(BaseModel):
     carto_reconcile_delete_threshold: int = Field(
         100, alias="cartoReconcileDeleteThreshold", ge=0
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _discard_retired_lease_fields(cls, value):
+        """Warn and read-discard only the four retired lease keys, in either spelling."""
+        if isinstance(value, Mapping):
+            value = dict(value)
+            for key in (
+                "mutation_lease_wait_seconds", "mutationLeaseWaitSeconds",
+                "mutation_lease_poll_seconds", "mutationLeasePollSeconds",
+                "mutation_lease_retry_after_seconds", "mutationLeaseRetryAfterSeconds",
+                "carto_mutation_lease_retry_after_seconds", "cartoMutationLeaseRetryAfterSeconds",
+            ):
+                if key in value:
+                    value.pop(key)
+                    logging.getLogger(__name__).warning(
+                        "Ignoring retired governance configuration key %s", key
+                    )
+        return value
 
     model_config = {"extra": "forbid"}
 

@@ -24,6 +24,7 @@ from workflowy_mcp.client.api_client_nexus import load_nodes_by_id_from_cache
 from workflowy_mcp.coherence.cache_view import is_unpopulated_view
 from workflowy_mcp.coherence.cache_view import (
     CacheView,
+    is_test_deep_freeze_active,
     set_test_deep_freeze,
 )
 from workflowy_mcp.coherence.operation_cache import (
@@ -118,6 +119,7 @@ def test_overlay_records_freeze_under_deep_freeze(store_env):
 
     store = store_env
     overlay = store.overlay_for(_live_view([_rec("L1")]))
+    previous = is_test_deep_freeze_active()
     set_test_deep_freeze(True)
     try:
         view = overlay.augmented_view
@@ -127,7 +129,7 @@ def test_overlay_records_freeze_under_deep_freeze(store_env):
         # relied on for the partition -- the marker lives INSIDE each record
         assert ARCHIVE_RECORD_KEY in view.nodes_by_id["AR"]
     finally:
-        set_test_deep_freeze(False)
+        set_test_deep_freeze(previous)
 
 
 # ---------------------------------------------------------------------------
