@@ -1556,8 +1556,11 @@ function lastStatus(calls) {
       'the helper rides the EXISTING selection paint paths (no second selection mechanism)');
     // 260 at E2; 272 after later units; 270 after "The Rail" (ui-bakeoff/fable)
     // replaced the widget + dock builders (−4 widget/ribbon spans, +2 UI binder
-    // blocks: glimpse-ui@reader-snapshot, glimpse-ui@build-api).
-    eqJson(countOcc(clientSrc, '@beacon['), 270,
+    // blocks: glimpse-ui@reader-snapshot, glimpse-ui@build-api); 245 after
+    // leg 3 deleted the dead widget/ribbon code (the Anchors popup, the slice
+    // table + Apply dialog, the anchor-views family, the dock-side picker, the
+    // ribbon toast shield) and the 25 beacon blocks that lived inside it.
+    eqJson(countOcc(clientSrc, '@beacon['), 245,
       'E2 adds NO beacon blocks (the helper is one step from its beaconed callers — curate; update this count when a later unit adds one)');
   }
 

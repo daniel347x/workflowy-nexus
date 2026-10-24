@@ -389,21 +389,15 @@
     } catch (e) { /* ignore */ }
     // The F8 expand GROUPS / active group may have just changed (initial load,
     // an edit in the options page, or a sibling tab's edit broadcast here).
-    // Re-render the widget's groups table so it reflects current settings.
-    // No-op until the table body exists (widget built). getExpandTagPrefixes()
-    // already reads the freshly-merged extensionSettings, so F8 itself needs
-    // no extra wiring.
+    // Repaint the drawers that read settings (Slices, Tabs, Rod, and Settings
+    // with its read-only global tags) and re-apply theme + layout. No-op until
+    // the deck is mounted. getExpandTagPrefixes() already reads the
+    // freshly-merged extensionSettings, so F8 itself needs no extra wiring.
     try {
       if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) {
-        GlimpseUI.refreshDrawer('slices'); GlimpseUI.refreshDrawer('tabs'); GlimpseUI.refreshDrawer('rod');
+        GlimpseUI.refreshDrawer('slices'); GlimpseUI.refreshDrawer('tabs'); GlimpseUI.refreshDrawer('rod'); GlimpseUI.refreshDrawer('settings');
         GlimpseUI.applyTheme(); GlimpseUI.applyLayout();
-      } else if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
-    } catch (e) { /* ignore */ }
-    // The anchor views may have just changed (initial load, a sibling tab's
-    // edit, or an MCP tool). Re-render the widget's anchor-views table too.
-    // No-op until the table body exists.
-    try {
-      if (typeof renderAnchorViewsTable === 'function') renderAnchorViewsTable();
+      }
     } catch (e) { /* ignore */ }
     // Repaint the dock ribbon's sort widget from the per-tab modal state. (The
     // sort mode/dir are per-tab session state now, NOT synced settings, so a
@@ -421,12 +415,6 @@
     } catch (e) { /* ignore */ }
     try {
       if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh();
-    } catch (e) { /* ignore */ }
-    // The global_tags list may have just changed (options-page edit broadcast
-    // here, or initial load); refresh the read-only 'Global tags' view region
-    // so it always reflects current settings. No-op until the region exists.
-    try {
-      if (typeof applyGlobalTagsSectionVisibility === 'function') applyGlobalTagsSectionVisibility();
     } catch (e) { /* ignore */ }
   }
 
@@ -1839,7 +1827,7 @@
   // Expose alias setter for the options/UI layer.
   try { self.glimpseSetEndpointAlias = setEndpointAlias; } catch (e) { /* ignore */ }
 
-  // The widget's Tab alias box (UUID Explorer, second UUID-tools row) and
+  // The Tabs drawer's alias box and
   // whether the user has typed in it since it last showed the stored alias
   // (Saved Tabs follow-up 3, [ap:DLGU66]). One box per page.
   let endpointAliasInputEl = null;
@@ -1890,11 +1878,11 @@
   // ─────────────────────────────────────────────────────────────────────────
   //
   // A per-broker ROUTING PREFERENCE: the user presses 'Set default' in ONE
-  // tab's UUID Explorer widget to make untargeted GLIMPSEs (target_tab omitted)
+  // tab's Tabs drawer to make untargeted GLIMPSEs (target_tab omitted)
   // land on THAT tab even when several tabs are connected — instead of the
   // broker returning a multi-tab 'ambiguous' error. The broker holds the
   // designation IN MEMORY (transient; tied to this tab's endpoint_id) and
-  // broadcasts 'default_endpoint_changed' to every tab so each widget can show
+  // broadcasts 'default_endpoint_changed' to every tab so each tab's deck can show
   // the right button state. Pressing 'Set default' on the tab that is ALREADY
   // the default clears it (toggle).
   //
@@ -1902,10 +1890,9 @@
   // browser's view; defaultTabBtnEl is the button whose label we keep in sync.
   let brokerDefaultEndpointId = null;
   let defaultTabBtnEl = null;
-  // Header-strip default-tab STAR (Dan, July 2026). A tiny gold/gray star in
-  // the always-visible UUID Explorer header (immediately left of the collapse
-  // arrow) so the user can see AND set whether THIS tab is the default GLIMPSE
-  // target without expanding the UUID-handling section. Gold ⭐ = default; gray
+  // Default-tab STAR (Dan, July 2026), now the Tabs drawer's Default-tab
+  // toggle (renderDefaultTabBtnLabel paints it) so the user can see AND set
+  // whether THIS tab is the default GLIMPSE target. Gold ⭐ = default; gray
   // ☆ = not default. Click sets THIS tab as default (set-only, never clears;
   // clicking the gold star is a no-op). Kept in sync by renderDefaultTabBtnLabel.
   let defaultTabStarEl = null;
@@ -2656,10 +2643,10 @@
             // MCP tools). The server has already done all policy/normalization
             // (tag base-collapse, id minting, field merge) and sends the FULL
             // canonical expand_groups array + the active_group id to persist.
-            // We persist via the SAME path the widget uses (persistExpandGroups
+            // We persist via the SAME path the Slices drawer uses (persistExpandGroups
             // -> normalize -> atomic set_extension_settings SW write -> in-
-            // memory update -> broadcast to all tabs), then re-render the
-            // slice-group table if it's on screen, and ACK with the persisted
+            // memory update -> broadcast to all tabs), then repaint the
+            // Slices drawer if it's on screen, and ACK with the persisted
             // (re-normalized) groups + active id so the server returns ground
             // truth to the agent. request_id is echoed so the broker routes the
             // ACK back to ONLY the originating MCP server.
@@ -2685,8 +2672,8 @@
               _ack.success = true;
               _ack.expand_groups = _normGroups;
               _ack.active_group = _normActive;
-              // Keep the on-screen editor table in sync immediately.
-              try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
+              // Keep the Slices drawer in sync immediately.
+              try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) GlimpseUI.refreshDrawer('slices'); } catch (e) { /* ignore */ }
             } catch (e) {
               _ack.error = (e && e.message) ? e.message : String(e);
             }
@@ -3230,32 +3217,10 @@
   let lastMousePos = null;
   let uuidTooltipEl = null;
 
-  // UUID Navigator widget state
+  // Deck state ("The Rail"): the deck root, so the selection listener ignores
+  // clicks inside it, and the hidden status sink the Activity log observes.
   let uuidNavigatorEl = null;
-  let uuidNavigatorInputEl = null;
   let uuidNavigatorOutputEl = null;
-  let uuidNavigatorToggleEl = null;
-  // Initialized to TRUE because the widget RENDERS FULL/EXPANDED at initial
-  // page load (the default markup is the full widget). Previously this started
-  // false while the DOM was visually expanded, so the FIRST click of the
-  // collapse toggle did `expanded = !false = true` -- i.e. it "expanded" the
-  // already-expanded widget (a visible 1px re-render nudge) instead of
-  // minimizing, forcing a SECOND click to actually minimize. Starting true
-  // makes the flag honest about the load-time visual state, so the first
-  // toggle click correctly flips true->false and minimizes immediately.
-  let uuidNavigatorExpanded = true;
-  // True only when the WHOLE widget is collapsed to just its header (set by
-  // applyUuidNavigatorMinimizeState). Drives the click-anywhere-to-expand
-  // behavior; distinct from uuidNavigatorExpanded. (It stays false at initial
-  // load -- the widget is full, not minimized -- which is correct.)
-  let uuidNavigatorMinimized = false;
-  // The 'UUID Explorer' title <span>; remembered so the minimize logic can
-  // hide it when collapsed (leaving just the default-tab star + re-expand arrow
-  // in the tiny remaining strip).
-  let uuidNavigatorTitleEl = null;
-  // The whole left side of the header (title + utility buttons). It is hidden
-  // as one unit while minimized so the tiny strip remains star + arrow only.
-  let uuidNavigatorHeaderMainEl = null;
   // Container for async CARTO_REFRESH job summaries (F12)
   let cartoJobsEl = null;
   // Dedicated transient launch-feedback line (refusals/acks) inside cartoJobsEl.
@@ -3267,14 +3232,14 @@
   let _cartoLaunchFeedbackText = '';
   // Polling interval handle for CARTO job status
   let cartoJobsInterval = null;
-  // Snapshot of the CARTO status line(s) currently displayed in the widget,
+  // Snapshot of the CARTO status line(s) currently displayed in the Jobs drawer,
   // assembled from the STRUCTURED job data by handleCartoJobsResult (NOT
-  // scraped from the DOM, so it's always clean multi-line text). The widget's
-  // 'Copy status' button copies exactly this. Updated on every poll render so
+  // scraped from the DOM, so it's always clean multi-line text). The drawer's
+  // 'Copy status' action copies exactly this. Updated on every poll render so
   // a click always copies what is on screen at that instant.
   let lastRenderedCartoStatusLines = [];
   // Watchdog for /nodes-export cache refresh status. If the terminal
-  // result WebSocket message is dropped/missed, do not leave the widget
+  // result WebSocket message is dropped/missed, do not leave the Activity log
   // claiming "Refreshing..." forever.
   let refreshCacheStatusTimeout = null;
   const REFRESH_CACHE_STATUS_STALE_MS = 180000;
@@ -3395,7 +3360,7 @@
     displayLines.forEach((line) => {
       const lineDiv = document.createElement('div');
       
-      // Add hanging indent styling (matches UUID Explorer)
+      // Add hanging indent styling (matches renderUuidNavigatorPath)
       lineDiv.style.whiteSpace = 'pre-wrap';
       lineDiv.style.paddingLeft = '12px';
       lineDiv.style.textIndent = '-12px';
@@ -4872,7 +4837,7 @@
   //   role=function handleBulkGenerateMarkdownResult(message),
   //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Feedback handler for the BULK F12+3 execution result: reports file_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-file F12+3 jobs each show their own status line as usual. Twin of handleBulkMaterializeMarkdownResult.,
+  //   comment=Feedback handler for the BULK F12+3 execution result: reports file_count / launched job count (and any errors) via the Jobs drawer's status line; the N per-file F12+3 jobs each show their own status line as usual. Twin of handleBulkMaterializeMarkdownResult.,
   // ]
   function handleBulkGenerateMarkdownResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_generate_markdown_result:`, message);
@@ -4920,7 +4885,7 @@
   //   role=function handleBulkMaterializeMarkdownResult(message),
   //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Feedback handler for the F12+4 bulk execution result: reports leaf_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-leaf F12+1 jobs each show their own status line as usual.,
+  //   comment=Feedback handler for the F12+4 bulk execution result: reports leaf_count / launched job count (and any errors) via the Jobs drawer's status line; the N per-leaf F12+1 jobs each show their own status line as usual.,
   // ]
   function handleBulkMaterializeMarkdownResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_materialize_markdown_result:`, message);
@@ -5549,17 +5514,8 @@
     return null;
   }
 
-  // UUID Navigator widget
-  // How far (px) to nudge the minimized widget in from the right edge so it
-  // clears Workflowy's permanent bottom-right hover button. (Next week: expose
-  // as a configurable extension setting.)
-  const UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX = 100;
-
-  // Apply the current expanded/collapsed state to the WHOLE widget. When
-  // collapsed (uuidNavigatorExpanded === false), hide every child of the
-  // container EXCEPT the header row, collapse the container to fit just the
-  // header, and offset it in from the right edge. When expanded, restore the
-  // full widget chrome and original right offset. Idempotent.
+  // Widget-era minimize hook, kept as a no-op: the deck has no minimized state
+  // (a drawer closes through GlimpseUI.closeDrawer, the deck through toggleDeck).
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyUuidNavigatorMinimizeState-jtop,
   //   role=function applyUuidNavigatorMinimizeState(),
@@ -5570,31 +5526,15 @@
     // The widget is gone ("The Rail"); the deck has no minimized state to apply.
   }
 
-  // Reveal the UUID-Navigator output line for an INCOMING ASYNC STATUS update
-  // (cache-refresh status/result, bulk-apply result, the refresh watchdog),
-  // but ONLY when the widget is not currently minimized.
-  //
-  // WHY (Dan, 2026): the async status handlers used to blindly force
-  // `uuidNavigatorOutputEl.style.display = 'block'` + `uuidNavigatorExpanded =
-  // true` + swap the toggle glyph to ▾. When one of these messages arrived
-  // while the whole widget was MINIMIZED, that forced the collapsed strip back
-  // open just far enough to show the status text -- the annoying "pops up on
-  // its own" behavior. Worse, it left uuidNavigatorExpanded===true WITHOUT
-  // calling applyUuidNavigatorMinimizeState(), desyncing the state so the very
-  // next manual expand click flipped true->false and RE-minimized, forcing a
-  // second click.
-  //
-  // The fix: callers still write their text into uuidNavigatorOutputEl.textContent
-  // unconditionally (so it is up to date and ready the moment the user chooses
-  // to expand), but the VISUAL reveal is funnelled through here and SUPPRESSED
-  // while minimized. When minimized we touch nothing (no display flip, no
-  // expanded flag, no glyph swap), so the collapsed strip stays exactly as the
-  // user left it. When not minimized, we reproduce the original reveal.
+  // Funnel for INCOMING async status updates (cache-refresh status/result, the
+  // bulk-apply result, the refresh watchdog). Callers write their text into
+  // uuidNavigatorOutputEl, the hidden sink the Jobs drawer's Activity log
+  // observes, so there is nothing to reveal; kept as the one funnel they share.
   // @beacon[
   //   id=uuidnav-async-reveal@glimpse-ext,
   //   slice_labels=nexus--explorer,
   //   kind=span,
-  //   comment=Minimize-respecting reveal for INCOMING async status updates (cache refresh / bulk apply / watchdog). Silently updates text while minimized instead of popping the widget open; used by handleRefreshCacheStatus/Result, handleBulkApplyVisibleResult, and the refresh watchdog.,
+  //   comment=Funnel for INCOMING async status updates (cache refresh / bulk apply / watchdog): the text lands in the hidden status sink and surfaces in the Jobs drawer's Activity log, so the reveal itself is a no-op. Used by handleRefreshCacheStatus/Result, handleBulkApplyVisibleResult, and the refresh watchdog.,
   // ]
   function revealUuidNavigatorOutputForAsyncStatus() {
     // Status text lands in the Activity log (the sink observer); nothing to reveal.
@@ -5610,7 +5550,7 @@
   //   role=function initializeUuidNavigator(),
   //   slice_labels=nexus--explorer,
   //   kind=ast,
-  //   comment=Build the UUID Explorer widget. The title and seven primary utility controls share one compact real-button header row; Global Tags renders as a taller comma-delimited read-only field; minimized mode is CSS-guarded so no asynchronous status update can reveal body content or widen the star+arrow strip.,
+  //   comment=Boot entry for the deck ("The Rail"): mounts GlimpseUI once through ensureDockedMarkdownPanel so the rail is present from page load with the deck body closed, then paints the default-tab label. The UUID Explorer widget this used to build is gone; its capabilities live in the drawers.,
   // ]
   function initializeUuidNavigator() {
     // "The Rail" (designer F): the UUID Explorer widget is gone. The whole
@@ -5629,10 +5569,6 @@
         uuidNavigatorOutputEl.style.display = 'block';
         uuidNavigatorOutputEl.textContent = 'WebSocket not connected (GLIMPSE server unavailable).';
       }
-      uuidNavigatorExpanded = true;
-      if (uuidNavigatorToggleEl) {
-        uuidNavigatorToggleEl.textContent = '▾';
-      }
       return;
     }
 
@@ -5648,13 +5584,10 @@
       uuidNavigatorOutputEl.style.display = 'block';
       uuidNavigatorOutputEl.textContent = `Resolving path for ${targetUuid}...`;
     }
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
   }
 
-  // Render a given Markdown path into the UUID Navigator output area
+  // Render a resolved path into the hidden status sink, one <div> per logical
+  // line; the sink observer joins them for the Jobs drawer's Activity log.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderUuidNavigatorPath-6epl,
   //   role=function renderUuidNavigatorPath(text),
@@ -5665,10 +5598,6 @@
     if (!uuidNavigatorOutputEl) return;
 
     uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
 
     const markdown = text || '(No path information returned)';
 
@@ -5768,42 +5697,6 @@
   let isHoverFullMode = false;
   // Store the target element for tooltip positioning when async response returns
   let lastHoverTargetEl = null;
-  // UUID Explorer: when Copy Path is clicked, first re-run the full Go lookup,
-  // then copy the freshly-rendered path when uuid_path_result arrives.
-  let copyPathAfterNextUuidResult = false;
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.copyUuidNavigatorOutputToClipboard-38kh,
-  //   role=function copyUuidNavigatorOutputToClipboard(),
-  //   slice_labels=nexus--explorer,
-  //   kind=ast,
-  // ]
-  function copyUuidNavigatorOutputToClipboard() {
-    if (!uuidNavigatorOutputEl) return;
-
-    let text = '';
-    if (uuidNavigatorOutputEl.childNodes && uuidNavigatorOutputEl.childNodes.length > 0) {
-      // We rendered one logical line per div with a hanging indent; rebuild the
-      // clipboard text as those lines joined with real newlines so the path
-      // structure is preserved outside the widget.
-      text = Array.from(uuidNavigatorOutputEl.childNodes)
-        .map((node) => node.textContent)
-        .join('\n');
-    } else if (uuidNavigatorOutputEl.textContent) {
-      text = uuidNavigatorOutputEl.textContent;
-    }
-
-    if (!text) return;
-
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch((err) => {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] UUID Navigator copy path failed:`, err);
-        fallbackCopy(text, () => {});
-      });
-    } else {
-      fallbackCopy(text, () => {});
-    }
-  }
 
   // @beacon[
   //   id=f9-open-result-handler@glimpse-ext,
@@ -5897,13 +5790,8 @@
     if (!uuidNavigatorOutputEl) return;
 
     uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
 
     if (!message.success) {
-      copyPathAfterNextUuidResult = false;
       uuidNavigatorOutputEl.textContent = `Error: ${message.error || 'Unknown error'}`;
       return;
     }
@@ -5928,10 +5816,6 @@
 
     uuidNavigatorFullMode = false;
     renderUuidNavigatorPath(markdown || '(No path information returned)');
-    if (copyPathAfterNextUuidResult) {
-      copyPathAfterNextUuidResult = false;
-      copyUuidNavigatorOutputToClipboard();
-    }
   }
 
   // @beacon[
@@ -5939,7 +5823,7 @@
   //   role=function clearRefreshCacheStatusWatchdog(),
   //   slice_labels=ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
-  //   comment=Cache-refresh STATUS handler (queued/running). Receives {action:'refresh_nodes_export_cache_status'} pushes from server during F12+3 step [1] preflight + step [4] quiescence wait. UI lifecycle: shows 'Refreshing /nodes-export cache...' in widget. NOTE: previously had a misplaced beacon block (id=...handleRefreshCacheResult-ppk6) anchored here — that beacon was for handleRefreshCacheResult below; corrected May 2026.,
+  //   comment=Cache-refresh STATUS handler (queued/running). Receives {action:'refresh_nodes_export_cache_status'} pushes from server during F12+3 step [1] preflight + step [4] quiescence wait. UI lifecycle: shows 'Refreshing /nodes-export cache...' in the Activity log. NOTE: previously had a misplaced beacon block (id=...handleRefreshCacheResult-ppk6) anchored here — that beacon was for handleRefreshCacheResult below; corrected May 2026.,
   // ]
   function clearRefreshCacheStatusWatchdog() {
     if (refreshCacheStatusTimeout) {
@@ -6008,7 +5892,7 @@
   //   role=function handleRefreshCacheResult(message),
   //   slice_labels=ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
-  //   comment=Cache-refresh RESULT handler (final completion). Receives {action:'refresh_nodes_export_cache_result'} after server-side cache settles. UI lifecycle: 'Cache refreshed successfully. nodes=N'. HYPOTHESIS (unverified): if this never fires after F12+3, the widget would show 'in progress' indefinitely — worth checking against the F12+3 timeout symptom Dan reports.,
+  //   comment=Cache-refresh RESULT handler (final completion). Receives {action:'refresh_nodes_export_cache_result'} after server-side cache settles. UI lifecycle: 'Cache refreshed successfully. nodes=N'. HYPOTHESIS (unverified): if this never fires after F12+3, the Activity log would show 'in progress' indefinitely — worth checking against the F12+3 timeout symptom Dan reports.,
   // ]
   function handleRefreshCacheResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] refresh_nodes_export_cache_result:`, message);
@@ -6042,7 +5926,7 @@
   //   role=function handleBulkApplyVisibleResult(message),
   //   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
-  //   comment=Bulk-apply RESULT handler. Receives {action:'bulk_apply_visible_nodes_result'} after _start_carto_bulk_visible_apply_job returns its job_id. UI lifecycle: 'Bulk apply queued: <job_id>'. This is the QUEUE acknowledgment only — actual completion would be reported separately via handleCartoJobsResult polling. HYPOTHESIS (unverified): the persistent 'in progress' widget state during F12+3 timeout may originate from continuing carto_list_jobs polls finding the job in 'running' state, not from this handler.,
+  //   comment=Bulk-apply RESULT handler. Receives {action:'bulk_apply_visible_nodes_result'} after _start_carto_bulk_visible_apply_job returns its job_id. UI lifecycle: 'Bulk apply queued: <job_id>'. This is the QUEUE acknowledgment only — actual completion would be reported separately via handleCartoJobsResult polling. HYPOTHESIS (unverified): the persistent 'in progress' Activity entry during F12+3 timeout may originate from continuing carto_list_jobs polls finding the job in 'running' state, not from this handler.,
   // ]
   function handleBulkApplyVisibleResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_apply_visible_nodes_result:`, message);
@@ -6248,7 +6132,7 @@
       // PREFER the repo-root-RELATIVE path over the bare node name, and the
       // bare node name over the raw UUID. The server reports current_file as a
       // Workflowy UUID; rendering that UUID is nearly useless to the human
-      // (they'd have to paste it into the UUID Explorer to learn which file it
+      // (they'd have to resolve it through the palette's UUID path command to learn which file it
       // is). resolveCartographerRelPathFromDom walks the file node's DOM
       // ancestor chain (Path:/Root: headers) and yields a human-meaningful
       // path: the repo-relative path (root prefix omitted) for a normally
@@ -6515,7 +6399,7 @@
     });
 
     // When a numbered popup is open (F12 actions, F10 marker picker, F9
-    // ambiguous-path picker, or the UUID Explorer slice-Apply dialog),
+    // ambiguous-path picker, or the Slices drawer's Apply popover),
     // intercept its action keys on keydown so Workflowy's contenteditable does
     // not also type the digit into the node. For slice Apply this document_idle
     // branch is defense-in-depth: the authoritative ingress is the tiny MAIN-
@@ -6530,8 +6414,8 @@
     //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). F9/F10/F12 numeric behavior is unchanged.,
     // ]
     document.addEventListener('keydown', (event) => {
-      // UUID Explorer slice-group Apply dialog. State is published by
-      // openSliceApplyDialog; this central branch shares the proven F12 popup
+      // The Slices drawer's Apply popover publishes its state through the api's
+      // setSliceApplyDialogState; this central branch shares the proven F12 popup
       // dispatch surface rather than installing per-dialog document listeners.
       if (sliceApplyDialogState) {
         const handled = sliceApplyDialogState.executeKey(event.key, 'keydown');
@@ -6637,7 +6521,7 @@
     // proven MAIN/document_start path. If any leg handles, it closes/nulls
     // state, so no paired raw/custom event can double-fire.
     document.addEventListener('keyup', (event) => {
-      // UUID Explorer slice-Apply dialog — the keyup twin of the keydown
+      // Slices drawer Apply popover — the keyup twin of the keydown
       // dispatcher branch (see the dual-leg note just above).
       if (sliceApplyDialogState) {
         const handled = sliceApplyDialogState.executeKey(event.key, 'keyup');
@@ -7058,8 +6942,8 @@
   //
   // Floating overlay that renders the currently-focused Workflowy node's
   // NOTE as rendered Markdown, positioned above or below the node based on
-  // available viewport space. Activated by the "MD preview" toggle button
-  // in the UUID Explorer widget.
+  // available viewport space. (Legacy: the deck's Reader is the document view
+  // now; the Reader's open action still calls hideMarkdownPreview first.)
   //
   // Selection model: a single click/focusin listener watches for events
   // whose target lies inside a div[projectid]. When the toggle is ON and
@@ -7091,10 +6975,6 @@
   let dockedListEl = null;         // top region: flat indented node list
   let dockedRenderEl = null;       // bottom region: rendered markdown
   let dockedWarnEl = null;         // yellow not-scrolled-to-bottom warning bar
-  let dockedSplitterEl = null;     // draggable horizontal splitter
-  let dockPosPickerEl = null;        // dock-side 4-arrow picker popup (while open)
-  let dockPosPickerOnDocDown = null; // its capture-phase outside-click dismisser
-  let dockPosPickerOnKey = null;     // its Escape dismisser
   let dockedStatusFooterEl = null; // fine-print italic footer state line
   let dockedRootUuid = null;       // UUID the panel is currently rooted at
   // Set by ensureDockedMarkdownPanel to its refreshSortWidgetUi closure so the
@@ -7359,9 +7239,7 @@
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
   let dockedLeafCountEl = null;    // ribbon: 'bottom N' leaf count from the selected row down (Feature 1; [ap:TVIIBN] 4d(a) renamed from 'last N' -- the ribbon means the POSITIONAL tail, which is now spelled 'bottom N')
-  let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
-  let dockedCopyFocusBtnEl = null; // ribbon: '⌖ focus' button (copies GLIMPSE render_spec blob)
   // The ribbon's 🏷️ Tags… button refresher closure (null until the panel is
   // built). Called from the three repainting chokepoints (updateDockRowMarkers,
   // setDockedSelection, applyFreezeUi) so the button's enabled/disabled state
@@ -7389,7 +7267,6 @@
   // Markdown-file icon, or a MARKDOWN reset-sentinel H1. Keep all usages
   // routed through this constant so the glyph stays consistent codebase-wide.
   const MARKDOWN_EMOJI = '\uD83D\uDCD8';
-  let mdDockToggleBtnEl = null;    // the widget's 'Dock: ON/OFF' toggle button
 
   // Is the docked panel currently visible on screen?
   // @beacon[
@@ -7448,26 +7325,6 @@
     }, MODAL_KEEPALIVE_MS);
   }
 
-  // Set the widget Dock toggle's label + color to reflect ON/OFF. ON means the
-  // docked modal is (or is about to be) shown; OFF means hidden.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.setDockToggleLabel-ao23,
-  //   role=__lambdao_1.setDockToggleLabel,
-  //   slice_labels=nexus--md-preview,
-  //   kind=ast,
-  // ]
-  function setDockToggleLabel(on) {
-    if (!mdDockToggleBtnEl) return;
-    mdDockToggleBtnEl.textContent = on ? '\u{1F4CC} Dock: ON' : '\u{1F4CC} Dock: OFF';
-    mdDockToggleBtnEl.style.color = on ? '#9ecbff' : '#ccc';
-  }
-
-  // Read the toggle's CURRENT label state (the single source of truth used at
-  // click time, per Dan's spec). True iff the label currently says ON.
-  function dockToggleLabelSaysOn() {
-    return !!(mdDockToggleBtnEl && /Dock:\s*ON/i.test(mdDockToggleBtnEl.textContent || ''));
-  }
-
   // Persist a single MD-preview-related extension setting to chrome.storage
   // (via the SW bridge) AND update the in-memory copy immediately so the UI
   // reacts on the very next render without waiting for the broadcast echo.
@@ -7500,103 +7357,15 @@
   }
 
   // ---------------------------------------------------------------------------
-  // F8 expand-GROUP persistence + widget rendering (Dan, July 2026)
+  // F8 expand-GROUP persistence (Dan, July 2026)
   //
-  // The UUID Explorer widget hosts the primary group editor: a compact table
-  // (one row per group: active-radio | name | prefixes | delete) plus an
-  // 'Add group' button. Editing a name or prefixes, toggling active, adding,
-  // or deleting a group writes the WHOLE expand_groups array + active_group id
-  // back through the same set_extension_setting bridge persistMdPreviewSetting
-  // uses, and updates the in-memory copy immediately so F8 reacts on the very
-  // next press without waiting for the broadcast echo.
+  // The Slices drawer (glimpse-ui-drawers.js) hosts the group editor. Every
+  // edit writes the WHOLE expand_groups array + active_group id through
+  // persistExpandGroups and updates the in-memory copy immediately so F8 reacts
+  // on the very next press without waiting for the broadcast echo.
   // ---------------------------------------------------------------------------
-  // Module refs + visibility state for the UUID input ROW (the wide row with
-  // the UUID box, Paste/Show Path/Copy Path/Copy UUID/Clear, and the tab
-  // alias controls). That row's buttons wrap on narrower widths, inflating
-  // the widget height, so a toggle button in the text-toggle row can hide it.
-  // Default HIDDEN to keep the widget compact; the toggle reveals it.
-  let uuidInputRowEl = null;
-  // Second row of the same toggleable section: the tab-alias controls, moved
-  // onto their own line so they don't wrap off the end of the first row.
-  // Shares the section's visibility state with uuidInputRowEl.
-  let uuidInputRowSecondaryEl = null;
-  let uuidRowToggleBtnEl = null;
-  let uuidInputRowVisible = false;
-
-  // Apply the current show/hide state to BOTH UUID-tools rows and sync the
-  // toggle button label. Safe to call before the elements exist (no-op).
-  function applyUuidInputRowVisibility() {
-    if (uuidInputRowEl) {
-      uuidInputRowEl.style.display = uuidInputRowVisible ? 'flex' : 'none';
-    }
-    if (uuidInputRowSecondaryEl) {
-      uuidInputRowSecondaryEl.style.display = uuidInputRowVisible ? 'flex' : 'none';
-    }
-    if (uuidRowToggleBtnEl) {
-      uuidRowToggleBtnEl.textContent = uuidInputRowVisible
-        ? '\u{1F50D} UUID tools: shown'
-        : '\u{1F50D} UUID tools: hidden';
-      uuidRowToggleBtnEl.style.color = uuidInputRowVisible ? '#9ecbff' : '#ccc';
-    }
-  }
-
-  // Read the UUID-tools section's ACTUAL DOM visibility instead of trusting
-  // uuidInputRowVisible or the toggle label (either can drift after unrelated
-  // UI state changes). The section is "shown" only when BOTH real rows are
-  // currently displayed; a partial mismatch therefore self-heals toward SHOW
-  // on the next toggle click rather than hiding the one surviving row.
-  function areUuidInputRowsActuallyShown() {
-    const rows = [uuidInputRowEl, uuidInputRowSecondaryEl].filter(Boolean);
-    if (rows.length < 2) return false;
-    return rows.every((el) => {
-      if (el.style.display === 'none') return false;
-      try {
-        return window.getComputedStyle(el).display !== 'none';
-      } catch (e) {
-        // Inline display is authoritative in this widget; computed-style
-        // failure should not make an already-shown row look hidden.
-        return true;
-      }
-    });
-  }
-
-  // Module ref to the groups table body so we can re-render after a mutation.
-  let expandGroupsTableBodyEl = null;
-  // Module refs + visibility state for the whole expand-group SECTION (header
-  // row + table), so a toggle button in the refresh-cache row can show/hide it
-  // (the section is otherwise tall enough to bloat the widget). The toggle
-  // button itself is built earlier in source order than the section, so these
-  // refs are assigned when the section is constructed and read by the toggle
-  // handler at click time. Default HIDDEN to keep the widget compact on load.
-  let expandGroupsHeaderRowEl = null;
-  let expandGroupsTableEl = null;
-  let expandGroupsToggleBtnEl = null;
-  let expandGroupsSectionVisible = false;
-  // Persistent save-status line for the slice-group section (Dan, 2026). It
-  // sits under the groups header and shows the outcome of the most recent
-  // slice-group write: on success the machine-only caveat (slice-group defs
-  // now persist to chrome.storage.LOCAL, not sync), on failure the error. It
-  // "sits until the next refresh" by design -- a ribbon-style status, not a
-  // transient toast.
-  let expandGroupsSaveStatusEl = null;
-
-  // ── Anchor views (Dan, 2026) ─────────────────────────────────────────
-  // Module refs + visibility state for the anchor-views SECTION. Completely
-  // parallel to the expand-group section above but for saved ANCHOR VIEWS.
-  // Anchor views are named entries that render the complete subtree under a
-  // stored root UUID, stopping at child anchors (descend_policy=
-  // 'stop_at_child_anchors'). They have NO tag prefixes, NO match_scope, and
-  // NO CPY/search-string. Stored in chrome.storage.local under a SEPARATE key
-  // (anchor_views_local), completely orthogonal to expand_groups.
-  let anchorViewsTableBodyEl = null;
-  let anchorViewsHeaderRowEl = null;
-  let anchorViewsTableEl = null;
-  let anchorViewsToggleBtnEl = null;
-  let anchorViewsSectionVisible = false;
-  let anchorViewsSaveStatusEl = null;
-  let anchorListPopupEscHandler = null;
   // ── Saved Tabs (Tier-0, Dan 2026-09) ─────────────────────────────────
-  // Widget section status line (the setSavedTabsStatus single writer) + the
+  // Tabs drawer status line (the setSavedTabsStatus single writer) + the
   // shared export-popup / import-dialog Esc handler (the two share ONE popup
   // slot: 'glimpse-saved-tabs-popup' / 'glimpse-saved-tabs-backdrop').
   let savedTabsStatusEl = null;
@@ -7608,119 +7377,14 @@
   // record), the posted entries, and the cancel-once flag — the §9.9 permitted
   // direct-state internals.
   let savedTabsDriveConsoleSession = null;
-  // Independent expand/collapse state for the anchor-views nested display (do
-  // NOT reuse the slice-group sets).
-  const anchorViewExpandedPaths = new Set();
-  const anchorViewLeafExpandedIds = new Set();
 
-  // Refs + visibility state for the read-only 'Global tags' view region (the
-  // note-session global-tag scanner button, sibling of the Groups toggle).
-  let globalTagsToggleBtnEl = null;
-  let globalTagsRegionEl = null;
-  let globalTagsAreaEl = null;
-  let globalTagsSectionVisible = false;
-
-  // Apply the show/hide state to the global-tags region, refresh its label,
-  // and (re)fill the read-only textarea from the live extensionSettings.
-  // global_tags (kept fresh by adoptExtensionSettings). Safe to call before
-  // the elements exist (no-op) and before settings load (renders empty).
-  function applyGlobalTagsSectionVisibility() {
-    if (globalTagsRegionEl) {
-      globalTagsRegionEl.style.display = globalTagsSectionVisible ? 'block' : 'none';
-    }
-    if (globalTagsToggleBtnEl) {
-      globalTagsToggleBtnEl.textContent = globalTagsSectionVisible
-        ? '\u{1F3F7}\uFE0F Global tags: shown'
-        : '\u{1F3F7}\uFE0F Global tags: hidden';
-      globalTagsToggleBtnEl.style.color = globalTagsSectionVisible ? '#9ecbff' : '#ccc';
-    }
-    if (globalTagsAreaEl) {
-      let tags = [];
-      try {
-        tags = Array.isArray(extensionSettings && extensionSettings.global_tags)
-          ? extensionSettings.global_tags
-          : [];
-      } catch (e) { tags = []; }
-      // Stored canonical ('#'-less); show them with a leading '#' for scanning.
-      const hashed = tags.map((t) => (typeof t === 'string' && t.length && !t.startsWith('#')) ? `#${t}` : t);
-      globalTagsAreaEl.value = hashed.length
-        ? hashed.join(', ')
-        : '(none configured — add them in the extension options)';
-    }
-  }
-
-  // Apply the current show/hide state to the expand-group section and sync the
-  // toggle button label. Safe to call before the elements exist (no-op).
-  function applyExpandGroupsSectionVisibility() {
-    if (expandGroupsHeaderRowEl) {
-      expandGroupsHeaderRowEl.style.display = expandGroupsSectionVisible ? 'flex' : 'none';
-    }
-    if (expandGroupsTableEl) {
-      expandGroupsTableEl.style.display = expandGroupsSectionVisible ? 'table' : 'none';
-    }
-    if (expandGroupsSaveStatusEl) {
-      // Show the save-status line only when the section is visible AND it
-      // actually carries a message, so it never leaves an empty gap.
-      const hasMsg = !!(expandGroupsSaveStatusEl.textContent || '').trim();
-      expandGroupsSaveStatusEl.style.display =
-        (expandGroupsSectionVisible && hasMsg) ? 'block' : 'none';
-    }
-    if (expandGroupsToggleBtnEl) {
-      expandGroupsToggleBtnEl.textContent = expandGroupsSectionVisible
-        ? '\u{1F5C2}\uFE0F Slice groups: shown'
-        : '\u{1F5C2}\uFE0F Slice groups: hidden';
-      expandGroupsToggleBtnEl.style.color = expandGroupsSectionVisible ? '#9ecbff' : '#ccc';
-    }
-  }
-
-  // Anchor-views section is currently intentionally hidden from the primary
-  // widget UI (Dan, 2026). The code remains in place as a dormant/returnable
-  // experiment. The visible product surface for stop-at-child-Anchor-Dock
-  // rendering is now the slice-apply dialog's 'Descend through child Anchor
-  // Docks' checkbox (openSliceApplyDialog; formerly the per-slice APPLY-SA
-  // button). This function is therefore a hard visual suppressor: no toggle
-  // button, no header, no status, no table.
-  function applyAnchorViewsSectionVisibility() {
-    anchorViewsSectionVisible = false;
-    if (anchorViewsHeaderRowEl) {
-      anchorViewsHeaderRowEl.style.display = 'none';
-    }
-    if (anchorViewsTableEl) {
-      anchorViewsTableEl.style.display = 'none';
-    }
-    if (anchorViewsSaveStatusEl) {
-      anchorViewsSaveStatusEl.style.display = 'none';
-    }
-    if (anchorViewsToggleBtnEl) {
-      anchorViewsToggleBtnEl.style.display = 'none';
-      anchorViewsToggleBtnEl.textContent = '\u{1F3D3}\uFE0F Anchor views: hidden';
-      anchorViewsToggleBtnEl.style.color = '#ccc';
-    }
-  }
-
+  // Close any open deck popover before a Dock opens in the Reader. (A widget-era
+  // name: tests pin its call order ahead of applySliceGroupIntoDock.)
   function closeAnchorListPopup() {
-    ['glimpse-anchor-list-popup', 'glimpse-anchor-list-backdrop'].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el && el.parentNode) {
-        try { el.parentNode.removeChild(el); } catch (e) { /* ignore */ }
-      }
-    });
-    if (anchorListPopupEscHandler) {
-      try { document.removeEventListener('keydown', anchorListPopupEscHandler, true); } catch (e) { /* ignore */ }
-      anchorListPopupEscHandler = null;
-    }
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.closePop) GlimpseUI.closePop(); } catch (e) { /* ignore */ }
   }
 
-  function _flashAnchorRowCell(el, txt) {
-    try {
-      const prev = el.textContent;
-      el.textContent = txt;
-      el.style.color = '#7ec87e';
-      setTimeout(() => { try { el.textContent = prev; el.style.color = ''; } catch (e) {} }, 1000);
-    } catch (e) {}
-  }
-
-  // Anchor-popup traversal is intentionally independent from slice-group
+  // Anchors-drawer traversal is intentionally independent from slice-group
   // Apply options. Both surfaces expose a similarly-worded boundary choice,
   // but changing one must NEVER change the other.
   const ANCHOR_POPUP_OPTS_KEY = 'glimpse_anchor_popup_options';
@@ -7750,7 +7414,7 @@
   //   id=anchor-widget@render-anchor-from-popup,
   //   slice_labels=nexus--explorer,nexus--md-preview,
   //   kind=ast,
-  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, minimizes the UUID Explorer just like slice-group Apply, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.,
+  //   comment=The Anchors drawer's open action (api.renderAnchor). Claims the shared dock render generation at intent time, closes any popover and the drawer just like slice-group Apply, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.,
   // ]
   function _renderAnchorFromPopup(rawUuid) {
     const uid = String(rawUuid || '').trim();
@@ -7777,540 +7441,6 @@
     });
   }
 
-  function _makeAnchorRenderButton(rawUuid) {
-    const btn = document.createElement('button');
-    btn.textContent = 'Render';
-    btn.title = 'Render this Anchor Dock into the docked Markdown modal from the nodes cache.';
-    btn.style.background = 'transparent';
-    btn.style.border = '1px solid #555';
-    btn.style.borderRadius = '3px';
-    btn.style.color = '#7ec87e';
-    btn.style.cursor = 'pointer';
-    btn.style.fontSize = '10px';
-    btn.style.padding = '0 5px';
-    btn.style.margin = '0 2px 0 8px';
-    btn.style.flex = '0 0 auto';
-    btn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      _renderAnchorFromPopup(rawUuid);
-    });
-    return btn;
-  }
-
-  // Per-row ⭐/☆ Anchor Dock favorite toggle, beside _makeAnchorRenderButton.
-  // The button paints the row's SERVER-SUPPLIED state (node.is_favorite) and,
-  // on click, sends the OPPOSITE intent over the section-9 wire. It composes
-  // no tag and resolves no handle -- the server owns all semantics.
-  // @beacon[
-  //   id=anchor-widget@make-anchor-favorite-button,
-  //   slice_labels=nexus--explorer,nexus--anchors,
-  //   kind=ast,
-  //   comment=Per-row ⭐/☆ favorite toggle button for the Anchors popup (tree + flat renderers). Reflects node.is_favorite from the server-supplied row; onClick fires _toggleAnchorFavorite, which sends favorite=!is_favorite (intent only) via requestAnchorDockUpdate. No tag composition, no handle resolution, no name reads. Disabled while its request is in flight.,
-  // ]
-  function _makeAnchorFavoriteButton(node, popupOpts) {
-    const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
-    const isFav = !!(node && node.is_favorite);
-    const btn = document.createElement('button');
-    btn.textContent = isFav ? '\u2b50' : '\u2606';
-    btn.title = isFav ? 'Remove from favorites' : 'Add to favorites';
-    btn.style.background = 'transparent';
-    btn.style.border = '1px solid #555';
-    btn.style.borderRadius = '3px';
-    btn.style.color = isFav ? '#fc9' : '#aaa';
-    btn.style.cursor = 'pointer';
-    btn.style.fontSize = '11px';
-    btn.style.padding = '0 5px';
-    btn.style.margin = '0 2px 0 8px';
-    btn.style.flex = '0 0 auto';
-    if (!uid) {
-      btn.disabled = true;
-      return btn;
-    }
-    btn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      _toggleAnchorFavorite(node, popupOpts, btn);
-    });
-    return btn;
-  }
-
-  // Send the favorite toggle for one row and surface the outcome. The intent
-  // is derived from the row's server-supplied state (never from the name).
-  // On success the popup is re-listed (K5); on dock_families_ambiguous the
-  // server-supplied families_present drives a chooser that re-sends the same
-  // frame with families set.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1._toggleAnchorFavorite-sri8,
-  //   role=__lambdao_1._toggleAnchorFavorite,
-  //   slice_labels=nexus--anchors,
-  //   kind=ast,
-  // ]
-  async function _toggleAnchorFavorite(node, popupOpts, btn) {
-    const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
-    if (!uid) return;
-    const desired = !(node && node.is_favorite);
-    const priorDisabled = btn ? btn.disabled : false;
-    if (btn) { btn.disabled = true; btn.style.opacity = '0.5'; }
-    let res = null;
-    try { res = await requestAnchorDockUpdate({ dockHandle: uid, favorite: desired }); }
-    catch (e) { res = null; }
-    if (btn) { btn.disabled = priorDisabled; btn.style.opacity = ''; }
-    if (res == null) {
-      try { showDockToast('\u26a0 Favorite toggle unavailable \u2014 retry.', 6000); } catch (e) { /* ignore */ }
-      return;
-    }
-    if (res.success === false) {
-      if (res.error_code === 'dock_families_ambiguous') {
-        const families = (res.extra && Array.isArray(res.extra.families_present))
-          ? res.extra.families_present.slice() : [];
-        _showAnchorFamilyChooser(families, (picked) => {
-          _resendAnchorFavoritePick(uid, desired, picked, popupOpts);
-        });
-        return;
-      }
-      try { showDockToast('\u26a0 ' + (res.error || 'Favorite toggle failed.'), 6000); } catch (e) { /* ignore */ }
-      try { console.warn('[GLIMPSE Cache v' + GLIMPSE_VERSION + '] anchor_dock_update error:', res); } catch (e) { /* ignore */ }
-      return;
-    }
-    _anchorFavoriteOutcome(desired, popupOpts);
-  }
-
-  // Re-send the SAME favorite intent once the human has picked a family. The
-  // picked value is a server-supplied string, echoed verbatim.
-  async function _resendAnchorFavoritePick(uid, desired, picked, popupOpts) {
-    let res = null;
-    try { res = await requestAnchorDockUpdate({ dockHandle: uid, favorite: desired, families: picked }); }
-    catch (e) { res = null; }
-    if (res == null) {
-      try { showDockToast('\u26a0 Favorite toggle unavailable \u2014 retry.', 6000); } catch (e) { /* ignore */ }
-      return;
-    }
-    if (res.success === false) {
-      try { showDockToast('\u26a0 ' + (res.error || 'Favorite toggle failed.'), 6000); } catch (e) { /* ignore */ }
-      return;
-    }
-    _anchorFavoriteOutcome(desired, popupOpts);
-  }
-
-  // Toast the outcome and re-list the popup preserving its view flags (K5).
-  function _anchorFavoriteOutcome(desired, popupOpts) {
-    try {
-      showDockToast(desired ? '\u2b50 added' : '\u2606 removed \u2014 hidden in favorites view', 5000);
-    } catch (e) { /* ignore */ }
-    try { closeAnchorListPopup(); } catch (e) { /* ignore */ }
-    if (popupOpts) {
-      openAnchorListPopupFromServer({
-        favoritesOnly: popupOpts.favoritesOnly,
-        showLocalAnchors: popupOpts.showLocalAnchors,
-      });
-    }
-  }
-
-  // Small chooser shown when the server answers dock_families_ambiguous: the
-  // strings are SERVER-SUPPLIED (extra.families_present) and the pick is
-  // echoed verbatim. The client names no family it was not told.
-  function _showAnchorFamilyChooser(families, onPick) {
-    const list = Array.isArray(families) ? families.slice() : [];
-    if (!list.length) return;
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-anchor-family-backdrop';
-    backdrop.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:100002;background:rgba(0,0,0,0.28);';
-    const pop = document.createElement('div');
-    pop.id = 'glimpse-anchor-family-popup';
-    pop.style.cssText = 'position:fixed;z-index:100003;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(18,18,18,0.98);border:1px solid #666;border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,0.75);padding:12px;color:#eee;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:420px;';
-    let esc = null;
-    function cleanup() {
-      try { document.removeEventListener('keydown', esc, true); } catch (e) { /* ignore */ }
-      [backdrop, pop].forEach((el) => { if (el && el.parentNode) el.parentNode.removeChild(el); });
-    }
-    backdrop.addEventListener('click', cleanup);
-    pop.addEventListener('click', (ev) => ev.stopPropagation());
-    const title = document.createElement('div');
-    title.textContent = 'This Dock carries tags from more than one family. Pick the family to update:';
-    title.style.fontSize = '12px';
-    title.style.color = '#e8c87e';
-    title.style.marginBottom = '8px';
-    pop.appendChild(title);
-    list.forEach((fam) => {
-      const b = document.createElement('button');
-      b.textContent = String(fam);
-      b.style.cssText = 'display:block;width:100%;text-align:left;background:transparent;border:1px solid #555;border-radius:3px;color:#9cf;cursor:pointer;font-size:11px;padding:4px 8px;margin:3px 0;';
-      b.addEventListener('click', () => { cleanup(); onPick(fam); });
-      pop.appendChild(b);
-    });
-    const cancel = document.createElement('button');
-    cancel.textContent = 'Cancel';
-    cancel.style.cssText = 'background:transparent;border:none;color:#ccc;cursor:pointer;font-size:11px;padding:4px;margin-top:6px;';
-    cancel.addEventListener('click', cleanup);
-    pop.appendChild(cancel);
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-    esc = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cleanup(); } };
-    document.addEventListener('keydown', esc, true);
-  }
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1._renderAnchorTreeInto-dxjk,
-  //   role=__lambdao_1._renderAnchorTreeInto,
-  //   slice_labels=nexus--anchors,
-  //   kind=ast,
-  // ]
-  function _renderAnchorTreeInto(treeChildren, container, depth, popupOpts) {
-    if (!Array.isArray(treeChildren) || !treeChildren.length) return;
-    treeChildren.forEach((node) => {
-      const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.padding = '1px 0';
-      row.style.borderBottom = '1px solid rgba(255,255,255,0.04)';
-      const uuidEl = document.createElement('span');
-      uuidEl.textContent = String(node.id || '');
-      uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
-      uuidEl.style.fontSize = '11px';
-      uuidEl.style.color = '#9cf';
-      uuidEl.style.cursor = 'pointer';
-      uuidEl.style.flex = '0 0 280px';
-      uuidEl.style.overflow = 'hidden';
-      uuidEl.style.textOverflow = 'ellipsis';
-      uuidEl.style.whiteSpace = 'nowrap';
-      uuidEl.style.marginRight = '8px';
-      uuidEl.title = 'Click to copy UUID: ' + (node.id || '');
-      uuidEl.addEventListener('click', () => {
-        const uid = String(node.id || '');
-        if (!uid) return;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText('id:' + uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy('id:' + uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy('id:' + uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
-      });
-      row.appendChild(uuidEl);
-      const nameEl = document.createElement('span');
-      const nameStr = String(node.name || '(unnamed)');
-      // ⭐ paints before [local] (the server compact render's ⭐-before-Ⓛ
-      // order); is_favorite is absent on a pre-favorites server reply, which
-      // simply paints no star.
-      nameEl.textContent = nameStr + (node.is_favorite ? ' ⭐' : '') + (node.is_local ? '  [local]' : '');
-      nameEl.style.fontSize = '11px';
-      nameEl.style.color = node.is_local ? '#8ac' : '#e8c87e';
-      nameEl.style.cursor = 'pointer';
-      nameEl.style.flex = '1 1 auto';
-      nameEl.style.minWidth = '80px';
-      nameEl.style.overflow = 'hidden';
-      nameEl.style.textOverflow = 'ellipsis';
-      nameEl.style.whiteSpace = 'nowrap';
-      nameEl.style.paddingLeft = (depth * 16) + 'px';
-      nameEl.title = nameStr;
-      nameEl.addEventListener('click', () => {
-        const uid = String(node.id || '');
-        const nameCopyText = '`' + nameStr + '`\n`' + uid + '`';
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(nameCopyText).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
-      });
-      row.appendChild(nameEl);
-      row.appendChild(_makeAnchorRenderButton(node.id));
-      row.appendChild(_makeAnchorFavoriteButton(node, popupOpts));
-      container.appendChild(row);
-      if (node.children && node.children.length) _renderAnchorTreeInto(node.children, container, depth + 1, popupOpts);
-    });
-  }
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1._renderAnchorFlatInto-vtoz,
-  //   role=__lambdao_1._renderAnchorFlatInto,
-  //   slice_labels=nexus--anchors,
-  //   kind=ast,
-  // ]
-  function _renderAnchorFlatInto(sessions, container, popupOpts) {
-    if (!Array.isArray(sessions) || !sessions.length) return;
-    sessions.forEach((s) => {
-      const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.padding = '1px 0';
-      row.style.borderBottom = '1px solid rgba(255,255,255,0.04)';
-      const uuidEl = document.createElement('span');
-      uuidEl.textContent = String((s && (s.id || s.uuid || s.node_id)) || '');
-      uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
-      uuidEl.style.fontSize = '11px';
-      uuidEl.style.color = '#9cf';
-      uuidEl.style.cursor = 'pointer';
-      uuidEl.style.flex = '0 0 280px';
-      uuidEl.style.overflow = 'hidden';
-      uuidEl.style.textOverflow = 'ellipsis';
-      uuidEl.style.whiteSpace = 'nowrap';
-      uuidEl.style.marginRight = '8px';
-      uuidEl.title = 'Click to copy UUID';
-      const _uid = String((s && (s.id || s.uuid || s.node_id)) || '');
-      uuidEl.addEventListener('click', () => {
-        if (!_uid) return;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText('id:' + _uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy('id:' + _uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy('id:' + _uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
-      });
-      row.appendChild(uuidEl);
-      const nameEl = document.createElement('span');
-      const _name = String((s && s.name) || '(unnamed)')
-        + ((s && s.is_favorite) ? ' ⭐' : '')
-        + ((s && s.is_local) ? '  [local]' : '');
-      nameEl.textContent = _name;
-      nameEl.style.fontSize = '11px';
-      nameEl.style.color = (s && s.is_local) ? '#fc9' : '#e8c87e';
-      nameEl.style.cursor = 'pointer';
-      nameEl.style.flex = '1 1 auto';
-      nameEl.style.overflow = 'hidden';
-      nameEl.style.textOverflow = 'ellipsis';
-      nameEl.style.whiteSpace = 'nowrap';
-      nameEl.title = String((s && s.name) || '(unnamed)');
-      nameEl.addEventListener('click', () => {
-        const _copyName = String((s && s.name) || '(unnamed)');
-        const _nameCopyText = '`' + _copyName + '`\n`' + _uid + '`';
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(_nameCopyText).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(_nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(_nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
-      });
-      row.appendChild(nameEl);
-      row.appendChild(_makeAnchorRenderButton(_uid));
-      row.appendChild(_makeAnchorFavoriteButton(s, popupOpts));
-      container.appendChild(row);
-    });
-  }
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.copyTextForAnchorPopup-3f6r,
-  //   role=__lambdao_1.copyTextForAnchorPopup,
-  //   slice_labels=nexus--anchors,
-  //   kind=ast,
-  // ]
-  function copyTextForAnchorPopup(text) {
-    return new Promise((resolve) => {
-      const done = (ok) => resolve(!!ok);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
-      } else {
-        fallbackCopy(text, done);
-      }
-    });
-  }
-
-  // The popup is display/render chrome only. The browser does not classify
-  // anchors; the server returns the authoritative anchor list/tree using the
-  // same classifier as list_anchors, and each Render action delegates to the
-  // shared raw-root cache-render pipeline.
-  // @beacon[
-  //   id=anchor-widget@show-anchor-list-popup,
-  //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly),
-  //   slice_labels=nexus--explorer,nexus--md-preview,nexus--anchors,
-  //   kind=ast,
-  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, the favorites-only/all toggle (re-requests with favorites_only flipped; NOT persisted -- the popup opens on the shortlist by default, the show-local precedent), the persisted descend-through-child-Docks toggle, and the server-composed favorites_notice line (fallback when nothing is starred). Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.,
-  // ]
-  function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly) {
-    closeAnchorListPopup();
-
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-anchor-list-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
-    backdrop.addEventListener('click', closeAnchorListPopup);
-
-    const pop = document.createElement('div');
-    pop.id = 'glimpse-anchor-list-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
-    pop.style.width = '780px';
-    pop.style.maxWidth = '94vw';
-    pop.style.maxHeight = '82vh';
-    pop.style.display = 'flex';
-    pop.style.flexDirection = 'column';
-    pop.style.background = 'rgba(18,18,18,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
-    pop.style.padding = '10px';
-    pop.style.color = '#eee';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    pop.addEventListener('click', (ev) => ev.stopPropagation());
-
-    const header = document.createElement('div');
-    header.className = 'nx-dialog-head';
-    const title = document.createElement('div');
-    title.className = 'nx-dialog-title';
-    title.textContent = 'Anchors';
-    title.style.fontSize = '13px';
-    title.style.fontWeight = '600';
-    title.style.color = '#e8c87e';
-    const showLocalActive = !!showLocalAnchors;
-    const favoritesOnlyActive = !!favoritesOnly;
-    let descendThroughDocks = !!_readAnchorPopupOptions().descendThroughDocks;
-    const descendBtn = document.createElement('button');
-    const paintDescendBtn = () => {
-      descendBtn.textContent = descendThroughDocks ? 'Descend child Docks: ON' : 'Descend child Docks: OFF';
-      descendBtn.style.color = descendThroughDocks ? '#7ec87e' : '#e0a060';
-      descendBtn.style.borderColor = descendThroughDocks ? '#7ec87e' : '#e0a060';
-    };
-    descendBtn.title = 'Toggle whether Anchor Dock Render descends into child Anchor Docks. Saved independently in localStorage; it does not affect slice-group Apply.';
-    descendBtn.style.background = 'transparent';
-    descendBtn.style.border = '1px solid #555';
-    descendBtn.style.borderRadius = '3px';
-    descendBtn.style.cursor = 'pointer';
-    descendBtn.style.fontSize = '10px';
-    descendBtn.style.padding = '1px 6px';
-    descendBtn.addEventListener('click', () => {
-      descendThroughDocks = !descendThroughDocks;
-      _saveAnchorPopupOptions({ descendThroughDocks });
-      paintDescendBtn();
-    });
-    paintDescendBtn();
-    const showLocalBtn = document.createElement('button');
-    showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
-    showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors';
-    showLocalBtn.style.background = 'transparent';
-    showLocalBtn.style.border = '1px solid #555';
-    showLocalBtn.style.borderRadius = '3px';
-    showLocalBtn.style.color = showLocalActive ? '#fc9' : '#aaa';
-    showLocalBtn.style.borderColor = showLocalActive ? '#fc9' : '#555';
-    showLocalBtn.style.cursor = 'pointer';
-    showLocalBtn.style.fontSize = '10px';
-    showLocalBtn.style.padding = '1px 6px';
-    showLocalBtn.style.marginLeft = '10px';
-    showLocalBtn.addEventListener('click', () => {
-      closeAnchorListPopup();
-      // Carry the current favorites state so the two toggles never reset
-      // each other (either one re-requests with BOTH flags explicit).
-      openAnchorListPopupFromServer({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive });
-    });
-    // Favorites only / All toggle. Same close-and-re-request idiom as the
-    // show-local toggle: flips favorites_only on a fresh request. NOT
-    // persisted (the show-local precedent, not the descend-toggle's
-    // _saveAnchorPopupOptions one) -- the popup opens on the favorites
-    // shortlist by default each time.
-    const favoritesBtn = document.createElement('button');
-    favoritesBtn.textContent = favoritesOnlyActive ? 'Favorites only: ON' : 'Favorites only: OFF';
-    favoritesBtn.title = 'Toggle between the ⭐ favorites shortlist and the full Dock inventory. Not saved; the popup opens on the shortlist by default.';
-    favoritesBtn.style.background = 'transparent';
-    favoritesBtn.style.border = '1px solid #555';
-    favoritesBtn.style.borderRadius = '3px';
-    favoritesBtn.style.color = favoritesOnlyActive ? '#fc9' : '#aaa';
-    favoritesBtn.style.borderColor = favoritesOnlyActive ? '#fc9' : '#555';
-    favoritesBtn.style.cursor = 'pointer';
-    favoritesBtn.style.fontSize = '10px';
-    favoritesBtn.style.padding = '1px 6px';
-    favoritesBtn.addEventListener('click', () => {
-      closeAnchorListPopup();
-      openAnchorListPopupFromServer({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive });
-    });
-    const closeBtn = document.createElement('button');
-    closeBtn.textContent = '\u2715';
-    closeBtn.title = 'Close (Esc)';
-    closeBtn.style.background = 'transparent';
-    closeBtn.style.border = 'none';
-    closeBtn.style.color = '#ccc';
-    closeBtn.style.cursor = 'pointer';
-    closeBtn.style.fontSize = '14px';
-    closeBtn.addEventListener('click', closeAnchorListPopup);
-    const headerControls = document.createElement('span');
-    headerControls.style.display = 'inline-flex';
-    headerControls.style.alignItems = 'center';
-    headerControls.style.gap = '8px';
-    headerControls.appendChild(descendBtn);
-    headerControls.appendChild(showLocalBtn);
-    headerControls.appendChild(favoritesBtn);
-    headerControls.appendChild(closeBtn);
-    header.appendChild(title);
-    header.appendChild(headerControls);
-    pop.appendChild(header);
-
-    const status = document.createElement('div');
-    status.textContent = copied ? '\u2713 Full list copied to clipboard. Click UUID/name to copy individually, or Render to open a Dock.' : 'Clipboard copy failed \u2014 UUID/name copying and Render remain available below.';
-    status.style.color = copied ? '#7ec87e' : '#e0a060';
-    status.style.fontSize = '11px';
-    status.style.marginBottom = '6px';
-    status.style.flex = '0 0 auto';
-    pop.appendChild(status);
-
-    // Server-composed favorites notice (e.g. the zero-favorites fallback
-    // sentence, which names the tag to use). Painted verbatim -- the server
-    // owns the vocabulary (favorite_tag_hint), the client classifies nothing.
-    // Absent on a null notice or a pre-favorites server reply: no line.
-    const favoritesNotice = (res && typeof res.favorites_notice === 'string')
-      ? res.favorites_notice.trim() : '';
-    if (favoritesNotice) {
-      const notice = document.createElement('div');
-      notice.textContent = favoritesNotice;
-      notice.className = 'nx-dialog-info';
-      pop.appendChild(notice);
-    }
-
-    const body = document.createElement('div');
-    body.style.flex = '1 1 auto';
-    body.style.overflowY = 'auto';
-    body.style.overflowX = 'auto';
-    body.style.maxHeight = '60vh';
-    body.style.padding = '4px';
-    body.style.background = 'rgba(255,255,255,0.03)';
-    body.style.border = '1px solid rgba(255,255,255,0.12)';
-    body.style.borderRadius = '4px';
-    const _anchorPopupOpts = { favoritesOnly: favoritesOnlyActive, showLocalAnchors: showLocalActive };
-    if (res && res.anchor_tree && Array.isArray(res.anchor_tree.children)) {
-      _renderAnchorTreeInto(res.anchor_tree.children, body, 0, _anchorPopupOpts);
-    } else if (res && Array.isArray(res.sessions)) {
-      _renderAnchorFlatInto(res.sessions, body, _anchorPopupOpts);
-    }
-    if (!body.children.length) {
-      const empty = document.createElement('div');
-      empty.textContent = '(none)';
-      empty.className = 'nx-empty';
-      body.appendChild(empty);
-    }
-    pop.appendChild(body);
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-    anchorListPopupEscHandler = (ev) => {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAnchorListPopup(); }
-    };
-    document.addEventListener('keydown', anchorListPopupEscHandler, true);
-  }
-
-  // @beacon[
-  //   id=anchor-widget@open-anchor-list-popup,
-  //   role=async function openAnchorListPopupFromServer(opts),
-  //   slice_labels=nexus--explorer,nexus--anchors,
-  //   kind=ast,
-  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,favoritesOnly,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors. favoritesOnly DEFAULTS TRUE here (the Anchors popup expresses the public favorites shortlist default by SENDING favorites_only:true); pass {favoritesOnly:false} for the full inventory.,
-  // ]
-  async function openAnchorListPopupFromServer(opts) {
-    const o = opts || {};
-    if (typeof GlimpseUI !== 'undefined' && GlimpseUI.anchors) { GlimpseUI.openDrawer('anchors'); GlimpseUI.anchors.reload(); return; }
-    setSliceGroupStatus('Loading anchors...', true);
-    const favoritesOnly = o.favoritesOnly !== false; // default true: the popup shows the favorites shortlist
-    const res = await requestAnchorListForWidget({
-      showLocalAnchors: !!o.showLocalAnchors,
-      favoritesOnly: favoritesOnly,
-      treeView: true,
-      includeRawText: true,
-    });
-    if (!res || res.success !== true) {
-      const msg = (res && res.error) ? res.error : 'server unavailable or timed out';
-      setSliceGroupStatus('List anchors failed: ' + msg, false);
-      return;
-    }
-    const rawText = (typeof res.anchor_tree_raw_text === 'string' && res.anchor_tree_raw_text)
-      ? res.anchor_tree_raw_text
-      : '';
-    const copied = rawText ? await copyTextForAnchorPopup(rawText) : false;
-    setSliceGroupStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
-    showAnchorListPopup(res, rawText, copied, !!o.showLocalAnchors, favoritesOnly);
-  }
-
   // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
   // snapshot of every slice group + the active-group id. Loss-protection belt
   // now that slice-group defs live in chrome.storage.LOCAL (machine-local, NOT
@@ -8324,7 +7454,7 @@
   //   role=function buildSliceGroupsExportJson(),
   //   slice_labels=nexus--config,
   //   kind=ast,
-  //   comment=Build the re-importable slice-group export JSON (kind/version header + active_group + full expand_groups) for the widget Export button; the loss-protection belt for the machine-local storage.local defs,
+  //   comment=Build the re-importable slice-group export JSON (kind/version header + active_group + full expand_groups) for the Slices drawer's Export; the loss-protection belt for the machine-local storage.local defs,
   // ]
   function buildSliceGroupsExportJson() {
     const payload = {
@@ -8337,24 +7467,19 @@
     return JSON.stringify(payload, null, 2);
   }
 
-  // Set the slice-group section's persistent status line to `message` in the
-  // success (green) or error (red) color, and reveal it (subject to the section
-  // being visible). The ONE writer of that line; both the save path and the
-  // import path route through it. Sits until the next write / refresh
-  // (ribbon-style, not a toast).
+  // Set the Slices drawer's status line to `message` (success or error). The
+  // ONE writer of that line; both the save path and the import path route
+  // through it. GlimpseUI.setStatus keeps it until the next write and toasts
+  // an error when the drawer is closed, so a failed save is never silent.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.setSliceGroupStatus,
   //   role=function setSliceGroupStatus(message, ok),
   //   slice_labels=nexus--config,
   //   kind=ast,
-  //   comment=Single writer of the slice-group section status line (green success / red error); shared by the save-status and import-status paths,
+  //   comment=Single writer of the Slices drawer's status line (success / error) via GlimpseUI.setStatus; shared by the save-status and import-status paths,
   // ]
   function setSliceGroupStatus(message, ok) {
-    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.setStatus) { GlimpseUI.setStatus('slices', message, ok); return; } } catch (e) { /* fall through */ }
-    if (!expandGroupsSaveStatusEl) return;
-    expandGroupsSaveStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
-    expandGroupsSaveStatusEl.textContent = message || '';
-    try { applyExpandGroupsSectionVisibility(); } catch (e) { /* ignore */ }
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.setStatus) GlimpseUI.setStatus('slices', message, ok); } catch (e) { /* ignore */ }
   }
 
   // Show the slice-group section's persistent save-status line (Dan, 2026).
@@ -8680,7 +7805,7 @@
       const kindTag = (typeof data.kind === 'string') ? data.kind : '';
       if (kindTag === 'glimpse-slice-groups-export' || Array.isArray(data.expand_groups)) {
         throw new Error('this is a SLICE-GROUPS export, not a saved-tabs payload '
-          + '— import it via the widget\u2019s slice-groups Import button');
+          + '— import it via the Slices drawer\u2019s menu \u2192 Import');
       }
       if (kindTag === 'glimpse_anchor_views_export' || Array.isArray(data.anchor_views)) {
         throw new Error('this is an ANCHOR-VIEWS export, not a saved-tabs payload');
@@ -8899,7 +8024,7 @@
   //   role=async function openSavedTabsExportPopup(),
   //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
-  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id; a not-exportable tab WITH an alias is a selectable NAME-ONLY row, exported as {alias,title,spec:null} — follow-up 2) -> clipboard JSON array of {alias,title,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
+  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (page -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id; a not-exportable tab WITH an alias is a selectable NAME-ONLY row, exported as {alias,title,spec:null} — follow-up 2) -> clipboard JSON array of {alias,title,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
   // ]
   async function openSavedTabsExportPopup() {
     setSavedTabsStatus('Collecting render specs from every Workflowy tab\u2026', true);
@@ -8933,7 +8058,7 @@
     showSavedTabsExportPopup(rows);
   }
 
-  // The multi-select export popup (showAnchorListPopup chrome idiom): one row
+  // The multi-select export popup (the deck's dialog surface): one row
   // per collected tab KEYED BY endpoint_id (duplicates share selection state —
   // harmless per the contract), exportable rows checkable and checked by
   // default, not-exportable rows LISTED and clearly marked with their reason
@@ -9219,7 +8344,7 @@
         return {
           ok: false,
           error: 'group \'' + gid + '\' not found on this browser — import your '
-            + 'slice-group definitions first (widget \u2192 slice groups \u2192 Import)',
+            + 'slice-group definitions first (Slices drawer \u2192 menu \u2192 Import)',
         };
       }
     }
@@ -9430,9 +8555,9 @@
   // IMPORT button handler: paste dialog (textarea) → tolerant parse → labeled
   // entry list → click one → pre-validate → apply in-page. The entry click
   // validates FIRST (refusals keep the dialog open so another entry can be
-  // tried); on admission it closes the dialog, minimizes the widget (the
-  // anchor-popup Render idiom) and routes apply status to the widget's
-  // Saved-Tabs status line.
+  // tried); on admission it closes the dialog and the drawer (the Anchors
+  // open idiom) and routes apply status to the Tabs drawer's Saved-Tabs
+  // status line.
   // TIER-1 ROUTES (additive; the paste path is untouched): opts.prefillText
   // (+prefillSource/autoList) opens the dialog pre-filled from a file; the
   // "From file…" button reads a .json inline through openSavedTabsFileImport;
@@ -9569,7 +8694,7 @@
     };
     const pasteBtn = mkBtn('Paste', 'Read the clipboard into the box (or just Ctrl+V).');
     const fileBtn = mkBtn('From file\u2026', 'Pick a saved-tabs .json file (the Export popup\u2019s Shift+click output) — its bytes load into the box and list automatically through the SAME tolerant parse.');
-    const recentBtn = mkBtn('Latest from dock', 'Scan the last-used Anchor Dock (widget \u2192 Saved tabs \u2192 Pick dock) through the server\u2019s nodes cache and list its newest "' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs, newest-first by Workflowy created date; click one to load its payload entries.');
+    const recentBtn = mkBtn('Latest from dock', 'Scan the last-used Anchor Dock (Tabs drawer \u2192 Saved tabs \u2192 Pick dock) through the server\u2019s nodes cache and list its newest "' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs, newest-first by Workflowy created date; click one to load its payload entries.');
     const listBtn = mkBtn('List entries', 'Parse the pasted JSON and list the saved tabs.');
     btnRow.appendChild(pasteBtn);
     btnRow.appendChild(fileBtn);
@@ -9911,8 +9036,8 @@
           el.title = 'Click to apply this saved tab to THIS tab\u2019s Reader (full document; saved focus dropped).';
           el.addEventListener('click', () => {
             // Admission FIRST (pre-validation refusal keeps the dialog open so
-            // another entry can be tried); on admission, close + minimize (the
-            // anchor-popup Render idiom) and apply with status on the widget line.
+            // another entry can be tried); on admission, close the dialog + the
+            // drawer (the Anchors open idiom) and apply with status on the Tabs line.
             const check = savedTabsValidateEntrySpec(entry);
             if (!check.ok) {
               dialogStatus('\u26A0 ' + check.error, false);
@@ -10295,7 +9420,7 @@
   //          and makes extraction deterministic.
   // RECENCY: Workflowy `created` (preferred over `modified` — Dan's ruling),
   // joined onto the render rows server-side from the /nodes-export cache.
-  // LAST-USED DOCK: page-world localStorage (beside the anchor-popup /
+  // LAST-USED DOCK: page-world localStorage (beside the anchor-drawer /
   // slice-apply opts precedent keys) — ephemeral by design, deliberately NOT
   // the extension settings blob.
 
@@ -10306,7 +9431,7 @@
   //   id=saved-tabs@last-dock-storage,
   //   slice_labels=nexus--explorer,
   //   kind=span,
-  //   comment=Last-used Anchor Dock memory for the Saved-Tabs dock routes: ONE localStorage key (glimpse_saved_tabs_last_dock — page-world localStorage beside the anchor-popup/slice-apply opts precedent; deliberately NOT the extension settings blob) + tolerant read/write helpers storing {uuid, name, saved_at}. Ephemeral by design (Dan: fine if lost); the storage object is injected for unit tests and defaults to localStorage.,
+  //   comment=Last-used Anchor Dock memory for the Saved-Tabs dock routes: ONE localStorage key (glimpse_saved_tabs_last_dock — page-world localStorage beside the anchor-drawer/slice-apply opts precedent; deliberately NOT the extension settings blob) + tolerant read/write helpers storing {uuid, name, saved_at}. Ephemeral by design (Dan: fine if lost); the storage object is injected for unit tests and defaults to localStorage.,
   // ]
   const SAVED_TABS_LAST_DOCK_KEY = 'glimpse_saved_tabs_last_dock';
 
@@ -10541,7 +9666,7 @@
       return {
         ok: false,
         error: 'no last-used Anchor Dock remembered \u2014 pick one first '
-          + '(widget \u2192 Saved tabs \u2192 Pick dock).',
+          + '(Tabs drawer \u2192 Saved tabs \u2192 Pick dock).',
       };
     }
     let res = null;
@@ -10621,17 +9746,17 @@
   //   role=async function openSavedTabsDockPicker(opts),
   //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
-  //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent. Rows paint ⭐ from the server-supplied is_favorite (kept OUT of nameStr, which the tooltip/status/last-used text reuse); the Favorites only ON/OFF toggle re-requests with favorites_only — the picker's default lives HERE, once: OFF (full inventory — the picker selects ANY Dock; the Anchors popup is the shortlist browser), and the server-composed favorites_notice paints verbatim when present.,
+  //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the Anchors drawer's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors drawer; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-drawer precedent. Rows paint ⭐ from the server-supplied is_favorite (kept OUT of nameStr, which the tooltip/status/last-used text reuse); the Favorites only ON/OFF toggle re-requests with favorites_only — the picker's default lives HERE, once: OFF (full inventory — the picker selects ANY Dock; the Anchors drawer is the shortlist browser), and the server-composed favorites_notice paints verbatim when present.,
   // ]
   async function openSavedTabsDockPicker(opts) {
     const o = opts || {};
     closeSavedTabsPopup();
     setSavedTabsStatus('Loading Anchor Docks\u2026', true);
     // The picker's favoritesOnly default lives HERE, once (the
-    // openAnchorListPopupFromServer single-default precedent): OFF — the
+    // Anchors drawer's single-default precedent): OFF — the
     // picker selects ANY Dock to save as a tab, so it keeps the full
     // inventory by default (its pre-favorites behaviour, purely additive);
-    // the in-popup toggle narrows to the ⭐ shortlist. (The Anchors popup,
+    // the in-popup toggle narrows to the ⭐ shortlist. (The Anchors drawer,
     // the shortlist browser, defaults TRUE instead.)
     const favoritesOnly = !!o.favoritesOnly;
     const res = await requestAnchorListForWidget({
@@ -10649,7 +9774,7 @@
   }
 
   // The dock-picker popup (showSavedTabsExportPopup chrome; rows in the
-  // server's nested DFS order with the _renderAnchorTreeInto indent idiom).
+  // server's nested DFS order with the Anchors drawer's indent idiom).
   // Click a row = remember that dock. Display: name + first 8 chars of the
   // UUID (optional per the contract, included for disambiguation). Rows
   // paint ⭐ from the server-supplied is_favorite; the header carries the
@@ -10700,11 +9825,11 @@
       openSavedTabsDockPicker({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive });
     });
     // Favorites only / All toggle. Same close-and-re-request idiom as the
-    // show-local toggle above (itself the Anchors popup's favorites-toggle
+    // show-local toggle above (itself the Anchors drawer's favorites-toggle
     // precedent): flips favorites_only on a fresh request, carrying the
     // show-local state so the two toggles never reset each other. NOT
     // persisted (the show-local precedent); the picker defaults OFF — the
-    // full inventory (it selects ANY Dock; the Anchors popup is the
+    // full inventory (it selects ANY Dock; the Anchors drawer is the
     // shortlist browser). Server needs nothing: favorites_only:true already
     // returns the shortlist plus favorites_fallback + favorites_notice.
     const favoritesBtn = document.createElement('button');
@@ -10741,7 +9866,7 @@
     pop.appendChild(hint);
 
     // Server-composed favorites notice (the zero-favorites fallback
-    // sentence, which names the tag to use — the Anchors popup's J6 paint).
+    // sentence, which names the tag to use — the Anchors drawer's J6 paint).
     // Painted verbatim: the server owns the vocabulary (favorite_tag_hint),
     // the client classifies nothing. Absent on a null notice or a
     // pre-Unit-4 daemon reply: no line.
@@ -10764,9 +9889,9 @@
     body.style.borderRadius = '4px';
     pop.appendChild(body);
 
-    // The SAME nested view/order the widget's Anchors button gives: the
+    // The SAME nested view/order the Anchors drawer gives: the
     // server-computed anchor_tree, walked DFS with the 16px-per-depth indent
-    // (the _renderAnchorTreeInto idiom), rows clickable to SELECT (not Render).
+    // (the drawer's idiom), rows clickable to SELECT (not open).
     const addRows = (children, depth) => {
       if (!Array.isArray(children)) return;
       children.forEach((node) => {
@@ -10778,7 +9903,7 @@
         row.style.paddingLeft = (6 + (depth * 16)) + 'px';
         const nameEl = document.createElement('span');
         // ⭐ paints before [local] (the server compact render's ⭐-before-Ⓛ
-        // order, the _renderAnchorTreeInto precedent) and stays OUT of
+        // order, the Anchors drawer precedent) and stays OUT of
         // nameStr — that string is reused by the row tooltip and the
         // last-used status text below, where a star would leak. is_favorite
         // is absent on a pre-Unit-4 daemon reply, which simply paints no star.
@@ -10812,7 +9937,7 @@
     if (res && res.anchor_tree && Array.isArray(res.anchor_tree.children)) {
       addRows(res.anchor_tree.children, 0);
     } else if (res && Array.isArray(res.sessions)) {
-      // Flat fallback shape (the showAnchorListPopup precedent tolerates it).
+      // Flat fallback shape (the Anchors drawer tolerates it too).
       (res.sessions || []).forEach((s) => {
         addRows([{ id: (s && (s.id || s.uuid || s.node_id)) || '', name: (s && s.name) || '', is_local: !!(s && s.is_local), is_favorite: !!(s && s.is_favorite) }], 0);
       });
@@ -10888,159 +10013,6 @@
   // Parallel to the slice-group helpers above but for anchor views. Stored
   // in chrome.storage.local under ANCHOR_VIEWS_LOCAL_KEY via the SW message
   // kind 'set_anchor_views'. No active-view pointer is needed.
-
-  // Build the anchor-views EXPORT JSON: a durable, re-importable snapshot of
-  // every saved anchor view. Loss-protection belt (machine-local, NOT synced).
-  function buildAnchorViewsExportJson() {
-    const data = {
-      kind: 'glimpse_anchor_views_export',
-      version: 1,
-      anchor_views: currentAnchorViewsCopy(),
-    };
-    return JSON.stringify(data, null, 2);
-  }
-
-  // Status line for the anchor-views section (success/error). Sits until the
-  // next write, mirroring setSliceGroupStatus.
-  function setAnchorViewStatus(message, ok) {
-    if (!anchorViewsSaveStatusEl) return;
-    anchorViewsSaveStatusEl.textContent = message || '';
-    anchorViewsSaveStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
-    anchorViewsSaveStatusEl.style.display = message ? 'block' : 'none';
-  }
-
-  // Show save-status after a persist round-trip. Success shows the
-  // machine-only caveat; failure shows the error verbatim.
-  function showAnchorViewSaveStatus(ok, error) {
-    if (ok) {
-      setAnchorViewStatus(
-        'Saved to this machine only (chrome.storage.local, NOT synced).',
-        true,
-      );
-    } else {
-      setAnchorViewStatus('Save failed: ' + (error ? String(error) : 'unknown error'), false);
-    }
-  }
-
-  // Parse an anchor-views import JSON string. Accepts either
-  // { kind: 'glimpse_anchor_views_export', version: 1, anchor_views: [...] }
-  // OR a bare anchor_views array, so a hand-authored or partial blob works.
-  // Throws on invalid JSON or when no anchor_views array can be found.
-  function parseAnchorViewsImport(text) {
-    const data = JSON.parse(text);
-    let views = null;
-    if (data && typeof data === 'object' && Array.isArray(data.anchor_views)) {
-      views = data.anchor_views;
-    } else if (Array.isArray(data)) {
-      views = data;
-    }
-    if (!views) throw new Error('no "anchor_views" array found in the JSON');
-    return views;
-  }
-
-  // Build a timestamped filename for an anchor-views file export.
-  function anchorViewsExportFilename() {
-    const d = new Date();
-    const p = (n) => String(n).padStart(2, '0');
-    return 'glimpse-anchor-views-'
-      + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
-      + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
-  }
-
-  // Persist the canonical anchor_views array to chrome.storage.LOCAL via the
-  // dedicated 'set_anchor_views' SW handler (NOT the sync 'set_extension_
-  // settings' path). Mirrors persistExpandGroups.
-  // @beacon[
-  //   id=auto-beacon@persistAnchorViews,
-  //   role=function persistAnchorViews(views),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Persist the whole anchor_views array to chrome.storage.LOCAL via the set_anchor_views SW handler; parallels persistExpandGroups,
-  // ]
-  function persistAnchorViews(views) {
-    let normViews = views;
-    try {
-      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
-        normViews = GlimpseHotkeys.normalizeAnchorViews(views);
-      }
-    } catch (e) { /* fall back to raw inputs */ }
-    if (!extensionSettings || typeof extensionSettings !== 'object') {
-      extensionSettings = {};
-    }
-    extensionSettings.anchor_views = normViews;
-    const corr = 'ancv-' + Date.now().toString(36) + '-'
-      + Math.random().toString(36).slice(2, 8);
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
-      showAnchorViewSaveStatus(false, 'no response from the extension (timed out)');
-    }, 8000);
-    function onResp(ev) {
-      if (ev.source !== window) return;
-      const m = ev.data;
-      if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
-      if (m.correlationId !== corr) return;
-      const p = m.payload || {};
-      if (p.type !== 'bridge_response') return;
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
-      if (p.ok) showAnchorViewSaveStatus(true);
-      else showAnchorViewSaveStatus(false, p.error || 'unknown error');
-    }
-    try {
-      window.addEventListener('message', onResp);
-      window.postMessage({
-        [BRIDGE_SENTINEL]: true,
-        direction: 'page-to-sw',
-        kind: 'set_anchor_views',
-        correlationId: corr,
-        payload: { patch: { anchor_views: normViews } },
-      }, '*');
-    } catch (e) {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
-        showAnchorViewSaveStatus(false, String(e));
-      }
-      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistAnchorViews failed:`, e);
-    }
-  }
-
-  // Return a defensive copy of the current anchor-views array so edits never
-  // mutate the in-memory settings before we persist.
-  // @beacon[
-  //   id=auto-beacon@currentAnchorViewsCopy,
-  //   role=function currentAnchorViewsCopy(),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Return a defensive copy of the current normalized anchor views so widget edits never mutate in-memory settings before persist; parallels currentExpandGroupsCopy,
-  // ]
-  function currentAnchorViewsCopy() {
-    let views = [];
-    try {
-      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
-        views = GlimpseHotkeys.normalizeAnchorViews(
-          extensionSettings && extensionSettings.anchor_views);
-      } else if (extensionSettings && Array.isArray(extensionSettings.anchor_views)) {
-        views = extensionSettings.anchor_views;
-      }
-    } catch (e) { /* ignore */ }
-    return views.map((v) => ({
-      id: v.id,
-      name: v.name,
-      root_uuid: (typeof v.root_uuid === 'string') ? v.root_uuid : '',
-      description: (typeof v.description === 'string') ? v.description : '',
-      default_sort_by: (
-        v.default_sort_by === 'created' || v.default_sort_by === 'modified' || v.default_sort_by === 'none'
-      ) ? v.default_sort_by : 'none',
-      default_sort_direction: (v.default_sort_direction === 'desc') ? 'desc' : 'asc',
-    }));
-  }
 
   // Trigger a browser download of `text` as `filename` (Dan, 2026). Backs the
   // Export button's Shift+click file-export path: Blob + object URL + a
@@ -11217,7 +10189,7 @@
   //   role=function currentExpandGroupsCopy(),
   //   slice_labels=nexus--config,
   //   kind=ast,
-  //   comment=Return a defensive copy of the current normalized expand groups (prefixes sliced) so widget edits never mutate in-memory settings before persist,
+  //   comment=Return a defensive copy of the current normalized expand groups (prefixes sliced) so drawer edits never mutate in-memory settings before persist,
   // ]
   function currentExpandGroupsCopy() {
     let groups = [];
@@ -11234,7 +10206,7 @@
       prefixes: Array.isArray(g.prefixes) ? g.prefixes.slice() : [],
       // root_uuid MUST be carried through here. This helper sits between
       // storage and BOTH the commit path (commitRoot) and the render path
-      // (renderExpandGroupsTable). Omitting it made a pasted root UUID vanish
+      // (the Slices drawer). Omitting it made a pasted root UUID vanish
       // on blur: it persisted to storage fine (sanitizeExpandGroup preserves
       // it), but the table repainted from this root_uuid-less copy and the
       // field went empty. Mirror sanitizeExpandGroup's '' back-fill.
@@ -11279,61 +10251,6 @@
   // array via persistExpandGroups, then re-rendering. Small N (a handful of
   // groups), so full re-render on every edit is simplest and plenty fast.
   // Inject the one-time CSS keyframes for the slice-group row 'acted-on' glow.
-  // A soft cyan gradient halo that fades out over ~10s (Dan, July 2026): it is
-  // the replacement feedback for the removed active-group radio -- after an
-  // Apply or Copy, the acted-on row briefly glows so it's obvious WHICH group
-  // you just used, then fades to nothing (no persistent selection state).
-  let _glowStyleInjected = false;
-  function ensureGroupGlowStyle() {
-    if (_glowStyleInjected) return;
-    try {
-      const st = document.createElement('style');
-      st.id = 'glimpse-group-glow-style';
-      st.textContent =
-        '@keyframes glimpseGroupGlowFade {'
-        + '  0%   { background-color: rgba(90,200,255,0.38); box-shadow: inset 0 0 14px rgba(90,200,255,0.55); }'
-        + '  15%  { background-color: rgba(90,200,255,0.32); box-shadow: inset 0 0 12px rgba(90,200,255,0.45); }'
-        + '  100% { background-color: rgba(90,200,255,0.0);  box-shadow: inset 0 0 0 rgba(90,200,255,0.0); }'
-        + '}'
-        + '.glimpse-group-glow { animation: glimpseGroupGlowFade 10s ease-out forwards; }';
-      (document.head || document.documentElement).appendChild(st);
-      _glowStyleInjected = true;
-    } catch (e) { /* non-fatal: glow just won't show */ }
-  }
-
-  // Glow the slice-group row for `gid` (~10s fade-out). Finds the row by its
-  // data-group-id (set in renderExpandGroupsTable). Restarts cleanly if the
-  // same row is re-glowed (remove + reflow + re-add the class). No-op if the
-  // row isn't present (e.g. the section is collapsed).
-  // @beacon[
-  //   id=auto-beacon@flashGroupRowGlow,
-  //   role=function flashGroupRowGlow(gid),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Transient ~10s fade-out cyan glow on the Apply/Copy-acted-on slice-group row; the feedback that replaced the removed active-group radio. Finds the row by data-group-id; restart-safe.,
-  // ]
-  function flashGroupRowGlow(gid) {
-    if (!gid || !expandGroupsTableBodyEl) return;
-    ensureGroupGlowStyle();
-    let row = null;
-    try {
-      row = expandGroupsTableBodyEl.querySelector(
-        'tr[data-group-id="' + String(gid).replace(/"/g, '\\"') + '"]');
-    } catch (e) { row = null; }
-    if (!row) return;
-    try {
-      row.classList.remove('glimpse-group-glow');
-      // Force reflow so re-adding the class restarts the animation.
-      void row.offsetWidth;
-      row.classList.add('glimpse-group-glow');
-      // Clean the class off once the animation completes (10s) so the row's
-      // normal styling fully reasserts and a future glow starts clean.
-      setTimeout(() => {
-        try { row.classList.remove('glimpse-group-glow'); } catch (e) { /* ignore */ }
-      }, 10200);
-    } catch (e) { /* non-fatal */ }
-  }
-
   // ===========================================================================
   // NESTED SLICE-GROUP DISPLAY (Dan, 2026) -- the flat 25+ row list became
   // unmanageable, so the group NAME is now reinterpreted as a PIPE-DELIMITED
@@ -11359,12 +10276,6 @@
   // tree to START fully collapsed so you zoom into just what you want, instead
   // of all 25+ groups exploded down to the deepest nesting on load.
   const sliceGroupExpandedPaths = new Set();
-
-  // Per-LEAF (slice-group id) expansion state (session-lived; an id present
-  // here is EXPANDED). Default = COLLAPSED, so a slice group shows only its ONE
-  // main row (name + APPLY etc.) and you expand it to reveal the description +
-  // tags/root sub-rows -- a picture-perfect compact view.
-  const sliceGroupLeafExpandedIds = new Set();
 
   // Parse a group NAME into { isExpander, segments (clean names), index }.
   // Leading [int] => expander/category row (index = terminal segment order).
@@ -11418,148 +10329,6 @@
       }
     } catch (e) { /* fall through to the raw name */ }
     return raw.trim();
-  }
-
-  // Esc-key handler for the open path-edit popup (removed on close).
-  let _slicePathEscHandler = null;
-
-  // Close any open slice-group path-edit popup + its backdrop + its Esc handler.
-  function closeSliceGroupPathPopup() {
-    ['glimpse-slicepath-popup', 'glimpse-slicepath-backdrop'].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    });
-    if (_slicePathEscHandler) {
-      try { document.removeEventListener('keydown', _slicePathEscHandler, true); } catch (e) { /* ignore */ }
-      _slicePathEscHandler = null;
-    }
-  }
-
-  // Open a small floating popup to edit a leaf group's FULL path string. The
-  // green leaf label deliberately shows only the leaf name (not the path/index)
-  // to stay uncluttered; clicking it opens this to edit the whole stored name.
-  // Save -> persist -> re-render (structure may change). Esc / backdrop / Cancel
-  // dismiss.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.openSliceGroupPathPopup,
-  //   role=function openSliceGroupPathPopup(anchorEl, g),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Floating popup to edit a leaf slice-group's full pipe-delimited path (the green leaf label only shows the leaf name); Save persists via persistExpandGroups and re-renders the nested table,
-  // ]
-  function openSliceGroupPathPopup(anchorEl, g) {
-    closeSliceGroupPathPopup();
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-slicepath-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.addEventListener('click', closeSliceGroupPathPopup);
-
-    const pop = document.createElement('div');
-    pop.id = 'glimpse-slicepath-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.background = 'rgba(20,20,20,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '6px';
-    pop.style.padding = '8px';
-    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
-    pop.style.width = '440px';
-    pop.style.maxWidth = '92vw';
-    pop.addEventListener('click', (ev) => ev.stopPropagation());
-
-    const lbl = document.createElement('div');
-    lbl.textContent = 'Edit slice-group path  (pipe | = nesting;  [n] on the last segment = order):';
-    lbl.style.fontSize = '10px';
-    lbl.style.color = '#bbb';
-    lbl.style.marginBottom = '4px';
-    pop.appendChild(lbl);
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.value = g.name;
-    input.style.width = '100%';
-    input.style.boxSizing = 'border-box';
-    input.style.fontSize = '12px';
-    input.style.padding = '4px 6px';
-    input.style.color = '#000';
-    input.style.background = '#fff';
-    pop.appendChild(input);
-
-    const commit = () => {
-      const next = currentExpandGroupsCopy();
-      const t = next.find((x) => x.id === g.id);
-      if (t) {
-        t.name = input.value.trim() || t.name;
-        persistExpandGroups(next, currentActiveGroupId());
-      }
-      closeSliceGroupPathPopup();
-      renderExpandGroupsTable();
-    };
-
-    const btnRow = document.createElement('div');
-    btnRow.style.marginTop = '6px';
-    btnRow.style.textAlign = 'right';
-    const save = document.createElement('button');
-    save.textContent = 'Save';
-    save.style.fontSize = '10px';
-    save.style.cursor = 'pointer';
-    save.style.background = 'transparent';
-    save.style.border = '1px solid #9cf';
-    save.style.color = '#9cf';
-    save.style.borderRadius = '3px';
-    save.style.padding = '1px 8px';
-    save.style.marginRight = '6px';
-    save.addEventListener('click', commit);
-    const cancel = document.createElement('button');
-    cancel.textContent = 'Cancel';
-    cancel.style.fontSize = '10px';
-    cancel.style.cursor = 'pointer';
-    cancel.style.background = 'transparent';
-    cancel.style.border = '1px solid #777';
-    cancel.style.color = '#aaa';
-    cancel.style.borderRadius = '3px';
-    cancel.style.padding = '1px 8px';
-    cancel.addEventListener('click', closeSliceGroupPathPopup);
-    btnRow.appendChild(save);
-    btnRow.appendChild(cancel);
-    pop.appendChild(btnRow);
-
-    input.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-      else if (ev.key === 'Escape') { ev.preventDefault(); closeSliceGroupPathPopup(); }
-    });
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-    // Position under the clicked label, clamped to the viewport.
-    try {
-      const r = anchorEl.getBoundingClientRect();
-      const vw = window.innerWidth || 1200;
-      const vh = window.innerHeight || 800;
-      const pw = pop.offsetWidth || 440;
-      const ph = pop.offsetHeight || 90;
-      let left = r.left;
-      let top = r.bottom + 4;
-      if (left + pw > vw - 8) left = Math.max(8, vw - pw - 8);
-      if (top + ph > vh - 8) top = Math.max(8, r.top - ph - 4);
-      pop.style.left = left + 'px';
-      pop.style.top = top + 'px';
-    } catch (e) {
-      pop.style.left = '40px';
-      pop.style.top = '40px';
-    }
-    // Robust Escape: a document-level CAPTURE-phase handler (the input's own
-    // keydown Escape was being swallowed before it fired). Removed on close.
-    _slicePathEscHandler = (ev) => {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSliceGroupPathPopup(); }
-    };
-    document.addEventListener('keydown', _slicePathEscHandler, true);
-    try { input.focus(); input.select(); } catch (e) { /* ignore */ }
   }
 
   // ── Slice-group APPLY options dialog (Dan, 2026) ───────────────────────
@@ -11616,32 +10385,17 @@
   // initializeUuidHoverHelper. `var` is intentional: it is safely hoisted
   // across this large IIFE and is null whenever the dialog is closed.
   var sliceApplyDialogState = null;
-  function closeSliceApplyDialog() {
-    sliceApplyDialogState = null;
-    ['glimpse-sliceapply-popup', 'glimpse-sliceapply-backdrop'].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    });
-  }
 
-  // Collapse the whole UUID Explorer widget (the same visual the header ▸
-  // toggle produces) after a slice Apply/Copy or an Anchor Dock Render fires:
-  // you want next is the docked Markdown modal, unobstructed. Directly sets
-  // the state + glyph (does NOT click the toggle, which would flip it back).
+  // Close the open drawer after a slice Apply/Copy or an Anchor Dock open
+  // fires: what you want next is the Reader, unobstructed. (A widget-era name:
+  // tests pin its call order ahead of applySliceGroupIntoDock.)
   function _minimizeUuidNavigatorWidget() {
-    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.closeDrawer(); return; } } catch (e) { /* ignore */ }
-    try {
-      if (!uuidNavigatorExpanded) return;  // already minimized — leave it
-      uuidNavigatorExpanded = false;
-      if (uuidNavigatorToggleEl) uuidNavigatorToggleEl.textContent = '\u25B8';
-      if (typeof applyUuidNavigatorMinimizeState === 'function') applyUuidNavigatorMinimizeState();
-    } catch (e) { /* ignore — cosmetic */ }
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) GlimpseUI.closeDrawer(); } catch (e) { /* ignore — cosmetic */ }
   }
 
-  // The CPY button's copy flow (relocated off the slice-group row into the
-  // Apply dialog): identical requestCompileSliceSearch round-trip, MANY/ROOT
-  // refusals, clipboard fallback, and row glow. `flash(txt)` is supplied by
-  // the dialog so feedback lands on the dialog button itself.
+  // The Apply popover's 'Copy search terms' flow: the requestCompileSliceSearch
+  // round-trip, the MANY/ROOT refusals and the clipboard fallback. `flash(txt)`
+  // is supplied by the caller so feedback lands where the action was taken.
   function _copySliceGroupSearchString(gid, flash) {
     requestCompileSliceSearch(gid).then((res) => {
       if (!res || res.success !== true) {
@@ -11673,7 +10427,6 @@
       const done = (ok) => {
         flash(ok ? '\u2713' : 'ERR');
         if (ok) {
-          flashGroupRowGlow(gid);  // glow which group was copied
           try { showDockToast('Copied slice-group search terms.', 2500); } catch (e) { /* ignore */ }
         } else {
           try { showDockToast('Could not copy the slice-group search terms.', 4000); } catch (e) { /* ignore */ }
@@ -11690,390 +10443,6 @@
     });
   }
 
-  // @beacon[
-  //   id=explorer@slice-apply-dialog,
-  //   slice_labels=nexus--md-preview,nexus--explorer,
-  //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. FINAL KEYBOARD DESIGN after exhaustive live debugging: bare digits typed against a NON-EDITABLE focus are consumed by page-command layers (Vimium; B opened its bookmark Vomnibar) before any page listener — even index-0 MAIN/document_start — sees them, while digits type normally into real editable controls (why F12+1/2 works from Workflowy's editor). The dialog therefore focuses a genuine 'Shortcut' text input on open; keydown is primary, the 'input' event is the text-entry fallback, and only 1/2/Escape act (all other printable chars are suppressed). The central document dispatch remains a harmless fallback. Apply/Copy close+collapse Explorer immediately.,
-  // ]
-  function openSliceApplyDialog(group, anchorEl, flashApply) {
-    closeSliceApplyDialog();
-    const gid = group && group.id;
-    if (!gid) return;
-    const groupName = (group && typeof group.name === 'string') ? group.name : '';
-    const opts = _readSliceApplyOptions();
-
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-sliceapply-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
-    backdrop.addEventListener('click', closeSliceApplyDialog);
-
-    const pop = document.createElement('div');
-    pop.id = 'glimpse-sliceapply-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.background = 'rgba(20,20,20,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.padding = '12px';
-    pop.style.boxShadow = '0 6px 24px rgba(0,0,0,0.6)';
-    pop.style.width = '340px';
-    pop.style.maxWidth = '92vw';
-    pop.style.color = '#e8eaed';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    pop.style.fontSize = '12px';
-    pop.style.lineHeight = '1.5';
-    pop.addEventListener('click', (ev) => { ev.stopPropagation(); });
-
-    // Title: the group's leaf name (the row that was clicked).
-    const titleDiv = document.createElement('div');
-    const leafSeg = groupName.split('|').pop() || groupName;
-    titleDiv.textContent = 'Apply: ' + leafSeg.replace(/\s*\[\d+\]\s*$/, '');
-    titleDiv.style.fontSize = '12px';
-    titleDiv.style.fontWeight = '600';
-    titleDiv.style.color = '#9cc8ff';
-    titleDiv.style.marginBottom = '8px';
-    titleDiv.style.whiteSpace = 'nowrap';
-    titleDiv.style.overflow = 'hidden';
-    titleDiv.style.textOverflow = 'ellipsis';
-    titleDiv.setAttribute('aria-label', groupName);
-    pop.appendChild(titleDiv);
-
-    // Explicit '?' help — NEVER native `title` tooltips in this dialog. Chrome
-    // browser chrome consumes the first keypress to dismiss a visible native
-    // title tooltip BEFORE any DOM event exists (proven by Dan's repeatable
-    // timing test + the zero-event all-phase probe). These custom in-DOM notes
-    // appear only on click and cannot intercept the dialog's A/B shortcuts.
-    const addQuestionHelp = (outer, line, detailText) => {
-      const helpBtn = document.createElement('button');
-      helpBtn.type = 'button';
-      helpBtn.textContent = '?';
-      helpBtn.setAttribute('aria-label', 'Show information');
-      helpBtn.style.flex = '0 0 auto';
-      helpBtn.style.width = '16px';
-      helpBtn.style.height = '16px';
-      helpBtn.style.padding = '0';
-      helpBtn.style.borderRadius = '50%';
-      helpBtn.style.border = '1px solid #667';
-      helpBtn.style.background = 'rgba(255,255,255,0.06)';
-      helpBtn.style.color = '#9cc8ff';
-      helpBtn.style.fontSize = '10px';
-      helpBtn.style.lineHeight = '14px';
-      helpBtn.style.cursor = 'pointer';
-
-      const note = document.createElement('div');
-      note.textContent = detailText;
-      note.style.display = 'none';
-      note.style.margin = '3px 0 4px 24px';
-      note.style.padding = '5px 7px';
-      note.style.border = '1px solid rgba(156,200,255,0.20)';
-      note.style.borderRadius = '4px';
-      note.style.background = 'rgba(80,110,150,0.16)';
-      note.style.color = '#aeb7c2';
-      note.style.fontSize = '10px';
-      note.style.lineHeight = '1.35';
-
-      helpBtn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const opening = note.style.display === 'none';
-        // Only one explanatory note open at a time; keeps the tiny dialog tidy.
-        pop.querySelectorAll('[data-slice-apply-help-note="1"]').forEach((el) => {
-          el.style.display = 'none';
-        });
-        note.style.display = opening ? 'block' : 'none';
-        // Return focus to the REAL shortcut input (never the non-editable pop):
-        // a page-command layer interprets bare keys whenever an editable
-        // control is not focused, which would break 1/2 after using help.
-        try { shortcutInput.focus(); } catch (e) { /* keep keyboard ownership */ }
-      });
-      note.setAttribute('data-slice-apply-help-note', '1');
-      line.appendChild(helpBtn);
-      outer.appendChild(note);
-    };
-
-    // ── Shortcut input (Dan, 2026 — the FOCUSED-EDITABLE fix) ──
-    // A REAL text input, focused on open. Exhaustive live debugging proved the
-    // mechanism behind every failed digit-1/2 attempt: Vimium-style page-command
-    // layers interpret bare keystrokes when a NON-EDITABLE element is focused
-    // (the dialog's tabIndex=-1 DIV), consuming 1/2 before any page handler —
-    // including the index-0 MAIN/document_start listener — ever sees them,
-    // while digits type normally inside editable fields (exactly why F12+1/2
-    // works from Workflowy's editor). The robust, plugin-agnostic boundary is
-    // a genuine editable control: page-command layers step aside for text
-    // entry, so 1/2 arrive here. keydown is primary; the 'input' event is the
-    // text-entry fallback for environments that only let insertion through.
-    const shortcutRow = document.createElement('div');
-    shortcutRow.style.display = 'flex';
-    shortcutRow.style.alignItems = 'center';
-    shortcutRow.style.gap = '6px';
-    shortcutRow.style.marginBottom = '8px';
-    const shortcutLbl = document.createElement('span');
-    shortcutLbl.textContent = 'Shortcut:';
-    shortcutLbl.style.fontSize = '10px';
-    shortcutLbl.style.color = '#8a9099';
-    shortcutRow.appendChild(shortcutLbl);
-    const shortcutInput = document.createElement('input');
-    shortcutInput.id = 'glimpse-sliceapply-shortcut';
-    shortcutInput.type = 'text';
-    shortcutInput.setAttribute('maxlength', '8');
-    shortcutInput.setAttribute('autocomplete', 'off');
-    shortcutInput.setAttribute('spellcheck', 'false');
-    shortcutInput.placeholder = '1 or 2';
-    shortcutInput.setAttribute('aria-label', 'Type 1 to Apply, 2 to Apply and make this tab default, Escape to cancel');
-    shortcutInput.style.width = '52px';
-    shortcutInput.style.fontSize = '11px';
-    shortcutInput.style.padding = '2px 5px';
-    shortcutInput.style.color = '#000';
-    shortcutInput.style.background = '#fff';
-    shortcutInput.style.border = '1px solid #9cf';
-    shortcutInput.style.borderRadius = '4px';
-    shortcutInput.style.textAlign = 'center';
-    shortcutRow.appendChild(shortcutInput);
-    const shortcutHint = document.createElement('span');
-    shortcutHint.textContent = '\u2190 type a number to run';
-    shortcutHint.style.fontSize = '9px';
-    shortcutHint.style.color = '#66707a';
-    shortcutRow.appendChild(shortcutHint);
-    pop.appendChild(shortcutRow);
-
-    // ── The two GLOBAL, persisted checkboxes ──
-    const cbRow = document.createElement('div');
-    cbRow.style.display = 'flex';
-    cbRow.style.flexDirection = 'column';
-    cbRow.style.gap = '2px';
-    cbRow.style.marginBottom = '10px';
-    const mkCheckbox = (labelText, helpText, checked, onChange) => {
-      const outer = document.createElement('div');
-      const line = document.createElement('div');
-      line.style.display = 'flex';
-      line.style.alignItems = 'center';
-      line.style.gap = '5px';
-      const lbl = document.createElement('label');
-      lbl.style.display = 'flex';
-      lbl.style.alignItems = 'center';
-      lbl.style.gap = '6px';
-      lbl.style.cursor = 'pointer';
-      lbl.style.fontSize = '11px';
-      lbl.style.color = '#cdd2d8';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = !!checked;
-      cb.style.cursor = 'pointer';
-      cb.addEventListener('click', (ev) => { ev.stopPropagation(); });
-      cb.addEventListener('change', () => { onChange(cb.checked); });
-      lbl.appendChild(cb);
-      const txt = document.createElement('span');
-      txt.textContent = labelText;
-      lbl.appendChild(txt);
-      line.appendChild(lbl);
-      outer.appendChild(line);
-      addQuestionHelp(outer, line, helpText);
-      return outer;
-    };
-    cbRow.appendChild(mkCheckbox(
-      'Title + body search',
-      'Match slice-membership tags in node TITLES AND note bodies (Workflowy-search parity). Unchecked (the default) restricts membership to the trailing tag region of the node TITLE — a "#tag" mentioned mid-title as prose, or living solely in a note body, no longer pulls the node into the slice. Saved globally (localStorage); applies to every slice group.',
-      opts.matchTitleBody,
-      (v) => { opts.matchTitleBody = !!v; _saveSliceApplyOptions({ matchTitleBody: !!v }); }
-    ));
-    cbRow.appendChild(mkCheckbox(
-      'Descend through child Anchor Docks',
-      'Descend INTO child Anchor Docks while rendering the slice (the default). Uncheck to STOP at child Anchor Docks (descend_policy=\'stop_at_child_anchors\') — nested docks render as leaf bullets without their interiors. Saved globally (localStorage); applies to every slice group.',
-      opts.descendThroughDocks,
-      (v) => { opts.descendThroughDocks = !!v; _saveSliceApplyOptions({ descendThroughDocks: !!v }); }
-    ));
-    pop.appendChild(cbRow);
-
-    // ── The two digit-keyable actions ──
-    const doApply = (makeDefault) => {
-      closeSliceApplyDialog();
-      if (makeDefault) {
-        try { setThisTabAsDefault(); } catch (e) { /* ignore */ }
-      }
-      _minimizeUuidNavigatorWidget();
-      if (typeof flashApply === 'function') flashApply('\u2026');  // ellipsis while the round-trip runs
-      applySliceGroupIntoDock(gid, {
-        matchScope: opts.matchTitleBody ? 'name_and_note' : 'name',
-        descendPolicy: opts.descendThroughDocks ? 'all' : 'stop_at_child_anchors',
-        hooks: {
-          onFlash: (txt) => { if (typeof flashApply === 'function') flashApply(txt); },
-          onGlow: (g2) => { flashGroupRowGlow(g2); },
-        },
-      });
-    };
-    const actions = [
-      { key: '1', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
-      { key: '2', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
-    ];
-    actions.forEach((a) => {
-      const outer = document.createElement('div');
-      const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.gap = '8px';
-      row.style.padding = '3px 6px';
-      row.style.cursor = 'pointer';
-      row.style.borderRadius = '4px';
-      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(102,179,255,0.12)'; });
-      row.addEventListener('mouseleave', () => { row.style.background = ''; });
-      row.addEventListener('click', (ev) => { ev.stopPropagation(); a.run(); });
-      const keySpan = document.createElement('span');
-      keySpan.textContent = a.key;
-      keySpan.style.fontFamily = 'Consolas, monospace';
-      keySpan.style.fontSize = '11px';
-      keySpan.style.color = '#9cf';
-      keySpan.style.border = '1px solid rgba(156,204,255,0.35)';
-      keySpan.style.borderRadius = '3px';
-      keySpan.style.padding = '0 5px';
-      row.appendChild(keySpan);
-      const lblSpan = document.createElement('span');
-      lblSpan.textContent = a.label;
-      lblSpan.style.fontSize = '12px';
-      lblSpan.style.color = '#e8eaed';
-      row.appendChild(lblSpan);
-      outer.appendChild(row);
-      addQuestionHelp(outer, row, a.tip);
-      pop.appendChild(outer);
-    });
-
-    // ── Bottom: Copy search terms (the relocated CPY flow) ──
-    const copyRow = document.createElement('div');
-    copyRow.style.display = 'flex';
-    copyRow.style.alignItems = 'center';
-    copyRow.style.gap = '8px';
-    copyRow.style.marginTop = '10px';
-    copyRow.style.paddingTop = '8px';
-    copyRow.style.borderTop = '1px solid rgba(255,255,255,0.08)';
-    const copyBtn = document.createElement('button');
-    copyBtn.textContent = 'Copy search terms';
-    copyBtn.setAttribute('aria-label', 'Copy this slice group\'s boolean search terms');
-    copyBtn.style.fontSize = '11px';
-    copyBtn.style.cursor = 'pointer';
-    copyBtn.style.background = 'transparent';
-    copyBtn.style.border = '1px solid #9cf';
-    copyBtn.style.color = '#9cf';
-    copyBtn.style.borderRadius = '3px';
-    copyBtn.style.padding = '2px 10px';
-    copyBtn.style.whiteSpace = 'nowrap';
-    const flashCopy = (txt) => {
-      try { copyBtn.textContent = txt; } catch (e) { /* ignore */ }
-      setTimeout(() => { try { copyBtn.textContent = 'Copy search terms'; } catch (e) {} }, 1400);
-    };
-    copyBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      copyBtn.textContent = '\u2026';
-      // Copy is an execution path too: close + collapse at INTENT time, not
-      // only after the asynchronous server/compiler + clipboard work succeeds.
-      // The helper surfaces completion/failure through the dock toast because
-      // this button is intentionally detached once the operation starts.
-      closeSliceApplyDialog();
-      _minimizeUuidNavigatorWidget();
-      _copySliceGroupSearchString(gid, flashCopy);
-    });
-    copyRow.appendChild(copyBtn);
-    const copyNote = document.createElement('span');
-    copyNote.textContent = 'Copy boolean search terms for this slice group, for manual use in the Workflowy search box';
-    copyNote.style.fontSize = '10px';
-    copyNote.style.color = '#8a9099';
-    copyRow.appendChild(copyNote);
-    pop.appendChild(copyRow);
-
-    // Position near the clicked APPLY button (kept on screen).
-    let top = 120;
-    let left = Math.max(10, (window.innerWidth || 1000) - 360);
-    try {
-      if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
-        const r = anchorEl.getBoundingClientRect();
-        top = r.bottom + 6;
-        left = r.right - 340;
-        const estH = 260;
-        if (top + estH > (window.innerHeight || 800)) top = Math.max(10, (window.innerHeight || 800) - estH - 10);
-        if (left < 10) left = 10;
-        if (left + 340 > (window.innerWidth || 1000)) left = Math.max(10, (window.innerWidth || 1000) - 350);
-      }
-    } catch (e) { /* ignore — fall back to the default spot */ }
-    pop.style.top = `${top}px`;
-    pop.style.left = `${left}px`;
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-
-    // Take FOCUS into the dialog's REAL shortcut input. Load-bearing: a
-    // page-command layer (Vimium-style) steps aside while an editable control
-    // is focused, so 1/2 arrive as text entry instead of being consumed as
-    // commands. As data-mutation defense, focus never sits in a Workflowy
-    // contenteditable either, so no stray keystroke can type into the vault.
-    pop.tabIndex = -1;
-    pop.style.outline = 'none';
-    try { shortcutInput.focus(); shortcutInput.select(); } catch (e) { /* ignore */ }
-    try {
-      console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog open (group=${gid})`);
-    } catch (e) { /* ignore */ }
-
-    // Publish a tiny action interface. PRIMARY caller: the focused shortcut
-    // input's keydown/input handlers below (the editable-focus boundary). The
-    // central document keydown/keyup dispatchers also call it as fallback for
-    // environments that do deliver digits to a non-editable focus. Every
-    // ingress owns keyboard arbitration only — closures here remain the sole
-    // Apply semantics.
-    sliceApplyDialogState = {
-      executeKey: (key, source) => {
-        if (key === 'Escape') {
-          closeSliceApplyDialog();
-          return true;
-        }
-        const hit = actions.find((a) => a.key === key);
-        if (!hit) return false;
-        try {
-          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${key}' via ${source || '?'}`);
-        } catch (e) { /* ignore */ }
-        // LOUD failure: a thrown action must never die silently (the dialog
-        // may already be closed by the time the error occurs).
-        try {
-          hit.run();
-        } catch (e) {
-          try {
-            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${key}' failed:`, e);
-            showDockToast('\u26a0 Apply-dialog action failed: ' + (e && e.message ? e.message : String(e)), 6000);
-          } catch (e2) { /* ignore */ }
-        }
-        return true;
-      },
-    };
-
-    // Wire the shortcut input. stopPropagation keeps the document-level
-    // dispatchers from seeing the same key (they would no-op anyway once the
-    // dialog closes, but this keeps the sequence deterministic).
-    shortcutInput.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' || ev.key === '1' || ev.key === '2') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (sliceApplyDialogState) sliceApplyDialogState.executeKey(ev.key, 'shortcut-input');
-        return;
-      }
-      // Keep the field clean of typed text without blocking navigation/editing
-      // control keys (Backspace/Delete/Tab/arrows stay functional).
-      if (ev.key && ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        ev.preventDefault();
-      }
-    });
-    // TEXT-ENTRY fallback: if an environment lets the digit through as an
-    // insertion (beforeinput/input) rather than a keydown, consume it here.
-    shortcutInput.addEventListener('input', () => {
-      const v = shortcutInput.value || '';
-      const hit = (v.indexOf('1') !== -1) ? '1' : ((v.indexOf('2') !== -1) ? '2' : '');
-      shortcutInput.value = '';
-      if (hit && sliceApplyDialogState) sliceApplyDialogState.executeKey(hit, 'shortcut-input-text');
-    });
-  }
-
   // Append one category EXPANDER header row (colSpan, indented by depth). A
   // real (stored) expander shows a dim/gray editable box holding the full path
   // string + a delete; a synthetic auto-vivified category (referenced by
@@ -12081,125 +10450,6 @@
   // A duplicate (non-canonical) expander renders empty with a warning note.
   // `item` is a flattened display item from buildSliceGroupDisplayItems.
   // @carto-group id=client-group-8 label="Client group eight"
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.appendSliceGroupExpanderHeader,
-  //   role=function appendSliceGroupExpanderHeader(item),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Render one collapsible category/expander header row (gray editable full-path box for a stored expander, dim label for a synthetic category); toggles per-path collapse state and re-renders,
-  // ]
-  function appendSliceGroupExpanderHeader(item) {
-    const tr = document.createElement('tr');
-    const td = document.createElement('td');
-    td.colSpan = 3;
-    const indentPx = 6 + (item.depth * 16);
-    td.style.padding = '2px 6px';
-    td.style.paddingLeft = indentPx + 'px';
-    // Expanded categories get a subtly brighter 'glowing' background (a faint
-    // blue lift + soft inset glow) so the open row stands out at a glance;
-    // collapsed / childless ones stay near-black.
-    const _catExpanded = !!item.childNode && !item.collapsed;
-    td.style.background = _catExpanded ? 'rgba(130,165,255,0.10)' : 'rgba(255,255,255,0.03)';
-    if (_catExpanded) td.style.boxShadow = 'inset 0 0 10px rgba(130,165,255,0.13)';
-    td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-
-    const hasChildren = !!item.childNode;
-
-    // Full-width flex row: [toggle] [name] [dup?] ...gap... [x]. Clicking
-    // anywhere on the row EXCEPT the name label or the x toggles expand/
-    // collapse, so you never have to aim for the tiny toggle icon. The x is
-    // pushed to the far right via margin-left:auto.
-    const rowFlex = document.createElement('div');
-    rowFlex.style.display = 'flex';
-    rowFlex.style.alignItems = 'center';
-    rowFlex.style.width = '100%';
-    rowFlex.style.cursor = hasChildren ? 'pointer' : 'default';
-    const doToggle = () => {
-      if (!hasChildren) return;
-      const key = item.childNode.pathKey;
-      if (sliceGroupExpandedPaths.has(key)) sliceGroupExpandedPaths.delete(key);
-      else sliceGroupExpandedPaths.add(key);
-      renderExpandGroupsTable();
-    };
-    if (hasChildren) {
-      rowFlex.title = item.collapsed ? 'Click to expand category' : 'Click to collapse category';
-      rowFlex.addEventListener('click', doToggle);
-    }
-
-    const toggle = document.createElement('span');
-    toggle.style.display = 'inline-block';
-    toggle.style.width = '12px';
-    toggle.style.textAlign = 'center';
-    toggle.style.color = hasChildren ? '#9cf' : '#555';
-    toggle.style.userSelect = 'none';
-    toggle.textContent = hasChildren ? (item.collapsed ? '\u25B8' : '\u25BE') : '\u00A0';
-    rowFlex.appendChild(toggle);
-
-    if (item.group) {
-      // Bold BLUE read-only category name (visually distinct from a GREEN leaf
-      // slice-group row); click -> the SAME path-edit popup leaves use, instead
-      // of an ugly inline edit box. stopPropagation so a name click edits
-      // rather than toggling the row.
-      const catLabel = document.createElement('span');
-      catLabel.textContent = item.name || item.group.name;
-      catLabel.title = 'Category / expander row  (full path: ' + item.group.name + ').\n'
-        + 'Click to edit the full path (pipe | = nesting; leading [n] = order among '
-        + 'siblings). It is stored as a slice group, but its tags stay hidden while it '
-        + 'is an expander -- remove the leading [n] to turn it back into a normal group.';
-      catLabel.style.marginLeft = '6px';
-      catLabel.style.fontSize = '11px';
-      catLabel.style.fontWeight = 'bold';
-      catLabel.style.color = '#6c9cff';
-      catLabel.style.cursor = 'pointer';
-      catLabel.style.whiteSpace = 'nowrap';
-      catLabel.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openSliceGroupPathPopup(catLabel, item.group);
-      });
-      rowFlex.appendChild(catLabel);
-
-      if (item.duplicate) {
-        const dup = document.createElement('span');
-        dup.textContent = ' (duplicate expander \u2014 empty; delete or renumber)';
-        dup.style.color = '#e0a060';
-        dup.style.fontSize = '9px';
-        dup.style.marginLeft = '6px';
-        rowFlex.appendChild(dup);
-      }
-
-      const del = document.createElement('button');
-      del.textContent = '\u2715';
-      del.title = 'Delete this category/expander row\n(This only deletes the category \u2014 the slice groups inside it are NOT deleted.)';
-      del.style.marginLeft = 'auto';   // push the x to the far right of the row
-      del.style.background = 'transparent';
-      del.style.border = 'none';
-      del.style.color = '#ff9966';
-      del.style.cursor = 'pointer';
-      del.style.fontSize = '11px';
-      del.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const next = currentExpandGroupsCopy().filter((x) => x.id !== item.group.id);
-        persistExpandGroups(next, currentActiveGroupId());
-        renderExpandGroupsTable();
-      });
-      rowFlex.appendChild(del);
-    } else {
-      const cat = document.createElement('span');
-      cat.textContent = item.name;
-      cat.style.marginLeft = '6px';
-      cat.style.color = '#9aa';
-      cat.style.fontSize = '11px';
-      cat.style.fontStyle = 'italic';
-      cat.title = 'Category (no expander row of its own). Add a "[n]' + (item.pathStr || item.name)
-        + '" row to give it an explicit order.';
-      rowFlex.appendChild(cat);
-    }
-
-    td.appendChild(rowFlex);
-    tr.appendChild(td);
-    expandGroupsTableBodyEl.appendChild(tr);
-  }
 
   // ── GENERIC NESTED DISPLAY BUILDER (Dan, 2026) ─────────────────────────
   // Extracted from buildSliceGroupDisplayItems so BOTH slice groups and
@@ -12213,7 +10463,7 @@
   //                   parseSliceGroupName. Kept as a parameter for clarity.
   //   * expandedPaths — a Set of path-key strings; a path present is EXPANDED.
   //                     Slice groups pass sliceGroupExpandedPaths; anchor views
-  //                     pass anchorViewExpandedPaths.
+  //                     pass their own Set.
   //   * expandAll   — when true, ignore expandedPaths and show everything.
   // Returns a flat array of { kind:'leaf'|'expander', depth, name, group, ...
   // } in display order. Collapsed categories omit their descendants. Sibling
@@ -12319,9 +10569,6 @@
     return buildNestedDisplayItems(groups, parseSliceGroupName, sliceGroupExpandedPaths, expandAll);
   }
 
-  // Esc-key handler for the open help panel (removed on close).
-  let _sliceHelpEscHandler = null;
-
   // Build the dynamic 'your current arrangement' explanation into `container`:
   // one monospace line per row (full stored string, [n] token highlighted
   // green), indented by depth, with a plain-language reason for its position.
@@ -12396,1413 +10643,6 @@
       line.appendChild(mk(reason, '#c8a86a'));
       container.appendChild(line);
     });
-  }
-
-  // Close the slice-group help panel + backdrop + its Esc handler.
-  function closeSliceGroupHelpPanel() {
-    ['glimpse-slicehelp-panel', 'glimpse-slicehelp-backdrop'].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    });
-    if (_sliceHelpEscHandler) {
-      try { document.removeEventListener('keydown', _sliceHelpEscHandler, true); } catch (e) { /* ignore */ }
-      _sliceHelpEscHandler = null;
-    }
-  }
-
-  // Open the slice-group help panel: static syntax/semantics rules + a live,
-  // parsed explanation of THIS vault's current arrangement. Backdrop / Esc /
-  // the ✕ button dismiss.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.openSliceGroupHelpPanel,
-  //   role=function openSliceGroupHelpPanel(),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Floating slice-group help panel: the pipe-path/[n]-order syntax rules plus buildSliceGroupExplainer's live parsed explanation of the current layout; opened by the header '?' button,
-  // ]
-  function openSliceGroupHelpPanel() {
-    closeSliceGroupHelpPanel();
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-slicehelp-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.addEventListener('click', closeSliceGroupHelpPanel);
-
-    const panel = document.createElement('div');
-    panel.id = 'glimpse-slicehelp-panel';
-    panel.style.position = 'fixed';
-    panel.style.zIndex = '100001';
-    panel.style.left = '50%';
-    panel.style.top = '56px';
-    panel.style.transform = 'translateX(-50%)';
-    panel.style.width = 'min(660px, 92vw)';
-    panel.style.maxHeight = '76vh';
-    panel.style.overflow = 'auto';
-    panel.style.background = 'rgba(18,18,18,0.985)';
-    panel.style.border = '1px solid #666';
-    panel.style.borderRadius = '8px';
-    panel.style.padding = '12px 14px';
-    panel.style.boxShadow = '0 6px 22px rgba(0,0,0,0.6)';
-    panel.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-    panel.style.color = '#ddd';
-    panel.addEventListener('click', (ev) => ev.stopPropagation());
-
-    const hdr = document.createElement('div');
-    hdr.style.display = 'flex';
-    hdr.style.alignItems = 'center';
-    hdr.style.justifyContent = 'space-between';
-    hdr.style.marginBottom = '8px';
-    const title = document.createElement('div');
-    title.textContent = 'Slice-group syntax & your current layout';
-    title.style.fontWeight = 'bold';
-    title.style.fontSize = '13px';
-    title.style.color = '#fff';
-    const x = document.createElement('button');
-    x.textContent = '\u2715';
-    x.title = 'Close (Esc)';
-    x.style.background = 'transparent';
-    x.style.border = 'none';
-    x.style.color = '#bbb';
-    x.style.cursor = 'pointer';
-    x.style.fontSize = '13px';
-    x.addEventListener('click', closeSliceGroupHelpPanel);
-    hdr.appendChild(title);
-    hdr.appendChild(x);
-    panel.appendChild(hdr);
-
-    const rulesH = document.createElement('div');
-    rulesH.textContent = 'How it works';
-    rulesH.style.fontSize = '11px';
-    rulesH.style.fontWeight = 'bold';
-    rulesH.style.color = '#9cf';
-    rulesH.style.margin = '2px 0 4px';
-    panel.appendChild(rulesH);
-
-    const addRule = (txt) => {
-      const d = document.createElement('div');
-      d.textContent = '\u2022 ' + txt;
-      d.style.fontSize = '11px';
-      d.style.margin = '3px 0';
-      d.style.lineHeight = '1.35';
-      panel.appendChild(d);
-    };
-    addRule('A group\u2019s NAME doubles as its place in a category tree. Storage is unchanged \u2014 this is purely how the widget displays them, so Export/Import/F8/Apply are unaffected.');
-    addRule('Nesting: separate levels with | (pipe). e.g. "nexus|glimpse|extension" puts the group under nexus \u203a glimpse. The green row label shows only the LAST segment; click it to edit the full path.');
-    addRule('Category header (expander): a LEADING [n] turns a row into a category header instead of a real slice group \u2014 e.g. "[2]nexus" or "[1]nexus|glimpse". Its own slice tags hide while it is a header (remove the [n] to turn it back into a normal group).');
-    addRule('Order: [n] sets a row\u2019s position among its siblings \u2014 a LEADING [n] for a category header, or a [n] at the END of a leaf (e.g. "nexus|glimpse|extension[0]").');
-    addRule('Sorting per level: lowest index first; negatives allowed; gaps are fine (3 comes before 16). No index \u2192 sorts LAST, alphabetically. Ties \u2192 alphabetical.');
-    addRule('Duplicate headers for one path: the lowest-index one holds the children; the rest render empty (a nudge to delete one).');
-    addRule('A category named by a path but with no [n] row of its own is auto-created and sorts last.');
-
-    const liveH = document.createElement('div');
-    liveH.textContent = 'In your current arrangement:';
-    liveH.style.fontSize = '11px';
-    liveH.style.fontWeight = 'bold';
-    liveH.style.color = '#9cf';
-    liveH.style.margin = '12px 0 4px';
-    panel.appendChild(liveH);
-
-    const live = document.createElement('div');
-    live.style.padding = '6px 8px';
-    live.style.background = 'rgba(255,255,255,0.03)';
-    live.style.borderRadius = '4px';
-    live.style.overflowX = 'auto';
-    try { buildSliceGroupExplainer(live); }
-    catch (e) {
-      const err = document.createElement('div');
-      err.textContent = '(could not build the live explanation)';
-      err.style.color = '#e08a8a';
-      err.style.fontSize = '11px';
-      live.appendChild(err);
-    }
-    panel.appendChild(live);
-
-    const legend = document.createElement('div');
-    legend.textContent = 'Legend:  green [n] = the order token \u00b7 green = slice-group (leaf) names \u00b7 gray = category names \u00b7 amber = why it sorts there';
-    legend.style.fontSize = '10px';
-    legend.style.color = '#888';
-    legend.style.marginTop = '8px';
-    panel.appendChild(legend);
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(panel);
-    _sliceHelpEscHandler = (ev) => {
-      if (ev.key === 'Escape') { ev.preventDefault(); closeSliceGroupHelpPanel(); }
-    };
-    document.addEventListener('keydown', _sliceHelpEscHandler, true);
-  }
-
-  // @beacon[
-  //   id=auto-beacon@renderExpandGroupsTable,
-  //   role=function renderExpandGroupsTable(),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=(Re)render the UUID-Explorer expand-group editor table (name | prefixes | root | apply | copy | delete) from current settings; re-run after every mutation and after settings adoption. The active-group radio column was removed July 2026 (F8 is search-box-driven; Apply/Copy carry explicit group_id) -- a transient row glow now signals which group was acted on,
-  // ]
-  function renderExpandGroupsTable() {
-    if (!expandGroupsTableBodyEl) return;
-    const groups = currentExpandGroupsCopy();
-    expandGroupsTableBodyEl.innerHTML = '';
-
-    // Reinterpret the flat array as a nested category tree, flattened to an
-    // ordered display list; the loop below emits an expander header row for a
-    // category item and the full 2-row (main + description) block for a leaf.
-    const _items = buildSliceGroupDisplayItems(groups);
-    _items.forEach((item) => {
-      if (item.kind === 'expander') {
-        appendSliceGroupExpanderHeader(item);
-        return;
-      }
-      const g = item.group;
-      const depth = item.depth;
-      const leafName = item.name;
-      const tr = document.createElement('tr');
-      const _indentPx = 6 + (depth * 16);
-
-      // Tag the row with its group id so flashGroupRowGlow can find it after a
-      // re-render.
-      try { tr.dataset.groupId = g.id; } catch (e) { /* ignore */ }
-
-      // Name cell: read-only GREEN leaf-name label (NOT the full path, NOT the
-      // index -- kept uncluttered per Dan). Click -> popup to edit the full
-      // stored path; the full path shows on hover.
-      const tdName = document.createElement('td');
-      tdName.style.padding = '1px 4px';
-      tdName.style.paddingLeft = _indentPx + 'px';
-      tdName.style.width = '100%';  // absorb the row slack so the action buttons sit at the right
-
-      // Per-leaf expand toggle (Dan, 2026): by default a slice group shows ONLY
-      // this main row (name + APPLY); the description + tags/root sub-rows are
-      // hidden until expanded. Keyed by group id, session-lived, default
-      // collapsed.
-      const leafExpanded = sliceGroupLeafExpandedIds.has(g.id);
-      // Expanded slice groups get a subtly brighter background across ALL three
-      // of their rows (main + description + tags/root) so the open group reads
-      // as one glowing block. Empty string when collapsed (a no-op).
-      const _leafBg = leafExpanded ? 'rgba(255,255,255,0.055)' : '';
-      if (_leafBg) tr.style.background = _leafBg;
-      const toggleLeafDetails = () => {
-        if (sliceGroupLeafExpandedIds.has(g.id)) sliceGroupLeafExpandedIds.delete(g.id);
-        else sliceGroupLeafExpandedIds.add(g.id);
-        renderExpandGroupsTable();
-      };
-      // CLICK ANYWHERE on the blank part of this main row (the full-width name
-      // cell) toggles the details -- you needn't aim for the tiny caret. Only
-      // the name TEXT (which opens the edit popup) and the action buttons
-      // (which live in their own cells) are excluded.
-      tdName.style.cursor = 'pointer';
-      tdName.style.position = 'relative';  // anchor for the centered click-hint below
-      tdName.title = leafExpanded ? 'Click to hide details' : 'Click to show details (description, tags, root UUID)';
-      tdName.addEventListener('click', toggleLeafDetails);
-
-      // CENTERED CLICK-HINT (Dan, 2026): a subtle, grayed-out echo of the
-      // collapsed/expanded caret, floated in the horizontal CENTER of this
-      // always-visible main row. Its ONLY job is discoverability: the eye is
-      // drawn to the green name TEXT (which edits the path) and can miss that
-      // the blank strip toggles the details, so this faint duplicate caret
-      // hints 'click here to open/close'. pointer-events:none so it never
-      // intercepts the click (which bubbles to tdName's toggleLeafDetails);
-      // position:absolute + centered so it does not disturb the caret+name
-      // flow on the left. A long name can overlap it -- accepted for now
-      // (functionality first; a later version can shift/hide it under overlap).
-      const centerHint = document.createElement('span');
-      centerHint.textContent = leafExpanded ? '\u25BE' : '\u25B8';  // ▾ / ▸, mirror state
-      centerHint.style.position = 'absolute';
-      centerHint.style.left = '50%';
-      centerHint.style.top = '50%';
-      centerHint.style.transform = 'translate(-50%, -50%)';
-      centerHint.style.color = 'rgba(255,255,255,0.22)';  // subtle gray, does not stand out
-      centerHint.style.fontSize = '10px';
-      centerHint.style.userSelect = 'none';
-      centerHint.style.pointerEvents = 'none';  // clicks pass through to tdName's toggle
-      tdName.appendChild(centerHint);
-
-      const leafToggle = document.createElement('span');
-      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
-      leafToggle.style.color = '#7ec87e';
-      leafToggle.style.fontSize = '10px';
-      leafToggle.style.userSelect = 'none';
-      // No own handler -- a click on the caret bubbles to tdName's toggle above.
-      tdName.appendChild(leafToggle);
-
-      const nameLabel = document.createElement('span');
-      nameLabel.textContent = leafName || '(unnamed)';
-      nameLabel.style.color = '#7ec87e';
-      nameLabel.style.fontSize = '11px';
-      nameLabel.style.cursor = 'pointer';
-      nameLabel.style.whiteSpace = 'nowrap';
-      nameLabel.title = 'Slice group path: ' + g.name + '  (click to edit the full path)';
-      // stopPropagation so clicking the NAME edits the path rather than toggling
-      // the row (the blank space beside it is what toggles).
-      nameLabel.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openSliceGroupPathPopup(nameLabel, g);
-      });
-      tdName.appendChild(nameLabel);
-      tr.appendChild(tdName);
-
-      // Prefixes input (comma-separated; parsed/sanitized on commit). It is
-      // built here but inserted only into the expanded tags/root sub-row below.
-      const prefInput = document.createElement('input');
-      prefInput.type = 'text';
-      let prefStr = '';
-      try {
-        prefStr = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.formatExpandTagPrefixes)
-          ? GlimpseHotkeys.formatExpandTagPrefixes(g.prefixes)
-          : g.prefixes.join(', ');
-      } catch (e) { prefStr = g.prefixes.join(', '); }
-      prefInput.value = prefStr;
-      prefInput.placeholder = 'wfy-, other-prefix';
-      prefInput.title = 'Comma-separated tag prefixes (with or without #). A visible node expands on F8 when any of its tags begins with any prefix here.';
-      prefInput.style.width = '240px';
-      prefInput.style.fontSize = '11px';
-      prefInput.style.padding = '2px 4px';
-      prefInput.style.color = '#000';
-      prefInput.style.background = '#fff';
-      function commitPrefixes() {
-        const next = currentExpandGroupsCopy();
-        const target = next.find((x) => x.id === g.id);
-        if (!target) return;
-        let parsed;
-        try {
-          parsed = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.parseExpandTagPrefixes)
-            ? GlimpseHotkeys.parseExpandTagPrefixes(prefInput.value)
-            : prefInput.value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean);
-        } catch (e) {
-          parsed = prefInput.value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean);
-        }
-        target.prefixes = parsed;
-        persistExpandGroups(next, currentActiveGroupId());
-        // Reflect the sanitized/canonical form back into the field.
-        try {
-          prefInput.value = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.formatExpandTagPrefixes)
-            ? GlimpseHotkeys.formatExpandTagPrefixes(parsed)
-            : parsed.join(', ');
-        } catch (e) { /* ignore */ }
-      }
-      prefInput.addEventListener('blur', commitPrefixes);
-      prefInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { commitPrefixes(); }
-      });
-      // prefInput is inserted in the tags/root SUB-ROW below, not the main
-      // row — there is deliberately no dead placeholder table cell here.
-
-      // Root UUID input (Dan, 2026): the Workflowy node that SCOPES this
-      // slice group for the server-side search/F8 projection. Stored verbatim
-      // (trimmed) on the group object; empty = unset. No shape validation here
-      // (the server fails loudly if it can't resolve it). Commits like the
-      // name field (no full re-render on commit, to avoid focus theft). Like
-      // prefInput, it is inserted only into the expanded sub-row below.
-      const rootInput = document.createElement('input');
-      rootInput.type = 'text';
-      rootInput.value = (typeof g.root_uuid === 'string') ? g.root_uuid : '';
-      rootInput.placeholder = 'root UUID (GLIMPSE-slice only)';
-      rootInput.title = 'Workflowy node UUID that scopes this slice group for '
-        + 'the FUTURE server-side GLIMPSE-SLICE projection ONLY \u2014 the one '
-        + 'that builds the slice from the /nodes-export cache and NEVER reads '
-        + 'the Workflowy DOM. It does NOT affect F8 expansion or a plain (live) '
-        + 'GLIMPSE, both of which operate on whatever is currently expanded in '
-        + 'the Workflowy DOM and ignore this field entirely. (In the slice '
-        + 'projection: Phase 1 walks from here; Phase 2 treats it as the subtree '
-        + 'root, so suppression ABOVE it is inert.) Optional; leave blank if unused.';
-      rootInput.style.width = '175px';
-      rootInput.style.fontSize = '11px';
-      rootInput.style.padding = '2px 4px';
-      rootInput.style.color = '#000';
-      rootInput.style.background = '#fff';
-      function commitRoot() {
-        const next = currentExpandGroupsCopy();
-        const target = next.find((x) => x.id === g.id);
-        if (!target) return;
-        target.root_uuid = rootInput.value.trim();
-        persistExpandGroups(next, currentActiveGroupId());
-      }
-      rootInput.addEventListener('blur', commitRoot);
-      rootInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
-      });
-      // rootInput likewise goes in the tags/root SUB-ROW below, not the main
-      // row; no placeholder main-row cell is constructed.
-
-      // 'Copy search terms' (inside the Apply dialog): copies this group's
-      // MEMBERSHIP search string to the clipboard — SERVER-COMPILED (single
-      // source of truth). The server reads this tab's live slice-group +
-      // postfix config and compiles the deprecated-aware per-prefix form, e.g.
-      //   #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
-      // so pasting it into Workflowy's search box surfaces exactly the slice's
-      // default membership view (bare tag pulls in the auto-expand variant by
-      // prefix; the negation drops the deprecated variant). We do NOT compile
-      // locally — the Python compiler (compile_slice_search_expression) is the
-      // ONE compiler, shared with the F8 plan + the no-DOM projector.
-      // APPLY button (Dan, 2026): the row's SINGLE action button. Opens the
-      // Apply options dialog (openSliceApplyDialog — see beacon
-      // explorer@slice-apply-dialog): two GLOBAL localStorage-persisted
-      // checkboxes ('Title + body search' -> matchScope; 'Descend through
-      // child Anchor Docks' -> descendPolicy), two digit-key actions
-      // (1=Apply, 2=Apply + make this tab the default GLIMPSE target), and the
-      // relocated 'Copy search terms' flow (the former per-row CPY button).
-      // SUPERSEDES (removed from this row): the transient [T|T+B] scope toggle
-      // (the rowMatchScope closure var), the APPLY-SA variant button, and the
-      // CPY button — all folded into the dialog. The row keeps just APPLY + x,
-      // reclaiming blank space for the click-anywhere-to-expand name cell.
-      // @beacon[
-      //   id=mdpreview@slice-group-apply-row,
-      //   slice_labels=nexus--md-preview,nexus--explorer,
-      //   kind=span,
-      //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, 1=Apply / 2=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.,
-      // ]
-      const tdApply = document.createElement('td');
-      // Layout (Dan, July 2026): the table is width:auto with content-based
-      // auto-layout (no table-layout:fixed / no cell widths), so each cell is
-      // sized to EXACTLY fit its button. APPLY is now the row's ONLY action
-      // button (the scope toggle, APPLY-SA, and CPY all moved into the Apply
-      // dialog), so no inter-button margins are needed; the delete (x) sits in
-      // its own snug sibling cell.
-      tdApply.style.textAlign = 'center';
-      tdApply.style.padding = '1px 1px';
-      const applyGroupBtn = document.createElement('button');
-      applyGroupBtn.textContent = 'APPLY';
-      // NO native `title` here: when this button remains under the cursor after
-      // opening its dialog, Chrome's delayed browser-chrome tooltip consumes
-      // the first keyboard shortcut merely to dismiss itself. The dialog's
-      // explicit '?' controls provide information on demand instead.
-      applyGroupBtn.setAttribute('aria-label', "Open this slice group's Apply options");
-      applyGroupBtn.style.fontSize = '10px';
-      applyGroupBtn.style.cursor = 'pointer';
-      applyGroupBtn.style.background = 'transparent';
-      applyGroupBtn.style.border = 'none';
-      applyGroupBtn.style.color = '#9f9';
-      // Kill the browser's default button horizontal padding (~6px/side) so
-      // the button hugs its label; reclaims width for the name cell + delete.
-      applyGroupBtn.style.padding = '0 1px';
-      applyGroupBtn.style.margin = '0 1px';
-      applyGroupBtn.addEventListener('click', () => {
-        const flashApply = (txt) => {
-          try { applyGroupBtn.textContent = txt; } catch (e) { /* ignore */ }
-          setTimeout(() => { try { applyGroupBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
-        };
-        // APPLY inherits this slice group's saved default sort: the dialog
-        // omits sortBy, the server resolves the group default (see
-        // applySliceGroupIntoDock). The dialog supplies matchScope /
-        // descendPolicy from the GLOBAL persisted checkboxes and runs the ONE
-        // shared apply path on a 1/2 selection.
-        openSliceApplyDialog(g, applyGroupBtn, flashApply);
-      });
-      tdApply.appendChild(applyGroupBtn);
-      tr.appendChild(tdApply);
-      // @beacon-close[
-      //   id=mdpreview@slice-group-apply-row,
-      // ]
-
-      // Delete button.
-      const tdDel = document.createElement('td');
-      tdDel.style.textAlign = 'center';
-      tdDel.style.padding = '1px 4px';
-      const delBtn = document.createElement('button');
-      delBtn.textContent = '✕';
-      delBtn.title = 'Delete this group';
-      delBtn.style.fontSize = '11px';
-      delBtn.style.cursor = 'pointer';
-      delBtn.style.background = 'transparent';
-      delBtn.style.border = 'none';
-      delBtn.style.color = '#ff9966';
-      delBtn.addEventListener('click', () => {
-        const next = currentExpandGroupsCopy().filter((x) => x.id !== g.id);
-        // persistExpandGroups normalizes: if we just deleted the last group, a
-        // fresh 'default' is recreated; active_group is re-resolved if the
-        // deleted group was active.
-        persistExpandGroups(next, currentActiveGroupId());
-        renderExpandGroupsTable();
-      });
-      tdDel.appendChild(delBtn);
-      tr.appendChild(tdDel);
-
-      expandGroupsTableBodyEl.appendChild(tr);
-
-      // ── Description sub-row (Dan, 2026) ─────────────────────────────────
-      // A second, full-width row beneath each group row showing the FIRST
-      // LINE of the group's free-text description (greyed, truncated), with a
-      // ✏️ button that swaps the cell for an inline multi-line <textarea> +
-      // Save/Cancel. Keeping it in its own colSpan row leaves the main row's
-      // 3-column Name | Apply | Delete layout untouched. When no description
-      // exists the row shows a faint 'add description…' affordance that opens
-      // the same editor. Commit mirrors the other fields: rewrite the whole
-      // array via persistExpandGroups (description survives because
-      // currentExpandGroupsCopy + sanitizeExpandGroup both carry it), then
-      // re-render this table.
-      const descTr = document.createElement('tr');
-      const descTd = document.createElement('td');
-      descTd.colSpan = 3;
-      descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
-      descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-      descTd.style.background = _leafBg;
-
-      // Render the static (non-editing) preview view into descTd.
-      function renderDescPreview() {
-        descTd.innerHTML = '';
-        const desc = (typeof g.description === 'string') ? g.description : '';
-        const firstLine = desc.split('\n')[0].trim();
-
-        // "ID" copy button (Dan, 2026): copies this group's stable opaque id
-        // to the clipboard. The id is the safe handle the slice-group MCP
-        // tools key on (get/update_slice_group group_id=...); it is otherwise
-        // never user-visible. Tiny affordance, mirrors the CPY button idiom.
-        const idBtn = document.createElement('button');
-        idBtn.textContent = 'ID';
-        idBtn.title = 'Copy this slice group\u2019s id (the stable handle the MCP tools use): '
-          + (g.id || '(none)');
-        idBtn.style.background = 'transparent';
-        idBtn.style.border = '1px solid #555';
-        idBtn.style.borderRadius = '3px';
-        idBtn.style.cursor = 'pointer';
-        idBtn.style.fontSize = '9px';
-        idBtn.style.padding = '0 4px';
-        idBtn.style.marginRight = '6px';
-        idBtn.style.color = '#9cf';
-        idBtn.style.verticalAlign = 'middle';
-        idBtn.addEventListener('click', () => {
-          const gid = g.id || '';
-          if (!gid) return;
-          const flash = (txt) => {
-            try { idBtn.textContent = txt; } catch (e) { /* ignore */ }
-            setTimeout(() => { try { idBtn.textContent = 'ID'; } catch (e) {} }, 1200);
-          };
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(gid).then(
-              () => flash('\u2713'),
-              () => fallbackCopy(gid, (ok) => flash(ok ? '\u2713' : 'ERR')),
-            );
-          } else {
-            fallbackCopy(gid, (ok) => flash(ok ? '\u2713' : 'ERR'));
-          }
-        });
-        descTd.appendChild(idBtn);
-
-        const editBtn = document.createElement('button');
-        editBtn.textContent = '\u270F\uFE0F';  // ✏️
-        editBtn.title = desc ? 'Edit this group\u2019s description' : 'Add a description for this group';
-        editBtn.style.background = 'transparent';
-        editBtn.style.border = 'none';
-        editBtn.style.cursor = 'pointer';
-        editBtn.style.fontSize = '10px';
-        editBtn.style.padding = '0 4px 0 0';
-        editBtn.style.color = '#9cf';
-        editBtn.style.verticalAlign = 'middle';
-        editBtn.addEventListener('click', renderDescEditor);
-        descTd.appendChild(editBtn);
-
-        const preview = document.createElement('span');
-        preview.style.fontSize = '10px';
-        preview.style.verticalAlign = 'middle';
-        preview.style.cursor = 'pointer';
-        // Truncate visually; show the full description on hover.
-        preview.style.display = 'inline-block';
-        preview.style.maxWidth = '560px';
-        preview.style.overflow = 'hidden';
-        preview.style.textOverflow = 'ellipsis';
-        preview.style.whiteSpace = 'nowrap';
-        if (firstLine) {
-          preview.textContent = firstLine + (desc.indexOf('\n') !== -1 ? ' \u2026' : '');
-          preview.style.color = '#bbb';
-          preview.title = desc;  // full (multi-line) description on hover
-        } else {
-          preview.textContent = 'add description\u2026';
-          preview.style.color = '#666';
-          preview.style.fontStyle = 'italic';
-          preview.title = 'No description yet \u2014 click to add one';
-        }
-        preview.addEventListener('click', renderDescEditor);
-        descTd.appendChild(preview);
-      }
-
-      // Swap descTd for an inline editor: a multi-line textarea seeded with the
-      // current description + Save / Cancel buttons. Save commits; Cancel (or
-      // Esc) reverts to the preview without persisting. Ctrl/Cmd+Enter saves.
-      function renderDescEditor() {
-        descTd.innerHTML = '';
-        const ta = document.createElement('textarea');
-        ta.value = (typeof g.description === 'string') ? g.description : '';
-        ta.placeholder = 'What is this slice group for? (free text; multiple lines OK)';
-        ta.rows = 3;
-        ta.style.width = '95%';
-        ta.style.boxSizing = 'border-box';
-        ta.style.fontSize = '11px';
-        ta.style.fontFamily = 'inherit';
-        ta.style.padding = '3px 5px';
-        ta.style.color = '#000';
-        ta.style.background = '#fff';
-        ta.style.resize = 'vertical';
-        ta.style.marginTop = '2px';
-        descTd.appendChild(ta);
-
-        const btnRow = document.createElement('div');
-        btnRow.style.marginTop = '2px';
-
-        const saveBtn = document.createElement('button');
-        saveBtn.textContent = 'Save';
-        saveBtn.style.fontSize = '10px';
-        saveBtn.style.cursor = 'pointer';
-        saveBtn.style.background = 'transparent';
-        saveBtn.style.border = '1px solid #9cf';
-        saveBtn.style.color = '#9cf';
-        saveBtn.style.borderRadius = '3px';
-        saveBtn.style.padding = '1px 8px';
-        saveBtn.style.marginRight = '6px';
-
-        const cancelBtn = document.createElement('button');
-        cancelBtn.textContent = 'Cancel';
-        cancelBtn.style.fontSize = '10px';
-        cancelBtn.style.cursor = 'pointer';
-        cancelBtn.style.background = 'transparent';
-        cancelBtn.style.border = '1px solid #777';
-        cancelBtn.style.color = '#aaa';
-        cancelBtn.style.borderRadius = '3px';
-        cancelBtn.style.padding = '1px 8px';
-
-        function commitDescription() {
-          const next = currentExpandGroupsCopy();
-          const target = next.find((x) => x.id === g.id);
-          if (!target) { renderDescPreview(); return; }
-          // Trim outer whitespace only; internal newlines preserved (multi-line).
-          target.description = ta.value.trim();
-          // Keep the closure's group view in sync so an immediate re-render of
-          // THIS row (before the storage broadcast echoes back) shows the new text.
-          g.description = target.description;
-          persistExpandGroups(next, currentActiveGroupId());
-          renderDescPreview();
-        }
-        function cancelEdit() { renderDescPreview(); }
-
-        saveBtn.addEventListener('click', commitDescription);
-        cancelBtn.addEventListener('click', cancelEdit);
-        ta.addEventListener('keydown', (e) => {
-          if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
-          else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitDescription(); }
-        });
-
-        btnRow.appendChild(saveBtn);
-        btnRow.appendChild(cancelBtn);
-        descTd.appendChild(btnRow);
-        try { ta.focus(); } catch (e) { /* ignore */ }
-      }
-
-      renderDescPreview();
-      descTr.appendChild(descTd);
-      // Only show the description sub-row when THIS leaf is expanded.
-      if (leafExpanded) expandGroupsTableBodyEl.appendChild(descTr);
-
-      // ── Tags + Root sub-row (Dan, 2026) ──────────────────────────
-      // The tag-prefixes and root_uuid edit boxes moved OFF the main row onto
-      // their own full-width row beneath the description, so they no longer
-      // shove the APPLY/CPY buttons off the right edge. There is plenty of
-      // vertical room now that slice groups nest into categories. prefInput /
-      // rootInput were built above (with their commit handlers); appendChild
-      // here re-parents them into this row.
-      const tagsRootTr = document.createElement('tr');
-      const tagsRootTd = document.createElement('td');
-      tagsRootTd.colSpan = 3;
-      tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
-      tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-      tagsRootTd.style.whiteSpace = 'nowrap';
-      tagsRootTd.style.background = _leafBg;
-      const tagsLbl = document.createElement('span');
-      tagsLbl.textContent = 'tags: ';
-      tagsLbl.style.fontSize = '10px';
-      tagsLbl.style.color = '#888';
-      tagsRootTd.appendChild(tagsLbl);
-      tagsRootTd.appendChild(prefInput);
-      const rootLbl = document.createElement('span');
-      rootLbl.textContent = '    root: ';
-      rootLbl.style.fontSize = '10px';
-      rootLbl.style.color = '#888';
-      tagsRootTd.appendChild(rootLbl);
-      tagsRootTd.appendChild(rootInput);
-      const sortLbl = document.createElement('span');
-      sortLbl.textContent = '    default sort: ';
-      sortLbl.style.fontSize = '10px';
-      sortLbl.style.color = '#888';
-      tagsRootTd.appendChild(sortLbl);
-
-      const sortBySelect = document.createElement('select');
-      sortBySelect.title = 'Saved default sort for this slice group. This is the stored per-slice default, not the since filter.';
-      sortBySelect.style.fontSize = '11px';
-      sortBySelect.style.padding = '1px 2px';
-      sortBySelect.style.color = '#000';
-      sortBySelect.style.background = '#fff';
-      const sortOptions = [
-        ['none', 'doc'],
-        ['created', 'created'],
-        ['modified', 'modified'],
-      ];
-      sortOptions.forEach(([value, label]) => {
-        const opt = document.createElement('option');
-        opt.value = value;
-        opt.textContent = label;
-        sortBySelect.appendChild(opt);
-      });
-      sortBySelect.value = (
-        g.default_sort_by === 'created' || g.default_sort_by === 'modified' || g.default_sort_by === 'none'
-      ) ? g.default_sort_by : 'none';
-
-      const sortDirSelect = document.createElement('select');
-      sortDirSelect.title = 'Saved default sort direction for this slice group.';
-      sortDirSelect.style.fontSize = '11px';
-      sortDirSelect.style.padding = '1px 2px';
-      sortDirSelect.style.marginLeft = '4px';
-      sortDirSelect.style.color = '#000';
-      sortDirSelect.style.background = '#fff';
-      [['asc', 'asc'], ['desc', 'desc']].forEach(([value, label]) => {
-        const opt = document.createElement('option');
-        opt.value = value;
-        opt.textContent = label;
-        sortDirSelect.appendChild(opt);
-      });
-      sortDirSelect.value = (g.default_sort_direction === 'desc') ? 'desc' : 'asc';
-
-      function commitDefaultSort() {
-        const next = currentExpandGroupsCopy();
-        const target = next.find((x) => x.id === g.id);
-        if (!target) return;
-        target.default_sort_by = (
-          sortBySelect.value === 'created' || sortBySelect.value === 'modified'
-        ) ? sortBySelect.value : 'none';
-        target.default_sort_direction = (sortDirSelect.value === 'desc') ? 'desc' : 'asc';
-        persistExpandGroups(next, currentActiveGroupId());
-      }
-      sortBySelect.addEventListener('change', commitDefaultSort);
-      sortDirSelect.addEventListener('change', commitDefaultSort);
-      tagsRootTd.appendChild(sortBySelect);
-      tagsRootTd.appendChild(sortDirSelect);
-      tagsRootTr.appendChild(tagsRootTd);
-      // Only show the tags/root sub-row when THIS leaf is expanded.
-      if (leafExpanded) expandGroupsTableBodyEl.appendChild(tagsRootTr);
-    });
-  }
-
-  // ── Anchor views table renderer ─────────────────────────────────────────
-  // Parallel to renderExpandGroupsTable but simplified: no tag prefixes, no
-  // CPY, no match-scope toggle. Each leaf row is an anchor view with name +
-  // APPLY + delete. Expanded sub-rows show description + root UUID + sort.
-  // Uses the SAME shared nested-path display system (buildNestedDisplayItems)
-  // as slice groups for visual consistency and zero logic drift.
-
-  // Parse an anchor-view name. Anchor views share the EXACT SAME path syntax
-  // as slice groups (pipe | = nesting; [n] = order), so this is a direct alias
-  // to parseSliceGroupName.
-  // @beacon[
-  //   id=auto-beacon@parseAnchorViewName,
-  //   role=function parseAnchorViewName(name),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Parse an anchor-view name into {isExpander,segments,index}; direct alias to parseSliceGroupName since both share the same pipe-path/[n]-order syntax,
-  // ]
-  function parseAnchorViewName(name) {
-    return parseSliceGroupName(name);
-  }
-
-  // Build the display items for anchor views. Delegates to the SHARED
-  // buildNestedDisplayItems so the nesting tree is built identically to slice
-  // groups — no duplicated tree-walk, no drift.
-  // @beacon[
-  //   id=auto-beacon@buildAnchorViewDisplayItems,
-  //   role=function buildAnchorViewDisplayItems(views, expandAll),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Build the flattened display list for anchor views via the SHARED buildNestedDisplayItems; parallels buildSliceGroupDisplayItems,
-  // ]
-  function buildAnchorViewDisplayItems(views, expandAll) {
-    return buildNestedDisplayItems(views, parseAnchorViewName, anchorViewExpandedPaths, expandAll);
-  }
-
-  // ── Anchor-view expander header renderer ────────────────────────────────
-  // Parallel to appendSliceGroupExpanderHeader but for anchor views. Renders
-  // a collapsible category/expander row that:
-  //   * toggles expand/collapse via anchorViewExpandedPaths,
-  //   * if entry.group (a stored expander row): shows an editable name label
-  //     + a delete button (deletes ONLY that expander row, NOT the anchor views
-  //     nested inside it),
-  //   * if entry.synthetic: shows a dim italic label (auto-vivified category,
-  //     no stored row of its own),
-  //   * if entry.duplicate: shows a warning note.
-  // ColSpan matches the anchor table's 5-column layout.
-  // @beacon[
-  //   id=auto-beacon@appendAnchorViewExpanderHeader,
-  //   role=function appendAnchorViewExpanderHeader(entry),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Render one collapsible category/expander header row for the anchor-views table; mirrors appendSliceGroupExpanderHeader but uses anchorViewExpandedPaths + persistAnchorViews; supports stored expander rows (editable/deletable) + synthetic categories + duplicate warning,
-  // ]
-  function appendAnchorViewExpanderHeader(entry) {
-    const tr = document.createElement('tr');
-    const td = document.createElement('td');
-    td.colSpan = 5;
-    const indentPx = 6 + (entry.depth * 16);
-    td.style.padding = '2px 6px';
-    td.style.paddingLeft = indentPx + 'px';
-    const _catExpanded = !!entry.childNode && !entry.collapsed;
-    td.style.background = _catExpanded ? 'rgba(130,165,255,0.10)' : 'rgba(255,255,255,0.03)';
-    if (_catExpanded) td.style.boxShadow = 'inset 0 0 10px rgba(130,165,255,0.13)';
-    td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-
-    const hasChildren = !!entry.childNode;
-
-    const rowFlex = document.createElement('div');
-    rowFlex.style.display = 'flex';
-    rowFlex.style.alignItems = 'center';
-    rowFlex.style.width = '100%';
-    rowFlex.style.cursor = hasChildren ? 'pointer' : 'default';
-    const doToggle = () => {
-      if (!hasChildren) return;
-      const key = entry.childNode.pathKey;
-      if (anchorViewExpandedPaths.has(key)) anchorViewExpandedPaths.delete(key);
-      else anchorViewExpandedPaths.add(key);
-      renderAnchorViewsTable();
-    };
-    if (hasChildren) {
-      rowFlex.title = entry.collapsed ? 'Click to expand category' : 'Click to collapse category';
-      rowFlex.addEventListener('click', doToggle);
-    }
-
-    const toggle = document.createElement('span');
-    toggle.style.display = 'inline-block';
-    toggle.style.width = '12px';
-    toggle.style.textAlign = 'center';
-    toggle.style.color = hasChildren ? '#9cf' : '#555';
-    toggle.style.userSelect = 'none';
-    toggle.textContent = hasChildren ? (entry.collapsed ? '\u25B8' : '\u25BE') : '\u00A0';
-    rowFlex.appendChild(toggle);
-
-    if (entry.group) {
-      // Stored expander row: bold AMBER name (distinct from the GREEN-ish leaf
-      // anchor rows); click opens the path-edit popup.
-      const catLabel = document.createElement('span');
-      catLabel.textContent = entry.name || entry.group.name;
-      catLabel.title = 'Category / expander row  (full path: ' + entry.group.name + ').\n'
-        + 'Click to edit the full path (pipe | = nesting; leading [n] = order among '
-        + 'siblings). It is stored as an anchor view, but its UUID stays hidden while it '
-        + 'is an expander -- remove the leading [n] to turn it back into a normal anchor view.';
-      catLabel.style.marginLeft = '6px';
-      catLabel.style.fontSize = '11px';
-      catLabel.style.fontWeight = 'bold';
-      catLabel.style.color = '#e8c87e';
-      catLabel.style.cursor = 'pointer';
-      catLabel.style.whiteSpace = 'nowrap';
-      catLabel.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openAnchorViewPathPopup(catLabel, entry.group);
-      });
-      rowFlex.appendChild(catLabel);
-
-      if (entry.duplicate) {
-        const dup = document.createElement('span');
-        dup.textContent = ' (duplicate expander \u2014 empty; delete or renumber)';
-        dup.style.color = '#e0a060';
-        dup.style.fontSize = '9px';
-        dup.style.marginLeft = '6px';
-        rowFlex.appendChild(dup);
-      }
-
-      const del = document.createElement('button');
-      del.textContent = '\u2715';
-      del.title = 'Delete this category/expander row\n(This only deletes the category \u2014 the anchor views inside it are NOT deleted.)';
-      del.style.marginLeft = 'auto';
-      del.style.background = 'transparent';
-      del.style.border = 'none';
-      del.style.color = '#ff9966';
-      del.style.cursor = 'pointer';
-      del.style.fontSize = '11px';
-      del.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const next = currentAnchorViewsCopy().filter((x) => x.id !== entry.group.id);
-        persistAnchorViews(next);
-        renderAnchorViewsTable();
-      });
-      rowFlex.appendChild(del);
-    } else {
-      const cat = document.createElement('span');
-      cat.textContent = entry.name;
-      cat.style.marginLeft = '6px';
-      cat.style.color = '#9aa';
-      cat.style.fontSize = '11px';
-      cat.style.fontStyle = 'italic';
-      cat.title = 'Category (no expander row of its own). Add a "[n]' + (entry.pathStr || entry.name)
-        + '" row to give it an explicit order.';
-      rowFlex.appendChild(cat);
-    }
-
-    td.appendChild(rowFlex);
-    tr.appendChild(td);
-    anchorViewsTableBodyEl.appendChild(tr);
-  }
-
-  // The anchor-views table renderer.
-  // @beacon[
-  //   id=auto-beacon@renderAnchorViewsTable,
-  //   role=function renderAnchorViewsTable(),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Render the anchor-views editor table (name | apply | delete) from current settings; delegates to the SHARED buildNestedDisplayItems for nesting; re-run after every mutation and settings adoption,
-  // ]
-  function renderAnchorViewsTable() {
-    if (!anchorViewsTableBodyEl) return;
-    const views = currentAnchorViewsCopy();
-    anchorViewsTableBodyEl.innerHTML = '';
-
-    if (!views.length) {
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = 5;
-      td.style.padding = '4px 8px';
-      td.style.color = '#888';
-      td.style.fontSize = '10px';
-      td.textContent = '(no anchor views yet — click + Add anchor to create one)';
-      tr.appendChild(td);
-      anchorViewsTableBodyEl.appendChild(tr);
-      return;
-    }
-
-    const flatItems = buildAnchorViewDisplayItems(views);
-    flatItems.forEach((entry) => {
-      if (entry.kind === 'expander') {
-        appendAnchorViewExpanderHeader(entry);
-        return;
-      }
-
-      // Leaf row: an anchor view.
-      const a = entry.group;
-      const depth = entry.depth;
-      const leafName = entry.name || a.name;
-      const tr = document.createElement('tr');
-      const _indentPx = 6 + (depth * 16);
-      try { tr.dataset.anchorViewId = a.id; } catch (e) { /* ignore */ }
-
-      // Name cell.
-      const tdName = document.createElement('td');
-      tdName.style.padding = '1px 4px';
-      tdName.style.paddingLeft = _indentPx + 'px';
-      tdName.style.width = '100%';
-
-      const leafExpanded = anchorViewLeafExpandedIds.has(a.id);
-      const _leafBg = leafExpanded ? 'rgba(255,255,255,0.055)' : '';
-      if (_leafBg) tr.style.background = _leafBg;
-      const toggleLeafDetails = () => {
-        if (anchorViewLeafExpandedIds.has(a.id)) anchorViewLeafExpandedIds.delete(a.id);
-        else anchorViewLeafExpandedIds.add(a.id);
-        renderAnchorViewsTable();
-      };
-      tdName.style.cursor = 'pointer';
-      tdName.title = leafExpanded ? 'Click to hide details' : 'Click to show details (description, anchor UUID, sort)';
-      tdName.addEventListener('click', toggleLeafDetails);
-
-      const centerHint = document.createElement('span');
-      centerHint.textContent = leafExpanded ? '\u25BE' : '\u25B8';
-      centerHint.style.position = 'absolute';
-      centerHint.style.left = '50%';
-      centerHint.style.top = '50%';
-      centerHint.style.transform = 'translate(-50%, -50%)';
-      centerHint.style.color = 'rgba(255,255,255,0.22)';
-      centerHint.style.fontSize = '10px';
-      centerHint.style.userSelect = 'none';
-      centerHint.style.pointerEvents = 'none';
-      tdName.style.position = 'relative';
-      tdName.appendChild(centerHint);
-
-      const leafToggle = document.createElement('span');
-      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
-      leafToggle.style.color = '#e8c87e';
-      leafToggle.style.fontSize = '10px';
-      leafToggle.style.userSelect = 'none';
-      tdName.appendChild(leafToggle);
-
-      const nameLabel = document.createElement('span');
-      nameLabel.textContent = leafName || '(unnamed)';
-      nameLabel.style.color = '#e8c87e';
-      nameLabel.style.fontSize = '11px';
-      nameLabel.style.cursor = 'pointer';
-      nameLabel.style.whiteSpace = 'nowrap';
-      nameLabel.title = 'Anchor view path: ' + a.name;
-      nameLabel.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        // Name edit popup: reuse the slice-group path popup with a commit
-        // override that writes to anchor views instead.
-        openAnchorViewPathPopup(nameLabel, a);
-      });
-      tdName.appendChild(nameLabel);
-      tr.appendChild(tdName);
-
-      // APPLY button.
-      const tdApply = document.createElement('td');
-      tdApply.style.textAlign = 'center';
-      tdApply.style.padding = '1px 1px';
-      const applyBtn = document.createElement('button');
-      applyBtn.textContent = 'APPLY';
-      applyBtn.title = 'Render this anchor view into the docked Markdown modal, server-side from the nodes cache. The complete subtree under the stored UUID is rendered, stopping at child anchors.';
-      applyBtn.style.fontSize = '10px';
-      applyBtn.style.cursor = 'pointer';
-      applyBtn.style.background = 'transparent';
-      applyBtn.style.border = 'none';
-      applyBtn.style.color = '#e8c87e';
-      applyBtn.style.padding = '0 1px';
-      applyBtn.style.margin = '0 7px 0 0';
-      // @beacon[
-      //   id=mdpreview@anchor-view-apply-row,
-      //   slice_labels=nexus--md-preview,
-      //   kind=span,
-      //   comment=Anchor-view ROW APPLY handler: applySliceGroupIntoDock(null, {rootUuid, descendPolicy:'stop_at_child_anchors', sortBy, sortDir, headingsOnly, hooks}) -> the SAME shared apply pipeline the slice-group APPLY button uses. groupId=null routes through the raw-root Stage-1 cell (member_all=True) + the anchor boundary predicate. The ONE place a row-level anchor-view render is initiated. No new server endpoint, no new render kind — just a raw-root spec with a traversal knob.,
-      // ]
-      applyBtn.addEventListener('click', () => {
-        const avId = a.id;
-        const flashApply = (txt) => {
-          try { applyBtn.textContent = txt; } catch (e) { /* ignore */ }
-          setTimeout(() => { try { applyBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
-        };
-        if (!a.root_uuid || !a.root_uuid.trim()) {
-          flashApply('ROOT');
-          try { showDockToast('Set this anchor view\u2019s anchor UUID before applying.', 5000); } catch (e) { /* ignore */ }
-          return;
-        }
-        applyBtn.textContent = '\u2026';
-        applySliceGroupIntoDock(null, {
-          rootUuid: a.root_uuid,
-          descendPolicy: 'stop_at_child_anchors',
-          sortBy: a.default_sort_by || 'none',
-          sortDir: a.default_sort_direction || 'asc',
-          headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
-          fallbackMessage: 'Apply anchor view failed (server unavailable or error).',
-          hooks: {
-            onFlash: (txt) => { flashApply(txt); },
-            onGlow: () => { flashAnchorViewRowGlow(avId); },
-          },
-        });
-      });
-      tdApply.appendChild(applyBtn);
-      tr.appendChild(tdApply);
-
-      // Delete button.
-      const tdDel = document.createElement('td');
-      tdDel.style.textAlign = 'center';
-      tdDel.style.padding = '1px 4px';
-      const delBtn = document.createElement('button');
-      delBtn.textContent = '\u2715';
-      delBtn.title = 'Delete this anchor view';
-      delBtn.style.fontSize = '11px';
-      delBtn.style.cursor = 'pointer';
-      delBtn.style.background = 'transparent';
-      delBtn.style.border = 'none';
-      delBtn.style.color = '#ff9966';
-      delBtn.addEventListener('click', () => {
-        const next = currentAnchorViewsCopy().filter((x) => x.id !== a.id);
-        persistAnchorViews(next);
-        renderAnchorViewsTable();
-      });
-      tdDel.appendChild(delBtn);
-      tr.appendChild(tdDel);
-
-      anchorViewsTableBodyEl.appendChild(tr);
-
-      // ── Description sub-row (visible when expanded) ──────────────────
-      const descTr = document.createElement('tr');
-      const descTd = document.createElement('td');
-      descTd.colSpan = 5;
-      descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';
-      descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-      descTd.style.background = _leafBg;
-
-      const idBtn = document.createElement('button');
-      idBtn.textContent = 'ID';
-      idBtn.title = 'Copy this anchor view\u2019s id: ' + (a.id || '(none)');
-      idBtn.style.background = 'transparent';
-      idBtn.style.border = '1px solid #555';
-      idBtn.style.borderRadius = '3px';
-      idBtn.style.cursor = 'pointer';
-      idBtn.style.fontSize = '9px';
-      idBtn.style.padding = '0 4px';
-      idBtn.style.marginRight = '6px';
-      idBtn.style.color = '#9cf';
-      idBtn.style.verticalAlign = 'middle';
-      idBtn.addEventListener('click', () => {
-        const aid = a.id || '';
-        if (!aid) return;
-        const flash = (txt) => {
-          try { idBtn.textContent = txt; } catch (e) { /* ignore */ }
-          setTimeout(() => { try { idBtn.textContent = 'ID'; } catch (e) {} }, 1200);
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(aid).then(
-            () => flash('\u2713'),
-            () => fallbackCopy(aid, (ok) => flash(ok ? '\u2713' : 'ERR')),
-          );
-        } else {
-          fallbackCopy(aid, (ok) => flash(ok ? '\u2713' : 'ERR'));
-        }
-      });
-      descTd.appendChild(idBtn);
-
-      const editBtn = document.createElement('button');
-      editBtn.textContent = '\u270F\uFE0F';
-      editBtn.title = a.description ? 'Edit this anchor view\u2019s description' : 'Add a description for this anchor view';
-      editBtn.style.background = 'transparent';
-      editBtn.style.border = 'none';
-      editBtn.style.cursor = 'pointer';
-      editBtn.style.fontSize = '10px';
-      editBtn.style.padding = '0 4px 0 0';
-      editBtn.style.color = '#9cf';
-      editBtn.style.verticalAlign = 'middle';
-      editBtn.addEventListener('click', renderDescEditor);
-      descTd.appendChild(editBtn);
-
-      const preview = document.createElement('span');
-      preview.style.fontSize = '10px';
-      preview.style.verticalAlign = 'middle';
-      preview.style.cursor = 'pointer';
-      preview.style.display = 'inline-block';
-      preview.style.maxWidth = '560px';
-      preview.style.overflow = 'hidden';
-      preview.style.textOverflow = 'ellipsis';
-      preview.style.whiteSpace = 'nowrap';
-      const desc = (typeof a.description === 'string') ? a.description : '';
-      const firstLine = desc.split('\n')[0].trim();
-      if (firstLine) {
-        preview.textContent = firstLine + (desc.indexOf('\n') !== -1 ? ' \u2026' : '');
-        preview.style.color = '#bbb';
-        preview.title = desc;
-      } else {
-        preview.textContent = 'add description\u2026';
-        preview.style.color = '#666';
-        preview.style.fontStyle = 'italic';
-        preview.title = 'No description yet \u2014 click to add one';
-      }
-      preview.addEventListener('click', renderDescEditor);
-      descTd.appendChild(preview);
-
-      function renderDescEditor() {
-        descTd.innerHTML = '';
-        const ta = document.createElement('textarea');
-        ta.value = (typeof a.description === 'string') ? a.description : '';
-        ta.placeholder = 'What is this anchor view for? (free text; multiple lines OK)';
-        ta.rows = 3;
-        ta.style.width = '95%';
-        ta.style.boxSizing = 'border-box';
-        ta.style.fontSize = '11px';
-        ta.style.fontFamily = 'inherit';
-        ta.style.padding = '3px 5px';
-        ta.style.color = '#000';
-        ta.style.background = '#fff';
-        ta.style.resize = 'vertical';
-        ta.style.marginTop = '2px';
-        descTd.appendChild(ta);
-        const btnRow = document.createElement('div');
-        btnRow.style.marginTop = '2px';
-        const saveBtn = document.createElement('button');
-        saveBtn.textContent = 'Save';
-        saveBtn.style.fontSize = '10px';
-        saveBtn.style.cursor = 'pointer';
-        saveBtn.style.background = 'transparent';
-        saveBtn.style.border = '1px solid #9cf';
-        saveBtn.style.color = '#9cf';
-        saveBtn.style.borderRadius = '3px';
-        saveBtn.style.padding = '1px 8px';
-        saveBtn.style.marginRight = '6px';
-        const cancelBtn = document.createElement('button');
-        cancelBtn.textContent = 'Cancel';
-        cancelBtn.style.fontSize = '10px';
-        cancelBtn.style.cursor = 'pointer';
-        cancelBtn.style.background = 'transparent';
-        cancelBtn.style.border = '1px solid #777';
-        cancelBtn.style.color = '#aaa';
-        cancelBtn.style.borderRadius = '3px';
-        cancelBtn.style.padding = '1px 8px';
-        function commitDescription() {
-          const next = currentAnchorViewsCopy();
-          const target = next.find((x) => x.id === a.id);
-          if (!target) { renderDescPreview(); return; }
-          target.description = ta.value.trim();
-          a.description = target.description;
-          persistAnchorViews(next);
-          renderDescPreview();
-        }
-        function cancelEdit() { renderDescPreview(); }
-        saveBtn.addEventListener('click', commitDescription);
-        cancelBtn.addEventListener('click', cancelEdit);
-        ta.addEventListener('keydown', (e) => {
-          if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
-          else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitDescription(); }
-        });
-        btnRow.appendChild(saveBtn);
-        btnRow.appendChild(cancelBtn);
-        descTd.appendChild(btnRow);
-        try { ta.focus(); } catch (e) { /* ignore */ }
-      }
-
-      function renderDescPreview() {
-        // Re-render the whole table to reflect the updated description.
-        renderAnchorViewsTable();
-      }
-
-      descTr.appendChild(descTd);
-      if (leafExpanded) anchorViewsTableBodyEl.appendChild(descTr);
-
-      // ── Root UUID + sort sub-row (visible when expanded) ────────────
-      const rootSortTr = document.createElement('tr');
-      const rootSortTd = document.createElement('td');
-      rootSortTd.colSpan = 5;
-      rootSortTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
-      rootSortTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-      rootSortTd.style.whiteSpace = 'nowrap';
-      rootSortTd.style.background = _leafBg;
-
-      const rootLbl = document.createElement('span');
-      rootLbl.textContent = 'anchor UUID: ';
-      rootLbl.style.fontSize = '10px';
-      rootLbl.style.color = '#888';
-      rootSortTd.appendChild(rootLbl);
-      const rootInput = document.createElement('input');
-      rootInput.type = 'text';
-      rootInput.value = (typeof a.root_uuid === 'string') ? a.root_uuid : '';
-      rootInput.placeholder = 'anchor UUID or AP-ID';
-      rootInput.title = 'Workflowy UUID or [ap:XXXXXX] handle for this anchor view. Applying renders the complete subtree from the cache, stopping at child anchors. The root itself is not required to carry an anchor tag.';
-      rootInput.style.width = '175px';
-      rootInput.style.fontSize = '11px';
-      rootInput.style.padding = '2px 4px';
-      rootInput.style.color = '#000';
-      rootInput.style.background = '#fff';
-      function commitRoot() {
-        const next = currentAnchorViewsCopy();
-        const target = next.find((x) => x.id === a.id);
-        if (!target) return;
-        target.root_uuid = rootInput.value.trim();
-        persistAnchorViews(next);
-      }
-      rootInput.addEventListener('blur', commitRoot);
-      rootInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
-      });
-      rootSortTd.appendChild(rootInput);
-
-      const sortLbl = document.createElement('span');
-      sortLbl.textContent = '    default sort: ';
-      sortLbl.style.fontSize = '10px';
-      sortLbl.style.color = '#888';
-      rootSortTd.appendChild(sortLbl);
-
-      const sortBySelect = document.createElement('select');
-      sortBySelect.title = 'Saved default sort for this anchor view.';
-      sortBySelect.style.fontSize = '11px';
-      sortBySelect.style.padding = '1px 2px';
-      sortBySelect.style.color = '#000';
-      sortBySelect.style.background = '#fff';
-      [['none', 'doc'], ['created', 'created'], ['modified', 'modified']].forEach(([value, label]) => {
-        const opt = document.createElement('option');
-        opt.value = value;
-        opt.textContent = label;
-        sortBySelect.appendChild(opt);
-      });
-      sortBySelect.value = (
-        a.default_sort_by === 'created' || a.default_sort_by === 'modified' || a.default_sort_by === 'none'
-      ) ? a.default_sort_by : 'none';
-      const sortDirSelect = document.createElement('select');
-      sortDirSelect.title = 'Saved default sort direction for this anchor view.';
-      sortDirSelect.style.fontSize = '11px';
-      sortDirSelect.style.padding = '1px 2px';
-      sortDirSelect.style.marginLeft = '4px';
-      sortDirSelect.style.color = '#000';
-      sortDirSelect.style.background = '#fff';
-      [['asc', 'asc'], ['desc', 'desc']].forEach(([value, label]) => {
-        const opt = document.createElement('option');
-        opt.value = value;
-        opt.textContent = label;
-        sortDirSelect.appendChild(opt);
-      });
-      sortDirSelect.value = (a.default_sort_direction === 'desc') ? 'desc' : 'asc';
-      function commitDefaultSort() {
-        const next = currentAnchorViewsCopy();
-        const target = next.find((x) => x.id === a.id);
-        if (!target) return;
-        target.default_sort_by = (
-          sortBySelect.value === 'created' || sortBySelect.value === 'modified'
-        ) ? sortBySelect.value : 'none';
-        target.default_sort_direction = (sortDirSelect.value === 'desc') ? 'desc' : 'asc';
-        persistAnchorViews(next);
-      }
-      sortBySelect.addEventListener('change', commitDefaultSort);
-      sortDirSelect.addEventListener('change', commitDefaultSort);
-      rootSortTd.appendChild(sortBySelect);
-      rootSortTd.appendChild(sortDirSelect);
-      rootSortTr.appendChild(rootSortTd);
-      if (leafExpanded) anchorViewsTableBodyEl.appendChild(rootSortTr);
-    });
-  }
-
-  // Name-edit popup for an anchor view (mirrors openSliceGroupPathPopup).
-  // A floating popup with an input + Save/Cancel, positioned near the clicked
-  // label. Reuses the same DOM structure / styling as the slice-group popup.
-  // @beacon[
-  //   id=auto-beacon@openAnchorViewPathPopup,
-  //   role=function openAnchorViewPathPopup(anchorEl, a),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Floating popup to edit a leaf or expander anchor-view's full pipe-delimited path; Save persists via persistAnchorViews and re-renders; mirrors openSliceGroupPathPopup,
-  // ]
-  function openAnchorViewPathPopup(anchorEl, a) {
-    // Close any existing popup first.
-    closeAnchorViewPathPopup();
-    const backdrop = document.createElement('div');
-    backdrop.id = 'glimpse-anchorpath-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.addEventListener('click', closeAnchorViewPathPopup);
-
-    const pop = document.createElement('div');
-    pop.id = 'glimpse-anchorpath-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.background = 'rgba(20,20,20,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '6px';
-    pop.style.padding = '8px';
-    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
-    pop.style.width = '440px';
-    pop.style.maxWidth = '92vw';
-    pop.addEventListener('click', (ev) => ev.stopPropagation());
-
-    const lbl = document.createElement('div');
-    lbl.textContent = 'Edit anchor-view path  (pipe | = nesting;  [n] on the last segment = order;  leading [n] = category/expander):';
-    lbl.style.fontSize = '10px';
-    lbl.style.color = '#bbb';
-    lbl.style.marginBottom = '4px';
-    pop.appendChild(lbl);
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.value = a.name;
-    input.style.width = '100%';
-    input.style.boxSizing = 'border-box';
-    input.style.fontSize = '12px';
-    input.style.padding = '4px 6px';
-    input.style.color = '#000';
-    input.style.background = '#fff';
-    pop.appendChild(input);
-
-    const commit = () => {
-      const next = currentAnchorViewsCopy();
-      const t = next.find((x) => x.id === a.id);
-      if (t) {
-        t.name = input.value.trim() || t.name;
-        persistAnchorViews(next);
-      }
-      closeAnchorViewPathPopup();
-      renderAnchorViewsTable();
-    };
-
-    const btnRow = document.createElement('div');
-    btnRow.style.marginTop = '6px';
-    btnRow.style.textAlign = 'right';
-    const save = document.createElement('button');
-    save.textContent = 'Save';
-    save.style.fontSize = '10px';
-    save.style.cursor = 'pointer';
-    save.style.background = 'transparent';
-    save.style.border = '1px solid #9cf';
-    save.style.color = '#9cf';
-    save.style.borderRadius = '3px';
-    save.style.padding = '1px 8px';
-    save.style.marginRight = '6px';
-    save.addEventListener('click', commit);
-    const cancel = document.createElement('button');
-    cancel.textContent = 'Cancel';
-    cancel.style.fontSize = '10px';
-    cancel.style.cursor = 'pointer';
-    cancel.style.background = 'transparent';
-    cancel.style.border = '1px solid #777';
-    cancel.style.color = '#aaa';
-    cancel.style.borderRadius = '3px';
-    cancel.style.padding = '1px 8px';
-    cancel.addEventListener('click', closeAnchorViewPathPopup);
-    btnRow.appendChild(save);
-    btnRow.appendChild(cancel);
-    pop.appendChild(btnRow);
-
-    input.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-      else if (ev.key === 'Escape') { ev.preventDefault(); closeAnchorViewPathPopup(); }
-    });
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-    // Position under the clicked label, clamped to the viewport.
-    try {
-      const r = anchorEl.getBoundingClientRect();
-      const vw = window.innerWidth || 1200;
-      const vh = window.innerHeight || 800;
-      const pw = pop.offsetWidth || 440;
-      const ph = pop.offsetHeight || 90;
-      let left = r.left;
-      let top = r.bottom + 4;
-      if (left + pw > vw - 8) left = Math.max(8, vw - pw - 8);
-      if (top + ph > vh - 8) top = Math.max(8, r.top - ph - 4);
-      pop.style.left = left + 'px';
-      pop.style.top = top + 'px';
-    } catch (e) {
-      pop.style.left = '40px';
-      pop.style.top = '40px';
-    }
-    // Robust Escape: a document-level CAPTURE-phase handler.
-    _anchorPathEscHandler = (ev) => {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAnchorViewPathPopup(); }
-    };
-    document.addEventListener('keydown', _anchorPathEscHandler, true);
-    try { input.focus(); input.select(); } catch (e) { /* ignore */ }
-  }
-
-  // Esc-key handler for the open anchor-view path-edit popup (removed on close).
-  let _anchorPathEscHandler = null;
-
-  // Close any open anchor-view path-edit popup + its backdrop + its Esc handler.
-  function closeAnchorViewPathPopup() {
-    ['glimpse-anchorpath-popup', 'glimpse-anchorpath-backdrop'].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    });
-    if (_anchorPathEscHandler) {
-      try { document.removeEventListener('keydown', _anchorPathEscHandler, true); } catch (e) { /* ignore */ }
-      _anchorPathEscHandler = null;
-    }
-  }
-
-  // Glow an anchor-view row after it was acted on (APPLY).
-  // @beacon[
-  //   id=auto-beacon@flashAnchorViewRowGlow,
-  //   role=function flashAnchorViewRowGlow(viewId),
-  //   slice_labels=nexus--config,
-  //   kind=ast,
-  //   comment=Transient ~10s fade-out glow on the Apply-acted-on anchor-view row; finds the row by data-anchor-view-id; uses the SAME glimpse-group-glow CSS class + ensureGroupGlowStyle as flashGroupRowGlow,
-  // ]
-  function flashAnchorViewRowGlow(viewId) {
-    if (!viewId || !anchorViewsTableBodyEl) return;
-    ensureGroupGlowStyle();
-    let row = null;
-    try {
-      row = anchorViewsTableBodyEl.querySelector(
-        'tr[data-anchor-view-id="' + String(viewId).replace(/"/g, '\\"') + '"]');
-    } catch (e) { row = null; }
-    if (!row) return;
-    try {
-      row.classList.remove('glimpse-group-glow');
-      void row.offsetWidth;
-      row.classList.add('glimpse-group-glow');
-      setTimeout(() => {
-        try { row.classList.remove('glimpse-group-glow'); } catch (e) { /* ignore */ }
-      }, 10200);
-    } catch (e) { /* non-fatal */ }
   }
 
   // Does this note carry the Cartographer Markdown identity block (an
@@ -13884,7 +10724,7 @@
   //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
   //   slice_labels=nexus--md-preview,nexus--config,
   //   kind=ast,
-  //   comment=Dock timestamp-sort widget state accessors: read the modal render-parameter state (the in-memory dockedModalRenderState via getTabModalState; Aug-2026 de-storage -- no longer sessionStorage) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
+  //   comment=Dock timestamp-sort control state accessors: read the modal render-parameter state (the in-memory dockedModalRenderState via getTabModalState; Aug-2026 de-storage -- no longer sessionStorage) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
   // ]
   function getMdPreviewSortBy() {
     const v = getTabModalState().sort_by;
@@ -14138,7 +10978,6 @@
   // hits the panel's ↻ refresh button.
 
   const DOCK_MIN_WIDTH = 320;
-  const DOCK_WIDTH_STEP = 25;
   const DEFAULT_DOCK_WIDTH = 640;
   const DEFAULT_DOCK_LIST_FRACTION = 0.4; // top list region share of height
   // Splitter drag floor: the tree list may shrink to ~1 row (Dan) so a tiny
@@ -14146,11 +10985,8 @@
   const DOCK_LIST_MIN_PX = 28;
   const DEFAULT_DOCK_TOP_OFFSET_PX = 100; // clears Workflowy's search box
   const DOCK_MIN_HEIGHT = 200;
-  const DOCK_HEIGHT_STEP = 25;
   const DEFAULT_DOCK_HEIGHT = 400;
   const DOCK_POSITIONS = ['right', 'left', 'top', 'bottom'];
-  const DOCK_POSITION_ICONS = { right: '→', left: '←', top: '↑', bottom: '↓' };
-  const DOCK_POSITION_LABELS = { right: 'right', left: 'left', top: 'top', bottom: 'bottom' };
 
   function getDockPosition() {
     const p = extensionSettings && typeof extensionSettings.md_preview_dock_position === 'string'
@@ -14220,7 +11056,7 @@
   //   id=glimpse-md-dock@hide-panel-full-teardown,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Full dock teardown (Ctrl+F1 / clean slate): hides the panel and clears ALL dock state — root, rows, selection, freeze, frozen-render cache, and render provenance (resets dockedRenderSource to 'dom' + clears dockedSliceContext; one of the three provenance write sites). Drops the widget toggle to OFF. Distinct from hideDockedMarkdownPanelVisualOnly, which preserves state across a hide->show cycle.,
+  //   comment=Full dock teardown (Ctrl+F1 / clean slate): hides the panel and clears ALL dock state — root, rows, selection, freeze, frozen-render cache, and render provenance (resets dockedRenderSource to 'dom' + clears dockedSliceContext; one of the three provenance write sites). Persists md_preview_docked = false. Distinct from hideDockedMarkdownPanelVisualOnly, which preserves state across a hide->show cycle.,
   // ]
   function hideDockedMarkdownPanel() {
     if (dockedPanelEl) {
@@ -14240,8 +11076,6 @@
     dockedSliceRenderMode = null;
     dockedSliceSnapshot = null;
     applyFreezeUi();
-    // Full close (Ctrl+F1) also drops the toggle to OFF.
-    setDockToggleLabel(false);
     persistMdPreviewSetting('md_preview_docked', false);
   }
 
@@ -14249,14 +11083,12 @@
   // state — the current root, the flat list rows, the selected row, and most
   // importantly any FROZEN snapshot. Re-showing restores exactly what was
   // there. The hidden state is persisted (md_preview_dock_hidden) so it also
-  // survives a page reload. This is what the ✕ button and the dock toggle use.
+  // survives a page reload. This is what the Reader's Close action uses.
   function hideDockedMarkdownPanelVisualOnly() {
     if (dockedPanelEl) {
       dockedPanelEl.style.display = 'none';
     }
     persistMdPreviewSetting('md_preview_dock_hidden', true);
-    // Keep the widget toggle in sync: hidden → OFF.
-    setDockToggleLabel(false);
     persistMdPreviewSetting('md_preview_docked', false);
   }
 
@@ -14274,7 +11106,6 @@
     applyDockListFraction();
     panel.style.display = 'flex';
     persistMdPreviewSetting('md_preview_dock_hidden', false);
-    setDockToggleLabel(true);
     dockedRootUuid = null;
     dockedListRows = [];
     dockedSelectedIndex = -1;
@@ -14300,7 +11131,6 @@
   // ]
   function showDockedMarkdownPanelPreserved() {
     persistMdPreviewSetting('md_preview_dock_hidden', false);
-    setDockToggleLabel(true);
     if (!dockedPanelEl || !dockedRootUuid) {
       // GATE (Dan, 2026-06-22): only auto-root at a fallback node once the user
       // has made a genuine selection THIS page load. On a fresh load the
@@ -14923,245 +11753,15 @@
     return dockedPanelEl;
   }
 
-  // Drag handler for the horizontal splitter: adjusts the list region height
-  // (top) vs render region (bottom). The split fraction is persisted.
-  //
-  // EXACT-GEOMETRY principle (Dan's drag-jump fix, 2026): the fraction the
-  // drag computes MUST be in the identical units applyDockListFraction
-  // applies -- a flex-basis % of the PANEL's content-box height. So we measure
-  // the two elements actually involved (the list's own top edge + the panel's
-  // clientHeight) and NEVER hand-sum the heights of the rows above the list
-  // (ribbon, Lightning row, fine print, sync/freeze/warn bars). The old
-  // hand-summed approximation forgot several of those rows, so contentTop/
-  // contentH were off by their combined height (~50-200px) and the splitter
-  // visibly JUMPED away from the cursor on the first mousemove. Measuring the
-  // list rect directly is exact today AND robust to any row added later.
-  function initDockSplitterDrag() {
-    if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) return;  // the deck owns its splitter
-    if (!dockedSplitterEl) return;
-    let dragging = false;
-    let grabOffsetY = 0; // where inside the 6px splitter the user grabbed
-    const onMove = (e) => {
-      if (!dragging || !dockedPanelEl || !dockedListEl) return;
-      const panelBoxH = Math.max(80, dockedPanelEl.clientHeight);
-      // Cursor distance below the LIST's own top edge, keeping the splitter
-      // exactly under the grabbed point (kills the start-of-drag jump).
-      const y = e.clientY - grabOffsetY - dockedListEl.getBoundingClientRect().top;
-      let frac = y / panelBoxH;
-      // Pixel-based floor (Dan): allow dragging down to ~1 visible tree row,
-      // so a 1-2-node tree can be hugged out of the way of the rendered view.
-      const minFrac = Math.min(0.88, DOCK_LIST_MIN_PX / panelBoxH);
-      frac = Math.max(minFrac, Math.min(frac, 0.88));
-      persistMdPreviewSetting('md_preview_dock_list_fraction', frac);
-      applyDockListFraction();
-    };
-    const onUp = () => {
-      if (!dragging) return;
-      dragging = false;
-      document.removeEventListener('mousemove', onMove, true);
-      document.removeEventListener('mouseup', onUp, true);
-      document.body.style.userSelect = '';
-    };
-    dockedSplitterEl.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      dragging = true;
-      grabOffsetY = e.clientY - dockedSplitterEl.getBoundingClientRect().top;
-      document.body.style.userSelect = 'none';
-      document.addEventListener('mousemove', onMove, true);
-      document.addEventListener('mouseup', onUp, true);
-    });
-  }
-
-  // THE unified geometry function: sets all four edge styles + width/height
-  // based on the current dock position. Replaces the old applyDockWidth()
-  // (kept as a thin alias for backward-compat with existing call sites).
+  // THE unified geometry function: the deck owns its geometry, so this hands
+  // off to GlimpseUI.applyLayout (dock side, size, outline orientation).
+  // Replaces the old applyDockWidth(), kept below as a thin alias for its call sites.
   function applyDockGeometry() {
-    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.applyLayout(); return; } } catch (e) { /* fall through */ }
-    if (!dockedPanelEl) return;
-    const pos = getDockPosition();
-    const topOffset = getDockTopOffsetPx();
-    // Clear all edge styles first, then set only the ones that apply.
-    dockedPanelEl.style.left = '';
-    dockedPanelEl.style.right = '';
-    dockedPanelEl.style.top = '';
-    dockedPanelEl.style.bottom = '';
-    dockedPanelEl.style.width = '';
-    dockedPanelEl.style.height = '';
-    // Adjust border + shadow for the docked edge.
-    dockedPanelEl.style.borderLeft = '';
-    dockedPanelEl.style.borderRight = '';
-    dockedPanelEl.style.borderTop = '';
-    dockedPanelEl.style.borderBottom = '';
-    dockedPanelEl.style.boxShadow = '';
-    if (pos === 'right') {
-      dockedPanelEl.style.right = '0';
-      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
-      dockedPanelEl.style.bottom = '0';
-      dockedPanelEl.style.width = `${Math.round(getDockWidthPx())}px`;
-      dockedPanelEl.style.borderLeft = '1px solid rgba(255,255,255,0.14)';
-      dockedPanelEl.style.boxShadow = '-4px 0 16px rgba(0,0,0,0.5)';
-    } else if (pos === 'left') {
-      dockedPanelEl.style.left = '0';
-      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
-      dockedPanelEl.style.bottom = '0';
-      dockedPanelEl.style.width = `${Math.round(getDockWidthPx())}px`;
-      dockedPanelEl.style.borderRight = '1px solid rgba(255,255,255,0.14)';
-      dockedPanelEl.style.boxShadow = '4px 0 16px rgba(0,0,0,0.5)';
-    } else if (pos === 'top') {
-      dockedPanelEl.style.left = '0';
-      dockedPanelEl.style.right = '0';
-      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
-      dockedPanelEl.style.height = `${Math.round(getDockHeightPx())}px`;
-      dockedPanelEl.style.borderBottom = '1px solid rgba(255,255,255,0.14)';
-      dockedPanelEl.style.boxShadow = '0 4px 16px rgba(0,0,0,0.5)';
-    } else { // bottom
-      dockedPanelEl.style.left = '0';
-      dockedPanelEl.style.right = '0';
-      dockedPanelEl.style.bottom = '0';
-      dockedPanelEl.style.height = `${Math.round(getDockHeightPx())}px`;
-      dockedPanelEl.style.borderTop = '1px solid rgba(255,255,255,0.14)';
-      dockedPanelEl.style.boxShadow = '0 -4px 16px rgba(0,0,0,0.5)';
-    }
-    // Update the ribbon size label.
-    const label = document.getElementById('glimpse-md-dock-width-label');
-    if (label) {
-      const sz = isDockVertical() ? getDockWidthPx() : getDockHeightPx();
-      label.textContent = `${Math.round(sz)}px`;
-    }
-    // Keep the position-cycle button label in sync.
-    const posBtn = document.getElementById('glimpse-md-dock-position-btn');
-    if (posBtn) {
-      posBtn.textContent = DOCK_POSITION_ICONS[pos] || '→';
-      posBtn.title = `Docked to ${DOCK_POSITION_LABELS[pos] || pos}. Click to pick a dock side (a small 4-arrow chooser pops up).`;
-    }
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) GlimpseUI.applyLayout(); } catch (e) { /* ignore */ }
   }
 
   // Alias for existing call sites.
   function applyDockWidth() { applyDockGeometry(); }
-
-  // ---- Dock-side picker (Dan, 2026): 4-arrow chooser popup ----
-  // Replaces the old click-to-cycle behavior on the ribbon dock-position
-  // button: one click opens a small 3x3 arrow pad anchored to the button, a
-  // second click docks directly to that side -- no chasing the button through
-  // a 4-state cycle. The current side is highlighted; the center X, an
-  // outside click, or Escape closes without changing anything.
-  function toggleDockPositionPicker(anchorBtn) {
-    if (dockPosPickerEl) { closeDockPositionPicker(); return; }
-    const cur = getDockPosition();
-
-    const picker = document.createElement('div');
-    picker.id = 'glimpse-md-dock-position-picker';
-    picker.style.position = 'fixed';
-    picker.style.zIndex = '9998'; // above the dock panel (9997)
-    picker.style.display = 'grid';
-    picker.style.gridTemplateColumns = 'repeat(3, 30px)';
-    picker.style.gridTemplateRows = 'repeat(3, 30px)';
-    picker.style.gap = '4px';
-    picker.style.padding = '6px';
-    picker.style.background = 'rgba(20, 24, 28, 0.98)';
-    picker.style.border = '1px solid rgba(255,255,255,0.18)';
-    picker.style.borderRadius = '6px';
-    picker.style.boxShadow = '0 6px 20px rgba(0,0,0,0.55)';
-    picker.style.userSelect = 'none';
-
-    const mkDirBtn = (pos) => {
-      const b = document.createElement('button');
-      b.textContent = DOCK_POSITION_ICONS[pos];
-      b.title = `Dock ${DOCK_POSITION_LABELS[pos]}`;
-      const on = (pos === cur);
-      b.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
-      b.style.border = '1px solid rgba(255,255,255,0.14)';
-      b.style.borderRadius = '4px';
-      b.style.color = on ? '#f5f6f8' : '#cdd2d8';
-      b.style.fontWeight = on ? '700' : '400';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '14px';
-      b.style.lineHeight = '1';
-      b.addEventListener('click', (e) => {
-        e.stopPropagation();
-        persistMdPreviewSetting('md_preview_dock_position', pos);
-        applyDockGeometry();
-        closeDockPositionPicker();
-      });
-      return b;
-    };
-    const mkCell = () => document.createElement('span'); // empty grid filler
-
-    // Cross layout:      [ ][up][ ]
-    //                    [left][X][right]
-    //                    [ ][down][ ]
-    picker.appendChild(mkCell());
-    picker.appendChild(mkDirBtn('top'));
-    picker.appendChild(mkCell());
-    picker.appendChild(mkDirBtn('left'));
-    const closeCell = document.createElement('button');
-    closeCell.textContent = '\u2715';
-    closeCell.title = 'Close (keep current dock side)';
-    closeCell.style.background = 'transparent';
-    closeCell.style.border = 'none';
-    closeCell.style.color = '#8a9099';
-    closeCell.style.cursor = 'pointer';
-    closeCell.style.fontSize = '11px';
-    closeCell.style.lineHeight = '1';
-    closeCell.addEventListener('click', (e) => { e.stopPropagation(); closeDockPositionPicker(); });
-    picker.appendChild(closeCell);
-    picker.appendChild(mkDirBtn('right'));
-    picker.appendChild(mkCell());
-    picker.appendChild(mkDirBtn('bottom'));
-    picker.appendChild(mkCell());
-
-    // The dismissal listener below is TARGET-based, so picker-internal clicks
-    // are already safe; these stopPropagations just keep the popup inert wrt
-    // the dock panel's own handlers.
-    picker.addEventListener('mousedown', (e) => { e.stopPropagation(); });
-    picker.addEventListener('click', (e) => { e.stopPropagation(); });
-
-    document.body.appendChild(picker);
-    dockPosPickerEl = picker;
-
-    // Position: just below the ribbon button, right-aligned to it, clamped to
-    // the viewport (the ribbon is always at the panel's top edge, so opening
-    // downward is safe for every dock side).
-    const rect = anchorBtn.getBoundingClientRect();
-    const w = picker.offsetWidth;
-    const h = picker.offsetHeight;
-    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-    const left = Math.max(4, Math.min(rect.right - w, vw - w - 4));
-    const top = Math.max(4, Math.min(rect.bottom + 6, vh - h - 4));
-    picker.style.left = `${Math.round(left)}px`;
-    picker.style.top = `${Math.round(top)}px`;
-
-    // Dismissal: outside mousedown (CAPTURE phase, so the dock panel's own
-    // bubble-phase stopPropagation cannot shield it) or Escape. Target-based:
-    // presses inside the picker or on the anchor button are ignored (the
-    // anchor's own click handler toggles, so it must not also dismiss).
-    dockPosPickerOnDocDown = (e) => {
-      if (picker.contains(e.target) || (anchorBtn && anchorBtn.contains(e.target))) return;
-      closeDockPositionPicker();
-    };
-    dockPosPickerOnKey = (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); closeDockPositionPicker(); }
-    };
-    document.addEventListener('mousedown', dockPosPickerOnDocDown, true);
-    document.addEventListener('keydown', dockPosPickerOnKey, true);
-  }
-
-  function closeDockPositionPicker() {
-    if (dockPosPickerOnDocDown) {
-      document.removeEventListener('mousedown', dockPosPickerOnDocDown, true);
-      dockPosPickerOnDocDown = null;
-    }
-    if (dockPosPickerOnKey) {
-      document.removeEventListener('keydown', dockPosPickerOnKey, true);
-      dockPosPickerOnKey = null;
-    }
-    if (dockPosPickerEl) {
-      try { dockPosPickerEl.remove(); } catch (e) { /* ignore */ }
-      dockPosPickerEl = null;
-    }
-  }
 
   function applyDockListFraction() {
     if (!dockedListEl) return;
@@ -15730,9 +12330,7 @@
   let dockedSourceSearchError = '';             // bad-query message or ''
   let dockedSourceSearchCount = 0;              // matches in the current render
   let dockedSourceSearchCurrent = -1;           // index of the --current match
-  let dockedSourceSearchDebounce = null;        // input debounce timer
   // Element refs wired by ensureDockedMarkdownPanel.
-  let dockedSourceViewBtnEl = null;
   let dockedSourceSearchInputEl = null;
   let dockedSourceSearchPrevBtnEl = null;
   let dockedSourceSearchNextBtnEl = null;
@@ -15920,117 +12518,14 @@
     }
   }
 
-  // Show a transient (default 3s) tooltip-style popup near the top of the
-  // docked panel. Used to confirm clipboard/actions without a permanent status
-  // bar. Click-to-dismiss is immediate. AUTO-timeout dismissal alone arms a
-  // one-second capture-phase shield over interactive dock controls, preventing
-  // a stale-intent click from landing on Freeze/Sync a split second after the
-  // toast disappears. Manual dismissal never arms the shield.
-  let _dockToastEl = null;
-  let _dockToastTimer = null;
-  let _dockToastAutoShieldUntil = 0;
-  let _dockToastShieldPanelEl = null;
-  let _dockToastShieldHandler = null;
-  const DOCK_TOAST_AUTO_SHIELD_MS = 1000;
-
-  function clearDockToastAutoShield() {
-    _dockToastAutoShieldUntil = 0;
-  }
-
-  function armDockToastAutoShield() {
-    _dockToastAutoShieldUntil = Date.now() + DOCK_TOAST_AUTO_SHIELD_MS;
-  }
-
-  // Install exactly one capture listener on the current panel. A listener is
-  // safer than pointer-events:none: the latter would let the stale click fall
-  // THROUGH the fixed dock onto Workflowy behind it. This consumes only clicks
-  // targeting interactive controls; scrolling/text selection remain live.
-  function ensureDockToastClickShield() {
-    if (!dockedPanelEl || _dockToastShieldPanelEl === dockedPanelEl) return;
-    if (_dockToastShieldPanelEl && _dockToastShieldHandler) {
-      try {
-        _dockToastShieldPanelEl.removeEventListener(
-          'click', _dockToastShieldHandler, true
-        );
-      } catch (e) { /* ignore stale panel cleanup */ }
-    }
-    _dockToastShieldPanelEl = dockedPanelEl;
-    _dockToastShieldHandler = (event) => {
-      if (Date.now() >= _dockToastAutoShieldUntil) return;
-      const target = event && event.target;
-      if (!target || typeof target.closest !== 'function') return;
-      const control = target.closest(
-        'button, input, select, textarea, a, [role="button"], [tabindex]'
-      );
-      if (!control || !_dockToastShieldPanelEl.contains(control)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (typeof event.stopImmediatePropagation === 'function') {
-        event.stopImmediatePropagation();
-      }
-    };
-    dockedPanelEl.addEventListener('click', _dockToastShieldHandler, true);
-  }
-
   // @beacon[
   //   id=glimpse-md-dock@show-dock-toast,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=The ONE dock toast lifecycle authority. Replaces/starts the transient top-center toast; manual click dismissal clears the timer and leaves controls immediately usable, while automatic timeout dismissal alone arms a 1000ms capture-phase click shield over interactive dock controls. This prevents the toast-vanished-before-mouseup race from accidentally clicking Freeze/Sync behind it without using pointer-events:none (which would pass clicks through to Workflowy). New toast display clears any prior shield. Pure client UI state; no persistence.,
+  //   comment=The ONE dock toast authority: every client-side confirmation or warning goes through GlimpseUI.toast, the deck's toast stack (at most three at once, click to dismiss, auto-timeout, a ⚠ prefix styles a warning). Pure client UI state; no persistence.,
   // ]
   function showDockToast(message, ms) {
-    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.toast(message, ms); return; } } catch (e) { /* fall through */ }
-    if (!dockedPanelEl) return;
-    try {
-      ensureDockToastClickShield();
-      // A newly-visible toast owns the click surface again; any safety window
-      // from an older auto-dismiss is obsolete. Manual dismissal likewise
-      // keeps this cleared so controls become usable immediately.
-      clearDockToastAutoShield();
-      if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
-      if (!_dockToastEl) {
-        _dockToastEl = document.createElement('div');
-        _dockToastEl.style.position = 'absolute';
-        _dockToastEl.style.top = '8px';
-        _dockToastEl.style.left = '50%';
-        _dockToastEl.style.transform = 'translateX(-50%)';
-        _dockToastEl.style.zIndex = '10';
-        _dockToastEl.style.padding = '5px 12px';
-        _dockToastEl.style.borderRadius = '5px';
-        _dockToastEl.style.fontSize = '12px';
-        _dockToastEl.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-        _dockToastEl.style.color = '#0c1a12';
-        _dockToastEl.style.background = '#7ee0a8';
-        _dockToastEl.style.boxShadow = '0 2px 10px rgba(0,0,0,0.45)';
-        // Click-to-dismiss (Dan, 2026): the toast anchors top-center and
-        // covers the ⟳ Sync View button for its whole 3-5s lifetime, which
-        // is the button the user almost always wants next after an Apply. Make
-        // it dismissable on click so it can be flicked out of the way
-        // instantly instead of waiting it out. pointerEvents must be 'auto'
-        // (it was 'none', which let clicks pass straight through), and the
-        // handler hides the toast + clears the pending auto-hide timer.
-        _dockToastEl.style.pointerEvents = 'auto';
-        _dockToastEl.style.cursor = 'pointer';
-        _dockToastEl.addEventListener('click', () => {
-          if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
-          clearDockToastAutoShield();  // manual dismissal: NO safety delay
-          if (_dockToastEl) _dockToastEl.style.display = 'none';
-        });
-        _dockToastEl.style.whiteSpace = 'nowrap';
-        // The panel is position:fixed (an offset/containing block), so an
-        // absolutely-positioned child anchors to the panel itself.
-        dockedPanelEl.appendChild(_dockToastEl);
-      }
-      _dockToastEl.textContent = message;
-      _dockToastEl.style.display = 'block';
-      _dockToastTimer = setTimeout(() => {
-        if (_dockToastEl) _dockToastEl.style.display = 'none';
-        _dockToastTimer = null;
-        // Timeout-only click-through protection. The timestamp needs no cleanup
-        // timer; the capture handler becomes inert automatically after 1s.
-        armDockToastAutoShield();
-      }, ms || 3000);
-    } catch (e) { /* non-fatal */ }
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) GlimpseUI.toast(message, ms); } catch (e) { /* non-fatal */ }
   }
 
   // ---------------------------------------------------------------------------
@@ -17341,7 +13836,7 @@
     // pending map (pendingAnchorDockUpdate), so a socket drop mid-toggle must
     // settle it here too -- otherwise it hangs until its 30s timeout.
     // resolve(null) is the SAME 'request did not complete' signal its caller
-    // (_toggleAnchorFavorite) already handles. (Defined later in this same
+    // (the Anchors drawer's star toggle) already handles. (Defined later in this same
     // IIFE closure; the typeof guard handles that.)
     try {
       if (typeof pendingAnchorDockUpdate !== 'undefined' && pendingAnchorDockUpdate) {
@@ -18823,7 +15318,7 @@
   //   role=function adoptRenderScope(scope),
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.,
+  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a Reader control -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that repaints the Reader chrome). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the Reader's View popover and chips repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.,
   // ]
   function adoptRenderScope(scope) {
     if (!scope || typeof scope !== 'object') return;
@@ -18909,7 +15404,6 @@
     applyDockListFraction();
     panel.style.display = 'flex';
     persistMdPreviewSetting('md_preview_dock_hidden', false);
-    setDockToggleLabel(true);
 
     const _scope = (meta && typeof meta.render_scope === 'object') ? meta.render_scope : {};
     let _scopeSince;
@@ -19144,7 +15638,6 @@
     applyDockListFraction();
     panel.style.display = 'flex';
     persistMdPreviewSetting('md_preview_dock_hidden', false);
-    setDockToggleLabel(true);
 
     // A slice render is a standalone, cache-sourced, inherently-FROZEN
     // document. FREEZE so the normal DOM-selection path
@@ -20081,7 +16574,7 @@
     }
   }
 
-  // Open the tag-mutation popup. Modeled on openSliceGroupPathPopup.
+  // Open the tag-mutation dialog (built on GlimpseUI's dialog surface).
   function openTagMutationPopup() {
     closeTagMutationPopup();
     const UI = (typeof GlimpseUI !== 'undefined') ? GlimpseUI : null;
@@ -20231,7 +16724,7 @@
   //   role=async function requestAnchorListForWidget(),
   //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
-  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.,
+  //   comment=Client half of the Anchors drawer's list round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.,
   // ]
   async function requestAnchorListForWidget(opts) {
     // Small correlated browser->server round-trip, mirroring the slice search
@@ -20240,7 +16733,7 @@
     const o = opts || {};
     const showLocalAnchors = !!o.showLocalAnchors;
     const favoritesOnly = !!o.favoritesOnly;
-    const treeView = o.treeView !== false; // default true for the widget
+    const treeView = o.treeView !== false; // default true for the drawer
     const includeRawText = o.includeRawText !== false; // default true
     let ready = false;
     try {
@@ -22290,10 +18783,8 @@
     applyFreezeUi();
     panel.style.display = 'flex';
     // A node click that re-shows the panel also clears the persisted
-    // visually-hidden flag (we are visibly showing it again) and syncs the
-    // widget toggle to ON.
+    // visually-hidden flag (we are visibly showing it again).
     persistMdPreviewSetting('md_preview_dock_hidden', false);
-    setDockToggleLabel(true);
     // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
     // its captured snapshot until the user unfreezes. (This is the whole point
     // of freeze: collapse/scroll freely in Workflowy without disturbing it.)

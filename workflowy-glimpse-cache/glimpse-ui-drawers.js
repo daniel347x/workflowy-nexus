@@ -617,6 +617,7 @@
   });
 
   // ═════════════════════════ SETTINGS ═════════════════════════
+  let settingsPaint = null;
   UI.registerDrawer('settings', {
     title: 'Settings', icon: 'settings', order: 90, bottom: true, hint: 'appearance and the read-only tag vocabulary',
     build(container) {
@@ -644,9 +645,9 @@
         container.appendChild(el('div', 'nx-note', 'Hotkeys, the broker token, limits, F8 postfix words, note-session tags and the tab-title affix live on the extension’s Options page: chrome://extensions → Workflowy GLIMPSE Cache → Details → Extension options.'));
       };
       paint();
-      container._paint = paint;
+      settingsPaint = paint;
     },
-    refresh() { },
+    refresh() { if (settingsPaint) settingsPaint(); },
     onOpen() { },
   });
 

@@ -1,12 +1,22 @@
-"""Regression locks for the UUID Explorer slice-group Apply dialog wiring.
+"""Regression locks for the slice-group Apply keyboard wiring.
 
 Final keyboard design (exhaustive live debugging): bare digits typed against a
 NON-EDITABLE focus are consumed by page-command layers (e.g. Vimium; B opened
 its bookmark Vomnibar) before any page listener sees them, while digits type
 normally into real editable controls (why F12+1/2 works from Workflowy's
-editor). The dialog therefore focuses a genuine 'Shortcut' text input on open
-and accepts ONLY 1/2/Escape (keydown primary, 'input' event as the text-entry
-fallback). The earlier MAIN/document_start ingress was removed as unnecessary.
+editor). The Apply surface therefore focuses a genuine 'Shortcut' text input on
+open and accepts ONLY 1/2/Escape (keydown primary, 'input' event as the
+text-entry fallback). The earlier MAIN/document_start ingress was removed as
+unnecessary.
+
+Since 'The Rail' (designer F, ui-bakeoff/fable) the surface is the Slices
+drawer's Apply popover (slicesApplyPop in glimpse-ui-drawers.js), which
+publishes its key handler to the client through api.setSliceApplyDialogState;
+the UUID Explorer's openSliceApplyDialog is deleted (leg 3).
+
+RETIRED (leg 3): test_slice_apply_has_no_native_title_tooltips. The Rail's
+discovery model gives every control a tooltip naming its hotkey (design note
+[ap:VX7YBY], Interaction model), so a no-tooltips lock contradicts the design.
 """
 
 import json
@@ -16,6 +26,7 @@ from pathlib import Path
 EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
 CLIENT = EXTENSION / "glimpse-cache-client.js"
 DRAWERS = EXTENSION / "glimpse-ui-drawers.js"
+UI = EXTENSION / "glimpse-ui.js"
 MANIFEST = EXTENSION / "manifest.json"
 
 
@@ -23,20 +34,11 @@ def _source() -> str:
     return CLIENT.read_text(encoding="utf-8")
 
 
-def test_slice_apply_has_no_native_title_tooltips() -> None:
-    source = _source()
-    dialog_start = source.index("function openSliceApplyDialog(")
-    dialog_end = source.index("function appendSliceGroupExpanderHeader(", dialog_start)
-    dialog = source[dialog_start:dialog_end]
-    row_start = source.index("const applyGroupBtn = document.createElement('button')")
-    row_end = source.index("tdApply.appendChild(applyGroupBtn)", row_start)
-    apply_button = source[row_start:row_end]
-
-    assert ".title =" not in dialog
-    assert ".title =" not in apply_button
-    assert "addQuestionHelp" in dialog
-    assert "helpBtn.textContent = '?'" in dialog
-    assert "data-slice-apply-help-note" in dialog
+def _apply_pop() -> str:
+    drawers = DRAWERS.read_text(encoding="utf-8")
+    start = drawers.index("function slicesApplyPop(")
+    end = drawers.index("function slicesMenu(", start)
+    return drawers[start:end]
 
 
 def test_extension_versions_make_reload_provable() -> None:
@@ -67,61 +69,69 @@ def test_no_early_keyboard_ingress_machinery_remains() -> None:
 
 
 def test_dialog_focuses_a_real_shortcut_input_accepting_only_1_2_escape() -> None:
-    source = _source()
-    dialog = source[source.index("function openSliceApplyDialog(") :]
-    dialog = dialog[: dialog.index("function appendSliceGroupExpanderHeader(")]
+    """Leg 3: the Apply popover keeps the Vimium-safe design: a real text input
+    (#glimpse-sliceapply-shortcut) is focused by the popover's focus option on
+    open, keydown is primary, 'input' is the text-entry fallback, and only
+    1/2/Escape act."""
+    pop = _apply_pop()
+    ui = UI.read_text(encoding="utf-8")
 
-    assert "shortcutInput = document.createElement('input')" in dialog
-    assert "shortcutInput.type = 'text';" in dialog
-    assert "shortcutInput.focus(); shortcutInput.select();" in dialog
-    assert "shortcutInput.addEventListener('keydown'" in dialog
-    assert "shortcutInput.addEventListener('input'" in dialog
+    assert "shortcut = el('input', 'nx-input nx-apply-shortcut'); shortcut.type = 'text'; shortcut.id = 'glimpse-sliceapply-shortcut';" in pop
+    assert "focus: '#glimpse-sliceapply-shortcut'" in pop
+    assert "if (o.focus) { try { const f = pop.querySelector(o.focus); if (f) f.focus(); }" in ui
+    assert "shortcut.addEventListener('keydown'" in pop
+    assert "shortcut.addEventListener('input'" in pop
     # Only 1/2/Escape act; no hidden A/B aliases.
-    assert "ev.key === 'Escape' || ev.key === '1' || ev.key === '2'" in dialog
-    assert "{ key: '1', label: 'Apply'" in dialog
-    assert "{ key: '2', label: 'Apply + make this tab default'" in dialog
-    assert "{ key: 'A'" not in dialog
-    assert "{ key: 'B'" not in dialog
+    assert "ev.key === 'Escape' || ev.key === '1' || ev.key === '2'" in pop
+    assert "['1', 'Apply', () => doApply(false)]" in pop
+    assert "['2', 'Apply + make this tab default', () => doApply(true)]" in pop
+    assert "['A'" not in pop
+    assert "['B'" not in pop
 
 
 def test_central_keydown_keyup_fallbacks_remain() -> None:
+    """Leg 3: the central dispatcher's slice-Apply branch still runs ahead of
+    F9/F10/F12 and reads the state the popover publishes through the api."""
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
-    dialog = source.index("function openSliceApplyDialog(")
-
-    assert dispatcher < branch < dialog
-    assert "sliceApplyDialogState.executeKey(event.key, 'keydown')" in source[branch:dialog]
     keyup_start = source.index("document.addEventListener('keyup', (event) => {")
+
+    assert dispatcher < branch < keyup_start
+    assert "sliceApplyDialogState.executeKey(event.key, 'keydown')" in source[branch:keyup_start]
     keyup_slice_branch = source.index(
         "sliceApplyDialogState.executeKey(event.key, 'keyup')", keyup_start
     )
     assert keyup_start < keyup_slice_branch
+    assert "setSliceApplyDialogState: (st) => { sliceApplyDialogState = st || null; }," in source
     assert "_sliceApplyEscHandler" not in source
 
 
 def test_slice_apply_dialog_state_closes_state() -> None:
+    """Leg 3: the popover publishes {executeKey} on open and clears it on close
+    (its onClose), Escape closes, and the client holds the state in the one
+    hoisted var the dispatcher reads."""
     source = _source()
-    dialog = source[source.index("function openSliceApplyDialog(") :]
+    pop = _apply_pop()
 
-    assert "sliceApplyDialogState = {" in dialog
-    assert "if (key === 'Escape')" in dialog
-    assert "hit.run();" in dialog
-    assert "sliceApplyDialogState = null;" in source
+    assert "api().setSliceApplyDialogState({ executeKey: (key) => executeKey(key) });" in pop
+    assert "if (key === 'Escape') { close(); return true; }" in pop
+    assert "onClose: () => { try { api().setSliceApplyDialogState(null); }" in pop
+    assert "var sliceApplyDialogState = null;" in source
 
 
 def test_copy_closes_and_minimizes_at_intent_time() -> None:
+    """Leg 3: Copy search terms closes the popover AND the drawer before the
+    copy round-trip (the old closeSliceApplyDialog + _minimizeUuidNavigatorWidget
+    pair), so the Reader is unobstructed when the toast lands."""
     source = _source()
-    start = source.index("copyBtn.addEventListener('click'")
-    end = source.index("copyRow.appendChild(copyBtn)", start)
-    handler = source[start:end]
+    pop = _apply_pop()
+    start = pop.index("const doCopy = () => {")
+    end = pop.index("const executeKey = (key) => {", start)
+    handler = pop[start:end]
 
-    assert handler.index("closeSliceApplyDialog();") < handler.index(
-        "_copySliceGroupSearchString(gid, flashCopy);"
-    )
-    assert handler.index("_minimizeUuidNavigatorWidget();") < handler.index(
-        "_copySliceGroupSearchString(gid, flashCopy);"
-    )
+    assert handler.index("close(); UI.closeDrawer();") < handler.index("api().copySearch(gid")
+    assert "copySearch: (gid, flash) => _copySliceGroupSearchString(gid, flash)," in source
 
 
 def test_slice_rows_declare_label_tags_and_actions() -> None:

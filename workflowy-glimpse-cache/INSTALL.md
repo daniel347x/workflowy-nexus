@@ -2,13 +2,13 @@
 
 ## 60-Second Setup
 
-### Prerequisite: MCP server running
+### Prerequisite: the NEXUS daemon running
 
-The Python MCP server (`workflowy-nexus-mcp-tools`) must be running and must have the `websockets` library available, because that server hosts the `ws://localhost:8765` endpoint this extension connects to.
+The Python MCP server (`workflowy-nexus-mcp-tools`) must be running on this machine, because it hosts the local broker (`ws://localhost:8765`) this extension's service worker connects to.
 
-If you installed the MCP server via the standard `uvx --from git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git workflowy-mcp` invocation, `websockets` is already pulled in as a dependency. No extra step.
+If you installed the MCP server via the standard `uvx --from git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git workflowy-mcp` invocation, the `websockets` dependency is already pulled in. No extra step.
 
-If your MCP host (TypingMind / Claude Desktop / Claude Code) was already running before you installed the extension, restart its MCP connector so the WebSocket server gets a chance to bind to port 8765.
+If your MCP host (TypingMind / Claude Desktop / Claude Code) was already running before you installed the extension, restart its MCP connector so the broker gets a chance to bind to port 8765.
 
 You can confirm the server side is alive by looking for these lines in the MCP host's logs:
 
@@ -23,20 +23,23 @@ Starting WebSocket server on ws://localhost:8765
 2. Toggle **Developer mode** on (top-right).
 3. Click **Load unpacked**.
 4. Select the `workflowy-glimpse-cache/` folder inside your local clone of the `workflowy-nexus-mcp-tools` repo.
-5. Done — the extension appears in the list with version `3.15.1`.
+5. Done: the extension appears in the list with the version from `manifest.json` (`3.52.0` on this branch).
 
-### Step 2: Open Workflowy in Chrome (5 seconds)
+### Step 2: Paste the broker token (15 seconds)
+
+Open the extension's **Options** page (Details → Extension options) and, under *Local broker connection*, paste the token from `%LOCALAPPDATA%\workflowy-mcp\broker_token` (or the `WORKFLOWY_BROKER_TOKEN` environment variable). The page confirms the connection.
+
+### Step 3: Open Workflowy in Chrome (5 seconds)
 
 Open https://workflowy.com in a Chrome tab and sign in.
 
-The extension auto-loads on any `workflowy.com` page. You can confirm it loaded by opening DevTools (F12) on the Workflowy tab and looking in the console for:
+The extension auto-loads on any `workflowy.com` page. You can see it loaded by the narrow **rail** at the right edge of the page (its dot turns on when the broker is connected), or by opening DevTools (F12) on the Workflowy tab and looking in the console for:
 
 ```
-[GLIMPSE Cache v3.15.1] Standalone client initializing...
-[GLIMPSE Cache v3.15.1] ✅ Standalone client loaded
+[GLIMPSE Cache v3.52.0] Standalone client initializing...
 ```
 
-### Step 3: Smoke test (15 seconds)
+### Step 4: Smoke test (15 seconds)
 
 From your MCP host (TypingMind / Claude Desktop / Claude Code), call:
 
@@ -44,26 +47,27 @@ From your MCP host (TypingMind / Claude Desktop / Claude Code), call:
 workflowy_glimpse()
 ```
 
-The response should include `"_source": "websocket"`. If it says `"_source": "api"` instead, the WebSocket bridge isn't live — see DEPLOYMENT.md troubleshooting.
+The response should include `"_source": "websocket"`. If it says `"_source": "api"` instead, the WebSocket bridge isn't live: see DEPLOYMENT.md troubleshooting.
 
-You can also verify the in-page hotkeys are working:
+You can also verify the in-page side:
 
-- Hover any Workflowy bullet, press **F3** — the full markdown path (ending with the bullet's UUID) is copied to your clipboard.
-- Hover any bullet, hold **Ctrl** for ~5 seconds — full UUID chain copied to the clipboard.
+- Click any Workflowy bullet: the deck opens with that node rendered as Markdown in the Reader.
+- Hover any bullet and press **F3**: the full Markdown path (ending with the bullet's UUID) is copied to your clipboard.
+- Click the rail's **Anchors** icon: your favorite Anchor Docks appear as a tree; click one to open it in the Reader.
 
-If both work, you're done.
+If those work, you're done.
 
 ## What You Get
 
-✅ **`workflowy_glimpse()` reads from the DOM, not the API** — orders of magnitude less data transferred.
+✅ **`workflowy_glimpse()` reads from the DOM, not the API**: orders of magnitude less data transferred.
 
-✅ **F2 / F3 / F8 / F9 / F12 hotkeys** — UUID copying, `#nexus--*` expansion, Windsurf jump, Cartographer refresh popups.
+✅ **The rail and the deck**: Anchors, Slices, Lightning Rod, Tabs, Jobs, Settings and Help drawers beside the Reader, which renders any subtree, slice group, Anchor Dock or agent push as one Markdown document.
 
-✅ **UUID Navigator widget** — paste a UUID, see its full path.
+✅ **F2 / F3 / F8 / F9 / Ctrl+F10 / Ctrl+F12 gestures** on the node under the mouse: path copying, `#nexus--*` expansion, the Windsurf jump, marker tags, the Cartographer menus. **Ctrl+Shift+K** opens the command palette, **Alt+N** toggles the deck; every binding is editable on the Options page.
 
-✅ **CARTO jobs widget** — live status of background refresh and bulk-apply jobs.
+✅ **Live Cartographer jobs** in the Jobs drawer (with a count badge on the rail), plus the Activity log of everything the extension reports.
 
-✅ **Graceful fallback** — if the extension isn't loaded or the MCP server isn't running, `workflowy_glimpse()` falls back to the API path automatically.
+✅ **Graceful fallback**: if the extension isn't loaded or the MCP server isn't running, `workflowy_glimpse()` falls back to the API path automatically.
 
 ## Multiple Workflowy Accounts
 
@@ -79,4 +83,4 @@ The extension only activates on the tab where you're signed in; the other browse
 After installation works:
 
 - Read `DEPLOYMENT.md` for full troubleshooting if anything misbehaves.
-- The trampoline path (`glimpse_deploy_trampoline.py` at the repo root) is still available if you specifically want GLIMPSE inside Workflowy Desktop (Electron) — see that script's header comment.
+- The trampoline path (`glimpse_deploy_trampoline.py` at the repo root) is still available if you specifically want GLIMPSE inside Workflowy Desktop (Electron); see that script's header comment.

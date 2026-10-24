@@ -36,10 +36,20 @@ def _drawer_block(source: str, drawer_id: str, next_id: str) -> str:
     return source[start:end]
 
 
+def _anchors_region(drawers: str) -> str:
+    """The Anchors drawer: its state, painter, open action and registration
+    (everything between the ANCHORS and SLICES section banners)."""
+    start = drawers.index("// ═════════════════════════ ANCHORS")
+    end = drawers.index("// ═════════════════════════ SLICES", start)
+    return drawers[start:end]
+
+
 def test_anchor_render_delegates_to_shared_raw_root_apply_pipeline() -> None:
     source = _source()
+    # Leg 3 ('The Rail'): the dead popup builders that used to follow this
+    # function are deleted; the next top-level function is the export builder.
     block = _function_block(
-        source, "_renderAnchorFromPopup", "_makeAnchorRenderButton"
+        source, "_renderAnchorFromPopup", "buildSliceGroupsExportJson"
     )
 
     assert "closeAnchorListPopup();" in block
@@ -57,13 +67,16 @@ def test_anchor_render_delegates_to_shared_raw_root_apply_pipeline() -> None:
 
 
 def test_anchor_and_slice_descend_preferences_are_strictly_decoupled() -> None:
+    """Leg 3 ('The Rail'): the Anchors popup is deleted; its Descend toggle is
+    the Anchors drawer's state button, which reads and writes ONLY the anchor
+    preference through the api (readAnchorOpts / saveAnchorOpts), never the
+    slice Apply preference. Same lock, new surface."""
     source = _source()
+    drawers = DRAWERS.read_text(encoding="utf-8")
     render_block = _function_block(
-        source, "_renderAnchorFromPopup", "_makeAnchorRenderButton"
+        source, "_renderAnchorFromPopup", "buildSliceGroupsExportJson"
     )
-    popup_block = _function_block(
-        source, "showAnchorListPopup", "openAnchorListPopupFromServer"
-    )
+    anchors = _anchors_region(drawers)
 
     assert "const ANCHOR_POPUP_OPTS_KEY = 'glimpse_anchor_popup_options';" in source
     assert "const SLICE_APPLY_OPTS_KEY = 'glimpse_slice_apply_options';" in source
@@ -73,10 +86,15 @@ def test_anchor_and_slice_descend_preferences_are_strictly_decoupled() -> None:
         in render_block
     )
     assert "_readSliceApplyOptions" not in render_block
-    assert "_readAnchorPopupOptions().descendThroughDocks" in popup_block
-    assert "_saveAnchorPopupOptions({ descendThroughDocks });" in popup_block
-    assert "_saveSliceApplyOptions" not in popup_block
-    assert "Descend child Docks: ON" in popup_block
+    # The api binds the drawer's two accessors to the anchor-only store.
+    assert "readAnchorOpts: _readAnchorPopupOptions, saveAnchorOpts: _saveAnchorPopupOptions," in source
+    # The drawer's Descend button toggles and re-reads the anchor preference ...
+    assert "api().saveAnchorOpts({ descendThroughDocks: !o.descendThroughDocks });" in anchors
+    assert "k === 'descend' ? !!api().readAnchorOpts().descendThroughDocks" in anchors
+    # ... and never touches the slice Apply preference (state shown as is-on, not an ON/OFF label).
+    assert "saveApplyOpts" not in anchors
+    assert "readApplyOpts" not in anchors
+    assert "Descend child Docks: ON" not in anchors
 
 
 def test_one_time_migration_repairs_the_contaminated_slice_preference() -> None:
@@ -159,17 +177,23 @@ def test_closed_deck_has_a_structural_status_sink_guard() -> None:
     assert "if (S.els.deck) S.els.deck.setAttribute('data-open', open ? '1' : '0');" in ui
 
 
-def test_tree_and_flat_anchor_rows_both_have_render_button() -> None:
+def test_every_anchor_row_opens_through_the_shared_render_action() -> None:
+    """Leg 3 ('The Rail'): the popup's tree and flat painters (each with its own
+    Render button) are deleted. The Anchors drawer walks the server's tree OR
+    the flat sessions fallback through ONE row painter whose primary click is
+    anchorsOpen, and anchorsOpen enters the client through api.renderAnchor =
+    _renderAnchorFromPopup. Same lock: every row, both shapes, one Render path."""
     source = _source()
-    tree_block = _function_block(
-        source, "_renderAnchorTreeInto", "_renderAnchorFlatInto"
-    )
-    flat_block = _function_block(
-        source, "_renderAnchorFlatInto", "copyTextForAnchorPopup"
-    )
+    drawers = DRAWERS.read_text(encoding="utf-8")
+    anchors = _anchors_region(drawers)
 
-    assert "_makeAnchorRenderButton(node.id)" in tree_block
-    assert "_makeAnchorRenderButton(_uid)" in flat_block
+    assert (
+        "(res.anchor_tree && Array.isArray(res.anchor_tree.children)) ? res.anchor_tree.children"
+        " : (Array.isArray(res.sessions) ? res.sessions : [])"
+    ) in anchors
+    assert "onPrimary: () => anchorsOpen(id, name)," in anchors
+    assert "try { api().renderAnchor(uuid); }" in anchors
+    assert "renderAnchor: (uuid) => _renderAnchorFromPopup(uuid)," in source
 
 
 def test_raw_root_success_toast_is_not_labeled_as_slice() -> None:
