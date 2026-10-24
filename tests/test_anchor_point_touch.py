@@ -85,7 +85,7 @@ class FakeServer:
         self.gets.append(uuid)
         return self.node(uuid)
 
-    async def update_node(self, uuid, request: NodeUpdateRequest):
+    async def update_node(self, uuid, request: NodeUpdateRequest, *, basis=None):
         body = request.model_dump(exclude_none=True)
         self.posts.append((uuid, body))
         if self.fail_on_post is not None and len(self.posts) == self.fail_on_post:
@@ -300,11 +300,11 @@ def test_same_second_landing_is_re_touched_once_after_a_wait(monkeypatch, tmp_pa
     # step=0 -> every POST lands in the same server second unless we advance it.
     original = fake.update_node
 
-    async def ticking(uuid, request):
+    async def ticking(uuid, request, *, basis=None):
         # First two POSTs share second 1000; the sleep "crosses" to 1001 for the retry.
         if len(fake.posts) >= 2:
             fake.clock = 1001
-        return await original(uuid, request)
+        return await original(uuid, request, basis=basis)
 
     client.update_node = AsyncMock(side_effect=ticking)
     result = touch([A, B])
@@ -433,11 +433,11 @@ def test_mid_batch_coherence_refusal_keeps_universal_envelope_and_partial_ledger
     client, fake, paths, *_ = setup(monkeypatch, tmp_path)
     original = fake.update_node
 
-    async def refusing(uuid, request):
+    async def refusing(uuid, request, *, basis=None):
         if len(fake.posts) >= 1:
             s04_raise_barrier(paths)
             await require_cache_identity_proof(lambda: paths, operation="test identity")
-        return await original(uuid, request)
+        return await original(uuid, request, basis=basis)
 
     client.update_node = AsyncMock(side_effect=refusing)
     result = touch([A, B, C])
@@ -535,6 +535,7 @@ def test_registry_describe_examples_and_top_level_description_teach_the_order():
     assert set(spec.domain_error_codes) == {
         "duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout",
         "mutation_serialization_conflict", "mutation_region_error",
+        server.ConcurrentEditDetectedError.code,
     }
     index_line = next(line for line in registry.index_lines() if line.startswith("point.touch"))
     assert "workflowy_mutation" in index_line

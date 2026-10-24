@@ -807,7 +807,7 @@ def _edit_setup(monkeypatch, tmp_path):
     current = WorkFlowyNode(id=EDIT_ROOT, name=EDIT_NAME, note="old note")
     client.get_node = AsyncMock(return_value=current)
 
-    async def update(node_id, request):
+    async def update(node_id, request, *, basis=None):
         return WorkFlowyNode(
             id=node_id,
             name=request.name if request.name is not None else EDIT_NAME,

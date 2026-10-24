@@ -61,7 +61,7 @@ def setup(monkeypatch, tmp_path, note=NOTE):
         index = len([event for event in events if event[0] == "capture"])
         events.append(("capture", parent, kwargs))
         return {"success": True, "root_node_ids": [NEW if index == 0 else NEW2], "ap_id": f"[ap:NEW{index}]"}
-    async def update(node_id, request):
+    async def update(node_id, request, *, basis=None):
         events.append(("update", node_id, request))
         return WorkFlowyNode(id=node_id, name=current.name, note=request.note)
     client.update_node = AsyncMock(side_effect=update)
@@ -370,7 +370,7 @@ def test_real_capture_etch_crud_governor_and_cow_roundtrip(monkeypatch, tmp_path
     assert [call.args[0] for call in acquire.await_args_list] == expected_writes
     assert recheck.await_count == acquire.await_count == len(expected_writes)
     source_requests = [method for method, path in requests if path.endswith(SOURCE)]
-    assert source_requests == ["GET", "POST", "GET"]  # one input read + existing CRUD readback
+    assert source_requests == ["GET", "GET", "POST", "GET"]  # original basis, final preflight, write, readback
     new_view = client._cache_view_publisher.capture()
     assert old_view.nodes_export == old_export  # old published generation never mutated
     assert new_view is not old_view and NEW in new_view.nodes_by_id

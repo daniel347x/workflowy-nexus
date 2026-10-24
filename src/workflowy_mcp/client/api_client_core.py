@@ -189,20 +189,30 @@ def _semantic_name_for_tag_merge(raw_name: str) -> str:
 
 
 def _canonical_name_spacing(text: str) -> str:
-    """Canonical protected-token joins without collapsing the title's interior."""
+    """Canonical protected-token joins and decoration, retaining title interiors."""
     import re
     from .api_client_nexus import _split_leading_ap_handle, _split_leading_name_emoji_run
 
+    if "\t" in text:
+        return text  # TAB is content, never a protected-token space join.
     base, tags = _resolve_split_name_and_tags(text)
-    if tags:
-        # The canonical splitter identifies the region; retain its decorations
-        # and token order rather than using its deliberately tag-only result.
+    if tags or len(base.split()) < len(text.split()):
+        # The canonical splitter owns which trailing glyphs are decoration,
+        # not content (a lone right-side content emoji stays in the base).
+        # This is the same protected-name form the identity writer emits.
         tokens = list(re.finditer(r"\S+", text))
         boundary = len(base.split())
         if boundary < len(tokens):
-            text = text[:tokens[boundary].start()].rstrip() + " " + " ".join(
-                match.group() for match in tokens[boundary:]
-            )
+            # Keep original text tokens: the grammar's returned tag strings
+            # may strip a decoded literal '<u>' which was NOT actual markup.
+            tag_tokens = [match.group() for match in tokens[boundary:]
+                          if _resolve_split_name_and_tags(match.group())[1]]
+            # In this protected-name form the existing writer also joins the
+            # base's ASCII space runs. That encoder spelling is presentation;
+            # the title's characters, TABs and literal-markup tokens still count.
+            text = " ".join(value for value in (
+                base, " ".join(tag_tokens),
+            ) if value)
     parts = _split_leading_ap_handle(text)
     emoji, title = _split_leading_name_emoji_run(parts["title"])
     if parts["token"] or emoji:
@@ -313,7 +323,7 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
                     continue
             if tag == "b" and not attrs and len(children) == 1 and isinstance(children[0], tuple):
                 child = children[0]
-                if child[0] == "span" and "colored" in dict(child[1]).get("class", "").split():
+                if child[0] == "span" and "colored" in (dict(child[1]).get("class") or "").split():
                     append(child)
                     continue
             append((tag, attrs, tuple(children)))
@@ -333,6 +343,8 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             tokens.pop()
     elif len(tokens) == 1 and isinstance(tokens[0], str):
         tokens[0] = _canonical_name_spacing(tokens[0])
+        if not tokens[0]:
+            tokens.pop()
     return tuple(tokens)
 
 
@@ -2472,21 +2484,30 @@ class WorkFlowyClientCore:
             commit=lambda: self._nodes_export_dirty_ids.discard(node.id),
         )
 
-    def _apply_update_to_nodes_export_cache(self, node: WorkFlowyNode) -> None:
+    def _apply_update_to_nodes_export_cache(
+        self, node: WorkFlowyNode, *, observed_text_fields: frozenset[str] | None = None,
+    ) -> None:
         """Eagerly update an existing node inside the /nodes-export cache.
 
         Raises RuntimeError if the node cannot be found so callers can mark
         the path dirty and fall back to a full /nodes-export refresh.
 
         S03 §6.2: ONE copy-on-write successor via the transition bridge.
+        N02 observations optionally retain field presence: a missing wire text
+        field must not synthesize a null compatibility alias. None keeps the
+        existing non-N02 patch semantics unchanged.
         """
         node_id = node.id
         # Use exclude_none=True so partial updates (e.g. name/note-only beacon
         # refreshes) do not clobber existing metadata like parent_id/priority
         # with None.
-        updated = self._normalize_node_for_nodes_export_cache(
-            node.model_dump(exclude_none=True)
-        )
+        node_dict = node.model_dump(exclude_none=True)
+        if observed_text_fields is not None:
+            for field, alias in (("name", "nm"), ("note", "no")):
+                if field not in observed_text_fields:
+                    node_dict.pop(field, None)
+                    node_dict.pop(alias, None)
+        updated = self._normalize_node_for_nodes_export_cache(node_dict)
 
         def _transform(working: dict[str, Any]) -> None:
             for index, existing in enumerate(working["nodes"]):
@@ -2999,7 +3020,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.update_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,node-ops,
     #   kind=ast,
-    #   comment=Encode once and update through the governed sender; optional raw live basis checks final and returned written fields, publishes observations before typed conflicts, and accommodates only whole prior-attempt vectors in the inherited retry loop.,
+    #   comment=Encode once and update through the governed sender; optional raw live basis checks observed final/returned written fields, never fabricates missing text, publishes observations before typed conflicts, and accommodates only whole prior-attempt vectors in the inherited retry loop.,
     # ]
     async def update_node(
         self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10,
@@ -3056,7 +3077,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         prior_send_capable = False
 
         def _different_fields(node, expected):
+            # Missing is not explicit null and is not a detected text change.
+            # Incomplete responses supply no value to invent or refuse on.
             return [field for field in fields if
+                    field in node.model_fields_set and
                     _canonical_update_value(field, getattr(node, field)) !=
                     _canonical_update_value(field, expected[field])]
 
@@ -3071,7 +3095,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     patch_node = node.model_copy(update=clears)
             try:
                 if self._cache_populated():
-                    self._apply_update_to_nodes_export_cache(patch_node)
+                    if wire_basis is not None:
+                        self._apply_update_to_nodes_export_cache(
+                            patch_node, observed_text_fields=frozenset(node.model_fields_set),
+                        )
+                    else:
+                        self._apply_update_to_nodes_export_cache(patch_node)
                 else:
                     self._mark_nodes_export_dirty([node_id])
             except Exception:
@@ -3241,7 +3270,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_add_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Append trailing name tags under one exact-node typed region before the live GET through update return; idempotent and note/beacon preserving; batch purge merge WS and fresh capture tags inherit this same plane per item.,
+    #   comment=Append trailing name tags under one exact-node region, passing the original raw name basis through final/read-back collision checks; preserve idempotent no-ops and note/beacon bytes; batch purge merge WS and fresh capture tags inherit this path per item.,
     # ]
     async def workflowy_add_tag(
         self,
@@ -3250,6 +3279,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         max_retries: int = 10,
     ) -> dict[str, Any]:
         """Append trailing name tags with exact-node ownership across live RMW.
+
+        The original raw live name is the UPDATE basis; a detected written-name
+        collision propagates without recomposing or retrying the tag operation.
 
         Idempotency semantics:
           - Tags already present in the trailing tag region are SKIPPED
@@ -3373,7 +3405,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 new_name = " ".join(all_tags)
 
             request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-            updated = await self.update_node(node_id, request, max_retries=max_retries)
+            updated = await self.update_node(node_id, request, max_retries=max_retries, basis={"name": current_node.name})
 
             # updated.name is the raw wire form (post-update GET); normalize it
             # into the same semantic domain as old_name so the response is
@@ -3400,7 +3432,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_remove_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Remove trailing name tags under one exact-node typed region spanning live read compose and update return; missing tags no-op and all note/beacon bytes stay untouched; inherited fronts acquire per item.,
+    #   comment=Remove trailing name tags under one exact-node region with the original raw name as UPDATE basis and final/read-back collision checks; missing tags remain no-write no-ops and note/beacon bytes stay untouched; inherited fronts acquire per item.,
     # ]
     async def workflowy_remove_tag(
         self,
@@ -3409,6 +3441,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         max_retries: int = 10,
     ) -> dict[str, Any]:
         """Remove trailing name tags with exact-node ownership across live RMW.
+
+        Pass the original raw name basis to the shared UPDATE checks; propagate
+        a detected collision without recomposing or retrying this operation.
 
         Idempotency semantics:
           - Tags not present in the trailing tag region are SILENTLY
@@ -3521,7 +3556,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 new_name = base
 
             request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-            updated = await self.update_node(node_id, request, max_retries=max_retries)
+            updated = await self.update_node(node_id, request, max_retries=max_retries, basis={"name": current_node.name})
 
             # updated.name is raw wire form -> semantic (see add_tag).
             updated_name = (
@@ -3545,7 +3580,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.workflowy_rename_tag,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Rename one trailing name tag under an exact-node typed region before live GET through update return; preserve base and note bytes and first-occurrence position while collapsing duplicates; inherited fronts acquire per item.,
+    #   comment=Rename a trailing tag under one exact-node region, retaining the original raw name basis for final/read-back collision checks; preserve base/note bytes and first-occurrence position while collapsing duplicates; inherited fronts acquire per item.,
     # ]
     async def workflowy_rename_tag(
         self,
@@ -3555,6 +3590,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         max_retries: int = 10,
     ) -> dict[str, Any]:
         """Rename a trailing name tag with exact-node ownership across live RMW.
+
+        The original raw live name supplies the UPDATE basis, never the merged
+        name; a detected collision propagates without a tag-operation retry.
 
         This is the per-node sibling of :meth:`workflowy_add_tag` and
         :meth:`workflowy_remove_tag`. It renames the tag in the trailing
@@ -3694,7 +3732,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 return _noop_result()
 
             request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-            updated = await self.update_node(node_id, request, max_retries=max_retries)
+            updated = await self.update_node(node_id, request, max_retries=max_retries, basis={"name": current_node.name})
 
             # updated.name is raw wire form -> semantic (see add_tag).
             updated_name = (

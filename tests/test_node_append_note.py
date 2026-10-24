@@ -220,7 +220,7 @@ def test_large_note_built_in_parts_reads_back_in_order(monkeypatch):
             self.reads += 1
             return _fake_node(note=self.note)
 
-        async def update_node(self, node_id, request):
+        async def update_node(self, node_id, request, *, basis=None):
             self.writes += 1
             self.note = request.note
             return _fake_node()

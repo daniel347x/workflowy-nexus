@@ -120,7 +120,7 @@ class YieldingFakeServer:
             await self._gate(uuid, "get")
         return self.node(uuid)
 
-    async def update_node(self, uuid, request: NodeUpdateRequest, max_retries=10):
+    async def update_node(self, uuid, request: NodeUpdateRequest, max_retries=10, *, basis=None):
         await asyncio.sleep(0)  # THE yield point (A8)
         body = request.model_dump(exclude_none=True)
         self.posts.append((uuid, body))

@@ -369,7 +369,14 @@ J_SERVER_EVOLUTION = {
 }
 # N02 G1 evolves exactly these existing methods. Their algorithm pins below
 # protect the new N02 AST; only the remainder uses historical b1c6f35b bytes.
-N02_CLIENT_EVOLUTION = {"_send_workflowy_write", "update_node"}
+N02_CLIENT_EVOLUTION = {"_send_workflowy_write", "update_node", "workflowy_add_tag", "workflowy_remove_tag", "workflowy_rename_tag", "_apply_update_to_nodes_export_cache"}
+# N02 G2: exactly the newly changed server bodies. Remainder re-derived
+# independently from 481c27e, never from these evolved implementation bodies.
+N02_SERVER_EVOLUTION = {
+    "_mutation_refusal_extra", "_mcp_exception_mapper", "_lightning_rod_mutate_tags",
+    "_anchor_point_touch_impl", "_touch_content_fingerprint", "_anchor_point_extract_impl",
+    "_anchor_point_promote_impl", "_handle_anchor_dock_update", "build_tag_registry", "build_anchor_registry",
+}
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
@@ -545,7 +552,7 @@ def _preservation_parts(sources):
         if "." not in name
         and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
-        | SERVER_RETAINED_SHAPE_CHANGED
+        | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION
     )
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(
@@ -643,9 +650,17 @@ BASE_PINS = {
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
     # Fresh N02 G1 algorithm pins, not historical algorithm claims.
     "client:algorithm:_send_workflowy_write": "6c14cd04195f6dcb268ca5e26088da49a8e339e1d8df4769b85cea0fbb5878e2",
-    "client:algorithm:update_node": "8bdac40742fbd75c5255c6cf1514f80ee2452c5f05b7e12f734d163be35c1c9c",
-    # Historical b1c6f35b remainder with the exact two G1 exclusions above.
-    "client:other methods": "a8f6e8f7ae7f7a0ab6530f8684203d67668599be981ed2ff427fac4c09e44435",
+    # G2 preserves incomplete-observation field presence, including aliases.
+    "client:algorithm:update_node": "9be289a26cd489223b987db43f682948c0e3db3a2063b2c1df6bdfb1b961c9ac",
+    "client:algorithm:_apply_update_to_nodes_export_cache": "8821179dc891b6deaefec1bc899ddb1e2012bbcecb3a6aeeb89815a3942be3ca",
+    # Fresh N02 G2 algorithms for the three activated live-basis primitives.
+    "client:algorithm:workflowy_add_tag": "e5d53604d72fb2bc55a1a9df8b86de6caba268b66a09d127f670fa2645e516c6",
+    "client:algorithm:workflowy_remove_tag": "15849d9c6d3abe6a429b17be88fcf97f7e8b73f05df3e6028589c926b1fa32fe",
+    "client:algorithm:workflowy_rename_tag": "6b7113a815a9efbf17f803ed15e62054203a2b80f61d001d87cd147a6b1f6018",
+    # Historical b1c6f35b remainder with six N02 exclusions. The sixth is the
+    # existing patcher: N02-only presence filtering must preserve absent aliases
+    # without changing legacy/Cartographer defaults or adding a publish site.
+    "client:other methods": "f902462ddd97ce1c6ecbc62d3332901a92f95eb39cc750dc8ed08e19b1e02418",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -662,7 +677,7 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "server:other definitions": "402f3845114f77c2d17a4b572adc544236d5b1d074f6b3ea739e42d13e9721cb",
+    "server:other definitions": "42117a4a4131ea70e5ba259e22884f25e56c3ebb5cdccaf9e787bf8d09f6421c",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

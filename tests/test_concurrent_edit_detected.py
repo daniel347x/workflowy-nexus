@@ -50,6 +50,7 @@ class WireState:
         self.final_change = None
         self.after_change = None
         self.get_errors = {}
+        self.get_omit = {}
         self.full_response = False
 
     async def request(self, request):
@@ -63,7 +64,10 @@ class WireState:
                 return httpx.Response(503, json={"error": "unavailable"})
             if error:
                 return httpx.Response(error, headers={"Retry-After": "0"}, json={})
-            return httpx.Response(200, json={"node": dict(self.node)})
+            observed = dict(self.node)
+            for field in self.get_omit.get(self.gets, ()):
+                observed.pop(field, None)
+            return httpx.Response(200, json={"node": observed})
         assert request.method == "POST"
         self.history.append("POST")
         body = json.loads(request.content)
@@ -206,6 +210,9 @@ def test_comparison_content_inequality(field, left, right):
     ("Title #tag-suffix more", "Title #tag<u>-suffix</u> more"),
     ("✈ Title #tag", "✈️ Title #tag"),
     ("A\nB", "A B"),
+    ("Title #topic 🔱", "Title #topic"),
+    ("Title 🔱", "Title"),
+    ("Title  internal #topic", "Title internal #topic"),
 ])
 def test_name_presentation_equality(left, right):
     assert core._canonical_update_value("name", left) == core._canonical_update_value("name", right)
@@ -221,6 +228,8 @@ def test_name_presentation_equality(left, right):
     ("👩‍💻 Title", "👩 Title"),
     ("👍🏻 Title", "👍🏿 Title"),
     ("A\ufe0f", "A"),
+    ("A\tB", "A B"),
+    ("[ap:ABC123] Title", "[ap:abc123] Title"),
 ])
 def test_name_content_inequality(left, right):
     assert core._canonical_update_value("name", left) != core._canonical_update_value("name", right)
@@ -232,6 +241,13 @@ def test_note_whitespace_equivalence_and_content():
     assert project(None) == project("")
     for other in (" first\n\tsecond", "  first\nsecond", "  first\n\tsecond\nthird"):
         assert project("  first\n\tsecond") != project(other)
+
+
+def test_unknown_attribute_fragments_remain_comparison_data():
+    for field in ("name", "note"):
+        value = '<b><span class>text</span></b>'
+        assert core._canonical_update_value(field, value) == core._canonical_update_value(field, value)
+        assert core._canonical_update_value(field, value) != core._canonical_update_value(field, "text")
 
 
 @pytest.mark.parametrize("field", ["name", "note"])
@@ -484,4 +500,37 @@ def test_cancellation_during_direct_final_get_suppresses_post(engine):
             await task
         assert cancelled == [True] and not state.posts
         assert state.history == ["acquire"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["preflight", "postflight"])
+def test_partial_observation_does_not_invent_unwritten_null_alias(engine, stage):
+    async def run():
+        state = WireState()
+        setattr(state, "final_change" if stage == "preflight" else "after_change", {"note": "GUI"})
+        state.get_omit[1 if stage == "preflight" else 2] = {"name"}
+        client = engine(state)
+        before = client._cache_view_publisher.capture().nodes_by_id[NODE]
+        missing = object()
+        with pytest.raises(ConcurrentEditDetectedError) as caught:
+            await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+        assert caught.value.fields == ["note"] and caught.value.live == {"note": "GUI"}
+        after = client._cache_view_publisher.capture().nodes_by_id[NODE]
+        assert after["name"] == before["name"]
+        assert after.get("nm", missing) == before.get("nm", missing)
+    asyncio.run(run())
+
+
+def test_absent_written_field_is_not_an_invented_change(engine):
+    async def run():
+        state = WireState()
+        state.get_omit = {1: {"note"}, 2: {"note"}}
+        client = engine(state)
+        before = client._cache_view_publisher.capture().nodes_by_id[NODE]
+        result = await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+        assert "note" not in result.model_fields_set and len(state.posts) == 1
+        after = client._cache_view_publisher.capture().nodes_by_id[NODE]
+        assert after["note"] == before["note"]  # no observed value, never intent
+        missing = object()
+        assert after.get("no", missing) == before.get("no", missing)
     asyncio.run(run())

@@ -37,7 +37,7 @@ def setup(monkeypatch, tmp_path):
     isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=ROOT, name=NAME, note=html.escape("old note"))
     client.get_node = AsyncMock(return_value=current)
-    async def update(node_id, request):
+    async def update(node_id, request, *, basis=None):
         return WorkFlowyNode(
             id=node_id, name=request.name if request.name is not None else NAME,
             note=html.escape(request.note) if request.note is not None else current.note,

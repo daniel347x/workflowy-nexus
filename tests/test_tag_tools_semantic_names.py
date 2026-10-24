@@ -68,7 +68,8 @@ class _WireStore:
         async def _get_node(node_id, max_retries=10):
             return WorkFlowyNode(id=node_id, name=self.wire_name)
 
-        async def _update_node(node_id, request, max_retries=10):
+        async def _update_node(node_id, request, max_retries=10, *, basis=None):
+            assert basis == {"name": self.wire_name}
             assert request.name is not None, "tag tools must always send a name"
             self.update_calls.append(request.name)
             self.wire_name = WorkFlowyClientCore.encode_for_workflowy_api(

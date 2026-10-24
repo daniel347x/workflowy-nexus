@@ -239,8 +239,10 @@ replace-all add `replace_all: true` and `replacement_count` (zero on a miss).
 first-match ledgers are unchanged. A miss remains a note no-op, and an
 explicit accompanying name/layout change still behaves as before.
 
-This remains **one live read and at most one update through the existing
-edit core**, not one write per occurrence. No cache, claim, governor, broker,
+This remains **one live basis read and at most one update invocation through
+the existing edit core**, not one write per occurrence. Each checked send adds
+one final direct live read; the normal success path retains its after-state read.
+No cache, claim, governor, broker,
 encoding or protected-name path is bypassed. Top-level `replace_all=true`
 requires search/replace mode; it is not valid with whole-note `note` or
 `note_file` replacement. Read live before composing edits as usual.
@@ -348,10 +350,16 @@ not the cache, decoded through the canonical note decoder. A combined name
 change shares that same snapshot. The after text is the submitted semantic
 replacement, not an extra readback. Inline text/newlines are unchanged;
 `note_file` keeps its existing strict UTF-8/universal-newline behavior. No
-normalization is introduced to beautify a diff. At most one update is invoked;
-downstream verification, coherence admission, cache publication, identity and
-failure/recovery paths remain unchanged. This is not a concurrent-edit merge
-or CAS: read live and avoid simultaneous edits to the same note.
+normalization is introduced to beautify a diff. At most one update is invoked.
+Name/note writes compare a final live read against that original raw basis and
+compare the returned state with the encoded value sent, ignoring Workflowy's
+presentation changes. A detected difference returns `concurrent_edit_detected`
+with live/expected **wire text**, written fields and `retry_after: 0.0`; re-read,
+recompute and retry. Preflight means this attempt did not send; postflight means
+it sent and the observed state differs. GUI edits in the final-read-to-send gap
+remain **last-writer-wins**: neither transport offers compare-and-swap. Layout-only
+writes and zero-write no-ops acquire no extra N02 read. Existing admission,
+pacing, cache publication and transport retry behavior remain.
 
 **Size guard:** all nonempty diff modes retain the shared 400-line head/tail
 guard. One additional elision row names the omitted diff-line region, hidden
@@ -490,7 +498,8 @@ point, append-to-existing, or mixed single/batch form.
 4. Only then call `_node_edit_core` **once**, injecting the original source
    snapshot. Remove all ranges in one sorted splice; no blank-line cleanup.
    Replacement text is LF-joined without adding a terminal newline; reported
-   `lines_after` is the actual logical line count after that join.
+   `lines_after` is the actual logical line count after that join. The shared
+   updater makes one final preflight read and retains its normal after-state read.
 
 Success returns an `extracted` row (single) or array (batch), source counts,
 and capture results/warnings. On a capture failure, **no source update runs**;
@@ -499,19 +508,25 @@ and the original capture result/error. A failed capture can itself have an
 uncertain transport outcome: inspect the parent before retrying, even if
 no ID was returned. Already-created content is never automatically rolled back.
 
-On a source-update failure, **the source outcome is unknown**, not necessarily
+On an ordinary source-update failure, **the source outcome is unknown**, not necessarily
 unchanged: the API may have accepted the update before its readback failed.
 The ledger retains all created points and explicitly requires `node.read`
 before any retry or cleanup. Error codes distinguish
 `partial_failure_source_unchanged` (source note not written by extraction)
 from `partial_failure_source_unknown` (update attempted). A mid-operation
 coherence refusal retains its universal `coherence_barrier_active` envelope
-and adds the extraction ledger under `error.extra.extraction`.
+and adds the extraction ledger under `error.extra.extraction`. A detected
+`concurrent_edit_detected` retains that ledger too: preflight means this attempt's
+source rewrite was not sent (not that the GUI left it unchanged); postflight means
+the rewrite was sent and the observed source differs. Captures remain acknowledged.
+Inspect them, re-read the source and recompute ranges before retrying; never replay
+the old line numbers. An inherited retry may already have sent an earlier attempt.
 
-**Not a transaction or concurrent-edit CAS.** Extract promptly after a live
-read and do not edit the source while it runs. Existing capture/CRUD may
-perform tag writes, readbacks, or their own retries; the one-read/one-source-
-update promise describes this orchestrator, not total HTTP traffic. No new
+**Not a transaction or concurrent-edit CAS.** Only the source-rewrite stage is
+checked; captures are not rolled back, and the final-read-to-send gap remains
+last-writer-wins. Existing capture/CRUD may perform tag writes, readbacks or
+their inherited retries; one original basis and one source-update invocation
+describe this orchestrator, not total HTTP traffic. No new
 retry, rollback, claim, cache writer, manifest publisher, or transport path
 is introduced. All mutations inherit existing family admission, AP identity
 proofs, paced CRUD, and transition copy-on-write cache publication. Completion

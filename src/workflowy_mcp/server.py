@@ -14137,8 +14137,20 @@ def _mutation_wait_mark() -> int:
     return len(state.waits) if state is not None else 0
 
 
+from .mutation_conflicts import ConcurrentEditDetectedError
+from .client.api_client_core import _canonical_update_value
+
+_N02_UPDATE_DESCRIBE_SUFFIX = (
+    " Name/note writes compare a final live read with their basis and the returned state with what was sent, ignoring Workflowy normalization;"
+    f" a detected change returns {ConcurrentEditDetectedError.code} with live wire values and retry advice, so re-read and recompute before retrying."
+    " GUI edits in the remaining final-read-to-send gap are last-writer-wins: neither Workflowy transport offers compare-and-swap."
+)
+
+
 def _mutation_refusal_extra(exc) -> dict[str, Any]:
-    """One closed plane-error formatter for MCP, per-item, WS and legacy fronts."""
+    """Shared plane-refusal and live-observation payload for all existing fronts."""
+    if isinstance(exc, ConcurrentEditDetectedError):
+        return exc.extra
     if isinstance(exc, MutationSerializationTimeoutError):
         return {"retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys), "timeout_seconds": exc.timeout_seconds}
     if isinstance(exc, MutationSerializationConflictError):
@@ -14608,7 +14620,7 @@ _NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
 #   kind=ast,
-#   comment=One exact-node typed region spans the memoized live read through update return; public note reports select seams/seams_full/full/none over that same snapshot with compact match ledger and note sizes, while internal whole-note channels have no implicit report. Protected-name composition preserves AP tags and leading emoji; covered nested callers reuse _current_node without another fetch or execution repin.,
+#   comment=One exact-node region spans the original memoized live basis through checked UPDATE return; pass raw written fields to the final/read-back checks without refetching an injected basis. Public note reports retain submitted after text and selected diffs; protected composition preserves AP tags and leading emoji, and nested callers never repin.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -14631,7 +14643,7 @@ async def _node_edit_core(
     _touch: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
-    """Shared edit core: exact-node ownership, protected names and note edits.
+    """Shared edit core: exact ownership, original raw basis and protected edits.
 
     replace_all is a call-level Boolean default; each validated note_edits
     entry may explicitly override it, including false. All flags are checked
@@ -14855,8 +14867,8 @@ async def _node_edit_core(
     # ONE live snapshot per write (protected-name policy): note operations
     # needing old text (a public note report or search/replace) AND name composition
     # below BOTH draw from this single memoized fetch -- a combined name+note
-    # edit costs ONE read
-    # + ONE write, never two reads. An internal caller that already holds a
+    # edit shares ONE basis read and ONE update invocation. UPDATE also owns
+    # its final preflight read and existing after-state read. A caller holding a
     # fresh live node injects it via _current_node (anchor.dock.update /
     # anchor.point.assign_id), in which case no GET is issued here at all.
     current_node = _current_node
@@ -14928,8 +14940,8 @@ async def _node_edit_core(
         # the note for the existing update path. This mirrors the proven
         # get->modify->update pattern already used by the tag tools
         # (workflowy_add_tag et al.). MULTI-EDIT applies every edit IN MEMORY
-        # against the evolving text, so the whole batch costs ONE live read +
-        # ONE write total (not one API round trip per edit).
+        # against evolving text: ONE basis read and ONE UPDATE invocation,
+        # whose final/read-back checks are shared, not repeated per edit.
         if note_search is not None or normalized_edits is not None:
 
             # Fetch the current node to get its authoritative note. We use
@@ -15081,6 +15093,12 @@ async def _node_edit_core(
                 replace_leading_emoji=_replace_leading_emoji,
             )["name"]
 
+        # Text writers retain the original raw snapshot, including an injected
+        # source captured before extraction creates. Layout-only needs no basis.
+        basis = None
+        if name is not None or note is not None:
+            basis_node = await _fetch_current_node()
+            basis = {field: getattr(basis_node, field) for field, value in (("name", name), ("note", note)) if value is not None}
         request = NodeUpdateRequest(  # type: ignore[call-arg]
             name=name,
             note=note,
@@ -15091,7 +15109,7 @@ async def _node_edit_core(
             await _rate_limiter.acquire()
 
         try:
-            node = await client.update_node(node_id, request)
+            node = await client.update_node(node_id, request, basis=basis)
             if _rate_limiter:
                 _rate_limiter.on_success()
             if report_note:
@@ -15275,7 +15293,7 @@ async def _node_append_emoji_impl(node_handle: str, emoji: str) -> dict:
 #   id=server@_node_note_concat_impl,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=Append/prepend note text under one exact-node typed region before the live read through the covered injected-snapshot edit; preserve LF decoding explicit-separator and empty-note semantics, with no search sentinel or name/tag rewrite and no extra GET.,
+#   comment=Append/prepend under one exact-node region, retaining the original raw basis for the checked injected-snapshot edit with no extra basis fetch. Preserve LF decoding, explicit separators and empty-note semantics; UPDATE owns final/read-back verification, with no search sentinel or name/tag rewrite.,
 # ]
 async def _node_note_concat_impl(
     node_handle: str,
@@ -15284,7 +15302,7 @@ async def _node_note_concat_impl(
     *,
     position: Literal["append", "prepend"],
 ) -> dict:
-    """One exact-node region spans note read, concatenation and covered edit."""
+    """One region spans the original note basis, concatenation and checked edit."""
 
     if not isinstance(text, str) or text == "":
         raise ValueError(
@@ -20122,10 +20140,10 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
 #   role=async _lightning_rod_mutate_tags(*, spec),
 #   slice_labels=nexus--tags,
 #   kind=ast,
-#   comment=Q4 Lightning Rod: batch Workflowy #tag mutation (add/remove/rename) on NODES by UUID/[ap:CORE] handle -- the Workflowy-nodes mutation cell of the 2x2 (Q3 = disk beacons). THIN LEDGER WRAPPER over the three client tag primitives (workflowy_add_tag/remove_tag/rename_tag) -- ZERO tag-region surgery of its own (the no-cracks core). Preflight-all-then-commit, mirroring _lightning_rod_mutate_beacons: resolve EVERY handle ONCE via the Layer-3 universal resolver (client.resolve_node_handle; allow_uuid + allow_anchor_point, NO symbols -- symbols are Q3's quadrant) -> ANY unresolved/ambiguous handle ABORTS the batch (complete ledger, zero mutations) -> duplicate-resolved-UUID preflight (batch abort, Q3 parity -- also makes intra-batch substrate drift impossible: each node is read-modify-written exactly once) -> sequential commit in input order delegating to the primitives (per-item failure recorded, batch CONTINUES). Complete ledger: exactly one row per normalized operation, in input order, under EVERY outcome, carrying the primitives' per-op detail (tags_added/tags_already_present, tags_removed/tags_not_present, renamed/old_occurrences_removed/new_tag_already_present, old_name/new_name). CACHE COHERENCE: update_node eagerly patches the /nodes-export cache for THIS server instance (best-effort; other processes refresh separately) -- NO files_changed (no disk touched); disk sync (F12+2) stays the user's standing orthogonal responsibility, same contract as the per-node tag tools. Render knobs (exclude_completed et al.) do NOT apply: mutation may reach suppressed/completed nodes -- Q4 targets NODES by handle (UUID/AP-ID), never by symbol, so global #wfy-suppress (which filters SYMBOL resolution, incl. Q3) does not apply here.,
+#   comment=Thin Workflowy tag ledger over the three client primitives, with no tag surgery or disk writes. Resolve all UUID/AP handles once, reject unresolved/duplicate plans before mutation, then commit per item in order. Detected GUI collisions retain typed error_kind/error_code and live observations on their failed row, never committed/noop, while other items continue. Keeps full per-operation detail, wait attribution, shared COW cache publication and the existing suppressed/completed-node targeting semantics.,
 # ]
 async def _lightning_rod_mutate_tags(*, spec) -> dict:
-    """Preflight-all-then-commit Workflowy #tag mutation orchestrator (Q4).
+    """Preflight-all-then-commit tag ledger, preserving typed per-item collisions.
 
     A THIN LEDGER WRAPPER over ``client.workflowy_add_tag`` /
     ``workflowy_remove_tag`` / ``workflowy_rename_tag`` -- it implements ZERO
@@ -20357,6 +20375,15 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                 res = await client.workflowy_remove_tag(uid, list(op.tags))
             else:  # rename
                 res = await client.workflowy_rename_tag(uid, str(op.old_tag), str(op.new_tag))
+        except ConcurrentEditDetectedError as exc:
+            row = _row(op, uuid=uid, status="error", error=str(exc), error_kind=ConcurrentEditDetectedError.code)
+            row.update(error_code=ConcurrentEditDetectedError.code, retry_after=exc.retry_after, extra=_mutation_refusal_extra(exc))
+            item_serialization = _mutation_serialization_field(since=wait_mark)
+            if item_serialization is not None:
+                row["serialization"] = item_serialization
+            rows.append(row)
+            commit_failures += 1
+            continue
         except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
             # CF-04: a per-item bounded-wait refusal is recorded ON that item —
             # timed out BEFORE any write (never write_outcome_unknown), and the
@@ -21264,11 +21291,11 @@ async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
 #   role=async _handle_anchor_dock_update(data, websocket),
 #   slice_labels=nexus--explorer,nexus--anchors,
 #   kind=ast,
-#   comment=The FIRST semantic concern on the section-9 client->server mutation channel (action=anchor_dock_update). Browser-initiated correlated request (client-minted request_id) from the Anchors modal's per-row star toggle. Deserializes the versioned wire frame via AnchorDockUpdateSpec.from_wire (TRANSPORT SHELL ONLY -- K3: it validates object/fields/version/JSON types and "at least one attribute present", and never re-implements the impl's families/attribute semantics) and routes to the ONE canonical seam _anchor_dock_update_impl (K1: target_tab=str(endpoint_id) so the impl's nested Direction-A config read targets the asking tab), whose _attribute_transform -> _node_edit_core(_tag_transform=...) -> _compose_protected_name owns every semantic decision. Replies anchor_dock_update_result echoing request_id with the impl result. The client sends INTENT ONLY (dock_handle + favorite/local + optional families) and composes NO tag. TASK-DISPATCHED (see websocket_handler) because _anchor_dock_update_impl -> _resolve_note_session_config issues a nested Direction-A get_extension_settings read, so an inline await could deadlock the single websocket pump (the _handle_list_anchors_for_widget precedent). Domain errors (ProtectedNameViolation / _AnchorOperationError) reply STRUCTURED with error_code + extra (K2) so the client can render the family chooser from extra.families_present.,
+#   comment=Task-dispatched Dock attribute-update wire shell: AnchorDockUpdateSpec validates transport only, then the canonical dock impl owns composition and semantic checks. Routes nested settings reads to the asking tab and echoes request_id in the existing reply. Plane errors, protected-name errors and detected GUI collisions retain structured error_code plus shared extra; no generic string laundering, front-side comparison or new WS protocol.,
 # ]
 @_ws_cache_boundary("ws:anchor_dock_update")
 async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
-    """AnchorDockUpdate over the §9 client wire (the Anchors star toggle).
+    """AnchorDockUpdate wire shell, retaining typed collision code and live extra.
 
     Deserializes via :meth:`AnchorDockUpdateSpec.from_wire` (transport shell
     only), routes to the ONE canonical ``_anchor_dock_update_impl`` seam, and
@@ -21342,7 +21369,9 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
         ):
             result = {**result, "serialization": serialization}
         await _reply(result)
-    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+    except (ConcurrentEditDetectedError, MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        # Typed plane refusals and observed collisions share the formatter;
+        # the wire keeps its correlation id, existing shell and live payload.
         # U01 §6.6/A4 on the wire: the typed bounded-wait refusal keeps its
         # code + recovery extra (the WS analogue of the make_error envelope;
         # the coherence refusal branch above is the pattern).
@@ -31005,7 +31034,7 @@ async def _node_search_impl(
 #   comment=Assembly point for the consolidated public Node family and its schemas/descriptions. Thin handlers re-front lifecycle read/search and AP-aware emoji primitives; every note edit exposes seams/seams_full/full/none with the Boolean return_diff alias, and append/prepend resolve inline text or one host-aware text_file before the unchanged concat core. File provenance stays in the acknowledgement or raw report header; effects/admission and mutation rails are unchanged.,
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build the public node registry, including uniform note modes and file sources."""
+    """Build node verbs with unchanged schemas/reports and describe-only collision advice."""
 
     registry = OperationRegistry(
         "node",
@@ -31771,7 +31800,8 @@ def build_node_registry() -> OperationRegistry:
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
-            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -31808,7 +31838,8 @@ def build_node_registry() -> OperationRegistry:
             related=("node.edit", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_update_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -31847,7 +31878,8 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.append_emoji", "node.edit"),
             handler=_prepend_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -31886,7 +31918,8 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.prepend_emoji", "node.edit"),
             handler=_append_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -31964,7 +31997,8 @@ def build_node_registry() -> OperationRegistry:
             related=("node.prepend_note", "node.edit", "anchor.point.capture"),
             handler=_append_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -32040,7 +32074,8 @@ def build_node_registry() -> OperationRegistry:
             related=("node.append_note", "node.edit", "anchor.point.capture"),
             handler=_prepend_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -33313,7 +33348,7 @@ async def _purge_apply_impl(
 #   comment=Assembly point for the consolidated public Tag family. Six operations preserve surgical single-node primitives, the complete batch ledger, and the fingerprint-gated purge workflow while the registry owns canonical verbs, aliases, schemas, effects, and describe output.,
 # ]
 def build_tag_registry() -> OperationRegistry:
-    """Build the six-operation public ``tag`` registry."""
+    """Build tag verbs with declared per-item collisions and describe-only retry advice."""
 
     registry = OperationRegistry(
         "tag",
@@ -33454,7 +33489,8 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.remove", "tag.batch"),
             handler=_add,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -33479,7 +33515,8 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.batch"),
             handler=_remove,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -33505,7 +33542,8 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.remove"),
             handler=_rename,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         )
     )
     registry.register(
@@ -33532,7 +33570,8 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
             related=("tag.add", "tag.remove", "tag.rename"),
             handler=_batch,
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX + " Per-item conflicts stay on the error row and other items continue.",
         )
     )
     purge_codes = (
@@ -35592,7 +35631,7 @@ async def _anchor_point_capture_impl(
 #   id=mcp-api@anchor-point-extract,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Resolve both handles with no fallback and hold exact(source) plus destination child_set and every explicit range core before the ONE live note read; covered captures precede the ONE injected-snapshot source edit and existing partial/uncertain ledgers are retained.,
+#   comment=Hold exact(source), destination child_set and explicit cores before one original basis read; acknowledged captures precede the checked injected-basis source rewrite. A detected collision preserves every capture and typed recovery ledger, distinguishing an unsent rewrite from an already-sent one.,
 # ]
 async def _anchor_point_extract_impl(
     node_handle: str, parent_handle: str, *,
@@ -35601,7 +35640,7 @@ async def _anchor_point_extract_impl(
     ap_id: str | None = "auto", tags: list[str] | str | None = None,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Hold source exact, destination child list and explicit range cores.
+    """Hold source/destination/cores; retain captures and typed source-conflict recovery.
 
     Range identities are 1-based inclusive against ONE fresh source note.
     Capture verification is the capture authority's explicit success flag plus
@@ -35675,6 +35714,18 @@ async def _anchor_point_extract_impl(
                 "note_state": "not_written_by_extract" if untouched else "unknown",
                 "planned_deleted_line_count": counts["deleted_line_count"],
             }
+            if isinstance(exception, ConcurrentEditDetectedError):
+                no_send = exception.detected_at == "preflight" and exception.previously_sent is None
+                recovery = (
+                    "The source rewrite was not sent for this attempt; the source changed. "
+                    if no_send else
+                    "The source rewrite was sent, or an earlier attempt may have sent it; the observed source differs. "
+                ) + (
+                    "All captures were acknowledged and remain in place. Inspect the created points, "
+                    "re-read the source and recompute before retrying; never replay the original line numbers."
+                )
+                source.update(lines_after=None, deleted_line_count=0 if no_send else None,
+                              note_state="not_written_by_extract" if no_send else "unknown")
             ledger = {
                 "source": source, "parent_handle": parent_handle,
                 "extracted": rows if batch else rows[0], "warnings": warnings,
@@ -35730,7 +35781,8 @@ async def _anchor_point_extract_impl(
 
         # The sole deletion gate: EVERY capture above was acknowledged. Exact
         # whole-note replacement through the existing core; no direct client/cache
-        # write and no second source-read path. The core owns all encoding/redaction.
+        # write or second basis read. UPDATE owns final/read-back checks; the
+        # core retains encoding/redaction and the original pre-capture basis.
         try:
             edited = await _node_edit_core(source_id, note=replacement, _current_node=current)
             if not isinstance(edited, WorkFlowyNode) or str(edited.id) != source_id:
@@ -36035,25 +36087,15 @@ _anchor_touch_sleep = asyncio.sleep
 
 
 def _touch_content_fingerprint(node: Any) -> dict[str, Any]:
-    """Pure: the fields a touch must leave byte-identical, from one live node.
+    """Preserve content using the shared wire projection, plus structural fields.
 
-    The name is compared in its protected-name-normalized semantic form (so the
-    identity-name fallback, which may canonicalize entity spelling / joining
-    whitespace display-identically, compares equal to itself); the note is
-    compared as raw wire bytes; position (``parent_id`` / ``priority``),
-    completion and ``layoutMode`` must not move.
+    Harmless name/note presentation cannot defeat a successful N02 check;
+    position, completion and layout preservation keep their existing authority.
     """
-    raw_name = str(getattr(node, "name", "") or "")
-    try:
-        normalized_name = _compose_protected_name(
-            current_semantic_name=_semantic_name_for_tag_merge(raw_name)
-        )["name"]
-    except Exception:  # noqa: BLE001 -- never let a grammar corner mask a real diff
-        normalized_name = raw_name
     data = getattr(node, "data", None)
     return {
-        "name": normalized_name,
-        "note": getattr(node, "note", None) or "",
+        "name": _canonical_update_value("name", getattr(node, "name", None)),
+        "note": _canonical_update_value("note", getattr(node, "note", None)),
         "parent_id": getattr(node, "parent_id", None),
         "priority": getattr(node, "priority", None),
         "completedAt": getattr(node, "completedAt", None),
@@ -36081,7 +36123,7 @@ def _touch_order_ok(
 #   role=⚡ _anchor_point_touch_impl(handles, allow_docks, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Reverse-order content-preserving touches acquire exact_node per item before GET through verified covered edits; no batch union or execution repin, all three pre-send plane refusals continue on their item with retry metadata, and uncertain writes/content or timestamp failures retain the existing stop rules.,
+#   comment=Reverse-order touches retain per-item ownership and original live bases; name echoes compare final/returned text while layout echoes do not. Known no-send collisions continue per item, sent or tie-stage collisions stop with a typed full ledger, and no conflict reaches another tie re-touch.,
 # ]
 async def _anchor_point_touch_impl(
     handles: list[str],
@@ -36089,7 +36131,7 @@ async def _anchor_point_touch_impl(
     allow_docks: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Touch per-item exact-node regions before live reads, in reverse order.
+    """Touch in reverse order; preserve typed no-send/sent collisions without re-touch.
 
     Returns the complete ledger (one row per input handle, input order) or,
     for a mid-batch typed coherence refusal, the universal error envelope
@@ -36311,7 +36353,8 @@ async def _anchor_point_touch_impl(
             ):
                 # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
                 # the preservation fingerprint). Injected into the write so the touch
-                # costs ONE governed POST (+ update_node's own post-write GET).
+                # costs ONE governed POST plus UPDATE's final preflight and
+                # existing post-write GET (layout-only echoes omit preflight).
                 try:
                     before = await _node_read_impl(row["uuid"], as_raw_node=False)
                 except Exception as exc:  # noqa: BLE001 -- no write was attempted
@@ -36326,6 +36369,16 @@ async def _anchor_point_touch_impl(
 
                 try:
                     after = await _one_touch(row, before)
+                except ConcurrentEditDetectedError as exc:
+                    row.update(status="failed", reason=ConcurrentEditDetectedError.code, detail=str(exc),
+                               error_code=ConcurrentEditDetectedError.code, retry_after=exc.retry_after,
+                               extra=_mutation_refusal_extra(exc))
+                    if exc.detected_at == "preflight" and exc.previously_sent is None:
+                        row["writes"] -= 1
+                        continue
+                    stopped, stop_reason = True, ConcurrentEditDetectedError.code
+                    mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.touch"), exc)
+                    break
                 except CoherenceBarrierActiveError as exc:
                     row["status"] = "failed"
                     row["reason"] = "coherence_barrier_active"
@@ -36355,6 +36408,17 @@ async def _anchor_point_touch_impl(
                     await _anchor_touch_sleep(_ANCHOR_TOUCH_TIE_SLEEP_SECONDS)
                     try:
                         after = await _one_touch(row, after)
+                    except ConcurrentEditDetectedError as exc:
+                        row.update(status="failed", reason=ConcurrentEditDetectedError.code,
+                                   detail=f"The first touch was sent; re-touch: {exc}",
+                                   modified_after=after_ts, retried=True,
+                                   error_code=ConcurrentEditDetectedError.code, retry_after=exc.retry_after,
+                                   extra=_mutation_refusal_extra(exc))
+                        if exc.detected_at == "preflight" and exc.previously_sent is None:
+                            row["writes"] -= 1
+                        stopped, stop_reason = True, ConcurrentEditDetectedError.code
+                        mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.touch"), exc)
+                        break
                     except CoherenceBarrierActiveError as exc:
                         row["status"] = "failed"
                         row["reason"] = "coherence_barrier_active"
@@ -36844,7 +36908,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Per-item move owns exact(source) plus proof-current former/destination child lists; derivative owns C(destination) and excludes generated copy cores from explicit requests. Preserve stable content/archive plans provenance and managed-metadata policy; ETCH holds fresh-root recursion subtrees and re-completion alone additionally holds subtree(acknowledged copy root). No batch union; plane refusals continue per item while uncertain writes still stop.,
+#   comment=Per-item move keeps source and parent-list ownership; its post-move live basis checks the trail/tags stage only. A collision retains moved=true and unverified trail/tags: known no-send continues, sent-content uncertainty stops with the typed ledger. Derivative C(destination), fresh-root ETCH, re-completion, provenance and managed-metadata policy stay unchanged.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -36857,7 +36921,7 @@ async def _anchor_point_promote_impl(
     include_completed: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Promote with current per-item regions, never a batch-wide ownership set.
+    """Promote per item; retain acknowledged moves and typed trail/tags collisions.
 
     MOVE owns exact(source) and both proof-current parent child lists.
     Derivative owns C(destination); generated cores stay allocator-owned.
@@ -37223,6 +37287,16 @@ async def _anchor_point_promote_impl(
                     _tag_transform=_add_tags_transform(want) if want else None,
                     _current_node=live,
                 )
+            except ConcurrentEditDetectedError as exc:
+                row.update(status="failed", reason=ConcurrentEditDetectedError.code, detail=str(exc),
+                           error_code=ConcurrentEditDetectedError.code, retry_after=exc.retry_after,
+                           extra=_mutation_refusal_extra(exc))
+                if exc.detected_at == "preflight" and exc.previously_sent is None:
+                    row["writes"] -= 1
+                    return  # Move stands; this known content-stage failure continues per item.
+                stopped, stop_reason = True, ConcurrentEditDetectedError.code
+                mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+                return
             except CoherenceBarrierActiveError as exc:
                 row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
                 stopped, stop_reason = True, "coherence_barrier_active"
@@ -37617,7 +37691,7 @@ async def _anchor_point_promote_impl(
 #   comment=Assembly point for the public Anchor family: Dock/Point primitives, verified range extraction, peek/render presets, Dock grep and AP-ID allocation. Only dock.render registers include_rows (Boolean default false) and threads it to the ONE public shaper; the shared tail supplies canonical rows/resolved spec without changing the Dock projection or legacy modes. Registry remains the sole dispatch/describe/schema/effects authority.,
 # ]
 def build_anchor_registry() -> OperationRegistry:
-    """Anchor registry; only dock.render offers the opt-in Markdown row envelope."""
+    """Anchor verbs with described text-stage collisions; dock.render alone offers rows."""
 
     registry = OperationRegistry(
         "anchor",
@@ -38103,7 +38177,8 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle","name":"topic","note":"description"},
-            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
@@ -38326,7 +38401,8 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("node.search", "node.read", "node.edit", "anchor.point.capture"),
             handler=_extract,
-            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX + " Checks cover the source-update stage only; created points remain, so inspect them and re-read/recompute ranges before any retry.",
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
@@ -38338,7 +38414,8 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
             related=("anchor.point.remove_id","anchor.point.resolve"), handler=_assign,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         ),
         OperationSpec(
             family="anchor", verb="point.remove_id",
@@ -38350,7 +38427,8 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.remove_id","params":{"node_handle":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.resolve"), handler=_remove_id,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX,
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
@@ -38488,7 +38566,8 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
             handler=_touch,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX + " Only identity-name echoes use these text checks; layout-only echoes do not.",
         ),
         OperationSpec(
             family="anchor", verb="point.promote",
@@ -38588,7 +38667,8 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
             handler=_promote_points,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error", ConcurrentEditDetectedError.code),
+            describe_suffix=_N02_UPDATE_DESCRIBE_SUFFIX + " Checks cover move-mode trail/tags only; an acknowledged move stands, and a sent-content conflict stops with the partial ledger.",
         ),
         OperationSpec(
             family="anchor", verb="search",
@@ -44117,13 +44197,18 @@ def _coherence_refusal_envelope(spec: Any, exc: Any) -> dict:
 
 
 def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
-    """S04 §7.1: typed coherence refusals become the universal envelope —
-    they must never collapse into a generic ``operation_failed``."""
+    """Map typed coherence/plane refusals and live collisions without laundering."""
 
     from .coherence.errors import CoherenceBarrierActiveError
 
     if isinstance(exc, CoherenceBarrierActiveError):
         return _coherence_refusal_envelope(spec, exc)
+    if isinstance(exc, ConcurrentEditDetectedError):
+        return make_error(
+            family=spec.family, operation=spec.canonical_name,
+            code=ConcurrentEditDetectedError.code, message=str(exc),
+            extra=_mutation_refusal_extra(exc), operation_spec=spec,
+        )
     # U01 §5/§6.6 (A4): the bounded-wait refusal rides the SAME make_error
     # envelope as every other domain error — never a bespoke dict in an impl.
     # Consumers read error.code and error.extra.retry_after; the code is

@@ -787,10 +787,10 @@ async def test_injected_current_node_nested_core_does_not_refetch_or_repin(tmp_p
         assert not violations, violations[0] if violations else ""
         assert result["success"] is True, result
         assert len(initial) == len(inner) == 1
-        assert pre_send_reads == [1], "injected-node core refetched the live node"
-        # The untouched CRUD updater still performs its post-send GET. That
-        # verification is not the forbidden second live RMW read in the core.
-        assert len([path for path, held in probe.reads if path.endswith(ids["plain"])]) == 2
+        assert pre_send_reads == [2], "injected-node core refetched the live node"
+        # One original basis + N02's final-after-ticket read + existing readback;
+        # neither verification is a second RMW basis or an execution repin.
+        assert len([path for path, held in probe.reads if path.endswith(ids["plain"])]) == 3
         assert len(probe.sends) == 1 and not probe.violations
     finally:
         await client.close()

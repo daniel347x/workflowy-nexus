@@ -442,6 +442,28 @@ def test_every_affected_verb_declares_the_timeout_code():
 
 
 # ---------------------------------------------------------------------------
+def test_n02_exact_sixteen_declarations_and_describe_only_disclosure():
+    """Add to, never replace, the existing plane-code census above."""
+    from workflowy_mcp import server
+    from workflowy_mcp.mutation_conflicts import ConcurrentEditDetectedError
+    expected = {
+        "node": {"edit", "update_emoji", "prepend_emoji", "append_emoji", "append_note", "prepend_note"},
+        "tag": {"add", "remove", "rename", "batch"},
+        "anchor": {"dock.update", "point.assign_id", "point.remove_id", "point.touch", "point.extract", "point.promote"},
+    }
+    count = 0
+    for registry in (server.build_node_registry(), server.build_tag_registry(), server.build_anchor_registry()):
+        for spec in registry.operations():
+            present = ConcurrentEditDetectedError.code in spec.domain_error_codes
+            assert present == (spec.verb in expected[spec.family]), spec.canonical_name
+            if present:
+                count += 1
+                assert ConcurrentEditDetectedError.code not in spec.summary
+                for word in ("re-read", "wire", "last-writer-wins", "compare-and-swap"):
+                    assert word in spec.describe_suffix, (spec.canonical_name, word)
+    assert count == 16
+
+
 # Test 6 — cancellation at both kill points
 # ---------------------------------------------------------------------------
 
