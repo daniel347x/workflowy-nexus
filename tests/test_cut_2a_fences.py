@@ -370,6 +370,8 @@ J_SERVER_EVOLUTION = {
 # N02 G1 evolves exactly these existing methods. Their algorithm pins below
 # protect the new N02 AST; only the remainder uses historical b1c6f35b bytes.
 N02_CLIENT_EVOLUTION = {"_send_workflowy_write", "update_node", "workflowy_add_tag", "workflowy_remove_tag", "workflowy_rename_tag", "_apply_update_to_nodes_export_cache"}
+# N03 admits only controller ownership and the private raw-listing carrier.
+N03_CLIENT_EVOLUTION = {"__init__", "list_nodes"}
 # N02 G2: exactly the newly changed server bodies. Remainder re-derived
 # independently from 481c27e, never from these evolved implementation bodies.
 N02_SERVER_EVOLUTION = {
@@ -377,7 +379,7 @@ N02_SERVER_EVOLUTION = {
     "_anchor_point_touch_impl", "_touch_content_fingerprint", "_anchor_point_extract_impl",
     "_anchor_point_promote_impl", "_handle_anchor_dock_update", "build_tag_registry", "build_anchor_registry",
 }
-CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION
+CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
 # every other method retains its existing byte pin.
@@ -504,6 +506,16 @@ def _normalized_governance_members(source):
     return "".join(lines[node.lineno - 1:start] + lines[end:node.end_lineno])
 
 
+def _n03_server_config_projection(source):
+    """Retain every historical member except precisely the new v1_only field."""
+    node = copy.deepcopy(_definitions(source)["ServerConfig"][0])
+    node.body = [member for member in node.body if not (
+        isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+        and member.target.id == "v1_only"
+    )]
+    return _without_docstrings(node)
+
+
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
@@ -525,8 +537,14 @@ def _preservation_parts(sources):
             _normalized_write_governor(sources[PACKAGE + "models/config.py"])
             if name == "WriteGovernorConfiguration" else
             _normalized_governance_members(sources[PACKAGE + "models/config.py"])
-            if name == "GovernanceConfiguration" else config[name][1]
-        )
+             if name == "GovernanceConfiguration" else
+             _n03_server_config_projection(sources[PACKAGE + "models/config.py"])
+             if name == "ServerConfig" else config[name][1]
+         )
+    config_field = next(member for member in config["ServerConfig"][0].body
+                        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+                        and member.target.id == "v1_only")
+    parts["models/config.py:ServerConfig.v1_only"] = ast.dump(config_field)
     parts["models/config.py:admission retained members"] = _normalized_admission_members(
         sources[PACKAGE + "models/config.py"]
     )
@@ -657,10 +675,13 @@ BASE_PINS = {
     "client:algorithm:workflowy_add_tag": "e5d53604d72fb2bc55a1a9df8b86de6caba268b66a09d127f670fa2645e516c6",
     "client:algorithm:workflowy_remove_tag": "15849d9c6d3abe6a429b17be88fcf97f7e8b73f05df3e6028589c926b1fa32fe",
     "client:algorithm:workflowy_rename_tag": "6b7113a815a9efbf17f803ed15e62054203a2b80f61d001d87cd147a6b1f6018",
-    # Historical b1c6f35b remainder with six N02 exclusions. The sixth is the
+    # Historical b1c6f35b remainder with six N02 and two N03 exclusions. The sixth is the
     # existing patcher: N02-only presence filtering must preserve absent aliases
     # without changing legacy/Cartographer defaults or adding a publish site.
-    "client:other methods": "f902462ddd97ce1c6ecbc62d3332901a92f95eb39cc750dc8ed08e19b1e02418",
+    "client:other methods": "15e4aef9f6d40011c3aaa6d9c30cfc89821db8e75ccf414c94cf73d8e3fd0412",
+    # Fresh N03 algorithms, each independently mutation-sensitive.
+    "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
+    "client:algorithm:list_nodes": "a873764e620327962635716566903c065c8097e5b630a79d215b38bff716d82b",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -704,7 +725,9 @@ BASE_PINS = {
     'models/config.py:GovernanceConfiguration': '46aea3e83e62d3ec1ff3f0ddbf3aa58220b0f8279e64a539d23e3852c8e1dc81',
     'models/config.py:PathsConfiguration': '822bc5f354f71ac51967bc1d96a9d8cc73bc393b9f276d1a3e24f0fa17674a6f',
     'models/config.py:RetentionConfiguration': 'f5221eed32674674c88a5934fe1cbf7fd32538f7b3c2182ad0d27ab4ff9de8d2',
-    'models/config.py:ServerConfig': '40acf0dddd107ba08d2ee3fdd14adc7688a638ba69f3e7f5566b63067075ec66',
+    # Historical b1c6f35b retained-member AST; only v1_only is excluded.
+    'models/config.py:ServerConfig': '1273d901cc212f5a8348aef7172194e18dd6691094f9cc5f4c0eb892cda722b0',
+    'models/config.py:ServerConfig.v1_only': 'de50c592e860328b3f8965f3d069eef3953a73e8ae0da6e1107e5d30a266e9fa',
     'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
     'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',
     'models/config.py:WriteGovernorConfiguration': '0e8a8b673fe532b1824bb5db095cace89b8522104a0fa45415a3f725c743cf0d',
@@ -901,7 +924,9 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         # unrelated definition edited in the same file must fail it.
         (PACKAGE + "carto_job_governance.py", "def _busy_errnos(", "def omitted_busy_errnos(", "governance:other definitions"),
         (PACKAGE + "models/config.py", "interval_seconds: float = Field(1.0, gt=0)", "interval_seconds: float = Field(0.5, gt=0)", "models/config.py:WriteGovernorConfiguration"),
-        (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:other methods"),
+        (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:algorithm:__init__"),
+        (PACKAGE + "models/config.py", 'schema_version: int = Field(1, alias="schemaVersion")', 'schema_version: int = Field(2, alias="schemaVersion")', "models/config.py:ServerConfig"),
+        (PACKAGE + "models/config.py", 'v1_only: bool = Field(False,', 'v1_only: bool = Field(True,', "models/config.py:ServerConfig.v1_only"),
     ):
         damaged = dict(sources)
         assert old in damaged[path], path
@@ -943,9 +968,9 @@ def test_cut2a_prose_normalization_keeps_executable_bodies_pinned(method):
     assert "client:other methods" in found, (method, found)
 
 
-@pytest.mark.parametrize("method", sorted(N02_CLIENT_EVOLUTION))
+@pytest.mark.parametrize("method", sorted(N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION))
 def test_n02_algorithm_pins_reject_source_copy_body_damage(method):
-    """Each deliberately evolved N02 body retains an independent AST fence."""
+    """Each deliberately evolved N02/N03 body retains an independent AST fence."""
     sources = _sources()
     sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
     assert "client:algorithm:" + method in _preservation_offenders(sources)

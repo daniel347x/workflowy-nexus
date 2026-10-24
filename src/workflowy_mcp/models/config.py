@@ -306,6 +306,9 @@ class ServerConfig(BaseSettings):
         3, description="Maximum retry attempts", alias="WORKFLOWY_MAX_RETRIES"
     )
 
+    # WORKFLOWY_V1_ONLY is applied by the central environment-override row.
+    v1_only: bool = Field(False, alias="v1_only", description="Latch public-v1-only create placement on first selection for this daemon life")
+
     # One lengthenable budget for the whole typed-region acquisition and its
     # one replacement, never a hold-duration limit or an ownership expiry.
     mutation_lock_acquire_timeout_seconds: float = Field(

@@ -512,7 +512,7 @@ class WorkFlowyClientCore:
         write_governor_config: WriteGovernorConfiguration | None = None,
         governance_config: GovernanceConfiguration | None = None,
     ):
-        """Initialize the WorkFlowy API client."""
+        """Initialize one API client and its inert, memory-only insert controller."""
         self.config = config
         self.base_url = config.base_url
         self._client: httpx.AsyncClient | None = None
@@ -542,6 +542,12 @@ class WorkFlowyClientCore:
                 ),
                 mutex_wait_seconds=mutex_config.mutex_wait_seconds,
             ),
+        )
+
+        from .insert_capability import InsertCapabilityController
+
+        self._insert_capability = InsertCapabilityController(
+            self._write_governor.paths.account_scope_id
         )
 
         # /nodes-export cache and dirty tracking.
