@@ -234,13 +234,14 @@ _BARE_UPDATE_AMPERSAND_RE = re.compile(
 #   id=node-ops@canonical-update-value,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=Pure wire comparison for name and note: one-layer entities with literal-markup provenance, auto-links, inline presentation, protected-name joins and field-specific whitespace; never a write codec.,
+#   comment=Pure wire comparison for name and note: one-layer entities with literal-markup provenance, auto-links merged before URL folding, inline presentation, protected-name joins and field-specific whitespace; never a write codec.,
 # ]
 def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
     """Project wire text lexically, preserving content and literal markup provenance.
 
     Parse literal tags BEFORE decoding entities; decoded text is never parsed
-    again. Adjacent text is merged after presentation wrappers are removed.
+    again. Adjacent text is merged after presentation wrappers are removed,
+    before terminal URL slashes are folded, regardless of following punctuation.
     This comparison does not modify requests, live models or the cache codec.
     """
     import re
@@ -259,9 +260,11 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             ))
         else:
             text = text.replace("\r\n", "\n").replace("\r", "\n")
-        # Auto-linker spelling of a bare www URL and terminal slash is display,
-        # not a new named-link target. Do not lowercase arbitrary user text.
-        text = re.sub(r"https?://(?=www\.)", "", text, flags=re.I)
+        # A scheme added to bare www is display. Keep the label's slash until
+        # auto-links have been removed and their surrounding text merged.
+        return re.sub(r"https?://(?=www\.)", "", text, flags=re.I)
+
+    def url_value(text: str) -> str:
         return re.sub(r"(?:https?://|www\.)[^\s<>]+", lambda m: m.group().rstrip("/"), text)
 
     class WireTokens(HTMLParser):
@@ -318,7 +321,7 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             attributes = dict(attrs)
             if tag == "a" and len(children) == 1 and isinstance(children[0], str):
                 href = attributes.get("href")
-                if href is not None and text_value(href) == children[0]:
+                if href is not None and url_value(text_value(href)) == url_value(children[0]):
                     append(children[0])
                     continue
             if field == "name" and tag == "u" and len(children) == 1 and isinstance(children[0], str):
@@ -336,10 +339,17 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             append((tag, attrs, tuple(children)))
         return result
 
+    def fold_merged_urls(items):
+        # Fold once on each complete text run, not on an auto-link's isolated
+        # child: punctuation outside the anchor must be seen on both sides.
+        return [url_value(item) if isinstance(item, str) else
+                (item[0], item[1], tuple(fold_merged_urls(item[2])))
+                for item in items]
+
     parser = WireTokens()
     parser.feed(_BARE_UPDATE_AMPERSAND_RE.sub("&amp;", wire_value or ""))
     parser.close()
-    tokens = project(parser.root)
+    tokens = fold_merged_urls(project(parser.root))
     if field == "note":
         # Only the end of the whole note: never trim indentation or an inner
         # text token merely because a formatting boundary follows it.

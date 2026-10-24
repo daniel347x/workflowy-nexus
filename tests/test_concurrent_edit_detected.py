@@ -182,6 +182,22 @@ BARE_AMPERSAND_WIRE = [
 ] + [("Terms &copy 2026", "Terms &amp;copy 2026")]
 
 
+AUTO_LINK_BOUNDARY_WIRE = [
+    ("[docs](https://example.test/docs/)", '[docs](<a href="https://example.test/docs/">https://example.test/docs/</a>)'),
+    ("See https://example.test/docs/.", 'See <a href="https://example.test/docs/">https://example.test/docs/</a>.'),
+    ("See https://example.test/docs/, then", 'See <a href="https://example.test/docs/">https://example.test/docs/</a>, then'),
+    ("(https://example.test/)", '(<a href="https://example.test/">https://example.test/</a>)'),
+    ("(www.example.test/)", '(<a href="https://www.example.test/">www.example.test/</a>)'),
+] + [
+    (f"See {url}{suffix}", f'See <a href="{url}">{url}</a>{suffix}')
+    for url in ("https://example.test/docs/", "https://example.test/docs")
+    for suffix in (";", ":", "!", "?", "]", '"', "'", "*", " next")
+] + [
+    ("First (https://one.test/), then [two](https://two.test/docs/).",
+     'First (<a href="https://one.test/">https://one.test/</a>), then [two](<a href="https://two.test/docs/">https://two.test/docs/</a>).'),
+]
+
+
 EQUAL_WIRE = [
     ("A &amp; B &lt; C", "A &#38; B &#x3c; C"),
     ("literal &amp;lt; &amp;amp; &amp;nbsp;", "literal &#38;lt; &#38;amp; &#38;nbsp;"),
@@ -192,7 +208,7 @@ EQUAL_WIRE = [
     ('<b><span class="colored c-red">red</span></b>', "<SPAN class='colored c-red'>red</SPAN>"),
     ('<b title="x" class="y">bold</b>', "<B class='y' title='x'>bold</B>"),
     ("www.example.test", '<a href="https://www.example.test/">www.example.test</a>'),
-] + BARE_AMPERSAND_WIRE
+] + BARE_AMPERSAND_WIRE + AUTO_LINK_BOUNDARY_WIRE
 
 
 @pytest.mark.parametrize("field", ["name", "note"])
@@ -267,7 +283,7 @@ def test_unknown_attribute_fragments_remain_comparison_data():
     ("https://example.test/?a=1&b=2", '<a href="https://example.test/?a=1&amp;b=2">https://example.test/?a=1&amp;b=2</a>'),
     ('<span class="colored c-red">red</span>', '<span class="colored c-red">red</span>'),
     ('`<a href="x">x</a>`', '`&#60;a href="x"&#62;x&#60;/a&#62;`'),
-] + BARE_AMPERSAND_WIRE)
+] + BARE_AMPERSAND_WIRE + AUTO_LINK_BOUNDARY_WIRE)
 def test_real_encoder_postflight_normalization_and_next_basis(engine, field, semantic, returned):
     async def run():
         state = WireState()
