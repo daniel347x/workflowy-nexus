@@ -3,7 +3,7 @@
 import json
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -55,6 +55,7 @@ from ..models.errors import AccountWriteBlockedError
 # itself stays unlocked; the read it must serialize with lives above it).
 from ..mutation_locks import mutation_region_locks
 from ..mutation_lease_governance import build_region_exact_node
+from ..mutation_conflicts import ConcurrentEditDetectedError
 
 # Rate limit protection: delay between API operations (seconds)
 # Workflowy's rate limits are generous but undefined.
@@ -185,6 +186,154 @@ def _semantic_name_for_tag_merge(raw_name: str) -> str:
     # re-implement here — and per the beacon above, NEVER substitute
     # _dewhiten_text into this merge path.
     return _semantic_name_non_cascading(raw_name)
+
+
+def _canonical_name_spacing(text: str) -> str:
+    """Canonical protected-token joins without collapsing the title's interior."""
+    import re
+    from .api_client_nexus import _split_leading_ap_handle, _split_leading_name_emoji_run
+
+    base, tags = _resolve_split_name_and_tags(text)
+    if tags:
+        # The canonical splitter identifies the region; retain its decorations
+        # and token order rather than using its deliberately tag-only result.
+        tokens = list(re.finditer(r"\S+", text))
+        boundary = len(base.split())
+        if boundary < len(tokens):
+            text = text[:tokens[boundary].start()].rstrip() + " " + " ".join(
+                match.group() for match in tokens[boundary:]
+            )
+    parts = _split_leading_ap_handle(text)
+    emoji, title = _split_leading_name_emoji_run(parts["title"])
+    if parts["token"] or emoji:
+        prefix = " ".join(value.strip() for value in (
+            parts["decoration"], parts["token"], emoji,
+        ) if value.strip())
+        return prefix + (" " if prefix and title else "") + title
+    return text
+
+
+# @beacon[
+#   id=node-ops@canonical-update-value,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=Pure wire comparison for name and note: one-layer entities with literal-markup provenance, auto-links, inline presentation, protected-name joins and field-specific whitespace; never a write codec.,
+# ]
+def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
+    """Project wire text lexically, preserving content and literal markup provenance.
+
+    Parse literal tags BEFORE decoding entities; decoded text is never parsed
+    again. Adjacent text is merged after presentation wrappers are removed.
+    This comparison does not modify requests, live models or the cache codec.
+    """
+    import re
+    from html.parser import HTMLParser
+
+    def text_value(text: str) -> str:
+        text = re.sub(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]", " ", text)
+        if field == "name":
+            text = re.sub(r"[\n\r\u2028\u2029\v\f]", " ", text)
+            from .api_client_nexus import _emoji_component_end, _EMOJI_BASES_REQUIRING_VS16_FALLBACK
+            text = "".join(ch for index, ch in enumerate(text) if not (
+                ch in ("\ufe0e", "\ufe0f") and index > 0 and (
+                    _emoji_component_end(text, index - 1) is not None
+                    or ord(text[index - 1]) in _EMOJI_BASES_REQUIRING_VS16_FALLBACK
+                )
+            ))
+        else:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        # Auto-linker spelling of a bare www URL and terminal slash is display,
+        # not a new named-link target. Do not lowercase arbitrary user text.
+        text = re.sub(r"https?://(?=www\.)", "", text, flags=re.I)
+        return re.sub(r"(?:https?://|www\.)[^\s<>]+", lambda m: m.group().rstrip("/"), text)
+
+    class WireTokens(HTMLParser):
+        def __init__(self):
+            # Decode data once inside the literal-tag parser. In particular,
+            # keep a bare '&b=2' verbatim: entity callbacks cannot tell whether
+            # the original reference ended in a semicolon.
+            super().__init__(convert_charrefs=True)
+            self.root = []
+            self.stack = [(None, (), self.root)]
+
+        def handle_data(self, data):
+            self.stack[-1][2].append(data)
+
+        def handle_starttag(self, tag, attrs):
+            # HTMLParser decodes attribute entities exactly once, independently
+            # of data. Canonicalize quote/order/case, not attribute content.
+            tag = {"strong": "b", "em": "i", "del": "s"}.get(tag, tag)
+            item = (tag, tuple(sorted(attrs, key=lambda item: (item[0], item[1] or ""))), [])
+            self.stack[-1][2].append(item)
+            self.stack.append(item)
+
+        def handle_endtag(self, tag):
+            tag = {"strong": "b", "em": "i", "del": "s"}.get(tag, tag)
+            if len(self.stack) > 1 and self.stack[-1][0] == tag:
+                self.stack.pop()
+            else:
+                self.handle_data("</" + tag + ">")
+
+        def handle_startendtag(self, tag, attrs):
+            self.stack[-1][2].append(("self:" + tag, tuple(sorted(attrs, key=lambda item: (item[0], item[1] or ""))), []))
+
+        def handle_comment(self, data):
+            self.stack[-1][2].append(("comment", (), [data]))
+
+        def handle_decl(self, decl):
+            self.stack[-1][2].append(("declaration", (), [decl]))
+
+    def project(items):
+        result = []
+
+        def append(item):
+            if isinstance(item, str) and result and isinstance(result[-1], str):
+                result[-1] += item
+            elif item != "":
+                result.append(item)
+
+        for item in items:
+            if isinstance(item, str):
+                append(text_value(item))
+                continue
+            tag, attrs, children = item
+            children = project(children)
+            attributes = dict(attrs)
+            if tag == "a" and len(children) == 1 and isinstance(children[0], str):
+                href = attributes.get("href")
+                if href is not None and text_value(href) == children[0]:
+                    append(children[0])
+                    continue
+            if field == "name" and tag == "u" and len(children) == 1 and isinstance(children[0], str):
+                previous = result[-1] if result and isinstance(result[-1], str) else ""
+                candidate = (previous.rsplit(None, 1)[-1] if previous and not previous[-1].isspace() else "") + children[0]
+                _, tags = _resolve_split_name_and_tags(candidate)
+                if tags and len(candidate.split()) == 1:
+                    append(children[0])
+                    continue
+            if tag == "b" and not attrs and len(children) == 1 and isinstance(children[0], tuple):
+                child = children[0]
+                if child[0] == "span" and "colored" in dict(child[1]).get("class", "").split():
+                    append(child)
+                    continue
+            append((tag, attrs, tuple(children)))
+        return result
+
+    parser = WireTokens()
+    parser.feed(wire_value or "")
+    parser.close()
+    tokens = project(parser.root)
+    if field == "note":
+        # Only the end of the whole note: never trim indentation or an inner
+        # text token merely because a formatting boundary follows it.
+        while tokens and isinstance(tokens[-1], str):
+            tokens[-1] = tokens[-1].rstrip()
+            if tokens[-1]:
+                break
+            tokens.pop()
+    elif len(tokens) == 1 and isinstance(tokens[0], str):
+        tokens[0] = _canonical_name_spacing(tokens[0])
+    return tuple(tokens)
 
 
 # @beacon[
@@ -1583,7 +1732,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket pacing, final breaker recheck, one send, exhaustive WFB/probe/429 outcomes, and raw-response handoff to ordinary mapping. Archive Reads U1 (§4.7.1): WRITE GUARD #1 — the first statement is archive_write_guard, refusing loudly (ArchiveReadOnlyViolation, never caught) when the running operation is augmented; it can only fire on a bug, since no write operation ever carries an overlay.,
+    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket acquisition then one optional awaited before_send callback then final breaker/cancellation recheck and one send; callback failure creates no write task. Retains exhaustive WFB/probe/429 outcomes and raw-response handoff. Archive write guard remains first and refuses augmented write operations.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1593,9 +1742,10 @@ class WorkFlowyClientCore:
         operation: str,
         diagnostic_label: str | None = None,
         diagnostic_context: str = "",
+        before_send: Callable[[], Awaitable[None]] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        """Govern and send exactly one mutating Workflowy HTTP request."""
+        """Acquire a ticket, await the optional preflight, recheck, then send once."""
 
         # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
         # transport refuses loudly when the running operation is augmented
@@ -1620,6 +1770,8 @@ class WorkFlowyClientCore:
             sleep_fn=self._sleep_with_operation_cancel,
             cancel_check=cancel_check,
         )
+        if before_send is not None:
+            await before_send()
         await governor.recheck_before_send(ticket, cancel_check=cancel_check)
 
         logger = _ClientLogger()
@@ -2847,14 +2999,22 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.update_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,node-ops,
     #   kind=ast,
+    #   comment=Encode once and update through the governed sender; optional raw live basis checks final and returned written fields, publishes observations before typed conflicts, and accommodates only whole prior-attempt vectors in the inherited retry loop.,
     # ]
-    async def update_node(self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10) -> WorkFlowyNode:
-        """Update an existing node with exponential backoff retry.
+    async def update_node(
+        self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10,
+        *, basis: Mapping[str, str | None] | None = None,
+    ) -> WorkFlowyNode:
+        """Update with inherited retries and optional final/read-back collision detection.
 
         Args:
             node_id: The ID of the node to update
             request: Node update request
             max_retries: Maximum retry attempts (default 10)
+            basis: Original raw live written fields, copied before encoding.
+                None retains the transitional unchecked caller path. A checked
+                send makes one direct final GET after its ticket; detected
+                changes publish observed values and propagate without retry.
 
         Cache semantics:
             Best-effort patch of the /nodes-export cache **for this
@@ -2862,6 +3022,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             publisher sees the updated view; independently constructed clients
             retain their own publishers.
         """
+        wire_basis = dict(basis) if basis is not None else None
         logger = _ClientLogger()
 
         # Validate name and note (pure validation, no encoding).
@@ -2889,6 +3050,58 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 operation="update",
             )
 
+        sent_request = request.model_dump(exclude_none=True)
+        fields = [field for field in ("name", "note") if getattr(request, field) is not None]
+        sent_values = {field: sent_request[field] for field in fields}
+        prior_send_capable = False
+
+        def _different_fields(node, expected):
+            return [field for field in fields if
+                    _canonical_update_value(field, getattr(node, field)) !=
+                    _canonical_update_value(field, expected[field])]
+
+        def _publish_observed(node):
+            # Preserve today's cache-maintenance policy on both outcomes (A1).
+            # Explicit null text is an observed clear, not an omitted update.
+            patch_node = node
+            if wire_basis is not None:
+                clears = {field: "" for field in ("name", "note")
+                          if field in node.model_fields_set and getattr(node, field) is None}
+                if clears:
+                    patch_node = node.model_copy(update=clears)
+            try:
+                if self._cache_populated():
+                    self._apply_update_to_nodes_export_cache(patch_node)
+                else:
+                    self._mark_nodes_export_dirty([node_id])
+            except Exception:
+                try:
+                    self._mark_nodes_export_dirty([node_id])
+                except Exception:
+                    pass
+
+        async def _preflight():
+            nonlocal prior_send_capable
+            response = await self.client.get(f"/nodes/{node_id}")
+            data = await self._handle_response(response)
+            live_node = WorkFlowyNode(**data["node"])
+            differences = _different_fields(live_node, wire_basis)
+            matches_basis = not differences
+            matches_sent = prior_send_capable and not _different_fields(live_node, sent_values)
+            if not matches_basis and not matches_sent:
+                _publish_observed(live_node)
+                raise ConcurrentEditDetectedError(
+                    node_id=node_id, fields=differences,
+                    live={field: getattr(live_node, field) for field in differences},
+                    expected=wire_basis, detected_at="preflight",
+                    previously_sent=sent_values if prior_send_capable else None,
+                )
+            # All three existing catches share this invocation-local fact;
+            # including postflight 429 is ruling [ap:3CB093], not a new retry.
+            prior_send_capable = True
+
+        before_send = _preflight if wire_basis is not None and fields else None
+
         retry_count = 0
         base_delay = 1.0
 
@@ -2897,8 +3110,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 response = await self._send_workflowy_write(
                     "POST",
                     f"/nodes/{node_id}",
-                    json=request.model_dump(exclude_none=True),
+                    json=sent_request,
                     operation="update_node",
+                    before_send=before_send,
                 )
                 data = await self._handle_response(response)
                 # API returns {"status": "ok"} - fetch updated node
@@ -2910,18 +3124,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     # Fallback for unexpected format
                     node = WorkFlowyNode(**data)
 
-                # Best-effort: eagerly maintain the /nodes-export cache when possible.
-                try:
-                    if self._cache_populated():
-                        self._apply_update_to_nodes_export_cache(node)
-                    else:
-                        self._mark_nodes_export_dirty([node_id])
-                except Exception:
-                    # Cache maintenance must never affect API behavior; fall back to dirty flag.
-                    try:
-                        self._mark_nodes_export_dirty([node_id])
-                    except Exception:
-                        pass
+                post_differences = _different_fields(node, sent_values) if before_send is not None else []
+                _publish_observed(node)
+                if post_differences:
+                    raise ConcurrentEditDetectedError(
+                        node_id=node_id, fields=post_differences,
+                        live={field: getattr(node, field) for field in post_differences},
+                        expected=sent_values, detected_at="postflight",
+                    )
 
                 return node
 

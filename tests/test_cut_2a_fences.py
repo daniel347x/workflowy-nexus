@@ -367,13 +367,16 @@ J_SERVER_EVOLUTION = {
     "_handle_refresh_file_node", "_carto_task_terminal_payload", "_carto_terminal_payload_data",
     "_run_carto_bulk_visible_apply_job", "_start_carto_bulk_visible_apply_job",
 }
-CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
+# N02 G1 evolves exactly these existing methods. Their algorithm pins below
+# protect the new N02 AST; only the remainder uses historical b1c6f35b bytes.
+N02_CLIENT_EVOLUTION = {"_send_workflowy_write", "update_node"}
+CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
 # every other method retains its existing byte pin.
 CLIENT_PROSE_ONLY = frozenset({
     "_publish_lineage_view", "set_operation_cancel_callback", "update_cached_node_note",
-    "create_node", "update_node", "complete_node", "uncomplete_node",
+    "create_node", "complete_node", "uncomplete_node",
 })
 CUT2B_GOVERNANCE_DELETIONS = {
     "SpawnRollbackResult", "finalize_cancelled_job_claim", "_merge_job_identity",
@@ -638,7 +641,11 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
-    "client:other methods": "b25f6ea48374e977d0577736dc0c8d60bf1284b87788aee55c7b9c6ef0685f98",
+    # Fresh N02 G1 algorithm pins, not historical algorithm claims.
+    "client:algorithm:_send_workflowy_write": "6c14cd04195f6dcb268ca5e26088da49a8e339e1d8df4769b85cea0fbb5878e2",
+    "client:algorithm:update_node": "8bdac40742fbd75c5255c6cf1514f80ee2452c5f05b7e12f734d163be35c1c9c",
+    # Historical b1c6f35b remainder with the exact two G1 exclusions above.
+    "client:other methods": "a8f6e8f7ae7f7a0ab6530f8684203d67668599be981ed2ff427fac4c09e44435",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -919,3 +926,11 @@ def test_cut2a_prose_normalization_keeps_executable_bodies_pinned(method):
     if os.getenv("CUT2B_NEUTRALIZE_PROSE_COMPUTATION_PIN"):
         found = []
     assert "client:other methods" in found, (method, found)
+
+
+@pytest.mark.parametrize("method", sorted(N02_CLIENT_EVOLUTION))
+def test_n02_algorithm_pins_reject_source_copy_body_damage(method):
+    """Each deliberately evolved N02 body retains an independent AST fence."""
+    sources = _sources()
+    sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
+    assert "client:algorithm:" + method in _preservation_offenders(sources)
