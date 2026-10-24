@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import httpx
+from pydantic import ValidationError as PydanticValidationError
 
 from ..client.create_transport import (
     LlmInsertAfterTransport, LlmResultKind, PlacementIntent,
@@ -27,6 +28,7 @@ from ..models import (
     APIResponseError, AuthenticationError, NetworkError, NodeCreateRequest,
     NodeListRequest, OperationCancelledError, RateLimitError, WorkFlowyNode,
 )
+from ..models.errors import TimeoutError as WorkflowyTimeoutError
 from ..mutation_locks import MutationRegionGrant, MUTATION_LOCK_STATE, _regions_cover_request
 from ..mutation_lease_governance import build_region_child_set, ReservedMutationParent
 from .admission import require_coherence_mutation_admission
@@ -184,7 +186,7 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller-held parent transaction: adopted-clean or live baseline then one transport invocation and mandatory authoritative listing. Ambiguity raises and schedules healing before any fallback; joined cancellation verification retains the hold and dirty publication.,
+#   comment=Caller-held parent transaction: clean or live baseline then one invocation and mandatory listing, including final v1 unknown errors. Ambiguity raises and heals before fallback; verified missing acknowledgements publish once and absent v1 errors propagate unchanged. Joined cancellation retains the hold.,
 # ]
 class TransitionCreateTransaction:
     """Transition-only identity/order handoff; caller owns acquisition/release."""
@@ -268,6 +270,7 @@ class TransitionCreateTransaction:
             self.client._mark_nodes_export_dirty([self.parent_id, *self._affected])
 
     async def _verify(self, baseline, request, physical, transport, returned_id, original_auth):
+        """Verify either transport; patch once when no acknowledged v1 ID arrived."""
         try:
             evidence = await self._listing()
         except (AuthenticationError, APIResponseError) as exc:
@@ -289,7 +292,10 @@ class TransitionCreateTransaction:
         if verdict.classification == CreateClassification.COMMITTED:
             self._committed = True
             self._affected.update(verdict.witness.ordered_child_ids)
-            if transport == "llm":
+            if transport == "llm" or returned_id is None:
+                # Acknowledged v1 already used the legacy patcher. A final
+                # unknown v1 error did not deliver that ID; publish its verified
+                # addition here through the same existing COW door as LLM.
                 row = next(row for row in verdict.witness.rows if row["id"] == verdict.created_ids[0])
                 try:
                     self.client._apply_create_to_nodes_export_cache(WorkFlowyNode(**row), self.parent_id)
@@ -332,6 +338,8 @@ class TransitionCreateTransaction:
         A verified healthy commit proves capability; verified LLM absence alone
         permits one v1 invocation. Cancellation and independent drift stay neutral
         or degraded as specified, never a second LLM send.
+        A final unknown v1 error is listed too: use a verified commit, propagate
+        that original error on absence, or raise/heal ambiguity without resending.
         """
         self._require_hold()
         if request.parent_id != self.parent_id:
@@ -350,6 +358,7 @@ class TransitionCreateTransaction:
                 physical = placement if transport == "llm" else (
                     PlacementIntent.bottom() if placement.kind == "after" else placement)
                 capability_reason = None
+                original_v1_error = None
                 try:
                     if transport == "llm":
                         result = await LlmInsertAfterTransport(self.client).create(
@@ -371,10 +380,25 @@ class TransitionCreateTransaction:
                     if transport != "llm" or not 300 <= exc.status_code < 400:
                         raise
                     capability_reason = "unsupported_endpoint"
-                except (httpx.TransportError, NetworkError):
-                    # Only LLM unknown-send errors enter this local classifier.
-                    if transport != "llm" or not stage.dispatch_started:
+                except (httpx.TransportError, NetworkError, WorkflowyTimeoutError,
+                        AttributeError, TypeError, UnicodeDecodeError, PydanticValidationError) as exc:
+                    if transport == "llm" and not stage.dispatch_started:
                         raise
+                    if transport == "llm" and not isinstance(exc, (httpx.TransportError, NetworkError, WorkflowyTimeoutError)):
+                        raise
+                    if transport == "v1":
+                        # One legacy invocation, not its hidden internal sends.
+                        # Reuse its PURE validators on the unchanged owned input:
+                        # legacy input validation also uses NetworkError, but is
+                        # definitively before HTTP. Do not mistake it for a lost
+                        # reply. No validator policy or rejection is added here.
+                        if not (self.client._validate_name(request.name)[0]
+                                and self.client._validate_note(request.note, skip_newline_check=True)[0]):
+                            raise
+                        # Valid-input shape/model errors arise from malformed
+                        # accepted acknowledgements, not authoritative identity.
+                        # Definitive 4xx/lane/auth/cancel outcomes bypass this.
+                        original_v1_error = exc
                 if capability_reason:
                     controller.record_capability_failure(selection, capability_reason)
                 returned_id = result.returned_nodes[0].id if result and result.returned_nodes else None
@@ -395,6 +419,8 @@ class TransitionCreateTransaction:
                                                   transport == "v1" and placement.kind == "after")
                 baseline = verdict.witness
                 if transport == "v1":
+                    if original_v1_error is not None:
+                        raise original_v1_error
                     raise NetworkError("N03 v1 invocation was conclusively absent; no outer retry was sent")
         finally:
             if selection is not None:

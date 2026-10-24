@@ -52,10 +52,12 @@ def mutants(monkeypatch):
         "wire_order": ('owned.sort(key=lambda row: row["priority"])', 'pass'),
         "dirt_generation": ('generation=previous.generation + 1', 'generation=previous.generation'),
         "listing_evidence": ('if not evidence.get("recognized") or baseline.parent_uuid != parent_id:', 'if baseline.parent_uuid != parent_id:'),
+        "gui_adjacency": ('not any(i in old_ids for i in order[order.index(predecessor) + 1:index])', 'not order[order.index(predecessor) + 1:index]'),
         "a1": ('original_auth = response.response', 'await self.client._handle_response(response.response)'),
         "post_slot": ('await require_coherence_mutation_admission(self.paths, operation="create")', 'pass'),
         "stage_never": ('_send_stage.dispatch_started = True', 'pass'),
         "stage_early": ('await governor.recheck_before_send(ticket, cancel_check=cancel_check)', 'if _send_stage is not None:\n    _send_stage.dispatch_started = True\nawait governor.recheck_before_send(ticket, cancel_check=cancel_check)'),
+        "v1_unknown": ('if transport == "llm" and not stage.dispatch_started:', 'if transport != "llm" or not stage.dispatch_started:'),
     }
     if mutant == "serialization":
         from workflowy_mcp import mutation_locks
@@ -71,9 +73,9 @@ def mutants(monkeypatch):
         return
     if mutant in ("stage_never", "stage_early"):
         owner, name, namespace = core.WorkFlowyClientCore, "_send_workflowy_write", vars(core)
-    elif mutant in ("a1", "post_slot"):
+    elif mutant in ("a1", "post_slot", "v1_unknown"):
         owner = tc.TransitionCreateTransaction
-        name = "create" if mutant == "a1" else "_preflight"
+        name = "create" if mutant in ("a1", "v1_unknown") else "_preflight"
     elif mutant in ("wire_order", "dirt_generation", "empty_note"):
         name = {"wire_order": "_order", "dirt_generation": "record_external_additions", "empty_note": "_content"}[mutant]
     elif mutant in ("no_raise", "no_recovery", "no_dirty", "no_hold"):
@@ -657,4 +659,361 @@ def test_gui_dirt_after_old_cut_survives_until_fresh_fetch(tmp_path):
             assert dirt.active and dirt.generation == 1
             await run_full_refresh(**args, require_new_fetch=True)
             assert not read_external_dirt(client._coherence_paths()).active
+    asyncio.run(run())
+
+
+class PlanAccount(Account):
+    """Independent v1 reference completion, not a production reorder planner."""
+    def __init__(self):
+        super().__init__()
+        self.wires, self.moves = [], []
+
+    async def __call__(self, request):
+        if request.method == "POST":
+            self.wires.append((request.url.path, json.loads(request.content)))
+        if request.url.path.endswith("/move"):
+            self.calls.append((request.method, request.url.path))
+            identifier = request.url.path.split("/")[-2]
+            body = json.loads(request.content)
+            record = next(row for row in self.rows if row["id"] == identifier)
+            self.rows.remove(record)
+            self.rows.insert(0 if body["position"] == "top" else len(self.rows), record)
+            for i, record in enumerate(self.rows): record["priority"] = 100 * (i + 1)
+            self.moves.append(identifier)
+            return httpx.Response(200, json={"status": "ok"})
+        return await super().__call__(request)
+
+
+async def complete_parent_plan(client, account, profile, semantic, note):
+    """Test-only driver pays v1 order debt through the unchanged move API."""
+    results, predecessor, debt = [], PREDECESSOR, False
+    async with transaction(client) as tx:
+        for index, (name, description) in enumerate(((semantic, note), ("second", None), ("third", None))):
+            if profile == "C" and index == 1: account.mode = 404
+            result = await tx.create(NodeCreateRequest(parent_id=PARENT, name=name, note=description), PlacementIntent.after(predecessor))
+            results.append(result)
+            predecessor = result.created_ids[0]
+            debt |= result.reorder_required
+        desired = (PREDECESSOR, *(r.created_ids[0] for r in results), TAIL)
+        if debt:
+            for identifier in reversed(desired):
+                assert await client.move_node(identifier, PARENT, "top")
+        witness = await tx.conclude(relist=debt)
+        assert witness.ordered_child_ids == desired
+        assert len(set(account.ids)) == len(account.ids) == 3
+        assert account.ids[0] == results[0].created_ids[0]
+        return tuple((row["name"], row.get("note") or "") for row in witness.rows)
+
+
+from test_n03_create_transport import P2, NOTE, NOTE_WIRE
+from test_n03_insert_capability import controller_mutants
+
+
+@pytest.mark.parametrize("semantic,v1_wire,stored", P2)
+@pytest.mark.parametrize("note,note_wire", [(None, None), ("", ""), (NOTE, NOTE_WIRE), ("?x=1&param=2", "?x=1&param=2")])
+def test_profiles_a_b_c_final_order_and_independent_stored_bytes(tmp_path, semantic, v1_wire, stored, note, note_wire):
+    async def run():
+        signatures = []
+        for profile in ("A", "B", "C"):
+            account = PlanAccount()
+            client, _, _, _ = setup_client(tmp_path / profile, account, forced=profile == "A")
+            async with client._client:
+                signatures.append(await complete_parent_plan(client, account, profile, semantic, note))
+            first_path, first_body = account.wires[0]
+            if profile == "A":
+                assert first_body["name"] == v1_wire
+                assert ("note" in first_body) == (note is not None)
+                if note is not None: assert first_body["note"] == note_wire
+            else:
+                assert first_body["operations"][0]["items"] == [{"n": stored, **({"d": note_wire} if note else {})}]
+            assert account.llm_count == {"A": 0, "B": 3, "C": 2}[profile]
+            assert account.v1_count == {"A": 3, "B": 0, "C": 2}[profile]
+            assert len(account.moves) == (0 if profile == "B" else 5)
+        expected = (("left", ""), (stored, note_wire or ""), ("second", ""), ("third", ""), ("right", ""))
+        assert signatures == [expected] * 3
+    asyncio.run(run())
+
+
+def test_nonmatching_gui_addition_may_intervene_before_unique_candidate():
+    baseline = tc._order(PARENT, [row(PREDECESSOR, "left", 100), row(TAIL, "right", 400)])
+    evidence = {"recognized": True, "rows": [row(TAIL, "right", 400), row(CREATED, "ours", 300), row(GUI, "distinct GUI", 200), row(PREDECESSOR, "left", 100)]}
+    verdict = tc.classify_create_attempt(PARENT, baseline, evidence, "ours", None, PlacementIntent.after(PREDECESSOR))
+    assert verdict.classification == tc.CreateClassification.COMMITTED
+    assert verdict.created_ids == (CREATED,) and verdict.external_ids == (GUI,)
+
+
+@pytest.mark.parametrize("variant", ["absent", "ambiguous"])
+def test_schema_drift_listing_decides_absent_or_ambiguous(tmp_path, recovery, variant):
+    class DriftAccount(Account):
+        async def __call__(self, request):
+            if request.url.path.endswith("/api/llm/doc/edit"):
+                if variant == "absent":
+                    self.calls.append((request.method, request.url.path));self.llm_count += 1
+                else:
+                    self.mode = "two"
+                    await super().__call__(request)
+                return httpx.Response(200, json={"required_schema_replaced": True})
+            return await super().__call__(request)
+    async def run():
+        account = DriftAccount()
+        client, _, _, _ = setup_client(tmp_path, account)
+        async with client._client, transaction(client) as tx:
+            request = NodeCreateRequest(parent_id=PARENT, name="ours")
+            if variant == "ambiguous":
+                with pytest.raises(CoherenceBarrierActiveError): await tx.create(request, PlacementIntent.after(PREDECESSOR))
+                assert not account.v1_count and recovery
+            else:
+                result = await tx.create(request, PlacementIntent.after(PREDECESSOR))
+                assert result.transport == "v1" and account.v1_count == 1
+            assert account.llm_count == 1
+            assert client._insert_capability.snapshot().state == InsertCapabilityState.DEGRADED_UNTIL
+    asyncio.run(run())
+
+
+def test_shared_breaker_refusal_then_same_governor_half_open_recovers(tmp_path):
+    from workflowy_mcp.models.errors import AccountWriteBlockedError
+    async def run():
+        account = Account("wfb")
+        client, governor, clock, _ = setup_client(tmp_path, account)
+        async with client._client:
+            for _ in range(2):
+                async with transaction(client) as tx:
+                    with pytest.raises(AccountWriteBlockedError):
+                        await tx.create(NodeCreateRequest(parent_id=PARENT, name="recover"), PlacementIntent.after(PREDECESSOR))
+            assert account.llm_count == 1 and account.list_count == account.v1_count == 0
+            assert client._insert_capability.snapshot().state == InsertCapabilityState.UNKNOWN
+            clock.advance(10)
+            account.mode = "ok"
+            async with transaction(client) as tx:
+                result = await tx.create(NodeCreateRequest(parent_id=PARENT, name="recover"), PlacementIntent.after(PREDECESSOR))
+                assert result.created_ids == (CREATED,)
+            assert account.llm_count == 2 and account.v1_count == 0
+            assert (await governor.snapshot())["breaker"]["state"] == "closed"
+            assert client._insert_capability.snapshot().state == InsertCapabilityState.AVAILABLE
+    asyncio.run(run())
+
+
+def test_governor_deferral_before_send_is_not_transport_unavailability(tmp_path):
+    from workflowy_mcp.models.errors import WriteGovernorDeferredError
+    async def run():
+        account = Account()
+        client, governor, _, _ = setup_client(tmp_path, account)
+        await governor.defer_global_writes_until(100000, operation="test-floor")
+        async with client._client, transaction(client) as tx:
+            with pytest.raises(WriteGovernorDeferredError):
+                await tx.create(NodeCreateRequest(parent_id=PARENT, name="never"), PlacementIntent.after(PREDECESSOR))
+            assert not account.calls
+            assert client._insert_capability.snapshot().state == InsertCapabilityState.UNKNOWN
+    asyncio.run(run())
+
+
+def test_busy_probe_other_parent_finishes_v1_on_same_client(tmp_path):
+    async def run():
+        pred2, tail2, created2 = (str(UUID(int=UUID(PREDECESSOR).int + 1)), str(UUID(int=UUID(TAIL).int + 1)), str(UUID(int=UUID(CREATED).int + 100)))
+        records = {PARENT: [row(PREDECESSOR, "left", 100), row(TAIL, "right", 200)],
+                   OTHER: [row(pred2, "left2", 100, parent=OTHER), row(tail2, "right2", 200, parent=OTHER)]}
+        ready, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def server(request):
+            calls.append((request.method, request.url.path))
+            if request.method == "GET":
+                return httpx.Response(200, json=records[request.url.params["parent_id"]])
+            body = json.loads(request.content)
+            llm = request.url.path.endswith("/api/llm/doc/edit")
+            parent = (PARENT if body["root"] == UUID(PARENT).hex[-12:] else OTHER) if llm else body["parent_id"]
+            identifier = CREATED if parent == PARENT else created2
+            if llm:
+                operation = body["operations"][0]
+                name = operation["items"][0]["n"]
+                index = next(i for i, r in enumerate(records[parent]) if r["id"] == operation["after"]) + 1
+            else:
+                name, index = html.unescape(body["name"]), len(records[parent])
+            records[parent].insert(index, row(identifier, name, 0, parent=parent))
+            for i, record in enumerate(records[parent]): record["priority"] = 100 * (i + 1)
+            if parent == PARENT:
+                ready.set();await release.wait()
+            return httpx.Response(200, json={"results": [{"op": "insert", "status": "ok", "created": 1}]} if llm else {"item_id": identifier})
+        client, _, _, _ = setup_client(tmp_path, Account())
+        before = client._cache_view_publisher.capture()
+        client._cache_view_publisher.publish(CacheView.build(epoch_number=0, epoch_id=before.epoch_id, adopted_sequence=0,
+            nodes_export={"nodes": [row(PARENT, "parent", 100, parent=None), row(OTHER, "parent2", 200, parent=None), *records[PARENT], *records[OTHER]]}))
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(server))
+        async def create(parent, predecessor, name):
+            async with cache_operation_boundary(client, name):
+                async with mutation_region_locks(client=client, operation_label=name, region_factory=lambda s: (build_region_child_set(parent, cache_by_id=s.nodes_by_id),)) as grant:
+                    tx = tc.TransitionCreateTransaction(client, parent, grant)
+                    return await tx.create(NodeCreateRequest(parent_id=parent, name=name), PlacementIntent.after(predecessor))
+        async with client._client:
+            first = create_isolated_context_task(create(PARENT, PREDECESSOR, "first"))
+            await asyncio.wait_for(ready.wait(), 5)
+            try:
+                second = await asyncio.wait_for(create_isolated_context_task(create(OTHER, pred2, "second")), 5)
+                assert second.transport == "v1" and second.created_ids == (created2,)
+                assert client._insert_capability.snapshot().state == InsertCapabilityState.HALF_OPEN_PROBE
+            finally:
+                release.set()
+                result = await first
+            assert result.transport == "llm" and result.created_ids == (CREATED,)
+            assert client._insert_capability.snapshot().state == InsertCapabilityState.AVAILABLE
+            assert sum(path.endswith("/api/llm/doc/edit") for method, path in calls if method == "POST") == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["network", "timeout"])
+def test_final_v1_unknown_outcome_still_takes_mandatory_listing(tmp_path, monkeypatch, failure):
+    """V3 applies after the legacy invocation, not between its hidden retries."""
+    from workflowy_mcp.models.errors import NetworkError, TimeoutError as WorkflowyTimeoutError
+    class LostV1Reply(Account):
+        async def __call__(self, request):
+            response = await super().__call__(request)
+            if request.method == "POST" and request.url.path.endswith("/nodes/"):
+                if failure == "timeout": raise httpx.ReadTimeout("reply lost after stored create")
+                return httpx.Response(200, json={"reply_without_item_id": True})
+            return response
+    async def run():
+        account = LostV1Reply()
+        client, _, _, _ = setup_client(tmp_path, account, forced=True)
+        original = client.create_node
+        async def one_legacy_attempt(request, **kwargs):
+            # Test-process injection only: isolate the FINAL error of the real
+            # legacy invocation without manufacturing ten inherited duplicates.
+            return await original(request, max_retries=1, **kwargs)
+        monkeypatch.setattr(client, "create_node", one_legacy_attempt)
+        async with client._client, transaction(client) as tx:
+            try:
+                await tx.create(NodeCreateRequest(parent_id=PARENT, name="stored"), PlacementIntent.after(PREDECESSOR))
+            except (NetworkError, WorkflowyTimeoutError):
+                pass
+            assert any(record["id"] == CREATED for record in account.rows)
+            assert account.v1_count == 1 and account.llm_count == 0
+            assert account.list_count == 1, "possibly-committed final v1 error skipped V3's mandatory post-listing"
+    asyncio.run(run())
+
+
+class V1FinalFaultAccount(Account):
+    """Independent final-v1 outcome model; one invocation's last send only."""
+    def __init__(self, fault, outcome):
+        super().__init__()
+        self.fault, self.outcome = fault, outcome
+
+    async def __call__(self, request):
+        if request.method == "GET" and self.outcome == "unreliable" and self.v1_count:
+            self.calls.append((request.method, request.url.path));self.list_count += 1
+            return httpx.Response(200, json={"unrecognized": []})
+        if request.method == "POST" and request.url.path.endswith("/nodes/"):
+            if isinstance(self.fault, int):
+                self.calls.append((request.method, request.url.path));self.v1_count += 1
+                return httpx.Response(self.fault, json={"error": "definitive refusal"}, headers={"Retry-After": "1"})
+            if self.outcome == "absent":
+                self.calls.append((request.method, request.url.path));self.v1_count += 1
+            else:
+                await super().__call__(request)
+                if self.outcome == "two":
+                    self.rows.append(row(GUI, self.rows[-1]["name"], 400, note=self.rows[-1].get("note")))
+            if self.fault == "timeout": raise httpx.ReadTimeout("last v1 reply lost")
+            if self.fault == "transport": raise httpx.ReadError("last v1 connection lost")
+            if self.fault == "json": return httpx.Response(200, content=b"not-json")
+            if self.fault == "array": return httpx.Response(200, json=[])
+            if self.fault == "null": return httpx.Response(200, content=b"null")
+            if self.fault == "empty_id": return httpx.Response(200, json={"item_id": {}})
+            if self.fault == "utf8": return httpx.Response(200, content=b"\xff")
+            return httpx.Response(200, json={"accepted_without_item_id": True})
+        return await super().__call__(request)
+
+
+def one_final_v1_attempt(monkeypatch, client):
+    """Test-only retry isolation preserves the real client and original error."""
+    original, errors = client.create_node, []
+    async def invoke(request, **kwargs):
+        try:
+            return await original(request, max_retries=1, **kwargs)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+    monkeypatch.setattr(client, "create_node", invoke)
+    return errors
+
+
+@pytest.mark.parametrize("fault", ["network", "timeout", "transport", "json", "array", "null", "empty_id", "utf8"])
+@pytest.mark.parametrize("outcome", ["committed", "absent", "two", "unreliable"])
+def test_final_v1_error_uses_frozen_outcomes_without_another_invocation(tmp_path, monkeypatch, recovery, fault, outcome):
+    from workflowy_mcp.models.errors import NetworkError, TimeoutError as WorkflowyTimeoutError
+    async def run():
+        account = V1FinalFaultAccount(fault, outcome)
+        client, _, _, _ = setup_client(tmp_path, account, forced=True)
+        errors = one_final_v1_attempt(monkeypatch, client)
+        async with client._client, transaction(client) as tx:
+            request, placement = NodeCreateRequest(parent_id=PARENT, name="ours"), PlacementIntent.after(PREDECESSOR)
+            if outcome == "committed":
+                result = await tx.create(request, placement)
+                assert result.transport == "v1" and result.created_ids == (CREATED,)
+                assert result.order_witness.ordered_child_ids == (PREDECESSOR, TAIL, CREATED)
+                assert result.reorder_required
+                view, dirty = client._capture_view_and_dirty()
+                assert CREATED in view.nodes_by_id and PARENT in dirty
+                assert sum(r["id"] == CREATED for r in view.nodes_export["nodes"]) == 1
+            elif outcome == "absent":
+                with pytest.raises(Exception) as caught: await tx.create(request, placement)
+                assert caught.value is errors[0], "absence replaced the original legacy error"
+            else:
+                with pytest.raises(CoherenceBarrierActiveError): await tx.create(request, placement)
+                assert recovery == ["fresh recovery scheduled"]
+                assert (await hard_stop_state(client._coherence_paths())).hard_dirty
+            assert len(errors) == 1
+            assert account.v1_count == account.list_count == 1 and account.llm_count == 0
+            if outcome in ("absent", "committed"):
+                assert not recovery and not (await hard_stop_state(client._coherence_paths())).hard_dirty
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 429])
+def test_definitive_v1_4xx_preserves_original_error_without_listing(tmp_path, monkeypatch, recovery, status):
+    from workflowy_mcp.models.errors import WorkFlowyError
+    async def run():
+        account = V1FinalFaultAccount(status, "absent")
+        client, _, _, _ = setup_client(tmp_path, account, forced=True)
+        errors = one_final_v1_attempt(monkeypatch, client)
+        async with client._client, transaction(client) as tx:
+            with pytest.raises(WorkFlowyError) as caught:
+                await tx.create(NodeCreateRequest(parent_id=PARENT, name="refused"), PlacementIntent.after(PREDECESSOR))
+            assert caught.value is errors[0]
+            assert account.v1_count == 1 and account.llm_count == account.list_count == 0
+            assert not recovery and not (await hard_stop_state(client._coherence_paths())).hard_dirty
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("field,value", [("name", " "), ("note", 42)])
+def test_definitive_legacy_input_validation_network_error_is_not_unknown(tmp_path, monkeypatch, recovery, field, value):
+    from workflowy_mcp.models.errors import NetworkError
+    async def run():
+        account = Account()
+        client, _, _, _ = setup_client(tmp_path, account, forced=True)
+        errors = one_final_v1_attempt(monkeypatch, client)
+        request = NodeCreateRequest(parent_id=PARENT, name="valid")
+        setattr(request, field, value)  # Isolate the legacy pure-validation refusal.
+        async with client._client, transaction(client) as tx:
+            with pytest.raises(NetworkError) as caught: await tx.create(request, PlacementIntent.after(PREDECESSOR))
+            assert caught.value is errors[0]
+            assert not account.calls and not recovery
+            assert not (await hard_stop_state(client._coherence_paths())).hard_dirty
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wrong_id", [OTHER, {"unusable": True}])
+def test_acknowledged_v1_id_cannot_override_contrary_listing(tmp_path, recovery, wrong_id):
+    class WrongId(Account):
+        async def __call__(self, request):
+            response = await super().__call__(request)
+            if request.method == "POST" and request.url.path.endswith("/nodes/"):
+                return httpx.Response(200, json={"item_id": wrong_id})
+            return response
+    async def run():
+        account = WrongId()
+        client, _, _, _ = setup_client(tmp_path, account, forced=True)
+        async with client._client, transaction(client) as tx:
+            with pytest.raises(CoherenceBarrierActiveError):
+                await tx.create(NodeCreateRequest(parent_id=PARENT, name="ours"), PlacementIntent.after(PREDECESSOR))
+            assert account.v1_count == account.list_count == 1 and not account.llm_count
+            assert recovery == ["fresh recovery scheduled"]
     asyncio.run(run())
