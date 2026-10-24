@@ -280,6 +280,8 @@ def test_unwritten_fields_and_modified_at_never_refuse(engine, field):
         client = engine(state)
         await client.update_node(NODE, NodeUpdateRequest(**{field: "Agent"}), basis={field: state.node[field]})
         assert len(state.posts) == 1 and state.gets == 2
+        current = client._cache_view_publisher.capture().nodes_by_id[NODE]
+        assert current[other] == "GUI other" and current["modifiedAt"] == 200
     asyncio.run(run())
 
 
@@ -533,4 +535,255 @@ def test_absent_written_field_is_not_an_invented_change(engine):
         assert after["note"] == before["note"]  # no observed value, never intent
         missing = object()
         assert after.get("no", missing) == before.get("no", missing)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["success", "preflight", "postflight"])
+def test_observation_advances_current_task_before_reply(engine, stage):
+    """The conflict caller sees observed truth in its own pinned operation too."""
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+
+    async def run():
+        state = WireState()
+        if stage != "success":
+            setattr(state, "final_change" if stage == "preflight" else "after_change", {"note": "GUI"})
+        client = engine(state)
+        async with cache_operation_boundary(client, "n02-observation") as predecessor:
+            old_other = predecessor.nodes_by_id[OTHER]
+            if stage == "success":
+                await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+            else:
+                with pytest.raises(ConcurrentEditDetectedError) as caught:
+                    await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+                assert caught.value.detected_at == stage
+            current = current_operation_cache()
+            expected = "Agent" if stage == "success" else "GUI"
+            assert current.nodes_by_id[NODE]["note"] == expected
+            assert client._cache_view_publisher.capture().nodes_by_id[NODE]["note"] == expected
+            assert current.operation_id == predecessor.operation_id and current.owner is predecessor.owner
+            assert predecessor.nodes_by_id[NODE]["note"] == "before"
+            assert current.nodes_by_id[OTHER] is old_other
+            assert state.gets == (1 if stage == "preflight" else 2)
+            assert len(state.posts) == (0 if stage == "preflight" else 1)
+        assert current_operation_cache(required=False) is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", [429, "network", "transport"])
+def test_final_get_fault_uses_only_inherited_retry(engine, fault):
+    """A failed final GET sends nothing that attempt; no separate read loop."""
+    async def run():
+        state = WireState()
+        original = state.request
+        if fault == "transport":
+            async def transport(request):
+                if request.method == "GET" and state.gets == 0:
+                    state.gets += 1
+                    state.history.append("GET")
+                    raise httpx.ConnectError("final GET", request=request)
+                return await original(request)
+            state.request = transport
+        else:
+            state.get_errors[1] = fault
+        client = engine(state)
+        await client.update_node(NODE, NodeUpdateRequest(note="Agent"), max_retries=2, basis={"note": "before"})
+        assert state.history == ["acquire", "GET", "acquire", "GET", "recheck", "POST", "GET"]
+        assert len(state.posts) == 1 and state.gets == 3 and len(client.test_sleeps) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["preflight", "postflight"])
+def test_target_gone_keeps_ordinary_error_and_send_truth(engine, stage):
+    # 404 already has this specialization; other ordinary 4xx use APIResponseError.
+    from workflowy_mcp.models import NodeNotFoundError
+    async def run():
+        state = WireState()
+        state.get_errors[1 if stage == "preflight" else 2] = 404
+        client = engine(state)
+        with pytest.raises(NodeNotFoundError):
+            await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+        assert state.gets == (1 if stage == "preflight" else 2)
+        assert len(state.posts) == (0 if stage == "preflight" else 1)
+        assert not client.test_sleeps
+    asyncio.run(run())
+
+
+def test_postflight_broken_publisher_keeps_typed_conflict_without_refresh_claim(engine, monkeypatch):
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    async def run():
+        state = WireState()
+        state.after_change = {"note": "GUI"}
+        client = engine(state)
+        predecessor = client._cache_view_publisher.capture()
+        def broken(*args, **kwargs):
+            raise RuntimeError("publisher unavailable")
+        monkeypatch.setattr(client, "publish_local_cache_view", broken)
+        async with cache_operation_boundary(client, "n02-broken-publisher") as pinned:
+            with pytest.raises(ConcurrentEditDetectedError) as caught:
+                await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+            assert caught.value.detected_at == "postflight" and caught.value.live == {"note": "GUI"}
+            assert current_operation_cache().nodes_by_id[NODE]["note"] == pinned.nodes_by_id[NODE]["note"] == "before"
+        assert client._cache_view_publisher.capture() is predecessor
+        assert predecessor.nodes_by_id[NODE]["note"] == "before"
+        assert NODE in client._nodes_export_dirty_ids
+        assert len(state.posts) == 1 and state.gets == 2 and not client.test_sleeps
+        assert "refresh" not in str(caught.value).lower()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("point", ["deny", "breaker", "cancel", "half_open_conflict", "half_open_cancel"])
+def test_real_governor_final_get_fault_boundaries(tmp_path, point):
+    """No short mutex spans GET; real denial/recheck and unused probe stay intact."""
+    from test_carto_write_governor_phase_b import _real_governed_client
+    from workflowy_mcp.models.errors import AccountWriteBlockedError, OperationCancelledError
+
+    async def run():
+        state = WireState()
+        arrived = asyncio.Event()
+        release = asyncio.Event()
+        observed_breaker = []
+        async def transport(request):
+            assert not governor._schedule.lock.locked()
+            if request.method == "GET" and state.gets == 0:
+                observed_breaker.append(governor._load_breaker())
+                arrived.set()
+                await release.wait()
+            return await state.request(request)
+        client, governor, clock = _real_governed_client(tmp_path, transport)
+        sleeps = []
+        async def sleep(seconds, operation):
+            sleeps.append((seconds, operation)); clock.advance(seconds)
+        client._sleep_with_operation_cancel = sleep
+        cancelled = False
+        client._operation_cancel_callback = lambda: cancelled
+        if point == "deny" or point.startswith("half_open"):
+            await governor.trip_wfb(reason="test")
+            if point.startswith("half_open"):
+                clock.advance(11)
+        probe_results = []
+        original_record = governor.record_probe_result
+        async def record(*args, **kwargs):
+            probe_results.append(args)
+            return await original_record(*args, **kwargs)
+        governor.record_probe_result = record
+        try:
+            if point == "deny":
+                with pytest.raises(AccountWriteBlockedError):
+                    await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+                assert state.gets == 0 and not arrived.is_set()
+            else:
+                task = asyncio.create_task(client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"}))
+                await arrived.wait()
+                if point == "breaker":
+                    await governor.trip_wfb(reason="tripped during final GET")
+                elif point == "half_open_conflict":
+                    state.final_change = {"note": "GUI"}
+                else:
+                    cancelled = True
+                release.set()
+                expected = (AccountWriteBlockedError if point == "breaker" else
+                            ConcurrentEditDetectedError if point == "half_open_conflict" else OperationCancelledError)
+                with pytest.raises(expected):
+                    await task
+                assert state.gets == 1
+                if point.startswith("half_open"):
+                    assert observed_breaker[0]["state"] == "half_open"
+                    assert observed_breaker[0]["probe_claim_id"]
+                    assert governor._load_breaker() == observed_breaker[0]
+            assert not state.posts and not sleeps and not probe_results
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_final_read_to_send_gap_is_honestly_last_writer_wins(engine):
+    """An edit invisible to both observations is not claimed detected/prevented."""
+    async def run():
+        state = WireState()
+        original = state.request
+        async def transport(request):
+            response = await original(request)
+            if request.method == "GET" and state.gets == 1:
+                # The returned response already contains B; GUI edits immediately
+                # afterward, before the actual POST, outside the daemon's plane.
+                state.node["note"] = "GUI in the final gap"
+            return response
+        state.request = transport
+        client = engine(state)
+        result = await client.update_node(NODE, NodeUpdateRequest(note="Agent"), basis={"note": "before"})
+        assert result.note == state.node["note"] == "Agent"
+        assert state.posts == [{"note": "Agent"}] and state.gets == 2
+        assert client._cache_view_publisher.capture().nodes_by_id[NODE]["note"] == "Agent"
+        assert not client.test_sleeps
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("field", ["name", "note"])
+@pytest.mark.parametrize("stage", ["success", "preflight", "postflight"])
+def test_null_observation_in_task_view_uses_no_barrier_dirt_or_export(engine, monkeypatch, field, stage):
+    from workflowy_mcp import coherence
+    from workflowy_mcp.client import api_client_etch
+    from workflowy_mcp.coherence import barrier
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+
+    async def run():
+        state = WireState()
+        setattr(state, "final_change" if stage == "preflight" else "after_change", {field: None})
+        client = engine(state)
+        forbidden_calls = []
+        def forbidden(*args, **kwargs):
+            forbidden_calls.append((args, kwargs))
+            raise AssertionError("N02 must not call a barrier, export or dirty fallback on normal publication")
+        for module in (barrier, coherence):
+            for name in ("raise_global_dirty_barrier", "raise_global_dirty_barrier_async"):
+                if hasattr(module, name):
+                    monkeypatch.setattr(module, name, forbidden)
+        monkeypatch.setattr(api_client_etch, "export_nodes_impl", forbidden)
+        monkeypatch.setattr(api_client_etch, "fetch_nodes_export_uncached", forbidden)
+        monkeypatch.setattr(client, "_mark_nodes_export_dirty", forbidden)
+        async with cache_operation_boundary(client, "n02-null-observation") as pinned:
+            request = NodeUpdateRequest(**{field: "" if stage == "success" else "Agent"})
+            if stage == "success":
+                # Empty NAME submissions are already invalid. Observe its clear
+                # on a valid note-only success, without inventing a new writer.
+                if field == "name":
+                    request = NodeUpdateRequest(note="Agent")
+                    basis = {"note": "before"}
+                else:
+                    basis = {field: state.node[field]}
+                await client.update_node(NODE, request, basis=basis)
+            else:
+                with pytest.raises(ConcurrentEditDetectedError) as caught:
+                    await client.update_node(NODE, request, basis={field: state.node[field]})
+                assert caught.value.live == {field: None} and caught.value.detected_at == stage
+            task_row = current_operation_cache().nodes_by_id[NODE]
+            published_row = client._cache_view_publisher.capture().nodes_by_id[NODE]
+            alias = "nm" if field == "name" else "no"
+            assert task_row[field] == task_row[alias] == published_row[field] == published_row[alias] == ""
+            assert pinned.nodes_by_id[NODE][field] == ("Old" if field == "name" else "before")
+            assert current_operation_cache().nodes_by_id[OTHER] is pinned.nodes_by_id[OTHER]
+            assert len(state.posts) == (0 if stage == "preflight" else 1)
+            assert state.gets == (1 if stage == "preflight" else 2)
+            assert not forbidden_calls and not client.test_sleeps
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("field", ["name", "note"])
+@pytest.mark.parametrize("kind,alias", [("b", "strong"), ("i", "em"), ("s", "del")])
+def test_admitted_formatting_aliases_preserve_content_and_literal_provenance(engine, field, kind, alias):
+    """Explicit controls for existing lexical aliases; no new equivalence added."""
+    async def run():
+        original = f"<{kind}>old</{kind}>"
+        semantic = f"<{kind}>Agent</{kind}>"
+        state = WireState(**{field: original})
+        state.final_change = {field: f"<{alias}>old</{alias}>"}
+        state.after_change = {field: f"<{alias}>Agent</{alias}>"}
+        client = engine(state)
+        await client.update_node(NODE, NodeUpdateRequest(**{field: semantic}), basis={field: original})
+        assert len(state.posts) == 1 and state.gets == 2
+        project = core._canonical_update_value
+        assert project(field, semantic) != project(field, f"<{alias}>GUI</{alias}>")
+        assert project(field, semantic) != project(field, f"&lt;{alias}&gt;Agent&lt;/{alias}&gt;")
+        different_kind = "i" if kind == "b" else "b"
+        assert project(field, semantic) != project(field, f"<{different_kind}>Agent</{different_kind}>")
     asyncio.run(run())

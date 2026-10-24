@@ -212,6 +212,8 @@ def test_family_interleaving(tmp_path, monkeypatch, isolated_neutralization, cas
             if stage == "success":
                 assert not (isinstance(result, dict) and result.get("error")), result
                 assert len(content_posts) == 1
+                if case.endswith("emoji"):
+                    assert "note" not in content_posts[0] and "✅" in content_posts[0]["name"]
                 if case.startswith("edit_") and fields == ["note"]:
                     metadata = report_header(result)
                     assert metadata["success"] is True and metadata["no_op"] is False
@@ -250,6 +252,100 @@ def test_family_interleaving(tmp_path, monkeypatch, isolated_neutralization, cas
                 assert len(reads) == (2 if stage == "preflight" else 3)
         finally:
             await client.close()
+    asyncio.run(run())
+
+
+@pytest.mark.timing
+def test_n02_one_direct_get_increment(tmp_path, capsys):
+    """Controlled transport cost, not a live probe or a wall-clock product bound."""
+    import statistics
+    import time
+    from test_carto_write_governor_phase_b import _real_governed_client
+    from test_concurrent_edit_detected import NODE, OTHER, WireState
+    from workflowy_mcp.models import NodeUpdateRequest
+
+    async def run():
+        samples = []
+        for pair in range(3):
+            measurements = []
+            for checked in (False, True):
+                state = WireState()
+                async def transport(request):
+                    assert not governor._schedule.lock.locked()
+                    if request.method == "GET":
+                        await asyncio.sleep(0.35)
+                    return await state.request(request)
+                client, governor, clock = _real_governed_client(tmp_path / f"pair-{pair}-{checked}", transport)
+                reservations = []
+                acquire = governor.acquire_write_slot
+                async def reserve(*args, **kwargs):
+                    ticket = await acquire(*args, **kwargs)
+                    reservations.append(ticket.slot_at)
+                    return ticket
+                governor.acquire_write_slot = reserve
+                sleeps = []
+                async def pacing(seconds, operation):
+                    sleeps.append((seconds, operation)); clock.advance(seconds)
+                client._sleep_with_operation_cancel = pacing
+                basis = {key: state.node[key] for key in ("name", "note")}  # outside the differential
+                try:
+                    started = time.perf_counter()
+                    await client.update_node(NODE, NodeUpdateRequest(name="Agent", note="Agent note"),
+                                             basis=basis if checked else None)
+                    elapsed = time.perf_counter() - started
+                    assert state.gets == (2 if checked else 1) and len(state.posts) == 1
+                    assert not sleeps and reservations == [1000.0]
+                    assert governor._schedule.next_slot_at == 1001.0
+                    measurements.append({"elapsed_s": elapsed, "gets": state.gets, "posts": len(state.posts),
+                                         "pacing_sleeps": sleeps, "reservations": reservations,
+                                         "reservation_cursor": governor._schedule.next_slot_at})
+                finally:
+                    await client.close()
+            samples.append({"without_basis": measurements[0], "with_basis": measurements[1],
+                            "increment_s": measurements[1]["elapsed_s"] - measurements[0]["elapsed_s"]})
+
+        # Block the first checked writer inside its final GET; an independent,
+        # unhooked next ticket remains grantable without that GET's completion.
+        state = WireState()
+        entered, release = asyncio.Event(), asyncio.Event()
+        control_sends = []
+        async def disjoint_transport(request):
+            assert not governor._schedule.lock.locked()
+            if request.url.path.endswith(OTHER):
+                control_sends.append(request.method)
+                return httpx.Response(200, json={"status": "ok"})
+            if request.method == "GET":
+                if state.gets == 0:
+                    entered.set(); await release.wait()
+                await asyncio.sleep(0.35)
+            return await state.request(request)
+        client, governor, clock = _real_governed_client(tmp_path / "disjoint", disjoint_transport)
+        waits = []
+        async def scheduled_sleep(seconds, operation):
+            waits.append((seconds, operation)); clock.advance(seconds)
+        client._sleep_with_operation_cancel = scheduled_sleep
+        try:
+            task = asyncio.create_task(client.update_node(NODE, NodeUpdateRequest(name="Agent", note="Agent note"),
+                                                         basis={"name": "Old", "note": "before"}))
+            await entered.wait()
+            assert governor._schedule.next_slot_at == 1001.0
+            await client._send_workflowy_write("POST", f"/nodes/{OTHER}", operation="disjoint-control", json={})
+            assert control_sends == ["POST"] and not task.done() and not state.posts
+            assert waits == [(1.0, "disjoint-control")]
+            assert governor._schedule.next_slot_at == 1002.0
+            release.set(); await task
+            assert governor._schedule.next_slot_at == 1002.0
+            assert state.gets == 2 and len(state.posts) == 1
+        finally:
+            await client.close()
+        report = {"kind": "controlled transport-cost measurement", "get_delay_s": 0.35, "pairs": samples,
+                  "median_increment_s": statistics.median(row["increment_s"] for row in samples),
+                  "P0_empirical_GET_listing_s": [0.3, 0.44],
+                  "disjoint_control": {"cursor_after_first_grant": 1001.0, "cursor_after_next_grant": 1002.0,
+                                       "cursor_after_first_completion": 1002.0, "completed_while_GET_blocked": True},
+                  "note": "Ordinary scheduling noise; no wall-clock ceiling. Tag shape: basis + final + postflight = three GETs vs two."}
+        with capsys.disabled():
+            print("N02_CONTROLLED_COST=" + json.dumps(report, sort_keys=True))
     asyncio.run(run())
 
 
@@ -333,6 +429,8 @@ def test_no_text_send_has_no_n02_read(tmp_path, monkeypatch, case):
             assert not (isinstance(result, dict) and result.get("error")), result
             assert len(probe.sends) == writes
             assert len([path for path, _ in probe.reads if path.endswith(target)]) == reads
+            if writes == 0:
+                assert history == []
         finally:
             await client.close()
     asyncio.run(run())
