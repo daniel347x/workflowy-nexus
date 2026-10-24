@@ -16,6 +16,7 @@ from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
 from ..coherence.cache_view import is_unpopulated_view, unpopulated_cache_view
 from ..coherence.cache_view import CacheView, CacheViewPublisher
 from ..coherence.canonical_node import (
+    _BARE_UPDATE_AMPERSAND_RE,
     _dewhiten_text as _coherence_dewhiten_text,
 )
 from ..coherence.canonical_node import (
@@ -222,12 +223,6 @@ def _canonical_name_spacing(text: str) -> str:
         ) if value.strip())
         return prefix + (" " if prefix and title else "") + title
     return text
-
-
-# Mirrors the note encoder's local _entity_re: only semicolon-terminated entities.
-_BARE_UPDATE_AMPERSAND_RE = re.compile(
-    r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)"
-)
 
 
 # @beacon[
