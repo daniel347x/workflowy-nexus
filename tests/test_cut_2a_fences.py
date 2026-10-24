@@ -605,7 +605,7 @@ def _preservation_parts(sources):
                      and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names]
         assert {name for name, _ in constants} == names
         parts[path + ":retained constants"] = repr(sorted(constants))
-    coherence_calls, os_authority_calls, toctou, enforced = [], [], [], []
+    coherence_calls, n03_dirt_calls, os_authority_calls, toctou, enforced = [], [], [], [], []
     # §14 A 930 / §6.2.1: the in-process coherence facade keeps its exact held
     # spans; the two OS-acquisition context wrappers retire with their last
     # caller; the retained OS authority has only the N06 singleton guard.
@@ -627,7 +627,10 @@ def _preservation_parts(sources):
             if isinstance(node, ast.Call):
                 leaf = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
                 if leaf == "coherence_lock_async":
-                    coherence_calls.append((path, owner, ast.dump(node)))
+                    calls = n03_dirt_calls if (path, owner) == (
+                        PACKAGE + "coherence/transition_create.py", "record_external_additions"
+                    ) else coherence_calls
+                    calls.append((path, owner, ast.dump(node)))
                 if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (path, owner) in OS_AUTHORITY_CALLERS:
                     os_authority_calls.append((path, owner, leaf, ast.dump(node)))
                 if path == EP and owner == "publish_epoch" and leaf == "validate_snapshot_lineage":
@@ -642,6 +645,7 @@ def _preservation_parts(sources):
                 if "coherence_mode" in dumped and "'enforced'" in dumped:
                     enforced.append((path, owner, dumped))
     parts["coherence async lock sites"] = repr(sorted(coherence_calls))
+    parts["N03 exact external dirt lock site"] = repr(sorted(n03_dirt_calls))
     parts["retained OS-lock authority calls"] = repr(sorted(os_authority_calls))
     parts["candidate lineage validation site"] = repr(sorted(toctou))
     parts["existing enforced-mode syntax"] = repr(sorted(enforced))
@@ -666,8 +670,8 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
-    # Fresh N03 G1 sender pin: sole hook/order retained; no-follow and typed 3xx.
-    "client:algorithm:_send_workflowy_write": "c58a87a2094dc1674e4a5a6eefafae7777f3a3632e33b0830c19919e40076173",
+    # Fresh N03 G3 sender: G1 redirect behavior plus XVBN0E's one dispatch fact.
+    "client:algorithm:_send_workflowy_write": "1eeff49917000642d8f14b41a43e75195f96fcd550464762550376edf9f6c12e",
     # G2 preserves incomplete-observation field presence, including aliases.
     "client:algorithm:update_node": "9be289a26cd489223b987db43f682948c0e3db3a2063b2c1df6bdfb1b961c9ac",
     "client:algorithm:_apply_update_to_nodes_export_cache": "8821179dc891b6deaefec1bc899ddb1e2012bbcecb3a6aeeb89815a3942be3ca",
@@ -681,7 +685,7 @@ BASE_PINS = {
     "client:other methods": "15e4aef9f6d40011c3aaa6d9c30cfc89821db8e75ccf414c94cf73d8e3fd0412",
     # Fresh N03 algorithms, each independently mutation-sensitive.
     "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
-    "client:algorithm:list_nodes": "a873764e620327962635716566903c065c8097e5b630a79d215b38bff716d82b",
+    "client:algorithm:list_nodes": "9f26b2a8413248fd7b805837cae467541108c4d16dc1e911a87c436ac51a1b4e",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
@@ -720,6 +724,7 @@ BASE_PINS = {
     "src/workflowy_mcp/coherence/schema.py:retained constants": "5025fe56deb69e0da261ae2c881f00b5008fe8b4ce0716848b6e34ad8e67a978",
     "unchanged remaining-budget floor": "1d973399f4394474ab13cd714675201d0c403b82eec176b005c5ef96583e9bb6",
     'coherence async lock sites': '955e62900a74ddeb4266ec64ec05c7ab0412f037586bce64ef4f04380fbf4c99',
+    'N03 exact external dirt lock site': '0388e206f3f77f6a2dd32e835d067077ac9df33dedad6c1c87c9f712fe500ca1',
     'models/config.py:APIConfiguration': '847e6da4ba3e55e2c8b65587835601039ac219bee5acc2b3003a7181ba52471c',
     'models/config.py:CoherenceConfiguration': '77d2614b6df92d43049c4f7a3818af060babc936190a7f2cdce0216656316210',
     'models/config.py:GovernanceConfiguration': '46aea3e83e62d3ec1ff3f0ddbf3aa58220b0f8279e64a539d23e3852c8e1dc81',
@@ -918,6 +923,8 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
     for path, old, new, witness in (
         (EP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
         (CP, "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "coherence async lock sites"),
+        (PACKAGE + "coherence/transition_create.py", "async with coherence_lock_async(paths):", "async with omitted_coherence_lock(paths):", "N03 exact external dirt lock site"),
+        (CLIENT, "_send_stage.dispatch_started = True", "_send_stage.dispatch_started = False", "client:algorithm:_send_workflowy_write"),
         (EP, "validate_snapshot_lineage(", "omitted_snapshot_lineage(", "candidate lineage validation site"),
         (PACKAGE + "server_bootstrap.py", "_writer_guard = gov.acquire_os_lock(location, timeout_seconds=0)", "_writer_guard = omitted_os_lock(location, timeout_seconds=0)", "retained OS-lock authority calls"),
         # The re-derived governance aggregate is still a closed BASE pin: an

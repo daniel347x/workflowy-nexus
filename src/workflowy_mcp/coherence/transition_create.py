@@ -1,0 +1,417 @@
+"""N03 held-parent singleton verification, not N08's durable create lifecycle.
+
+No production front uses this yet. The caller retains its real N05 grant until
+conclusion/unwind, including joined cancellation verification. Legacy v1 retries
+remain inherited; this layer never repeats an LLM insert or an ambiguous create.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import html
+import logging
+import math
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Mapping, Sequence
+from uuid import UUID, uuid4
+
+import httpx
+
+from ..client.create_transport import (
+    LlmInsertAfterTransport, LlmResultKind, PlacementIntent,
+    PublicV1CreateTransport, SendStage,
+)
+from ..models import (
+    APIResponseError, AuthenticationError, NetworkError, NodeCreateRequest,
+    NodeListRequest, OperationCancelledError, RateLimitError, WorkFlowyNode,
+)
+from ..mutation_locks import MutationRegionGrant, MUTATION_LOCK_STATE, _regions_cover_request
+from ..mutation_lease_governance import build_region_child_set, ReservedMutationParent
+from .admission import require_coherence_mutation_admission
+from .barrier import raise_global_dirty_barrier_async
+from .canonical_node import IngestionProfile, _decode_text
+from .errors import CoherenceBarrierActiveError
+from .operation_cache import current_operation_cache
+from .paths import coherence_lock_async
+from .schema import read_external_dirt, write_external_dirt
+
+LOGGER = logging.getLogger(__name__)
+
+
+class CreateClassification(str, Enum):
+    COMMITTED = "COMMITTED"
+    CONCLUSIVELY_ABSENT = "CONCLUSIVELY_ABSENT"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+@dataclass(frozen=True)
+class ParentOrderWitness:
+    parent_uuid: str | None
+    ordered_child_ids: tuple[str, ...]
+    priority_by_id: Mapping[str, int | float]
+    rows: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class AttemptClassification:
+    classification: CreateClassification
+    witness: ParentOrderWitness | None = None
+    created_ids: tuple[str, ...] = ()
+    external_ids: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class TransitionCreateResult:
+    classification: CreateClassification
+    transport: str
+    created_nodes: tuple[WorkFlowyNode, ...]
+    order_witness: ParentOrderWitness
+    reorder_required: bool
+
+    @property
+    def created_ids(self) -> tuple[str, ...]:
+        return tuple(node.id for node in self.created_nodes)
+
+
+def _order(parent_id, rows) -> ParentOrderWitness:
+    """Validate only membership/order evidence here; addition content below."""
+    owned, ids, priorities = [], set(), set()
+    for row in rows:
+        if not isinstance(row, Mapping) or "id" not in row or "priority" not in row:
+            raise ValueError("missing membership/order evidence")
+        identifier = str(UUID(row["id"]))
+        priority = row["priority"]
+        if type(priority) not in (int, float) or not math.isfinite(priority):
+            raise ValueError("missing numeric priority")
+        if identifier in ids or priority in priorities:
+            raise ValueError("duplicate id or unresolved priority order")
+        ids.add(identifier)
+        priorities.add(priority)
+        item = copy.deepcopy(dict(row))
+        item["id"] = identifier
+        owned.append(item)
+    owned.sort(key=lambda row: row["priority"])
+    return ParentOrderWitness(parent_id, tuple(row["id"] for row in owned),
+                              {row["id"]: row["priority"] for row in owned}, tuple(owned))
+
+
+def _content(name, note):
+    profile = IngestionProfile.CHILD_LISTING_MERGE
+    return (_decode_text(name, profile, field="name"),
+            _decode_text(note, profile, field="note") or "")
+
+
+# @beacon[
+#   id=mci-n03@classify-create-attempt,
+#   slice_labels=mci-create-transport,
+#   kind=ast,
+#   comment=Frozen singleton ID-diff and encoded-payload fingerprint rule: count content matches before checking physical placement in priority order. Raw evidence cannot default to absence; omitted note alone means null.,
+# ]
+def classify_create_attempt(
+    parent_id: str | None, baseline: ParentOrderWitness,
+    evidence: Mapping[str, Any], expected_name: str, expected_note: str | None,
+    physical_placement: PlacementIntent, *, returned_id: str | None = None,
+) -> AttemptClassification:
+    """Classify one invocation, never an acknowledgement or predicted priority."""
+    ambiguous = CreateClassification.AMBIGUOUS
+    try:
+        if not evidence.get("recognized") or baseline.parent_uuid != parent_id:
+            raise ValueError("unrecognized listing envelope or foreign baseline")
+        post = _order(parent_id, evidence["rows"])
+        old_ids = set(baseline.ordered_child_ids)
+        additions = [row for row in post.rows if row["id"] not in old_ids]
+        expected = _content(expected_name, expected_note)
+        matching = []
+        for row in additions:
+            # A2: absence of note alone is the declared null/empty equivalence.
+            if "name" not in row or not isinstance(row["name"], str):
+                raise ValueError("missing addition name evidence")
+            note = row.get("note")
+            if note is not None and not isinstance(note, str):
+                raise ValueError("invalid addition note evidence")
+            observed_parent = row.get("parent_id", row.get("parentId", parent_id))
+            if observed_parent != parent_id:
+                raise ValueError("foreign listing parent")
+            if _content(row["name"], note) == expected:
+                matching.append(row["id"])
+        if not additions:
+            return AttemptClassification(CreateClassification.CONCLUSIVELY_ABSENT, post)
+        if len(matching) != 1:
+            return AttemptClassification(ambiguous, post, detail="nonunique_or_unexpected_additions")
+        created = matching[0]
+        order = post.ordered_child_ids
+        index = order.index(created)
+        if physical_placement.kind == "after":
+            predecessor = physical_placement.predecessor_uuid
+            placed = (predecessor in order and order.index(predecessor) < index
+                      and not any(i in old_ids for i in order[order.index(predecessor) + 1:index]))
+        elif physical_placement.kind == "top":
+            placed = not any(i in old_ids for i in order[:index])
+        else:
+            placed = not any(i in old_ids for i in order[index + 1:])
+        if not placed or (returned_id is not None and returned_id != created):
+            return AttemptClassification(ambiguous, post, detail="placement_or_returned_id_conflict")
+        external = tuple(row["id"] for row in additions if row["id"] != created)
+        return AttemptClassification(CreateClassification.COMMITTED, post, (created,), external)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return AttemptClassification(ambiguous, detail="unreliable_listing_evidence")
+
+
+async def record_external_additions(paths, parent_id) -> None:
+    """Advance GUI dirt under the existing mutex; never clear it here."""
+    async with coherence_lock_async(paths):
+        previous = read_external_dirt(paths, required=False)
+        updated = replace(previous, active=True, generation=previous.generation + 1,
+                          observed_at=datetime.now(timezone.utc).isoformat(),
+                          mutation_kind="structural", parent_uuid=parent_id,
+                          detail="N03 nonmatching sibling addition")
+        write_external_dirt(paths, updated)
+
+
+async def _request_recovery() -> None:
+    """Lazy bridge: schedule the one existing coalescer, never await export."""
+    from ..server import _request_nodes_export_cache_refresh_async
+    await _request_nodes_export_cache_refresh_async(
+        reason="ambiguous_commit_outcome", source="mci_n03", refresh_kind="recovery",
+        toggle_eligible=False, require_new_fetch=True,
+    )
+
+
+# @beacon[
+#   id=mci-n03@transition-create-transaction,
+#   slice_labels=mci-create-transport,
+#   kind=ast,
+#   comment=Caller-held parent transaction: adopted-clean or live baseline then one transport invocation and mandatory authoritative listing. Ambiguity raises and schedules healing before any fallback; joined cancellation verification retains the hold and dirty publication.,
+# ]
+class TransitionCreateTransaction:
+    """Transition-only identity/order handoff; caller owns acquisition/release."""
+    def __init__(self, client, parent_id, held_region: MutationRegionGrant, *, transaction_id=None,
+                 governance_coverage_hint=None):
+        self.client, self.parent_id, self.held_region = client, parent_id, held_region
+        self.paths = client._coherence_paths()
+        self.transaction_id = transaction_id or uuid4().hex
+        self.governance_coverage_hint = governance_coverage_hint
+        self._latest = None
+        self._committed = False
+        self._external = False
+        self._affected = set()
+
+    def _require_hold(self):
+        from ..coherence.cache_view import CacheViewError
+        grant = self.held_region
+        if (not isinstance(grant, MutationRegionGrant) or not grant.is_active
+                or grant._state is not MUTATION_LOCK_STATE.get()):
+            raise CacheViewError("N03 requires the caller's active parent region grant")
+        parent = (ReservedMutationParent.ROOT if self.parent_id is None else
+                  ReservedMutationParent.INBOX if self.parent_id == "inbox" else self.parent_id)
+        requested = (build_region_child_set(parent, cache_by_id=grant.snapshot.nodes_by_id),)
+        if not _regions_cover_request(grant.regions, requested, cache_by_id=grant.snapshot.nodes_by_id):
+            raise CacheViewError("N03 grant does not cover the parent's child set")
+
+    async def _listing(self):
+        self._require_hold()
+        evidence = {}
+        await self.client.list_nodes(NodeListRequest(parentId=self.parent_id), _listing_evidence=evidence)
+        return evidence
+
+    async def _baseline(self):
+        if self._latest is not None and not self._external:
+            return self._latest
+        snapshot = current_operation_cache(required=False)
+        if self._latest is None and snapshot is not None and snapshot is self.held_region.snapshot:
+            status = snapshot.boundary_status
+            if (not snapshot.dirty_ids and not getattr(status, "external_dirty", False)
+                    and self.parent_id in snapshot.nodes_by_id):
+                rows = [row for row in snapshot.nodes_by_id.values()
+                        if row.get("parent_id", row.get("parentId")) == self.parent_id]
+                try:
+                    return _order(self.parent_id, rows)
+                except (ValueError, TypeError, AttributeError):
+                    pass
+        evidence = await self._listing()
+        if not evidence.get("recognized"):
+            raise NetworkError("N03 baseline listing has no membership evidence")
+        return _order(self.parent_id, evidence["rows"])
+
+    def _eligible(self, request, placement, baseline):
+        try:
+            UUID(self.parent_id)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return (placement.kind == "after" and placement.predecessor_uuid in baseline.ordered_child_ids
+                and request.layoutMode in (None, "bullets"))
+
+    async def _preflight(self):
+        self._require_hold()
+        await require_coherence_mutation_admission(self.paths, operation="create")
+
+    async def _ambiguous(self, detail):
+        publication = await raise_global_dirty_barrier_async(
+            self.paths, reason_code="ambiguous_commit_outcome", transaction_id=self.transaction_id,
+            affected_region={"kind": "child_set", "parent_uuid": self.parent_id}, detail="N03 " + detail,
+        )
+        try:
+            await _request_recovery()
+        except Exception:
+            LOGGER.exception("N03 barrier recovery scheduling failed; manual system.cache.refresh required")
+        raise CoherenceBarrierActiveError(
+            "Create outcome is unknown; no fallback was sent. A full system.cache.refresh is required.",
+            dirty_generation=publication.state.generation, reason_code="ambiguous_commit_outcome",
+            transaction_id=self.transaction_id, operation="create",
+        )
+
+    def _dirty(self):
+        if self._committed:
+            self.client._mark_nodes_export_dirty([self.parent_id, *self._affected])
+
+    async def _verify(self, baseline, request, physical, transport, returned_id, original_auth):
+        try:
+            evidence = await self._listing()
+        except (AuthenticationError, APIResponseError) as exc:
+            if original_auth is not None and (isinstance(exc, AuthenticationError) or exc.status_code in (401, 403)):
+                # A1: endpoint and listing both refused authentication, no barrier.
+                await self.client._handle_response(original_auth)
+            return await self._ambiguous("listing_authentication_failure")
+        except (OperationCancelledError, asyncio.CancelledError):
+            raise
+        except Exception:
+            return await self._ambiguous("listing_failure")
+        name = html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create"))
+        note = self.client.encode_for_workflowy_api(request.note, "note", operation="create")
+        verdict = classify_create_attempt(self.parent_id, baseline, evidence, name, note, physical,
+                                           returned_id=returned_id)
+        if verdict.classification == CreateClassification.AMBIGUOUS:
+            return await self._ambiguous(verdict.detail)
+        self._latest = verdict.witness
+        if verdict.classification == CreateClassification.COMMITTED:
+            self._committed = True
+            self._affected.update(verdict.witness.ordered_child_ids)
+            if transport == "llm":
+                row = next(row for row in verdict.witness.rows if row["id"] == verdict.created_ids[0])
+                try:
+                    self.client._apply_create_to_nodes_export_cache(WorkFlowyNode(**row), self.parent_id)
+                except Exception:
+                    LOGGER.exception("N03 verified create patch failed; retaining UUID and dirty fallback")
+            # Mark before any asynchronous dirt publication or cancellation returns.
+            self._dirty()
+            if verdict.external_ids:
+                self._external = True
+                await record_external_additions(self.paths, self.parent_id)
+        return verdict
+
+    async def _joined_verification(self, *args, cancelled=None):
+        """Retain and join verification through raw/task-local cancellation."""
+        from ..client.api_client_core import operation_cancel_scope
+        pending_cancel = cancelled
+        while True:
+            async def verify():
+                if pending_cancel is not None:
+                    with operation_cancel_scope(None):
+                        return await self._verify(*args)
+                return await self._verify(*args)
+            task = asyncio.create_task(verify())
+            while True:
+                try:
+                    verdict = await asyncio.shield(task)
+                    return verdict, pending_cancel
+                except asyncio.CancelledError as exc:
+                    if task.done() and task.cancelled():
+                        pending_cancel = pending_cancel or exc
+                        break
+                    pending_cancel = pending_cancel or exc
+                except OperationCancelledError as exc:
+                    pending_cancel = pending_cancel or exc
+                    break
+
+    async def create(self, request: NodeCreateRequest, placement: PlacementIntent) -> TransitionCreateResult:
+        """Verify singleton identity even with a lost acknowledgement.
+
+        A verified healthy commit proves capability; verified LLM absence alone
+        permits one v1 invocation. Cancellation and independent drift stay neutral
+        or degraded as specified, never a second LLM send.
+        """
+        self._require_hold()
+        if request.parent_id != self.parent_id:
+            raise ValueError("N03 request parent differs from held transaction")
+        await self._preflight()
+        self.client._raise_if_operation_cancelled("create")
+        baseline = await self._baseline()
+        controller = self.client._insert_capability
+        selection = controller.select_for_insert() if self._eligible(request, placement, baseline) else None
+        llm = selection is not None and selection.transport == "llm"
+        try:
+            # Two explicit attempts at most: LLM, then legacy v1 only after absence.
+            transports = ["llm", "v1"] if llm else ["v1"]
+            for transport in transports:
+                stage, result, cancelled, original_auth = SendStage(), None, None, None
+                physical = placement if transport == "llm" else (
+                    PlacementIntent.bottom() if placement.kind == "after" else placement)
+                capability_reason = None
+                try:
+                    if transport == "llm":
+                        result = await LlmInsertAfterTransport(self.client).create(
+                            request, placement, before_send=self._preflight, send_stage=stage)
+                        response = result.llm_response
+                        if response.kind in (LlmResultKind.UNSUPPORTED_ENDPOINT, LlmResultKind.SCHEMA_DRIFT):
+                            capability_reason = response.kind.value
+                        if response.response.status_code in (401, 403):
+                            original_auth = response.response
+                    else:
+                        await self._preflight()
+                        result = await PublicV1CreateTransport(self.client).create(
+                            request, placement, governance_coverage_hint=self.governance_coverage_hint)
+                except (OperationCancelledError, asyncio.CancelledError) as exc:
+                    if transport != "llm" or not stage.dispatch_started:
+                        raise
+                    cancelled = exc
+                except APIResponseError as exc:
+                    if transport != "llm" or not 300 <= exc.status_code < 400:
+                        raise
+                    capability_reason = "unsupported_endpoint"
+                except (httpx.TransportError, NetworkError):
+                    # Only LLM unknown-send errors enter this local classifier.
+                    if transport != "llm" or not stage.dispatch_started:
+                        raise
+                if capability_reason:
+                    controller.record_capability_failure(selection, capability_reason)
+                returned_id = result.returned_nodes[0].id if result and result.returned_nodes else None
+                verdict, cancelled = await self._joined_verification(
+                    baseline, request, physical, transport, returned_id, original_auth, cancelled=cancelled)
+                if cancelled is not None:
+                    raise cancelled
+                self.client._raise_if_operation_cancelled("create")
+                if verdict.classification == CreateClassification.COMMITTED:
+                    if transport == "llm" and (result is None or result.llm_response.kind == LlmResultKind.ACKNOWLEDGED):
+                        # A verified commit proves the actual insert worked even
+                        # when its acknowledgement was lost. Cancellation has
+                        # already propagated above; independent drift stays degraded.
+                        controller.record_success(selection)
+                    rows = verdict.witness.rows
+                    nodes = tuple(WorkFlowyNode(**row) for row in rows if row["id"] in verdict.created_ids)
+                    return TransitionCreateResult(verdict.classification, transport, nodes, verdict.witness,
+                                                  transport == "v1" and placement.kind == "after")
+                baseline = verdict.witness
+                if transport == "v1":
+                    raise NetworkError("N03 v1 invocation was conclusively absent; no outer retry was sent")
+        finally:
+            if selection is not None:
+                controller.record_neutral(selection)
+            self._dirty()
+
+    async def conclude(self, *, relist=False) -> ParentOrderWitness | None:
+        """Return the last observed order, optionally after caller-owned reorder."""
+        self._require_hold()
+        try:
+            if relist:
+                evidence = await self._listing()
+                if not evidence.get("recognized"):
+                    raise NetworkError("N03 conclusion listing lacks order evidence")
+                self._latest = _order(self.parent_id, evidence["rows"])
+                self._affected.update(self._latest.ordered_child_ids)
+            return self._latest
+        finally:
+            self._dirty()
+            self._latest = None

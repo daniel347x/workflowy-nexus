@@ -229,6 +229,7 @@ def _coherence_scope_offenders(sources, *, inventory=True):
         "refresh_authority.py::_write_claim_status": 1, "refresh_authority.py::_acquire_or_join": 1,
         "refresh_authority.py::_own_full_refresh": 1, "refresh_authority.py::run_compat_patch": 1,
         "epoch_publisher.py::publish_epoch": 1,
+        "transition_create.py::record_external_additions": 1,
     }
     if inventory and sites != expected and not os.environ.get("CUT2B_NEUTRALIZE_LOCK_INVENTORY"):
         offenders.append(f"coherence site inventory: {sites}")

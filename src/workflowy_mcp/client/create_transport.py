@@ -20,6 +20,12 @@ from ..models import NodeCreateRequest, WorkFlowyNode
 LLM_DOC_EDIT_PATH = "/api/llm/doc/edit"
 
 
+@dataclass
+class SendStage:
+    """One caller-owned dispatch fact, written only by the governed sender."""
+    dispatch_started: bool = False
+
+
 @dataclass(frozen=True)
 class PlacementIntent:
     """Endpoint-neutral physical placement intent."""
@@ -133,7 +139,7 @@ class PublicV1CreateTransport:
 #   id=mci-n03@llm-insert-after-transport,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=One ordered insert through the supplied client's sole governed sender and configured origin; one name decode and no note decode. Acknowledgement never supplies identity.,
+#   comment=One ordered insert through the sole governed sender and configured origin; one name decode and no note decode. Exposes caller-owned dispatch evidence for cancellation; acknowledgement never supplies identity.,
 # ]
 class LlmInsertAfterTransport:
     """One governed insert-after, without retries, sessions or cache mutation."""
@@ -144,19 +150,24 @@ class LlmInsertAfterTransport:
         self, request: NodeCreateRequest, placement: PlacementIntent, *,
         before_send: Callable[[], Awaitable[None]] | None = None,
         governance_coverage_hint: Any = None,
+        send_stage: SendStage | None = None,
     ) -> TransportCreateResult:
+        """Execute once, passing the attempt's owned cancellation-stage evidence."""
         response = await self.insert_after(
             request.parent_id, placement.predecessor_uuid, [request], before_send=before_send,
+            send_stage=send_stage,
         )
         return TransportCreateResult("llm", placement, llm_response=response)
 
     async def insert_after(
         self, parent_id: str, predecessor_uuid: str, items: Sequence[NodeCreateRequest], *,
         before_send: Callable[[], Awaitable[None]] | None = None,
+        send_stage: SendStage | None = None,
     ) -> LlmInsertResponse:
         """Serialize ordered items once; Layer C supplies eligible references.
 
         N04 owns multi-item acceptance. No count cap or recursive c payload.
+        The holder remains visible to the caller even when cancellation propagates.
         """
         origin = urlsplit(str(self.client.base_url))
         url = urlunsplit((origin.scheme, origin.netloc, LLM_DOC_EDIT_PATH, "", ""))
@@ -171,7 +182,8 @@ class LlmInsertAfterTransport:
             "operations": [{"op": "insert", "after": predecessor_uuid, "items": wire_items}],
         }
         response = await self.client._send_workflowy_write(
-            "POST", url, operation="create", before_send=before_send, json=payload,
+            "POST", url, operation="create", before_send=before_send,
+            _send_stage=send_stage if send_stage is not None else SendStage(), json=payload,
         )
         if response.status_code == 429:
             # Keep the shared rate result, without adding the legacy v1 loop.

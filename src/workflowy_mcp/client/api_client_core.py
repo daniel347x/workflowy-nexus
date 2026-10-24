@@ -1762,7 +1762,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole Workflowy mutating HTTP transport authority: archive guard then account-wide ticket then one optional awaited before_send then breaker/cancellation recheck and one non-redirecting send. Callback failure creates no write task; 3xx is non-retrying APIResponseError. Retains WFB/probe/429 outcomes and raw-response handoff.,
+    #   comment=The sole mutating HTTP authority: archive guard then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1773,9 +1773,13 @@ class WorkFlowyClientCore:
         diagnostic_label: str | None = None,
         diagnostic_context: str = "",
         before_send: Callable[[], Awaitable[None]] | None = None,
+        _send_stage: Any = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        """Acquire, preflight, recheck and send once; never follow/retry redirects."""
+        """Acquire, preflight, recheck, record optional dispatch evidence, send once.
+
+        No redirect replay. The caller-owned stage is untouched before dispatch.
+        """
 
         # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
         # transport refuses loudly when the running operation is augmented
@@ -1807,6 +1811,8 @@ class WorkFlowyClientCore:
         logger = _ClientLogger()
         started = time.monotonic()
         kwargs["follow_redirects"] = False
+        if _send_stage is not None:
+            _send_stage.dispatch_started = True
         send_task = asyncio.create_task(self.client.request(method, url, **kwargs))
         try:
             if diagnostic_label is None:
@@ -3869,13 +3875,16 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.list_nodes,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
+    #   comment=Lists children with unchanged pacing/retries and two-tuple return; an optional private carrier records raw envelope and row presence for held-parent create verification.,
     # ]
-    async def list_nodes(self, request: NodeListRequest, max_retries: int = 10) -> tuple[list[WorkFlowyNode], int]:
+    async def list_nodes(self, request: NodeListRequest, max_retries: int = 10, *, _listing_evidence: dict[str, Any] | None = None) -> tuple[list[WorkFlowyNode], int]:
         """List nodes with optional filtering and exponential backoff retry.
 
         Args:
             request: Node list request
             max_retries: Maximum retry attempts (default 10)
+            _listing_evidence: Private caller-owned raw envelope/row evidence;
+                ordinary callers retain the same result and parsing behavior.
         """
         logger = _ClientLogger()
         retry_count = 0
@@ -3894,6 +3903,17 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     params['parent_id'] = request.parentId
                 response = await self.client.get("/nodes", params=params)
                 response_data: list[Any] | dict[str, Any] = await self._handle_response(response)
+
+                if _listing_evidence is not None:
+                    import copy
+                    raw_rows = response_data if isinstance(response_data, list) else (
+                        response_data.get("nodes") if isinstance(response_data, dict) else None
+                    )
+                    _listing_evidence.clear()
+                    _listing_evidence.update(
+                        recognized=isinstance(raw_rows, list),
+                        rows=copy.deepcopy(raw_rows) if isinstance(raw_rows, list) else (),
+                    )
 
                 # Assuming API returns an array of nodes directly
                 # (Need to verify actual response structure)
