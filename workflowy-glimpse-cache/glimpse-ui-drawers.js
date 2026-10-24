@@ -358,7 +358,7 @@
       pop.appendChild(el('div', 'nx-pop-title', 'Apply · ' + leaf));
       const row = el('div', 'nx-pop-row');
       shortcut = el('input', 'nx-input nx-apply-shortcut'); shortcut.type = 'text'; shortcut.id = 'glimpse-sliceapply-shortcut';
-      shortcut.setAttribute('maxlength', '8'); shortcut.setAttribute('autocomplete', 'off'); shortcut.placeholder = '1 / 2';
+      shortcut.setAttribute('maxlength', '8'); shortcut.setAttribute('autocomplete', 'off'); shortcut.placeholder = '1·2';
       shortcut.setAttribute('aria-label', 'Type 1 to Apply, 2 to Apply and make this tab default, Escape to cancel');
       shortcut.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape' || ev.key === '1' || ev.key === '2') { ev.preventDefault(); ev.stopPropagation(); executeKey(ev.key); return; }
@@ -368,7 +368,7 @@
       shortcut.addEventListener('keyup', (ev) => ev.stopPropagation());
       shortcut.addEventListener('input', () => { const v = shortcut.value || ''; const hit = v.includes('1') ? '1' : (v.includes('2') ? '2' : ''); shortcut.value = ''; if (hit) executeKey(hit); });
       row.appendChild(shortcut);
-      row.appendChild(el('span', 'nx-pop-hint', 'type 1 or 2 to run'));
+      row.appendChild(el('span', 'nx-pop-hint is-inline', 'press 1 or 2 · Esc cancels'));
       pop.appendChild(row);
       const mkCheck = (labelText, title, checked, onChange) => {
         const l = el('label', 'nx-check'); l.title = title;

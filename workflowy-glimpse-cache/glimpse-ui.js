@@ -957,6 +957,11 @@
     initResize(); initSplitter();
     applyLayout();
     window.addEventListener('resize', () => applyLayout());
+    // Narrow deck: the open drawer overlays the Reader (see applyLayout), so a
+    // click in the Reader closes it and the document is reachable again.
+    reader.addEventListener('mousedown', () => {
+      if (S.drawerId && body.getAttribute('data-overlay') === '1') closeDrawer();
+    }, true);
     // Keep a legacy style id around: tests and old code look for it.
     if (!document.getElementById('glimpse-md-dock-style')) {
       const style = el('style'); style.id = 'glimpse-md-dock-style';

@@ -26,6 +26,7 @@
   --nx-bg: #fbfbfc;
   --nx-bg-2: #f1f2f5;
   --nx-bg-3: #e6e8ee;
+  --nx-row-hover: #e9ebf1;
   --nx-fg: #1f2328;
   --nx-fg-2: #5b6370;
   --nx-fg-3: #8a93a0;
@@ -41,6 +42,7 @@
   --nx-bg: #15171b;
   --nx-bg-2: #1c1f25;
   --nx-bg-3: #262a32;
+  --nx-row-hover: #2d333d;
   --nx-fg: #e6e8eb;
   --nx-fg-2: #9aa3b0;
   --nx-fg-3: #6b7482;
@@ -135,8 +137,11 @@
 }
 .nx-deck[data-side="right"] .nx-drawer { border-right: 1px solid var(--nx-line); }
 .nx-drawer[data-open="1"] { display: flex; }
+/* Narrow deck: the drawer overlays the Reader (never wider than the deck); a
+   click in the Reader closes it (glimpse-ui.js), so the document stays reachable. */
 .nx-body[data-overlay="1"] .nx-drawer[data-open="1"] {
   position: absolute; top: 0; bottom: 0; left: 0; z-index: 4; box-shadow: var(--nx-shadow);
+  width: min(300px, 100%); flex-basis: auto;
 }
 .nx-drawer-head {
   display: flex; align-items: center; gap: 6px; padding: 8px 10px 6px 12px;
@@ -215,7 +220,7 @@
   display: flex; align-items: center; gap: 4px; min-height: 26px; padding: 2px 6px 2px 4px; border-radius: 6px;
   cursor: pointer; color: var(--nx-fg);
 }
-.nx-tree-row:hover { background: var(--nx-bg-3); }
+.nx-tree-row:hover { background: var(--nx-row-hover); }
 .nx-tree-row.is-focus { outline: 1px solid var(--nx-accent); outline-offset: -1px; }
 .nx-tree-row.is-open { background: var(--nx-accent-bg); }
 .nx-caret {
@@ -296,7 +301,7 @@
 .nx-deck .glimpse-md-render hr { border-top-color: var(--nx-line); }
 .nx-deck .glimpse-md-render pre.glimpse-md-preview-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .nx-deck .glimpse-md-row-list .glimpse-md-dock-row { color: var(--nx-fg-2); font-size: 12px; padding: 2px 8px 2px 0; border-left: 3px solid transparent; }
-.nx-deck .glimpse-md-row-list .glimpse-md-dock-row:hover { background: var(--nx-bg-3); }
+.nx-deck .glimpse-md-row-list .glimpse-md-dock-row:hover { background: var(--nx-row-hover); color: var(--nx-fg); }
 .nx-deck .glimpse-md-row-list .glimpse-md-dock-row.selected { background: var(--nx-accent-bg); color: var(--nx-fg); border-left-color: var(--nx-accent); }
 .nx-deck .glimpse-md-row-list .glimpse-md-dock-marker { color: var(--nx-accent); }
 .nx-deck .glimpse-md-row-list .glimpse-md-dock-bullet { color: var(--nx-fg-3); }
@@ -313,6 +318,7 @@
 .nx-pop-row { display: flex; align-items: center; gap: 8px; padding: 4px 4px; }
 .nx-pop-row > label { flex: 0 0 86px; color: var(--nx-fg-2); font-size: 11.5px; }
 .nx-pop-hint { font-size: 10.5px; color: var(--nx-fg-3); padding: 0 4px 4px 94px; }
+.nx-pop-hint.is-inline { padding: 0; }
 .nx-pop-hint.is-ok { color: var(--nx-accent); }
 .nx-pop-hint.is-warn { color: var(--nx-warn-fg); }
 .nx-menu-item {
@@ -363,7 +369,7 @@
 
 /* Apply popover */
 .nx-apply-actions .nx-menu-item { padding: 6px 8px; }
-.nx-apply-shortcut { width: 46px; text-align: center; font-family: var(--nx-mono); }
+.nx-apply-shortcut { width: 40px; text-align: center; font-family: var(--nx-mono); font-weight: 600; letter-spacing: 0.08em; }
 
 /* Activity log + jobs (the legacy job painter is re-coloured here) */
 .nx-activity { padding: 0 6px; }

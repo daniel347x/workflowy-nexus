@@ -11190,12 +11190,9 @@
     if (dockedFreezeNoteEl) {
       dockedFreezeNoteEl.style.display = dockedFrozen ? 'block' : 'none';
       dockedFreezeNoteEl.textContent = inSlice
-        ? '\uD83D\uDD12 Slice applied \u2014 a complete, server-rendered document (scroll-free). '
-          + 'Edit / deprecate / re-tag freely in Workflowy; the slice will NOT change underfoot. '
-          + 'To pull in your edits: refresh the nodes cache, then press \u21bb Refresh to re-apply. '
-          + 'Unfreeze to return to the live Workflowy view.'
-        : '\uD83D\uDD12 Frozen \u2014 browsing an in-memory snapshot. '
-          + 'Collapse / scroll / edit freely in Workflowy; the panel will NOT resync until you unfreeze.';
+        ? '\uD83D\uDD12 Slice applied \u2014 a complete, cache-sourced document; Workflowy clicks do not disturb it. '
+          + 'To pull in edits: refresh the nodes cache, then \u21bb Refresh. Unfreeze returns to the live view.'
+        : '\uD83D\uDD12 Frozen \u2014 browsing a snapshot. Collapse, scroll or edit freely in Workflowy; unfreeze to resync.';
     }
     // FIX 1 desync fix (Dan repro, this session): freeze/unfreeze flips whether
     // sort + `since` are ALLOWED (sortSinceAllowedNow reads dockedFrozen /
