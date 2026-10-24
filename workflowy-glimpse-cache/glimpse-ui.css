@@ -375,11 +375,57 @@
 .nx-jobs button { border: 1px solid var(--nx-line) !important; border-radius: 5px !important; background: var(--nx-bg) !important;
   color: var(--nx-fg) !important; padding: 0 6px !important; cursor: pointer; }
 .nx-jobs #glimpse-carto-launch-feedback { color: var(--nx-warn-fg) !important; }
-.nx-sink { display: none; }
+/* The status sink: legacy writers still set display:block on it; it is never shown. */
+.nx-sink { display: none !important; }
 
-/* legacy dialogs (Saved Tabs, Dyn slice, tag mutation, slice help/path) get the deck's surface */
-#glimpse-saved-tabs-popup, #glimpse-dynslice-popup, #glimpse-tagmut-popup, #glimpse-slicehelp-panel, #glimpse-slicepath-popup,
-#glimpse-anchor-family-popup {
-  border-radius: 10px !important; border: 1px solid #3a3f49 !important; box-shadow: 0 14px 40px rgba(0,0,0,0.5) !important;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif !important;
+/* ───────────────────────── dialogs (Saved Tabs, Dyn slice, Tags…, UUID path) ───────────────────────── */
+.nx-backdrop { position: fixed; inset: 0; z-index: 100000; background: rgba(10,12,16,0.28); }
+.nx-dialog {
+  position: fixed; z-index: 100001; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  max-width: 94vw; max-height: 84vh; display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  background: var(--nx-bg); color: var(--nx-fg); border: 1px solid var(--nx-line); border-radius: 10px;
+  box-shadow: var(--nx-shadow); padding: 12px 14px 14px; font-family: var(--nx-font); font-size: 12.5px; line-height: 1.45;
+}
+.nx-dialog-head { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.nx-dialog-title { flex: 1 1 auto; font-weight: 600; font-size: 13px; letter-spacing: 0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-dialog-close { flex: 0 0 auto; font-size: 13px; }
+.nx-dialog-stepper { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--nx-fg-2); flex: 0 0 auto; }
+.nx-dialog-stepper .nx-btn { height: 20px; padding: 0 6px; }
+.nx-dialog-hint { color: var(--nx-fg-2); font-size: 11.5px; flex: 0 0 auto; }
+.nx-dialog-status { font-size: 11.5px; min-height: 1.2em; flex: 0 0 auto; color: var(--nx-fg-2); overflow-wrap: anywhere; }
+.nx-dialog-list { flex: 1 1 auto; overflow-y: auto; max-height: 56vh; border: 1px solid var(--nx-line); border-radius: 8px; padding: 4px; background: var(--nx-bg-2); min-height: 0; }
+.nx-dialog-list .nx-empty { padding: 6px 8px; }
+.nx-dialog-row { display: flex; align-items: flex-start; gap: 8px; padding: 5px 6px; border-radius: 6px; }
+.nx-dialog-row.is-center { align-items: center; }
+.nx-dialog-row + .nx-dialog-row { border-top: 1px solid var(--nx-line); }
+.nx-dialog-row.is-clickable { cursor: pointer; }
+.nx-dialog-row.is-clickable:hover { background: var(--nx-bg-3); }
+.nx-dialog-row input[type="checkbox"] { margin: 3px 0 0; accent-color: var(--nx-accent); flex: 0 0 auto; }
+.nx-dialog-text { flex: 1 1 auto; min-width: 0; }
+.nx-dialog-label { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-dialog-label.is-local { color: var(--nx-fg-2); }
+.nx-dialog-label.is-warn { color: var(--nx-warn-fg); }
+.nx-dialog-label.is-bad { color: var(--nx-danger); }
+.nx-dialog-sub { color: var(--nx-fg-3); font-size: 11px; flex: 0 0 auto; margin-left: 8px; }
+.nx-dialog-detail { font-size: 10.5px; color: var(--nx-fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-dialog-detail.is-ok { color: var(--nx-ok); }
+.nx-dialog-detail.is-warn { color: var(--nx-warn-fg); }
+.nx-dialog-detail.is-bad { color: var(--nx-danger); }
+.nx-dialog-state { font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-dialog-info { font-size: 11.5px; color: var(--nx-warn-fg); background: var(--nx-warn-bg); border-radius: 6px; padding: 4px 8px; margin-bottom: 4px; flex: 0 0 auto; }
+.nx-dialog-foot { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; }
+.nx-spacer { flex: 1 1 auto; }
+.nx-dialog .nx-textarea { font-family: var(--nx-mono); font-size: 11px; flex: 0 0 auto; }
+.nx-dialog-fields { display: grid; grid-template-columns: 90px 1fr; gap: 8px 10px; align-items: center; flex: 0 0 auto; }
+.nx-dialog-fields > label { font-size: 11.5px; color: var(--nx-fg-2); }
+.nx-dialog-fields .nx-input, .nx-dialog-fields .nx-select { width: 100%; }
+.nx-dialog-err { color: var(--nx-danger); font-size: 11.5px; flex: 0 0 auto; }
+.nx-dialog-rootbox { flex: 0 0 auto; padding: 6px 10px; border: 1px solid var(--nx-line); border-radius: 8px; background: var(--nx-bg-2); }
+.nx-dialog-rootbox .nx-drawer-section { padding: 0 0 2px; }
+.nx-dialog-root { font-family: var(--nx-mono); font-size: 11px; color: var(--nx-fg-3); overflow-wrap: anywhere; user-select: text; }
+/* the two cursor pickers (Ctrl+F10 markers, F9 duplicate headings) share the Ctrl+F12 menu's surface */
+#glimpse-marker-picker-popup.nx-float, #glimpse-ambiguous-md-picker-popup.nx-float {
+  position: absolute; z-index: 10000; min-width: 260px; max-width: 560px; padding: 8px;
+  background: var(--nx-bg); color: var(--nx-fg); border: 1px solid var(--nx-line); border-radius: var(--nx-radius);
+  box-shadow: var(--nx-shadow); font-size: 12px; line-height: 1.4;
 }

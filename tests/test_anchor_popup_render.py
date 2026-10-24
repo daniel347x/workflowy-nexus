@@ -147,10 +147,11 @@ def test_closed_deck_has_a_structural_status_sink_guard() -> None:
     ui = UI.read_text(encoding="utf-8")
     css = UI_CSS.read_text(encoding="utf-8")
 
-    assert ".nx-sink { display: none; }" in css
+    # !important: legacy writers still set style.display = 'block' on the sink.
+    assert ".nx-sink { display: none !important; }" in css
     assert "const sink = el('div', 'nx-sink');" in ui
     assert (
-        "new MutationObserver(() => logActivity(sink.textContent))"
+        "new MutationObserver(() => logActivity(sinkText()))"
         ".observe(sink, { childList: true, characterData: true, subtree: true })"
     ) in ui
     assert "uuidNavigatorOutputEl = r.sink;" in client

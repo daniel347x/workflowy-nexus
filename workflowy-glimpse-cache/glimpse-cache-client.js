@@ -943,21 +943,11 @@
     if (markerPickerEl) return markerPickerEl;
     const el = document.createElement('div');
     el.id = 'glimpse-marker-picker-popup';
+    el.className = 'nx-float';
     el.style.position = 'absolute';
     el.style.zIndex = '10000';
-    el.style.minWidth = '240px';
-    el.style.maxWidth = '420px';
-    el.style.padding = '8px 10px';
-    el.style.background = 'rgba(17, 17, 17, 0.96)';
-    el.style.color = '#fff';
-    el.style.fontSize = '12px';
-    el.style.lineHeight = '1.4';
-    el.style.border = '1px solid rgba(102, 179, 255, 0.35)';
-    el.style.borderRadius = '8px';
-    el.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
-    el.style.pointerEvents = 'auto';
     el.style.display = 'none';
-    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
     document.body.appendChild(el);
     markerPickerEl = el;
     return el;
@@ -999,69 +989,28 @@
   function showMarkerTagPickerPopup(projectEl, item, markers) {
     hideUuidTooltip();
     const popup = ensureMarkerPickerPopup();
-    popup.innerHTML = '';
     markerPickerState = { projectEl, item, markers };
-
-    const title = document.createElement('div');
-    title.textContent = 'F10 · Toggle marker tag';
-    title.style.fontWeight = '600';
-    title.style.marginBottom = '6px';
-    popup.appendChild(title);
-
-    markers.forEach((marker, i) => {
-      const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.gap = '8px';
-      row.style.padding = '6px 4px';
-      row.style.borderRadius = '6px';
-      row.style.marginBottom = '2px';
-      row.style.cursor = 'pointer';
-      row.style.background = 'rgba(255, 255, 255, 0.03)';
-      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(102, 179, 255, 0.12)'; });
-      row.addEventListener('mouseleave', () => { row.style.background = 'rgba(255, 255, 255, 0.03)'; });
-      row.addEventListener('click', (evt) => {
-        evt.stopPropagation();
-        const item2 = markerPickerState && markerPickerState.item;
-        hideMarkerPickerPopup();
-        if (item2) toggleMarkerTagOnItem(item2, marker);
-      });
-
-      const keyEl = document.createElement('div');
-      // Keys 1-9 select the first nine; 0 selects the tenth. Beyond ten, the
-      // entry is click-only (no number shown).
-      let keyLabel = '';
-      if (i < 9) keyLabel = String(i + 1);
-      else if (i === 9) keyLabel = '0';
-      else keyLabel = '·';
-      keyEl.textContent = keyLabel;
-      keyEl.style.minWidth = '16px';
-      keyEl.style.fontWeight = '700';
-      keyEl.style.color = '#66b3ff';
-
-      const labelEl = document.createElement('div');
-      labelEl.textContent = '#' + marker;
-      labelEl.style.fontSize = '12px';
-
-      row.appendChild(keyEl);
-      row.appendChild(labelEl);
-      popup.appendChild(row);
+    // Keys 1-9 select the first nine; 0 selects the tenth; beyond ten a row is click-only.
+    const keyFor = (i) => (i < 9 ? String(i + 1) : (i === 9 ? '0' : '·'));
+    // "The Rail": painted by GlimpseUI.renderMenu, the Ctrl+F12 menu's language.
+    GlimpseUI.renderMenu(popup, {
+      title: (GlimpseUI.hotkeyLabel('toggle_marker_tag') || 'Ctrl+F10') + ' · Toggle a marker tag',
+      rows: markers.map((marker, i) => ({
+        key: keyFor(i),
+        label: '#' + marker,
+        onClick: () => {
+          const item2 = markerPickerState && markerPickerState.item;
+          hideMarkerPickerPopup();
+          if (item2) toggleMarkerTagOnItem(item2, marker);
+        },
+      })),
+      footer: markers.length <= 10
+        ? 'Press the number or click · Esc cancels'
+        : 'Press 1-9 / 0 for the first ten, or click any · Esc cancels',
     });
-
-    const footer = document.createElement('div');
-    footer.textContent = markers.length <= 10
-      ? 'Press the number or click · ESC cancels'
-      : 'Press 1-9 / 0 for first ten, or click any · ESC cancels';
-    footer.style.marginTop = '6px';
-    footer.style.fontSize = '10px';
-    footer.style.color = '#999';
-    popup.appendChild(footer);
-
     const rect = projectEl.getBoundingClientRect();
-    const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 18;
-    const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12;
-    popup.style.top = `${top}px`;
-    popup.style.left = `${left}px`;
+    popup.style.top = (window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 18) + 'px';
+    popup.style.left = (window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12) + 'px';
     popup.style.display = 'block';
   }
 
@@ -1090,21 +1039,11 @@
     if (ambiguousMdPickerEl) return ambiguousMdPickerEl;
     const el = document.createElement('div');
     el.id = 'glimpse-ambiguous-md-picker-popup';
+    el.className = 'nx-float';
     el.style.position = 'absolute';
     el.style.zIndex = '10000';
-    el.style.minWidth = '320px';
-    el.style.maxWidth = '560px';
-    el.style.padding = '8px 10px';
-    el.style.background = 'rgba(17, 17, 17, 0.96)';
-    el.style.color = '#fff';
-    el.style.fontSize = '12px';
-    el.style.lineHeight = '1.4';
-    el.style.border = '1px solid rgba(255, 179, 102, 0.45)';
-    el.style.borderRadius = '8px';
-    el.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
-    el.style.pointerEvents = 'auto';
     el.style.display = 'none';
-    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
     document.body.appendChild(el);
     ambiguousMdPickerEl = el;
     return el;
@@ -1160,75 +1099,29 @@
   function showAmbiguousMdPickerPopup(candidates, filePath, nodeId) {
     hideUuidTooltip();
     const popup = ensureAmbiguousMdPickerPopup();
-    popup.innerHTML = '';
     ambiguousMdPickerState = { candidates, filePath, nodeId };
-
-    const title = document.createElement('div');
-    title.textContent = 'F9 \u2014 multiple headings share this path; pick one';
-    title.style.fontWeight = '600';
-    title.style.marginBottom = '6px';
-    popup.appendChild(title);
-
-    candidates.forEach((cand, i) => {
-      const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'baseline';
-      row.style.gap = '8px';
-      row.style.padding = '6px 4px';
-      row.style.borderRadius = '6px';
-      row.style.marginBottom = '2px';
-      row.style.cursor = 'pointer';
-      row.style.background = 'rgba(255, 255, 255, 0.03)';
-      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(255, 179, 102, 0.12)'; });
-      row.addEventListener('mouseleave', () => { row.style.background = 'rgba(255, 255, 255, 0.03)'; });
-      row.addEventListener('click', (evt) => {
-        evt.stopPropagation();
-        const cand2 = ambiguousMdPickerState && Array.isArray(ambiguousMdPickerState.candidates)
-          ? ambiguousMdPickerState.candidates[i]
-          : null;
-        hideAmbiguousMdPickerPopup();
-        if (cand2) dispatchAmbiguousMdSelection(cand2);
-      });
-
-      const keyEl = document.createElement('div');
-      let keyLabel = '';
-      if (i < 9) keyLabel = String(i + 1);
-      else if (i === 9) keyLabel = '0';
-      else keyLabel = '\u2022';
-      keyEl.textContent = keyLabel;
-      keyEl.style.minWidth = '16px';
-      keyEl.style.fontWeight = '700';
-      keyEl.style.color = '#ffb366';
-
-      const labelEl = document.createElement('div');
-      // Show the disk line and a one-line hint (FILEBASE or first content line).
-      const lineStr = (typeof cand.line === 'number' && cand.line > 0) ? `line ${cand.line}` : 'line ?';
-      const hint = (cand.hint || '').toString().trim();
-      labelEl.textContent = hint ? `${lineStr}  \u2014  ${hint}` : lineStr;
-      labelEl.style.fontSize = '12px';
-      labelEl.style.whiteSpace = 'nowrap';
-      labelEl.style.overflow = 'hidden';
-      labelEl.style.textOverflow = 'ellipsis';
-      labelEl.style.maxWidth = '500px';
-
-      row.appendChild(keyEl);
-      row.appendChild(labelEl);
-      popup.appendChild(row);
+    const keyFor = (i) => (i < 9 ? String(i + 1) : (i === 9 ? '0' : '•'));
+    // "The Rail": painted by GlimpseUI.renderMenu, the Ctrl+F12 menu's language.
+    GlimpseUI.renderMenu(popup, {
+      title: (GlimpseUI.hotkeyLabel('open_in_windsurf') || 'F9') + ' · Several headings share this path — pick one',
+      subtitle: String(filePath || ''),
+      rows: candidates.map((cand, i) => ({
+        key: keyFor(i),
+        label: (typeof cand.line === 'number' && cand.line > 0) ? ('line ' + cand.line) : 'line ?',
+        detail: (cand.hint || '').toString().trim(),
+        onClick: () => {
+          const cand2 = (ambiguousMdPickerState && Array.isArray(ambiguousMdPickerState.candidates))
+            ? ambiguousMdPickerState.candidates[i] : null;
+          hideAmbiguousMdPickerPopup();
+          if (cand2) dispatchAmbiguousMdSelection(cand2);
+        },
+      })),
+      footer: candidates.length <= 10
+        ? 'Press the number or click — Esc cancels'
+        : 'Press 1-9 / 0 for the first ten, or click any — Esc cancels',
     });
-
-    const footer = document.createElement('div');
-    footer.textContent = candidates.length <= 10
-      ? 'Press the number or click \u2014 ESC cancels'
-      : 'Press 1-9 / 0 for first ten, or click any \u2014 ESC cancels';
-    footer.style.marginTop = '6px';
-    footer.style.fontSize = '10px';
-    footer.style.color = '#999';
-    popup.appendChild(footer);
-
-    const top = window.scrollY + (lastMousePos ? lastMousePos.y : 120) + 18;
-    const left = window.scrollX + (lastMousePos ? lastMousePos.x : 120) + 12;
-    popup.style.top = `${top}px`;
-    popup.style.left = `${left}px`;
+    popup.style.top = (window.scrollY + (lastMousePos ? lastMousePos.y : 120) + 18) + 'px';
+    popup.style.left = (window.scrollX + (lastMousePos ? lastMousePos.x : 120) + 12) + 'px';
     popup.style.display = 'block';
   }
 
@@ -8247,12 +8140,9 @@
     pop.addEventListener('click', (ev) => ev.stopPropagation());
 
     const header = document.createElement('div');
-    header.style.display = 'flex';
-    header.style.alignItems = 'center';
-    header.style.justifyContent = 'space-between';
-    header.style.marginBottom = '6px';
-    header.style.flex = '0 0 auto';
+    header.className = 'nx-dialog-head';
     const title = document.createElement('div');
+    title.className = 'nx-dialog-title';
     title.textContent = 'Anchors';
     title.style.fontSize = '13px';
     title.style.fontWeight = '600';
@@ -8355,10 +8245,7 @@
     if (favoritesNotice) {
       const notice = document.createElement('div');
       notice.textContent = favoritesNotice;
-      notice.style.color = '#e8c87e';
-      notice.style.fontSize = '11px';
-      notice.style.marginBottom = '6px';
-      notice.style.flex = '0 0 auto';
+      notice.className = 'nx-dialog-info';
       pop.appendChild(notice);
     }
 
@@ -8380,9 +8267,7 @@
     if (!body.children.length) {
       const empty = document.createElement('div');
       empty.textContent = '(none)';
-      empty.style.color = '#888';
-      empty.style.fontSize = '11px';
-      empty.style.padding = '4px 0';
+      empty.className = 'nx-empty';
       body.appendChild(empty);
     }
     pop.appendChild(body);
@@ -9068,55 +8953,27 @@
 
     const backdrop = document.createElement('div');
     backdrop.id = 'glimpse-saved-tabs-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.className = 'nx-backdrop';
     backdrop.addEventListener('click', closeSavedTabsPopup);
 
     const pop = document.createElement('div');
     pop.id = 'glimpse-saved-tabs-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
+    // "The Rail": the dialog wears the deck's surface (glimpse-ui.css .nx-dialog)
+    // and follows its theme; the DOM skeleton below is unchanged.
+    pop.className = 'nx-dialog nx-float';
+    try { pop.setAttribute('data-theme', (typeof GlimpseUI !== 'undefined' && GlimpseUI.themeName) ? GlimpseUI.themeName() : 'light'); } catch (e) { /* ignore */ }
     pop.style.width = '780px';
-    pop.style.maxWidth = '94vw';
-    pop.style.maxHeight = '82vh';
-    pop.style.display = 'flex';
-    pop.style.flexDirection = 'column';
-    pop.style.background = 'rgba(18,18,18,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
-    pop.style.padding = '10px';
-    pop.style.color = '#eee';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     pop.addEventListener('click', (ev) => ev.stopPropagation());
 
     const header = document.createElement('div');
-    header.style.display = 'flex';
-    header.style.alignItems = 'center';
-    header.style.justifyContent = 'space-between';
-    header.style.marginBottom = '6px';
-    header.style.flex = '0 0 auto';
+    header.className = 'nx-dialog-head';
     const title = document.createElement('div');
+    title.className = 'nx-dialog-title';
     title.textContent = 'Saved tabs \u2014 export';
-    title.style.fontSize = '13px';
-    title.style.fontWeight = '600';
-    title.style.color = '#9ecbff';
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
     closeBtn.title = 'Close (Esc)';
-    closeBtn.style.background = 'transparent';
-    closeBtn.style.border = 'none';
-    closeBtn.style.color = '#ccc';
-    closeBtn.style.cursor = 'pointer';
-    closeBtn.style.fontSize = '14px';
+    closeBtn.className = 'nx-iconbtn nx-dialog-close';
     closeBtn.addEventListener('click', closeSavedTabsPopup);
     header.appendChild(title);
     header.appendChild(closeBtn);
@@ -9129,26 +8986,15 @@
       + 'render spec VERBATIM (the \u26A1 button\u2019s own blob). A named tab with no render '
       + 'spec exports \uD83C\uDFF7\uFE0F NAME ONLY (spec null \u2014 the import just sets its tab '
       + 'name); unnamed tabs that cannot export are listed and marked, never silently dropped.';
-    hint.style.color = '#aaa';
-    hint.style.fontSize = '11px';
-    hint.style.marginBottom = '6px';
-    hint.style.flex = '0 0 auto';
+    hint.className = 'nx-dialog-hint';
     pop.appendChild(hint);
 
     const status = document.createElement('div');
-    status.style.fontSize = '11px';
-    status.style.marginBottom = '6px';
-    status.style.flex = '0 0 auto';
+    status.className = 'nx-dialog-status';
     pop.appendChild(status);
 
     const body = document.createElement('div');
-    body.style.flex = '1 1 auto';
-    body.style.overflowY = 'auto';
-    body.style.maxHeight = '56vh';
-    body.style.padding = '4px';
-    body.style.background = 'rgba(255,255,255,0.03)';
-    body.style.border = '1px solid rgba(255,255,255,0.12)';
-    body.style.borderRadius = '4px';
+    body.className = 'nx-dialog-list';
     pop.appendChild(body);
 
     // Selection state keyed by endpoint_id (the contract's row key). Every
@@ -9169,31 +9015,21 @@
     });
 
     const footer = document.createElement('div');
-    footer.style.display = 'flex';
-    footer.style.alignItems = 'center';
-    footer.style.gap = '10px';
-    footer.style.marginTop = '8px';
-    footer.style.flex = '0 0 auto';
+    footer.className = 'nx-dialog-foot';
     pop.appendChild(footer);
 
     const mkBtn = (label, tip) => {
       const b = document.createElement('button');
       b.textContent = label;
       b.title = tip;
-      b.style.background = 'transparent';
-      b.style.border = '1px solid #555';
-      b.style.borderRadius = '3px';
-      b.style.color = '#9ecbff';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '11px';
-      b.style.padding = '2px 8px';
+      b.className = 'nx-btn';
       return b;
     };
     const copyBtn = mkBtn('Copy JSON', 'Copy the selected tabs to the clipboard as the canonical saved-tabs JSON array. Shift+click = download the SAME bytes as a timestamped .json file (the house click/Shift+click idiom).');
     const allBtn = mkBtn('Select All', 'Check every exportable tab.');
     const noneBtn = mkBtn('Select None', 'Uncheck every tab.');
     const spacer = document.createElement('span');
-    spacer.style.flex = '1 1 auto';
+    spacer.className = 'nx-spacer';
     footer.appendChild(allBtn);
     footer.appendChild(noneBtn);
     footer.appendChild(spacer);
@@ -9210,16 +9046,11 @@
         ? c.row.endpoint_id : ('tab-' + String(c.row.tab_id));
       const el = document.createElement('div');
       el.setAttribute('data-endpoint-id', key);
-      el.style.display = 'flex';
-      el.style.alignItems = 'flex-start';
-      el.style.gap = '6px';
-      el.style.padding = '3px 2px';
-      el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      el.className = 'nx-dialog-row';
       if (!c.selectable) el.style.opacity = '0.62';
 
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.style.marginTop = '2px';
       cb.disabled = !c.selectable;
       cb.checked = c.selectable && selected.has(key);
       cb.addEventListener('change', () => {
@@ -9229,15 +9060,10 @@
       });
 
       const textCol = document.createElement('div');
-      textCol.style.flex = '1 1 auto';
-      textCol.style.minWidth = '0';
+      textCol.className = 'nx-dialog-text';
       const nameLine = document.createElement('div');
       nameLine.textContent = savedTabsRowDisplayName(c.row);
-      nameLine.style.fontSize = '12px';
-      nameLine.style.color = '#eee';
-      nameLine.style.whiteSpace = 'nowrap';
-      nameLine.style.overflow = 'hidden';
-      nameLine.style.textOverflow = 'ellipsis';
+      nameLine.className = 'nx-dialog-label';
       const detailLine = document.createElement('div');
       const specKind = (c.cls.exportable && c.row.result && c.row.result.render_spec)
         ? savedTabsSpecKind(c.row.result.render_spec) : '';
@@ -9247,11 +9073,7 @@
           ? ('\uD83C\uDFF7\uFE0F name only (no render spec \u2014 the import just sets its tab name) \u2014 ' + c.cls.reason)
           : ('\u26A0 NOT exportable \u2014 ' + c.cls.reason)))
         + (c.row.url ? '  \u00B7  ' + c.row.url : '');
-      detailLine.style.fontSize = '10px';
-      detailLine.style.color = c.cls.exportable ? '#8a9' : (c.nameOnly ? '#d8c690' : '#e0a060');
-      detailLine.style.whiteSpace = 'nowrap';
-      detailLine.style.overflow = 'hidden';
-      detailLine.style.textOverflow = 'ellipsis';
+      detailLine.className = 'nx-dialog-detail ' + (c.cls.exportable ? 'is-ok' : (c.nameOnly ? 'is-warn' : 'is-bad'));
       textCol.appendChild(nameLine);
       textCol.appendChild(detailLine);
 
@@ -9263,9 +9085,7 @@
     if (!rowEls.length) {
       const empty = document.createElement('div');
       empty.textContent = '(no Workflowy tabs found)';
-      empty.style.color = '#888';
-      empty.style.fontSize = '11px';
-      empty.style.padding = '4px 0';
+      empty.className = 'nx-empty';
       body.appendChild(empty);
     }
 
@@ -9633,55 +9453,27 @@
 
     const backdrop = document.createElement('div');
     backdrop.id = 'glimpse-saved-tabs-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.className = 'nx-backdrop';
     backdrop.addEventListener('click', closeSavedTabsPopup);
 
     const pop = document.createElement('div');
     pop.id = 'glimpse-saved-tabs-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
+    // "The Rail": the dialog wears the deck's surface (glimpse-ui.css .nx-dialog)
+    // and follows its theme; the DOM skeleton below is unchanged.
+    pop.className = 'nx-dialog nx-float';
+    try { pop.setAttribute('data-theme', (typeof GlimpseUI !== 'undefined' && GlimpseUI.themeName) ? GlimpseUI.themeName() : 'light'); } catch (e) { /* ignore */ }
     pop.style.width = '780px';
-    pop.style.maxWidth = '94vw';
-    pop.style.maxHeight = '82vh';
-    pop.style.display = 'flex';
-    pop.style.flexDirection = 'column';
-    pop.style.background = 'rgba(18,18,18,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
-    pop.style.padding = '10px';
-    pop.style.color = '#eee';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     pop.addEventListener('click', (ev) => ev.stopPropagation());
 
     const header = document.createElement('div');
-    header.style.display = 'flex';
-    header.style.alignItems = 'center';
-    header.style.justifyContent = 'space-between';
-    header.style.marginBottom = '6px';
-    header.style.flex = '0 0 auto';
+    header.className = 'nx-dialog-head';
     const title = document.createElement('div');
+    title.className = 'nx-dialog-title';
     title.textContent = 'Saved tabs \u2014 import';
-    title.style.fontSize = '13px';
-    title.style.fontWeight = '600';
-    title.style.color = '#9ecbff';
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
     closeBtn.title = 'Close (Esc)';
-    closeBtn.style.background = 'transparent';
-    closeBtn.style.border = 'none';
-    closeBtn.style.color = '#ccc';
-    closeBtn.style.cursor = 'pointer';
-    closeBtn.style.fontSize = '14px';
+    closeBtn.className = 'nx-iconbtn nx-dialog-close';
     closeBtn.addEventListener('click', closeSavedTabsPopup);
     // Inter-tab delay stepper (U01, Dan): the saved_tabs_drive_delay_seconds
     // extension option, adjustable here without the Options page. Reads the
@@ -9690,11 +9482,7 @@
     // the ONE clamp authority (GlimpseHotkeys.mergeExtensionSettings). Live
     // during a drive: the running drive re-reads the value at its next gap.
     const delayCtl = document.createElement('span');
-    delayCtl.style.display = 'inline-flex';
-    delayCtl.style.alignItems = 'center';
-    delayCtl.style.gap = '4px';
-    delayCtl.style.fontSize = '11px';
-    delayCtl.style.color = '#aaa';
+    delayCtl.className = 'nx-dialog-stepper';
     delayCtl.title = 'Pause between opening one tab and the next during a drive '
       + '(extension option saved_tabs_drive_delay_seconds, default 5 s, 0\u201360; also '
       + 'on the extension Options page). A change takes effect at the next tab, even mid-drive.';
@@ -9710,14 +9498,7 @@
       const b = document.createElement('button');
       b.textContent = glyph;
       b.title = tip;
-      b.style.background = 'transparent';
-      b.style.border = '1px solid #555';
-      b.style.borderRadius = '3px';
-      b.style.color = '#9ecbff';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '11px';
-      b.style.padding = '0 5px';
-      b.style.lineHeight = '1.4';
+      b.className = 'nx-btn is-ghost';
       b.addEventListener('click', () => {
         if (typeof GlimpseHotkeys === 'undefined' || !GlimpseHotkeys.mergeExtensionSettings) return;
         const cur = readDelay();
@@ -9747,8 +9528,8 @@
     const help = document.createElement('div');
     help.textContent = 'Paste the saved-tabs JSON (the array the Export button copied), load it '
       + 'From file\u2026, or pull the Latest from dock (the last-used Anchor Dock\u2019s newest '
-      + '"' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs \u2014 pick the dock via the widget\u2019s '
-      + 'Pick dock button). Then click an entry to apply it to THIS tab\u2019s modal \u2014 or tick '
+      + '"' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs \u2014 pick the dock via the Tabs drawer\u2019s '
+      + 'Pick dock button). Then click an entry to apply it to THIS tab\u2019s Reader \u2014 or tick '
       + 'entries and click Go to DRIVE them: one NEW tab per ticked entry (sequential), '
       + 'each named by its saved alias, each modal loading its saved render \u2014 this tab '
       + 'stays the progress console. Cancel stops the drive IMMEDIATELY (tabs already '
@@ -9759,32 +9540,18 @@
       + 'never fails the import. A saved page url (older exports carry one) is IGNORED \u2014 '
       + 'driven tabs open at plain workflowy.com and then load the saved render; '
       + 'slice entries are pre-validated against this browser\u2019s slice-group definitions.';
-    help.style.color = '#aaa';
-    help.style.fontSize = '11px';
-    help.style.marginBottom = '6px';
-    help.style.flex = '0 0 auto';
+    help.className = 'nx-dialog-hint';
     pop.appendChild(help);
 
     const ta = document.createElement('textarea');
     ta.rows = 6;
     ta.placeholder = 'Paste the saved-tabs JSON here — a [{ alias, title, url, spec }, …] array, '
       + 'a single { alias, title, url, spec } entry, or one bare render_spec blob…';
-    ta.style.width = '100%';
-    ta.style.boxSizing = 'border-box';
-    ta.style.fontSize = '11px';
-    ta.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    ta.style.padding = '4px';
-    // Explicit dark-on-white (the popup's color:#eee would make typed text
-    // invisible otherwise — same pin as the widget's alias/UUID inputs).
-    ta.style.color = '#000';
-    ta.style.background = '#fff';
-    ta.style.flex = '0 0 auto';
+    ta.className = 'nx-textarea';
     pop.appendChild(ta);
 
     const status = document.createElement('div');
-    status.style.fontSize = '11px';
-    status.style.margin = '6px 0';
-    status.style.flex = '0 0 auto';
+    status.className = 'nx-dialog-status';
     const dialogStatus = (msg, ok) => {
       status.textContent = msg || '';
       status.style.color = (ok === undefined) ? '#aaa' : (ok ? '#7ec87e' : '#e08a8a');
@@ -9792,21 +9559,12 @@
     pop.appendChild(status);
 
     const btnRow = document.createElement('div');
-    btnRow.style.display = 'flex';
-    btnRow.style.gap = '10px';
-    btnRow.style.marginTop = '6px';
-    btnRow.style.flex = '0 0 auto';
+    btnRow.className = 'nx-dialog-foot';
     const mkBtn = (label, tip) => {
       const b = document.createElement('button');
       b.textContent = label;
       b.title = tip;
-      b.style.background = 'transparent';
-      b.style.border = '1px solid #555';
-      b.style.borderRadius = '3px';
-      b.style.color = '#9ecbff';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '11px';
-      b.style.padding = '2px 8px';
+      b.className = 'nx-btn';
       return b;
     };
     const pasteBtn = mkBtn('Paste', 'Read the clipboard into the box (or just Ctrl+V).');
@@ -9820,14 +9578,8 @@
     pop.appendChild(btnRow);
 
     const body = document.createElement('div');
-    body.style.flex = '1 1 auto';
-    body.style.overflowY = 'auto';
+    body.className = 'nx-dialog-list';
     body.style.maxHeight = '34vh';
-    body.style.marginTop = '8px';
-    body.style.padding = '4px';
-    body.style.background = 'rgba(255,255,255,0.03)';
-    body.style.border = '1px solid rgba(255,255,255,0.12)';
-    body.style.borderRadius = '4px';
     body.style.display = 'none';
     pop.appendChild(body);
 
@@ -9837,16 +9589,13 @@
     // runs (per-entry state rows + Cancel); the single-entry row-click apply
     // is untouched (§9.2-6a).
     const driveFooter = document.createElement('div');
+    driveFooter.className = 'nx-dialog-foot';
     driveFooter.style.display = 'none';
-    driveFooter.style.alignItems = 'center';
-    driveFooter.style.gap = '10px';
-    driveFooter.style.marginTop = '8px';
-    driveFooter.style.flex = '0 0 auto';
     pop.appendChild(driveFooter);
     const driveAllBtn = mkBtn('Select All', 'Tick every drivable entry \u2014 full-spec and \uD83C\uDFF7\uFE0F name-only (greyed rows can never be driven).');
     const driveNoneBtn = mkBtn('Select None', 'Untick every entry.');
     const driveSpacer = document.createElement('span');
-    driveSpacer.style.flex = '1 1 auto';
+    driveSpacer.className = 'nx-spacer';
     const driveCancelBtn = mkBtn('Cancel', 'Stop the drive NOW: the entry in flight is interrupted (its tab stays open) and the rest are reported skipped-cancelled; the list then becomes editable again. Posts saved_tabs_drive_cancel ONCE, then disables.');
     const driveGoBtn = mkBtn('Go (0)', 'Drive the ticked entries: one NEW tab per entry, sequential, each named by its saved alias and loading its saved render — this tab stays the progress console. Tabs open at plain workflowy.com (any saved page url is ignored) in the drive window — the previous drive\u2019s window when it is still open, otherwise a new one. Duplicate non-empty aliases inside the selection refuse the drive.');
     driveCancelBtn.style.display = 'none';
@@ -9996,9 +9745,7 @@
         const empty = document.createElement('div');
         empty.textContent = 'No "' + SAVED_TABS_DOCK_RUN_PREFIX + '" Anchor Points '
           + 'under dock "' + dockLabel + '".';
-        empty.style.color = '#888';
-        empty.style.fontSize = '11px';
-        empty.style.padding = '4px 0';
+        empty.className = 'nx-empty';
         body.appendChild(empty);
         dialogStatus('\u26A0 No matching runs under dock "' + dockLabel + '" \u2014 nothing '
           + 'was applied. (Widget dock-save ships after the 3d ruling; until then an '
@@ -10008,13 +9755,10 @@
       }
       scan.runs.forEach((run) => {
         const el = document.createElement('div');
-        el.style.padding = '4px 2px';
-        el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-        el.style.cursor = 'pointer';
+        el.className = 'nx-dialog-row is-clickable';
         const labelLine = document.createElement('div');
         labelLine.textContent = '\uD83D\uDDD3 ' + run.name;
-        labelLine.style.fontSize = '12px';
-        labelLine.style.color = '#eee';
+        labelLine.className = 'nx-dialog-label';
         const detailLine = document.createElement('div');
         const when = (run.created != null)
           ? new Date(run.created * 1000).toLocaleString()
@@ -10023,13 +9767,13 @@
             : 'no timestamp');
         detailLine.textContent = 'created: ' + when + '  \u00B7  ' + run.uuid.slice(0, 8)
           + '  \u00B7  click to load its entries';
-        detailLine.style.fontSize = '10px';
-        detailLine.style.color = '#889';
-        el.appendChild(labelLine);
-        el.appendChild(detailLine);
+        detailLine.className = 'nx-dialog-detail';
+        const runText = document.createElement('div');
+        runText.className = 'nx-dialog-text';
+        runText.appendChild(labelLine);
+        runText.appendChild(detailLine);
+        el.appendChild(runText);
         el.title = 'Load this dock run\u2019s saved-tabs payload and list its entries.';
-        el.addEventListener('mouseenter', () => { el.style.background = 'rgba(158,203,255,0.10)'; });
-        el.addEventListener('mouseleave', () => { el.style.background = 'transparent'; });
         el.addEventListener('click', async () => {
           dialogStatus('Loading "' + run.name + '"\u2026');
           const got = await requestSavedTabsDockRunPayload(run.uuid);
@@ -10070,9 +9814,7 @@
         body.style.display = 'block';
         const empty = document.createElement('div');
         empty.textContent = 'Parsed 0 entries — nothing to apply.';
-        empty.style.color = '#888';
-        empty.style.fontSize = '11px';
-        empty.style.padding = '4px 0';
+        empty.className = 'nx-empty';
         body.appendChild(empty);
         dialogStatus('Parsed 0 entries.', false);
         return;
@@ -10097,13 +9839,7 @@
         const info = document.createElement('div');
         info.textContent = '\uD83C\uDFF7\uFE0F These don\u2019t have a saved specification, so they will be '
           + 'imported simply to set the target tab name.';
-        info.style.fontSize = '11px';
-        info.style.color = '#d8c690';
-        info.style.background = 'rgba(216,198,144,0.08)';
-        info.style.border = '1px solid rgba(216,198,144,0.30)';
-        info.style.borderRadius = '3px';
-        info.style.padding = '3px 6px';
-        info.style.marginBottom = '4px';
+        info.className = 'nx-dialog-info';
         body.appendChild(info);
       }
       entries.forEach((entry, entryIndex) => {
@@ -10111,18 +9847,13 @@
         const drivable = entry.valid || nameOnly;
         const el = document.createElement('div');
         el.setAttribute('data-entry-index', String(entryIndex));
-        el.style.display = 'flex';
-        el.style.alignItems = 'flex-start';
-        el.style.gap = '6px';
-        el.style.padding = '3px 2px';
-        el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+        el.className = 'nx-dialog-row';
         // The drive checkbox: UNCHECKED by default (a drive is opt-in — U8);
         // an invalid entry can never be driven (disabled — the export-popup
         // idiom). Ticking NEVER applies — the row's text click still does
         // (§9.2-6a); the checkbox's own click must not bubble into it.
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.style.marginTop = '2px';
         cb.disabled = !drivable;
         cb.checked = false;
         cb.title = entry.valid
@@ -10137,14 +9868,12 @@
           refreshGoLabel();
         });
         const textCol = document.createElement('div');
-        textCol.style.flex = '1 1 auto';
-        textCol.style.minWidth = '0';
+        textCol.className = 'nx-dialog-text';
         const labelLine = document.createElement('div');
         labelLine.textContent = nameOnly
           ? ('\uD83C\uDFF7\uFE0F ' + entry.alias.trim())
           : ((entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry));
-        labelLine.style.fontSize = '12px';
-        labelLine.style.color = entry.valid ? '#eee' : (nameOnly ? '#d8c690' : '#e0a060');
+        labelLine.className = 'nx-dialog-label' + (entry.valid ? '' : (nameOnly ? ' is-warn' : ' is-bad'));
         // U02 follow-up (Dan): the tab's SAVED NAME — its alias, the name the
         // drive gives the new tab — in parentheses to the RIGHT of the label
         // (the label itself stays exactly as it was). Shown only when it adds
@@ -10154,7 +9883,7 @@
         if (!nameOnly && savedName && savedName !== savedTabsEntryLabel(entry)) {
           const nameSpan = document.createElement('span');
           nameSpan.textContent = '  (' + savedName + ')';
-          nameSpan.style.color = '#9ecbff';
+          nameSpan.className = 'nx-dialog-sub';
           nameSpan.title = 'The tab\u2019s saved name \u2014 a driven tab opens with this name.';
           labelLine.appendChild(nameSpan);
         }
@@ -10167,28 +9896,19 @@
         if (entry.url) detailBits.push(entry.url);
         const detailLine = document.createElement('div');
         detailLine.textContent = detailBits.join('  \u00B7  ');
-        detailLine.style.fontSize = '10px';
-        detailLine.style.color = '#889';
-        detailLine.style.whiteSpace = 'nowrap';
-        detailLine.style.overflow = 'hidden';
-        detailLine.style.textOverflow = 'ellipsis';
+        detailLine.className = 'nx-dialog-detail';
         // The drive-state line: hidden until this dialog becomes the console.
         const stateEl = document.createElement('div');
-        stateEl.style.fontSize = '10px';
+        stateEl.className = 'nx-dialog-state';
         stateEl.style.display = 'none';
-        stateEl.style.whiteSpace = 'nowrap';
-        stateEl.style.overflow = 'hidden';
-        stateEl.style.textOverflow = 'ellipsis';
         textCol.appendChild(labelLine);
         textCol.appendChild(detailLine);
         textCol.appendChild(stateEl);
         el.appendChild(cb);
         el.appendChild(textCol);
         if (entry.valid) {
-          el.style.cursor = 'pointer';
-          el.title = 'Click to apply this saved tab to THIS tab\u2019s modal (full document; saved focus dropped).';
-          el.addEventListener('mouseenter', () => { el.style.background = 'rgba(158,203,255,0.10)'; });
-          el.addEventListener('mouseleave', () => { el.style.background = 'transparent'; });
+          el.className = 'nx-dialog-row is-clickable';
+          el.title = 'Click to apply this saved tab to THIS tab\u2019s Reader (full document; saved focus dropped).';
           el.addEventListener('click', () => {
             // Admission FIRST (pre-validation refusal keeps the dialog open so
             // another entry can be tried); on admission, close + minimize (the
@@ -10947,64 +10667,31 @@
 
     const backdrop = document.createElement('div');
     backdrop.id = 'glimpse-saved-tabs-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.className = 'nx-backdrop';
     backdrop.addEventListener('click', closeSavedTabsPopup);
 
     const pop = document.createElement('div');
     pop.id = 'glimpse-saved-tabs-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
+    // "The Rail": the dialog wears the deck's surface (glimpse-ui.css .nx-dialog)
+    // and follows its theme; the DOM skeleton below is unchanged.
+    pop.className = 'nx-dialog nx-float';
+    try { pop.setAttribute('data-theme', (typeof GlimpseUI !== 'undefined' && GlimpseUI.themeName) ? GlimpseUI.themeName() : 'light'); } catch (e) { /* ignore */ }
     pop.style.width = '780px';
-    pop.style.maxWidth = '94vw';
-    pop.style.maxHeight = '82vh';
-    pop.style.display = 'flex';
-    pop.style.flexDirection = 'column';
-    pop.style.background = 'rgba(18,18,18,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
-    pop.style.padding = '10px';
-    pop.style.color = '#eee';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     pop.addEventListener('click', (ev) => ev.stopPropagation());
 
     const header = document.createElement('div');
-    header.style.display = 'flex';
-    header.style.alignItems = 'center';
-    header.style.justifyContent = 'space-between';
-    header.style.marginBottom = '6px';
-    header.style.flex = '0 0 auto';
+    header.className = 'nx-dialog-head';
     const title = document.createElement('div');
+    title.className = 'nx-dialog-title';
     title.textContent = 'Saved tabs \u2014 pick the last-used Anchor Dock';
-    title.style.fontSize = '13px';
-    title.style.fontWeight = '600';
-    title.style.color = '#9ecbff';
     const headerControls = document.createElement('span');
-    headerControls.style.display = 'inline-flex';
-    headerControls.style.alignItems = 'center';
-    headerControls.style.gap = '8px';
+    headerControls.className = 'nx-actions';
     const showLocalActive = !!showLocalAnchors;
     const favoritesOnlyActive = !!favoritesOnly;
     const showLocalBtn = document.createElement('button');
-    showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
-    showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors — the Anchors-popup precedent.';
-    showLocalBtn.style.background = 'transparent';
-    showLocalBtn.style.border = '1px solid #555';
-    showLocalBtn.style.borderRadius = '3px';
-    showLocalBtn.style.color = showLocalActive ? '#fc9' : '#aaa';
-    showLocalBtn.style.borderColor = showLocalActive ? '#fc9' : '#555';
-    showLocalBtn.style.cursor = 'pointer';
-    showLocalBtn.style.fontSize = '10px';
-    showLocalBtn.style.padding = '1px 6px';
+    showLocalBtn.textContent = 'Local';
+    showLocalBtn.title = 'Include local (hidden) Docks — the Anchors drawer’s Local toggle.';
+    showLocalBtn.className = 'nx-btn' + (showLocalActive ? ' is-on' : '');
     showLocalBtn.addEventListener('click', () => {
       closeSavedTabsPopup();
       // Carry the current favorites state so the two toggles never reset
@@ -11021,16 +10708,9 @@
     // shortlist browser). Server needs nothing: favorites_only:true already
     // returns the shortlist plus favorites_fallback + favorites_notice.
     const favoritesBtn = document.createElement('button');
-    favoritesBtn.textContent = favoritesOnlyActive ? 'Favorites only: ON' : 'Favorites only: OFF';
+    favoritesBtn.textContent = 'Favorites';
     favoritesBtn.title = 'Toggle between the ⭐ favorites shortlist and the full Dock inventory. Not saved; the picker opens on the full inventory by default.';
-    favoritesBtn.style.background = 'transparent';
-    favoritesBtn.style.border = '1px solid #555';
-    favoritesBtn.style.borderRadius = '3px';
-    favoritesBtn.style.color = favoritesOnlyActive ? '#fc9' : '#aaa';
-    favoritesBtn.style.borderColor = favoritesOnlyActive ? '#fc9' : '#555';
-    favoritesBtn.style.cursor = 'pointer';
-    favoritesBtn.style.fontSize = '10px';
-    favoritesBtn.style.padding = '1px 6px';
+    favoritesBtn.className = 'nx-btn' + (favoritesOnlyActive ? ' is-on' : '');
     favoritesBtn.addEventListener('click', () => {
       closeSavedTabsPopup();
       openSavedTabsDockPicker({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive });
@@ -11038,11 +10718,7 @@
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
     closeBtn.title = 'Close (Esc)';
-    closeBtn.style.background = 'transparent';
-    closeBtn.style.border = 'none';
-    closeBtn.style.color = '#ccc';
-    closeBtn.style.cursor = 'pointer';
-    closeBtn.style.fontSize = '14px';
+    closeBtn.className = 'nx-iconbtn nx-dialog-close';
     closeBtn.addEventListener('click', closeSavedTabsPopup);
     headerControls.appendChild(showLocalBtn);
     headerControls.appendChild(favoritesBtn);
@@ -11061,10 +10737,7 @@
         ? '  Currently remembered: ' + (remembered.name || remembered.uuid)
           + ' (' + remembered.uuid.slice(0, 8) + ').'
         : '');
-    hint.style.color = '#aaa';
-    hint.style.fontSize = '11px';
-    hint.style.marginBottom = '6px';
-    hint.style.flex = '0 0 auto';
+    hint.className = 'nx-dialog-hint';
     pop.appendChild(hint);
 
     // Server-composed favorites notice (the zero-favorites fallback
@@ -11077,10 +10750,7 @@
     if (favoritesNotice) {
       const notice = document.createElement('div');
       notice.textContent = favoritesNotice;
-      notice.style.color = '#e8c87e';
-      notice.style.fontSize = '11px';
-      notice.style.marginBottom = '6px';
-      notice.style.flex = '0 0 auto';
+      notice.className = 'nx-dialog-info';
       pop.appendChild(notice);
     }
 
@@ -11104,12 +10774,8 @@
         const nameStr = String((node && node.name) || '(unnamed)')
           + ((node && node.is_local) ? '  [local]' : '');
         const row = document.createElement('div');
-        row.style.display = 'flex';
-        row.style.alignItems = 'center';
-        row.style.padding = '2px 2px';
-        row.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-        row.style.cursor = id ? 'pointer' : 'default';
-        row.style.paddingLeft = (2 + (depth * 16)) + 'px';
+        row.className = 'nx-dialog-row is-center' + (id ? ' is-clickable' : '');
+        row.style.paddingLeft = (6 + (depth * 16)) + 'px';
         const nameEl = document.createElement('span');
         // ⭐ paints before [local] (the server compact render's ⭐-before-Ⓛ
         // order, the _renderAnchorTreeInto precedent) and stays OUT of
@@ -11120,25 +10786,14 @@
           + ((node && node.is_favorite) ? ' ⭐' : '')
           + ((node && node.is_local) ? '  [local]' : '');
         nameEl.style.fontSize = '11px';
-        nameEl.style.color = (node && node.is_local) ? '#8ac' : '#e8c87e';
-        nameEl.style.flex = '1 1 auto';
-        nameEl.style.minWidth = '80px';
-        nameEl.style.overflow = 'hidden';
-        nameEl.style.textOverflow = 'ellipsis';
-        nameEl.style.whiteSpace = 'nowrap';
+        nameEl.className = 'nx-dialog-label nx-dialog-text' + ((node && node.is_local) ? ' is-local' : '');
         nameEl.title = id ? ('Click to make this your last-used Saved-Tabs dock: ' + nameStr) : nameStr;
         row.appendChild(nameEl);
         const uuidEl = document.createElement('span');
         uuidEl.textContent = id.slice(0, 8);
-        uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
-        uuidEl.style.fontSize = '10px';
-        uuidEl.style.color = '#9cf';
-        uuidEl.style.flex = '0 0 auto';
-        uuidEl.style.marginLeft = '8px';
+        uuidEl.className = 'nx-mono nx-dialog-sub';
         row.appendChild(uuidEl);
         if (id) {
-          row.addEventListener('mouseenter', () => { row.style.background = 'rgba(158,203,255,0.10)'; });
-          row.addEventListener('mouseleave', () => { row.style.background = 'transparent'; });
           row.addEventListener('click', () => {
             const ok = savedTabsWriteLastDock(localStorage, { uuid: id, name: String((node && node.name) || '') });
             closeSavedTabsPopup();
@@ -11165,9 +10820,7 @@
     if (!body.children.length) {
       const empty = document.createElement('div');
       empty.textContent = '(no Anchor Docks returned by the server)';
-      empty.style.color = '#888';
-      empty.style.fontSize = '11px';
-      empty.style.padding = '4px 0';
+      empty.className = 'nx-empty';
       body.appendChild(empty);
     }
 
@@ -15237,6 +14890,7 @@
       },
       bindJobsHost: (hostEl) => { cartoJobsEl = hostEl; },
       resolveUuidPath: (uuid) => { uuidNavigatorFullMode = true; requestUuidPath(uuid); },
+      extractUuid: extractUuidFromText,
       wsOpen,
     };
   }
@@ -18508,274 +18162,118 @@
   //   role=function openDynamicSliceGroupDialog(row),
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Floating dialog for the Dynamic Slice Group feature. When row is non-null, the root UUID + name are shown as static text and all fields are enabled. When row is null (multi-select or no selection), the fields are DISABLED and only the recent entries list at the bottom is interactive — clicking a recent entry pre-populates the fields, updates the static root text, and re-enables everything. On Submit: builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, saves the definition to localStorage (_saveDynSliceRecent), builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter = Submit.,
+  //   comment=The Dynamic slice dialog, built in the deck's dialog language (GlimpseUI.el/btn/iconBtn; .nx-dialog in glimpse-ui.css; themed through data-theme). When row is non-null, the root UUID + name are shown read-only and all fields are enabled. When row is null (multi-select or no selection), the fields are DISABLED and only the Recent list at the bottom is interactive — clicking a recent entry pre-populates the fields, updates the root box, and re-enables everything. On Render: builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, saves the definition to localStorage (_saveDynSliceRecent), builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter = Render.,
   // ]
   function openDynamicSliceGroupDialog(row) {
     closeDynamicSliceGroupDialog();
+    const UI = (typeof GlimpseUI !== 'undefined') ? GlimpseUI : null;
+    if (!UI) return;
+    const { el, btn, iconBtn } = UI;
 
-    // State: the current root UUID + name (may be swapped by a recent entry click).
-    var currentRootUuid = (row && row.uuid) ? String(row.uuid) : '';
-    var currentRootName = (row && row.text) ? String(row.text).slice(0, 80) : '(no root selected)';
-    var fieldsEnabled = !!(row && row.uuid); // disabled when row is null
+    // State: the current root UUID + name (a Recent entry click may swap them).
+    let currentRootUuid = (row && row.uuid) ? String(row.uuid) : '';
+    let currentRootName = (row && row.text) ? String(row.text).slice(0, 80) : '(no root selected)';
+    let fieldsEnabled = !!(row && row.uuid); // disabled when row is null
+    let sortDir = 'asc';
 
-    var backdrop = document.createElement('div');
+    const backdrop = el('div', 'nx-backdrop');
     backdrop.id = 'glimpse-dynslice-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
     backdrop.addEventListener('click', closeDynamicSliceGroupDialog);
-
-    var pop = document.createElement('div');
+    const pop = el('div', 'nx-dialog nx-float');
     pop.id = 'glimpse-dynslice-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
-    pop.style.background = 'rgba(20,20,20,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '8px';
-    pop.style.padding = '12px';
-    pop.style.boxShadow = '0 6px 24px rgba(0,0,0,0.6)';
-    pop.style.width = '460px';
-    pop.style.maxWidth = '92vw';
-    pop.style.maxHeight = '86vh';
-    pop.style.overflowY = 'auto';
-    pop.style.color = '#e8eaed';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    pop.style.fontSize = '12px';
-    pop.style.lineHeight = '1.5';
-    pop.addEventListener('click', function (ev) { ev.stopPropagation(); });
+    pop.setAttribute('data-theme', UI.themeName());
+    pop.style.width = '480px';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+    pop.addEventListener('keydown', (ev) => ev.stopPropagation());
+    pop.addEventListener('keyup', (ev) => ev.stopPropagation());
 
-    // Static header (read-only): row name + UUID.
-    var headerLbl = document.createElement('div');
-    headerLbl.textContent = 'Dynamic slice group \u2014 root:';
-    headerLbl.style.fontSize = '12px';
-    headerLbl.style.fontWeight = '600';
-    headerLbl.style.color = '#9cc8ff';
-    headerLbl.style.marginBottom = '4px';
-    pop.appendChild(headerLbl);
+    const head = el('div', 'nx-dialog-head');
+    head.appendChild(el('div', 'nx-dialog-title', 'Dynamic slice'));
+    head.appendChild(iconBtn('x', 'Close (Esc)', () => closeDynamicSliceGroupDialog(), 'nx-dialog-close'));
+    pop.appendChild(head);
+    pop.appendChild(el('div', 'nx-dialog-hint', 'A one-off slice over the root below: the tags are matched beneath it with the slice postfix policy and the result renders in the Reader. Nothing is saved as a slice group; the definition lands in Recent.'));
 
-    var nameDiv = document.createElement('div');
-    nameDiv.textContent = currentRootName;
-    nameDiv.style.fontSize = '11px';
-    nameDiv.style.color = '#cdd2d8';
-    nameDiv.style.whiteSpace = 'nowrap';
-    nameDiv.style.overflow = 'hidden';
-    nameDiv.style.textOverflow = 'ellipsis';
-    nameDiv.style.marginBottom = '2px';
-    pop.appendChild(nameDiv);
+    const rootBox = el('div', 'nx-dialog-rootbox');
+    rootBox.appendChild(el('div', 'nx-drawer-section', 'Root'));
+    const nameDiv = el('div', 'nx-dialog-label', currentRootName);
+    const uuidDiv = el('div', 'nx-dialog-root', currentRootUuid || '(none — pick a recent entry below)');
+    rootBox.appendChild(nameDiv);
+    rootBox.appendChild(uuidDiv);
+    pop.appendChild(rootBox);
 
-    var uuidDiv = document.createElement('div');
-    uuidDiv.textContent = currentRootUuid || '(none \u2014 pick a recent entry below)';
-    uuidDiv.style.fontSize = '10px';
-    uuidDiv.style.color = '#8a9099';
-    uuidDiv.style.fontFamily = 'Consolas, "SFMono-Regular", monospace';
-    uuidDiv.style.userSelect = 'text';
-    uuidDiv.style.marginBottom = '10px';
-    uuidDiv.style.wordBreak = 'break-all';
-    pop.appendChild(uuidDiv);
-
-    // Tags field (required).
-    var tagsLbl = document.createElement('div');
-    tagsLbl.textContent = 'Tag prefixes (comma-separated, # optional):';
-    tagsLbl.style.fontSize = '11px';
-    tagsLbl.style.color = '#bbb';
-    tagsLbl.style.marginBottom = '2px';
-    pop.appendChild(tagsLbl);
-
-    var tagsInput = document.createElement('input');
+    const fields = el('div', 'nx-dialog-fields');
+    const mk = (labelText, control) => { fields.appendChild(el('label', '', labelText)); fields.appendChild(control); return control; };
+    const tagsInput = mk('Tags', el('input', 'nx-input'));
     tagsInput.type = 'text';
-    tagsInput.placeholder = '#tag-a, tag-b, comm-jim \u2026';
-    tagsInput.style.width = '100%';
-    tagsInput.style.boxSizing = 'border-box';
-    tagsInput.style.fontSize = '12px';
-    tagsInput.style.padding = '4px 6px';
-    tagsInput.style.color = '#000';
-    tagsInput.style.background = '#fff';
-    tagsInput.style.border = '1px solid #555';
-    tagsInput.style.borderRadius = '4px';
-    tagsInput.style.marginBottom = '10px';
-    pop.appendChild(tagsInput);
-
-    // Sort field (optional, default Document order).
-    var sortLbl = document.createElement('div');
-    sortLbl.textContent = 'Sort:';
-    sortLbl.style.fontSize = '11px';
-    sortLbl.style.color = '#bbb';
-    sortLbl.style.marginBottom = '2px';
-    pop.appendChild(sortLbl);
-
-    var sortRow = document.createElement('div');
-    sortRow.style.display = 'flex';
-    sortRow.style.alignItems = 'center';
-    sortRow.style.gap = '6px';
-    sortRow.style.marginBottom = '10px';
-
-    var sortSelect = document.createElement('select');
-    sortSelect.style.fontSize = '12px';
-    sortSelect.style.padding = '3px 4px';
-    sortSelect.style.color = '#000';
-    sortSelect.style.background = '#fff';
-    sortSelect.style.border = '1px solid #555';
-    sortSelect.style.borderRadius = '4px';
-    sortSelect.style.flex = '1 1 auto';
-    [['none', 'Document order'], ['created', 'Created'], ['modified', 'Modified']].forEach(function (pair) {
-      var opt = document.createElement('option');
-      opt.value = pair[0];
-      opt.textContent = pair[1];
-      sortSelect.appendChild(opt);
+    tagsInput.placeholder = '#tag-a, tag-b, comm-jim …';
+    tagsInput.title = 'Tag prefixes, comma-separated; the leading # is optional.';
+    const sortWrap = el('div', 'nx-drawer-tools');
+    sortWrap.style.padding = '0';
+    const sortSelect = el('select', 'nx-select');
+    [['none', 'Document order'], ['created', 'Created'], ['modified', 'Modified']].forEach(([v, l]) => {
+      const o = el('option', '', l); o.value = v; sortSelect.appendChild(o);
     });
     sortSelect.value = 'none';
-    sortRow.appendChild(sortSelect);
-
-    var sortDir = 'asc';
-    var sortDirBtn = document.createElement('button');
-    sortDirBtn.textContent = '\u25b2';
-    sortDirBtn.title = 'Toggle ascending (oldest first) / descending (newest first).';
-    sortDirBtn.style.background = 'rgba(255,255,255,0.06)';
-    sortDirBtn.style.border = '1px solid rgba(255,255,255,0.14)';
-    sortDirBtn.style.borderRadius = '4px';
-    sortDirBtn.style.color = '#e8eaed';
-    sortDirBtn.style.cursor = 'pointer';
-    sortDirBtn.style.fontSize = '12px';
-    sortDirBtn.style.padding = '3px 8px';
-    sortDirBtn.addEventListener('click', function () {
+    sortSelect.style.flex = '1 1 auto';
+    const sortDirBtn = iconBtn('up', 'Toggle ascending (oldest first) / descending (newest first).', () => {
       sortDir = (sortDir === 'asc') ? 'desc' : 'asc';
-      sortDirBtn.textContent = (sortDir === 'desc') ? '\u25bc' : '\u25b2';
+      sortDirBtn.innerHTML = UI.icon(sortDir === 'desc' ? 'down' : 'up');
     });
-    sortRow.appendChild(sortDirBtn);
-    pop.appendChild(sortRow);
-
-    // since field (optional, blank = none).
-    var sinceLbl = document.createElement('div');
-    sinceLbl.textContent = 'since (optional):';
-    sinceLbl.style.fontSize = '11px';
-    sinceLbl.style.color = '#bbb';
-    sinceLbl.style.marginBottom = '2px';
-    pop.appendChild(sinceLbl);
-
-    var sinceInput = document.createElement('input');
+    sortWrap.appendChild(sortSelect);
+    sortWrap.appendChild(sortDirBtn);
+    mk('Sort', sortWrap);
+    const sinceInput = mk('since', el('input', 'nx-input'));
     sinceInput.type = 'text';
-    sinceInput.placeholder = '1w \u00b7 3d \u00b7 last 10 \u2026';
-    sinceInput.style.width = '100%';
-    sinceInput.style.boxSizing = 'border-box';
-    sinceInput.style.fontSize = '12px';
-    sinceInput.style.padding = '4px 6px';
-    sinceInput.style.color = '#000';
-    sinceInput.style.background = '#fff';
-    sinceInput.style.border = '1px solid #555';
-    sinceInput.style.borderRadius = '4px';
-    sinceInput.style.marginBottom = '2px';
-    pop.appendChild(sinceInput);
-
-    // Live since hint + curated block.
-    var sinceHint = document.createElement('div');
-    sinceHint.style.fontSize = '10px';
-    sinceHint.style.whiteSpace = 'nowrap';
-    sinceHint.style.color = '#8a9099';
-    sinceHint.style.marginBottom = '10px';
-    function _refreshSinceHint() {
-      var v = sinceInput.value.trim();
-      if (!v) { sinceHint.textContent = 'off'; sinceHint.style.color = '#8a9099'; return; }
-      if (/^curated/i.test(v)) {
-        sinceHint.textContent = '\u26a0 curated needs a persisted slice group \u2014 not available for a dynamic slice';
-        sinceHint.style.color = '#e8c84d';
-        return;
-      }
-      var shape = sinceShapeState(v);
-      if (shape === 'bad') { sinceHint.textContent = '\u26a0 bad token'; sinceHint.style.color = '#e8c84d'; }
-      else if (shape === 'ok-count') { sinceHint.textContent = '\u2192 item count (last/newest/bottom N)'; sinceHint.style.color = '#9ecbff'; }
-      else if (shape === 'ok-window') { sinceHint.textContent = '\u2192 time window'; sinceHint.style.color = '#9ecbff'; }
-      else if (shape === 'ok-curated') { sinceHint.textContent = '\u26a0 curated needs a persisted slice group'; sinceHint.style.color = '#e8c84d'; }
-      else { sinceHint.textContent = 'off'; sinceHint.style.color = '#8a9099'; }
-    }
-    sinceInput.addEventListener('input', _refreshSinceHint);
-    _refreshSinceHint();
+    sinceInput.placeholder = '1w · 3d · last 10 …';
+    sinceInput.title = 'Optional recent-tail filter: a time window (1w, 3d, 12h) or an item count (last 10 / newest 10 / bottom 10). “curated” needs a persisted slice group.';
+    pop.appendChild(fields);
+    const sinceHint = el('div', 'nx-pop-hint');
+    sinceHint.style.padding = '0 0 0 100px';
+    const refreshSinceHint = () => {
+      const v = sinceInput.value.trim();
+      sinceHint.className = 'nx-pop-hint';
+      if (!v) { sinceHint.textContent = 'off'; return; }
+      if (/^curated/i.test(v)) { sinceHint.textContent = '⚠ curated needs a persisted slice group — not available for a dynamic slice'; sinceHint.classList.add('is-warn'); return; }
+      const shape = sinceShapeState(v);
+      if (shape === 'bad') { sinceHint.textContent = '⚠ bad token'; sinceHint.classList.add('is-warn'); }
+      else if (shape === 'ok-count') { sinceHint.textContent = '→ item count (last / newest / bottom N)'; sinceHint.classList.add('is-ok'); }
+      else if (shape === 'ok-window') { sinceHint.textContent = '→ time window'; sinceHint.classList.add('is-ok'); }
+      else if (shape === 'ok-curated') { sinceHint.textContent = '⚠ curated needs a persisted slice group'; sinceHint.classList.add('is-warn'); }
+      else sinceHint.textContent = 'off';
+    };
+    sinceInput.addEventListener('input', refreshSinceHint);
+    refreshSinceHint();
     pop.appendChild(sinceHint);
-
-    // Error message line (red inline).
-    var errDiv = document.createElement('div');
-    errDiv.style.fontSize = '11px';
-    errDiv.style.color = '#e08a8a';
-    errDiv.style.marginBottom = '6px';
+    const errDiv = el('div', 'nx-dialog-err');
     errDiv.style.display = 'none';
     pop.appendChild(errDiv);
+    const showErr = (m) => { errDiv.textContent = m; errDiv.style.display = 'block'; };
 
-    // Buttons: Submit / Cancel.
-    var btnRow = document.createElement('div');
-    btnRow.style.textAlign = 'right';
+    const foot = el('div', 'nx-dialog-foot');
+    foot.appendChild(el('span', 'nx-spacer'));
+    foot.appendChild(btn('Cancel', 'Close without rendering (Esc)', () => closeDynamicSliceGroupDialog(), 'is-ghost'));
+    const submitBtn = btn('Render', 'Render this dynamic slice into the Reader (Enter)', () => doSubmit(), 'is-primary', 'zap');
+    foot.appendChild(submitBtn);
+    pop.appendChild(foot);
 
-    var submitBtn = document.createElement('button');
-    submitBtn.textContent = 'Submit';
-    submitBtn.style.fontSize = '11px';
-    submitBtn.style.cursor = 'pointer';
-    submitBtn.style.background = 'transparent';
-    submitBtn.style.border = '1px solid #9cf';
-    submitBtn.style.color = '#9cf';
-    submitBtn.style.borderRadius = '3px';
-    submitBtn.style.padding = '4px 16px';
-    submitBtn.style.marginRight = '8px';
-
-    var cancelBtn = document.createElement('button');
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.style.fontSize = '11px';
-    cancelBtn.style.cursor = 'pointer';
-    cancelBtn.style.background = 'transparent';
-    cancelBtn.style.border = '1px solid #777';
-    cancelBtn.style.color = '#aaa';
-    cancelBtn.style.borderRadius = '3px';
-    cancelBtn.style.padding = '4px 16px';
-    cancelBtn.addEventListener('click', closeDynamicSliceGroupDialog);
-
-    btnRow.appendChild(submitBtn);
-    btnRow.appendChild(cancelBtn);
-    pop.appendChild(btnRow);
-
-    // ── Recent entries (localStorage, decoupled convenience cache) ──
-    var recent = _getDynSliceRecent();
+    // Recent entries (localStorage, a decoupled convenience cache).
+    const recent = _getDynSliceRecent();
     if (recent.length > 0) {
-      var recentHdr = document.createElement('div');
-      recentHdr.textContent = 'Recent:';
-      recentHdr.style.fontSize = '11px';
-      recentHdr.style.fontWeight = '600';
-      recentHdr.style.color = '#9cc8ff';
-      recentHdr.style.marginTop = '10px';
-      recentHdr.style.marginBottom = '4px';
-      pop.appendChild(recentHdr);
-
-      var recentList = document.createElement('div');
-      recentList.style.maxHeight = '180px';
-      recentList.style.overflowY = 'auto';
-      recentList.style.border = '1px solid rgba(255,255,255,0.08)';
-      recentList.style.borderRadius = '4px';
-      recent.forEach(function (entry, i) {
-        var row = document.createElement('div');
-        row.style.padding = '3px 8px';
-        row.style.cursor = 'pointer';
-        row.style.borderBottom = (i < recent.length - 1) ? '1px solid rgba(255,255,255,0.04)' : 'none';
-        row.style.whiteSpace = 'nowrap';
-        row.style.overflow = 'hidden';
-        row.style.textOverflow = 'ellipsis';
-        row.addEventListener('mouseenter', function () { row.style.background = 'rgba(102,179,255,0.12)'; });
-        row.addEventListener('mouseleave', function () { row.style.background = ''; });
-
-        // Build a compact display: root name | tags | sort | since.
-        var namePart = String(entry.root_name || '(unknown)').slice(0, 30);
-        var tagsPart = (entry.tags || []).join(', ').slice(0, 40);
-        var sortPart = entry.sort_by ? (entry.sort_by + (entry.sort_direction === 'desc' ? ' desc' : '')) : 'doc';
-        var sincePart = entry.since_token ? entry.since_token : '';
-        var label = namePart + '  \u00b7  ' + tagsPart + '  \u00b7  ' + sortPart + (sincePart ? '  \u00b7  ' + sincePart : '');
-        row.textContent = label;
-        row.title = 'Root: ' + (entry.root_name || '') + '\nUUID: ' + (entry.root_uuid || '') + '\nTags: ' + (entry.tags || []).join(', ') + '\nSort: ' + sortPart + (sincePart ? '\nSince: ' + sincePart : '');
-
-        row.addEventListener('click', function (ev) {
+      pop.appendChild(el('div', 'nx-drawer-section', 'Recent'));
+      const list = el('div', 'nx-dialog-list');
+      list.style.maxHeight = '180px';
+      recent.forEach((entry) => {
+        const sortPart = entry.sort_by ? (entry.sort_by + (entry.sort_direction === 'desc' ? ' desc' : '')) : 'doc';
+        const r = el('div', 'nx-dialog-row is-clickable');
+        const text = el('div', 'nx-dialog-text');
+        text.appendChild(el('div', 'nx-dialog-label', String(entry.root_name || '(unknown)')));
+        text.appendChild(el('div', 'nx-dialog-detail',
+          [(entry.tags || []).map((t) => '#' + t).join(' '), sortPart, entry.since_token || ''].filter(Boolean).join('  ·  ')));
+        r.appendChild(text);
+        r.title = 'Root: ' + (entry.root_name || '') + '\nUUID: ' + (entry.root_uuid || '') + '\nTags: ' + (entry.tags || []).join(', ')
+          + '\nSort: ' + sortPart + (entry.since_token ? '\nSince: ' + entry.since_token : '');
+        r.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          // Pre-populate fields from this entry.
           currentRootUuid = String(entry.root_uuid || '');
           currentRootName = String(entry.root_name || '(unknown)').slice(0, 80);
           nameDiv.textContent = currentRootName;
@@ -18783,98 +18281,65 @@
           tagsInput.value = (entry.tags || []).join(', ');
           sortSelect.value = entry.sort_by || 'none';
           sortDir = entry.sort_direction || 'asc';
-          sortDirBtn.textContent = (sortDir === 'desc') ? '\u25bc' : '\u25b2';
+          sortDirBtn.innerHTML = UI.icon(sortDir === 'desc' ? 'down' : 'up');
           sinceInput.value = entry.since_token || '';
-          _refreshSinceHint();
-          // Re-enable all fields.
-          _setFieldsEnabled(true);
+          refreshSinceHint();
+          setFieldsEnabled(true);
         });
-        recentList.appendChild(row);
+        list.appendChild(r);
       });
-      pop.appendChild(recentList);
+      pop.appendChild(list);
     }
 
-    // ── Enable/disable logic for the main fields ──
-    function _setFieldsEnabled(enabled) {
+    function setFieldsEnabled(enabled) {
       fieldsEnabled = enabled;
-      tagsInput.disabled = !enabled;
-      sortSelect.disabled = !enabled;
-      sortDirBtn.disabled = !enabled;
-      sinceInput.disabled = !enabled;
-      submitBtn.disabled = !enabled;
-      submitBtn.style.opacity = enabled ? '1' : '0.4';
-      submitBtn.style.cursor = enabled ? 'pointer' : 'not-allowed';
-      var opacity = enabled ? '1' : '0.45';
-      tagsInput.style.opacity = opacity;
-      sortSelect.style.opacity = opacity;
-      sinceInput.style.opacity = opacity;
+      [tagsInput, sortSelect, sortDirBtn, sinceInput, submitBtn].forEach((c) => { c.disabled = !enabled; });
+      fields.style.opacity = enabled ? '1' : '0.5';
     }
-    _setFieldsEnabled(fieldsEnabled);
+    setFieldsEnabled(fieldsEnabled);
 
-    // Submit logic.
-    function _doSubmit() {
+    function doSubmit() {
       if (!fieldsEnabled) return;
-      if (!currentRootUuid) {
-        errDiv.textContent = 'No root selected \u2014 select a row or pick a recent entry.';
-        errDiv.style.display = 'block';
-        return;
-      }
+      if (!currentRootUuid) { showErr('No root selected — select a row or pick a recent entry.'); return; }
       // 1. Normalize tags.
-      var rawTags = tagsInput.value.split(/[\s,]+/).map(function (t) { return t.trim(); })
-        .map(function (t) { return t.replace(/^#/, ''); })
-        .filter(function (t) { return t.length > 0; });
-      var seen = {};
-      var tags = [];
-      rawTags.forEach(function (t) { if (!seen[t]) { seen[t] = true; tags.push(t); } });
-      if (!tags.length) { errDiv.textContent = 'Enter at least one tag prefix.'; errDiv.style.display = 'block'; return; }
+      const seen = {};
+      const tags = [];
+      tagsInput.value.split(/[\s,]+/).map((t) => t.trim().replace(/^#/, '')).filter((t) => t.length > 0)
+        .forEach((t) => { if (!seen[t]) { seen[t] = true; tags.push(t); } });
+      if (!tags.length) { showErr('Enter at least one tag prefix.'); return; }
       // 2. Parse since.
-      var sinceWire = null;
-      var sinceTok = sinceInput.value.trim();
+      let sinceWire = null;
+      const sinceTok = sinceInput.value.trim();
       if (sinceTok) {
-        if (/^curated/i.test(sinceTok)) {
-          errDiv.textContent = '\u201ccurated\u201d needs a persisted slice group \u2014 not available for a dynamic slice.';
-          errDiv.style.display = 'block';
-          return;
-        }
-        var parsed = SinceCodec.fromTokenResult(sinceTok);
-        if (parsed.error) { errDiv.textContent = parsed.error; errDiv.style.display = 'block'; return; }
+        if (/^curated/i.test(sinceTok)) { showErr('“curated” needs a persisted slice group — not available for a dynamic slice.'); return; }
+        const parsed = SinceCodec.fromTokenResult(sinceTok);
+        if (parsed.error) { showErr(parsed.error); return; }
         sinceWire = parsed.spec;
       }
-      // 3. Save to recent entries cache.
+      // 3. Save to the recent-entries cache.
       _saveDynSliceRecent({
-        root_uuid: currentRootUuid,
-        root_name: currentRootName,
-        tags: tags,
-        sort_by: sortSelect.value,
-        sort_direction: sortDir,
-        since_token: sinceTok,
-        match_scope: _lightningBoxScope,
+        root_uuid: currentRootUuid, root_name: currentRootName, tags,
+        sort_by: sortSelect.value, sort_direction: sortDir, since_token: sinceTok, match_scope: _lightningBoxScope,
       });
-      // 4. Build the opaque lightning selection.
-      var lightning = { mode: 'render_tags', tags: tags, postfix_policy: 'slice', match_scope: _lightningBoxScope };
-      // 5. Build the spec via the existing factory.
-      var spec = (typeof makeLightningRenderSpec === 'function')
-        ? makeLightningRenderSpec(currentRootUuid, lightning, {
-            sort_by: sortSelect.value, sort_direction: sortDir, since: sinceWire,
-            headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
-          })
-        : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: currentRootUuid, lightning: lightning,
+      // 4. The opaque lightning selection; 5. the spec through the existing factory.
+      const lightning = { mode: 'render_tags', tags, postfix_policy: 'slice', match_scope: _lightningBoxScope };
+      const headingsOnly = (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false;
+      const spec = (typeof makeLightningRenderSpec === 'function')
+        ? makeLightningRenderSpec(currentRootUuid, lightning, { sort_by: sortSelect.value, sort_direction: sortDir, since: sinceWire, headings_only: headingsOnly })
+        : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: currentRootUuid, lightning,
             match_scope: _lightningBoxScope, descend_policy: 'all', sort_by: sortSelect.value, sort_direction: sortDir,
-            since: sinceWire, headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false };
+            since: sinceWire, headings_only: headingsOnly };
       // 6. Close the dialog; fire the shared tail.
       closeDynamicSliceGroupDialog();
       _renderLightningSpecIntoDock(spec, currentRootUuid);
     }
-
-    submitBtn.addEventListener('click', function (ev) { ev.stopPropagation(); _doSubmit(); });
-    tagsInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); } });
-    sinceInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); } });
+    tagsInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); } });
+    sinceInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); } });
 
     document.body.appendChild(backdrop);
     document.body.appendChild(pop);
-
     // Robust Escape: document-level capture-phase handler.
-    _dynSliceEscHandler = function (ev) {
+    _dynSliceEscHandler = (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeDynamicSliceGroupDialog(); }
     };
     document.addEventListener('keydown', _dynSliceEscHandler, true);
@@ -20619,275 +20084,130 @@
   // Open the tag-mutation popup. Modeled on openSliceGroupPathPopup.
   function openTagMutationPopup() {
     closeTagMutationPopup();
+    const UI = (typeof GlimpseUI !== 'undefined') ? GlimpseUI : null;
+    if (!UI) return;
+    const { el, btn, iconBtn, seg } = UI;
     // Pre-harvest to show the count in the header + detect zero-usable.
-    // We use the selection set to count, but we do NOT yet know the verb/fields.
-    var selCount = (dockedSelectedIndices) ? dockedSelectedIndices.size : 0;
-    var uuidCount = 0;
-    var skippedCount = 0;
+    let uuidCount = 0;
+    let skippedCount = 0;
     if (dockedSelectedIndices && dockedListRows) {
-      var _seen = {};
-      dockedSelectedIndices.forEach(function (idx) {
-        var r = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
+      const seen = {};
+      dockedSelectedIndices.forEach((idx) => {
+        const r = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
         if (!r || !r.uuid) { skippedCount++; return; }
-        if (_seen[r.uuid]) return;
-        _seen[r.uuid] = true;
+        if (seen[r.uuid]) return;
+        seen[r.uuid] = true;
         uuidCount++;
       });
     }
 
-    var backdrop = document.createElement('div');
+    const backdrop = el('div', 'nx-backdrop');
     backdrop.id = 'glimpse-tagmutation-backdrop';
-    backdrop.style.position = 'fixed';
-    backdrop.style.left = '0';
-    backdrop.style.top = '0';
-    backdrop.style.right = '0';
-    backdrop.style.bottom = '0';
-    backdrop.style.zIndex = '100000';
-    backdrop.style.background = 'rgba(0,0,0,0.18)';
     backdrop.addEventListener('click', closeTagMutationPopup);
-
-    var pop = document.createElement('div');
+    const pop = el('div', 'nx-dialog nx-float');
     pop.id = 'glimpse-tagmutation-popup';
-    pop.style.position = 'fixed';
-    pop.style.zIndex = '100001';
-    pop.style.left = '50%';
-    pop.style.top = '50%';
-    pop.style.transform = 'translate(-50%, -50%)';
-    pop.style.background = 'rgba(20,20,20,0.98)';
-    pop.style.border = '1px solid #666';
-    pop.style.borderRadius = '6px';
-    pop.style.padding = '10px';
-    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
-    pop.style.width = '420px';
-    pop.style.maxWidth = '92vw';
-    pop.style.color = '#e8eaed';
-    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    pop.addEventListener('click', function (ev) { ev.stopPropagation(); });
+    pop.setAttribute('data-theme', UI.themeName());
+    pop.style.width = '440px';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+    pop.addEventListener('keydown', (ev) => ev.stopPropagation());
+    pop.addEventListener('keyup', (ev) => ev.stopPropagation());
 
-    // Header line.
-    var hdr = document.createElement('div');
-    hdr.textContent = uuidCount + ' node' + (uuidCount === 1 ? '' : 's') + ' selected'
-      + (skippedCount > 0 ? ' (' + skippedCount + ' skipped \u2014 no UUID)' : '');
-    hdr.style.fontSize = '12px';
-    hdr.style.fontWeight = '600';
-    hdr.style.color = '#9cf';
-    hdr.style.marginBottom = '8px';
-    pop.appendChild(hdr);
+    const head = el('div', 'nx-dialog-head');
+    head.appendChild(el('div', 'nx-dialog-title', 'Tags · ' + uuidCount + ' node' + (uuidCount === 1 ? '' : 's') + ' selected'
+      + (skippedCount > 0 ? ' (' + skippedCount + ' skipped — no UUID)' : '')));
+    head.appendChild(iconBtn('x', 'Close (Esc)', () => closeTagMutationPopup(), 'nx-dialog-close'));
+    pop.appendChild(head);
 
-    if (uuidCount === 0) {
-      var note = document.createElement('div');
-      note.textContent = 'Select rows in an applied slice or a frozen view (Ctrl/\u2318-click, Shift-click) to batch-edit tags.';
-      note.style.fontSize = '11px';
-      note.style.color = '#aaa';
-      note.style.marginBottom = '6px';
-      pop.appendChild(note);
-      var closeBtn0 = document.createElement('button');
-      closeBtn0.textContent = 'Close';
-      closeBtn0.style.fontSize = '10px';
-      closeBtn0.style.cursor = 'pointer';
-      closeBtn0.style.background = 'transparent';
-      closeBtn0.style.border = '1px solid #777';
-      closeBtn0.style.color = '#aaa';
-      closeBtn0.style.borderRadius = '3px';
-      closeBtn0.style.padding = '2px 10px';
-      closeBtn0.addEventListener('click', closeTagMutationPopup);
-      pop.appendChild(closeBtn0);
+    const mount = () => {
       document.body.appendChild(backdrop);
       document.body.appendChild(pop);
-      _tagMutationPopupEscHandler = function (ev) {
+      _tagMutationPopupEscHandler = (ev) => {
         if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeTagMutationPopup(); }
       };
       document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
+    };
+
+    if (uuidCount === 0) {
+      pop.appendChild(el('div', 'nx-dialog-hint', 'Select rows in an applied slice or a frozen view (Ctrl/⌘-click, Shift-click) to batch-edit their tags.'));
+      const foot0 = el('div', 'nx-dialog-foot');
+      foot0.appendChild(el('span', 'nx-spacer'));
+      foot0.appendChild(btn('Close', '', () => closeTagMutationPopup(), 'is-ghost'));
+      pop.appendChild(foot0);
+      mount();
       return;
     }
 
-    // Radio trio: Add / Remove / Rename.
-    var currentVerb = 'add';
-    var radioRow = document.createElement('div');
-    radioRow.style.display = 'flex';
-    radioRow.style.alignItems = 'center';
-    radioRow.style.gap = '12px';
-    radioRow.style.marginBottom = '8px';
-    var mkRadio = function (verb, label) {
-      var lbl = document.createElement('label');
-      lbl.style.fontSize = '12px';
-      lbl.style.cursor = 'pointer';
-      var rb = document.createElement('input');
-      rb.type = 'radio';
-      rb.name = 'tagmutation-verb';
-      rb.value = verb;
-      rb.style.marginRight = '4px';
-      rb.addEventListener('change', function () {
-        currentVerb = verb;
-        _swapFields();
-      });
-      lbl.appendChild(rb);
-      lbl.appendChild(document.createTextNode(label));
-      return lbl;
-    };
-    radioRow.appendChild(mkRadio('add', 'Add Tag'));
-    radioRow.appendChild(mkRadio('remove', 'Remove Tag'));
-    radioRow.appendChild(mkRadio('rename', 'Rename Tag'));
-    // Default 'add' is checked.
-    radioRow.querySelector('input[value="add"]').checked = true;
-    pop.appendChild(radioRow);
+    pop.appendChild(el('div', 'nx-dialog-hint', 'One batch over the selected rows: the server edits each node’s trailing tag region and patches its cache; an applied slice refreshes itself afterwards.'));
+    let currentVerb = 'add';
+    const verbRow = el('div', 'nx-drawer-tools');
+    verbRow.style.padding = '0';
+    const verbSeg = seg([{ value: 'add', label: 'Add' }, { value: 'remove', label: 'Remove' }, { value: 'rename', label: 'Rename' }], currentVerb, (v) => {
+      currentVerb = v;
+      verbSeg.querySelectorAll('button').forEach((b) => b.classList.toggle('is-on', b.textContent.toLowerCase() === v));
+      swapFields();
+    });
+    verbRow.appendChild(verbSeg);
+    pop.appendChild(verbRow);
 
-    // Fields container (swapped on radio change).
-    var fieldsDiv = document.createElement('div');
-    fieldsDiv.style.marginBottom = '8px';
-    pop.appendChild(fieldsDiv);
-
-    // Error message line (red inline).
-    var errDiv = document.createElement('div');
-    errDiv.style.fontSize = '11px';
-    errDiv.style.color = '#e08a8a';
-    errDiv.style.marginBottom = '6px';
+    const fields = el('div', 'nx-dialog-fields');
+    pop.appendChild(fields);
+    const errDiv = el('div', 'nx-dialog-err');
     errDiv.style.display = 'none';
     pop.appendChild(errDiv);
-
-    function _swapFields() {
-      fieldsDiv.innerHTML = '';
+    const showErr = (m) => { errDiv.textContent = m; errDiv.style.display = 'block'; };
+    const mkInput = (labelText, placeholder) => {
+      fields.appendChild(el('label', '', labelText));
+      const inp = el('input', 'nx-input');
+      inp.type = 'text';
+      inp.placeholder = placeholder;
+      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); } });
+      fields.appendChild(inp);
+      return inp;
+    };
+    function swapFields() {
+      fields.innerHTML = '';
+      errDiv.style.display = 'none';
       if (currentVerb === 'add' || currentVerb === 'remove') {
-        var lbl = document.createElement('div');
-        lbl.textContent = 'Tags (comma-separated, # optional):';
-        lbl.style.fontSize = '11px';
-        lbl.style.color = '#bbb';
-        lbl.style.marginBottom = '2px';
-        fieldsDiv.appendChild(lbl);
-        var inp = document.createElement('input');
-        inp.type = 'text';
-        inp.style.width = '100%';
-        inp.style.boxSizing = 'border-box';
-        inp.style.fontSize = '12px';
-        inp.style.padding = '4px 6px';
-        inp.style.color = '#000';
-        inp.style.background = '#fff';
-        inp.style.border = '1px solid #555';
-        inp.style.borderRadius = '4px';
-        inp.placeholder = 'e.g. nexus--tags, comm-jim';
-        fieldsDiv.appendChild(inp);
+        const inp = mkInput('Tags', 'e.g. nexus--tags, comm-jim (# optional)');
         inp.focus();
-      } else { // rename
-        var lblOld = document.createElement('div');
-        lblOld.textContent = 'Rename tag:';
-        lblOld.style.fontSize = '11px';
-        lblOld.style.color = '#bbb';
-        lblOld.style.marginBottom = '2px';
-        fieldsDiv.appendChild(lblOld);
-        var oldInp = document.createElement('input');
-        oldInp.type = 'text';
-        oldInp.style.width = '100%';
-        oldInp.style.boxSizing = 'border-box';
-        oldInp.style.fontSize = '12px';
-        oldInp.style.padding = '4px 6px';
-        oldInp.style.color = '#000';
-        oldInp.style.background = '#fff';
-        oldInp.style.border = '1px solid #555';
-        oldInp.style.borderRadius = '4px';
-        oldInp.style.marginBottom = '4px';
-        oldInp.placeholder = 'old tag';
-        fieldsDiv.appendChild(oldInp);
-        var lblNew = document.createElement('div');
-        lblNew.textContent = 'to:';
-        lblNew.style.fontSize = '11px';
-        lblNew.style.color = '#bbb';
-        lblNew.style.marginBottom = '2px';
-        fieldsDiv.appendChild(lblNew);
-        var newInp = document.createElement('input');
-        newInp.type = 'text';
-        newInp.style.width = '100%';
-        newInp.style.boxSizing = 'border-box';
-        newInp.style.fontSize = '12px';
-        newInp.style.padding = '4px 6px';
-        newInp.style.color = '#000';
-        newInp.style.background = '#fff';
-        newInp.style.border = '1px solid #555';
-        newInp.style.borderRadius = '4px';
-        newInp.placeholder = 'new tag';
-        fieldsDiv.appendChild(newInp);
+      } else {
+        const oldInp = mkInput('Rename', 'old tag');
+        mkInput('to', 'new tag');
         oldInp.focus();
       }
     }
-    _swapFields();
+    swapFields();
 
-    // Submit + Cancel buttons.
-    var btnRow = document.createElement('div');
-    btnRow.style.textAlign = 'right';
-    var submitBtn = document.createElement('button');
-    submitBtn.textContent = 'Submit';
-    submitBtn.style.fontSize = '11px';
-    submitBtn.style.cursor = 'pointer';
-    submitBtn.style.background = 'transparent';
-    submitBtn.style.border = '1px solid #9cf';
-    submitBtn.style.color = '#9cf';
-    submitBtn.style.borderRadius = '3px';
-    submitBtn.style.padding = '3px 12px';
-    submitBtn.style.marginRight = '8px';
-    var cancelBtn = document.createElement('button');
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.style.fontSize = '11px';
-    cancelBtn.style.cursor = 'pointer';
-    cancelBtn.style.background = 'transparent';
-    cancelBtn.style.border = '1px solid #777';
-    cancelBtn.style.color = '#aaa';
-    cancelBtn.style.borderRadius = '3px';
-    cancelBtn.style.padding = '3px 12px';
-    btnRow.appendChild(submitBtn);
-    btnRow.appendChild(cancelBtn);
-    pop.appendChild(btnRow);
+    const foot = el('div', 'nx-dialog-foot');
+    foot.appendChild(el('span', 'nx-spacer'));
+    foot.appendChild(btn('Cancel', 'Close without changing anything (Esc)', () => closeTagMutationPopup(), 'is-ghost'));
+    foot.appendChild(btn('Apply', 'Run the batch on the selected nodes (Enter)', () => doSubmit(), 'is-primary', 'tag'));
+    pop.appendChild(foot);
 
-    function _getFields() {
+    function getFields() {
+      const inputs = fields.querySelectorAll('input');
       if (currentVerb === 'add' || currentVerb === 'remove') {
-        var inp = fieldsDiv.querySelector('input');
-        var rawTags = inp ? inp.value : '';
-        var coerceR = _coerceTagMutationTagList(rawTags);
+        const coerceR = _coerceTagMutationTagList(inputs.length ? inputs[0].value : '');
         if (coerceR.error) return { error: coerceR.error };
         if (coerceR.tags.length === 0) return { error: 'Enter at least one tag.' };
         return { tags: coerceR.tags, error: null };
-      } else { // rename
-        var inputs = fieldsDiv.querySelectorAll('input');
-        var oldVal = inputs.length >= 1 ? inputs[0].value : '';
-        var newVal = inputs.length >= 2 ? inputs[1].value : '';
-        var oldR = _coerceTagMutationTagList(oldVal);
-        if (oldR.error) return { error: oldR.error };
-        if (oldR.tags.length === 0) return { error: 'Enter the old tag to rename.' };
-        var newR = _coerceTagMutationTagList(newVal);
-        if (newR.error) return { error: newR.error };
-        if (newR.tags.length === 0) return { error: 'Enter the new tag name.' };
-        return { old_tag: oldR.tags[0], new_tag: newR.tags[0], error: null };
       }
+      const oldR = _coerceTagMutationTagList(inputs.length >= 1 ? inputs[0].value : '');
+      if (oldR.error) return { error: oldR.error };
+      if (oldR.tags.length === 0) return { error: 'Enter the old tag to rename.' };
+      const newR = _coerceTagMutationTagList(inputs.length >= 2 ? inputs[1].value : '');
+      if (newR.error) return { error: newR.error };
+      if (newR.tags.length === 0) return { error: 'Enter the new tag name.' };
+      return { old_tag: oldR.tags[0], new_tag: newR.tags[0], error: null };
     }
-
-    function _doSubmit() {
-      var fields = _getFields();
-      if (fields.error) {
-        errDiv.textContent = fields.error;
-        errDiv.style.display = 'block';
-        return;
-      }
-      var harvestResult = buildTagMutationSpecFromDockSelection(currentVerb, fields);
-      if (harvestResult.error) {
-        errDiv.textContent = harvestResult.error;
-        errDiv.style.display = 'block';
-        return;
-      }
-      _submitTagMutation(currentVerb, fields, harvestResult);
+    function doSubmit() {
+      const f = getFields();
+      if (f.error) { showErr(f.error); return; }
+      const harvestResult = buildTagMutationSpecFromDockSelection(currentVerb, f);
+      if (harvestResult.error) { showErr(harvestResult.error); return; }
+      _submitTagMutation(currentVerb, f, harvestResult);
     }
-
-    submitBtn.addEventListener('click', function (ev) { ev.stopPropagation(); _doSubmit(); });
-    cancelBtn.addEventListener('click', closeTagMutationPopup);
-
-    // Enter submits; Escape closes.
-    pop.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); }
-    });
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-    _tagMutationPopupEscHandler = function (ev) {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeTagMutationPopup(); }
-    };
-    document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
+    mount();
   }
 
   // @beacon[

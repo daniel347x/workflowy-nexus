@@ -675,7 +675,7 @@
       ].forEach(([k, v]) => { const d = el('div', ''); d.style.margin = '3px 0'; const b = el('b', '', k + ': '); d.appendChild(b); d.appendChild(document.createTextNode(v)); f12.appendChild(d); });
       container.appendChild(f12);
       container.appendChild(el('div', 'nx-drawer-section', 'Inside the deck'));
-      container.appendChild(el('div', 'nx-note', 'Drawers: ↑ ↓ move, Enter opens, ← → fold, Esc closes. Apply popover: 1 / 2 / Esc. Reader: ↑ ↓ move the selection, Ctrl+F finds, Ctrl-click and Shift-click select several rows in a slice or frozen view. Palette: ' + (hk.command_palette || 'Ctrl+Shift+K') + '.'));
+      container.appendChild(el('div', 'nx-note', 'Drawers: ↑ ↓ move, Enter opens, ← → fold, Esc closes. Apply popover: 1 / 2 / Esc. Reader: ↑ ↓ move the selection, Ctrl+F finds, Ctrl-click and Shift-click select several rows in a slice or frozen view. Palette: ' + (hk.command_palette || 'Ctrl+Shift+K') + ' (every command by name, including “Resolve a UUID path…”, whose answer lands in the Jobs drawer’s Activity log).'));
     },
   });
 })(typeof globalThis !== 'undefined' ? globalThis : window);

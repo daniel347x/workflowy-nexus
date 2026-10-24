@@ -818,8 +818,54 @@
     cmds.push({ group: 'Appearance', label: 'Theme: light', run: () => { S.api.persistSetting('glimpse_ui_theme', 'light'); applyTheme(); } });
     cmds.push({ group: 'Appearance', label: 'Theme: dark', run: () => { S.api.persistSetting('glimpse_ui_theme', 'dark'); applyTheme(); } });
     ['right', 'left', 'top', 'bottom'].forEach((s) => cmds.push({ group: 'Appearance', label: 'Dock ' + s, run: () => { S.api.persistSetting('md_preview_dock_position', s); applyLayout(); buildRail(); } }));
+    cmds.push({ group: 'Tools', label: 'Resolve a UUID path…', run: () => openUuidPathPrompt() });
     S.drawers.forEach((d) => { try { if (d.def.commands) d.def.commands(publicApi).forEach((c) => cmds.push(Object.assign({ group: d.def.title }, c))); } catch (e) { /* ignore */ } });
     return cmds;
+  }
+
+  // ───────────────────────── UUID path tool ─────────────────────────
+  // The old widget's paste-to-path box as a palette command: paste a UUID (or
+  // any text carrying one: an F2/F3 copy, a Workflowy link), the daemon
+  // resolves the node's ancestor path (resolve_uuid_path) and the result lands
+  // in the Activity log (Jobs drawer), where one click copies it.
+  let uuidPromptEl = null;
+  function closeUuidPathPrompt() { if (uuidPromptEl) { try { uuidPromptEl.remove(); } catch (e) { /* ignore */ } uuidPromptEl = null; } }
+  function openUuidPathPrompt() {
+    closeUuidPathPrompt(); closePalette();
+    const wrap = el('div', 'nx-palette-wrap');
+    const box = el('div', 'nx-dialog nx-float');
+    box.setAttribute('data-theme', S.theme);
+    box.style.position = 'static'; box.style.transform = 'none'; box.style.width = '520px';
+    const head = el('div', 'nx-dialog-head');
+    head.appendChild(el('div', 'nx-dialog-title', 'Resolve a UUID path'));
+    head.appendChild(iconBtn('x', 'Close (Esc)', () => closeUuidPathPrompt(), 'nx-dialog-close'));
+    box.appendChild(head);
+    box.appendChild(el('div', 'nx-dialog-hint', 'Paste a Workflowy node UUID, or any text that carries one (an F2/F3 copy, a Workflowy link). The daemon resolves the node’s path from the nodes cache; the result lands in the Activity log (Jobs drawer), where a click copies it.'));
+    const input = el('input', 'nx-input'); input.type = 'text'; input.placeholder = 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx';
+    input.style.width = '100%';
+    const err = el('div', 'nx-dialog-err'); err.style.display = 'none';
+    const go = () => {
+      let uuid = null;
+      try { uuid = S.api.extractUuid(input.value); } catch (e) { uuid = null; }
+      if (!uuid) { err.textContent = 'No UUID found in that text.'; err.style.display = 'block'; return; }
+      closeUuidPathPrompt();
+      try { S.api.resolveUuidPath(uuid); } catch (e) { toast('⚠ Could not request the path: ' + (e && e.message ? e.message : String(e)), 5000, 'warn'); return; }
+      openDrawer('jobs');
+      toast('Resolving the path of ' + uuid.slice(0, 8) + '… (Activity log)', 2500);
+    };
+    const foot = el('div', 'nx-dialog-foot');
+    foot.appendChild(el('span', 'nx-spacer'));
+    foot.appendChild(btn('Cancel', '', () => closeUuidPathPrompt(), 'is-ghost'));
+    foot.appendChild(btn('Resolve', 'Ask the daemon for this node’s path (Enter)', () => go(), 'is-primary', 'search'));
+    box.appendChild(input); box.appendChild(err); box.appendChild(foot);
+    wrap.appendChild(box);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } else if (e.key === 'Escape') { e.preventDefault(); closeUuidPathPrompt(); } e.stopPropagation(); });
+    input.addEventListener('keyup', (e) => e.stopPropagation());
+    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) closeUuidPathPrompt(); });
+    box.addEventListener('mousedown', (e) => e.stopPropagation());
+    (S.els.deck || document.body).appendChild(wrap);
+    uuidPromptEl = wrap;
+    input.focus();
   }
   let paletteEl = null;
   function closePalette() { if (paletteEl) { try { paletteEl.remove(); } catch (e) { /* ignore */ } paletteEl = null; } }
@@ -899,8 +945,13 @@
     S.mounted = true;
     // The client shows/hides the body by writing style.display; mirror that.
     try { new MutationObserver(() => syncOpenState()).observe(body, { attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
-    // Legacy status writers land in the hidden sink; every change becomes an Activity entry.
-    try { new MutationObserver(() => logActivity(sink.textContent)).observe(sink, { childList: true, characterData: true, subtree: true }); } catch (e) { /* ignore */ }
+    // Legacy status writers land in the hidden sink; every change becomes an
+    // Activity entry. A multi-line write (one <div> per line, e.g. a resolved
+    // UUID path) keeps its line breaks.
+    const sinkText = () => (sink.children.length
+      ? Array.from(sink.childNodes).map((n) => n.textContent).join('\n')
+      : sink.textContent);
+    try { new MutationObserver(() => logActivity(sinkText())).observe(sink, { childList: true, characterData: true, subtree: true }); } catch (e) { /* ignore */ }
     applyTheme(); watchTheme();
     buildRail();
     initResize(); initSplitter();
@@ -932,7 +983,7 @@
     applyLayout, applyTheme, themeName: () => S.theme,
     updateReader,
     renderMenu,
-    openPalette, closePalette,
+    openPalette, closePalette, openUuidPathPrompt,
     setConnected(on) { S.connected = !!on; if (S.els.dot) { S.els.dot.classList.toggle('is-on', S.connected); S.els.dot.title = S.connected ? 'Connected to the NEXUS broker' : 'Not connected (the service worker may be waking)'; } },
     setJobsCount(n) { S.jobs = Number(n) || 0; if (S.els.jobsBadge) { S.els.jobsBadge.textContent = S.jobs ? String(S.jobs) : ''; S.els.jobsBadge.classList.toggle('is-on', S.jobs > 0); } },
     api: () => S.api,
