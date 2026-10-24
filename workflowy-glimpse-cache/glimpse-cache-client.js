@@ -249,6 +249,8 @@
         toggle_marker_tag: 'Ctrl+F10',
         cartographer_popup: 'Ctrl+F12',
         markdown_preview_close: 'Ctrl+F1',
+        command_palette: 'Ctrl+Shift+K',
+        toggle_deck: 'Alt+N',
       };
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
@@ -392,7 +394,10 @@
     // already reads the freshly-merged extensionSettings, so F8 itself needs
     // no extra wiring.
     try {
-      if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
+      if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) {
+        GlimpseUI.refreshDrawer('slices'); GlimpseUI.refreshDrawer('tabs'); GlimpseUI.refreshDrawer('rod');
+        GlimpseUI.applyTheme(); GlimpseUI.applyLayout();
+      } else if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
     // The anchor views may have just changed (initial load, a sibling tab's
     // edit, or an MCP tool). Re-render the widget's anchor-views table too.
@@ -2022,6 +2027,7 @@
   //   kind=ast,
   // ]
   function renderDefaultTabBtnLabel() {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.tabs) GlimpseUI.tabs.update(); } catch (e) { /* ignore */ }
     let myId = null;
     try { myId = getEndpointId(); } catch (e) { myId = null; }
     const isDefault = !!myId && brokerDefaultEndpointId === myId;
@@ -2414,6 +2420,7 @@
       ws.onopen = () => {
         console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Connected to Python MCP server`);
         isConnecting = false;
+        try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setConnected(true); } catch (e) { /* ignore */ }
         
         if (reconnectInterval) {
           clearInterval(reconnectInterval);
@@ -3221,6 +3228,7 @@
       
       ws.onclose = () => {
         console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ⚠️ Disconnected from Python MCP server`);
+        try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setConnected(false); } catch (e) { /* ignore */ }
         ws = null;
         try {
           // eslint-disable-next-line no-undef
@@ -3401,24 +3409,12 @@
     if (uuidTooltipEl) return uuidTooltipEl;
     const el = document.createElement('div');
     el.id = 'glimpse-uuid-tooltip';
+    el.className = 'nx-float';
     el.style.position = 'absolute';
     el.style.zIndex = '9999';
-    el.style.padding = '4px 8px';
-    el.style.background = 'rgba(0, 0, 0, 0.85)';
-    el.style.color = '#fff';
-    el.style.fontSize = '11px';
-    el.style.borderRadius = '4px';
-    el.style.pointerEvents = 'none';
-    el.style.maxWidth = '800px';
-    el.style.maxHeight = '80vh'; // Use viewport height (allows up to 80% of screen)
-    el.style.overflowY = 'auto';
-    el.style.whiteSpace = 'pre-wrap';
-    el.style.wordWrap = 'break-word';
-    el.style.overflow = 'hidden';
-    el.style.textOverflow = 'ellipsis';
-    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    el.style.boxShadow = '0 2px 6px rgba(0,0,0,0.4)';
     el.style.display = 'none';
+    el.style.pointerEvents = 'none';
+    try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
     document.body.appendChild(el);
     uuidTooltipEl = el;
     return el;
@@ -3582,21 +3578,11 @@
     if (f12PopupEl) return f12PopupEl;
     const el = document.createElement('div');
     el.id = 'glimpse-f12-popup';
+    el.className = 'nx-float';
     el.style.position = 'absolute';
     el.style.zIndex = '10000';
-    el.style.minWidth = '280px';
-    el.style.maxWidth = '420px';
-    el.style.padding = '8px 10px';
-    el.style.background = 'rgba(17, 17, 17, 0.96)';
-    el.style.color = '#fff';
-    el.style.fontSize = '12px';
-    el.style.lineHeight = '1.4';
-    el.style.border = '1px solid rgba(102, 179, 255, 0.35)';
-    el.style.borderRadius = '8px';
-    el.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
-    el.style.pointerEvents = 'auto';
     el.style.display = 'none';
-    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
     document.body.appendChild(el);
     f12PopupEl = el;
     return el;
@@ -4398,117 +4384,31 @@
     // the whole show path. Rebuilds title + subtitle + rows + footer from the
     // current state.actions + bulkPlaceholder flag.
     const renderPopup = () => {
-      popup.innerHTML = '';
-      const title = document.createElement('div');
-      title.textContent =
-        bulkPlaceholder
-          ? 'F12 · Bulk Markdown explode'
-          : targetType === 'folder'
-            ? 'F12 · Folder actions'
-            : targetType === 'file'
-              ? 'F12 · File actions'
-              : targetType === 'materialize'
-                ? (state.isMarkdownExplode
-                    ? 'F12 · Explode Markdown note'
-                    : 'F12 · Materialize Markdown')
-                : 'F12 · Node actions';
-      title.style.fontWeight = '600';
-      title.style.marginBottom = '4px';
-
-      const subtitle = document.createElement('div');
-      subtitle.textContent = name || 'Untitled';
-      subtitle.style.fontSize = '11px';
-      subtitle.style.color = '#9ecbff';
-      subtitle.style.marginBottom = '8px';
-      subtitle.style.whiteSpace = 'nowrap';
-      subtitle.style.overflow = 'hidden';
-      subtitle.style.textOverflow = 'ellipsis';
-
-      popup.appendChild(title);
-      popup.appendChild(subtitle);
-
-      if (bulkPlaceholder && (!state.actions || !state.actions.length)) {
-        // Placeholder shown while the bulk eligibility verdict is in flight.
-        const pending = document.createElement('div');
-        pending.textContent = 'Checking F12+4 eligibility…';
-        pending.style.fontSize = '11px';
-        pending.style.color = '#bbb';
-        pending.style.marginBottom = '6px';
-        popup.appendChild(pending);
-      }
-
-      state.actions.forEach((action) => {
-        const row = document.createElement('div');
-        row.style.display = 'flex';
-        row.style.alignItems = 'flex-start';
-        row.style.gap = '8px';
-        row.style.padding = '6px 4px';
-        row.style.borderRadius = '6px';
-        row.style.marginBottom = '4px';
-        row.style.cursor = action.disabled ? 'default' : 'pointer';
-        row.style.opacity = action.disabled ? '0.55' : '1';
-        row.style.background = action.disabled ? 'transparent' : 'rgba(255, 255, 255, 0.03)';
-        if (action.confirmFirst && action._confirmArmed) {
-          // Armed confirm state: an unmistakable red tint so the second click
-          // reads as a deliberate destructive-override confirmation.
-          row.style.background = 'rgba(255, 85, 85, 0.14)';
-        }
-
-        if (!action.disabled) {
-          row.addEventListener('mouseenter', () => {
-            row.style.background = 'rgba(102, 179, 255, 0.12)';
-          });
-          row.addEventListener('mouseleave', () => {
-            row.style.background = (action.confirmFirst && action._confirmArmed)
-              ? 'rgba(255, 85, 85, 0.14)'
-              : 'rgba(255, 255, 255, 0.03)';
-          });
-        }
-
-        row.addEventListener('click', (evt) => {
-          evt.stopPropagation();
-          executeF12PopupAction(action.key);
-        });
-
-        const key = document.createElement('div');
-        key.textContent = action.key;
-        key.style.minWidth = '16px';
-        key.style.fontWeight = '700';
-        key.style.color = action.disabled ? '#888' : '#66b3ff';
-
-        const body = document.createElement('div');
-        body.style.display = 'flex';
-        body.style.flexDirection = 'column';
-
-        const label = document.createElement('div');
-        label.textContent = action.label;
-        label.style.fontSize = '12px';
-        if (action.confirmFirst && action._confirmArmed) {
-          label.style.color = '#ff8585';
-          label.style.fontWeight = '600';
-        }
-
-        const detail = document.createElement('div');
-        detail.textContent = action.detail;
-        detail.style.fontSize = '10px';
-        detail.style.color = '#aaa';
-
-        body.appendChild(label);
-        body.appendChild(detail);
-        row.appendChild(key);
-        row.appendChild(body);
-        popup.appendChild(row);
-      });
-
-      const footer = document.createElement('div');
+      // "The Rail": the menu is painted by GlimpseUI.renderMenu (keycaps, title,
+      // subtitle, rows, footer); the state machine above is unchanged.
+      const kind = bulkPlaceholder ? 'Bulk Markdown explode'
+        : targetType === 'folder' ? 'Folder actions'
+          : targetType === 'file' ? 'File actions'
+            : targetType === 'materialize' ? (state.isMarkdownExplode ? 'Explode Markdown note' : 'Materialize Markdown')
+              : 'Node actions';
+      const rows = (state.actions || []).map((action) => ({
+        key: action.key,
+        label: action.label,
+        detail: action.detail,
+        disabled: !!action.disabled,
+        armed: !!(action.confirmFirst && action._confirmArmed),
+        onClick: () => executeF12PopupAction(action.key),
+      }));
       const actionKeyHint = (Array.isArray(state.actions) && state.actions.length)
         ? state.actions.map((a) => a.key).join(' / ')
         : '1 / 2 / 3';
-      footer.textContent = `Press ${actionKeyHint} or click · ESC cancels`;
-      footer.style.marginTop = '6px';
-      footer.style.fontSize = '10px';
-      footer.style.color = '#999';
-      popup.appendChild(footer);
+      GlimpseUI.renderMenu(popup, {
+        title: 'Ctrl+F12 · ' + kind,
+        subtitle: name || 'Untitled',
+        pending: (bulkPlaceholder && (!state.actions || !state.actions.length)) ? 'Checking F12+4 eligibility…' : '',
+        rows,
+        footer: 'Press ' + actionKeyHint + ' or click · Esc cancels',
+      });
     };
 
     // U5: expose the in-popup re-render so executeF12PopupAction's two-step
@@ -5774,62 +5674,7 @@
   //   kind=ast,
   // ]
   function applyUuidNavigatorMinimizeState() {
-    const container = uuidNavigatorEl;
-    if (!container) return;
-    const minimized = !uuidNavigatorExpanded;
-    uuidNavigatorMinimized = minimized;
-    // CSS is the final backstop: even if any poll/status handler later assigns
-    // display:block to a body child, the minimized attribute's !important rule
-    // keeps it hidden and unable to widen the tiny strip.
-    container.setAttribute('data-glimpse-uuidnav-minimized', minimized ? '1' : '0');
-    const children = Array.from(container.children);
-    children.forEach((child) => {
-      const isHeader = child.getAttribute && child.getAttribute('data-glimpse-uuidnav-header') === '1';
-      if (isHeader) {
-        child.style.display = 'flex';
-        // No bottom margin when minimized so the chrome is as compact as the
-        // header itself.
-        child.style.marginBottom = minimized ? '0' : '4px';
-        // When minimized, hide the 'UUID Explorer' title text so the tiny
-        // remaining strip shows just the default-tab STAR (gold \u2b50 / gray
-        // \u2606) next to the re-expand arrow. The star is kept current by
-        // renderDefaultTabBtnLabel() on every broker default_endpoint_changed
-        // broadcast, so the miniaturized remainder reflects the active-tab
-        // status live, exactly like the expanded header + the section button.
-        // The strip remains clickable to re-expand EXCEPT for the star itself
-        // (Dan, 2026): clicking the star on the minimized strip sets THIS tab
-        // as the default target (set-only; a gold star is a no-op) WITHOUT
-        // expanding, exactly like clicking the header star when expanded. The
-        // minimize-expand capture handler explicitly declines to expand on a
-        // star-targeted click (see the container 'click' listener in
-        // initializeUuidNavigator); clicking anywhere ELSE on the strip still
-        // re-expands.)
-        if (uuidNavigatorHeaderMainEl) {
-          uuidNavigatorHeaderMainEl.style.display = minimized ? 'none' : 'inline-flex';
-        }
-        if (uuidNavigatorTitleEl) {
-          uuidNavigatorTitleEl.style.display = minimized ? 'none' : '';
-        }
-        return;
-      }
-      // Remember the element's original display once, so we can restore it.
-      if (child._glimpseOrigDisplay === undefined) {
-        child._glimpseOrigDisplay = child.style.display || '';
-      }
-      child.style.display = minimized ? 'none' : child._glimpseOrigDisplay;
-    });
-    if (minimized) {
-      // Shrink to fit the header and pull in from the right edge to clear
-      // Workflowy's own permanent hover button in the bottom-right corner.
-      container.style.width = 'auto';
-      container.style.maxWidth = 'max-content';
-      container.style.right = `${UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX}px`;
-    } else {
-      // Restore the full widget footprint and original position.
-      container.style.width = '800px';
-      container.style.maxWidth = '800px';
-      container.style.right = '16px';
-    }
+    // The widget is gone ("The Rail"); the deck has no minimized state to apply.
   }
 
   // Reveal the UUID-Navigator output line for an INCOMING ASYNC STATUS update
@@ -5859,15 +5704,7 @@
   //   comment=Minimize-respecting reveal for INCOMING async status updates (cache refresh / bulk apply / watchdog). Silently updates text while minimized instead of popping the widget open; used by handleRefreshCacheStatus/Result, handleBulkApplyVisibleResult, and the refresh watchdog.,
   // ]
   function revealUuidNavigatorOutputForAsyncStatus() {
-    if (!uuidNavigatorOutputEl) return;
-    // While minimized, do NOT pop the widget open. The caller has already
-    // updated the text; it will be visible when the user next expands.
-    if (uuidNavigatorMinimized) return;
-    uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
+    // Status text lands in the Activity log (the sink observer); nothing to reveal.
   }
   // @beacon-close[
   //   id=uuidnav-async-reveal@glimpse-ext,
@@ -5883,1617 +5720,12 @@
   //   comment=Build the UUID Explorer widget. The title and seven primary utility controls share one compact real-button header row; Global Tags renders as a taller comma-delimited read-only field; minimized mode is CSS-guarded so no asynchronous status update can reveal body content or widen the star+arrow strip.,
   // ]
   function initializeUuidNavigator() {
+    // "The Rail" (designer F): the UUID Explorer widget is gone. The whole
+    // deck (rail + drawers + Reader) is built once by GlimpseUI through the
+    // dock binder, so the rail is present from boot while the body stays closed.
     if (uuidNavigatorEl) return;
-
-    const container = document.createElement('div');
-    container.id = 'glimpse-uuid-navigator';
-    container.style.position = 'fixed';
-    container.style.right = '16px';
-    container.style.bottom = '16px';
-    container.style.zIndex = '9999';
-    container.style.background = 'rgba(0, 0, 0, 0.8)';
-    container.style.color = '#fff';
-    container.style.padding = '8px';
-    container.style.borderRadius = '6px';
-    container.style.fontSize = '11px';
-    container.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    container.style.width = '800px';
-    container.style.maxWidth = '800px';
-    container.style.boxShadow = '0 2px 8px rgba(0,0,0,0.5)';
-
-    // Structural minimized-mode guard. Incoming server polls/status handlers
-    // may update body elements at any time; this rule outranks any later inline
-    // display:block so the collapsed widget can never widen or reveal status.
-    if (!document.getElementById('glimpse-uuidnav-minimized-guard-style')) {
-      const guardStyle = document.createElement('style');
-      guardStyle.id = 'glimpse-uuidnav-minimized-guard-style';
-      guardStyle.textContent =
-        '#glimpse-uuid-navigator[data-glimpse-uuidnav-minimized="1"] > '
-        + ':not([data-glimpse-uuidnav-header="1"]) { display: none !important; } '
-        + '#glimpse-uuid-navigator[data-glimpse-uuidnav-minimized="1"] '
-        + '[data-glimpse-uuidnav-hide-when-minimized="1"] { display: none !important; }';
-      (document.head || document.documentElement).appendChild(guardStyle);
-    }
-
-    const header = document.createElement('div');
-    header.style.display = 'flex';
-    header.style.alignItems = 'center';
-    header.style.justifyContent = 'space-between';
-    header.style.marginBottom = '4px';
-    // Tag the header so the full-widget-minimize logic can keep it visible
-    // while hiding every other child of the container.
-    header.setAttribute('data-glimpse-uuidnav-header', '1');
-
-    const title = document.createElement('span');
-    title.textContent = 'UUID Explorer';
-    // Remembered so applyUuidNavigatorMinimizeState can HIDE the title text
-    // when the whole widget is minimized -- leaving the tiny remaining strip
-    // as just the default-tab star + the re-expand arrow (the star is the
-    // useful at-a-glance signal there; the long title is noise once collapsed).
-    uuidNavigatorTitleEl = title;
-
-    // Compact left header group. The utility buttons are appended here after
-    // they are constructed below, in their requested fixed order. Keeping the
-    // whole group separate from headerRight lets minimized mode hide it as one
-    // unit while preserving the default-tab star + expand arrow.
-    const headerMain = document.createElement('span');
-    uuidNavigatorHeaderMainEl = headerMain;
-    headerMain.setAttribute('data-glimpse-uuidnav-hide-when-minimized', '1');
-    headerMain.style.display = 'inline-flex';
-    headerMain.style.alignItems = 'center';
-    headerMain.style.gap = '3px';
-    headerMain.style.minWidth = '0';
-    headerMain.style.flex = '1 1 auto';
-    title.style.flex = '0 0 auto';
-    title.style.marginRight = '3px';
-    headerMain.appendChild(title);
-
-    const styleHeaderActionButton = (btn) => {
-      btn.style.background = 'rgba(255,255,255,0.06)';
-      btn.style.border = '1px solid #555';
-      btn.style.borderRadius = '3px';
-      btn.style.cursor = 'pointer';
-      btn.style.fontSize = '9px';
-      btn.style.lineHeight = '16px';
-      btn.style.padding = '0 4px';
-      btn.style.margin = '0';
-      btn.style.whiteSpace = 'nowrap';
-      btn.style.flex = '0 0 auto';
-    };
-
-    const toggle = document.createElement('button');
-    toggle.textContent = '▾';
-    toggle.style.background = 'transparent';
-    toggle.style.border = 'none';
-    toggle.style.color = '#fff';
-    toggle.style.cursor = 'pointer';
-    toggle.style.fontSize = '11px';
-
-    toggle.addEventListener('click', () => {
-      uuidNavigatorExpanded = !uuidNavigatorExpanded;
-      toggle.textContent = uuidNavigatorExpanded ? '▾' : '▸';
-      if (uuidNavigatorOutputEl) {
-        uuidNavigatorOutputEl.style.display = uuidNavigatorExpanded ? 'block' : 'none';
-      }
-      // FULL-WIDGET MINIMIZE (Dan, June 2026): when collapsed, hide the ENTIRE
-      // widget chrome except the header row, and nudge the widget ~100px in
-      // from the right edge so it clears Workflowy's own permanent bottom-right
-      // hover button. Restored on expand. (Next week: make the offset a setting.)
-      applyUuidNavigatorMinimizeState();
-    });
-
-    // Default-tab STAR — lives in the always-visible header strip, immediately
-    // to the LEFT of the collapse toggle arrow. Shows whether THIS tab is the
-    // default GLIMPSE target (gold ⭐) or not (gray ☆) WITHOUT needing to open
-    // the UUID-handling section, and clicking the gray star sets this tab as
-    // the default (set-only; gold is a no-op). renderDefaultTabBtnLabel() keeps
-    // its glyph/color in sync with the broker's default_endpoint_changed
-    // broadcasts (the same liveness path that drives the section button).
-    const defaultStar = document.createElement('span');
-    defaultTabStarEl = defaultStar;
-    defaultStar.textContent = '\u2606';
-    defaultStar.style.fontSize = '13px';
-    defaultStar.style.lineHeight = '1';
-    defaultStar.style.marginRight = '6px';
-    defaultStar.style.color = '#ffd479';
-    defaultStar.style.opacity = '0.55';
-    defaultStar.style.cursor = 'pointer';
-    defaultStar.style.userSelect = 'none';
-    defaultStar.title = 'Click to make THIS tab the default target for '
-      + "GLIMPSEs that don't specify target_tab.";
-    defaultStar.addEventListener('click', (evt) => {
-      evt.stopPropagation();
-      setThisTabAsDefault();
-    });
-
-    // Right-aligned group keeps the star sitting immediately to the LEFT of the
-    // collapse toggle, rather than the header's space-between spreading them
-    // apart (title pinned left; star + toggle pinned right, adjacent).
-    const headerRight = document.createElement('span');
-    headerRight.style.display = 'inline-flex';
-    headerRight.style.alignItems = 'center';
-    headerRight.appendChild(defaultStar);
-    headerRight.appendChild(toggle);
-
-    header.appendChild(headerMain);
-    header.appendChild(headerRight);
-
-    // Initial render so the star reflects any default already known at build
-    // time (e.g. a default_endpoint_changed broadcast that arrived before the
-    // widget DOM existed and only set brokerDefaultEndpointId).
+    ensureDockedMarkdownPanel();
     try { renderDefaultTabBtnLabel(); } catch (e) { /* ignore */ }
-
-    const row = document.createElement('div');
-    uuidInputRowEl = row;
-    row.style.display = 'flex';
-    row.style.gap = '4px';
-    row.style.marginBottom = '4px';
-    // Allow the buttons to wrap onto multiple lines gracefully when shown on a
-    // narrow widget, rather than overflowing; the row is hidden by default so
-    // this only matters when the user toggles it open.
-    row.style.flexWrap = 'wrap';
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.placeholder = 'Paste UUID...';
-    input.style.flex = '1 1 auto';
-    input.style.fontSize = '11px';
-    input.style.padding = '2px 4px';
-    // Explicit dark-on-white so the text is never invisible: the widget
-    // container sets color:#fff, which inputs inherit, making typed text
-    // white-on-white in some browser/theme combos. Pin it.
-    input.style.color = '#000';
-    input.style.background = '#fff';
-
-    // The only UUID-Navigator action button: "Go". Always uses the full
-    // ancestor-path view (uuidNavigatorFullMode = true). The previous
-    // compact-mode "Go" button and the deprecated "hash" button have been
-    // removed — the compact view turned out not to be useful in practice
-    // and the hash button was a relic of an earlier workflow where Dan
-    // hand-authored beacon ids.
-    const goFullBtn = document.createElement('button');
-    goFullBtn.textContent = 'Show Path';
-    goFullBtn.style.fontSize = '11px';
-    goFullBtn.addEventListener('click', () => {
-      const value = input.value.trim();
-      if (!value) return;
-      
-      if (!isValidUuid(value)) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'Invalid UUID format';
-        }
-        uuidNavigatorExpanded = true;
-        if (uuidNavigatorToggleEl) {
-          uuidNavigatorToggleEl.textContent = '▾';
-        }
-        return;
-      }
-      
-      uuidNavigatorFullMode = true;
-      requestUuidPath(value);
-    });
-
-    const pasteBtn = document.createElement('button');
-    pasteBtn.textContent = 'Paste';
-    pasteBtn.style.fontSize = '11px';
-    pasteBtn.addEventListener('click', async () => {
-      try {
-        const text = await navigator.clipboard.readText();
-        const extracted = extractUuidFromText(text);
-        
-        if (!extracted) {
-          if (uuidNavigatorOutputEl) {
-            uuidNavigatorOutputEl.style.display = 'block';
-            uuidNavigatorOutputEl.textContent = 'Invalid UUID pasted from clipboard';
-          }
-          uuidNavigatorExpanded = true;
-          if (uuidNavigatorToggleEl) {
-            uuidNavigatorToggleEl.textContent = '▾';
-          }
-          return;
-        }
-        
-        input.value = extracted;
-        uuidNavigatorFullMode = true;
-        requestUuidPath(extracted);
-      } catch (err) {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Paste failed:`, err);
-      }
-    });
-
-    const copyBtn = document.createElement('button');
-    copyBtn.textContent = 'Copy Path';
-    copyBtn.style.fontSize = '11px';
-    copyBtn.addEventListener('click', () => {
-      const value = input.value.trim();
-      if (!value) return;
-
-      if (!isValidUuid(value)) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'Invalid UUID format';
-        }
-        uuidNavigatorExpanded = true;
-        if (uuidNavigatorToggleEl) {
-          uuidNavigatorToggleEl.textContent = '▾';
-        }
-        return;
-      }
-
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot resolve path to copy).';
-        }
-        return;
-      }
-
-      copyPathAfterNextUuidResult = true;
-      uuidNavigatorFullMode = true;
-      requestUuidPath(value);
-    });
-
-    const copyUuidBtn = document.createElement('button');
-    copyUuidBtn.textContent = 'Copy UUID';
-    copyUuidBtn.style.fontSize = '11px';
-    copyUuidBtn.addEventListener('click', () => {
-      const value = input.value.trim();
-      if (!value) return;
-      
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(value).catch((err) => {
-          console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy UUID failed:`, err);
-          fallbackCopy(value, () => {});
-        });
-      } else {
-        fallbackCopy(value, () => {});
-      }
-    });
-    
-    const clearBtn = document.createElement('button');
-    clearBtn.textContent = 'Clear';
-    clearBtn.style.fontSize = '11px';
-    clearBtn.addEventListener('click', () => {
-      input.value = '';
-      if (uuidNavigatorOutputEl) {
-        uuidNavigatorOutputEl.textContent = '';
-      }
-    });
-
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        const value = input.value.trim();
-        if (value) {
-          uuidNavigatorFullMode = true;
-          requestUuidPath(value);
-        }
-      }
-    });
-
-    input.addEventListener('paste', (e) => {
-      const clipboard = e.clipboardData || window.clipboardData;
-      if (!clipboard) return;
-      const data = clipboard.getData('text');
-      if (!data) return;
-      
-      e.preventDefault();
-      const extracted = extractUuidFromText(data);
-      
-      if (!extracted) {
-        input.value = data.trim();
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'Invalid UUID format';
-        }
-        uuidNavigatorExpanded = true;
-        if (uuidNavigatorToggleEl) {
-          uuidNavigatorToggleEl.textContent = '▾';
-        }
-        return;
-      }
-      
-      input.value = extracted;
-      uuidNavigatorFullMode = true;
-      requestUuidPath(extracted);
-    });
-
-    // ---------------------------------------------------------------------
-    // Tab alias control (Dan, June 2026) — lives at the RIGHT end of the
-    // button row (UUID field stays long; the alias is short by design).
-    //
-    // A human-friendly name for THIS Workflowy tab (browser endpoint), e.g.
-    // 'spine'. When several Workflowy tabs are connected to the broker, an
-    // agent targets one by passing target_tab='spine' to the glimpse tool;
-    // the broker resolves the alias to this tab's endpoint. With a single tab
-    // open, an alias is unnecessary (the broker auto-selects the only tab).
-    // Aliases may be a multi-word PHRASE with spaces (e.g. 'my big project'):
-    // the broker matches the alias as a WHOLE STRING (exact equality), never
-    // splitting it into tokens, so internal spaces are fine. Only leading/
-    // trailing whitespace is trimmed on commit. setEndpointAlias() writes
-    // sessionStorage and re-registers the endpoint immediately; the box is
-    // pre-populated from getEndpointAlias() so the current alias shows, and
-    // kept in step by setEndpointAlias (syncEndpointAliasBox); a blur commits
-    // only a real edit (commitEndpointAliasBox) — Saved Tabs follow-up 3.
-    // ---------------------------------------------------------------------
-    const aliasInput = document.createElement('input');
-    aliasInput.type = 'text';
-    aliasInput.placeholder = 'tab alias';
-    aliasInput.title = 'Human-friendly name for THIS Workflowy tab, so an agent can GLIMPSE it by passing target_tab="<alias>". May be a phrase with spaces (e.g. "spine" or "my big project"); it is matched as a whole string. Leave blank if you only use one tab.';
-    // Wide enough to show a short phrase (aliases may now contain spaces),
-    // while still far shorter than the UUID field so the row stays balanced.
-    // Narrowed 150->100px (Dan, July 2026) to relieve top-row button-text
-    // wrapping; later widened 100->200px now that the alias controls live on
-    // their own dedicated second row (no longer competing for top-row space).
-    aliasInput.style.flex = '0 0 200px';
-    aliasInput.style.width = '200px';
-    aliasInput.style.fontSize = '11px';
-    aliasInput.style.padding = '2px 4px';
-    // Explicit dark-on-white so typed text is never invisible (the widget
-    // container's color:#fff would otherwise make it white-on-white).
-    aliasInput.style.color = '#000';
-    aliasInput.style.background = '#fff';
-    // The box is registered so setEndpointAlias keeps it in step with every
-    // alias change (a drive import names the tab AFTER this build — Saved Tabs
-    // follow-up 3), and filled from the stored alias now.
-    endpointAliasInputEl = aliasInput;
-    try { syncEndpointAliasBox(); } catch (e) { /* ignore */ }
-    aliasInput.addEventListener('input', () => { endpointAliasBoxEdited = true; });
-
-    // Commit the alias (trimmed) to this tab's endpoint. Empty string clears
-    // it. setEndpointAlias() handles the sessionStorage write AND the broker
-    // re-registration. `explicit` = Enter / Set alias; a blur commits only a
-    // real edit (commitEndpointAliasBox) so closing the widget never wipes an
-    // alias the user did not change.
-    function commitAliasFromInput(explicit) {
-      try {
-        commitEndpointAliasBox(aliasInput, explicit === true);
-      } catch (e) {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] setEndpointAlias failed:`, e);
-      }
-    }
-
-    const aliasSetBtn = document.createElement('button');
-    aliasSetBtn.textContent = 'Set alias';
-    aliasSetBtn.style.fontSize = '11px';
-    aliasSetBtn.addEventListener('click', () => commitAliasFromInput(true));
-
-    // 'Set default' / 'Default tab ✓' toggle button. Makes THIS tab the
-    // default target for GLIMPSEs that omit target_tab (even with several tabs
-    // open). The label is kept in sync across all tabs by the broker's
-    // 'default_endpoint_changed' broadcast (see applyDefaultTabState). Stored
-    // in a module ref so the broadcast handler can relabel it; rendered once
-    // here for the initial (pre-broadcast) state.
-    const defaultTabBtn = document.createElement('button');
-    defaultTabBtn.style.fontSize = '11px';
-    defaultTabBtnEl = defaultTabBtn;
-    defaultTabBtn.addEventListener('click', toggleDefaultTab);
-    renderDefaultTabBtnLabel();
-
-    // Enter commits; blur commits too, so the user never has to click Set.
-    aliasInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        commitAliasFromInput(true);
-        aliasInput.blur();
-      }
-    });
-    aliasInput.addEventListener('blur', () => commitAliasFromInput(false));
-
-    row.appendChild(input);
-    row.appendChild(pasteBtn);
-    row.appendChild(goFullBtn);
-    row.appendChild(copyBtn);
-    row.appendChild(copyUuidBtn);
-    row.appendChild(clearBtn);
-
-    // Second row of the UUID-tools section: the tab-alias controls live on
-    // their own line (instead of wrapping unpredictably off the end of the
-    // first row). aliasRow shares the toggleable section's show/hide state
-    // with `row` (see applyUuidInputRowVisibility / uuidInputRowSecondaryEl).
-    const aliasRow = document.createElement('div');
-    uuidInputRowSecondaryEl = aliasRow;
-    aliasRow.style.display = 'flex';
-    aliasRow.style.gap = '4px';
-    aliasRow.style.marginBottom = '4px';
-    aliasRow.style.flexWrap = 'wrap';
-    aliasRow.style.alignItems = 'center';
-    aliasRow.appendChild(aliasInput);
-    aliasRow.appendChild(aliasSetBtn);
-    aliasRow.appendChild(defaultTabBtn);
-
-    // ---------------------------------------------------------------------
-    // SAVED TABS SECTION (Tier-0, Dan 2026-09) — tab RENDER-STATE export /
-    // import. One always-visible compact row (the CARTO-jobs row idiom):
-    // label + Export + Import, with a persistent status line beneath (the
-    // setSliceGroupStatus ribbon idiom). EXPORT surveys every Workflowy tab
-    // through the SW (cross-tab collect — each tab answers from its own
-    // stored render_spec blob), lists them multi-select keyed by endpoint_id,
-    // NAMES the could-not-export tabs, and copies the canonical JSON array of
-    // {alias,title,url,spec}. IMPORT takes a paste of that same payload,
-    // lists it with human-friendly labels, and applies one entry to THIS
-    // tab's modal in-page (shared apply funnel; group_id pre-validated;
-    // saved row-focus re-selected after the paint — E2). Machinery lives in
-    // the SAVED TABS helper block beside the slice-group export/import
-    // precedent.
-    // @beacon[
-    //   id=saved-tabs@uuid-widget-ui,
-    //   slice_labels=nexus--explorer,
-    //   kind=span,
-    //   comment=Saved Tabs (tab render-state export/import) section UI in the UUID Explorer widget: header row (Export/Import/Pick dock buttons — Import Shift+click = file picker) + persistent status line,
-    // ]
-    const savedTabsHeaderRow = document.createElement('div');
-    savedTabsHeaderRow.style.display = 'flex';
-    savedTabsHeaderRow.style.alignItems = 'center';
-    savedTabsHeaderRow.style.justifyContent = 'space-between';
-    savedTabsHeaderRow.style.marginTop = '4px';
-
-    const savedTabsHeader = document.createElement('div');
-    savedTabsHeader.style.fontSize = '10px';
-    savedTabsHeader.style.color = '#aaa';
-    savedTabsHeader.textContent = 'Saved tabs (render state)';
-
-    const exportSavedTabsBtn = document.createElement('button');
-    exportSavedTabsBtn.textContent = 'Export';
-    exportSavedTabsBtn.title = 'Export the render state of every Workflowy tab: multi-select list (Select All/None), then copy the canonical JSON array of { alias, title, url, spec } to the clipboard — Shift+click that button downloads the SAME bytes as a timestamped .json file. Tabs that cannot export (unfrozen live-DOM, nothing applied, frozen DOM capture) are listed and named, never silently dropped.';
-    exportSavedTabsBtn.style.background = 'transparent';
-    exportSavedTabsBtn.style.border = 'none';
-    exportSavedTabsBtn.style.color = '#9cf';
-    exportSavedTabsBtn.style.cursor = 'pointer';
-    exportSavedTabsBtn.style.fontSize = '10px';
-    exportSavedTabsBtn.style.padding = '0';
-    exportSavedTabsBtn.style.margin = '0';
-    exportSavedTabsBtn.addEventListener('click', () => {
-      const old = exportSavedTabsBtn.textContent;
-      exportSavedTabsBtn.textContent = '...';
-      Promise.resolve(openSavedTabsExportPopup()).catch((e) => {
-        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs export failed:`, e);
-        setSavedTabsStatus('Export failed: ' + ((e && e.message) ? e.message : String(e)), false);
-      }).finally(() => {
-        setTimeout(() => { try { exportSavedTabsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
-      });
-    });
-
-    const importSavedTabsBtn = document.createElement('button');
-    importSavedTabsBtn.textContent = 'Import';
-    importSavedTabsBtn.title = 'Import saved tabs from a JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (the full document paints, then any saved row-focus is re-selected — a saved row that no longer exists falls back to the full document, never fails the import; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions. Click = paste dialog (which also offers From-file and Latest-from-dock); Shift+click = pick a .json file directly.';
-    importSavedTabsBtn.style.background = 'transparent';
-    importSavedTabsBtn.style.border = 'none';
-    importSavedTabsBtn.style.color = '#9cf';
-    importSavedTabsBtn.style.cursor = 'pointer';
-    importSavedTabsBtn.style.fontSize = '10px';
-    importSavedTabsBtn.style.padding = '0';
-    importSavedTabsBtn.style.margin = '0';
-    importSavedTabsBtn.addEventListener('click', (evt) => {
-      // House idiom (slice-groups Import): plain click = the dialog route;
-      // Shift+click = pick a .json file feeding the SAME tolerant parse.
-      if (evt && evt.shiftKey) {
-        try { openSavedTabsFileImport(); }
-        catch (e) {
-          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs file import failed:`, e);
-          setSavedTabsStatus('File import failed: ' + ((e && e.message) ? e.message : String(e)), false);
-        }
-        return;
-      }
-      try { openSavedTabsImportDialog(); }
-      catch (e) {
-        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs import dialog failed:`, e);
-        setSavedTabsStatus('Import dialog failed: ' + ((e && e.message) ? e.message : String(e)), false);
-      }
-    });
-
-    // PICK DOCK (Tier-1, 3b): choose the last-used Anchor Dock remembered in
-    // localStorage — the scan target of the import dialog's "Latest from
-    // dock" route (and the save target once dock-save ships). Read-only:
-    // the inventory rides the Anchors button's OWN server machinery.
-    const pickDockSavedTabsBtn = document.createElement('button');
-    pickDockSavedTabsBtn.textContent = 'Pick dock';
-    pickDockSavedTabsBtn.title = 'Choose the last-used Anchor Dock for the Saved-Tabs dock routes (same nested inventory the Anchors button shows). "Latest from dock" import scans that dock\u2019s children for the newest "' + 'Saved Tabs Export' + '" Anchor Point. Remembered in this browser\u2019s localStorage only — ephemeral, NOT an extension setting.';
-    pickDockSavedTabsBtn.style.background = 'transparent';
-    pickDockSavedTabsBtn.style.border = 'none';
-    pickDockSavedTabsBtn.style.color = '#9cf';
-    pickDockSavedTabsBtn.style.cursor = 'pointer';
-    pickDockSavedTabsBtn.style.fontSize = '10px';
-    pickDockSavedTabsBtn.style.padding = '0';
-    pickDockSavedTabsBtn.style.margin = '0';
-    pickDockSavedTabsBtn.addEventListener('click', () => {
-      const old = pickDockSavedTabsBtn.textContent;
-      pickDockSavedTabsBtn.textContent = '...';
-      Promise.resolve(openSavedTabsDockPicker()).catch((e) => {
-        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs dock picker failed:`, e);
-        setSavedTabsStatus('Dock picker failed: ' + ((e && e.message) ? e.message : String(e)), false);
-      }).finally(() => {
-        setTimeout(() => { try { pickDockSavedTabsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
-      });
-    });
-
-    const savedTabsHeaderBtns = document.createElement('span');
-    savedTabsHeaderBtns.style.display = 'inline-flex';
-    savedTabsHeaderBtns.style.alignItems = 'center';
-    savedTabsHeaderBtns.style.gap = '10px';
-    savedTabsHeaderBtns.appendChild(exportSavedTabsBtn);
-    savedTabsHeaderBtns.appendChild(importSavedTabsBtn);
-    savedTabsHeaderBtns.appendChild(pickDockSavedTabsBtn);
-
-    savedTabsHeaderRow.appendChild(savedTabsHeader);
-    savedTabsHeaderRow.appendChild(savedTabsHeaderBtns);
-
-    // Persistent status line for the Saved-Tabs section (the groupsSaveStatus
-    // idiom): created hidden; setSavedTabsStatus() fills + reveals it. It
-    // "sits until the next write" on purpose — including the NAMED list of
-    // tabs that could not export, and import-apply outcomes after the dialog
-    // has closed.
-    const savedTabsStatus = document.createElement('div');
-    savedTabsStatusEl = savedTabsStatus;
-    savedTabsStatus.style.fontSize = '10px';
-    savedTabsStatus.style.lineHeight = '1.35';
-    savedTabsStatus.style.margin = '2px 0';
-    savedTabsStatus.style.whiteSpace = 'normal';
-    savedTabsStatus.style.display = 'none';
-    // @beacon-close[
-    //   id=saved-tabs@uuid-widget-ui,
-    // ]
-
-    const refreshBtn = document.createElement('button');
-    refreshBtn.textContent = 'Refresh cache';
-    refreshBtn.style.background = 'transparent';
-    refreshBtn.style.border = 'none';
-    refreshBtn.style.color = '#ccc';
-    refreshBtn.style.cursor = 'pointer';
-    refreshBtn.style.fontSize = '10px';
-    refreshBtn.style.padding = '0';
-    refreshBtn.style.margin = '0 0 4px 0';
-    refreshBtn.addEventListener('click', () => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot refresh cache).';
-        }
-        return;
-      }
-      const payload = { action: 'refresh_nodes_export_cache' };
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Sending refresh_nodes_export_cache request`);
-      ws.send(JSON.stringify(payload));
-      if (uuidNavigatorOutputEl) {
-        uuidNavigatorOutputEl.style.display = 'block';
-        uuidNavigatorOutputEl.textContent = 'Refreshing /nodes-export cache...';
-        armRefreshCacheStatusWatchdog('manual refresh button');
-      }
-    });
-
-    // Refresh and Anchors are constructed separately here, then moved into
-    // the compact header once every primary control exists.
-    refreshBtn.style.margin = '0';
-
-    // ---------------------------------------------------------------------
-    // Cache-refresh skip toggle (Dan, May 2026)
-    //
-    // When ON, server-side pre+post /nodes-export cache refreshes are
-    // bypassed for the duration of the timer (default 60s). Use this when
-    // firing 3+ F12+1 ops in parallel on non-overlapping files to avoid
-    // serializing them on the 60s Workflowy rate-limit between refreshes.
-    //
-    // Default: OFF (safeties ON). Auto-reverts to OFF when the timer
-    // expires. Click while ON to cancel early. Server state also resets
-    // to OFF on MCP restart, which is the desired safe default.
-    // ---------------------------------------------------------------------
-    const skipToggleBtn = document.createElement('button');
-    let skipToggleActive = false;
-    let skipToggleCountdownInterval = null;
-    let skipToggleDeadlineMs = 0;
-    const SKIP_TOGGLE_DURATION_SEC = 60;
-
-    function renderSkipToggleLabel() {
-      if (!skipToggleActive) {
-        skipToggleBtn.textContent = '\u{1F6AB} Skip refresh: OFF';
-        skipToggleBtn.style.color = '#ccc';
-        return;
-      }
-      const remainingMs = Math.max(0, skipToggleDeadlineMs - Date.now());
-      const remainingSec = Math.ceil(remainingMs / 1000);
-      skipToggleBtn.textContent = `\u{1F6AB} Skip refresh: ON (${remainingSec}s)`;
-      skipToggleBtn.style.color = '#ff9966';
-      if (remainingMs <= 0) {
-        // Local auto-revert (server has also auto-expired by now).
-        skipToggleActive = false;
-        cacheRefreshSkipActiveForStatus = false;
-        cacheRefreshSkipDeadlineMsForStatus = 0;
-        if (skipToggleCountdownInterval) {
-          clearInterval(skipToggleCountdownInterval);
-          skipToggleCountdownInterval = null;
-        }
-        renderSkipToggleLabel();
-      }
-    }
-
-    skipToggleBtn.style.background = 'transparent';
-    skipToggleBtn.style.border = 'none';
-    skipToggleBtn.style.cursor = 'pointer';
-    skipToggleBtn.style.fontSize = '10px';
-    skipToggleBtn.style.padding = '0';
-    skipToggleBtn.style.margin = '0 0 4px 8px';
-    renderSkipToggleLabel();
-
-    skipToggleBtn.addEventListener('click', () => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot set skip toggle).';
-        }
-        return;
-      }
-
-      const newEnabled = !skipToggleActive;
-      const payload = {
-        action: 'set_cache_refresh_skip',
-        enabled: newEnabled,
-        duration_seconds: SKIP_TOGGLE_DURATION_SEC,
-      };
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Sending set_cache_refresh_skip:`, payload);
-      ws.send(JSON.stringify(payload));
-
-      // Optimistically update local UI state; the server will confirm via
-      // set_cache_refresh_skip_result but the UX is snappier this way.
-      skipToggleActive = newEnabled;
-      if (newEnabled) {
-        skipToggleDeadlineMs = Date.now() + SKIP_TOGGLE_DURATION_SEC * 1000;
-        cacheRefreshSkipActiveForStatus = true;
-        cacheRefreshSkipDeadlineMsForStatus = skipToggleDeadlineMs;
-        if (skipToggleCountdownInterval) {
-          clearInterval(skipToggleCountdownInterval);
-        }
-        skipToggleCountdownInterval = setInterval(renderSkipToggleLabel, 1000);
-      } else {
-        skipToggleDeadlineMs = 0;
-        cacheRefreshSkipActiveForStatus = false;
-        cacheRefreshSkipDeadlineMsForStatus = 0;
-        if (skipToggleCountdownInterval) {
-          clearInterval(skipToggleCountdownInterval);
-          skipToggleCountdownInterval = null;
-        }
-      }
-      renderSkipToggleLabel();
-    });
-
-    // ---------------------------------------------------------------------
-    // Markdown Preview toggle REMOVED (Dan, July 2026)
-    //
-    // The 'MD preview' toggle button used to live here. It originally armed a
-    // floating single-node NOTE-preview popup, but that floating popup was
-    // deleted in June 2026 (showMarkdownPreview now unconditionally routes
-    // into the docked modal). After that, the toggle had NO observable effect:
-    // node clicks only reach the preview logic when the dock is already active
-    // (dock mode on, or the dock panel shown), so flipping markdownPreviewEnabled
-    // ON vs OFF produced identical behavior. It was purely confusing chrome, so
-    // the button (and its label/handler) were removed.
-    //
-    // markdownPreviewEnabled is intentionally LEFT DECLARED below (permanently
-    // false now that nothing flips it). The selection listener's guard
-    // (`if (!markdownPreviewEnabled && !dockedActive) return;`) therefore
-    // reduces to `if (!dockedActive) return;` — exactly the prior
-    // toggle-OFF behavior — so removing the button changes nothing functionally.
-    // ---------------------------------------------------------------------
-
-    // ---------------------------------------------------------------------
-    // 'Dock → right' toggle. Flips the MD preview between the legacy
-    // floating-anchored popup (above/below the focused node) and a docked,
-    // full-viewport-height panel pinned to the RIGHT edge of the screen. The
-    // docked panel splits vertically into a flat node LIST (top) and the
-    // rendered Markdown for the selected row (bottom), with a draggable
-    // splitter between them. The dock preference is persisted in
-    // extensionSettings.md_preview_docked so it survives reloads.
-    // ---------------------------------------------------------------------
-    const mdDockToggleBtn = document.createElement('button');
-    mdDockToggleBtnEl = mdDockToggleBtn; // module ref so ✕ / show paths can sync it
-
-    mdDockToggleBtn.style.background = 'transparent';
-    mdDockToggleBtn.style.border = 'none';
-    mdDockToggleBtn.style.cursor = 'pointer';
-    mdDockToggleBtn.style.fontSize = '10px';
-    mdDockToggleBtn.style.padding = '0';
-    mdDockToggleBtn.style.margin = '0 0 4px 8px';
-    // Initial label reflects whether the docked panel is currently SHOWN.
-    setDockToggleLabel(isDockedPanelShown());
-
-    // The toggle is a true ON/OFF for the docked modal, driven by the LABEL's
-    // current state (read at click time), per Dan's spec:
-    //   - If currently OFF → flip label to ON and SHOW the modal immediately
-    //     (from the focused node / preserved state), without waiting for a
-    //     Workflowy node click.
-    //   - If currently ON → flip label to OFF and HIDE the modal (visual-only,
-    //     preserving any frozen view). This is a second way to close it (the
-    //     ✕ button is the other; both keep the label in sync).
-    // Reading the label at click time (rather than a possibly-stale settings
-    // flag) also fixes the old 'click once, pause, click again' desync.
-    mdDockToggleBtn.addEventListener('click', () => {
-      const currentlyOn = dockToggleLabelSaysOn();
-      const next = !currentlyOn;
-      setDockToggleLabel(next);
-      persistMdPreviewSetting('md_preview_docked', next);
-      hideMarkdownPreview(); // always hide the floating popup when toggling
-      if (next) {
-        showDockedMarkdownPanelPreserved();
-      } else {
-        hideDockedMarkdownPanelVisualOnly();
-      }
-    });
-
-    // ---------------------------------------------------------------------
-    // 'UUID tools: shown/hidden' toggle (Dan, July 2026). Shows/hides the wide
-    // UUID input row (UUID box + Paste/Show Path/Copy Path/Copy UUID/Clear +
-    // tab-alias controls). That row's buttons wrap on narrower widths and
-    // inflate the widget height, so it defaults to HIDDEN and is revealed on
-    // demand. Pure in-page visibility toggle (no persistence).
-    // ---------------------------------------------------------------------
-    const uuidRowToggleBtn = document.createElement('button');
-    uuidRowToggleBtnEl = uuidRowToggleBtn;
-    uuidRowToggleBtn.style.background = 'transparent';
-    uuidRowToggleBtn.style.border = 'none';
-    uuidRowToggleBtn.style.cursor = 'pointer';
-    uuidRowToggleBtn.style.fontSize = '10px';
-    uuidRowToggleBtn.style.padding = '0';
-    // 12px right margin so its label doesn't run into the next toggle
-    // ('Refresh cache'), which only has left padding.
-    uuidRowToggleBtn.style.margin = '0 12px 4px 8px';
-    uuidRowToggleBtn.title = 'Show/hide the UUID tools row (UUID box, Paste / Show Path / Copy Path / Copy UUID / Clear, and tab alias controls).';
-    uuidRowToggleBtn.addEventListener('click', () => {
-      // Derive the direction from ACTUAL row visibility, never from the label
-      // or the possibly-stale module boolean. applyUuidInputRowVisibility then
-      // re-synchronizes both rows, the boolean, and the label in one pass.
-      uuidInputRowVisible = !areUuidInputRowsActuallyShown();
-      applyUuidInputRowVisibility();
-
-      if (uuidInputRowVisible) {
-        // The alias field is the high-frequency reason to open this section.
-        // Wait one paint so the newly-visible row is focusable, then focus and
-        // select the existing alias for immediate replace-or-type behavior.
-        // Saved Tabs follow-up 3: refresh the box from the stored alias first
-        // (unless an edit is in progress), so it never shows a stale value.
-        if (!endpointAliasBoxEdited) syncEndpointAliasBox();
-        window.requestAnimationFrame(() => {
-          if (!areUuidInputRowsActuallyShown()) return;
-          try {
-            aliasInput.focus({ preventScroll: true });
-          } catch (e) {
-            try { aliasInput.focus(); } catch (_e) { return; }
-          }
-          try { aliasInput.select(); } catch (e) {
-            try { aliasInput.setSelectionRange(0, aliasInput.value.length); } catch (_e) { /* ignore */ }
-          }
-        });
-      }
-    });
-    // Initial label (row starts hidden).
-    applyUuidInputRowVisibility();
-
-    // ---------------------------------------------------------------------
-    // 'Groups: shown/hidden' toggle (Dan, July 2026). Shows/hides the entire
-    // F8 expand-group manager section (header row + table) below. Lives in
-    // this same text-toggle row as Refresh cache / Skip refresh / Dock. The
-    // section defaults to HIDDEN so the widget stays compact; clicking flips
-    // it. Pure in-page visibility toggle (no persistence) — the group DATA is
-    // unaffected, only whether the editor is on screen.
-    // ---------------------------------------------------------------------
-    const groupsToggleBtn = document.createElement('button');
-    expandGroupsToggleBtnEl = groupsToggleBtn;
-    groupsToggleBtn.style.background = 'transparent';
-    groupsToggleBtn.style.border = 'none';
-    groupsToggleBtn.style.cursor = 'pointer';
-    groupsToggleBtn.style.fontSize = '10px';
-    groupsToggleBtn.style.padding = '0';
-    groupsToggleBtn.style.margin = '0 0 4px 8px';
-    groupsToggleBtn.title = 'Show/hide the F8 slice-group manager (named prefix groups; Apply renders a slice, Copy yields its search string).';
-    groupsToggleBtn.addEventListener('click', () => {
-      expandGroupsSectionVisible = !expandGroupsSectionVisible;
-      applyExpandGroupsSectionVisibility();
-    });
-    // Initial label (section starts hidden).
-    applyExpandGroupsSectionVisibility();
-
-    // ---------------------------------------------------------------------
-    // 'Global tags' view button (Dan, 2026) — sits immediately to the RIGHT
-    // of the expand-group view toggle. Reveals a read-only multiline region
-    // showing the ACTIVE global tags the note-session system knows about, so
-    // they can be scanned without opening the options page. Read-only for v1
-    // (editing parity with Options is a nice-to-have, not required). The data
-    // model is a flat list now but shaped so named tag GROUPS can layer on
-    // later (the F8 expand_groups precedent) without re-architecting.
-    // ---------------------------------------------------------------------
-    const globalTagsToggleBtn = document.createElement('button');
-    globalTagsToggleBtnEl = globalTagsToggleBtn;
-    globalTagsToggleBtn.style.background = 'transparent';
-    globalTagsToggleBtn.style.border = 'none';
-    globalTagsToggleBtn.style.cursor = 'pointer';
-    globalTagsToggleBtn.style.fontSize = '10px';
-    globalTagsToggleBtn.style.padding = '0';
-    globalTagsToggleBtn.style.margin = '0 0 4px 12px';
-    globalTagsToggleBtn.title = 'Show/hide the global tags the note-session system knows about (read-only view; edit them in the extension options).';
-    globalTagsToggleBtn.addEventListener('click', () => {
-      globalTagsSectionVisible = !globalTagsSectionVisible;
-      applyGlobalTagsSectionVisibility();
-    });
-
-    // The expandable read-only region: a small label + a textarea that we keep
-    // disabled (scan-only) and fill from extensionSettings.global_tags.
-    const globalTagsRegion = document.createElement('div');
-    globalTagsRegionEl = globalTagsRegion;
-    globalTagsRegion.style.marginTop = '2px';
-    globalTagsRegion.style.display = 'none';
-    const globalTagsLabel = document.createElement('div');
-    globalTagsLabel.style.fontSize = '10px';
-    globalTagsLabel.style.color = '#aaa';
-    globalTagsLabel.textContent = 'Global tags (note-session system knows about):';
-    const globalTagsArea = document.createElement('textarea');
-    globalTagsAreaEl = globalTagsArea;
-    globalTagsArea.readOnly = true;
-    globalTagsArea.spellcheck = false;
-    globalTagsArea.rows = 5;
-    globalTagsArea.wrap = 'soft';
-    globalTagsArea.style.width = '100%';
-    globalTagsArea.style.boxSizing = 'border-box';
-    globalTagsArea.style.marginTop = '2px';
-    globalTagsArea.style.fontSize = '10px';
-    globalTagsArea.style.fontFamily = 'monospace';
-    globalTagsArea.style.background = 'rgba(255,255,255,0.04)';
-    globalTagsArea.style.color = '#ccc';
-    globalTagsArea.style.border = '1px solid rgba(255,255,255,0.12)';
-    globalTagsArea.style.borderRadius = '3px';
-    globalTagsArea.style.height = '88px';
-    globalTagsArea.style.minHeight = '72px';
-    globalTagsArea.style.overflowY = 'auto';
-    globalTagsArea.style.resize = 'vertical';
-    globalTagsRegion.appendChild(globalTagsLabel);
-    globalTagsRegion.appendChild(globalTagsArea);
-    // Initial label + content (region starts hidden).
-    applyGlobalTagsSectionVisibility();
-
-    const output = document.createElement('pre');
-    output.style.margin = '0';
-    output.style.marginTop = '4px';
-    output.style.maxHeight = '160px';
-    output.style.overflowY = 'auto';
-    output.style.whiteSpace = 'pre-wrap';
-    output.style.wordWrap = 'break-word';
-    output.style.wordBreak = 'break-word';
-    output.style.paddingLeft = '4px';
-    // Ensure the rendered path text is manually selectable for partial copy
-    output.style.userSelect = 'text';
-    output.style.webkitUserSelect = 'text';
-    output.style.MozUserSelect = 'text';
-    output.style.display = 'none';
-
-    // ---------------------------------------------------------------------
-    // F8 EXPAND-GROUP MANAGER (Dan, July 2026)
-    //
-    // Primary surface for creating/selecting/editing the named prefix groups
-    // that F8 acts on (exactly one active at a time). A header row with an
-    // 'Add group' button, then a compact table: active-radio | name |
-    // prefixes | delete. The radio picks the active group (F8 uses its
-    // prefixes immediately, no reload). renderExpandGroupsTable() fills the
-    // tbody from current settings and is re-run after every mutation; it is
-    // also called once more after initial settings adoption (see the
-    // settings-broadcast listener) so a freshly-loaded default appears.
-    // @beacon[
-    //   id=expand-groups@uuid-widget-ui,
-    //   role=expand-groups,
-    //   slice_labels=nexus--config,
-    //   kind=span,
-    //   comment=F8 expand-tag-prefix GROUP manager UI (selector + editable table) in the UUID Explorer widget,
-    // ]
-    const groupsHeaderRow = document.createElement('div');
-    expandGroupsHeaderRowEl = groupsHeaderRow;
-    groupsHeaderRow.style.display = 'flex';
-    groupsHeaderRow.style.alignItems = 'center';
-    groupsHeaderRow.style.justifyContent = 'space-between';
-    groupsHeaderRow.style.marginTop = '4px';
-
-    const groupsHeader = document.createElement('div');
-    groupsHeader.style.fontSize = '10px';
-    groupsHeader.style.color = '#aaa';
-    groupsHeader.textContent = 'F8 slice groups (Apply)';
-
-    const addGroupBtn = document.createElement('button');
-    addGroupBtn.textContent = '+ Add group';
-    addGroupBtn.title = 'Create a new (empty) slice group';
-    addGroupBtn.style.background = 'transparent';
-    addGroupBtn.style.border = 'none';
-    addGroupBtn.style.color = '#9cf';
-    addGroupBtn.style.cursor = 'pointer';
-    addGroupBtn.style.fontSize = '10px';
-    addGroupBtn.style.padding = '0';
-    addGroupBtn.style.margin = '0';
-    addGroupBtn.addEventListener('click', () => {
-      const next = currentExpandGroupsCopy();
-      let newId = 'grp-new';
-      try {
-        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genGroupId) {
-          newId = GlimpseHotkeys.genGroupId();
-        } else if (typeof genId === 'function') {
-          newId = genId('grp-');
-        }
-      } catch (e) { /* ignore */ }
-      next.push({ id: newId, name: 'new group', prefixes: [] });
-      // Keep the current active group active (don't steal activation on add).
-      persistExpandGroups(next, currentActiveGroupId());
-      renderExpandGroupsTable();
-    });
-
-    // Export / Import slice groups (Dan, 2026) -- the loss-protection pair now
-    // that slice-group defs live in chrome.storage.LOCAL (machine-local, NOT
-    // synced, wiped on uninstall). Each button is DUAL-MODE via a modifier so
-    // the user picks clipboard vs file WITHOUT a second button cluttering the
-    // widget: plain click = clipboard, Shift+click = file. Tooltips document it.
-    const flashBtn = (btn, base, label) => {
-      btn.textContent = label;
-      setTimeout(() => { btn.textContent = base; }, 1500);
-    };
-
-    // EXPORT: plain click -> copy JSON to clipboard (shared navigator.clipboard
-    // -> fallbackCopy path, same as the per-row CPY button); Shift+click ->
-    // download a .json file.
-    const exportGroupsBtn = document.createElement('button');
-    exportGroupsBtn.textContent = 'Export';
-    exportGroupsBtn.title = 'Export ALL slice groups as JSON (names, tag prefixes, root UUIDs, descriptions). Click = copy to clipboard; Shift+click = download a .json file. Slice groups are stored on THIS machine only, so export to keep a durable backup.';
-    exportGroupsBtn.style.background = 'transparent';
-    exportGroupsBtn.style.border = 'none';
-    exportGroupsBtn.style.color = '#9cf';
-    exportGroupsBtn.style.cursor = 'pointer';
-    exportGroupsBtn.style.fontSize = '10px';
-    exportGroupsBtn.style.padding = '0';
-    exportGroupsBtn.style.margin = '0';
-    exportGroupsBtn.addEventListener('click', (evt) => {
-      let json = '';
-      try {
-        json = buildSliceGroupsExportJson();
-      } catch (e) {
-        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group export build failed:`, e);
-      }
-      if (!json) { flashBtn(exportGroupsBtn, 'Export', 'Export failed'); return; }
-      if (evt.shiftKey) {
-        try {
-          downloadTextFile(json, sliceGroupsExportFilename());
-          flashBtn(exportGroupsBtn, 'Export', 'Downloaded \u2713');
-        } catch (e) {
-          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group file export failed:`, e);
-          flashBtn(exportGroupsBtn, 'Export', 'Export failed');
-        }
-        return;
-      }
-      const done = (ok) => flashBtn(exportGroupsBtn, 'Export', ok ? 'Copied \u2713' : 'Copy failed');
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
-      } else {
-        fallbackCopy(json, done);
-      }
-    });
-
-    // IMPORT: plain click -> read JSON from clipboard; Shift+click -> pick a
-    // .json file. Either way parse+validate, CONFIRM (import REPLACES the
-    // current groups on this machine), then persistExpandGroups (which
-    // normalizes, writes to storage.local, shows the Saved status line, and
-    // re-broadcasts to every tab). The persist ack paints the machine-only
-    // "Saved..." caveat; parse/validation failures paint a red status here.
-    const importGroupsBtn = document.createElement('button');
-    importGroupsBtn.textContent = 'Import';
-    importGroupsBtn.title = 'Import slice groups from JSON, REPLACING the current groups on this machine (you will be asked to confirm). Click = read from clipboard; Shift+click = choose a .json file.';
-    importGroupsBtn.style.background = 'transparent';
-    importGroupsBtn.style.border = 'none';
-    importGroupsBtn.style.color = '#9cf';
-    importGroupsBtn.style.cursor = 'pointer';
-    importGroupsBtn.style.fontSize = '10px';
-    importGroupsBtn.style.padding = '0';
-    importGroupsBtn.style.margin = '0';
-    const runSliceGroupsImport = (text, source) => {
-      let parsed;
-      try {
-        parsed = parseSliceGroupsImport(text);
-      } catch (e) {
-        flashBtn(importGroupsBtn, 'Import', 'Import failed');
-        setSliceGroupStatus('Import failed: ' + ((e && e.message) ? e.message : 'invalid JSON')
-          + ' (from ' + source + ').', false);
-        return;
-      }
-      let normCount = parsed.groups.length;
-      try {
-        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
-          normCount = GlimpseHotkeys.normalizeExpandGroups(parsed.groups).length;
-        }
-      } catch (e) { /* fall back to the raw count */ }
-      const existing = currentExpandGroupsCopy();
-      const proceed = window.confirm(
-        'Import ' + normCount + ' slice group' + (normCount === 1 ? '' : 's')
-        + ' from ' + source + '?\n\nThis REPLACES your current ' + existing.length
-        + ' slice group' + (existing.length === 1 ? '' : 's') + ' on THIS machine.');
-      if (!proceed) { flashBtn(importGroupsBtn, 'Import', 'Cancelled'); return; }
-      persistExpandGroups(parsed.groups, parsed.active);
-      try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
-      flashBtn(importGroupsBtn, 'Import', 'Imported \u2713 (' + normCount + ')');
-    };
-    importGroupsBtn.addEventListener('click', (evt) => {
-      if (evt.shiftKey) {
-        try {
-          const inp = document.createElement('input');
-          inp.type = 'file';
-          inp.accept = '.json,application/json';
-          inp.style.display = 'none';
-          inp.addEventListener('change', () => {
-            const file = inp.files && inp.files[0];
-            if (!file) { try { document.body.removeChild(inp); } catch (e) { /* ignore */ } return; }
-            const reader = new FileReader();
-            reader.onload = () => {
-              runSliceGroupsImport(String(reader.result || ''), 'file "' + file.name + '"');
-              try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
-            };
-            reader.onerror = () => {
-              flashBtn(importGroupsBtn, 'Import', 'Import failed');
-              setSliceGroupStatus('Import failed: could not read the selected file.', false);
-              try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
-            };
-            reader.readAsText(file);
-          });
-          document.body.appendChild(inp);
-          inp.click();
-        } catch (e) {
-          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group file import failed:`, e);
-          flashBtn(importGroupsBtn, 'Import', 'Import failed');
-        }
-        return;
-      }
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        navigator.clipboard.readText().then(
-          (text) => runSliceGroupsImport(text, 'clipboard'),
-          (err) => {
-            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group clipboard read failed:`, err);
-            flashBtn(importGroupsBtn, 'Import', 'Import failed');
-            setSliceGroupStatus('Import failed: could not read the clipboard'
-              + ((err && err.message) ? ' (' + err.message + ')' : '')
-              + '. Try Shift+click to import from a file instead.', false);
-          }
-        );
-      } else {
-        flashBtn(importGroupsBtn, 'Import', 'Import failed');
-        setSliceGroupStatus('Import failed: clipboard read is unavailable here. '
-          + 'Use Shift+click to import from a file instead.', false);
-      }
-    });
-
-    // '?' help button (Dan, 2026): opens a floating panel with the path/
-    // category syntax rules AND a live, parsed explanation of the CURRENT
-    // arrangement (each row's [n] token highlighted, with why it sorts where).
-    const helpGroupsBtn = document.createElement('button');
-    helpGroupsBtn.textContent = '?';
-    helpGroupsBtn.title = 'Slice-group path / category syntax, plus a live explanation of your current layout.';
-    helpGroupsBtn.style.background = 'transparent';
-    helpGroupsBtn.style.border = '1px solid #555';
-    helpGroupsBtn.style.borderRadius = '3px';
-    helpGroupsBtn.style.color = '#9cf';
-    helpGroupsBtn.style.cursor = 'pointer';
-    helpGroupsBtn.style.fontSize = '10px';
-    helpGroupsBtn.style.padding = '0 5px';
-    helpGroupsBtn.style.margin = '0';
-    helpGroupsBtn.addEventListener('click', () => {
-      try { openSliceGroupHelpPanel(); }
-      catch (e) { console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group help panel failed:`, e); }
-    });
-
-    // Primary Explorer Anchors button. It lives beside Refresh cache rather
-    // than inside the collapsible Slice Groups section, and requests the
-    // server-authoritative tree/raw-text inventory for the interactive popup.
-    const anchorsHeaderBtn = document.createElement('button');
-    anchorsHeaderBtn.textContent = 'Anchors';
-    anchorsHeaderBtn.title = 'Open the server-authoritative Anchor Dock inventory: copy UUID/topic cells or Render any Dock into the Markdown modal.';
-    anchorsHeaderBtn.style.background = 'transparent';
-    anchorsHeaderBtn.style.border = 'none';
-    anchorsHeaderBtn.style.color = '#7ec87e';
-    anchorsHeaderBtn.style.cursor = 'pointer';
-    anchorsHeaderBtn.style.fontSize = '10px';
-    anchorsHeaderBtn.style.padding = '0';
-    anchorsHeaderBtn.style.margin = '0';
-    anchorsHeaderBtn.style.whiteSpace = 'nowrap';
-    anchorsHeaderBtn.addEventListener('click', () => {
-      const old = anchorsHeaderBtn.textContent;
-      anchorsHeaderBtn.textContent = '...';
-      openAnchorListPopupFromServer().finally(() => {
-        setTimeout(() => { try { anchorsHeaderBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
-      });
-    });
-
-    // Right-side button group so ? / Export / Import / '+ Add group' sit
-    // together at the right edge (the header row is justify-content:space-
-    // between -- label pinned left, this button cluster pinned right).
-    const groupsHeaderBtns = document.createElement('span');
-    groupsHeaderBtns.style.display = 'inline-flex';
-    groupsHeaderBtns.style.alignItems = 'center';
-    groupsHeaderBtns.style.gap = '10px';
-    groupsHeaderBtns.appendChild(helpGroupsBtn);
-    groupsHeaderBtns.appendChild(exportGroupsBtn);
-    groupsHeaderBtns.appendChild(importGroupsBtn);
-    groupsHeaderBtns.appendChild(addGroupBtn);
-
-    groupsHeaderRow.appendChild(groupsHeader);
-    groupsHeaderRow.appendChild(groupsHeaderBtns);
-
-    // Persistent save-status line for the slice-group section (Dan, 2026).
-    // Created hidden; showSliceGroupSaveStatus() fills + reveals it after each
-    // slice-group write. It "sits until the next refresh" on purpose.
-    const groupsSaveStatus = document.createElement('div');
-    expandGroupsSaveStatusEl = groupsSaveStatus;
-    groupsSaveStatus.style.fontSize = '10px';
-    groupsSaveStatus.style.lineHeight = '1.35';
-    groupsSaveStatus.style.margin = '2px 0';
-    groupsSaveStatus.style.whiteSpace = 'normal';
-    groupsSaveStatus.style.display = 'none';
-
-    const groupsTable = document.createElement('table');
-    expandGroupsTableEl = groupsTable;
-    // width:100% (Dan, 2026): expander header rows + the description and
-    // tags/root sub-rows span the FULL widget width (so a click anywhere on an
-    // expander row toggles it and its x sits at the far right). The old
-    // width:auto note (avoiding an APPLY/CPY/x gap) no longer applies -- action
-    // buttons live on the compact main row and the name cell absorbs the slack,
-    // so the buttons sit neatly at the right edge.
-    groupsTable.style.width = '100%';
-    groupsTable.style.borderCollapse = 'collapse';
-    groupsTable.style.marginTop = '2px';
-    groupsTable.style.fontSize = '10px';
-    groupsTable.style.color = '#ccc';
-
-    const groupsThead = document.createElement('thead');
-    const headTr = document.createElement('tr');
-    // Columns: reorder (↑↓) | Name | Tag prefixes | Root UUID | apply | copy | delete.
-    // (The 'active radio' column was REMOVED in July 2026: manual F8 is now
-    // search-box-driven and Apply/Copy carry an explicit group_id, so there is
-    // no 'active group' concept left to select. Acknowledgement of which group
-    // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
-    // Columns (reorder column REMOVED with the flat-list ↑↓ arrows -- order is
-    // now bracket-driven, see parseSliceGroupName): Name | Apply | Delete.
-    // Tag prefixes + Root UUID are no longer columns: both live in a per-group
-    // expanded sub-row. The [T|T+B] scope toggle, APPLY-SA, and CPY columns were
-    // folded into the Apply dialog (Dan, 2026). Three real main-row cells means
-    // expander / description / tags-root rows must span exactly 3 columns.
-    ['Name', '', ''].forEach((label, idx) => {
-      const th = document.createElement('th');
-      th.textContent = label;
-      th.style.textAlign = (idx === 0) ? 'left' : 'center';
-      th.style.fontWeight = 'normal';
-      th.style.color = '#888';
-      th.style.padding = '1px 4px';
-      headTr.appendChild(th);
-    });
-    groupsThead.appendChild(headTr);
-    groupsTable.appendChild(groupsThead);
-
-    const groupsTbody = document.createElement('tbody');
-    groupsTable.appendChild(groupsTbody);
-    expandGroupsTableBodyEl = groupsTbody;
-    // Initial fill (settings may already be loaded; if not, the post-adoption
-    // re-render in the settings listener will populate/refresh it).
-    try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
-    // Now that the section elements exist, apply the (default-hidden)
-    // visibility state so the section starts collapsed and the toggle label
-    // is correct.
-    applyExpandGroupsSectionVisibility();
-    // @beacon-close[
-    //   id=expand-groups@uuid-widget-ui,
-    // ]
-
-    // @beacon[
-    //   id=carto-jobs@uuid-widget-ui,
-    //   slice_labels=ra-carto-jobs,
-    //   kind=span,
-    //   comment=CARTO_REFRESH job list UI (header + rows) in UUID Explorer widget,
-    // ]
-    const jobsHeaderRow = document.createElement('div');
-    jobsHeaderRow.style.display = 'flex';
-    jobsHeaderRow.style.alignItems = 'center';
-    jobsHeaderRow.style.justifyContent = 'space-between';
-    jobsHeaderRow.style.marginTop = '4px';
-
-    const jobsHeader = document.createElement('div');
-    jobsHeader.style.fontSize = '10px';
-    jobsHeader.style.color = '#aaa';
-    jobsHeader.textContent = 'CARTO jobs (async F12 / batch)';
-
-    const clearJobsBtn = document.createElement('button');
-    clearJobsBtn.textContent = 'Clear job history';
-    clearJobsBtn.title = 'Delete finished CARTO job history (completed / warnings / failed / cancelled). Any job still in progress — or in an unrecognized state — is always preserved.';
-    clearJobsBtn.style.background = 'transparent';
-    clearJobsBtn.style.border = 'none';
-    clearJobsBtn.style.color = '#aaa';
-    clearJobsBtn.style.cursor = 'pointer';
-    clearJobsBtn.style.fontSize = '10px';
-    clearJobsBtn.style.padding = '0';
-    clearJobsBtn.style.margin = '0';
-    clearJobsBtn.addEventListener('click', () => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        if (cartoJobsEl) {
-          cartoJobsEl.textContent = 'WebSocket not connected (cannot clear job history).';
-        }
-        return;
-      }
-      try {
-        ws.send(JSON.stringify({ action: 'carto_clear_job_history' }));
-        if (cartoJobsEl) {
-          cartoJobsEl.textContent = 'Clearing terminal CARTO job history...';
-        }
-      } catch (err) {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history send failed:`, err);
-      }
-    });
-
-    // 'Copy status' button (Dan, July 2026). One-click copy of the CARTO jobs
-    // status line(s) CURRENTLY displayed in the widget, assembled from the
-    // structured job data (lastRenderedCartoStatusLines) rather than scraped
-    // from the DOM — so the clipboard gets clean, newline-joined text, never
-    // run-on. Sidesteps the drag-to-select race against the ~1s re-render: the
-    // user just clicks once and pastes. Copies exactly what is on screen at
-    // click time (including the 'No active CARTO jobs.' empty state).
-    const copyStatusBtn = document.createElement('button');
-    copyStatusBtn.textContent = 'Copy status';
-    copyStatusBtn.title = 'Copy the CARTO job status line(s) currently shown here to the clipboard (clean text, ready to paste).';
-    copyStatusBtn.style.background = 'transparent';
-    copyStatusBtn.style.border = 'none';
-    copyStatusBtn.style.color = '#aaa';
-    copyStatusBtn.style.cursor = 'pointer';
-    copyStatusBtn.style.fontSize = '10px';
-    copyStatusBtn.style.padding = '0';
-    copyStatusBtn.style.margin = '0';
-    copyStatusBtn.addEventListener('click', () => {
-      const lines = Array.isArray(lastRenderedCartoStatusLines)
-        ? lastRenderedCartoStatusLines
-        : [];
-      const text = lines.length ? lines.join('\n') : 'No active CARTO jobs.';
-      const flash = (ok) => {
-        const prev = copyStatusBtn.textContent;
-        copyStatusBtn.textContent = ok ? '✓ Copied' : 'Copy failed';
-        setTimeout(() => { copyStatusBtn.textContent = prev; }, 1200);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(
-          () => flash(true),
-          () => fallbackCopy(text, flash),
-        );
-      } else {
-        fallbackCopy(text, flash);
-      }
-    });
-
-    // Group the two right-side buttons so the header's space-between keeps the
-    // 'CARTO jobs' label on the left and BOTH buttons together on the right.
-    const jobsHeaderBtns = document.createElement('div');
-    jobsHeaderBtns.style.display = 'flex';
-    jobsHeaderBtns.style.alignItems = 'center';
-    jobsHeaderBtns.style.gap = '10px';
-    jobsHeaderBtns.appendChild(copyStatusBtn);
-    jobsHeaderBtns.appendChild(clearJobsBtn);
-
-    jobsHeaderRow.appendChild(jobsHeader);
-    jobsHeaderRow.appendChild(jobsHeaderBtns);
-
-    const jobsContainer = document.createElement('div');
-    jobsContainer.id = 'glimpse-carto-jobs';
-    jobsContainer.style.marginTop = '2px';
-    jobsContainer.style.fontSize = '10px';
-    jobsContainer.style.color = '#ccc';
-    jobsContainer.style.maxHeight = '80px';
-    jobsContainer.style.overflowY = 'auto';
-    jobsContainer.textContent = 'No active CARTO jobs.';
-
-    // Move every primary utility into the single compact header row.
-    [
-      uuidRowToggleBtn,
-      refreshBtn,
-      skipToggleBtn,
-      mdDockToggleBtn,
-      groupsToggleBtn,
-      globalTagsToggleBtn,
-      anchorsHeaderBtn,
-    ].forEach((btn) => {
-      styleHeaderActionButton(btn);
-      headerMain.appendChild(btn);
-    });
-
-    container.appendChild(header);
-    container.appendChild(row);
-    container.appendChild(aliasRow);
-    container.appendChild(savedTabsHeaderRow);
-    container.appendChild(savedTabsStatus);
-    container.appendChild(groupsHeaderRow);
-    container.appendChild(groupsSaveStatus);
-    container.appendChild(groupsTable);
-    container.appendChild(globalTagsRegion);
-
-    // ── ANCHOR VIEWS SECTION (Dan, 2026) ────────────────────────────────
-    // A separate expandable section for saved anchor views, parallel to but
-    // completely independent from the F8 slice-groups section above. Each
-    // row is a named anchor view (root UUID + descend at child anchors). No
-    // tag prefixes, no CPY, no match-scope toggle.
-    const anchorViewsToggleBtn = document.createElement('button');
-    anchorViewsToggleBtnEl = anchorViewsToggleBtn;
-    anchorViewsToggleBtn.style.background = 'transparent';
-    anchorViewsToggleBtn.style.border = 'none';
-    anchorViewsToggleBtn.style.cursor = 'pointer';
-    anchorViewsToggleBtn.style.fontSize = '10px';
-    anchorViewsToggleBtn.style.padding = '0';
-    anchorViewsToggleBtn.style.margin = '4px 0 4px 8px';
-    anchorViewsToggleBtn.title = 'Show/hide the anchor-view manager (saved views that render a subtree stopping at child anchors).';
-    // The anchor-views manager is dormant/hidden for now. Keep the DOM/code in
-    // place for easy revival, but do not expose its toggle or section in the UI.
-    anchorViewsToggleBtn.style.display = 'none';
-    anchorViewsToggleBtn.addEventListener('click', () => {
-      anchorViewsSectionVisible = !anchorViewsSectionVisible;
-      applyAnchorViewsSectionVisibility();
-    });
-
-    const anchorViewsHeaderRow = document.createElement('div');
-    anchorViewsHeaderRowEl = anchorViewsHeaderRow;
-    anchorViewsHeaderRow.style.display = 'none'; // starts hidden
-    anchorViewsHeaderRow.style.alignItems = 'center';
-    anchorViewsHeaderRow.style.justifyContent = 'space-between';
-    anchorViewsHeaderRow.style.marginTop = '4px';
-
-    const anchorViewsHeader = document.createElement('div');
-    anchorViewsHeader.style.fontSize = '10px';
-    anchorViewsHeader.style.color = '#aaa';
-    anchorViewsHeader.textContent = 'Anchor views (Apply)';
-
-    // + Add anchor button.
-    const addAnchorViewBtn = document.createElement('button');
-    addAnchorViewBtn.textContent = '+ Add anchor';
-    addAnchorViewBtn.title = 'Create a new (empty) anchor view';
-    addAnchorViewBtn.style.background = 'transparent';
-    addAnchorViewBtn.style.border = 'none';
-    addAnchorViewBtn.style.color = '#e8c87e';
-    addAnchorViewBtn.style.cursor = 'pointer';
-    addAnchorViewBtn.style.fontSize = '10px';
-    addAnchorViewBtn.style.padding = '0';
-    addAnchorViewBtn.style.margin = '0';
-    addAnchorViewBtn.addEventListener('click', () => {
-      const next = currentAnchorViewsCopy();
-      let newView;
-      try {
-        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.makeDefaultAnchorView) {
-          newView = GlimpseHotkeys.makeDefaultAnchorView();
-        }
-      } catch (e) { /* fall through */ }
-      if (!newView) {
-        // Fallback: hand-construct the same shape makeDefaultAnchorView returns.
-        let newId = 'ancv-new';
-        try {
-          if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genAnchorViewId) {
-            newId = GlimpseHotkeys.genAnchorViewId();
-          }
-        } catch (e) { /* ignore */ }
-        newView = {
-          id: newId,
-          name: 'new anchor',
-          root_uuid: '',
-          description: '',
-          default_sort_by: 'none',
-          default_sort_direction: 'asc',
-        };
-      }
-      next.push(newView);
-      persistAnchorViews(next);
-      renderAnchorViewsTable();
-    });
-
-    // Export button.
-    const exportAnchorViewsBtn = document.createElement('button');
-    exportAnchorViewsBtn.textContent = 'Export';
-    exportAnchorViewsBtn.title = 'Export ALL anchor views as JSON. Click = copy to clipboard; Shift+click = download a .json file.';
-    exportAnchorViewsBtn.style.background = 'transparent';
-    exportAnchorViewsBtn.style.border = 'none';
-    exportAnchorViewsBtn.style.color = '#e8c87e';
-    exportAnchorViewsBtn.style.cursor = 'pointer';
-    exportAnchorViewsBtn.style.fontSize = '10px';
-    exportAnchorViewsBtn.style.padding = '0';
-    exportAnchorViewsBtn.style.margin = '0';
-    exportAnchorViewsBtn.addEventListener('click', (ev) => {
-      const json = buildAnchorViewsExportJson();
-      if (ev.shiftKey) {
-        downloadTextFile(json, anchorViewsExportFilename());
-        return;
-      }
-      const done = (ok) => {
-        flashBtn(exportAnchorViewsBtn, 'Export', ok ? '\u2713' : 'ERR');
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
-      } else {
-        fallbackCopy(json, done);
-      }
-    });
-
-    // Import button.
-    const importAnchorViewsBtn = document.createElement('button');
-    importAnchorViewsBtn.textContent = 'Import';
-    importAnchorViewsBtn.title = 'Import anchor views from JSON, REPLACING the current anchor views on this machine. Click = read from clipboard; Shift+click = choose a .json file.';
-    importAnchorViewsBtn.style.background = 'transparent';
-    importAnchorViewsBtn.style.border = 'none';
-    importAnchorViewsBtn.style.color = '#e8c87e';
-    importAnchorViewsBtn.style.cursor = 'pointer';
-    importAnchorViewsBtn.style.fontSize = '10px';
-    importAnchorViewsBtn.style.padding = '0';
-    importAnchorViewsBtn.style.margin = '0 0 0 10px';
-    importAnchorViewsBtn.addEventListener('click', (ev) => {
-      const runImport = (text, source) => {
-        let parsed;
-        try { parsed = parseAnchorViewsImport(text); }
-        catch (e) {
-          setAnchorViewStatus('Import failed: ' + ((e && e.message) ? e.message : 'invalid JSON'), false);
-          return;
-        }
-        let normCount = 0;
-        try {
-          if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
-            parsed = GlimpseHotkeys.normalizeAnchorViews(parsed);
-            normCount = parsed.length;
-          }
-        } catch (e) { /* fall through with raw */ }
-        const existing = currentAnchorViewsCopy();
-        const verb = 'Import ' + normCount + ' anchor view' + (normCount === 1 ? '' : 's')
-          + ' (REPLACING ' + existing.length + ' anchor view' + (existing.length === 1 ? '' : 's')
-          + ' on THIS machine).';
-        if (!confirm(verb + '\n\nProceed?')) return;
-        persistAnchorViews(parsed);
-        renderAnchorViewsTable();
-        setAnchorViewStatus('Imported ' + normCount + ' anchor view' + (normCount === 1 ? '' : 's') + '.', true);
-      };
-      if (ev.shiftKey) {
-        const fi = document.createElement('input');
-        fi.type = 'file';
-        fi.accept = '.json,application/json';
-        fi.addEventListener('change', () => {
-          const f = fi.files && fi.files[0];
-          if (!f) return;
-          const reader = new FileReader();
-          reader.onload = () => { runImport(String(reader.result || ''), 'file "' + f.name + '"'); };
-          reader.onerror = () => { setAnchorViewStatus('Import failed: could not read the selected file.', false); };
-          reader.readAsText(f);
-        });
-        fi.click();
-        return;
-      }
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        navigator.clipboard.readText().then(
-          (text) => runImport(text, 'clipboard'),
-          () => { setAnchorViewStatus('Import failed: could not read the clipboard.', false); },
-        );
-      } else {
-        setAnchorViewStatus('Import failed: clipboard read is unavailable here. Use Shift+click to choose a file.', false);
-      }
-    });
-
-    // List anchors button: browser-initiated convenience view over the SAME
-    // server-side list_anchors path the MCP tool uses. It does NOT inspect the
-    // saved anchor-view rows; it asks the server for the global anchor listing
-    // (local anchors suppressed there), copies a plain UUID/name list to the
-    // clipboard, and opens a small read-only popup for manual selection.
-    const listAnchorsBtn = document.createElement('button');
-    listAnchorsBtn.textContent = 'List anchors';
-    listAnchorsBtn.title = 'Fetch the global anchor list from the server (same logic as the list_anchors MCP tool), copy UUID/name rows to the clipboard, and show them in a read-only popup.';
-    listAnchorsBtn.style.background = 'transparent';
-    listAnchorsBtn.style.border = 'none';
-    listAnchorsBtn.style.color = '#7ec87e';
-    listAnchorsBtn.style.cursor = 'pointer';
-    listAnchorsBtn.style.fontSize = '10px';
-    listAnchorsBtn.style.padding = '0';
-    listAnchorsBtn.style.margin = '0';
-    listAnchorsBtn.addEventListener('click', () => {
-      const old = listAnchorsBtn.textContent;
-      listAnchorsBtn.textContent = '...';
-      openAnchorListPopupFromServer().finally(() => {
-        setTimeout(() => { try { listAnchorsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
-      });
-    });
-
-    const anchorViewsHeaderBtns = document.createElement('span');
-    anchorViewsHeaderBtns.style.display = 'inline-flex';
-    anchorViewsHeaderBtns.style.alignItems = 'center';
-    anchorViewsHeaderBtns.style.gap = '10px';
-    anchorViewsHeaderBtns.appendChild(listAnchorsBtn);
-    anchorViewsHeaderBtns.appendChild(exportAnchorViewsBtn);
-    anchorViewsHeaderBtns.appendChild(importAnchorViewsBtn);
-    anchorViewsHeaderBtns.appendChild(addAnchorViewBtn);
-    anchorViewsHeaderRow.appendChild(anchorViewsHeader);
-    anchorViewsHeaderRow.appendChild(anchorViewsHeaderBtns);
-
-    const anchorViewsSaveStatus = document.createElement('div');
-    anchorViewsSaveStatusEl = anchorViewsSaveStatus;
-    anchorViewsSaveStatus.style.fontSize = '10px';
-    anchorViewsSaveStatus.style.lineHeight = '1.35';
-    anchorViewsSaveStatus.style.margin = '2px 0';
-    anchorViewsSaveStatus.style.whiteSpace = 'normal';
-    anchorViewsSaveStatus.style.display = 'none';
-
-    const anchorViewsTable = document.createElement('table');
-    anchorViewsTableEl = anchorViewsTable;
-    anchorViewsTable.style.width = '100%';
-    anchorViewsTable.style.borderCollapse = 'collapse';
-    anchorViewsTable.style.marginTop = '2px';
-    anchorViewsTable.style.fontSize = '10px';
-    anchorViewsTable.style.color = '#ccc';
-    anchorViewsTable.style.display = 'none'; // starts hidden
-
-    const anchorViewsThead = document.createElement('thead');
-    const anchorHeadTr = document.createElement('tr');
-    // Columns: Name | apply | delete. 5 columns for colSpan consistency; expander
-    // + description + root/sort sub-rows span all 5.
-    ['Name', '', '', '', ''].forEach((label, idx) => {
-      const th = document.createElement('th');
-      th.textContent = label;
-      th.style.textAlign = (idx === 0) ? 'left' : 'center';
-      th.style.fontWeight = 'normal';
-      th.style.color = '#888';
-      th.style.padding = '1px 4px';
-      anchorHeadTr.appendChild(th);
-    });
-    anchorViewsThead.appendChild(anchorHeadTr);
-    anchorViewsTable.appendChild(anchorViewsThead);
-
-    const anchorViewsTbody = document.createElement('tbody');
-    anchorViewsTable.appendChild(anchorViewsTbody);
-    anchorViewsTableBodyEl = anchorViewsTbody;
-    try { renderAnchorViewsTable(); } catch (e) { /* ignore */ }
-    applyAnchorViewsSectionVisibility();
-    // ── END ANCHOR VIEWS SECTION ───────────────────────────────────────
-    container.appendChild(anchorViewsToggleBtn);
-    container.appendChild(anchorViewsHeaderRow);
-    container.appendChild(anchorViewsSaveStatus);
-    container.appendChild(anchorViewsTable);
-    container.appendChild(jobsHeaderRow);
-    container.appendChild(jobsContainer);
-    container.appendChild(output);
-
-    // When MINIMIZED, clicking anywhere on the (tiny) widget expands it — a
-    // much larger, friendlier click target than the small toggle glyph. We do
-    // this by programmatically clicking the existing toggle button (reusing its
-    // handler verbatim, including its glyph swap) only when currently
-    // minimized. Capture phase so it runs before inner handlers; we let the
-    // event continue normally otherwise. When already expanded, this does
-    // nothing (so normal interactions with the input/buttons are unaffected).
-    container.addEventListener('click', (evt) => {
-      // Only act when the widget is ACTUALLY minimized (body hidden), tracked
-      // by uuidNavigatorMinimized. NOTE: at initial load the widget renders
-      // full even though uuidNavigatorExpanded===false, so we must NOT key off
-      // that flag alone (doing so would misfire on the first click and
-      // accidentally minimize the full widget).
-      if (!uuidNavigatorMinimized) return;
-      // Don't double-fire if the click already landed on the toggle itself
-      // (its own handler will run).
-      if (uuidNavigatorToggleEl && (evt.target === uuidNavigatorToggleEl
-          || (uuidNavigatorToggleEl.contains && uuidNavigatorToggleEl.contains(evt.target)))) {
-        return;
-      }
-      // Don't expand if the click landed on the default-tab STAR (Dan, 2026).
-      // On the minimized strip the star is a distinct, big-enough target, so a
-      // click there should act EXACTLY like clicking the header star when the
-      // widget is expanded: set THIS tab as the default target (set-only; a
-      // gold star is a no-op) WITHOUT expanding the widget. We return WITHOUT
-      // preventDefault/stopPropagation so the event proceeds to the star's own
-      // bubble-phase handler (setThisTabAsDefault); this capture handler simply
-      // declines to expand. (Before this, the capture handler's stopPropagation
-      // swallowed the star click and only expanded, forcing a second click on
-      // the header star to actually set the default.)
-      if (defaultTabStarEl && (evt.target === defaultTabStarEl
-          || (defaultTabStarEl.contains && defaultTabStarEl.contains(evt.target)))) {
-        return;
-      }
-      evt.preventDefault();
-      evt.stopPropagation();
-      if (uuidNavigatorToggleEl) uuidNavigatorToggleEl.click();
-    }, true);
-
-    document.body.appendChild(container);
-
-    uuidNavigatorEl = container;
-    uuidNavigatorInputEl = input;
-    uuidNavigatorOutputEl = output;
-    uuidNavigatorToggleEl = toggle;
-    cartoJobsEl = jobsContainer;
-    // @beacon-close[
-    //   id=carto-jobs@uuid-widget-ui,
-    // ]
   }
 
   // @carto-group id=client-group-6 label="Client group six"
@@ -8007,6 +6239,7 @@
       const status = String(j.status || 'unknown').toLowerCase();
       return status !== 'completed' && status !== 'cancelled';
     });
+    try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setJobsCount(active.length); } catch (e) { /* ignore */ }
 
     if (active.length === 0) {
       cartoJobsEl.textContent = 'No active CARTO jobs.';
@@ -8541,6 +6774,18 @@
             return;
           }
         }
+      }
+
+      // "The Rail": the command palette and the deck toggle (both rebindable).
+      if (hotkeyConfig.command_palette && matchesHotkey(event, hotkeyConfig.command_palette)) {
+        event.preventDefault();
+        try { GlimpseUI.openPalette(); } catch (e) { /* ignore */ }
+        return;
+      }
+      if (hotkeyConfig.toggle_deck && matchesHotkey(event, hotkeyConfig.toggle_deck)) {
+        event.preventDefault();
+        try { GlimpseUI.toggleDeck(); } catch (e) { /* ignore */ }
+        return;
       }
 
       // UUID copy — verbose (all UUIDs in path). Default F2.
@@ -10159,6 +8404,7 @@
   // ]
   async function openAnchorListPopupFromServer(opts) {
     const o = opts || {};
+    if (typeof GlimpseUI !== 'undefined' && GlimpseUI.anchors) { GlimpseUI.openDrawer('anchors'); GlimpseUI.anchors.reload(); return; }
     setSliceGroupStatus('Loading anchors...', true);
     const favoritesOnly = o.favoritesOnly !== false; // default true: the popup shows the favorites shortlist
     const res = await requestAnchorListForWidget({
@@ -10219,6 +8465,7 @@
   //   comment=Single writer of the slice-group section status line (green success / red error); shared by the save-status and import-status paths,
   // ]
   function setSliceGroupStatus(message, ok) {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.setStatus) { GlimpseUI.setStatus('slices', message, ok); return; } } catch (e) { /* fall through */ }
     if (!expandGroupsSaveStatusEl) return;
     expandGroupsSaveStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
     expandGroupsSaveStatusEl.textContent = message || '';
@@ -10675,6 +8922,7 @@
   //   comment=Single writer of the Saved-Tabs section status line (green/red, ribbon-style); collect progress, the NAMED could-not-export list, and import-apply outcomes all route through it,
   // ]
   function setSavedTabsStatus(message, ok) {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.setStatus) { GlimpseUI.setStatus('tabs', message, ok); return; } } catch (e) { /* fall through */ }
     if (!savedTabsStatusEl) return;
     savedTabsStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
     savedTabsStatusEl.textContent = message || '';
@@ -13728,6 +11976,7 @@
   // you want next is the docked Markdown modal, unobstructed. Directly sets
   // the state + glyph (does NOT click the toggle, which would flip it back).
   function _minimizeUuidNavigatorWidget() {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.closeDrawer(); return; } } catch (e) { /* ignore */ }
     try {
       if (!uuidNavigatorExpanded) return;  // already minimized — leave it
       uuidNavigatorExpanded = false;
@@ -16790,1204 +15039,234 @@
   // Build (once) the docked panel DOM. Subsequent calls return the cached
   // element. The panel's own clicks are isolated from the selection listener
   // (which would otherwise re-target/hide the preview on internal clicks).
+  // "The Rail" (designer F): the ribbon-era dock DOM is gone. GlimpseUI builds
+  // the deck (rail + drawer + Reader) and this binder points the dock's module
+  // element variables at the Reader's elements, so every painter below
+  // (displaySliceInDock, renderDockedList, applyDockedServerWarning,
+  // showSliceSyncStatus, applyFreezeUi's note, the readback) works unchanged.
+  // The ribbon's five refresh closures all collapse into one Reader repaint.
+  let dockedLeafCountValue = null;   // the `bottom N` value shown as a Reader chip
+
+  // @beacon[
+  //   id=glimpse-ui@reader-snapshot,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Builds the read-only state snapshot GlimpseUI paints the Reader chrome from (provenance, freeze, rows/selection, render_scope, per-tab view knobs, find state, size/leaf chips, tag-mutation gate). Pure read of module state; called by glimpseUiReaderRefresh on every repaint chokepoint.,
+  // ]
+  function glimpseUiReaderSnapshot() {
+    const rows = Array.isArray(dockedListRows) ? dockedListRows : [];
+    const sel = (dockedSelectedIndex >= 0 && dockedSelectedIndex < rows.length) ? rows[dockedSelectedIndex] : null;
+    const rootRow = rows.length ? rows[0] : null;
+    const isFrozenDom = !!(dockedRenderSource === 'dom' && dockedFrozen && frozenDomCapturedTree());
+    let canMutate = false;
+    if (dockedRenderSource === 'slice' || isFrozenDom) {
+      dockedSelectedIndices.forEach((i) => { const r = rows[i]; if (r && r.uuid) canMutate = true; });
+    }
+    const isTextView = (dockedRenderContentFormat === 'raw_text') || (dockedSourceViewMode === 'source');
+    const hasText = !!(dockedRenderedSource && dockedRenderedSource.trim());
+    const findActive = isTextView && hasText;
+    const sinceVal = getMdPreviewSince();
+    return {
+      open: isDockedPanelShown(), frozen: !!dockedFrozen, source: dockedRenderSource, rootUuid: dockedRootUuid,
+      rootName: rootRow ? String(rootRow.text || rootRow.name || '').trim() : '',
+      rows, selectedIndex: dockedSelectedIndex, selectedUuid: sel ? (sel.uuid || null) : null,
+      selectedCount: dockedSelectedIndices ? dockedSelectedIndices.size : 0,
+      renderScope: dockedRenderScope,
+      sortBy: getMdPreviewSortBy(), sortDir: getMdPreviewSortDir(), headingsOnly: getMdPreviewHeadingsOnly(),
+      since: sinceVal, sinceToken: SinceCodec.toToken(sinceVal), sortSinceAllowed: sortSinceAllowedNow(),
+      copyIdMode: !!dockedCopyIdMode, sourceViewMode: dockedSourceViewMode, contentFormat: dockedRenderContentFormat,
+      sizeLabel: hasText ? formatDockSizeLabel(dockedRenderedSource) : '', leafCount: dockedLeafCountValue,
+      find: {
+        active: findActive, hasRegex: !!dockedSourceSearchRegex, count: dockedSourceSearchCount,
+        current: dockedSourceSearchCurrent, error: dockedSourceSearchError,
+        navOk: findActive && !!dockedSourceSearchRegex && dockedSourceSearchCount > 0,
+      },
+      canMutateTags: canMutate,
+    };
+  }
+
+  function glimpseUiReaderRefresh() {
+    try {
+      if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) GlimpseUI.updateReader(glimpseUiReaderSnapshot());
+    } catch (e) { /* never let a repaint break a render path */ }
+  }
+
+  // A view-knob change (sort / direction / headings / since) from the Reader's
+  // View popover: repaint, then re-render through the provenance-correct path
+  // (frozen DOM -> the pinned captured tree; DOM root or slice -> Refresh).
+  function glimpseUiAfterViewChange() {
+    glimpseUiReaderRefresh();
+    if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
+    if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
+  }
+
+  // Slice-group import shared by the Slices drawer (clipboard or file): parse,
+  // confirm the REPLACE, persist through the one durable funnel.
+  function importSliceGroupsFromText(text, source) {
+    let parsed;
+    try { parsed = parseSliceGroupsImport(text); }
+    catch (e) { return { ok: false, error: (e && e.message) ? e.message : 'invalid JSON' }; }
+    let normCount = parsed.groups.length;
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
+        normCount = GlimpseHotkeys.normalizeExpandGroups(parsed.groups).length;
+      }
+    } catch (e) { /* raw count */ }
+    const existing = currentExpandGroupsCopy();
+    const proceed = window.confirm(
+      'Import ' + normCount + ' slice group' + (normCount === 1 ? '' : 's') + ' from ' + source
+      + '?\n\nThis REPLACES your current ' + existing.length + ' slice group' + (existing.length === 1 ? '' : 's') + ' on THIS machine.');
+    if (!proceed) return { ok: true, cancelled: true, count: 0 };
+    persistExpandGroups(parsed.groups, parsed.active);
+    return { ok: true, count: normCount };
+  }
+
+  // @beacon[
+  //   id=glimpse-ui@build-api,
+  //   slice_labels=nexus--md-preview,nexus--explorer,
+  //   kind=ast,
+  //   comment=The ONE object the presentation layer (glimpse-ui.js / glimpse-ui-drawers.js) may call: request helpers, state accessors and persistence of the client, each delegating to the existing plumbing (applySliceGroupIntoDock, toggleDockFreeze, requestAnchorListForWidget, persistExpandGroups, ...). Add a method here rather than letting the UI reach into module state.,
+  // ]
+  function buildGlimpseUiApi() {
+    const wsOpen = () => !!(ws && ws.readyState === WebSocket.OPEN);
+    return {
+      fallbackCopy,
+      settings: () => extensionSettings,
+      persistSetting: persistMdPreviewSetting,
+      dockTopOffset: getDockTopOffsetPx, dockWidth: getDockWidthPx, dockHeight: getDockHeightPx,
+      applyListFraction: applyDockListFraction,
+      hotkeys: () => hotkeyConfig,
+      fmt: { sliceGroupDisplayName, sinceToDisplayToken, sinceShapeState },
+      state: glimpseUiReaderSnapshot,
+      // Reader
+      openReader: () => { try { hideMarkdownPreview(); } catch (e) { /* ignore */ } showDockedMarkdownPanelPreserved(); },
+      closeReader: hideDockedMarkdownPanelVisualOnly,
+      clearReader: hideDockedMarkdownPanel,
+      toggleFreeze: () => { toggleDockFreeze(); },
+      refresh: () => { if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel(); },
+      syncView: () => {
+        if (dockedRenderSource === 'slice' && __activeSliceWatcher && typeof __activeSliceWatcher.startSync === 'function') __activeSliceWatcher.startSync('button');
+        else showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
+      },
+      setSort: (mode) => { if (!sortSinceAllowedNow()) return; setTabModalState({ sort_by: mode }); glimpseUiAfterViewChange(); },
+      toggleSortDir: () => {
+        if (!sortSinceAllowedNow() || getMdPreviewSortBy() === 'none') return;
+        setTabModalState({ sort_dir: (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc' }); glimpseUiAfterViewChange();
+      },
+      toggleHeadings: () => { setTabModalState({ headings_only: !getMdPreviewHeadingsOnly() }); glimpseUiAfterViewChange(); },
+      commitSince: (v) => {
+        if (!sortSinceAllowedNow()) return { ok: false, error: 'freeze to use' };
+        const parsed = SinceCodec.fromTokenResult(String(v || '').trim());
+        if (parsed.error) {
+          dockedServerSinceError = parsed.error; dockedSinceEmptyWindow = false;
+          try { applyDockedServerWarning(); } catch (e) { /* ignore */ }
+          glimpseUiReaderRefresh();
+          return { ok: false, error: parsed.error };
+        }
+        setTabModalState({ since: parsed.spec });
+        dockedServerSinceError = ''; dockedSinceEmptyWindow = false;
+        glimpseUiAfterViewChange();
+        return { ok: true };
+      },
+      setSourceView: (mode) => { dockedSourceViewMode = (mode === 'source') ? 'source' : 'rendered'; repaintDockedBottomPane(); glimpseUiReaderRefresh(); },
+      applyFind: (q, opts) => applyDockSourceSearch(q, opts),
+      navigateFind: (dir) => navigateDockSourceSearch(dir),
+      selectRow: (i) => setDockedSelection(i, true),
+      copyMarkdown: copyDockedAsMarkdown,
+      selectAllCopy: selectAllAndCopyDocked,
+      copyFocus: copyGlimpseFocusForSelectedRow,
+      copySelectedId: () => { const r = dockedListRows[dockedSelectedIndex]; if (r && r.uuid) copyNodeIdSearchString(r.uuid); },
+      toggleCopyId: () => { dockedCopyIdMode = !dockedCopyIdMode; refreshCopyIdBtnUi(); },
+      openTags: () => { try { openTagMutationPopup(); } catch (e) { /* ignore */ } },
+      // Lightning Rod
+      lightning: (mode, query, matchScope, scoped) => { _lightningBoxScope = matchScope || 'name'; return triggerLightningRod(mode, query, matchScope, scoped); },
+      dynSlice: () => triggerDynamicSliceGroup(),
+      // Anchors
+      listAnchors: (opts) => requestAnchorListForWidget(Object.assign({ treeView: true, includeRawText: false }, opts || {})),
+      renderAnchor: (uuid) => _renderAnchorFromPopup(uuid),
+      toggleFavorite: (uid, desired, families) => requestAnchorDockUpdate(families ? { dockHandle: uid, favorite: desired, families } : { dockHandle: uid, favorite: desired }),
+      readAnchorOpts: _readAnchorPopupOptions, saveAnchorOpts: _saveAnchorPopupOptions,
+      // Slices
+      groups: currentExpandGroupsCopy, activeGroupId: currentActiveGroupId, persistGroups: persistExpandGroups,
+      buildSliceTree: (groups) => buildNestedDisplayItems(groups, parseSliceGroupName, new Set(), true),
+      parseName: parseSliceGroupName, displayName: sliceGroupDisplayName,
+      applyGroup: (gid, opts) => applySliceGroupIntoDock(gid, opts),
+      copySearch: (gid, flash) => _copySliceGroupSearchString(gid, flash),
+      readApplyOpts: _readSliceApplyOptions, saveApplyOpts: _saveSliceApplyOptions,
+      exportJson: buildSliceGroupsExportJson, exportFilename: sliceGroupsExportFilename, downloadText: downloadTextFile,
+      importSliceGroups: importSliceGroupsFromText, explainer: buildSliceGroupExplainer,
+      genGroupId: () => { try { if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genGroupId) return GlimpseHotkeys.genGroupId(); } catch (e) { /* ignore */ } return genId('grp-'); },
+      setThisTabAsDefault,
+      setSliceApplyDialogState: (st) => { sliceApplyDialogState = st || null; },
+      // Tabs
+      getAlias: getEndpointAlias,
+      getEndpointId: () => { try { return getEndpointId(); } catch (e) { return null; } },
+      isDefaultTab: () => { let my = null; try { my = getEndpointId(); } catch (e) { my = null; } return !!my && brokerDefaultEndpointId === my; },
+      toggleDefaultTab,
+      markAliasEdited: () => { endpointAliasBoxEdited = true; },
+      commitAlias: (inputEl, explicit) => commitEndpointAliasBox(inputEl, explicit === true),
+      bindAliasInput: (inputEl) => { endpointAliasInputEl = inputEl; try { syncEndpointAliasBox(); } catch (e) { /* ignore */ } },
+      savedTabsExport: () => Promise.resolve(openSavedTabsExportPopup()).catch((e) => setSavedTabsStatus('Export failed: ' + ((e && e.message) ? e.message : String(e)), false)),
+      savedTabsImport: (shift) => {
+        try { if (shift) openSavedTabsFileImport(); else openSavedTabsImportDialog(); }
+        catch (e) { setSavedTabsStatus('Import failed: ' + ((e && e.message) ? e.message : String(e)), false); }
+      },
+      savedTabsPickDock: () => Promise.resolve(openSavedTabsDockPicker()).catch((e) => setSavedTabsStatus('Dock picker failed: ' + ((e && e.message) ? e.message : String(e)), false)),
+      // Jobs / cache
+      refreshCache: () => {
+        if (!wsOpen()) { showDockToast('⚠ Not connected (cannot refresh the cache).', 4000); return; }
+        ws.send(JSON.stringify({ action: 'refresh_nodes_export_cache' }));
+        if (uuidNavigatorOutputEl) { uuidNavigatorOutputEl.textContent = 'Refreshing /nodes-export cache...'; armRefreshCacheStatusWatchdog('manual refresh button'); }
+      },
+      setCacheSkip: (enabled) => {
+        if (!wsOpen()) { showDockToast('⚠ Not connected (cannot set the skip window).', 4000); return false; }
+        ws.send(JSON.stringify({ action: 'set_cache_refresh_skip', enabled: !!enabled, duration_seconds: 60 }));
+        return true;
+      },
+      setCacheSkipState: (active, deadlineMs) => { cacheRefreshSkipActiveForStatus = !!active; cacheRefreshSkipDeadlineMsForStatus = deadlineMs || 0; },
+      clearJobHistory: () => {
+        if (!wsOpen()) { if (cartoJobsEl) cartoJobsEl.textContent = 'WebSocket not connected (cannot clear job history).'; return; }
+        try { ws.send(JSON.stringify({ action: 'carto_clear_job_history' })); if (cartoJobsEl) cartoJobsEl.textContent = 'Clearing terminal CARTO job history...'; }
+        catch (err) { console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history send failed:`, err); }
+      },
+      copyJobStatus: (done) => {
+        const lines = Array.isArray(lastRenderedCartoStatusLines) ? lastRenderedCartoStatusLines : [];
+        const text = lines.length ? lines.join('\n') : 'No active CARTO jobs.';
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
+        else fallbackCopy(text, done);
+      },
+      bindJobsHost: (hostEl) => { cartoJobsEl = hostEl; },
+      resolveUuidPath: (uuid) => { uuidNavigatorFullMode = true; requestUuidPath(uuid); },
+      wsOpen,
+    };
+  }
+
   // @beacon[
   //   id=glimpse-md-dock@ensure-panel,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Builds the docked split MD-preview panel DOM once and wires splitter drag + arrow-key list nav; keeps panel box sizing and host geometry here with .glimpse-md-render and .glimpse-md-row-list scopes for the shared render/row stylesheet.,
+  //   comment=Mounts the deck (GlimpseUI.mount with the api object) once and binds the dock's module element variables (dockedPanelEl = the deck body, dockedListEl = the outline, dockedRenderEl = the document pane, dockedWarnEl / _sliceSyncStatusEl / dockedFreezeNoteEl / dockedStatusFooterEl = the notices and footer) plus the sink that turns legacy widget status writes into Activity entries; the five ribbon refresh closures all become one Reader repaint. Everything visible is built by glimpse-ui.js; nothing here draws.,
   // ]
   function ensureDockedMarkdownPanel() {
     if (dockedPanelEl) return dockedPanelEl;
-
-    const panel = document.createElement('div');
-    panel.id = 'glimpse-md-dock-panel';
-    panel.style.position = 'fixed';
-    // Top/edges/width are set by applyDockGeometry() based on dock position.
-    // Only z-index + display + aesthetic properties are set here.
-    panel.style.zIndex = '9997';
-    panel.style.display = 'none';
-    panel.style.flexDirection = 'column';
-    panel.style.boxSizing = 'border-box';
-    panel.style.background = 'rgba(20, 24, 28, 0.98)';
-    panel.style.color = '#e8eaed';
-    panel.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    panel.style.fontSize = '13px';
-    panel.style.lineHeight = '1.5';
-
-    // Keep internal interactions from reaching the document-level selection
-    // listener (which drives the floating popup) or Workflowy.
-    panel.addEventListener('mousedown', (e) => { e.stopPropagation(); });
-    panel.addEventListener('click', (e) => { e.stopPropagation(); });
-
-    // ---- Ribbon (width controls + refresh + close) ----
-    const ribbon = document.createElement('div');
-    ribbon.style.display = 'flex';
-    ribbon.style.alignItems = 'center';
-    ribbon.style.gap = '6px';
-    ribbon.style.padding = '6px 8px';
-    ribbon.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
-    ribbon.style.flex = '0 0 auto';
-    ribbon.style.userSelect = 'none';
-
-    const mkRibbonBtn = (label, title) => {
-      const b = document.createElement('button');
-      b.textContent = label;
-      b.title = title || '';
-      b.style.background = 'rgba(255,255,255,0.06)';
-      b.style.border = '1px solid rgba(255,255,255,0.14)';
-      b.style.borderRadius = '4px';
-      b.style.color = '#e8eaed';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '12px';
-      b.style.padding = '2px 8px';
-      return b;
-    };
-
-    // Far-left char-count label: size (KB) of the SOURCE currently rendered in
-    // the bottom region. Updated by setDockedRenderedSource on every render.
-    const charCount = document.createElement('span');
-    charCount.id = 'glimpse-md-dock-charcount';
-    charCount.title = 'Size of the content currently shown below (rendered Markdown source).';
-    charCount.style.fontSize = '11px';
-    charCount.style.color = '#8a9099';
-    charCount.style.minWidth = '52px';
-    charCount.style.whiteSpace = 'nowrap';
-    charCount.textContent = '0 KB';
-    dockedCharCountEl = charCount;
-
-    // LEAF COUNT label (Feature 1): 'bottom N' -- the number of LEAF nodes from
-    // the currently-selected tree-view row DOWN to the end of the render, i.e.
-    // exactly the value to pass as since="bottom N" to keep 'this row and
-    // everything below it' ([ap:TVIIBN] 4d(a): the positional meaning is now
-    // spelled 'bottom N' -- 'last N' means the NEWEST N everywhere). Sits just right of the KB size label. Hidden
-    // (empty text) until a row with a resolvable leaf count is selected, so it
-    // never shows a stale/misleading number. The server computes it
-    // (leaf_count_from_row) over the SAME final render tree using the shared
-    // collect_leaf_branches leaf definition; the client only paints it.
-    const leafCount = document.createElement('span');
-    leafCount.id = 'glimpse-md-dock-leafcount';
-    leafCount.title = 'Leaf nodes from the selected row down to the end of this '
-      + 'view \u2014 the value to use as since="bottom N" to keep this row and '
-      + 'everything below it (bottom = the positional tail; last/newest = the '
-      + 'N newest).';
-    leafCount.style.fontSize = '11px';
-    leafCount.style.color = '#8a9099';
-    leafCount.style.whiteSpace = 'nowrap';
-    leafCount.style.marginLeft = '8px';
-    leafCount.textContent = '';
-    dockedLeafCountEl = leafCount;
-
-    // 'Select all' button: highlights the whole rendered region AND copies the
-    // Markdown SOURCE to the clipboard (so you get headings '#', code fences,
-    // etc. — not plain rendered text), then shows a 3s toast. Sits just right
-    // of the char-count label, at the far left of the ribbon.
-    const selectAllBtn = mkRibbonBtn('Select all', 'Select all + copy the rendered content to the clipboard as Markdown.');
-    selectAllBtn.addEventListener('click', () => { selectAllAndCopyDocked(); });
-
-    // ---- Timestamp-sort widget (just right of 'Select all') ----
-    // A tiny segmented control: [⇅ None | Created | Modified] + a direction
-    // toggle [▲/▼]. Changing the mode persists to extension_settings and
-    // re-runs prepareDockedServerRender so the snapshot is rebuilt under the
-    // new order. The direction toggle is disabled while mode is None.
-    const sortWrap = document.createElement('span');
-    sortWrap.style.display = 'inline-flex';
-    sortWrap.style.alignItems = 'center';
-    sortWrap.style.gap = '0';
-    sortWrap.style.marginLeft = '4px';
-    sortWrap.title = 'Reorder the rendered document by node timestamp. '
-      + 'Created = by each leaf\u2019s creation time (append-log view). '
-      + 'Modified = each branch by its most-recent edit. '
-      + 'None = natural document order.';
-
-    const SORT_MODES = ['none', 'created', 'modified'];
-    const SORT_LABELS = { none: '\u21c5 Sort', created: 'Created', modified: 'Modified' };
-    const mkSortSeg = (mode) => {
-      const b = document.createElement('button');
-      b.textContent = SORT_LABELS[mode];
-      b.dataset.sortMode = mode;
-      b.style.background = 'rgba(255,255,255,0.06)';
-      b.style.border = '1px solid rgba(255,255,255,0.14)';
-      b.style.borderLeft = (mode === 'none') ? '1px solid rgba(255,255,255,0.14)' : 'none';
-      b.style.color = '#e8eaed';
-      b.style.cursor = 'pointer';
-      b.style.fontSize = '11px';
-      b.style.padding = '2px 6px';
-      if (mode === 'none') { b.style.borderRadius = '4px 0 0 4px'; }
-      return b;
-    };
-    const sortSegs = SORT_MODES.map(mkSortSeg);
-    const dirBtn = document.createElement('button');
-    dirBtn.style.background = 'rgba(255,255,255,0.06)';
-    dirBtn.style.border = '1px solid rgba(255,255,255,0.14)';
-    dirBtn.style.borderLeft = 'none';
-    dirBtn.style.borderRadius = '0 4px 4px 0';
-    dirBtn.style.color = '#e8eaed';
-    dirBtn.style.cursor = 'pointer';
-    dirBtn.style.fontSize = '11px';
-    dirBtn.style.padding = '2px 6px';
-    dirBtn.title = 'Toggle ascending (oldest first) / descending (newest first).';
-
-    const refreshSortWidgetUi = () => {
-      // FIX 1: sort is only allowed when frozen (or in slice mode). Unfrozen
-      // DOM mode disables the whole sort widget — the segments AND the
-      // direction toggle — so the user cannot induce the top/bottom mismatch.
-      const sortAllowed = sortSinceAllowedNow();
-      const mode = getMdPreviewSortBy();
-      sortSegs.forEach((b) => {
-        const on = (b.dataset.sortMode === mode);
-        b.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
-        b.style.color = on ? '#f5f6f8' : '#cdd2d8';
-        b.style.fontWeight = on ? '600' : '400';
-        b.disabled = !sortAllowed;
-        b.style.opacity = sortAllowed ? '1' : '0.4';
-        b.style.cursor = sortAllowed ? 'pointer' : 'default';
-      });
-      sortWrap.title = sortAllowed
-        ? ('Reorder the rendered document by node timestamp. '
-           + 'Created = by each leaf\u2019s creation time (append-log view). '
-           + 'Modified = each branch by its most-recent edit. '
-           + 'None = natural document order.')
-        : ('Sorting is available only when the panel is FROZEN (or an applied '
-           + 'slice). The live Workflowy view has no chronological order, so a '
-           + 'sort there would mismatch the tree list — press \uD83D\uDD13 Freeze first.');
-      const dir = getMdPreviewSortDir();
-      dirBtn.textContent = (dir === 'desc') ? '\u25bc' : '\u25b2';
-      // The direction toggle is live only when sorting is BOTH allowed and
-      // active (a real mode is selected).
-      const enabled = sortAllowed && (mode !== 'none');
-      dirBtn.disabled = !enabled;
-      dirBtn.style.opacity = enabled ? '1' : '0.4';
-      dirBtn.style.cursor = enabled ? 'pointer' : 'default';
-    };
-    dockedSortWidgetRefresh = refreshSortWidgetUi;
-
-    sortSegs.forEach((b) => {
-      b.addEventListener('click', () => {
-        // FIX 1: hard-refuse a sort change while unfrozen in DOM mode (the
-        // button is also `disabled` in that state, so this is belt-and-
-        // suspenders against any programmatic click).
-        if (!sortSinceAllowedNow()) return;
-        // Per-tab modal state is the SOLE authority for the view knobs (the
-        // accessors read only it). No cross-tab/cross-machine global.
-        setTabModalState({ sort_by: b.dataset.sortMode });
-        refreshSortWidgetUi();
-        // FIX 2: in FROZEN-DOM-SINGLE mode a sort change must re-fetch the
-        // cheap rows-only ordering for the CAPTURED tree (NOT re-walk the live
-        // DOM, which would destroy the frozen state). refreshDockedMarkdownPanel
-        // is for DOM/slice provenance only.
-        // MOD #4: ANY frozen-DOM state routes the view change through the
-        // pinned captured tree, NEVER a live-DOM re-walk (refreshDockedMarkdown
-        // Panel). Covers both above-threshold (frozen-single) and below-
-        // threshold (snapshot, promoted to single by the refresh fn).
-        if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
-        // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
-        // NULL in slice mode (a slice is not a DOM view), so the old
-        // `if (dockedRootUuid)` guard SKIPPED the re-render entirely -> sorting
-        // an applied slice did nothing. refreshDockedMarkdownPanel handles the
-        // slice branch by provenance, so allow it whenever we have a DOM root
-        // OR we are in slice mode.
-        if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
-      });
-      sortWrap.appendChild(b);
-    });
-    dirBtn.addEventListener('click', () => {
-      if (!sortSinceAllowedNow()) return;  // FIX 1: no sort direction unfrozen
-      if (getMdPreviewSortBy() === 'none') return;
-      const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
-      setTabModalState({ sort_dir: next });
-      refreshSortWidgetUi();
-      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }  // MOD #4
-      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
-    });
-    sortWrap.appendChild(dirBtn);
-
-    // ---- Headings-only toggle (just right of the sort widget) ----
-    // A single ON/OFF button (mirrors the Dock toggle idiom). ON drops every
-    // note body from the rendered document (the token-slashing titles-only
-    // view). Persisted as md_preview_headings_only; forwarded on every render;
-    // GENERIC across modes (valid in DOM + slice alike), so no validation is
-    // needed — it simply applies wherever the pipeline runs.
-    const headingsBtn = document.createElement('button');
-    headingsBtn.style.background = 'rgba(255,255,255,0.06)';
-    headingsBtn.style.border = '1px solid rgba(255,255,255,0.14)';
-    headingsBtn.style.borderRadius = '4px';
-    headingsBtn.style.color = '#e8eaed';
-    headingsBtn.style.cursor = 'pointer';
-    headingsBtn.style.fontSize = '11px';
-    headingsBtn.style.padding = '2px 6px';
-    headingsBtn.style.marginLeft = '6px';
-    headingsBtn.title = 'Headings only: drop every node\u2019s note body, leaving just the '
-      + 'heading/title lines (structure without content). Applies in both live '
-      + 'and applied-slice renders.';
-
-    // ---- `since` recent-tail field (right of headings-only) ----
-    // A compact text input taking the SAME tokens as the GLIMPSE `since` arg:
-    // a duration window ('1w'/'3d'/'12h'/'90m'/'45s'; a bare number = days) OR
-    // 'curated'. It plays DOUBLE DUTY, and a live hint label to its right shows
-    // WHICH mode the current value + current settings put it in (Form A window
-    // vs Form B curation cursor) or WHY it is invalid (bad token; curated
-    // needs an applied slice; bad token). The SERVER is authoritative — this
-    // hint is a non-authoritative convenience mirror (sinceShapeState). Nothing
-    // fires until an explicit trigger (Refresh / DOM click / Apply), so no
-    // debounce is needed; committing just persists + repaints the hint.
-    const sinceWrap = document.createElement('span');
-    sinceWrap.style.display = 'inline-flex';
-    sinceWrap.style.alignItems = 'center';
-    sinceWrap.style.gap = '4px';
-    sinceWrap.style.marginLeft = '8px';
-
-    // Non-invasive grammar hint: the full `since` token grammar lives in the
-    // native hover tooltip (zero screen footprint), laid out scannably on its
-    // own lines. Shared by the label + the input so hovering EITHER reveals it.
-    const SINCE_GRAMMAR_HINT = [
-      'since \u2014 recent-tail filter (leave blank = off). Three forms:',
-      '  \u2022 window:  1w \u00b7 3d \u00b7 12h \u00b7 90m \u00b7 45s   (bare number = days, e.g. 7)',
-      '  \u2022 count:   last 10 / newest 10 / bottom 10   (last|newest = the N newest leaves; bottom = the positional tail \u2014 needs no sort)',
-      '  \u2022 curated: curated   (applied slices only \u2014 everything since your last curation pass)',
-      'Optional chronology suffix on window/curated:  1w@modified desc',
-      'The server validates; an invalid combo shows in the yellow bar.',
-    ].join('\n');
-
-    const sinceLabel = document.createElement('span');
-    sinceLabel.textContent = 'since';
-    sinceLabel.style.fontSize = '11px';
-    sinceLabel.style.color = '#8a9099';
-    sinceLabel.style.cursor = 'help';
-    sinceLabel.title = SINCE_GRAMMAR_HINT;
-
-    const sinceInput = document.createElement('input');
-    sinceInput.type = 'text';
-    sinceInput.placeholder = '1w / last 10 / curated';
-    sinceInput.title = SINCE_GRAMMAR_HINT;
-    sinceInput.style.width = '96px';
-    sinceInput.style.fontSize = '11px';
-    sinceInput.style.padding = '2px 4px';
-    sinceInput.style.color = '#000';
-    sinceInput.style.background = '#fff';
-    sinceInput.style.border = '1px solid rgba(255,255,255,0.14)';
-    sinceInput.style.borderRadius = '4px';
-
-    // Live mode/validity hint to the right of the field.
-    const sinceHint = document.createElement('span');
-    sinceHint.style.fontSize = '10px';
-    sinceHint.style.whiteSpace = 'nowrap';
-    sinceHint.style.color = '#8a9099';
-    sinceHint.style.minWidth = '0';
-
-    // Repaint the headings toggle label + the `since` field value + the `since`
-    // mode/validity hint from CURRENT settings + CURRENT provenance/sort. This
-    // is the single re-sync point (assigned to dockedSinceHeadingsRefresh) so
-    // the settings broadcast, a mode change, and initial build all agree.
-    const refreshSinceHeadingsUi = () => {
-      // Headings-only toggle.
-      const hOn = getMdPreviewHeadingsOnly();
-      headingsBtn.textContent = hOn ? '\u00b6 Headings: ON' : '\u00b6 Headings: OFF';
-      headingsBtn.style.background = hOn ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
-      headingsBtn.style.color = hOn ? '#f5f6f8' : '#cdd2d8';
-      headingsBtn.style.fontWeight = hOn ? '600' : '400';
-
-      // `since` field value (only overwrite when not focused, so we never
-      // stomp what the user is mid-typing).
-      const tok = SinceCodec.toToken(getMdPreviewSince());
-      if (document.activeElement !== sinceInput) sinceInput.value = tok;
-
-      // FIX 1: `since` rides the same Freeze gate as sort (it is a date/tail
-      // filter, incoherent over the unordered live DOM). Disable the field
-      // when unfrozen in DOM mode; the hint below explains why.
-      const sinceAllowed = sortSinceAllowedNow();
-      sinceInput.disabled = !sinceAllowed;
-      sinceInput.style.opacity = sinceAllowed ? '1' : '0.45';
-      sinceInput.style.cursor = sinceAllowed ? 'text' : 'not-allowed';
-      if (!sinceAllowed) {
-        sinceHint.textContent = '\u26a0 freeze to use';
-        sinceHint.style.color = '#8a9099';
-        return;
-      }
-
-      // Live mode/validity hint. Compute against CURRENT provenance so the
-      // double-duty is unmistakable. This mirrors (does NOT replace) the
-      // server's authoritative validation.
-      const shape = sinceShapeState(sinceInput.value);
-      const inSlice = (dockedRenderSource === 'slice');
-      let text = '';
-      let color = '#8a9099';
-      // SinceSpec carries its OWN axis/direction. A date-form since no longer
-      // requires an active presentation sort; presentation sort only controls
-      // render order. The only remaining provenance precondition here is that
-      // the curated cursor needs an applied slice to define "curated".
-      if (shape === 'empty') {
-        text = 'off';
-        color = '#8a9099';
-      } else if (shape === 'ok-count') {
-        text = '→ item count (last/newest/bottom N)';
-        color = '#9ecbff';
-      } else if (shape === 'bad') {
-        text = '⚠ bad token';
-        color = '#e8c84d';
-      } else if (shape === 'ok-curated') {
-        if (inSlice) { text = '→ curation cursor (Form B)'; color = '#9ecbff'; }
-        else { text = '⚠ curated needs a slice'; color = '#e8c84d'; }
-      } else { // ok-window
-        text = '→ time window (Form A)';
-        color = '#9ecbff';
-      }
-      sinceHint.textContent = text;
-      sinceHint.style.color = color;
-    };
-    dockedSinceHeadingsRefresh = refreshSinceHeadingsUi;
-
-    headingsBtn.addEventListener('click', () => {
-      const next = !getMdPreviewHeadingsOnly();
-      setTabModalState({ headings_only: !!next });
-      refreshSinceHeadingsUi();
-      // MOD #4: headings-only is NOT freeze-gated, so a frozen-DOM dock could
-      // otherwise re-walk the live DOM here. Route it through the pinned
-      // captured tree instead.
-      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
-      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
-    });
-
-    // Commit the `since` token. The human input field is an EDGE: a blank
-    // token clears to null, a valid token becomes a SinceSpec object, and a
-    // malformed non-empty token is REFUSED (yellow bar + no state write) so it
-    // can never silently collapse to the same null shape as "no since".
-    const commitSince = () => {
-      // FIX 1: no `since` commits while unfrozen in DOM mode (the field is also
-      // `disabled` there; this guards the blur/Enter paths defensively).
-      if (!sortSinceAllowedNow()) return;
-      const v = sinceInput.value.trim();
-      const parsed = SinceCodec.fromTokenResult(v);
-      if (parsed.error) {
-        dockedServerSinceError = parsed.error;
-        dockedSinceEmptyWindow = false;
-        sinceInput.value = v;  // preserve the user's invalid token text.
-        sinceHint.textContent = '⚠ bad token';
-        sinceHint.style.color = '#e8c84d';
-        try { applyDockedServerWarning(); } catch (e) { /* ignore */ }
-        try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
-        return;
-      }
-      setTabModalState({ since: parsed.spec });
-      dockedServerSinceError = '';
-      dockedSinceEmptyWindow = false;
-      refreshSinceHeadingsUi();
-      try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
-      // MOD #4: a `since` change in ANY frozen-DOM mode re-renders from the
-      // pinned captured tree (never a live-DOM re-walk).
-      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
-      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
-    };
-    // Repaint the hint live as the user types (no persist, no render — just the
-    // convenience mode/validity label), then commit on Enter/blur.
-    sinceInput.addEventListener('input', () => { refreshSinceHeadingsUi(); });
-    sinceInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { commitSince(); sinceInput.blur(); }
-    });
-    sinceInput.addEventListener('blur', commitSince);
-
-    sinceWrap.appendChild(sinceLabel);
-    sinceWrap.appendChild(sinceInput);
-    sinceWrap.appendChild(sinceHint);
-
-    const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
-    const widthLabel = document.createElement('span');
-    widthLabel.id = 'glimpse-md-dock-width-label';
-    widthLabel.style.fontSize = '11px';
-    widthLabel.style.color = '#9ecbff';
-    widthLabel.style.minWidth = '54px';
-    widthLabel.style.textAlign = 'center';
-    const widenBtn = mkRibbonBtn('+', 'Wider (+25px)');
-
-    const dockPosBtn = mkRibbonBtn(DOCK_POSITION_ICONS[getDockPosition()] || '\u2192',
-      `Docked to ${DOCK_POSITION_LABELS[getDockPosition()] || 'right'}. Click to pick a dock side (a small 4-arrow chooser pops up).`);
-    dockPosBtn.id = 'glimpse-md-dock-position-btn';
-    dockPosBtn.style.fontWeight = '700';
-    dockPosBtn.style.fontSize = '14px';
-    dockPosBtn.style.minWidth = '28px';
-    dockPosBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleDockPositionPicker(dockPosBtn);
-    });
-
-    const spacer = document.createElement('div');
-    spacer.style.flex = '1 1 auto';
-
-    const freezeBtn = mkRibbonBtn('\uD83D\uDD13 Freeze', 'Freeze the panel: stop tracking Workflowy and browse a captured in-memory snapshot. Collapse/scroll/edit freely in Workflowy while frozen; unfreeze to resync.');
-    dockedFreezeBtnEl = freezeBtn;
-    const refreshBtn = mkRibbonBtn('\u21bb Refresh', 'Re-walk the visible Workflowy tree (after expanding/collapsing or scrolling)');
-    // SYNC-VIEW button (Dan, July 2026). After an Apply-slice, the dock modal is
-    // correct immediately, but the LIVE Workflowy main pane only fires the
-    // slice's expand/collapse ops for rows that are CURRENTLY materialized (the
-    // DOM-presence gate). On a small fully-visible tree the initial scan settles
-    // it; but if WF.search's async re-render had not finished materializing the
-    // rows at arm time, some ops stay pending. Rather than guess WITH A TIMER
-    // when the search 'finished', this button lets the USER -- who can SEE the
-    // pane has settled -- trigger one more gated pass on demand: it re-runs the
-    // watcher's scan(), firing every now-materialized pending op (expand-first,
-    // gated collapses) and leaving any still-off-screen op pending for the
-    // scroll/MutationObserver triggers. Deterministic (operate iff the row is
-    // in the DOM); no heuristic delay.
-    const syncViewBtn = mkRibbonBtn('\u27f3 Sync view', 'Sync the live Workflowy main pane to the applied slice: fire the slice\u2019s expand/collapse operations for every row currently in view (click again, or scroll, to catch any not-yet-visible rows). Use this once the search has visibly settled.');
-    const copyBtn = mkRibbonBtn('\u2398 Copy MD', 'Copy the content currently shown below to the clipboard as Markdown source.');
-    dockedCopyBtnEl = copyBtn;
-    // 'Copy ID' toggle: when ON, selecting any tree-view row (click or arrow)
-    // ALSO copies that node's Workflowy search string `id:<uuid>` to the
-    // clipboard (see copyNodeIdSearchString + the guarded block in
-    // setDockedSelection). In-memory only (NOT persisted). Styled like the
-    // headings-only toggle; label + color reflect state via refreshCopyIdBtnUi.
-    const copyIdBtn = mkRibbonBtn('\uD83C\uDD94 Copy ID: OFF',
-      'Toggle: when ON, clicking (or arrowing to) a row also copies that node\u2019s '
-      + 'Workflowy search string \u201Cid:<uuid>\u201D to the clipboard. Paste it into '
-      + 'Workflowy\u2019s search box to reveal/locate the node.');
-    dockedCopyIdBtnEl = copyIdBtn;
-    copyIdBtn.addEventListener('click', () => {
-      dockedCopyIdMode = !dockedCopyIdMode;
-      refreshCopyIdBtnUi();
-    });
-
-    // '⌖ focus' (Feature 2): copies the FULL render_spec blob (scope +
-    // selected-row focus) as JSON to the clipboard, so the human can hand it
-    // to an agent verbatim as the GLIMPSE tool's `render_spec` arg. The blob
-    // carries both the server-side scope (group/root/match settings/etc.) and
-    // the occurrence-exact focus triple, closing the old bare-triple scope gap.
-    // One-shot action (not a toggle).
-    const copyFocusBtn = mkRibbonBtn('\u2316 focus',
-      'Copy this row\u2019s full GLIMPSE render_spec blob (scope + focus) as JSON, '
-      + 'to pass to an agent as workflowy_glimpse render_spec so it can GLIMPSE '
-      + 'exactly what is shown below.');
-    dockedCopyFocusBtnEl = copyFocusBtn;
-    copyFocusBtn.addEventListener('click', () => { copyGlimpseFocusForSelectedRow(); });
-
-    // 🏷️ Tags… button (batch tag mutation). Enabled when the dock supports
-    // multi-row selection AND ≥1 selected row carries a UUID — the SAME gate
-    // as handleDockRowClick's canMultiSelect (slice provenance or frozen-DOM).
-    // Clicking opens the tag-mutation popup (radio trio + fields).
-    const tagMutationBtn = mkRibbonBtn('\uD83C\uDFF7\uFE0F Tags\u2026',
-      'Batch-edit tags on the selected rows: add, remove, or rename tags across '
-      + 'multiple nodes at once. Select rows with Ctrl/\u2318-click (toggle) or '
-      + 'Shift-click (range) in an applied slice or a frozen view first.');
-    dockedTagMutationBtnEl = tagMutationBtn;
-    tagMutationBtn.addEventListener('click', () => {
-      try { openTagMutationPopup(); } catch (e) { /* ignore */ }
-    });
-    // The refresher closure (the dockedLightningScopedRefresh idiom): called
-    // from updateDockRowMarkers, setDockedSelection, and applyFreezeUi so the
-    // button's enabled/disabled state tracks selection + provenance.
-    const refreshTagMutationBtn = () => {
-      if (!dockedTagMutationBtnEl) return;
-      const isSliceMode = (dockedRenderSource === 'slice');
-      const isFrozenDomMode = !!(dockedRenderSource === 'dom' && dockedFrozen
-        && typeof frozenDomCapturedTree === 'function' && frozenDomCapturedTree());
-      const canMutate = (isSliceMode || isFrozenDomMode);
-      // Check if ≥1 selected row has a UUID.
-      var hasUuid = false;
-      if (canMutate && dockedSelectedIndices && dockedListRows) {
-        dockedSelectedIndices.forEach(function (idx) {
-          if (hasUuid) return;
-          var r = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
-          if (r && r.uuid) hasUuid = true;
-        });
-      }
-      var enabled = canMutate && hasUuid;
-      dockedTagMutationBtnEl.disabled = !enabled;
-      dockedTagMutationBtnEl.style.opacity = enabled ? '1' : '0.4';
-      dockedTagMutationBtnEl.style.cursor = enabled ? 'pointer' : 'not-allowed';
-      dockedTagMutationBtnEl.title = enabled
-        ? 'Batch-edit tags on the selected rows: add, remove, or rename tags across '
-          + 'multiple nodes at once.'
-        : 'Select rows in an applied slice or a frozen view (Ctrl/\u2318-click, Shift-click) to batch-edit tags.';
-    };
-    dockedTagMutationBtnRefresh = refreshTagMutationBtn;
-    refreshTagMutationBtn();
-
-    const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
-
-    narrowBtn.addEventListener('click', () => {
-      if (isDockVertical()) {
-        const w = getDockWidthPx() - DOCK_WIDTH_STEP;
-        persistMdPreviewSetting('md_preview_dock_width_px', Math.max(DOCK_MIN_WIDTH, w));
-      } else {
-        const h = getDockHeightPx() - DOCK_HEIGHT_STEP;
-        persistMdPreviewSetting('md_preview_dock_height_px', Math.max(DOCK_MIN_HEIGHT, h));
-      }
-      applyDockGeometry();
-    });
-    widenBtn.addEventListener('click', () => {
-      if (isDockVertical()) {
-        const w = getDockWidthPx() + DOCK_WIDTH_STEP;
-        persistMdPreviewSetting('md_preview_dock_width_px', w);
-      } else {
-        const h = getDockHeightPx() + DOCK_HEIGHT_STEP;
-        persistMdPreviewSetting('md_preview_dock_height_px', h);
-      }
-      applyDockGeometry();
-    });
-    refreshBtn.addEventListener('click', () => {
-      // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is NULL
-      // in slice mode, so the old `if (dockedRootUuid)` guard made the Refresh
-      // button a NO-OP for an applied slice (and blocked slice re-apply /
-      // sort). refreshDockedMarkdownPanel dispatches on provenance (slice ->
-      // re-apply the slice; dom -> re-walk), so gate on EITHER a DOM root OR
-      // slice mode.
-      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
-    });
-    freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
-    // Sync view: re-run the active slice watcher's gated pass on demand. Only
-    // meaningful when a slice is applied AND there is a live watcher (i.e. the
-    // slice had pending expand/collapse ops). No-op otherwise -- a plain
-    // membership slice with no ops needs no syncing (the search alone shapes
-    // the pane). Best-effort: never throws into the ribbon.
-    syncViewBtn.addEventListener('click', () => {
-      try {
-        if (dockedRenderSource === 'slice'
-            && __activeSliceWatcher
-            && typeof __activeSliceWatcher.startSync === 'function') {
-          __activeSliceWatcher.startSync('button');
-        } else {
-          showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
-        }
-      } catch (e) {
-        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Sync view failed:`, e);
-      }
-    });
-    // Copy the current bottom-region SOURCE (Markdown, or plain note for the
-    // non-md fallback) to the clipboard. Briefly flashes the button label to
-    // confirm. Reuses the same navigator.clipboard → fallbackCopy path the
-    // UUID widget uses, so it works across browsers / insecure contexts.
-    copyBtn.addEventListener('click', () => {
-      copyDockedAsMarkdown((ok) => {
-        const prev = '\u2398 Copy MD';
-        copyBtn.textContent = ok ? '\u2713 Copied' : '\u2717 Failed';
-        setTimeout(() => { copyBtn.textContent = prev; }, 1200);
-      });
-    });
-    // ✕ hides the panel VISUALLY but preserves all state (incl. a frozen
-    // snapshot), so re-showing restores exactly what was there.
-    closeBtn.addEventListener('click', () => { hideDockedMarkdownPanelVisualOnly(); });
-
-    // Right-justify the width controls: the spacer goes FIRST so everything
-    // after it is pushed to the right edge. The [−]/[+] buttons are placed all
-    // the way right so that, as clicking them changes the panel width, the
-    // buttons themselves do NOT shift horizontally under the cursor (the panel
-    // grows/shrinks from its LEFT edge since it is right-docked). This lets the
-    // user click [−] or [+] repeatedly without chasing the button.
-    // Far-left: the char-count label (before the spacer so it sits at the very
-    // left edge of the ribbon).
-    ribbon.appendChild(charCount);
-    ribbon.appendChild(leafCount);
-    ribbon.appendChild(selectAllBtn);
-    ribbon.appendChild(sortWrap);
-    ribbon.appendChild(headingsBtn);
-    ribbon.appendChild(sinceWrap);
-    ribbon.appendChild(spacer);
-    ribbon.appendChild(dockPosBtn);
-    ribbon.appendChild(narrowBtn);
-    ribbon.appendChild(widthLabel);
-    ribbon.appendChild(widenBtn);
-    ribbon.appendChild(freezeBtn);
-    ribbon.appendChild(syncViewBtn);
-    ribbon.appendChild(refreshBtn);
-    ribbon.appendChild(copyIdBtn);
-    ribbon.appendChild(copyFocusBtn);
-    ribbon.appendChild(tagMutationBtn);
-    ribbon.appendChild(copyBtn);
-    ribbon.appendChild(closeBtn);
-
-    // @beacon[
-    //   id=mdpreview@lightning-ribbon,
-    //   slice_labels=nexus--md-preview,
-    //   kind=span,
-    //   show_span=false,
-    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root). A 🎯 Dyn slice button (right of [→] Go) opens triggerDynamicSliceGroup() — the Dynamic Slice Group dialog rooted at the ONE selected tree-view row.,
-    // ]
-    // ---- Lightning Rod row (its OWN in-flow row, Dan Aug 2026) ----
-    // A dedicated row directly under the main ribbon (kept SEPARATE on purpose
-    // -- ribbons piling up is a known, accepted cost; a future consolidation
-    // pass is out of scope). Left label 'Lightning rod', then: a [Gather tags]
-    // button (mode='gather' over the CURRENT modal root -> raw-text tag
-    // outline), a [Text|Tags] toggle selecting which render mode the box feeds,
-    // a single free-text box (verbatim to the smart search parser, or split to
-    // tag stems), and a [→] Go button. There is DELIBERATELY no paste-a-UUID
-    // field: a Lightning Rod always scopes to whatever the modal is currently
-    // rooted at (resolveLightningRodRootUuid).
-    const lightningRow = document.createElement('div');
-    lightningRow.style.display = 'flex';
-    lightningRow.style.alignItems = 'center';
-    lightningRow.style.gap = '6px';
-    lightningRow.style.padding = '5px 8px';
-    lightningRow.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
-    lightningRow.style.flex = '0 0 auto';
-    lightningRow.style.userSelect = 'none';
-    lightningRow.style.background = 'rgba(120,180,255,0.05)';
-
-    const lightningLabel = document.createElement('span');
-    lightningLabel.textContent = '\u26A1 Lightning rod';
-    lightningLabel.title = 'Temporary, in-memory selection over the node currently '
-      + 'shown in this modal: gather its tags, or render only the descendants '
-      + 'matching a search / tag filter. No setup, no persisted group.';
-    lightningLabel.style.fontSize = '11px';
-    lightningLabel.style.color = '#9cc8ff';
-    lightningLabel.style.whiteSpace = 'nowrap';
-    lightningRow.appendChild(lightningLabel);
-
-    const lightningGatherBtn = mkRibbonBtn('Gather tags',
-      'List every tag under the current modal root (raw-text, prefix-grouped outline).');
-    lightningGatherBtn.addEventListener('click', () => {
-      // Pass the current scope toggle so gather honors Title-only vs Title+Body,
-      // and the Scoped|Global toggle so gather confines to the frozen view.
-      try { triggerLightningRod('gather', '', lightningBoxScope, lightningRodScoped); } catch (e) { /* ignore */ }
-    });
-    lightningRow.appendChild(lightningGatherBtn);
-
-    // [Text|Tags] mode toggle for the box. 'search' = free-text smart query;
-    // 'tags' = prefix-family tag filter. Default 'search' (the most general).
-    let lightningBoxMode = 'search';
-    const lightningModeBtn = mkRibbonBtn('Text',
-      'What the box filters by: Text = smart free-text search; Tags = prefix-family tag filter. Click to toggle.');
-    lightningModeBtn.style.minWidth = '42px';
-    const _syncLightningModeBtn = () => {
-      lightningModeBtn.textContent = (lightningBoxMode === 'tags') ? 'Tags' : 'Text';
-    };
-    lightningModeBtn.addEventListener('click', () => {
-      lightningBoxMode = (lightningBoxMode === 'tags') ? 'search' : 'tags';
-      _syncLightningModeBtn();
-      try {
-        lightningInput.placeholder = (lightningBoxMode === 'tags')
-          ? 'tag stems (e.g. comm-jim monitor)\u2026'
-          : 'search (e.g. invoice OR receipt -draft)\u2026';
-      } catch (e) { /* ignore */ }
-    });
-    lightningRow.appendChild(lightningModeBtn);
-
-    // [Title | Title+Body] SELECTION-SCOPE toggle for the box (Dan, Aug 2026).
-    // Sibling of the Text|Tags mode toggle, but ORTHOGONAL: mode picks WHAT the
-    // box filters by (free-text vs tags); scope picks WHERE the match looks --
-    // 'name' (default) = the trailing tag region of the node TITLE (a mid-title
-    // prose '#tag' or a note-only '#tag' does not match); 'name_and_note' =
-    // anywhere in title AND note body (Workflowy parity). Threaded into
-    // triggerLightningRod as the 3rd arg -> the lightning scope's match_scope
-    // (honored by ALL THREE modes: gather harvests title-only tags, render_tags
-    // matches title-only, render_search searches titles only). The default is
-    // 'name' to match the server's tag-search default; a human wanting
-    // Workflowy parity for Text search clicks over to Title+Body. Transient
-    // page state (like lightningBoxMode); never persisted.
-    let lightningBoxScope = 'name';
-    const lightningScopeBtn = mkRibbonBtn('Title',
-      'WHERE the gather/filter looks: Title (default) = the trailing tag region '
-      + 'of the node title (a mid-title prose tag or a note-only tag does not '
-      + 'match); Title+Body = match tags/text anywhere in the title AND note '
-      + 'body (Workflowy parity). Click to toggle. Applies to Gather, Tags, and '
-      + 'Text alike.');
-    lightningScopeBtn.style.minWidth = '64px';
-    const _syncLightningScopeBtn = () => {
-      lightningScopeBtn.textContent = (lightningBoxScope === 'name') ? 'Title' : 'Title+Body';
-    };
-    lightningScopeBtn.addEventListener('click', () => {
-      lightningBoxScope = (lightningBoxScope === 'name') ? 'name_and_note' : 'name';
-      _lightningBoxScope = lightningBoxScope;
-      _syncLightningScopeBtn();
-    });
-    lightningRow.appendChild(lightningScopeBtn);
-
-    // [Scoped | Global] toggle (SCOPED LIGHTNING ROD, ap:LRSCOPE). Sibling of
-    // the two toggles above, and modeled on them EXACTLY (transient page state,
-    // NEVER persisted). It controls WHERE the Lightning Rod searches:
-    //   * Global (default = today's behavior): the whole /nodes-export cache
-    //     subtree under the current modal root (resolveLightningRodRootUuid).
-    //   * Scoped: ONLY within the tree the dock is CURRENTLY showing (the
-    //     frozen slice / frozen DOM view) -- it filters what is already on
-    //     screen rather than walking the cache from the root.
-    // Availability: meaningful ONLY when the dock is FROZEN (a slice is frozen
-    // by construction; a DOM view must be explicitly frozen). We GREY it out
-    // when not frozen (mirroring how copyGlimpseFocusForSelectedRow refuses in
-    // non-slice mode), and force it back to Global so a stale 'Scoped' can
-    // never fire against a non-frozen dock.
-    let lightningRodScoped = false;
-    const lightningScopedBtn = mkRibbonBtn('Global',
-      'WHERE the Lightning Rod searches: Global = the whole cache subtree under '
-      + 'the current modal root; Scoped = ONLY within the tree currently shown '
-      + 'in this dock (filter what is on screen). Scoped needs a FROZEN dock '
-      + '(a slice is frozen; freeze a DOM view first). Click to toggle.');
-    lightningScopedBtn.style.minWidth = '58px';
-    // Expose a refresher so freeze/unfreeze can re-sync the button's enabled
-    // state + label (called from applyFreezeUi). Kept on the closure var the
-    // ribbon owns; a single function, no scattered per-consumer branching.
-    const _syncLightningScopedBtn = () => {
-      // A dock is 'frozen' for Scoped purposes when dockedFrozen is true
-      // (covers both a cache-sourced slice and an explicitly-frozen DOM view).
-      const _frozen = (typeof dockedFrozen !== 'undefined') && !!dockedFrozen;
-      if (!_frozen && lightningRodScoped) lightningRodScoped = false;  // force Global
-      lightningScopedBtn.textContent = lightningRodScoped ? 'Scoped' : 'Global';
-      lightningScopedBtn.disabled = !_frozen;
-      lightningScopedBtn.style.opacity = _frozen ? '1' : '0.45';
-      lightningScopedBtn.style.cursor = _frozen ? 'pointer' : 'not-allowed';
-      lightningScopedBtn.title = _frozen
-        ? 'WHERE the Lightning Rod searches: Global = the whole cache subtree '
-          + 'under the current modal root; Scoped = ONLY within the tree shown '
-          + 'in this dock. Click to toggle.'
-        : 'Scoped search needs a FROZEN dock. Freeze the dock (🔒 Freeze) or '
-          + 'apply a slice first; until then the Lightning Rod is Global.';
-    };
-    lightningScopedBtn.addEventListener('click', () => {
-      const _frozen = (typeof dockedFrozen !== 'undefined') && !!dockedFrozen;
-      if (!_frozen) return;  // disabled: no-op (defensive; button is greyed)
-      lightningRodScoped = !lightningRodScoped;
-      _syncLightningScopedBtn();
-    });
-    // Publish the refresher so applyFreezeUi can call it on freeze/unfreeze.
-    dockedLightningScopedRefresh = _syncLightningScopedBtn;
-    _syncLightningScopedBtn();
-    lightningRow.appendChild(lightningScopedBtn);
-
-    const lightningInput = document.createElement('input');
-    lightningInput.type = 'text';
-    lightningInput.placeholder = 'search (e.g. invoice OR receipt -draft)\u2026';
-    lightningInput.style.flex = '1 1 auto';
-    lightningInput.style.minWidth = '80px';
-    lightningInput.style.background = 'rgba(0,0,0,0.25)';
-    lightningInput.style.border = '1px solid rgba(255,255,255,0.16)';
-    lightningInput.style.borderRadius = '4px';
-    lightningInput.style.color = '#e8eaed';
-    lightningInput.style.fontSize = '12px';
-    lightningInput.style.padding = '2px 6px';
-    const _fireLightningBox = () => {
-      const mode = (lightningBoxMode === 'tags') ? 'render_tags' : 'render_search';
-      // Forward the SELECTION-scope toggle (Title vs Title+Body) as the 3rd arg
-      // and the Scoped|Global toggle as the 4th (SCOPED LIGHTNING ROD).
-      try { triggerLightningRod(mode, lightningInput.value, lightningBoxScope, lightningRodScoped); } catch (e) { /* ignore */ }
-    };
-    lightningInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); _fireLightningBox(); }
-    });
-    lightningRow.appendChild(lightningInput);
-
-    const lightningGoBtn = mkRibbonBtn('\u2192', 'Run the Lightning Rod with the text/tags above.');
-    lightningGoBtn.addEventListener('click', () => { _fireLightningBox(); });
-    lightningRow.appendChild(lightningGoBtn);
-
-    // 🎯 Dyn slice button: opens the Dynamic Slice Group dialog rooted at the
-    // ONE selected tree-view row. Human-originated twin of the agent's
-    // lightning_rod(mode='render_tags', postfix_policy='slice', push_to_modal).
-    const dynSliceBtn = mkRibbonBtn('\uD83C\uDFAF Dyn slice',
-      'Render a DYNAMIC slice group rooted at the ONE selected row: type tag prefixes, get the full slice-group lens (expand/suppress/deprecated honored) with no persisted group.');
-    dynSliceBtn.addEventListener('click', () => {
-      try { triggerDynamicSliceGroup(); } catch (e) { /* ignore */ }
-    });
-    lightningRow.appendChild(dynSliceBtn);
-    // @beacon-close[
-    //   id=mdpreview@lightning-ribbon,
-    // ]
-
-    // ---- Render-vs-Workflowy divergence fine print (Dan, July 2026) ----
-    // A tiny, always-visible info row at the TOP of the modal: the rendered
-    // Markdown STRIPS HTML-tag-looking text (e.g. <token>), so this view can
-    // differ from the Workflowy main view (where the raw bytes show normally).
-    // Deliberately subtle (gray fine print, no warning styling) -- an
-    // ever-present reminder, not an alert. Raw semantic bytes for a node are
-    // always available via workflowy_read_node.
-    const renderNote = document.createElement('div');
-    renderNote.style.flex = '0 0 auto';
-    renderNote.style.padding = '2px 8px';
-    renderNote.style.fontSize = '10px';
-    renderNote.style.lineHeight = '1.35';
-    renderNote.style.color = '#767c85';
-    renderNote.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-    renderNote.style.userSelect = 'text';
-    renderNote.textContent = '\u24D8 HTML-tag-looking text (e.g. <token>) is stripped from this rendered-Markdown view \u2014 the Workflowy main view shows the raw bytes normally.';
-
-    // ---- Yellow not-scrolled-to-bottom warning bar ----
-    const warn = document.createElement('div');
-    warn.style.flex = '0 0 auto';
-    warn.style.display = 'none';
-    warn.style.padding = '4px 8px';
-    warn.style.fontSize = '10.5px';
-    warn.style.lineHeight = '1.35';
-    warn.style.color = '#1a1a1a';
-    warn.style.background = '#e8c84d';
-    warn.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
-
-    // ---- Slice-sync status row (its OWN in-flow row, Dan July 2026) ----
-    // The big yellow "click ⟳ Sync view / scroll within Ns" banner. It used to
-    // be an ABSOLUTE overlay pinned at top:8px, which sat ON TOP of the ribbon
-    // and made the Sync button (and the rest of the ribbon) un-clickable. Now
-    // it is a normal flex row directly under the ribbon, so it pushes content
-    // down instead of covering it. showSliceSyncStatus/hideSliceSyncStatus just
-    // toggle this row's text + visibility. Kept deliberately prominent (the
-    // scroll/sync behavior is important to teach the user).
-    const sliceSync = document.createElement('div');
-    _sliceSyncStatusEl = sliceSync;
-    sliceSync.style.flex = '0 0 auto';
-    sliceSync.style.display = 'none';
-    sliceSync.style.padding = '6px 10px';
-    sliceSync.style.fontSize = '11px';
-    sliceSync.style.lineHeight = '1.35';
-    sliceSync.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    sliceSync.style.color = '#1a1405';
-    sliceSync.style.background = '#f1d486';
-    sliceSync.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
-    sliceSync.style.whiteSpace = 'normal';
-
-    // ---- Freeze note (shown under the ribbon only while frozen) ----
-    const freezeNote = document.createElement('div');
-    dockedFreezeNoteEl = freezeNote;
-    freezeNote.style.flex = '0 0 auto';
-    freezeNote.style.display = 'none';
-    freezeNote.style.padding = '3px 8px';
-    freezeNote.style.fontSize = '10.5px';
-    freezeNote.style.lineHeight = '1.35';
-    freezeNote.style.color = '#bfe3ff';
-    freezeNote.style.background = 'rgba(102,179,255,0.12)';
-    freezeNote.style.borderBottom = '1px solid rgba(102,179,255,0.25)';
-    freezeNote.textContent = '\uD83D\uDD12 Frozen — browsing an in-memory snapshot. '
-      + 'Collapse / scroll / edit freely in Workflowy; the panel will NOT resync until you unfreeze.';
-
-    // ---- List region (top) ----
-    const list = document.createElement('div');
-    list.classList.add('glimpse-md-row-list');
-    list.style.overflowY = 'auto';
-    // Horizontal scrollbar appears when node text runs off the right (no word
-    // wrap by design). Cheap to enable; gives a bottom scrollbar for free.
-    list.style.overflowX = 'auto';
-    list.style.padding = '4px 0';
-    list.style.flex = '0 0 auto';
-    list.style.outline = 'none';
-    list.tabIndex = 0; // focusable so arrow keys can target it
-
-    // ---- Splitter ----
-    const splitter = document.createElement('div');
-    splitter.style.flex = '0 0 auto';
-    splitter.style.height = '6px';
-    splitter.style.cursor = 'row-resize';
-    splitter.style.background = 'rgba(255,255,255,0.10)';
-    splitter.style.borderTop = '1px solid rgba(255,255,255,0.06)';
-    splitter.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-
-    // ---- Render region (bottom) ----
-    const render = document.createElement('div');
-    render.id = 'glimpse-md-dock-render';
-    render.classList.add('glimpse-md-render');
-    render.style.flex = '1 1 auto';
-    render.style.overflowY = 'auto';
-    render.style.overflowX = 'auto';
-    render.style.padding = '10px 14px';
-    render.style.minHeight = '60px';
-    // Allow the user to SELECT + copy text from the rendered Markdown (the
-    // panel is otherwise non-editable). The panel's mousedown handler only
-    // stopPropagation()s (no preventDefault), so native selection works once
-    // the region opts into user-select. Cursor:text signals selectability.
-    render.style.userSelect = 'text';
-    render.style.webkitUserSelect = 'text';
-    render.style.cursor = 'text';
-
-    // ---- Source view + find row (TOP OF THE BOTTOM PANE, Dan 2026) ----
-    // A dedicated row pinned between the splitter and the render region:
-    // [Rendered|Source] presentation toggle + find-in-source box (input,
-    // prev/next, count). STRICTLY client-side presentation -- the server's
-    // composed string is unchanged; Source mode routes the SAME string
-    // through dockedSourceHtml's <pre> choke instead of marked.parse.
-    // Modeled on the Lightning Rod row idiom (transient page state, never
-    // persisted). The top-of-bottom-pane placement is deliberate: the row
-    // belongs to the pane it controls.
-    const sourceViewRow = document.createElement('div');
-    sourceViewRow.style.display = 'flex';
-    sourceViewRow.style.alignItems = 'center';
-    sourceViewRow.style.gap = '6px';
-    sourceViewRow.style.padding = '4px 8px';
-    sourceViewRow.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
-    sourceViewRow.style.flex = '0 0 auto';
-    sourceViewRow.style.userSelect = 'none';
-
-    const sourceViewBtn = mkRibbonBtn('Rendered',
-      'Bottom-pane presentation: Rendered = marked.parse the composer\u2019s Markdown '
-      + '(default); Source = show the IDENTICAL string as plain text. Purely a '
-      + 'client-side view toggle \u2014 nothing upstream changes. (On a raw-text '
-      + 'render, e.g. a Gather outline, both sides are the same text.)');
-    dockedSourceViewBtnEl = sourceViewBtn;
-    const _syncSourceViewBtn = () => {
-      const on = (dockedSourceViewMode === 'source');
-      sourceViewBtn.textContent = on ? 'Source' : 'Rendered';
-      sourceViewBtn.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
-      sourceViewBtn.style.color = on ? '#f5f6f8' : '#e8eaed';
-      sourceViewBtn.style.fontWeight = on ? '600' : '400';
-    };
-    sourceViewBtn.addEventListener('click', () => {
-      dockedSourceViewMode = (dockedSourceViewMode === 'source') ? 'rendered' : 'source';
-      _syncSourceViewBtn();
-      repaintDockedBottomPane();
-    });
-    sourceViewRow.appendChild(sourceViewBtn);
-
-    const sourceSearchInput = document.createElement('input');
-    sourceSearchInput.type = 'text';
-    sourceSearchInput.placeholder = 'find in text \u2014 terms, "phrases", * globs\u2026';
-    sourceSearchInput.title = [
-      'Search the text shown below (active in Source view and raw-text renders).',
-      'Same smart grammar as the Lightning Rod: bare terms, OR, "quoted phrases",',
-      '* / ? wildcards \u2014 all matches are HIGHLIGHTED in place (no filtering).',
-      'Negated terms (-draft) are ignored here (v1).',
-      'Enter = next match \u00b7 Shift+Enter = previous \u00b7 Esc = clear.',
-    ].join('\n');
-    sourceSearchInput.style.flex = '1 1 auto';
-    sourceSearchInput.style.minWidth = '80px';
-    sourceSearchInput.style.background = 'rgba(0,0,0,0.25)';
-    sourceSearchInput.style.border = '1px solid rgba(255,255,255,0.16)';
-    sourceSearchInput.style.borderRadius = '4px';
-    sourceSearchInput.style.color = '#e8eaed';
-    sourceSearchInput.style.fontSize = '12px';
-    sourceSearchInput.style.padding = '2px 6px';
-    dockedSourceSearchInputEl = sourceSearchInput;
-    sourceSearchInput.addEventListener('input', () => {
-      if (dockedSourceSearchDebounce) clearTimeout(dockedSourceSearchDebounce);
-      dockedSourceSearchDebounce = setTimeout(() => {
-        applyDockSourceSearch(sourceSearchInput.value);
-      }, 150);
-    });
-    sourceSearchInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        if (dockedSourceSearchDebounce) {
-          clearTimeout(dockedSourceSearchDebounce);
-          dockedSourceSearchDebounce = null;
-        }
-        applyDockSourceSearch(sourceSearchInput.value, { nav: e.shiftKey ? -1 : 1 });
-      } else if (e.key === 'Escape') {
-        sourceSearchInput.value = '';
-        applyDockSourceSearch('');
-      }
-    });
-    sourceViewRow.appendChild(sourceSearchInput);
-
-    const sourcePrevBtn = mkRibbonBtn('\u25C0', 'Previous match (Shift+Enter).');
-    dockedSourceSearchPrevBtnEl = sourcePrevBtn;
-    sourcePrevBtn.addEventListener('click', () => { navigateDockSourceSearch(-1); });
-    sourceViewRow.appendChild(sourcePrevBtn);
-
-    const sourceNextBtn = mkRibbonBtn('\u25B6', 'Next match (Enter).');
-    dockedSourceSearchNextBtnEl = sourceNextBtn;
-    sourceNextBtn.addEventListener('click', () => { navigateDockSourceSearch(1); });
-    sourceViewRow.appendChild(sourceNextBtn);
-
-    const sourceCountLabel = document.createElement('span');
-    sourceCountLabel.style.fontSize = '11px';
-    sourceCountLabel.style.color = '#8a9099';
-    sourceCountLabel.style.whiteSpace = 'nowrap';
-    sourceCountLabel.style.minWidth = '44px';
-    sourceCountLabel.textContent = '';
-    dockedSourceSearchCountEl = sourceCountLabel;
-    sourceViewRow.appendChild(sourceCountLabel);
-
-    panel.appendChild(ribbon);
-    panel.appendChild(lightningRow);
-    panel.appendChild(renderNote);
-    panel.appendChild(sliceSync);
-    panel.appendChild(warn);
-    panel.appendChild(freezeNote);
-    panel.appendChild(list);
-    panel.appendChild(splitter);
-    panel.appendChild(sourceViewRow);
-    panel.appendChild(render);
-
-    // ---- Fine-print STATUS footer (Dan, 2026) ----
-    // A tiny italic line pinned at the very bottom of the panel that MIRRORS
-    // the dock's actual internal render state: provenance (live DOM vs applied
-    // slice + which slice group), the active sort, headings-only, and the
-    // `since` value/mode. Its purpose is twofold: (1) let the user SEE what the
-    // pipeline will do (esp. the remembered slice group behind Refresh), and
-    // (2) surface any internal desync (e.g. slice context present but no group
-    // name) rather than hiding it. Read-only; recomputed by
-    // dockedStatusFooterRefresh after every render + on settings change.
-    const statusFooter = document.createElement('div');
-    dockedStatusFooterEl = statusFooter;
-    statusFooter.style.flex = '0 0 auto';
-    statusFooter.style.padding = '2px 8px';
-    statusFooter.style.borderTop = '1px solid rgba(255,255,255,0.08)';
-    statusFooter.style.fontSize = '10.5px';
-    statusFooter.style.fontStyle = 'italic';
-    statusFooter.style.lineHeight = '1.4';
-    statusFooter.style.color = '#00e676';
-    statusFooter.style.whiteSpace = 'normal';
-    statusFooter.style.overflowWrap = 'anywhere';
-    statusFooter.style.userSelect = 'text';
-    panel.appendChild(statusFooter);
-
-    // Inject only panel-wide box sizing. Render and row-list rules live in
-    // glimpse-md-render.css under .glimpse-md-render / .glimpse-md-row-list.
-    if (!document.getElementById('glimpse-md-dock-style')) {
-      const style = document.createElement('style');
-      style.id = 'glimpse-md-dock-style';
-      style.textContent = [
-        '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
-      ].join('\n');
-      document.head.appendChild(style);
-    }
-
-    document.body.appendChild(panel);
-    dockedPanelEl = panel;
-    dockedListEl = list;
-    dockedRenderEl = render;
-    dockedWarnEl = warn;
-    dockedSplitterEl = splitter;
-
-    // Compose the fine-print footer status line from CURRENT state. Kept in a
-    // closure (assigned to dockedStatusFooterRefresh) so the settings
-    // broadcast, every render/refresh, and the initial build all repaint it
-    // identically. Deliberately truthful about internals so a desync shows.
-    const refreshStatusFooter = () => {
-      if (!dockedStatusFooterEl) return;
-      const bits = [];
-      // SINGLE COMPOSITION PATH (Option Y cleanup). There is NO pre-baked
-      // display_label on the wire anymore; the footer is the ONE consumer that
-      // composes a human string, and it does so from the normalized structured
-      // fields -- from dockedRenderScope (the server's ground truth of what was
-      // rendered) in SLICE mode, and from the getMdPreview* widget accessors in
-      // DOM mode (which has no render_scope). Both branches feed the SAME
-      // bits[] composer below, so there is exactly one string-composition
-      // implementation.
-      const rs = (dockedRenderSource === 'slice' && dockedRenderScope
-        && typeof dockedRenderScope === 'object') ? dockedRenderScope : null;
-
-      // --- source segment (kind-aware) ---
-      if (dockedRenderSource === 'slice') {
-        // Compose from render_scope fields. A raw_root push labels as 'raw dump
-        // of <root8>' (NOT '(unknown group)'); a slice_override appends the
-        // override root; a plain slice names the group. rs (dockedRenderScope)
-        // is the server-authoritative ground truth, set by adoptRenderScope on
-        // EVERY successful slice render, so it is always present in slice mode;
-        // an absent rs simply yields empty segments (the scalar-mirror fallback
-        // that formerly sat here is gone -- render_scope is the one truth).
-        let sourceSeg;
-        const _kind = rs ? rs.kind : null;
-        // Display the SEMANTIC short name (final pipe segment, [n] index
-        // stripped) -- the full stored path name stays authoritative in rs.
-        const _gname = (rs && rs.group_name) ? sliceGroupDisplayName(rs.group_name) : null;
-        const _gid = rs ? rs.group_id : null;
-        const _root = rs ? rs.root_uuid : null;
-        if (_kind === 'lightning_rod') {
-          // Lightning Rod: name the selection kind + its target so the footer
-          // is honest (NOT 'applied slice "(group)"'). rs carries selection_
-          // kind ('gather'|'tags'|'search') + the echoed tags/query.
-          const _sel = rs ? String(rs.selection_kind || '') : '';
-          const _rt = _root ? String(_root).slice(0, 8) : '?';
-          if (_sel === 'gather') {
-            sourceSeg = '\u26A1 gathered tags under ' + _rt;
-          } else if (_sel === 'tags') {
-            // (B) OPAQUE SELECTION: tags live inside rs.selection now (the old
-            // flat rs.tags mirror was removed). Display-only read.
-            const _selT = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
-            const _tg = (_selT && Array.isArray(_selT.tags)) ? _selT.tags.join(', ') : '';
-            sourceSeg = '\u26A1 tag filter [' + _tg + '] under ' + _rt;
-          } else if (_sel === 'symbols') {
-            // DYNAMIC TAG-FREE BEACON SLICE (render_symbols). The server's
-            // display-only selection_kind is 'symbols'; the opaque selection
-            // carries the symbol list + roots. Show a symbol/root count so the
-            // footer is honest (NOT the search fallback below, which would
-            // render an empty '\u201c\u201d' query). Count from the echoed
-            // selection fields when present.
-            // (B) OPAQUE SELECTION: symbols/root_uuids live inside rs.selection
-            // ONLY (no flat mirror). Fall back to the render root for the count
-            // only when the selection is somehow absent. Display-only read.
-            const _sel2 = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
-            const _nSym = (_sel2 && Array.isArray(_sel2.symbols)) ? _sel2.symbols.length : 0;
-            const _roots = (_sel2 && Array.isArray(_sel2.root_uuids)) ? _sel2.root_uuids : (_root ? [_root] : []);
-            const _nRoot = _roots.length;
-            sourceSeg = '\u26A1 ' + _nSym + ' symbol' + (_nSym === 1 ? '' : 's')
-              + ' under ' + _nRoot + ' root' + (_nRoot === 1 ? '' : 's');
-          } else {
-            // (B) OPAQUE SELECTION: the query lives inside rs.selection now (the
-            // old flat rs.query mirror was removed). Display-only read.
-            const _selQ = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
-            const _q = (_selQ && typeof _selQ.query === 'string') ? _selQ.query : '';
-            sourceSeg = '\u26A1 search \u201c' + _q + '\u201d under ' + _rt;
-          }
-        } else if (_kind === 'raw_root' || (!_kind && !_gid && _root)) {
-          sourceSeg = 'raw dump of ' + (_root ? String(_root).slice(0, 8) : '?');
-        } else {
-          const nm = _gname ? String(_gname) : (_gid ? ('id ' + String(_gid).slice(0, 8)) : '(group)');
-          sourceSeg = 'applied slice \u201c' + nm + '\u201d';
-          if (_kind === 'slice_override' && _root) {
-            sourceSeg += ' @ ' + String(_root).slice(0, 8);
-          }
-        }
-        bits.push('source: ' + sourceSeg);
-        // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
-        // render is deliberately allowed to diverge SLIGHTLY from what the live
-        // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
-        // the childless "zombie" leaves a collapsed suppressed/deprecated
-        // subtree leaves behind (the GUI cannot hide those); (2) reproducing
-        // the slice via Workflowy's wildcard-less search must enumerate every
-        // middle-segment deprecated variant and is refused past a hard cutoff.
-        // The transient toast (zombie count) + the yellow bar (too-many-
-        // variants) only appear CONDITIONALLY; this fine-print line is the
-        // ALWAYS-PRESENT reminder while any slice is applied, so the user is
-        // never left thinking the render is a byte-exact mirror of the GUI.
-        // LIGHTNING ROD is EXEMPT: it is group-less with no membership search,
-        // so neither divergence (zombie-prune / search-cutoff) can apply --
-        // skip the hint for a lightning scope. (Braced guard, not a dangling
-        // else-across-comments: an edit in this block can't silently change
-        // which statement the branch governs -- GPT-5.5 audit, Aug 2026.)
-        if (!(rs && rs.kind === 'lightning_rod')) {
-          bits.push('render may differ slightly from the live Workflowy GUI (by design)');
-        }
-      } else {
-        bits.push('source: live DOM');
-      }
-
-      // --- sort / headings / since segment ---
-      // In SLICE mode read the RENDERED ground truth (render_scope); in DOM
-      // mode read the current widget accessors. Same bits[] either way.
-      const sb = rs ? (rs.sort_by || 'none') : getMdPreviewSortBy();
-      const sdir = rs ? (rs.sort_direction || 'asc') : getMdPreviewSortDir();
-      bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + sdir)));
-      const headingsOn = rs ? !!rs.headings_only : getMdPreviewHeadingsOnly();
-      if (headingsOn) bits.push('headings-only');
-      // Carry the object/null since value, then collapse to a
-      // human token ONLY for display via the JS WRITE (sinceToDisplayToken) --
-      // never naively concatenate an object (the [object Object] trap).
-      const sinceRaw = rs ? (rs.since || null) : getMdPreviewSince();
-      const tok = sinceToDisplayToken(sinceRaw);
-      if (tok) {
-        const isObjSince = sinceRaw && typeof sinceRaw === 'object';
-        // DECOUPLE: a date-form since no longer 'needs sort' -- it carries its
-        // own axis. The footer no longer paints a 'needs sort' state; it just
-        // labels the form. (An object-form since is always a non-default-axis
-        // window/curated.)
-        const shape = isObjSince ? ('window' === sinceRaw.form ? 'ok-window'
-                        : ('curated' === sinceRaw.form ? 'ok-curated' : 'ok-count'))
-                      : sinceShapeState(tok);
-        const inSlice = (dockedRenderSource === 'slice');
-        let m;
-        if (shape === 'ok-count') m = 'item count';
-        else if (shape === 'bad') m = 'bad token';
-        else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
-        else m = 'time window';
-        bits.push('since: ' + tok + ' (' + m + ')');
-      }
-      // Frozen marker (slice is always frozen; DOM may be).
-      if (dockedFrozen && dockedRenderSource !== 'slice') bits.push('frozen');
-      dockedStatusFooterEl.textContent = bits.join('  \u00b7  ');
-    };
-    dockedStatusFooterRefresh = refreshStatusFooter;
-    // Initial paint of the two new ribbon widgets + the footer (settings may
-    // already be loaded; the settings-broadcast path re-syncs them thereafter).
-    try { _syncSourceViewBtn(); } catch (e) { /* ignore */ }
-    try { refreshDockSourceSearchUi(); } catch (e) { /* ignore */ }
-    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
-    try { refreshStatusFooter(); } catch (e) { /* ignore */ }
-
-    initDockSplitterDrag();
-    // Arrow-key navigation over the flat list (only while the list/panel has
-    // focus). No edit mode exists in the list, so we simply move selection.
-    list.addEventListener('keydown', (evt) => {
-      if (evt.key === 'ArrowDown') {
-        evt.preventDefault();
-        setDockedSelection(dockedSelectedIndex + 1, true);
-      } else if (evt.key === 'ArrowUp') {
-        evt.preventDefault();
-        setDockedSelection(dockedSelectedIndex - 1, true);
-      }
-    });
-
-    return panel;
+    const r = GlimpseUI.mount(buildGlimpseUiApi());
+    dockedPanelEl = r.body;
+    dockedListEl = r.outline;
+    dockedRenderEl = r.render;
+    dockedWarnEl = r.warn;
+    _sliceSyncStatusEl = r.sync;
+    dockedFreezeNoteEl = r.freezeNote;
+    dockedStatusFooterEl = r.foot;
+    uuidNavigatorEl = r.deck;          // the selection listener ignores clicks inside the deck
+    uuidNavigatorOutputEl = r.sink;    // legacy status writers -> the Activity log
+    const refresh = () => glimpseUiReaderRefresh();
+    dockedSortWidgetRefresh = refresh;
+    dockedSinceHeadingsRefresh = refresh;
+    dockedLightningScopedRefresh = () => { refresh(); try { if (GlimpseUI.rod) GlimpseUI.rod.refresh(); } catch (e) { /* ignore */ } };
+    dockedTagMutationBtnRefresh = refresh;
+    dockedStatusFooterRefresh = refresh;
+    refresh();
+    return dockedPanelEl;
   }
 
   // Drag handler for the horizontal splitter: adjusts the list region height
@@ -18004,6 +15283,7 @@
   // visibly JUMPED away from the cursor on the first mousemove. Measuring the
   // list rect directly is exact today AND robust to any row added later.
   function initDockSplitterDrag() {
+    if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) return;  // the deck owns its splitter
     if (!dockedSplitterEl) return;
     let dragging = false;
     let grabOffsetY = 0; // where inside the 6px splitter the user grabbed
@@ -18043,6 +15323,7 @@
   // based on the current dock position. Replaces the old applyDockWidth()
   // (kept as a thin alias for backward-compat with existing call sites).
   function applyDockGeometry() {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.applyLayout(); return; } } catch (e) { /* fall through */ }
     if (!dockedPanelEl) return;
     const pos = getDockPosition();
     const topOffset = getDockTopOffsetPx();
@@ -18909,6 +16190,7 @@
         dockedSourceSearchCountEl.style.color = '#9ecbff';
       }
     }
+    glimpseUiReaderRefresh();
   }
 
   // @beacon[
@@ -18974,6 +16256,8 @@
   // wrong/stale number. The server is the single computation source
   // (leaf_count_from_row over the final render tree); this only displays it.
   function setDockedLeafCount(n) {
+    dockedLeafCountValue = (typeof n === 'number' && isFinite(n) && n >= 0) ? n : null;
+    glimpseUiReaderRefresh();
     if (!dockedLeafCountEl) return;
     if (typeof n === 'number' && isFinite(n) && n >= 0) {
       dockedLeafCountEl.textContent = `bottom ${n}`;
@@ -19041,6 +16325,7 @@
   //   comment=The ONE dock toast lifecycle authority. Replaces/starts the transient top-center toast; manual click dismissal clears the timer and leaves controls immediately usable, while automatic timeout dismissal alone arms a 1000ms capture-phase click shield over interactive dock controls. This prevents the toast-vanished-before-mouseup race from accidentally clicking Freeze/Sync behind it without using pointer-events:none (which would pass clicks through to Workflowy). New toast display clears any prior shield. Pure client UI state; no persistence.,
   // ]
   function showDockToast(message, ms) {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted()) { GlimpseUI.toast(message, ms); return; } } catch (e) { /* fall through */ }
     if (!dockedPanelEl) return;
     try {
       ensureDockToastClickShield();
@@ -19702,6 +16987,7 @@
   // exists. Kept as a named closure-free helper so both the click handler and
   // the initial build can call it.
   function refreshCopyIdBtnUi() {
+    glimpseUiReaderRefresh();
     if (!dockedCopyIdBtnEl) return;
     dockedCopyIdBtnEl.textContent = dockedCopyIdMode
       ? '\uD83C\uDD94 Copy ID: ON'

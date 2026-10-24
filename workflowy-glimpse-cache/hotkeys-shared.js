@@ -85,6 +85,14 @@
       label: 'Close Markdown note preview popup',
       default: 'Ctrl+F1',
     },
+    command_palette: {
+      label: 'Open the NEXUS command palette (every deck command by name)',
+      default: 'Ctrl+Shift+K',
+    },
+    toggle_deck: {
+      label: 'Open / close the NEXUS deck (the Reader and its drawers)',
+      default: 'Alt+N',
+    },
   });
 
   // ---------------------------------------------------------------------------
@@ -427,6 +435,11 @@
     // is a placeholder for in-memory settings object shape compatibility only.
     // The actual data lives exclusively in local storage.
     anchor_views: [],
+    // ── "The Rail" UI (designer F) ───────────────────────────────────────
+    // glimpse_ui_theme: 'auto' follows Workflowy's page theme; 'light' / 'dark' force one.
+    glimpse_ui_theme: 'auto',
+    // glimpse_ui_outline: where the Reader's outline sits: 'auto' (beside on a wide deck), 'side', 'top'.
+    glimpse_ui_outline: 'auto',
   });
 
   // ---------------------------------------------------------------------------
@@ -1116,6 +1129,15 @@
         if (words.length) {
           out.note_session_favorite_postfixes = words;
         }
+      }
+      // "The Rail" UI preferences: closed vocabularies, default on anything else.
+      if (userSettings.glimpse_ui_theme !== undefined) {
+        const t = String(userSettings.glimpse_ui_theme || '').toLowerCase();
+        out.glimpse_ui_theme = (t === 'light' || t === 'dark') ? t : 'auto';
+      }
+      if (userSettings.glimpse_ui_outline !== undefined) {
+        const o = String(userSettings.glimpse_ui_outline || '').toLowerCase();
+        out.glimpse_ui_outline = (o === 'side' || o === 'top') ? o : 'auto';
       }
     }
     return out;
