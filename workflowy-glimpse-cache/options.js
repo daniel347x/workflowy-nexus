@@ -82,6 +82,10 @@ const defaultNoteSessionsParentPathEl = document.getElementById('default-note-se
 const TAB_TITLE_EXAMPLE_ALIAS = 'spine';
 const brokerTokenInput = document.getElementById('broker-token');
 const brokerTokenToggle = document.getElementById('broker-token-toggle');
+// "The Rail" (ui-bakeoff/fable): the deck's two appearance keys, also set from
+// the deck's Settings drawer and the Reader's View popover; same storage.
+const glimpseUiThemeInput = document.getElementById('glimpse-ui-theme');
+const glimpseUiOutlineInput = document.getElementById('glimpse-ui-outline');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -230,6 +234,14 @@ function renderSettings() {
   }
   if (defaultNoteSessionsParentInput) {
     defaultNoteSessionsParentInput.value = currentSettings.default_note_sessions_parent || '';
+  }
+  if (glimpseUiThemeInput) {
+    const t = String(currentSettings.glimpse_ui_theme || 'auto');
+    glimpseUiThemeInput.value = (t === 'light' || t === 'dark') ? t : 'auto';
+  }
+  if (glimpseUiOutlineInput) {
+    const o = String(currentSettings.glimpse_ui_outline || 'auto');
+    glimpseUiOutlineInput.value = (o === 'side' || o === 'top') ? o : 'auto';
   }
   updateTabTitleExample();
 }
@@ -768,6 +780,18 @@ if (brokerTokenInput) {
     if (e.key === 'Enter') {
       brokerTokenInput.blur();
     }
+  });
+}
+
+if (glimpseUiThemeInput) {
+  glimpseUiThemeInput.addEventListener('change', () => {
+    persistSettings({ glimpse_ui_theme: glimpseUiThemeInput.value });
+  });
+}
+
+if (glimpseUiOutlineInput) {
+  glimpseUiOutlineInput.addEventListener('change', () => {
+    persistSettings({ glimpse_ui_outline: glimpseUiOutlineInput.value });
   });
 }
 
