@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
@@ -223,6 +224,12 @@ def _canonical_name_spacing(text: str) -> str:
     return text
 
 
+# Mirrors the note encoder's local _entity_re: only semicolon-terminated entities.
+_BARE_UPDATE_AMPERSAND_RE = re.compile(
+    r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)"
+)
+
+
 # @beacon[
 #   id=node-ops@canonical-update-value,
 #   slice_labels=node-ops,
@@ -330,7 +337,7 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
         return result
 
     parser = WireTokens()
-    parser.feed(wire_value or "")
+    parser.feed(_BARE_UPDATE_AMPERSAND_RE.sub("&amp;", wire_value or ""))
     parser.close()
     tokens = project(parser.root)
     if field == "note":
