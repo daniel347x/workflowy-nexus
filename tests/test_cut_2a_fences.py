@@ -648,8 +648,8 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
     "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
-    # Fresh N02 G1 algorithm pins, not historical algorithm claims.
-    "client:algorithm:_send_workflowy_write": "6c14cd04195f6dcb268ca5e26088da49a8e339e1d8df4769b85cea0fbb5878e2",
+    # Fresh N03 G1 sender pin: sole hook/order retained; no-follow and typed 3xx.
+    "client:algorithm:_send_workflowy_write": "c58a87a2094dc1674e4a5a6eefafae7777f3a3632e33b0830c19919e40076173",
     # G2 preserves incomplete-observation field presence, including aliases.
     "client:algorithm:update_node": "9be289a26cd489223b987db43f682948c0e3db3a2063b2c1df6bdfb1b961c9ac",
     "client:algorithm:_apply_update_to_nodes_export_cache": "8821179dc891b6deaefec1bc899ddb1e2012bbcecb3a6aeeb89815a3942be3ca",

@@ -1756,7 +1756,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket acquisition then one optional awaited before_send callback then final breaker/cancellation recheck and one send; callback failure creates no write task. Retains exhaustive WFB/probe/429 outcomes and raw-response handoff. Archive write guard remains first and refuses augmented write operations.,
+    #   comment=The sole Workflowy mutating HTTP transport authority: archive guard then account-wide ticket then one optional awaited before_send then breaker/cancellation recheck and one non-redirecting send. Callback failure creates no write task; 3xx is non-retrying APIResponseError. Retains WFB/probe/429 outcomes and raw-response handoff.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1769,7 +1769,7 @@ class WorkFlowyClientCore:
         before_send: Callable[[], Awaitable[None]] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        """Acquire a ticket, await the optional preflight, recheck, then send once."""
+        """Acquire, preflight, recheck and send once; never follow/retry redirects."""
 
         # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
         # transport refuses loudly when the running operation is augmented
@@ -1800,6 +1800,7 @@ class WorkFlowyClientCore:
 
         logger = _ClientLogger()
         started = time.monotonic()
+        kwargs["follow_redirects"] = False
         send_task = asyncio.create_task(self.client.request(method, url, **kwargs))
         try:
             if diagnostic_label is None:
@@ -1959,6 +1960,9 @@ class WorkFlowyClientCore:
                     cancel_check=cancel_check,
                 )
             return response
+
+        if 300 <= status < 400:
+            raise APIResponseError(status, f"Workflowy write redirect refused: {status}")
 
         return response
 
