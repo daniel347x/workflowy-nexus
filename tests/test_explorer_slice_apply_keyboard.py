@@ -15,6 +15,7 @@ from pathlib import Path
 
 EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
 CLIENT = EXTENSION / "glimpse-cache-client.js"
+DRAWERS = EXTENSION / "glimpse-ui-drawers.js"
 MANIFEST = EXTENSION / "manifest.json"
 
 
@@ -42,8 +43,10 @@ def test_extension_versions_make_reload_provable() -> None:
     source = _source()
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
-    assert "const GLIMPSE_VERSION = '3.51.0';" in source
-    assert manifest["version"] == "3.36.1"
+    # Both move together on every UI change so a reload is provable in the
+    # console AND on chrome://extensions ('The Rail', ui-bakeoff/fable).
+    assert "const GLIMPSE_VERSION = '3.52.0';" in source
+    assert manifest["version"] == "3.52.0"
 
 
 def test_no_early_keyboard_ingress_machinery_remains() -> None:
@@ -121,9 +124,18 @@ def test_copy_closes_and_minimizes_at_intent_time() -> None:
     )
 
 
-def test_slice_group_table_declares_its_three_real_cells() -> None:
+def test_slice_rows_declare_label_tags_and_actions() -> None:
+    """'The Rail' (designer F): the slice-group table's three real cells
+    (name | APPLY | copy) became one tree row per slice in the Slices drawer:
+    the label, the tag chips, and the Apply / Edit actions, keyed by
+    data-group-id so the Apply glow and the fixture find the row. The old
+    prefix / root cells stay gone."""
     source = _source()
-    assert "['Name', '', ''].forEach((label, idx)" in source
-    assert source.count("colSpan = 3;") >= 3
+    drawers = DRAWERS.read_text(encoding="utf-8")
+    block = drawers[drawers.index("function slicesRender()") : drawers.index("function slicesEdit(")]
+
+    assert "const tags = el('span', 'nx-tree-tags');" in block
+    assert "extra: tags, actions: [play, edit]," in block
+    assert "row.setAttribute('data-group-id', g.id);" in block
     assert "const tdPrefixes = document.createElement('td')" not in source
     assert "const tdRoot = document.createElement('td')" not in source

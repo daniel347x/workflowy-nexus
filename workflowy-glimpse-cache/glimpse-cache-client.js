@@ -8,7 +8,7 @@
 (function() {
   'use strict';
 
-  const GLIMPSE_VERSION = '3.51.0';
+  const GLIMPSE_VERSION = '3.52.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
