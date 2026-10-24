@@ -31,7 +31,7 @@ from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
 from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, create_isolated_context_task
 from workflowy_mcp.coherence.schema import read_external_dirt, initialize_manifest_if_absent, new_bootstrap_manifest
 from workflowy_mcp.models import AuthenticationError, NodeCreateRequest, NodeListRequest, OperationCancelledError, RateLimitError
-from workflowy_mcp.mutation_lease_governance import build_region_child_set
+from workflowy_mcp.mutation_lease_governance import build_region_child_set, build_region_subtree
 from workflowy_mcp.mutation_locks import mutation_region_locks
 
 OTHER = "c02cdc51-0000-4000-8000-000000000002"
@@ -58,7 +58,11 @@ def mutants(monkeypatch):
         "stage_never": ('_send_stage.dispatch_started = True', 'pass'),
         "stage_early": ('await governor.recheck_before_send(ticket, cancel_check=cancel_check)', 'if _send_stage is not None:\n    _send_stage.dispatch_started = True\nawait governor.recheck_before_send(ticket, cancel_check=cancel_check)'),
         "v1_unknown": ('if transport == "llm" and not stage.dispatch_started:', 'if transport != "llm" or not stage.dispatch_started:'),
+        "region_identity": ('description.get("kind") != "child_set" or description.get(parent_field) != parent', 'False'),
     }
+    if mutant == "region_coverage":
+        monkeypatch.setattr(tc, "_regions_cover_request", lambda *a, **kw: True)
+        return
     if mutant == "serialization":
         from workflowy_mcp import mutation_locks
         monkeypatch.setattr(mutation_locks, "_scan_region_blockers", lambda *a, **kw: ())
@@ -76,6 +80,8 @@ def mutants(monkeypatch):
     elif mutant in ("a1", "post_slot", "v1_unknown"):
         owner = tc.TransitionCreateTransaction
         name = "create" if mutant in ("a1", "v1_unknown") else "_preflight"
+    elif mutant == "region_identity":
+        owner, name = tc.TransitionCreateTransaction, "_require_hold"
     elif mutant in ("wire_order", "dirt_generation", "empty_note"):
         name = {"wire_order": "_order", "dirt_generation": "record_external_additions", "empty_note": "_content"}[mutant]
     elif mutant in ("no_raise", "no_recovery", "no_dirty", "no_hold"):
@@ -214,7 +220,7 @@ async def transaction(client):
         async with mutation_region_locks(client=client, operation_label="n03-test", region_factory=lambda s: (
             build_region_child_set(PARENT, cache_by_id=s.nodes_by_id),
         )) as grant:
-            yield tc.TransitionCreateTransaction(client, PARENT, grant)
+            yield tc.TransitionCreateTransaction(client, PARENT, grant, parent_region=grant.regions[0])
 
 
 @pytest.fixture
@@ -463,6 +469,34 @@ def test_foreign_and_inactive_hold_cannot_supply_baseline(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("case", ["child_set", "subtree", "wrong_region", "wrong_grant"])
+def test_caller_supplied_parent_region_requires_identity_and_coverage(tmp_path, case):
+    """Caller constructs the region; C still verifies its identity and real coverage."""
+    async def run():
+        account = Account()
+        client, _, _, _ = setup_client(tmp_path, account)
+        def regions(snapshot):
+            parent = TAIL if case == "wrong_grant" else PARENT
+            builder = build_region_subtree if case in ("subtree", "wrong_region") else build_region_child_set
+            return (builder(parent, cache_by_id=snapshot.nodes_by_id),)
+        async with client._client, cache_operation_boundary(client, "supplied-region"):
+            async with mutation_region_locks(client=client, operation_label="supplied-region", region_factory=regions) as grant:
+                requested_parent = TAIL if case == "wrong_region" else PARENT
+                requested = build_region_child_set(requested_parent, cache_by_id=grant.snapshot.nodes_by_id)
+                tx = tc.TransitionCreateTransaction(client, PARENT, grant, parent_region=requested)
+                request = NodeCreateRequest(parent_id=PARENT, name="ours")
+                if case.startswith("wrong"):
+                    with pytest.raises(CacheViewError, match="child set"):
+                        await tx.create(request, PlacementIntent.after(PREDECESSOR))
+                    assert not account.calls
+                else:
+                    result = await tx.create(request, PlacementIntent.after(PREDECESSOR))
+                    assert result.created_ids == (CREATED,)
+                    assert grant.is_active
+                    assert await tx.conclude() == result.order_witness
+    asyncio.run(run())
+
+
 def test_dirty_baseline_and_patch_failure_preserve_verified_result(tmp_path, monkeypatch):
     async def run():
         account = Account()
@@ -577,7 +611,7 @@ def test_special_parent_uses_v1_without_capability_probe(tmp_path, parent):
         reserved = ReservedMutationParent.ROOT if parent is None else ReservedMutationParent.INBOX
         async with client._client, cache_operation_boundary(client, "special-parent"):
             async with mutation_region_locks(client=client, operation_label="special-parent", region_factory=lambda s: (build_region_child_set(reserved, cache_by_id=s.nodes_by_id),)) as grant:
-                tx = tc.TransitionCreateTransaction(client, parent, grant)
+                tx = tc.TransitionCreateTransaction(client, parent, grant, parent_region=grant.regions[0])
                 result = await tx.create(NodeCreateRequest(parent_id=parent, name="special"), PlacementIntent.bottom())
                 assert result.transport == "v1" and result.created_ids == (CREATED,)
                 assert client._insert_capability.snapshot().state == InsertCapabilityState.UNKNOWN
@@ -842,7 +876,7 @@ def test_busy_probe_other_parent_finishes_v1_on_same_client(tmp_path):
         async def create(parent, predecessor, name):
             async with cache_operation_boundary(client, name):
                 async with mutation_region_locks(client=client, operation_label=name, region_factory=lambda s: (build_region_child_set(parent, cache_by_id=s.nodes_by_id),)) as grant:
-                    tx = tc.TransitionCreateTransaction(client, parent, grant)
+                    tx = tc.TransitionCreateTransaction(client, parent, grant, parent_region=grant.regions[0])
                     return await tx.create(NodeCreateRequest(parent_id=parent, name=name), PlacementIntent.after(predecessor))
         async with client._client:
             first = create_isolated_context_task(create(PARENT, PREDECESSOR, "first"))

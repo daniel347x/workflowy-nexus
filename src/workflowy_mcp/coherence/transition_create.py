@@ -30,7 +30,6 @@ from ..models import (
 )
 from ..models.errors import TimeoutError as WorkflowyTimeoutError
 from ..mutation_locks import MutationRegionGrant, MUTATION_LOCK_STATE, _regions_cover_request
-from ..mutation_lease_governance import build_region_child_set, ReservedMutationParent
 from .admission import require_coherence_mutation_admission
 from .barrier import raise_global_dirty_barrier_async
 from .canonical_node import IngestionProfile, _decode_text
@@ -186,13 +185,15 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller-held parent transaction: clean or live baseline then one invocation and mandatory listing, including final v1 unknown errors. Ambiguity raises and heals before fallback; verified missing acknowledgements publish once and absent v1 errors propagate unchanged. Joined cancellation retains the hold.,
+#   comment=Caller supplies the parent child-set region and active covering grant: clean or live baseline then one invocation and mandatory listing including final v1 unknown errors. Ambiguity raises and heals before fallback; joined cancellation retains the hold.,
 # ]
 class TransitionCreateTransaction:
-    """Transition-only identity/order handoff; caller owns acquisition/release."""
+    """Transition-only handoff; caller builds the parent region and owns its hold."""
     def __init__(self, client, parent_id, held_region: MutationRegionGrant, *, transaction_id=None,
-                 governance_coverage_hint=None):
+                 parent_region, governance_coverage_hint=None):
+        """Receive an explicit child-set request and its caller-owned covering grant."""
         self.client, self.parent_id, self.held_region = client, parent_id, held_region
+        self.parent_region = parent_region
         self.paths = client._coherence_paths()
         self.transaction_id = transaction_id or uuid4().hex
         self.governance_coverage_hint = governance_coverage_hint
@@ -202,14 +203,19 @@ class TransitionCreateTransaction:
         self._affected = set()
 
     def _require_hold(self):
+        """Check the supplied child-set identity and active same-operation coverage."""
         from ..coherence.cache_view import CacheViewError
         grant = self.held_region
         if (not isinstance(grant, MutationRegionGrant) or not grant.is_active
                 or grant._state is not MUTATION_LOCK_STATE.get()):
             raise CacheViewError("N03 requires the caller's active parent region grant")
-        parent = (ReservedMutationParent.ROOT if self.parent_id is None else
-                  ReservedMutationParent.INBOX if self.parent_id == "inbox" else self.parent_id)
-        requested = (build_region_child_set(parent, cache_by_id=grant.snapshot.nodes_by_id),)
+        description = self.parent_region.to_dict()
+        parent_field, parent = (("parent_special", "root") if self.parent_id is None else
+                                ("parent_special", "inbox") if self.parent_id == "inbox" else
+                                ("parent_uuid", self.parent_id))
+        if description.get("kind") != "child_set" or description.get(parent_field) != parent:
+            raise CacheViewError("N03 supplied region is not the parent's child set")
+        requested = (self.parent_region,)
         if not _regions_cover_request(grant.regions, requested, cache_by_id=grant.snapshot.nodes_by_id):
             raise CacheViewError("N03 grant does not cover the parent's child set")
 
