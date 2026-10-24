@@ -626,8 +626,12 @@ function blockBetween(startMarker, endMarker, label) {
   const fileImport = extractFunction('openSavedTabsFileImport');
   const scan = extractAsyncFunction('requestSavedTabsRecentDockRuns');
   const fetchRun = extractAsyncFunction('requestSavedTabsDockRunPayload');
-  const widgetBtns = blockBetween('const importSavedTabsBtn = document.createElement',
-    'savedTabsHeaderBtns.appendChild(pickDockSavedTabsBtn);', 'widget buttons');
+  // "The Rail" (ui-bakeoff/fable): the Tabs drawer's Import button hands the
+  // Shift state to the client's api (buildGlimpseUiApi.savedTabsImport), which
+  // picks the file route; both halves are locked together below.
+  const widgetBtns = blockBetween('savedTabsImport: (shift) => {', 'savedTabsPickDock:', 'widget buttons (api)')
+    + fs.readFileSync(path.join(path.dirname(CLIENT_FILE), 'glimpse-ui-drawers.js'), 'utf8')
+      .split('\n').filter((l) => l.includes("btn('Import'")).join('\n');
 
   // ONE serializer everywhere — no second assembly path was introduced.
   // (Anchored on the real 2-space-indented definition / the `return` site so
@@ -658,7 +662,7 @@ function blockBetween(startMarker, endMarker, label) {
   check('lock: dialog From-file button reuses openSavedTabsFileImport (no second picker)',
     dialog.includes('openSavedTabsFileImport({') && dialog.includes('listBtn.click();'));
   check('lock: widget Import Shift+click = file route',
-    widgetBtns.includes('if (evt && evt.shiftKey)') && widgetBtns.includes('openSavedTabsFileImport();'));
+    widgetBtns.includes('savedTabsImport(!!(ev && ev.shiftKey))') && widgetBtns.includes('if (shift) openSavedTabsFileImport();'));
 
   // DOCK PICKER: the Anchors-button machinery, no parallel inventory.
   check('lock: picker rides requestAnchorListForWidget (list_anchors_for_widget)',

@@ -23,6 +23,15 @@ check('immutable pre-edit oracle',()=>{
   assert.strictEqual(sha(bytes),'43bb24b85a184c5a0239939f96a2fa21121311b7d3033c08f8f0b1359da97767');
 });
 const client = read('glimpse-cache-client.js');
+// "The Rail" (ui-bakeoff/fable): the outline element and the host box-sizing rule
+// are built by the presentation module; the client keeps the thin row-list delegate.
+const ui = read('glimpse-ui.js');
+function uiHostCss() {
+  const start = ui.indexOf("style.id = 'glimpse-md-dock-style'");
+  const a = ui.indexOf('style.textContent = ', start) + 'style.textContent = '.length;
+  const b = ui.indexOf(';\n', a);
+  return vm.runInNewContext(ui.slice(a, b));
+}
 const legacy = process.argv.includes('--legacy');
 if (legacy) {
   assert.strictEqual(sha(client),sourceHash);
@@ -60,7 +69,7 @@ if (legacy) {
       assert.strictEqual(shared.split('function '+name+'(').length-1,1,name+' shared once');
     }
     assert.strictEqual(shared.split('function renderRowList(').length-1,1);
-    assert(!hostCss(client).includes('.glimpse-md-dock-'));
+    assert(!uiHostCss().includes('.glimpse-md-dock-'));
     assert(!client.includes("'#glimpse-md-dock-panel .glimpse-md-dock-"));
   });
   check('dock delegate state binding',()=>{
@@ -71,7 +80,8 @@ if (legacy) {
       'onClick: handleDockRowClick', 'markdownEmoji: MARKDOWN_EMOJI']) assert(body.includes(text),text);
   });
   check('scope class and manifest',()=>{
-    assert(client.includes("list.classList.add('glimpse-md-row-list');"));
+    assert(ui.includes("el('div', 'nx-outline glimpse-md-row-list')"), 'the outline carries the renderer scope class');
+    assert(client.includes('dockedListEl = r.outline;'), 'the client binds its list variable to the outline');
     const main = JSON.parse(read('manifest.json')).content_scripts.find(s=>s.world==='MAIN');
     assert(main.js.indexOf('glimpse-md-render.js') < main.js.indexOf('glimpse-cache-client.js'));
     assert(main.css.includes('glimpse-md-render.css'));
@@ -80,7 +90,7 @@ if (legacy) {
     const rules = cssRules(read('glimpse-md-render.css')).filter(r=>r.includes('.glimpse-md-row-list'));
     assert.strictEqual(rules.shift(),'.glimpse-md-row-list, .glimpse-md-row-list * { box-sizing: border-box; }');
     assert.strictEqual(rules.join('\n'),baseline.rowCss.replace(/#glimpse-md-dock-panel/g,'.glimpse-md-row-list'));
-    assert.strictEqual(hostCss(client),'#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }');
+    assert.strictEqual(uiHostCss(),'#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }');
   });
 }
 console.log(`ALL PASS: ${checks} checks; ${baseline.cases.length} captured row cases (${legacy ? 'original' : 'shared + delegate + canonical'})`);
