@@ -452,7 +452,10 @@ and original prose-relative positions are observable only at that R5 join.
   section end), under the existing shared window/head-tail guard. Explicit
   legacy text anchors still select their documented target range.
   Default `format="text"` is unchanged when there are no findings; otherwise
-  the readable window stays, followed by a notice and `BEACON_FINDINGS_JSON`.
+  the readable window stays, followed by a compact report: the notice line,
+  one line per warning-or-higher finding (with its `finding_id`), short lines
+  for any degradation, and a pointer to `beacon.check` / `format="json"` for
+  the full payload. Info-only findings add just the notice and the pointer.
   JSON returns `text`, `location`, `resolution_strategy`, `findings` and the
   same-snapshot `observed` identity, with `finding`/`analysis_error` when present.
   Snippet findings include member-linked closes and file-level failures, with
