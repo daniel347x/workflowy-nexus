@@ -1,7 +1,8 @@
 'use strict';
 // glimpse-lightbox.js's pure parts, offline: local-path detection and mapping input, live folder/glob lines, file
-// names, group labels, heading groups, the gallery test and the key bindings. The DOM parts (mapImages, sheets,
-// collect, wire, open) run in the pane's Chrome fixture (opencode-companion transcription-pane/tests/glimpse-lightbox.html)
+// names and captions, group labels, heading groups, the gallery test (estates too) and the key bindings; the live-line
+// expansion and the grouping on a few fake elements. The DOM parts (mapImages, sheets, collect, wire, open) run in the
+// pane's Chrome fixture (opencode-companion transcription-pane/tests/glimpse-lightbox.html)
 // on the actual View page with the actual shared renderer and the vendored PhotoSwipe.
 // Run: node tests/js/test_glimpse_lightbox.js
 const assert = require('assert');
@@ -22,8 +23,65 @@ const plain = value => JSON.parse(JSON.stringify(value));
 
 check('frozen API', () => {
   assert(Object.isFrozen(LB));
-  assert.deepStrictEqual(Object.keys(LB).sort(), ['applySizes', 'blocks', 'collect', 'fileName', 'groupImages', 'groupLabel', 'imageOnly',
-    'isImageOnly', 'keyAction', 'liveKind', 'localPath', 'mapImages', 'markMissing', 'open', 'sheets', 'wire']);
+  assert.deepStrictEqual(Object.keys(LB).sort(), ['applySizes', 'blocks', 'collect', 'expandLive', 'fileCaption', 'fileName', 'groupImages', 'groupLabel',
+    'imageOnly', 'isImageOnly', 'keyAction', 'liveKind', 'livePaths', 'localPath', 'mapImages', 'markMissing', 'open', 'sheets', 'wire']);
+});
+
+// A few elements, enough for the live-line DOM helpers: attributes, a document-order node list, replaceWith.
+function fakeDoc(nodes) {
+  const make = (tagName, attrs = {}, text = '') => ({tagName, textContent: text, attrs: {...attrs},
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }, hasAttribute(k) { return k in this.attrs; },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, removeAttribute(k) { delete this.attrs[k]; },
+    replaceWith(...made) { list.splice(list.indexOf(this), 1, ...made); }});
+  const list = nodes.map(([tag, attrs, text]) => make(tag, attrs, text));
+  const root = {ownerDocument: {createElement: tag => make(tag.toUpperCase())}, nodes: list,
+    querySelectorAll(sel) {
+      if (sel === 'img[data-glimpse-live]') return list.filter(n => n.tagName === 'IMG' && n.hasAttribute('data-glimpse-live'));
+      if (sel === 'img') return list.filter(n => n.tagName === 'IMG');
+      return list.filter(n => /^H[1-6]$/.test(n.tagName) || n.tagName === 'IMG');
+    }};
+  return root;
+}
+
+check('fileCaption: a listed file\'s caption is its name without the extension, dashes and underscores as spaces', () => {
+  assert.strictEqual(LB.fileCaption('/mnt/e/x/card-dark.png'), 'card dark');
+  assert.strictEqual(LB.fileCaption('/mnt/e/x/01__home_screen.v2.PNG'), '01 home screen.v2');
+  assert.strictEqual(LB.fileCaption('/mnt/e/My Shots/a b.jpg'), 'a b');
+  assert.strictEqual(LB.fileCaption('/mnt/e/x/.png'), '.png');
+});
+
+check('livePaths and expandLive: each listed folder/glob line becomes one image per file; empty, failed and unlisted lines stay tiles', () => {
+  const live = (path, alt, extra = {}) => ['IMG', {'data-glimpse-live': path.endsWith('/') ? 'folder' : 'glob', 'data-glimpse-path': path, 'data-glimpse-src': path, alt, ...extra}];
+  const root = fakeDoc([['H2', {}, 'Opus'], live('/s/opus/', 'Opus shots', {title: 'fresh'}), ['IMG', {src: '/files/s/x.png', 'data-glimpse-path': '/s/x.png', alt: 'fixed'}],
+    live('/s/fable/*.png', ''), live('/s/empty/', 'nothing'), live('/s/gone/', 'gone'), live('/s/later/', 'later'), live('/s/opus/', 'again')]);
+  assert.deepStrictEqual(plain(LB.livePaths(root)), ['/s/opus/', '/s/fable/*.png', '/s/empty/', '/s/gone/', '/s/later/'], 'each once, in document order');
+  const listings = {'/s/opus/': {files: [{path: '/s/opus/card-dark.png', width: 1500, height: 950}, {path: '/s/opus/card-light.png'}]},
+    '/s/fable/*.png': {files: [{path: '/s/fable/f 1.png'}]}, '/s/empty/': {files: []}, '/s/gone/': {error: 'no such folder: /s/gone/'}};
+  const made = LB.expandLive(root, path => listings[path] || null, path => '/files' + path.split('/').map(encodeURIComponent).join('/'));
+  assert.strictEqual(made, 5, 'two, one, and two again for the repeated line');
+  const shown = root.nodes.filter(n => n.tagName === 'IMG');
+  assert.deepStrictEqual(plain(shown.slice(0, 4).map(n => [n.attrs.src, n.attrs.alt, n.attrs['data-glimpse-set'] || null, n.attrs['data-glimpse-from'] || null])), [
+    ['/files/s/opus/card-dark.png', 'card dark', 'Opus shots', '/s/opus/'], ['/files/s/opus/card-light.png', 'card light', 'Opus shots', '/s/opus/'],
+    ['/files/s/x.png', 'fixed', null, null], ['/files/s/fable/f%201.png', 'f 1', null, '/s/fable/*.png']]);
+  assert.deepStrictEqual(plain([shown[0].attrs.width, shown[0].attrs.height, shown[0].attrs.title, shown[1].attrs.width]), ['1500', '950', 'fresh', null]);
+  const states = shown.filter(n => n.hasAttribute('data-glimpse-live')).map(n => [n.attrs['data-glimpse-path'], n.attrs['data-glimpse-live-state'] || null, n.attrs['data-glimpse-live-error'] || null]);
+  assert.deepStrictEqual(plain(states), [['/s/empty/', 'empty', null], ['/s/gone/', 'error', 'no such folder: /s/gone/'], ['/s/later/', null, null]]);
+  assert.strictEqual(LB.expandLive(root, path => listings[path] || null, null), 0, 'a second pass changes nothing');
+});
+
+check('collect: an expanded line with alt text is a group of its own (until the next heading); without alt it joins the heading\'s', () => {
+  const img = (src, set, extra = {}) => ['IMG', {src, 'data-glimpse-path': src, ...(set ? {'data-glimpse-set': set} : {}), ...extra}];
+  const root = fakeDoc([['H1', {}, '[ap:FIHIHX] ⚗️ probe · live gallery'], img('/a/intro.png'), ['H2', {}, 'Opus · candidate O'], img('/o/1.png', 'Opus'), img('/o/2.png', 'Opus'),
+    ['H2', {}, 'Astra'], img('/a/d1.png', 'Astra dark'), img('/a/l1.png', 'Astra light'), img('/a/fixed.png'), ['H2', {}, 'Fable'], img('/f/1.png'),
+    ['IMG', {'data-glimpse-live': 'folder', 'data-glimpse-path': '/later/'}]]);
+  const groups = LB.collect(root);
+  assert.deepStrictEqual(plain(groups.map(g => [g.label, g.heading, g.images.map(i => i.path)])), [
+    ['⚗️ probe', '[ap:FIHIHX] ⚗️ probe · live gallery', ['/a/intro.png']],
+    ['Opus', 'Opus', ['/o/1.png', '/o/2.png']],
+    ['Astra dark', 'Astra › Astra dark', ['/a/d1.png']],
+    ['Astra light', 'Astra › Astra light', ['/a/l1.png', '/a/fixed.png']],
+    ['Fable', 'Fable', ['/f/1.png']]]);
+  assert.deepStrictEqual(plain(root.nodes.filter(n => n.attrs['data-glimpse-lb']).map(n => n.attrs['data-glimpse-lb'])), ['0', '1', '2', '3', '4', '5', '6']);
 });
 
 check('localPath: WSL, drive-letter and file:// paths become WSL paths; remote, data and blob sources are not local', () => {
@@ -79,6 +137,8 @@ check('groupImages: every heading starts a group; images before any heading are 
   ]);
   assert.deepStrictEqual(plain(LB.groupImages([img('x')]).map(g => g.label)), ['Images']);
   assert.deepStrictEqual(plain(LB.groupImages([{heading: 'Only words'}])), []);
+  // a live line's set: its own label, taken whole (never cut at " · ")
+  assert.deepStrictEqual(plain(LB.groupImages([{heading: 'Astra', label: ' Astra · dark '}, img('d')]).map(g => [g.label, g.heading])), [['Astra · dark', 'Astra']]);
 });
 
 check('isImageOnly: headings and images with an intro line or two open straight away; real prose does not', () => {
@@ -91,6 +151,11 @@ check('isImageOnly: headings and images with an intro line or two open straight 
   assert.strictEqual(LB.isImageOnly([H, P(80), P(80), P(80), I(4)]), false, 'more paragraphs than sections');
   assert.strictEqual(LB.isImageOnly([H, P(80)]), false, 'no images');
   assert.strictEqual(LB.isImageOnly([]), false);
+  // an estate's document: a gallery only when every entry has images and none failed
+  const E = {kind: 'entry'}, F = {kind: 'entry', failed: true};
+  assert.strictEqual(LB.isImageOnly([H, E, M, H, P(90), I(2), M, E, M, H, P(281), H, I(42), H, I(33), H, I(70)]), true, 'two gallery nodes (recipe B)');
+  assert.strictEqual(LB.isImageOnly([H, E, M, H, I(2), M, E, M, H, H, H, H]), false, 'a gallery beside a headings-only Dock');
+  assert.strictEqual(LB.isImageOnly([H, E, M, H, I(2), M, F, P(60)]), false, 'a failed entry');
 });
 
 check('keyAction: groups by Page/arrow keys (arrows pan instead while zoomed), Home/End in the group, zoom, chrome, fullscreen', () => {

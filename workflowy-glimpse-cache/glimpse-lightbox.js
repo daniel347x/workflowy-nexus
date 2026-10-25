@@ -1,18 +1,21 @@
 // The image lightbox for rendered NEXUS documents: host-neutral, beside the shared renderer (glimpse-md-render.js).
 // A host renders Markdown with GlimpseMd.toHtml, parses that HTML inertly (a template element), then:
 //   mapImages(root, mapSrc)  local image paths (/…, X:/…, file://…) → the host's URL for them, before any request
+//   livePaths(root)          the folders (…/) and globs (…/*.png) its live gallery lines name, for the host to list
+//   expandLive(root, lookup, mapSrc)  each live line → one image per file the host listed (or a labelled empty/error tile)
 //   sheets(root)             a paragraph of two or more images → a contact-sheet grid of captioned tiles
 //   collect(root, {title})   the document's images in groups, one group per heading, in document order
 //   imageOnly(root)          whether the document is a gallery (headings, images, an intro line or two)
 //   wire(container, {onOpen}) a tap on an image opens it; a broken image becomes a labelled missing tile
 //   open(groups, options)    the full-screen lightbox (PhotoSwipe 5, vendored in photoswipe/, loaded before this file)
-// Nothing here fetches: the host maps paths to URLs and passes image sizes in (PhotoSwipe needs them up front).
+// Nothing here fetches: the host maps paths to URLs, lists live folders and globs, and passes image sizes in (PhotoSwipe
+// needs them up front).
 // Load after photoswipe/photoswipe.umd.min.js; style with glimpse-lightbox.css after photoswipe/photoswipe.css.
 // @beacon[
 //   id=md-lightbox@module,
 //   slice_labels=nexus--md-preview,
 //   kind=ast,
-//   comment=Publishes the frozen GlimpseLightbox API (path mapping, contact sheets, heading groups, the gallery test, tap wiring and the PhotoSwipe lightbox) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
+//   comment=Publishes the frozen GlimpseLightbox API (path mapping, live folder/glob expansion from a host's listing, contact sheets, heading groups, the gallery test, tap wiring and the PhotoSwipe lightbox) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
 // ]
 (function installGlimpseLightbox() {
   'use strict';
@@ -52,6 +55,12 @@
     try { name = decodeURIComponent(name); } catch (_) { /* as written */ }
     return name || s;
   }
+  // The caption of an image a folder or glob supplied (it has no alt text of its own): its file name without the
+  // extension, dashes and underscores read as spaces (card-dark.png → card dark).
+  function fileCaption(path) {
+    const name = fileName(path);
+    return name.replace(/\.[^./]+$/, '').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim() || name;
+  }
   // A group's short label: its heading up to the first ' · ', without a leading [ap:…] handle or trailing #tags.
   function groupLabel(heading) {
     let t = String(heading || '').replace(/\s+/g, ' ').trim().replace(/^\[ap:[a-z0-9]+\]\s*/i, '');
@@ -59,16 +68,18 @@
     if (cut > 0) t = t.slice(0, cut);
     return t.replace(/(?:\s+#[^\s#]+)+$/, '').trim();
   }
-  // Group a document-order sequence of {heading: text} and {image: record}: every heading starts a group, the images
-  // after it (up to the next heading) are its own; images before any heading belong to the document's title. Empty
-  // groups are dropped. Each image gets its flat index in the whole sequence (the lightbox is one sequence).
+  // Group a document-order sequence of {heading: text[, label]} and {image: record}: every heading starts a group, the
+  // images after it (up to the next heading) are its own; images before any heading belong to the document's title. A
+  // live line's set (a folder or glob line with alt text) arrives as a heading with its own label. Empty groups are
+  // dropped. Each image gets its flat index in the whole sequence (the lightbox is one sequence).
   function groupImages(sequence, title) {
     const groups = [];
     let current = {label: groupLabel(title) || 'Images', heading: String(title || '').trim(), images: []}, index = 0;
     for (const item of sequence || []) {
       if (item && typeof item.heading === 'string') {
         if (current.images.length) groups.push(current);
-        current = {label: groupLabel(item.heading) || 'Images', heading: item.heading.replace(/\s+/g, ' ').trim(), images: []};
+        const label = typeof item.label === 'string' ? item.label.replace(/\s+/g, ' ').trim() : groupLabel(item.heading);
+        current = {label: label || 'Images', heading: item.heading.replace(/\s+/g, ' ').trim(), images: []};
       } else if (item && item.image) {
         item.image.index = index++;
         item.image.group = groups.length;
@@ -79,16 +90,19 @@
     return groups;
   }
   // A document is a gallery when it is images: besides headings, rules and the daemon's own render_scope lines it has
-  // at least one image and at most one short paragraph per heading (plus one), none longer than PROSE_MAX.
-  // blocks: [{kind: 'heading' | 'images' | 'meta' | 'prose', count?, chars?}]
+  // at least one image and at most one short paragraph per heading (plus one), none longer than PROSE_MAX. An estate's
+  // document (its entries' "📄 [N] …" headings) is a gallery only when every entry is: each has an image, none failed.
+  // blocks: [{kind: 'heading' | 'entry' | 'images' | 'meta' | 'prose', count?, chars?, failed?}]
   function isImageOnly(blocks) {
-    let images = 0, headings = 0, prose = 0;
+    let images = 0, headings = 0, prose = 0, entry = null;
+    const entries = [];
     for (const b of blocks || []) {
-      if (b.kind === 'images') images += b.count || 0;
+      if (b.kind === 'entry') { headings++; entries.push(entry = {images: 0, failed: !!b.failed}); }
+      else if (b.kind === 'images') { images += b.count || 0; if (entry) entry.images += b.count || 0; }
       else if (b.kind === 'heading') headings++;
       else if (b.kind === 'prose') { if ((b.chars || 0) > PROSE_MAX) return false; prose++; }
     }
-    return images > 0 && prose <= headings + 1;
+    return images > 0 && prose <= headings + 1 && entries.every(e => e.images > 0 && !e.failed);
   }
   // The lightbox's key bindings beyond PhotoSwipe's own (← → next/previous, Esc close, Z zoom); null = not ours.
   function keyAction(key, zoomed) {
@@ -135,6 +149,51 @@
     }
     return mapped;
   }
+  // The folder and glob paths a mapped document's live lines name, each once, in document order (what a host lists).
+  function livePaths(root) {
+    const paths = new Set();
+    for (const img of root?.querySelectorAll?.('img[data-glimpse-live]') || []) {
+      const path = img.getAttribute('data-glimpse-path');
+      if (path) paths.add(path);
+    }
+    return [...paths];
+  }
+  // @beacon[
+  //   id=md-lightbox@expand-live,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=After mapImages and before sheets: each live folder/glob line the host has listed (lookup(path) → {files: [{path, width?, height?}], error?}) becomes one image per file, in the host's order, each mapped through mapSrc and captioned by its file name (fileCaption), the line's alt text kept as data-glimpse-set (collect makes it the group) and its title as theirs; an empty listing or an error stays a labelled tile (data-glimpse-live-state empty|error); a line not listed yet waits. The module fetches nothing.,
+  // ]
+  function expandLive(root, lookup, mapSrc) {
+    const doc = root?.ownerDocument || globalThis.document;
+    let made = 0;
+    for (const img of [...(root?.querySelectorAll?.('img[data-glimpse-live]') || [])]) {
+      if (img.hasAttribute('data-glimpse-live-state')) continue;
+      const path = img.getAttribute('data-glimpse-path'), listing = typeof lookup === 'function' ? lookup(path) : null;
+      if (!listing) continue;  // not listed yet: its labelled tile waits
+      if (listing.error) { img.setAttribute('data-glimpse-live-state', 'error'); img.setAttribute('data-glimpse-live-error', String(listing.error)); continue; }
+      const files = (Array.isArray(listing.files) ? listing.files : []).filter(file => file && typeof file.path === 'string' && file.path);
+      if (!files.length) { img.setAttribute('data-glimpse-live-state', 'empty'); continue; }
+      const set = (img.getAttribute('alt') || '').replace(/\s+/g, ' ').trim(), title = img.getAttribute('title');
+      img.replaceWith(...files.map(file => {
+        const one = doc.createElement('img');
+        one.setAttribute('alt', fileCaption(file.path));
+        if (title) one.setAttribute('title', title);
+        one.setAttribute('data-glimpse-src', file.path);
+        one.setAttribute('data-glimpse-path', file.path);
+        one.setAttribute('data-glimpse-from', path);
+        if (set) one.setAttribute('data-glimpse-set', set);
+        one.setAttribute('loading', 'lazy');
+        one.setAttribute('decoding', 'async');
+        if (file.width > 0 && file.height > 0) { one.setAttribute('width', String(file.width)); one.setAttribute('height', String(file.height)); }
+        const url = typeof mapSrc === 'function' ? mapSrc(file.path, file.path) : null;
+        if (url) one.setAttribute('src', url);
+        made++;
+        return one;
+      }));
+    }
+    return made;
+  }
   // The images of one paragraph made only of images (and line breaks, and links around single images), else null.
   function imageRun(p) {
     const images = [];
@@ -155,10 +214,15 @@
     if (img.getAttribute('title')) caption.title = img.getAttribute('title');
     figure.append(img, caption);
     if (live) {
+      // A live line its host has not listed (yet), an empty folder or glob, or why it could not be listed
+      const state = img.getAttribute('data-glimpse-live-state'), error = img.getAttribute('data-glimpse-live-error') || '';
       figure.setAttribute('data-live', live);
+      if (state) figure.setAttribute('data-live-state', state);
       const note = doc.createElement('span');
       note.className = 'glimpse-lb-note';
-      note.textContent = (live === 'folder' ? '📁 folder · ' : '🔎 files matching · ') + path;
+      note.textContent = state === 'error' ? '⚠ ' + error + (error.includes(path) ? '' : ' · ' + path)
+        : state === 'empty' ? (live === 'folder' ? '📁 no images in this folder · ' : '🔎 no image matches · ') + path
+        : (live === 'folder' ? '📁 folder · ' : '🔎 files matching · ') + path;
       figure.insertBefore(note, caption);
     }
     return figure;
@@ -167,14 +231,15 @@
   //   id=md-lightbox@sheets,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Turns every paragraph made only of two or more images into a contact sheet: a grid of tiles (div.glimpse-lb-sheet > figure.glimpse-lb-tile), each image with its caption (the alt text, else the file name) under it; a folder or glob line becomes a labelled tile; single images and images inside prose stay inline.,
+  //   comment=Turns every paragraph made only of two or more images into a contact sheet: a grid of tiles (div.glimpse-lb-sheet > figure.glimpse-lb-tile), each image with its caption (the alt text, else the file name) under it; a live folder/glob line's paragraph is a sheet even for one file, and a line not expanded (not listed yet, empty, or why it could not be listed) becomes a labelled tile; other single images and images inside prose stay inline.,
   // ]
   function sheets(root) {
     const doc = root?.ownerDocument || globalThis.document;
     let made = 0;
     for (const p of [...(root?.querySelectorAll?.('p') || [])]) {
       const images = imageRun(p);
-      if (!images || images.length < 2 && !images.some(i => i.hasAttribute('data-glimpse-live'))) continue;
+      // a live line is a set even when it holds one file (or none): always tiles
+      if (!images || images.length < 2 && !images.some(i => i.hasAttribute('data-glimpse-live') || i.hasAttribute('data-glimpse-from'))) continue;
       const sheet = doc.createElement('div');
       sheet.className = 'glimpse-lb-sheet';
       for (const img of images) sheet.append(tileFor(doc, img));
@@ -187,15 +252,22 @@
   //   id=md-lightbox@collect,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Collects every shown image of a (mapped) document into groups by heading, in document order (groupImages): each record {src (as written), path, mapped (the URL shown), alt, title, file, element}; each image element gets data-glimpse-lb, its index in the one sequence; a live folder/glob line waits for its host and is left out.,
+  //   comment=Collects every shown image of a (mapped) document into groups by heading, in document order (groupImages): each record {src (as written), path, mapped (the URL shown), alt, title, file, element}; each image element gets data-glimpse-lb, its index in the one sequence; the images an expanded live line with alt text supplied are a group of their own named by that text (inside the heading around it, which the group's heading keeps) until the next heading; a live line not expanded is left out.,
   // ]
   function collect(root, options) {
     const sequence = [];
+    let heading = '', set = null;
     for (const node of root?.querySelectorAll?.('h1,h2,h3,h4,h5,h6,img') || []) {
-      if (HEADING.test(node.tagName)) { sequence.push({heading: node.textContent || ''}); continue; }
+      if (HEADING.test(node.tagName)) { heading = node.textContent || ''; set = null; sequence.push({heading}); continue; }
       if (node.hasAttribute('data-glimpse-live')) continue;
       const shown = node.getAttribute('src');
       if (!shown) continue;
+      const from = node.getAttribute('data-glimpse-set');
+      if (from && from !== set) {
+        set = from;
+        const around = heading.replace(/\s+/g, ' ').trim();
+        sequence.push({heading: !around || groupLabel(around) === from ? from : around + ' › ' + from, label: from});
+      }
       const src = node.getAttribute('data-glimpse-src') || shown, path = node.getAttribute('data-glimpse-path') || null;
       sequence.push({image: {src, path, mapped: shown, alt: node.getAttribute('alt') || '', title: node.getAttribute('title') || '',
         file: fileName(path || src), element: node}});
@@ -204,13 +276,17 @@
     for (const group of groups) for (const image of group.images) image.element.setAttribute('data-glimpse-lb', String(image.index));
     return groups;
   }
-  // The document's top-level blocks as isImageOnly reads them.
+  // The document's top-level blocks as isImageOnly reads them. An estate's entry starts at the daemon's heading for it:
+  // "📄 [N] …", or "⚠️ [N] … — ENTRY FAILED".
+  const ENTRY = /^(?:📄|⚠️?)\s*\[\d+\]\s/u;
   function blocks(root) {
     const out = [];
     for (const node of root?.children || []) {
       const text = (node.textContent || '').trim();
-      if (HEADING.test(node.tagName)) out.push({kind: 'heading'});
-      else if (node.classList?.contains('glimpse-lb-sheet')) out.push({kind: 'images', count: node.querySelectorAll('img').length});
+      if (node.tagName === 'H1' && ENTRY.test(text)) out.push({kind: 'entry', failed: !text.startsWith('📄')});
+      else if (HEADING.test(node.tagName)) out.push({kind: 'heading'});
+      // a live line's tile (not listed yet, empty, or not listable) shows no image
+      else if (node.classList?.contains('glimpse-lb-sheet')) out.push({kind: 'images', count: node.querySelectorAll('img:not([data-glimpse-live])').length});
       else if (node.tagName === 'HR' || node.tagName === 'BLOCKQUOTE' && /^render_scope:/.test(text)) out.push({kind: 'meta'});
       else if (node.tagName === 'P' && !text && !node.querySelector('img')) out.push({kind: 'meta'});
       else {
@@ -503,7 +579,7 @@
   }
 
   globalThis.GlimpseLightbox = Object.freeze({
-    localPath, liveKind, fileName, groupLabel, groupImages, isImageOnly, keyAction,
-    mapImages, sheets, collect, blocks, imageOnly, markMissing, applySizes, wire, open
+    localPath, liveKind, fileName, fileCaption, groupLabel, groupImages, isImageOnly, keyAction,
+    mapImages, livePaths, expandLive, sheets, collect, blocks, imageOnly, markMissing, applySizes, wire, open
   });
 })();

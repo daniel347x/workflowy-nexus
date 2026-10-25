@@ -21,6 +21,9 @@
   border-radius: 6px; background: rgba(255,255,255,0.03); color: #ffbdad; font: 0.82em/1.35 "SFMono-Regular", Consolas, monospace;
   text-align: center; overflow-wrap: anywhere; overflow: hidden; }
 .glimpse-md-render .glimpse-lb-tile[data-live] .glimpse-lb-note { color: #c9e0ff; }
+/* … a live folder or glob with nothing to show (dim), or one its host could not list (why, in the warning colour) */
+.glimpse-md-render .glimpse-lb-tile[data-live-state="empty"] .glimpse-lb-note { color: #aab2bf; }
+.glimpse-md-render .glimpse-lb-tile[data-live-state="error"] .glimpse-lb-note { color: #ffbdad; }
 .glimpse-md-render img[data-glimpse-missing] { opacity: 0.35; }
 
 /* ---- the lightbox: black, the image fitted; the chrome (a tap hides it) is the top bar and the foot */
