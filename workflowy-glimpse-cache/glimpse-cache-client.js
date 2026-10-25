@@ -1018,7 +1018,7 @@
   //   id=f9-ambiguous-md-picker@glimpse-ext,
   //   slice_labels=nexus-md-header-path,f12-popup,
   //   kind=span,
-  //   comment=F9 duplicate-sibling MD_PATH picker UI + selection->explicit-line re-dispatch (Option C client completion),
+  //   comment=F9 duplicate-sibling MD_PATH picker UI + selection->explicit-line re-dispatch (Option C client completion); digit and click both dispatch the chosen candidate BEFORE clearing the picker state the dispatch reads.,
   // ]
   let ambiguousMdPickerEl = null;
   let ambiguousMdPickerState = null;
@@ -1078,8 +1078,10 @@
       return false;
     }
     const candidate = ambiguousMdPickerState.candidates[idx];
-    hideAmbiguousMdPickerPopup();
+    // Dispatch first: it reads ambiguousMdPickerState (file path, node id),
+    // which hiding clears.
     dispatchAmbiguousMdSelection(candidate);
+    hideAmbiguousMdPickerPopup();
     return true;
   }
 
@@ -1100,8 +1102,8 @@
         onClick: () => {
           const cand2 = (ambiguousMdPickerState && Array.isArray(ambiguousMdPickerState.candidates))
             ? ambiguousMdPickerState.candidates[i] : null;
-          hideAmbiguousMdPickerPopup();
           if (cand2) dispatchAmbiguousMdSelection(cand2);
+          hideAmbiguousMdPickerPopup();
         },
       })),
       footer: candidates.length <= 10
@@ -4136,6 +4138,7 @@
   //   role=function showF12ActionPopup(projectEl),
   //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
+  //   comment=Opens the Ctrl+F12 menu with the per-class numbered actions and the two-press force row last; the async bulk F12+3/F12+4 verdicts may extend only this exact, still-open main menu (never a sub-menu or a newer menu on the same node).,
   // ]
   function showF12ActionPopup(projectEl) {
     const uuid = projectEl && projectEl.getAttribute('projectid');
@@ -4236,6 +4239,9 @@
       });
     }
     f12PopupState = state;
+    // A sub-menu reuses this same state and replaces state.actions, so a late
+    // verdict checks the action array identity as well as the state object.
+    const mainActions = state.actions;
 
     // Full popup (re)render. Factored into a closure so the async bulk-F12+4
     // verdict can append a '4' row and re-render in place without rebuilding
@@ -4318,8 +4324,10 @@
 
     if (bulkVerdictPromise && typeof bulkVerdictPromise.then === 'function') {
       bulkVerdictPromise.then((verdict) => {
-        // Stale-guard: only act if THIS node's popup is still the live one.
-        if (!f12PopupState || f12PopupState.uuid !== uuid) return;
+        // Stale-guard: only act if THIS popup's main menu is still the live
+        // one (not a sub-menu, not a newer popup opened on the same node).
+        if (!f12PopupState || f12PopupState.uuid !== uuid
+          || f12PopupState !== state || state.actions !== mainActions) return;
         verdictState.f12p4 = 'done';
         const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
         if (showBulk) {
@@ -4348,7 +4356,8 @@
     // "Bulk regenerate Markdown files" entry opening the F12+3 bulk sub-popup.
     if (bulkF12p3VerdictPromise && typeof bulkF12p3VerdictPromise.then === 'function') {
       bulkF12p3VerdictPromise.then((verdict) => {
-        if (!f12PopupState || f12PopupState.uuid !== uuid) return;
+        if (!f12PopupState || f12PopupState.uuid !== uuid
+          || f12PopupState !== state || state.actions !== mainActions) return;
         verdictState.f12p3 = 'done';
         const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
         if (showBulk) {
@@ -6390,6 +6399,7 @@
   //   role=function initializeUuidHoverHelper(),
   //   slice_labels=nexus--explorer,
   //   kind=ast,
+  //   comment=Installs the pointer-relative F-key gestures and the numbered-popup key dispatch (slice Apply, F9, F10, F12 precedence unchanged); pairs each F12 digit's keydown with its keyup so one physical key is one press: the force row's two presses are real and a sub-menu never takes the opening key's release.,
   // ]
   function initializeUuidHoverHelper() {
     // Track cursor position on every mousemove
@@ -6398,20 +6408,25 @@
       hideUuidTooltip(); // Hide tooltip when cursor moves
     });
 
+    // A physical F12 digit must act exactly once. The first 0 only arms the
+    // force row and keeps f12PopupState open, so its paired keyup must not
+    // count as the second, confirming press; likewise a sub-menu opened on
+    // keydown must not take that same key's release. Held-key repeats never act.
+    let f12ConsumedKeyDown = null;
     // When a numbered popup is open (F12 actions, F10 marker picker, F9
     // ambiguous-path picker, or the Slices drawer's Apply popover),
     // intercept its action keys on keydown so Workflowy's contenteditable does
     // not also type the digit into the node. For slice Apply this document_idle
     // branch is defense-in-depth: the authoritative ingress is the tiny MAIN-
     // world document_start early-keyboard-main.js, proven necessary after the
-    // zero-event probe persisted with native title tooltips removed. F12 and
-    // other popup families retain their existing behavior unchanged.
+    // zero-event probe persisted with native title tooltips removed. F12
+    // digits are consumed once across keydown/keyup (above).
     // @beacon[
     //   id=f12-popup@keydown-dispatch,
     //   slice_labels=f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). F9/F10/F12 numeric behavior is unchanged.,
+    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12, digits swallowed so Workflowy never types them. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). An F12 digit acts once per physical key (its keyup is consumed, held-key repeats ignored), so the force row needs two real presses.,
     // ]
     document.addEventListener('keydown', (event) => {
       // The Slices drawer's Apply popover publishes its state through the api's
@@ -6502,7 +6517,8 @@
       }
 
       if (/^[0-9]$/.test(event.key)) {
-        const handled = executeF12PopupAction(event.key);
+        f12ConsumedKeyDown = event.key;
+        const handled = event.repeat || executeF12PopupAction(event.key);
         if (handled) {
           event.preventDefault();
           event.stopPropagation();
@@ -6518,9 +6534,19 @@
 
     // F2, F3, F4, F8, F9, F10, F12, and slice-Apply-dialog KEYUP handlers.
     // The slice branch is a late fallback only; early-keyboard-main.js owns the
-    // proven MAIN/document_start path. If any leg handles, it closes/nulls
-    // state, so no paired raw/custom event can double-fire.
+    // proven MAIN/document_start path. An F12 digit already handled on keydown
+    // is consumed here first; F12 keyup otherwise stays the fallback for an
+    // environment that never delivered the keydown.
     document.addEventListener('keyup', (event) => {
+      if (f12ConsumedKeyDown !== null && event.key === f12ConsumedKeyDown) {
+        f12ConsumedKeyDown = null;
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === 'function') {
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
       // Slices drawer Apply popover — the keyup twin of the keydown
       // dispatcher branch (see the dual-leg note just above).
       if (sliceApplyDialogState) {

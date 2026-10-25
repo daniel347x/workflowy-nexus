@@ -18,6 +18,18 @@
 // AFTER the static options, the sorter keeps it last, both key gates accept
 // '0', and force=true is dispatched from exactly one place.
 //
+// And three inherited event-order bugs (fixed on ui-next/base, ported from
+// ui-bakeoff/astra), each driven through the real extracted functions:
+//
+//   D. initializeUuidHoverHelper's keydown/keyup listeners — one physical
+//      key is ONE press: the keyup of the arming 0 never confirms it, a held
+//      key's repeats never act, and a sub-menu opened on keydown never takes
+//      that key's release; keyup alone still works as the fallback.
+//   E. showF12ActionPopup's late bulk verdicts — they extend only their own
+//      still-open main menu, never a sub-menu or a newer menu on the same node.
+//   F. the F9 duplicate-heading picker — digit and click both dispatch the
+//      chosen file/line before the picker state is cleared.
+//
 // Run: node tests/js/test_f12_force_override_popup.js   (exit 0 = pass)
 
 const fs = require('fs');
@@ -151,6 +163,122 @@ function popupState() {
   return state;
 }
 
+// D rig: the REAL keydown/keyup listeners (initializeUuidHoverHelper) over the
+// REAL executeF12PopupAction + hideF12ActionPopup, sharing one f12PopupState.
+function makeKeyRig() {
+  const listeners = {};
+  const fakeDocument = {
+    addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
+  };
+  const rig = new Function(
+    'document', 'ensureSocketReady', 'showTransientHoverText', 'consoleObj',
+    'matchesHotkey', 'hotkeyConfig', 'hideUuidTooltip',
+    `let f12PopupState = null;
+     let f12PopupEl = null;
+     let sliceApplyDialogState = null;
+     let ambiguousMdPickerState = null;
+     let markerPickerState = null;
+     let lastMousePos = null;
+     const GLIMPSE_VERSION = 'test';
+     ${extractFunction('hideF12ActionPopup')}
+     ${extractFunction('executeF12PopupAction').replace(/\bconsole\./g, 'consoleObj.')}
+     ${extractFunction('initializeUuidHoverHelper')}
+     initializeUuidHoverHelper();
+     return { setState: (s) => { f12PopupState = s; }, getState: () => f12PopupState };`
+  )(fakeDocument, async () => true, () => {}, console, () => false, {}, () => {});
+  rig.press = (type, key, repeat) => {
+    const ev = {
+      key, repeat: !!repeat, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+      stopped: false,
+      preventDefault() {}, stopPropagation() { this.stopped = true; }, stopImmediatePropagation() {},
+    };
+    (listeners[type] || []).forEach((fn) => fn(ev));
+    return ev;
+  };
+  return rig;
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// E rig: the REAL showF12ActionPopup with its two bulk verdicts held open, so
+// a test decides when each lands. renderMenu records each repaint's row keys.
+function makeVerdictRig() {
+  const menus = [];
+  const verdicts = { f12p4: [], f12p3: [] };
+  const popupEl = { style: {}, innerHTML: '' };
+  const rig = new Function(
+    'extractNodeName', 'extractNodeNote', 'classifyF12Target', 'nodeChildVisibility',
+    'requestBulkMaterializeVerdict', 'requestBulkF12p3Verdict', 'nodeHasAnyChildren',
+    'hideUuidTooltip', 'ensureF12ActionPopup', 'getF12ActionOptions', 'GlimpseUI',
+    'dispatchF12RefreshAction', 'showF12BulkMaterializePopup', 'showF12BulkGeneratePopup',
+    'showTransientHoverText', 'window',
+    `let f12PopupState = null;
+     let f12PopupEl = null;
+     let lastMousePos = null;
+     ${extractFunction('hideF12ActionPopup')}
+     ${extractFunction('showF12ActionPopup')}
+     return { show: showF12ActionPopup, getState: () => f12PopupState };`
+  )(
+    () => 'Folder', () => '', () => 'folder', () => ({ hasVisible: true, hasHidden: false }),
+    () => new Promise((resolve) => verdicts.f12p4.push(resolve)),
+    () => new Promise((resolve) => verdicts.f12p3.push(resolve)),
+    () => true, () => {}, () => popupEl,
+    () => [
+      { key: '1', label: 'Refresh', onSelect: () => {} },
+      { key: '2', label: 'Refresh visible', onSelect: () => {} },
+    ],
+    { renderMenu: (el, spec) => menus.push(spec.rows.map((r) => r.key).join(',')) },
+    () => {}, () => true,
+    // Mirrors the real sub-menus: the SAME state object, its actions replaced.
+    (state) => {
+      state.actions = [{ key: '1', onSelect: () => {} }, { key: '2', onSelect: () => {} }];
+      rig.subMenuOpened = state;
+      return true;
+    },
+    () => {}, { scrollX: 0, scrollY: 0 },
+  );
+  rig.menus = menus;
+  rig.verdicts = verdicts;
+  rig.projectEl = {
+    getAttribute: () => 'U-1',
+    getBoundingClientRect: () => ({ bottom: 0, left: 0 }),
+  };
+  return rig;
+}
+const bulkYes = { success: true, show: true, mode: 'bulk' };
+
+// F rig: the REAL F9 duplicate-heading picker functions over one state.
+function makePickerRig() {
+  const frames = [];
+  let lastMenu = null;
+  const rig = new Function(
+    'ws', 'WebSocket', 'hideUuidTooltip', 'ensureAmbiguousMdPickerPopup', 'GlimpseUI', 'window',
+    `let ambiguousMdPickerEl = null;
+     let ambiguousMdPickerState = null;
+     let lastMousePos = null;
+     ${extractFunction('hideAmbiguousMdPickerPopup')}
+     ${extractFunction('dispatchAmbiguousMdSelection')}
+     ${extractFunction('executeAmbiguousMdPickerSelection')}
+     ${extractFunction('showAmbiguousMdPickerPopup')}
+     return {
+       show: showAmbiguousMdPickerPopup,
+       pick: executeAmbiguousMdPickerSelection,
+       isOpen: () => ambiguousMdPickerState !== null,
+     };`
+  )(
+    { readyState: 1, send: (raw) => frames.push(JSON.parse(raw)) }, { OPEN: 1 }, () => {},
+    () => ({ style: {} }),
+    { renderMenu: (el, spec) => { lastMenu = spec; }, hotkeyLabel: () => 'F9' },
+    { scrollX: 0, scrollY: 0 },
+  );
+  rig.frames = frames;
+  rig.menu = () => lastMenu;
+  return rig;
+}
+const candidates = [
+  { occurrence: 1, line: 12, hint: 'first ## Dump Bay' },
+  { occurrence: 2, line: 48, hint: 'second ## Dump Bay' },
+];
+
 (async () => {
   {
     const state = popupState();
@@ -223,6 +351,129 @@ function popupState() {
 
   check('the in-popup re-render is exposed for the armed relabel',
     src.includes('state.rerender = renderPopup;'));
+
+  // -------------------------------------------------------------------------
+  // D. One physical key is one press (keydown + its keyup)
+  // -------------------------------------------------------------------------
+
+  {
+    const rig = makeKeyRig();
+    const state = popupState();
+    rig.setState(state);
+    const down = rig.press('keydown', '0');
+    await tick();
+    rig.press('keyup', '0');
+    await tick();
+    check('one physical press of 0 only arms the force row (its keyup never confirms it)',
+      state.dispatched.length === 0 && rig.getState() === state && state.actions[1]._confirmArmed === true);
+    check('the digit is still swallowed on keydown so Workflowy never types it', down.stopped === true);
+    rig.press('keydown', '0');
+    await tick();
+    rig.press('keyup', '0');
+    await tick();
+    check('a second physical press of 0 dispatches the forced refresh exactly once',
+      state.dispatched.join() === 'force' && rig.getState() === null);
+  }
+
+  {
+    const rig = makeKeyRig();
+    const state = popupState();
+    rig.setState(state);
+    rig.press('keydown', '0');
+    for (let i = 0; i < 3; i++) rig.press('keydown', '0', true);
+    await tick();
+    rig.press('keyup', '0');
+    await tick();
+    check('holding 0 (auto-repeat) arms only; repeats never confirm',
+      state.dispatched.length === 0 && state.actions[1]._confirmArmed === true);
+  }
+
+  {
+    const rig = makeKeyRig();
+    const state = popupState();
+    state.actions[0].onSelect = () => {
+      state.dispatched.push('open-sub');
+      state.actions = [{ key: '1', label: 'sub', onSelect: () => state.dispatched.push('sub-1') }];
+      rig.setState(state);
+    };
+    rig.setState(state);
+    rig.press('keydown', '1');
+    await tick();
+    rig.press('keyup', '1');
+    await tick();
+    check('a sub-menu opened on keydown never takes that same key\'s keyup',
+      state.dispatched.join() === 'open-sub' && rig.getState() === state);
+  }
+
+  {
+    const rig = makeKeyRig();
+    const state = popupState();
+    rig.setState(state);
+    rig.press('keyup', '1');
+    await tick();
+    check('keyup alone (no keydown delivered) still selects: the fallback is intact',
+      state.dispatched.join() === 'normal');
+  }
+
+  // -------------------------------------------------------------------------
+  // E. Late bulk verdicts extend only their own still-open main menu
+  // -------------------------------------------------------------------------
+
+  {
+    const rig = makeVerdictRig();
+    rig.show(rig.projectEl);
+    const state = rig.getState();
+    rig.verdicts.f12p3[0](bulkYes);
+    await tick();
+    check('a verdict landing on its open main menu still appends its row (3) and repaints',
+      rig.menus[rig.menus.length - 1] === '1,2,3,0');
+    state.actions.find((a) => a.key === '3').onSelect();
+    const paints = rig.menus.length;
+    rig.verdicts.f12p4[0](bulkYes);
+    await tick();
+    check('a late verdict never writes into or repaints over an open F12 sub-menu',
+      rig.subMenuOpened === state && state.actions.map((a) => a.key).join() === '1,2'
+      && rig.menus.length === paints && rig.getState() === state);
+  }
+
+  {
+    const rig = makeVerdictRig();
+    rig.show(rig.projectEl);
+    const first = rig.getState();
+    rig.show(rig.projectEl);
+    const second = rig.getState();
+    const paints = rig.menus.length;
+    rig.verdicts.f12p3[0](bulkYes);
+    await tick();
+    check('a stale verdict from an earlier menu on the SAME node never repaints the newer one',
+      second !== first && rig.getState() === second && rig.menus.length === paints
+      && second.actions.map((a) => a.key).join() === '1,2,0');
+  }
+
+  // -------------------------------------------------------------------------
+  // F. F9 duplicate-heading picker dispatches the choice before clearing it
+  // -------------------------------------------------------------------------
+
+  {
+    const rig = makePickerRig();
+    rig.show(candidates, 'E:/notes/capsule.md', 'N-1');
+    rig.pick('2');
+    const f = rig.frames[0] || {};
+    check('F9 picker digit opens the chosen heading (explicit file + line) and closes',
+      rig.frames.length === 1 && f.action === 'open_node_in_windsurf'
+      && f.explicit_file_path === 'E:/notes/capsule.md' && f.explicit_line === 48
+      && f.node_id === 'N-1' && !rig.isOpen());
+  }
+
+  {
+    const rig = makePickerRig();
+    rig.show(candidates, 'E:/notes/capsule.md', 'N-1');
+    rig.menu().rows[0].onClick();
+    const f = rig.frames[0] || {};
+    check('F9 picker click opens the clicked heading (explicit file + line) and closes',
+      rig.frames.length === 1 && f.explicit_file_path === 'E:/notes/capsule.md'
+      && f.explicit_line === 12 && !rig.isOpen());
+  }
 
   if (failures) {
     console.error(`\n${failures} check(s) FAILED`);
