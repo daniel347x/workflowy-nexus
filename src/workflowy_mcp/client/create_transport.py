@@ -15,7 +15,7 @@ from uuid import UUID
 
 import httpx
 
-from ..models import NodeCreateRequest, WorkFlowyNode
+from ..models import NodeCreateRequest, RateLimitError, WorkFlowyNode
 
 LLM_DOC_EDIT_PATH = "/api/llm/doc/edit"
 
@@ -139,7 +139,7 @@ class PublicV1CreateTransport:
 #   id=mci-n03@llm-insert-after-transport,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=One ordered insert through the sole governed sender and configured origin; one name decode and no note decode. Exposes caller-owned dispatch evidence for cancellation; acknowledgement never supplies identity.,
+#   comment=One ordered insert through the sole governed sender and configured origin; one name decode and no note decode. Carries dispatch evidence and tags only the endpoint's own 429; acknowledgement never supplies identity.,
 # ]
 class LlmInsertAfterTransport:
     """One governed insert-after, without retries, sessions or cache mutation."""
@@ -187,5 +187,12 @@ class LlmInsertAfterTransport:
         )
         if response.status_code == 429:
             # Keep the shared rate result, without adding the legacy v1 loop.
-            await self.client._handle_response(response)
+            try:
+                await self.client._handle_response(response)
+            except RateLimitError as error:
+                # N04 A1: origin is established here, not inferred from a
+                # generic lane error. Preserve the exact handler exception.
+                error.llm_endpoint_429 = True
+                error.llm_dispatch_started = bool(send_stage and send_stage.dispatch_started)
+                raise
         return parse_llm_insert_response(response, len(items))

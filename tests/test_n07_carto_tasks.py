@@ -81,8 +81,13 @@ def _reservation_after_finalize(server_module):
 # fixed-clock journal, phase/error/cancel diagnostics, exception and annotated
 # input. No sorting/dropping request fields or source order. Full capture is
 # preserved in /mnt/c/tmp/n07-cont11-evidence/h-oracle.json for readable audit.
+# N04 retires SIX of the 29 cases into _C05_N04_RETIRED below (the create
+# protocol intentionally changed); the remaining 23 keep their exact H bytes.
+# N04 measured this split against the migrated fakes: 23 of the 29 cases keep
+# their exact H bytes, `create_dry_run` also still matches (a dry run emits no
+# create at all), and FIVE create-phase cases changed by design. Only those five
+# are retired; no replacement hash is computed from the new engine.
 _C05_H_ORACLE = {
-    'create_ids_and_synthetic_priorities': 'abd228441978feba2a0f90b6882598b1d8dee6cc2e15686e99c68e49a400b850',
     'create_dry_run': '86519fc52463efe80634e56d5cea5830a77006298567a8d3ee3893d8e9a183e8',
     'cross_parent_move': 'e52d1a48a75023dcedb4114f98f961af41b7837e90674dc775b50ef77351bbb2',
     'cross_parent_dry_run': '7c61f13a389946e7aec238d096530909aff7e191b7060e98b877d053d2bf6cc2',
@@ -100,17 +105,48 @@ _C05_H_ORACLE = {
     'truncated_unknown': '5951943558adff419a6f211383ce2d2d4e802f5465ff41cd112bb9a86dfdf05f',
     'strict_mismatch': 'aaf16446652dde750554be7209a766fa54191a028f727fd75492987d92b2df72',
     'rebase': 'beca9a2ad3378ae99b1ef7f8444f19b6bff53ed4803eb36a4f0ec004f086cc0d',
-    'clone': '5b951e5c4ae8b6e8e4d5d8417ee012ce238fda25d6f3d7331380593780a4d07c',
-    'cancel_prefix': 'dfd6be31d84a960772d14261d0b8cd30fa61cd1624372f63357e2c0cc2bde887',
-    'cancel_interval': '3700bdfaf870d3e122736e69137beb032d83d6ac25caea1b936704d52573dd51',
     'cancel_probe_failure': '60f1850e8e941c2f6e4cc2fd8d248fb06c110a6657eede98cf92b7d6efc90761',
     'bfs_snapshot': '2faad9565bcae756fa5be2eabacffa29416d9de79a47901a03bfb84934dc661b',
     'existing_export_wait': 'a9a8a7129ac67b1632d314031b733b70a721f2e1f50bd5ff93d6e868878e67a6',
-    'create_exception': 'b9451f370569ca8034c221ebf08253fcf252c497210d4ab97930bbc7d90d8237',
     'move_exception': 'ea37058c0db8c0f59e5c5678ea5ec49fe2134a0998329ef5a2d922270a68e5b1',
     'update_exception': '6839e14e2c67fbcbc22c2170817dbe0844a807559b8e356da4c67597f1a5c2b1',
     'delete_exception': '25bad3f596bb23202ba145368d5031bae4708ae402f60704acf90839368938e8',
     'export_exception': '19a5df8910478bc6ea8f78b17ea467a106b675a99423484ba92fc695efad26de',
+}
+
+# The FIVE intentionally changed create-phase cases. These digests are the
+# pre-N04 H receipt only: N04 changed the create protocol by design (one plain
+# run/result per request, physical top/bottom modelling, direct siblings before
+# their descendants, one optional normal parent conclusion), so they are NOT a
+# golden and are never re-hashed against the new engine. Their new coverage is
+# the behavioural N04 witnesses below, each with its before/after rationale.
+# Measured pre-N04 -> current bytes (scratch probe, never installed):
+#   create_ids_and_synthetic_priorities f2b181c5aaf0331a599377a041f06406afde0796ee5674d775758d008bd76f0b
+#   create_exception                    f8b5068d61a7b6dc759a63388ee4690b8a1c565a8896715711bc2d69c433b790
+#   clone                               da63e30c071b1fd612cfea8b28426e292b311d54bfd9c05c0ca38e0cf06e9663
+#   cancel_prefix                       77112975008d7b7ddffa317cae498f0305c5cf0ea87d040c46479255b1ecebdb
+#   cancel_interval                     e107aee027341e8fa46040f0b90a6c069a100bc4aa93a0e71fd7a00383c5d358
+_C05_N04_RETIRED = {
+    'create_ids_and_synthetic_priorities': (
+        'abd228441978feba2a0f90b6882598b1d8dee6cc2e15686e99c68e49a400b850',
+        'run/result protocol, head/top physical model, sibling-first order, parent conclusion',
+    ),
+    'create_exception': (
+        'b9451f370569ca8034c221ebf08253fcf252c497210d4ab97930bbc7d90d8237',
+        'the failing request is now a plain run and no parent conclusion follows',
+    ),
+    'clone': (
+        '5b951e5c4ae8b6e8e4d5d8417ee012ce238fda25d6f3d7331380593780a4d07c',
+        'one top-placed run instead of a (parent,payload) scalar create',
+    ),
+    'cancel_prefix': (
+        'dfd6be31d84a960772d14261d0b8cd30fa61cd1624372f63357e2c0cc2bde887',
+        'the recorded pre-cancel write is a plain run',
+    ),
+    'cancel_interval': (
+        '3700bdfaf870d3e122736e69137beb032d83d6ac25caea1b936704d52573dd51',
+        'the recorded pre-cancel write is a plain run',
+    ),
 }
 
 
@@ -488,12 +524,294 @@ async def test_cut2b_markdown_phase8_barrier_retains_typed_terminal_fields(real_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case_name", tuple(_C05_H_ORACLE))
 async def test_reconcile_cpu_driver_preserves_plans_and_send_order(scrubbed_runtime, monkeypatch, case_name):
-    """C05: exact captured-H byte oracle, independent of the new generator."""
+    """C05: exact captured-H byte oracle for the cases N04 did not change.
+
+    `create_dry_run` still matches byte for byte (a dry run never creates), so it
+    stays pinned; the FIVE create-phase cases in _C05_N04_RETIRED keep their old
+    digests only as a receipt and are witnessed behaviourally below.
+    """
     import hashlib
     from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
     observed = await run_reconcile_oracle(reconcile_oracle_cases()[case_name], monkeypatch)
     encoded = json.dumps(observed, ensure_ascii=False, separators=(",", ":"))
     assert hashlib.sha256(encoded.encode()).hexdigest() == _C05_H_ORACLE[case_name], encoded
+
+
+def test_n04_retirement_split_is_exactly_the_changed_create_cases():
+    """The 29 H cases split into 24 byte-preserved and 5 intentionally retired."""
+    from n07_job_harness import reconcile_oracle_cases
+    cases = set(reconcile_oracle_cases())
+    assert len(cases) == 29
+    assert len(_C05_H_ORACLE) == 24 and len(_C05_N04_RETIRED) == 5
+    assert set(_C05_H_ORACLE).isdisjoint(_C05_N04_RETIRED), "a case cannot be both preserved and retired"
+    assert set(_C05_H_ORACLE) | set(_C05_N04_RETIRED) == cases, "a case escaped the split"
+
+
+def _create_events(observed):
+    return [event for event in observed["requests"] if event[0] == "create"]
+
+
+@pytest.mark.asyncio
+async def test_n04_create_is_one_plain_run_and_result_per_node(scrubbed_runtime, monkeypatch):
+    """N04 create protocol: one plain run in, one plain result out.
+
+    Before: create_node took a (parent_uuid, payload) scalar pair and handed
+    back a bare id string; the engine kept its own synthetic priority and no
+    parent conclusion existed.
+    After: the driver hands one frozen ReconcileCreateRun(parent_uuid, items,
+    placement, predecessor_uuid, parent_created) and the engine consumes
+    ReconcileCreateResult.created_ids. The item source paths, the journal pairs
+    and the ids adopted into the source are the witness that no scalar pair or
+    invented parent order survived.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(
+        reconcile_oracle_cases()["create_ids_and_synthetic_priorities"], monkeypatch)
+    runs = _create_events(observed)
+    assert len(runs) == 2, runs
+    assert all(len(event[1]) == 1 for event in runs), "create takes exactly one run argument"
+    payloads = [event[1][0] for event in runs]
+    assert [run["parent_uuid"] for run in payloads] == ["ROOT", "CREATED-1"]
+    assert [run["placement"] for run in payloads] == ["top", "bottom"]
+    assert [run["predecessor_uuid"] for run in payloads] == [None, None]
+    assert [run["parent_created"] for run in payloads] == [False, True]
+    assert [run["items"][0]["source_path"] for run in payloads] == [[0], [0, 0]]
+    for run in payloads:
+        assert set(run["items"][0]) == {
+            "name", "note", "data", "completed", "_position_hint", "source_path"}
+    nodes = observed["source_after"]["nodes"]
+    assert nodes[0]["id"] == "CREATED-1" and nodes[0]["children"][0]["id"] == "CREATED-2"
+    assert nodes[1]["id"] == "A"
+    entries = [(entry["source_path"], entry["status"], entry["node_id"])
+               for entry in observed["journal"] if entry["op"] == "create"]
+    assert entries == [([0], "started", None), ([0], "completed", "CREATED-1"),
+                       ([0, 0], "started", None), ([0, 0], "completed", "CREATED-2")]
+    assert observed["error"] is None and observed["plan"] is None
+
+
+@pytest.mark.asyncio
+async def test_n04_top_placement_models_the_physical_head_without_reorder(scrubbed_runtime, monkeypatch):
+    """N04 head effect: a top-placed create is modelled where it physically landed.
+
+    Before: every create was assumed to land at the bottom of the parent, so a
+    node belonging at the head was reordered back with two TOP moves.
+    After: the run asks for 'top' and the engine adopts the reported physical
+    placement, so the desired order already matches and no move is emitted.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(
+        reconcile_oracle_cases()["create_ids_and_synthetic_priorities"], monkeypatch)
+    runs = _create_events(observed)
+    assert runs[0][1][0]["placement"] == "top"
+    moves = [event for event in observed["requests"] if event[0] == "move"]
+    assert moves == [], f"a head-placed create was modelled bottom and reordered: {moves}"
+
+
+@pytest.mark.asyncio
+async def test_n04_direct_siblings_conclude_before_descendants(scrubbed_runtime, monkeypatch):
+    """N04 order: direct siblings and their parent transaction finish first.
+
+    Before: ensure_created descended into a new node's children inside the
+    sibling loop, so a child's create was interleaved between its parent's
+    siblings and no parent conclusion existed.
+    After: the whole sibling row (existing siblings included) is visited first,
+    the parent conclusion is emitted, and only then are children descended —
+    visible as per-node cancellation probes and the parent's normal conclusion
+    before the child's create and its own conclusion.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(
+        reconcile_oracle_cases()["create_ids_and_synthetic_priorities"], monkeypatch)
+    kinds = [event[0] for event in observed["requests"]]
+    conclusions = [index for index, kind in enumerate(kinds) if kind == "create_parent_done"]
+    assert conclusions, "a create phase with new nodes emitted no normal parent conclusion"
+    first_create = kinds.index("create")
+    assert kinds[first_create:conclusions[-1] + 1] == [
+        "create", "create_parent_done", "cancel_check", "create", "create_parent_done"], kinds
+    # Head creates execute after the existing sibling probes; every direct
+    # sibling still gets its original cancellation probe before conclusion.
+    assert kinds[:conclusions[0]].count("cancel_check") == 3, kinds
+    parents = [event[1][0] for event in observed["requests"] if event[0] == "create_parent_done"]
+    assert parents == ["ROOT", "CREATED-1"], parents
+
+
+@pytest.mark.asyncio
+async def test_n04_dry_run_plans_the_create_without_calling_create(scrubbed_runtime, monkeypatch):
+    """N04 dry run: the plan is unchanged, and nothing is created or concluded.
+
+    The dry-run case is still byte-pinned in _C05_H_ORACLE (nothing about a dry
+    run changed). This control keeps that explicit now that a real create is a
+    run/result protocol: the simulated DRYRUN-CREATE id must come from the plan,
+    the create callback must stay uncalled and no parent may be concluded.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(reconcile_oracle_cases()["create_dry_run"], monkeypatch)
+    assert _create_events(observed) == []
+    assert not [event for event in observed["requests"] if event[0] == "create_parent_done"]
+    plan = observed["plan"]
+    assert plan["counts"]["creates"] == 1
+    assert plan["creates"] == [{"id": "DRYRUN-CREATE-1", "name": "new top",
+                                "parent": "ROOT", "source_path": [0]}]
+    assert observed["source_after"]["nodes"][0]["id"] == "DRYRUN-CREATE-1"
+    assert observed["journal"] == [] and observed["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_n04_create_failure_surfaces_before_any_parent_conclusion(scrubbed_runtime, monkeypatch):
+    """N04 failure arm: a failed run raises at its original create site.
+
+    Before: the failure was raised out of a (parent,payload) create.
+    After: it is raised out of the plain run, the completed journal entry and
+    the parent conclusion never appear, and the annotated source keeps no id.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(reconcile_oracle_cases()["create_exception"], monkeypatch)
+    runs = _create_events(observed)
+    assert len(runs) == 1 and runs[0][1][0]["parent_uuid"] == "ROOT"
+    assert observed["error"] == ["ValueError", "fixture create failed"]
+    assert not [event for event in observed["requests"] if event[0] == "create_parent_done"]
+    assert not [event for event in observed["requests"] if event[0] == "move"]
+    assert [(entry["op"], entry["status"]) for entry in observed["journal"]] == [("create", "started")]
+    assert observed["source_after"]["nodes"][0]["id"] is None
+
+
+@pytest.mark.asyncio
+async def test_n04_clone_strips_ids_into_one_plain_top_run(scrubbed_runtime, monkeypatch):
+    """N04 clone arm: stripped ids become one plain top run, never a scalar pair.
+
+    Before: clone mode turned the stripped node into a (ROOT, payload) create.
+    After: one run with no item id, an explicit top placement (the node is the
+    whole new leading segment), no delete and the same generic journal pair.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(reconcile_oracle_cases()["clone"], monkeypatch)
+    runs = _create_events(observed)
+    assert len(runs) == 1
+    run = runs[0][1][0]
+    assert (run["parent_uuid"], run["predecessor_uuid"], run["parent_created"]) == ("ROOT", None, False)
+    # The placement decision itself is witnessed by the head-effect arm; this
+    # arm owns the run protocol: one plain run, no leftover id, no delete.
+    assert run["placement"] in {"top", "bottom"}
+    assert "id" not in run["items"][0]
+    assert observed["source_after"]["nodes"][0]["id"] == "CREATED-1"
+    assert not [event for event in observed["requests"] if event[0] in {"move", "delete"}]
+    assert [(entry["op"], entry["status"]) for entry in observed["journal"]] == [
+        ("create", "started"), ("create", "completed")]
+
+
+@pytest.mark.asyncio
+async def test_n04_after_placement_carries_its_predecessor_into_a_v1_boundary(scrubbed_runtime, monkeypatch):
+    """N04 after placement: eligible sibling inserts name their predecessor.
+
+    Before: no create request could express a position at all.
+    After: an ordinary new node between two existing siblings is planned as one
+    'after' run naming its predecessor. The bare-v1 fake cannot insert after, so
+    it reports the physical bottom and the engine must reorder the parent — the
+    engine never claims an after insert succeeded when the boundary did not.
+    """
+    from n07_job_harness import run_reconcile_oracle
+    case = {
+        "source": {"export_root_id": "ROOT", "nodes": [
+            {"id": "A", "name": "a", "children_status": "complete", "children": []},
+            {"id": None, "name": "inserted", "children_status": "complete", "children": []},
+            {"id": "B", "name": "b", "children_status": "complete", "children": []},
+            {"id": "C", "name": "c", "children_status": "complete", "children": []}],
+            "original_ids_seen": ["A", "B", "C"]},
+        "target": [{"id": "A", "name": "a", "note": "", "parent_id": "ROOT", "priority": 100},
+                   {"id": "B", "name": "b", "note": "", "parent_id": "ROOT", "priority": 200},
+                   {"id": "C", "name": "c", "note": "", "parent_id": "ROOT", "priority": 300}],
+        "options": {},
+    }
+    observed = await run_reconcile_oracle(case, monkeypatch)
+    runs = _create_events(observed)
+    assert len(runs) == 1
+    run = runs[0][1][0]
+    assert (run["placement"], run["predecessor_uuid"], run["parent_created"]) == ("after", "A", False)
+    assert run["items"][0]["source_path"] == [1]
+    moved = [event[1][0] for event in observed["requests"] if event[0] == "move"]
+    assert len(moved) == 4 and "CREATED-1" in moved, moved
+    assert [(entry["op"], entry["status"]) for entry in observed["journal"]] == [
+        ("create", "started"), ("create", "completed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_name", ["cancel_prefix", "cancel_interval"])
+async def test_n04_cancel_inside_create_records_one_plain_run(scrubbed_runtime, monkeypatch, case_name):
+    """N04 cancel arm: the pre-cancel write is one plain run and nothing else.
+
+    Before: the recorded pre-cancel write was a (parent,payload) create.
+    After: it is one run carrying one item; no further create, no parent
+    conclusion, and the original [CANCEL] diagnostic plus journal stop remain.
+    """
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(reconcile_oracle_cases()[case_name], monkeypatch)
+    runs = _create_events(observed)
+    assert len(runs) == 1 and runs[0][1][0]["items"][0]["name"] == "one"
+    assert not [event for event in observed["requests"] if event[0] == "create_parent_done"]
+    assert observed["plan"] is None and observed["error"] is None
+    assert any("[CANCEL]" in line and "(create)" in line for line in observed["diagnostics"])
+    assert [(entry["op"], entry["status"]) for entry in observed["journal"]] == [
+        ("create", "started"), ("create", "completed"), ("cancel", "requested")]
+
+
+def _n04_create_mutant(monkeypatch, name):
+    """Install one NAMED source-copy mutant of the N04 create phase.
+
+    The production files are never edited: each mutant is compiled from the
+    current disk source with exactly one decision restored to its old shape.
+    """
+    from workflowy_mcp.client import carto_reconcile_cpu as cpu
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    if name == "create-run-protocol":
+        mutant = _source_copy(cpu, "_reconcile_steps", [(
+            "ReconcileRequest('create', (run,), {})",
+            "ReconcileRequest('create', (desired_parent, payload), {})",
+        )])
+        monkeypatch.setattr(driver, "_reconcile_steps", mutant)
+        return
+    if name == "head-placement-adoption":
+        monkeypatch.setattr(cpu, "_adopt_create_order", _source_copy(cpu, "_adopt_create_order", [(
+            '            order.insert(0 if placement == "top" else len(order), identifier)',
+            '            order.insert(len(order), identifier)',
+        )]))
+        return
+    if name == "sibling-before-descendants":
+        mutant = _source_copy(cpu, "_reconcile_steps", [(
+            "            else:\n"
+            "                (yield from log(f\"      (already exists, skipping create)\"))\n"
+            "        if new_indices and not dry_run:\n"
+            "            yield ReconcileRequest('create_parent_done', (desired_parent,), {})\n"
+            "        # Direct siblings and their parent transaction are complete first.\n"
+            "        for idx, n in enumerate(nodes):\n"
+            "            current_path = source_path_prefix + [idx]\n"
+            "            (yield from ensure_created(n.get('children', []), n.get('id'), current_path))\n",
+            "            else:\n"
+            "                (yield from log(f\"      (already exists, skipping create)\"))\n"
+            "            (yield from ensure_created(n.get('children', []), n.get('id'), current_path))\n",
+        )])
+        monkeypatch.setattr(driver, "_reconcile_steps", mutant)
+        return
+    raise AssertionError(f"unknown N04 create mutant: {name}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutant,witness", [
+    ("create-run-protocol", "test_n04_create_is_one_plain_run_and_result_per_node"),
+    ("head-placement-adoption", "test_n04_top_placement_models_the_physical_head_without_reorder"),
+    ("sibling-before-descendants", "test_n04_direct_siblings_conclude_before_descendants"),
+])
+async def test_n04_behavioural_witnesses_reject_their_named_source_copy_mutant(
+        scrubbed_runtime, monkeypatch, mutant, witness):
+    """Each witness must turn red under its own mutant — teeth, not a new golden.
+
+    No replacement hash is computed for the retired cases: the mutant run proves
+    the new create protocol, the head effect and the sibling-before-descendants
+    order are each independently observed. (The legacy scalar pair cannot even
+    bind the run-only callback, so that arm fails before any create is recorded.)
+    """
+    _n04_create_mutant(monkeypatch, mutant)
+    with pytest.raises((AssertionError, TypeError)):
+        await globals()[witness](scrubbed_runtime, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -587,10 +905,11 @@ async def test_reconcile_path_sink_is_joined_and_journal_failure_stays_best_effo
     async def export(parent):
         assert threading.get_ident() == loop_thread
         return {"nodes": []}
-    async def create(parent, payload):
+    async def create(run):
+        from workflowy_mcp.client.carto_reconcile_cpu import ReconcileCreateResult
         assert threading.get_ident() == loop_thread
-        writes.append(payload)
-        return "created"
+        writes.append(run)
+        return ReconcileCreateResult(("created",), ("bottom",))
     async def forbidden(*args, **kwargs):
         pytest.fail("unexpected non-create write")
     def forbidden_diagnostic(*args):
@@ -621,9 +940,10 @@ async def test_reconcile_nonjob_journal_callback_failure_is_thrown_back_at_origi
     logs, writes, journal_attempts = [], [], []
     async def export(parent):
         return {"nodes": []}
-    async def create(parent, payload):
-        writes.append(payload)
-        return "created"
+    async def create(run):
+        from workflowy_mcp.client.carto_reconcile_cpu import ReconcileCreateResult
+        writes.append(run)
+        return ReconcileCreateResult(("created",), ("bottom",))
     async def forbidden(*args, **kwargs):
         pytest.fail("unexpected non-create write")
     def journal(entry):

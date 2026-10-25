@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import textwrap
 
 import pytest
 
@@ -242,7 +243,7 @@ def _without_docstrings(node):
 
 
 UNCHANGED_FILES = (
-    "mutation_lease_governance.py", "carto_job_runtime.py", "client/carto_reconcile_cpu.py",
+    "mutation_lease_governance.py", "carto_job_runtime.py",
     "__main__.py", "daemon.py", "shim.py", "daemon_identity.py", "server_bootstrap.py",
     "daemon_lifecycle.py", "broker.py", "transport.py",
 )
@@ -379,6 +380,109 @@ N02_SERVER_EVOLUTION = {
     "_anchor_point_touch_impl", "_touch_content_fingerprint", "_anchor_point_extract_impl",
     "_anchor_point_promote_impl", "_handle_anchor_dock_update", "build_tag_registry", "build_anchor_registry",
 }
+# N04 G1 ([ap:TIGASU] §14.1): `_run_carto_job` binds the job's own admitted
+# reservation to the one whole-job graph grant and `_execute_carto_job`
+# forwards that grant to the file/folder/bulk bodies. `_run_carto_job` is
+# already excluded from the server aggregate (SERVER_REMOVED_OR_MODIFIED);
+# `_execute_carto_job` is admitted here by exact name only, no prefix or
+# directory exclusion, and `server:other definitions` below is re-derived from
+# merged pre-J 481c27e with exactly these names excluded.
+N04_SERVER_EVOLUTION = {"_execute_carto_job"}
+
+# N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
+# UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
+# narrower ones measured from `git show
+# b1c6f35b:src/workflowy_mcp/client/carto_reconcile_cpu.py` (the pre-N04 tree):
+# every BASE definition keeps its exact bytes except the CREATE surface N04
+# rewrites, every phase region of `_reconcile_steps` is pinned separately, and
+# the module's import/declaration surface stays data-only. A region N04 must
+# touch is disposed by name with its reason and its own current-algorithm pin
+# (`cpu:algorithm-region:*`), never silently re-hashed; the generator
+# remainder (everything outside the disposed span) is a historical pin, so a
+# CREATE rewrite that spills past phase 1 still fails after the current pins
+# are blessed.
+CPU = PACKAGE + "client/carto_reconcile_cpu.py"
+CPU_BASE_DEFINITION_PINS = {
+    "ReconcileRequest": "01aa623bd7df35f629edee68c73962db6a234346aa237c3cfeb410bd87560e81",
+    "ReconcileStep": "0544dd36c83a7ba9d7a9ee8091c4e85c35de578e12535f526993b969d58a9459",
+    "CartoDiagnosticSink": "4b392e089dfd1ef107135f558f39a982d72d09b2012007219fb2b489727b7d58",
+    "CartoDiagnosticSink.append_batch": "c1a63aef42b3da876d66a861e7e06aa15a573868d41f0ad0c309164e88728e8e",
+    "CartoDiagnosticSink._append_batch": "8f262e75591456f56139bb436c0b03b36270fa753bf7d9ba0feef6dd9f28043c",
+    "_reset_reconcile_debug": "efd0dd3c734a88e938e1c8a7a506c45107c7a345783d862c1780d64bee339a96",
+    "_advance_reconcile_steps": "deaa54dd2e69806f6a9dff76260b0020734d153b763ebb09335ce8b50d8c733c",
+    # N04 disposes this generator (CREATE planning + parent conclusion): the
+    # BASE text hash below stays as the historical record only.
+    "_reconcile_steps": "23ada1ad1025a0e2540fb19ed3525d8e88cdd051852add967e9c61fbe21d99e2",
+    "_reconcile_steps.log": "19b827598ed992b74a1aeb2f68d1e9601f97bf4d60e5f46d0f6bb38221791d73",
+    "_reconcile_steps.journal": "bb2afea9c963018217c92afbed02e98f27a08fbccc232fca33fd4c623a05f015",
+    "_reconcile_steps._check_cancel": "69a55c5e0ad5df978896647ac55947579d6ca01a452cef71d9b8b295efa937ff",
+    "_reconcile_steps.build_plan": "7c7299e2cdf58311eb1c4bd164476eb21950560827a0979bcb5e2caf143905f3",
+    "_reconcile_steps.log_summary_and_close": "2fa01371655934d041e8f032eb43c78c34a7ef9284d5ec4834e7c21125e8aba0",
+    "_reconcile_steps.infer_intended_parent": "66192c8c5f8ee5bdb6c86e013d7cb956d956853ed5662298897f819e3f78c300",
+    "_reconcile_steps.strip_ids": "c92daa70c726cddfb76fab0268ba6406d29e5f825d05b694c39a8b48c8b40452",
+    "_reconcile_steps.index_source": "ad444848ebaa4eb623972e746a8f728f6ca566c172cd00a594d20d0e9048419e",
+    "_reconcile_steps.snapshot_target": "46b33a642a7abcacf2e0c3f57fb2ebad1b953b8451d0989d27a8e539f42cb0b9",
+    "_reconcile_steps.snapshot_target._priority_of": "8e9cf3271cea9b40a9e18fa0acca325a57dd2fecf9c893924d3f0ab7979b9b8f",
+    "_reconcile_steps.desired_maps": "0be28801d5a8eca79ef24c82ed5eaeebb52a99d385d9d144921fbdd3eb1399a6",
+    "_reconcile_steps.compute_delete_roots": "7f7aee8b15b609f7312fd6d6d1324168df6717efbe44ae172f86b1265063dd71",
+    "_reconcile_steps.normalize_html_entities": "22dde4ef12982ec752c62c808370c82b1bcfed9c2a48303b047a1f80d9e48678",
+    "_reconcile_steps.node_data_equal": "49c1397b73503c6712c21678b77ae11e674b613e55834cf4efedd7354e6889a8",
+    "_reconcile_steps.node_data_equal._strip_or_empty": "4e4b55c7370cdbef8d1ce1ebfce9c94dea728ffd63ba583fda9cbb33bc0937bf",
+    "_reconcile_steps.node_data_equal._strip_or_none": "274559474de392db72c74aeaaf99c850043743401744f8c0406ab645355879cd",
+    "_reconcile_steps.preorder": "2f0bee1de96fcbf19a5160ed3646dc80f270763d34c5f11340ba434f14a68b9c",
+    # N04 disposes the CREATE body: its two nested synthetic-priority helpers
+    # retire with the unconditional bottom-last rule (see CPU_RETIRED).
+    "_reconcile_steps.ensure_created": "f1adadf3e3023da8184e1c2a74572586b6f3ac166d8dbd9862fb0856b4ff89e6",
+    "_reconcile_steps.ensure_created._existing_sibling_priority": "cf6557ff539a8d72826b2868acc16e8da4dceb869c6291b5bf38a45560a6e55b",
+    "_reconcile_steps.ensure_created._existing_sibling_priority_dry": "bc40509e04fbb890cc8a3765c9cc54aa9cc67aed91b2b65f8197de9d4d0c1f31",
+    "_reconcile_steps._priority_of": "263ea099e77e96dcb90571714c170e7386310ebd925fe4572bb3dab7023b9e56",
+    "_reconcile_steps.is_hidden_descendant": "0aac88211cd83e13a6612761e657bd6003be092374a4b6ef589c65ff9f2bd634",
+    "_reconcile_steps.parent_all_children_known": "ccfebc38229a984759fc18137fc22a44f7828deb9cdb3c0ec8e00305df91c862",
+    "_reconcile_steps.can_delete_candidate": "e5a5b73cd7b4ac7704906c6070b20b8bb0121a3811ced37244d33a37222cdc6b",
+}
+# The closed N04 CREATE surface: the two evolved BASE definitions, the two
+# retired nested priority helpers, and the run/result data plus the one
+# order-adoption helper. Nothing else may appear or disappear in the module.
+CPU_EVOLVED = {"_reconcile_steps", "_reconcile_steps.ensure_created"}
+CPU_RETIRED = {
+    "_reconcile_steps.ensure_created._existing_sibling_priority",
+    "_reconcile_steps.ensure_created._existing_sibling_priority_dry",
+}
+CPU_ADDED = {"ReconcileCreateRun", "ReconcileCreateResult", "_adopt_create_order"}
+# The disposed surface, by name: these carry an exact current algorithm pin
+# (`cpu:algorithm:*` in BASE_PINS), docstring-free AST, measured once after the
+# production edit by the N04 gate's regeneration script — never from an
+# unchanged tree, and never silently: the historical remainder, region and
+# module pins below still bound them.
+CPU_CURRENT_ALGORITHM_NAMES = CPU_EVOLVED | CPU_ADDED
+# Region markers match full lines only: the dry-run branch's 8-space
+# `return (yield from log_summary_and_close())` must not resolve the 4-space
+# final return, so these are never substring searches.
+CPU_PHASE0 = "    # Normalize input: accept either list of nodes or dict with metadata + nodes"
+CPU_PHASE1 = "    # ------------- phase 1: CREATE (top-down) -------------"
+CPU_PHASE2 = "    # ------------- phase 2: MOVE (root-to-leaf following source) -------------"
+CPU_PHASE3 = "    # ------------- phase 3: REORDER siblings per parent -------------"
+CPU_PHASE4 = "    # ------------- phase 4: UPDATE content -------------"
+CPU_PHASE5 = "    # ------------- phase 5: DELETE (delete-roots only) -------------"
+CPU_FINAL_RETURN = "    return (yield from log_summary_and_close())"
+# Untouched regions keep their complete historical text, beacons included.
+# A required edit must be disposed by name with a reason and a current pin;
+# removing prose from every region would silently weaken the historical fence.
+CPU_REGIONS = {
+    "cpu:region:phase0-preamble": (CPU_PHASE0, CPU_PHASE1),
+    "cpu:region:phase2-move": (CPU_PHASE2, CPU_PHASE3),
+    "cpu:region:phase3-reorder": (CPU_PHASE3, CPU_PHASE4),
+    "cpu:region:phase4-update": (CPU_PHASE4, CPU_PHASE5),
+    "cpu:region:phase5-delete": (CPU_PHASE5, CPU_FINAL_RETURN),
+}
+# Disposed by name, with reason: phase 1 is where N04 replaces the
+# unconditional bottom-last CREATE with run planning and authoritative-order
+# adoption, and where the per-parent conclusion is emitted before phase 2.
+CPU_DISPOSED_REGIONS = {
+    "cpu:algorithm-region:phase1-create": (CPU_PHASE1, CPU_PHASE2),
+}
+# The module stays data-only: no client, publisher, registry or task import.
+CPU_IMPORT_ROOTS = {"__future__", "collections", "dataclasses", "datetime", "pathlib", "typing"}
 CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
@@ -516,6 +620,75 @@ def _n03_server_config_projection(source):
     return _without_docstrings(node)
 
 
+def _cpu_region(source, start_marker, end_marker):
+    """Exact text between two unique full-line markers, start exclusive of end."""
+    lines = source.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == start_marker]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == end_marker]
+    assert len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0], (
+        start_marker, end_marker, starts, ends)
+    return "".join(lines[starts[0]:ends[0]])
+
+
+def _cpu_region_ast(text):
+    """House current-algorithm pin for a disposed region."""
+    return ast.dump(ast.parse(textwrap.dedent(text)), include_attributes=False)
+
+
+def _cpu_generator_remainder(source, disposed):
+    """`_reconcile_steps` minus its disposed spans: the historical remainder.
+
+    Measured from b1c6f35b; N04 changes only phase 1, so an edit that spills
+    into UPDATE/DELETE/REORDER or into the prologue still fails it.
+    """
+    node = _definitions(source)["_reconcile_steps"][0]
+    lines = source.splitlines(keepends=True)
+    keep = lines[node.lineno - 1:node.end_lineno]
+    for start, end in disposed:
+        begin = next(i for i, line in enumerate(keep) if line.rstrip("\r\n") == start)
+        finish = next(i for i, line in enumerate(keep) if line.rstrip("\r\n") == end)
+        assert begin < finish, (start, end)
+        del keep[begin:finish]
+    return "".join(keep)
+
+
+def _cpu_module_surface(source):
+    """The two module-level surfaces that replace the whole-file byte pin."""
+    tree = ast.parse(source)
+    imports = ast.dump(ast.Module(
+        body=[n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))],
+        type_ignores=[]), include_attributes=False)
+    declarations = ast.dump(ast.Module(
+        body=[n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))],
+        type_ignores=[]), include_attributes=False)
+    return imports, declarations
+
+
+def _cpu_import_root_offenders(source):
+    """Data-only by construction: every import root is a stdlib data module."""
+    offenders = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom):
+            roots = [(node.module or "").split(".")[0]]
+        elif isinstance(node, ast.Import):
+            roots = [alias.name.split(".")[0] for alias in node.names]
+        else:
+            continue
+        offenders.extend(root for root in roots if root not in CPU_IMPORT_ROOTS)
+    return offenders
+
+
+def _cpu_definition_inventory_offenders(sources):
+    """§14.1: every top-level and nested CPU definition is BASE-pinned, the
+    disposed pair, or one of the closed additions — never inferred from the
+    current tree, so an omitted or smuggled definition cannot disappear."""
+    if os.environ.get("CUT2B_NEUTRALIZE_CPU_DEFINITION_INVENTORY"):
+        return []  # Test-only fence sensitivity.
+    current = set(_definitions(sources[CPU]))
+    declared = (set(CPU_BASE_DEFINITION_PINS) | CPU_ADDED) - CPU_RETIRED
+    return sorted(current ^ declared)
+
+
 def _preservation_parts(sources):
     """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
@@ -570,8 +743,10 @@ def _preservation_parts(sources):
         if "." not in name
         and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
-        | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION
+        | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
     )
+    for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(
         name + "\n" + (_without_docstrings(node)
@@ -652,6 +827,28 @@ def _preservation_parts(sources):
     parts["unchanged remaining-budget floor"] = repr(sorted(ast.dump(node) for node in ast.walk(ast.parse(sources[RA]))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "max"
         and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 1.0))
+
+    # N04 G1: the CPU module's BASE is preserved definition-by-definition and
+    # region-by-region; only the named CREATE surface is disposed to its own
+    # current algorithm pin. The closed inventory is asserted here so a pin
+    # table that drifts from the disposition sets cannot pass silently.
+    cpu = _definitions(sources[CPU])
+    assert CPU_EVOLVED <= set(CPU_BASE_DEFINITION_PINS), sorted(CPU_EVOLVED - set(CPU_BASE_DEFINITION_PINS))
+    for name in CPU_BASE_DEFINITION_PINS:
+        if name in CPU_RETIRED or name in CPU_EVOLVED:
+            continue
+        parts["cpu:definition:" + name] = cpu[name][1]
+    for name in CPU_CURRENT_ALGORITHM_NAMES:
+        parts["cpu:algorithm:" + name] = _without_docstrings(cpu[name][0])
+    for name, (start, end) in CPU_REGIONS.items():
+        parts[name] = _cpu_region(sources[CPU], start, end)
+    for name, (start, end) in CPU_DISPOSED_REGIONS.items():
+        parts[name] = _cpu_region_ast(_cpu_region(sources[CPU], start, end))
+    parts["cpu:generator remainder"] = _cpu_generator_remainder(
+        sources[CPU], tuple(CPU_DISPOSED_REGIONS.values()))
+    imports_surface, declarations_surface = _cpu_module_surface(sources[CPU])
+    parts["cpu:module imports"] = imports_surface
+    parts["cpu:module declarations"] = declarations_surface
     return parts
 
 
@@ -686,12 +883,56 @@ BASE_PINS = {
     # Fresh N03 algorithms, each independently mutation-sensitive.
     "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
     "client:algorithm:list_nodes": "9f26b2a8413248fd7b805837cae467541108c4d16dc1e911a87c436ac51a1b4e",
+    # N04 G1 CPU: BASE (b1c6f35b) definitions, regions, total remainder and the
+    # data-only module surface; the disposed CREATE surface uses its own
+    # current-algorithm pins, emitted by the N04 gate's regeneration script.
+    "cpu:algorithm:_adopt_create_order": "a5d73936681d917f7ba9a11462357736fe1e27d93faa5e0a80a280489576d6d4",
+    "cpu:algorithm:_reconcile_steps": "254182aaaf0de5fc001abc4c2709d4e9ab9b6178bad917ff0f3c952c340b0c42",
+    "cpu:algorithm:_reconcile_steps.ensure_created": "3a577b3d042a6817214478a5b1a521a1a3f4b07bf0094b4319ea98940bc92906",
+    "cpu:algorithm:ReconcileCreateRun": "0b20db94070a71b862dbb4ef5f37ed1ec9091d1a982210aa80c88b48d73d7ffb",
+    "cpu:algorithm:ReconcileCreateResult": "17521150fe971085333f907cd3bcd2d640167a3e3d53b031c22ce4123051ff8b",
+    "cpu:algorithm-region:phase1-create": "bc8868bc6984917bd5222f19b3623e74b4fa93178ec891ec08c521fe9b0e8327",
+    "cpu:definition:CartoDiagnosticSink": "4b392e089dfd1ef107135f558f39a982d72d09b2012007219fb2b489727b7d58",
+    "cpu:definition:CartoDiagnosticSink._append_batch": "8f262e75591456f56139bb436c0b03b36270fa753bf7d9ba0feef6dd9f28043c",
+    "cpu:definition:CartoDiagnosticSink.append_batch": "c1a63aef42b3da876d66a861e7e06aa15a573868d41f0ad0c309164e88728e8e",
+    "cpu:definition:ReconcileRequest": "01aa623bd7df35f629edee68c73962db6a234346aa237c3cfeb410bd87560e81",
+    "cpu:definition:ReconcileStep": "0544dd36c83a7ba9d7a9ee8091c4e85c35de578e12535f526993b969d58a9459",
+    "cpu:definition:_advance_reconcile_steps": "deaa54dd2e69806f6a9dff76260b0020734d153b763ebb09335ce8b50d8c733c",
+    "cpu:definition:_reconcile_steps._check_cancel": "69a55c5e0ad5df978896647ac55947579d6ca01a452cef71d9b8b295efa937ff",
+    "cpu:definition:_reconcile_steps._priority_of": "263ea099e77e96dcb90571714c170e7386310ebd925fe4572bb3dab7023b9e56",
+    "cpu:definition:_reconcile_steps.build_plan": "7c7299e2cdf58311eb1c4bd164476eb21950560827a0979bcb5e2caf143905f3",
+    "cpu:definition:_reconcile_steps.can_delete_candidate": "e5a5b73cd7b4ac7704906c6070b20b8bb0121a3811ced37244d33a37222cdc6b",
+    "cpu:definition:_reconcile_steps.compute_delete_roots": "7f7aee8b15b609f7312fd6d6d1324168df6717efbe44ae172f86b1265063dd71",
+    "cpu:definition:_reconcile_steps.desired_maps": "0be28801d5a8eca79ef24c82ed5eaeebb52a99d385d9d144921fbdd3eb1399a6",
+    "cpu:definition:_reconcile_steps.index_source": "ad444848ebaa4eb623972e746a8f728f6ca566c172cd00a594d20d0e9048419e",
+    "cpu:definition:_reconcile_steps.infer_intended_parent": "66192c8c5f8ee5bdb6c86e013d7cb956d956853ed5662298897f819e3f78c300",
+    "cpu:definition:_reconcile_steps.is_hidden_descendant": "0aac88211cd83e13a6612761e657bd6003be092374a4b6ef589c65ff9f2bd634",
+    "cpu:definition:_reconcile_steps.journal": "bb2afea9c963018217c92afbed02e98f27a08fbccc232fca33fd4c623a05f015",
+    "cpu:definition:_reconcile_steps.log": "19b827598ed992b74a1aeb2f68d1e9601f97bf4d60e5f46d0f6bb38221791d73",
+    "cpu:definition:_reconcile_steps.log_summary_and_close": "2fa01371655934d041e8f032eb43c78c34a7ef9284d5ec4834e7c21125e8aba0",
+    "cpu:definition:_reconcile_steps.node_data_equal": "49c1397b73503c6712c21678b77ae11e674b613e55834cf4efedd7354e6889a8",
+    "cpu:definition:_reconcile_steps.node_data_equal._strip_or_empty": "4e4b55c7370cdbef8d1ce1ebfce9c94dea728ffd63ba583fda9cbb33bc0937bf",
+    "cpu:definition:_reconcile_steps.node_data_equal._strip_or_none": "274559474de392db72c74aeaaf99c850043743401744f8c0406ab645355879cd",
+    "cpu:definition:_reconcile_steps.normalize_html_entities": "22dde4ef12982ec752c62c808370c82b1bcfed9c2a48303b047a1f80d9e48678",
+    "cpu:definition:_reconcile_steps.parent_all_children_known": "ccfebc38229a984759fc18137fc22a44f7828deb9cdb3c0ec8e00305df91c862",
+    "cpu:definition:_reconcile_steps.preorder": "2f0bee1de96fcbf19a5160ed3646dc80f270763d34c5f11340ba434f14a68b9c",
+    "cpu:definition:_reconcile_steps.snapshot_target": "46b33a642a7abcacf2e0c3f57fb2ebad1b953b8451d0989d27a8e539f42cb0b9",
+    "cpu:definition:_reconcile_steps.snapshot_target._priority_of": "8e9cf3271cea9b40a9e18fa0acca325a57dd2fecf9c893924d3f0ab7979b9b8f",
+    "cpu:definition:_reconcile_steps.strip_ids": "c92daa70c726cddfb76fab0268ba6406d29e5f825d05b694c39a8b48c8b40452",
+    "cpu:definition:_reset_reconcile_debug": "efd0dd3c734a88e938e1c8a7a506c45107c7a345783d862c1780d64bee339a96",
+    "cpu:generator remainder": "d95c1a217498b23ca6abd4cb3f631233ed3005b3d070c5e09def999b4edc3490",
+    "cpu:module declarations": "15ac885392019c9edaf6396558612cf6b05f5f7910bbe33579a247ca2b650494",
+    "cpu:module imports": "d66e94c61fd750cc46154fccc07fb83d70b295b866ca5c8a3cc3b5db32e4cd7b",
+    "cpu:region:phase0-preamble": "35d34581a3f594d54e8e570fa77abff9173a91e4fa140d93641adeef3ab31107",
+    "cpu:region:phase2-move": "41f3cd0aae0cde35571906abf065fc187f497a4a07be6a419d1cbeb34e34c71e",
+    "cpu:region:phase3-reorder": "8672726da051708d95f5a7da096276a5b287fce3e9e694d9f3ca9c6b2d1f56a2",
+    "cpu:region:phase4-update": "c195e8830b0fa87dce021b8a68665e6406fd473d8dc4a703ef4338d0d9194781",
+    "cpu:region:phase5-delete": "c59e928db85cbb0b0a6a4653cd428a448d950c4b38e1511aadef55f9f5567dd7",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
     "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
-    "file:client/carto_reconcile_cpu.py": "b991959c40dc42629af0f5fb0697715517294e069e3d1ac34109bd148535996a",
     "file:daemon.py": "1193b4fb00e148f5a390504dd48a0c048c7e27ed84b6e1730990898323957e84",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     "file:daemon_lifecycle.py": "5fda77d4db85bba27392b58683d2cbdf7bd154e4aa2c73c879e511aa4ca0a0c4",
@@ -702,7 +943,12 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    "server:other definitions": "42117a4a4131ea70e5ba259e22884f25e56c3ebb5cdccaf9e787bf8d09f6421c",
+    "server:other definitions": "62cc2f8a668cb6626e29313b56cd61f71647300e05e2bc4131bc6d2a4075e1ec",
+    # N04 current algorithms: the grant bind (`_run_carto_job`) and the
+    # forwarding body (`_execute_carto_job`), re-measured after the production
+    # edit by the N04 gate's regeneration script.
+    "server:algorithm:_run_carto_job": "93be62de1a59ae86d49a0c32be75fc91ecbc8b6def136d9420ce84cf956971aa",
+    "server:algorithm:_execute_carto_job": "7a0bf477f780fe6d7019f1bb342c2f4060eb076fbd04581d8a9cddcb32efb10a",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -916,6 +1162,8 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
     sources = _sources()
     assert _preservation_offenders(sources) == []
     assert _mutation_locks_inventory_offenders(sources) == []
+    assert _cpu_definition_inventory_offenders(sources) == []
+    assert _cpu_import_root_offenders(sources[CPU]) == []
     assert _retired_lock_surface_offenders(sources) == []
     assert _admission_order_offenders(sources[PACKAGE + "carto_job_governance.py"]) == []
     # Independent named source-copy deletions prove these are effective pins,
@@ -981,3 +1229,96 @@ def test_n02_algorithm_pins_reject_source_copy_body_damage(method):
     sources = _sources()
     sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
     assert "client:algorithm:" + method in _preservation_offenders(sources)
+
+
+def _insert_after_line(source, marker, text):
+    """Insert one line immediately after a unique full-line marker."""
+    lines = source.splitlines(keepends=True)
+    index = next(i for i, line in enumerate(lines) if line.rstrip("\r\n") == marker)
+    lines.insert(index + 1, text + "\n")
+    return "".join(lines)
+
+
+@pytest.mark.parametrize("name", sorted(set(CPU_BASE_DEFINITION_PINS) - CPU_EVOLVED - CPU_RETIRED))
+def test_n04_cpu_base_definition_pins_reject_source_copy_damage(name):
+    """Every retained CPU definition keeps its b1c6f35b bytes, nested ones too."""
+    sources = _sources()
+    sources[CPU] = _insert_in_function(sources[CPU], name, "pass")
+    assert "cpu:definition:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(CPU_REGIONS))
+def test_n04_cpu_historical_region_pins_reject_source_copy_damage(name):
+    """UPDATE/DELETE/genuine REORDER stay pinned after the generator's CREATE split."""
+    sources = _sources()
+    sources[CPU] = _insert_after_line(sources[CPU], CPU_REGIONS[name][0], "    n04_region_mutant = True")
+    assert name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(CPU_DISPOSED_REGIONS))
+def test_n04_cpu_disposed_create_region_keeps_a_current_pin(name):
+    """The CREATE region N04 rewrites is disposed by name, never silently freed."""
+    sources = _sources()
+    sources[CPU] = _insert_after_line(
+        sources[CPU], CPU_DISPOSED_REGIONS[name][0], "    n04_create_mutant = True")
+    found = _preservation_offenders(sources)
+    assert name in found
+    assert not [key for key in found if key in CPU_REGIONS], "disposed phase leaked into a historical region"
+
+
+@pytest.mark.parametrize("name", sorted(CPU_CURRENT_ALGORITHM_NAMES))
+def test_n04_cpu_current_algorithm_pins_reject_source_copy_damage(name):
+    """The disposed definitions and the three additions carry their own AST pins."""
+    sources = _sources()
+    sources[CPU] = _insert_in_function(sources[CPU], name, "pass")
+    assert "cpu:algorithm:" + name in _preservation_offenders(sources)
+
+
+def test_n04_cpu_remainder_module_boundary_and_inventory_are_closed():
+    """The historical remainder, the data-only surface and the closed inventory
+    each fail on their own source-copy damage."""
+    sources = _sources()
+    # Material after the final return is outside every region span, so only the
+    # generator remainder covers it: a CREATE rewrite that spills past phase 1
+    # has to fail the remainder even after the current pins are re-blessed.
+    damaged = dict(sources)
+    damaged[CPU] = damaged[CPU] + "    n04_tail_mutant = True\n"
+    found = _preservation_offenders(damaged)
+    assert "cpu:generator remainder" in found
+    assert not [key for key in found if key in CPU_REGIONS or key in CPU_DISPOSED_REGIONS]
+    # The data-only import boundary: a relative client import is both a changed
+    # module surface and a named root offender.
+    damaged = dict(sources)
+    damaged[CPU] += "\nfrom ..client import api_client_core\n"
+    assert _cpu_import_root_offenders(damaged[CPU]) == ["client"]
+    assert "cpu:module imports" in _preservation_offenders(damaged)
+    # A permitted stdlib root still trips the exact-surface pin, never the scan.
+    damaged = dict(sources)
+    damaged[CPU] += "\nfrom dataclasses import is_dataclass\n"
+    assert _cpu_import_root_offenders(damaged[CPU]) == []
+    assert "cpu:module imports" in _preservation_offenders(damaged)
+    # Closed inventory: a smuggled module helper and a resurrected retired
+    # nested helper both fail, so no added definition can be left unpinned.
+    damaged = dict(sources)
+    damaged[CPU] += "\n\ndef n04_unregistered_helper():\n    pass\n"
+    assert _cpu_definition_inventory_offenders(damaged) == ["n04_unregistered_helper"]
+    damaged = dict(sources)
+    damaged[CPU] = _insert_in_function(
+        damaged[CPU], "_reconcile_steps.ensure_created",
+        "def _existing_sibling_priority(candidates):\n    return candidates")
+    assert "_reconcile_steps.ensure_created._existing_sibling_priority" in _cpu_definition_inventory_offenders(damaged)
+
+
+@pytest.mark.parametrize("name", ("_run_carto_job", "_execute_carto_job"))
+def test_n04_server_forwarding_pins_reject_source_copy_damage(name):
+    """The grant bind and the forwarding body are independently pinned."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+def test_n04_server_remainder_still_binds_untouched_definitions():
+    """`_execute_carto_job` is admitted by exact name; its neighbours are not."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], "_delete_carto_temp_source", "pass")
+    assert "server:other definitions" in _preservation_offenders(sources)

@@ -23,26 +23,47 @@ def _fakes(target_nodes: list[dict]):
     """In-memory Workflowy fakes. target_nodes are the pre-existing nodes
     (each needs id/parent_id/priority; name/note optional)."""
     calls: dict[str, list] = {
-        "create": [], "update": [], "delete": [], "move": [],
+        "create": [], "update": [], "delete": [], "move": [], "conclude": [],
+        "conclude_close": [],
     }
     store = {str(n["id"]): dict(n) for n in target_nodes}
+    counter = 0
 
     async def list_nodes(parent_id):
         return [dict(n) for n in store.values() if n.get("parent_id") == parent_id]
 
-    async def create_node(parent_id, data):
-        new_id = f"NEW-{len(calls['create']) + 1}"
-        calls["create"].append((parent_id, dict(data)))
-        siblings = [n for n in store.values() if n.get("parent_id") == parent_id]
-        prio = max([int(n.get("priority") or 0) for n in siblings] or [0]) + 100
-        store[new_id] = {
-            "id": new_id,
-            "parent_id": parent_id,
-            "priority": prio,
-            "name": data.get("name"),
-            "note": data.get("note"),
-        }
-        return new_id
+    async def create_node(run):
+        """One plain N04 create run in, one plain result out.
+
+        This fake owns only the bare-v1 boundary: an explicit top lands at the
+        head, anything else appends at the bottom, and the reported placement is
+        what the store actually did (no insert-after is modelled here).
+        """
+        from workflowy_mcp.client.carto_reconcile_cpu import ReconcileCreateRun, ReconcileCreateResult
+        nonlocal counter
+        assert isinstance(run, ReconcileCreateRun), "reconcile must hand one plain create run"
+        calls["create"].append(run)
+        created_ids, placements = [], []
+        for item in run.items:
+            counter += 1
+            new_id = f"NEW-{counter}"
+            siblings = [n for n in store.values() if n.get("parent_id") == run.parent_uuid]
+            priorities = [int(n.get("priority") or 0) for n in siblings]
+            if run.placement == "top":
+                priority = (min(priorities) - 100) if priorities else 0
+                placements.append("top")
+            else:
+                priority = max(priorities or [0]) + 100
+                placements.append("bottom")
+            store[new_id] = {
+                "id": new_id,
+                "parent_id": run.parent_uuid,
+                "priority": priority,
+                "name": item.get("name"),
+                "note": item.get("note"),
+            }
+            created_ids.append(new_id)
+        return ReconcileCreateResult(tuple(created_ids), tuple(placements), outcome="v1_boundary")
 
     async def update_node(node_id, data):
         calls["update"].append((node_id, dict(data)))
@@ -60,11 +81,20 @@ def _fakes(target_nodes: list[dict]):
     async def export_nodes(root):
         return {"nodes": [dict(n) for n in store.values()]}
 
-    return calls, store, list_nodes, create_node, update_node, delete_node, move_node, export_nodes
+    async def conclude_create_parent(parent_uuid):
+        """One normal parent conclusion per parent that got nodes; None closes."""
+        if parent_uuid is None:
+            calls["conclude_close"].append(None)
+            return
+        calls["conclude"].append(parent_uuid)
+
+    return (calls, store, list_nodes, create_node, update_node, delete_node, move_node,
+            export_nodes, conclude_create_parent)
 
 
 def _run(source_json, target, **kwargs):
-    calls, store, list_nodes, create_node, update_node, delete_node, move_node, export_nodes = _fakes(target)
+    (calls, store, list_nodes, create_node, update_node, delete_node, move_node,
+     export_nodes, conclude_create_parent) = _fakes(target)
     journal: list[dict] = []
     kwargs.setdefault("dry_run", True)
     kwargs.setdefault("skip_delete_bulk_export_wait", True)
@@ -81,6 +111,7 @@ def _run(source_json, target, **kwargs):
             delete_node=delete_node,
             move_node=move_node,
             export_nodes=export_nodes,
+            conclude_create_parent=conclude_create_parent,
             **kwargs,
         )
     )
@@ -124,6 +155,15 @@ def test_real_run_create_journal_is_generic_and_no_jewel_import() -> None:
     }
     plan, calls, store, journal = _run(source, [], dry_run=False)
     assert calls["create"], "create wrapper was not invoked"
+    # Generic-create controls: one plain run per node, no scalar parent/payload
+    # pair, and one normal parent conclusion for the parent that got nodes.
+    run = calls["create"][0]
+    assert run.parent_uuid == "ROOT" and len(run.items) == 1
+    assert set(run.items[0]) == {
+        "name", "note", "data", "completed", "_position_hint", "source_path"}
+    assert run.items[0]["source_path"] == (0,)
+    assert calls["conclude"] == ["ROOT"]
+    assert len(calls["conclude_close"]) == 1, "the driver's single create-transaction close was lost"
     create_entries = [e for e in journal if e.get("op") == "create"]
     statuses = [e.get("status") for e in create_entries]
     assert statuses == ["started", "completed"]
@@ -133,8 +173,12 @@ def test_real_run_create_journal_is_generic_and_no_jewel_import() -> None:
 
 
 def test_dry_run_plan_has_no_jewel_fields() -> None:
-    plan, _, _, _ = _run(_BASE_SOURCE, [{"id": "A", "parent_id": "ROOT", "priority": 100, "name": "Other", "note": ""}])
+    plan, calls, _, journal = _run(_BASE_SOURCE, [{"id": "A", "parent_id": "ROOT", "priority": 100, "name": "Other", "note": ""}])
     assert plan is not None
+    # Dry-run control: no create request, no parent conclusion and no journal
+    # entry at all; the driver still closes its (never-opened) create run once.
+    assert calls["create"] == [] and calls["conclude"] == [] and journal == []
+    assert len(calls["conclude_close"]) == 1
     assert "jewel_sync_summary" not in plan
     for section in ("creates", "moves", "reorders", "updates"):
         for entry in plan.get(section, []):
@@ -178,9 +222,13 @@ def test_explicitly_preserved_ids_still_protects_ids_and_ancestors() -> None:
     assert set(store) == {"P", "C"}
 
 
-def test_five_phases_and_synthetic_priority_unchanged() -> None:
-    """Create + update + delete all still apply; a freshly created node
-    models physical BOTTOM placement (no phantom reorder)."""
+def test_five_phases_and_physical_create_effect_unchanged() -> None:
+    """Create + update + delete all still apply; a freshly created node is
+    modelled where the boundary create physically put it — here at the BOTTOM,
+    after the existing sibling, so source order already matches reality and no
+    phantom reorder is emitted. (The old synthetic-priority model is gone: the
+    engine now adopts the reported physical placement instead of predicting a
+    server priority.)"""
     source = {
         "export_root_id": "ROOT",
         "export_root_children_status": "complete",
@@ -197,8 +245,10 @@ def test_five_phases_and_synthetic_priority_unchanged() -> None:
     plan, calls, store, _ = _run(source, target, dry_run=False)
     assert calls["update"] and calls["update"][0][0] == "U"
     assert calls["create"], "create wrapper was not invoked"
+    assert len(calls["create"]) == 1 and calls["create"][0].placement == "bottom"
+    assert calls["conclude"] == ["ROOT"]
     assert calls["delete"] == ["D"]
-    # The new node is modeled at the physical bottom, so source order
+    # The new node is modelled at the physical bottom, so source order
     # [U, appended] matches reality: NO reorder moves are emitted.
     assert calls["move"] == []
 

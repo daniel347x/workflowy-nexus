@@ -1,6 +1,6 @@
 """N03 held-parent singleton verification, not N08's durable create lifecycle.
 
-No production front uses this yet. The caller retains its real N05 grant until
+The Cartographer caller retains its real N05 grant until
 conclusion/unwind, including joined cancellation verification. Legacy v1 retries
 remain inherited; this layer never repeats an LLM insert or an ambiguous create.
 """
@@ -185,7 +185,7 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller-held child-set transaction: reuse its last post-listing or a currently clean adopted baseline; later transactions re-list after verified writes even when their eager patch failed. Mandatory verification and joined cancellation retain the hold; ambiguity raises and heals before fallback.,
+#   comment=Caller-held child-set transaction with one-use caller selection and current-call verified-prefix evidence; reuse retained listings or a currently clean parent baseline. Mandatory verification includes decoding failures and joined cancellation; ambiguity raises and heals before fallback.,
 # ]
 class TransitionCreateTransaction:
     """Caller-held handoff with current baseline cleanliness across transactions."""
@@ -201,6 +201,7 @@ class TransitionCreateTransaction:
         self._committed = False
         self._external = False
         self._affected = set()
+        self.verified_prefix = ()
 
     def _require_hold(self):
         """Check the supplied child-set identity and active same-operation coverage."""
@@ -226,7 +227,7 @@ class TransitionCreateTransaction:
         return evidence
 
     async def _baseline(self):
-        """Reuse local evidence; require current cleanliness before adopted-view reuse."""
+        """Reuse local evidence or a currently clean parent, not unrelated dirt."""
         current_status = self.client._coherence_boundary_status()
         external_dirty = getattr(current_status, "external_dirty", False)
         if self._latest is not None and not self._external and not external_dirty:
@@ -240,7 +241,7 @@ class TransitionCreateTransaction:
             parent_clean_now = (current_view is snapshot.view
                                 and parent_ids.isdisjoint(dirty_ids) and not external_dirty)
             status = snapshot.boundary_status
-            if (not snapshot.dirty_ids and not getattr(status, "external_dirty", False)
+            if (not getattr(status, "external_dirty", False)
                     and parent_clean_now and self.parent_id in snapshot.nodes_by_id):
                 try:
                     return _order(self.parent_id, rows)
@@ -316,6 +317,9 @@ class TransitionCreateTransaction:
                     LOGGER.exception("N03 verified create patch failed; retaining UUID and dirty fallback")
             # Mark before any asynchronous dirt publication or cancellation returns.
             self._dirty()
+            self.verified_prefix += tuple(
+                WorkFlowyNode(**row) for row in verdict.witness.rows
+                if row["id"] in verdict.created_ids)
             if verdict.external_ids:
                 self._external = True
                 await record_external_additions(self.paths, self.parent_id)
@@ -345,25 +349,30 @@ class TransitionCreateTransaction:
                     pending_cancel = pending_cancel or exc
                     break
 
-    async def create(self, request: NodeCreateRequest, placement: PlacementIntent) -> TransitionCreateResult:
+    async def create(self, request: NodeCreateRequest, placement: PlacementIntent, *, selection=None) -> TransitionCreateResult:
         """Verify singleton identity even with a lost acknowledgement.
 
         A verified healthy commit proves capability; verified LLM absence alone
         permits one v1 invocation. Cancellation and independent drift stay neutral
         or degraded as specified, never a second LLM send.
-        A final unknown v1 error is listed too: use a verified commit, propagate
+        A caller selection is consumed once and released on every exit. A
+        verified prefix remains available before cancellation propagates.
+        A final unknown v1 error, decoding failures included, is listed too: use a verified commit, propagate
         that original error on absence, or raise/heal ambiguity without resending.
         """
-        self._require_hold()
-        if request.parent_id != self.parent_id:
-            raise ValueError("N03 request parent differs from held transaction")
-        await self._preflight()
-        self.client._raise_if_operation_cancelled("create")
-        baseline = await self._baseline()
         controller = self.client._insert_capability
-        selection = controller.select_for_insert() if self._eligible(request, placement, baseline) else None
-        llm = selection is not None and selection.transport == "llm"
+        self.verified_prefix = ()
         try:
+            self._require_hold()
+            if request.parent_id != self.parent_id:
+                raise ValueError("N03 request parent differs from held transaction")
+            await self._preflight()
+            self.client._raise_if_operation_cancelled("create")
+            baseline = await self._baseline()
+            eligible = self._eligible(request, placement, baseline)
+            if selection is None and eligible:
+                selection = controller.select_for_insert()
+            llm = eligible and selection is not None and selection.transport == "llm"
             # Two explicit attempts at most: LLM, then legacy v1 only after absence.
             transports = ["llm", "v1"] if llm else ["v1"]
             for transport in transports:
@@ -393,11 +402,11 @@ class TransitionCreateTransaction:
                     if transport != "llm" or not 300 <= exc.status_code < 400:
                         raise
                     capability_reason = "unsupported_endpoint"
-                except (httpx.TransportError, NetworkError, WorkflowyTimeoutError,
+                except (httpx.TransportError, httpx.DecodingError, NetworkError, WorkflowyTimeoutError,
                         AttributeError, TypeError, UnicodeDecodeError, PydanticValidationError) as exc:
                     if transport == "llm" and not stage.dispatch_started:
                         raise
-                    if transport == "llm" and not isinstance(exc, (httpx.TransportError, NetworkError, WorkflowyTimeoutError)):
+                    if transport == "llm" and not isinstance(exc, (httpx.TransportError, httpx.DecodingError, NetworkError, WorkflowyTimeoutError)):
                         raise
                     if transport == "v1":
                         # One legacy invocation, not its hidden internal sends.

@@ -62,6 +62,46 @@ def _calls(node):
     return [getattr(n.func, "id", None) or getattr(n.func, "attr", None) for n in ast.walk(node) if isinstance(n, ast.Call)]
 
 
+# N04 G1 (spec [ap:TIGASU] §14.1): the exact permitted imports of the LLM
+# transport and the transition engine. `coherence.transition_create` keeps its
+# one transport import; `client.api_client_nexus` is the one Layer-C driver, so
+# it imports the transport and the transition engine. No other module may reach
+# either, and a relative spelling resolves to the same dotted module.
+N04_TRANSPORT_IMPORTS = {
+    ("src/workflowy_mcp/coherence/transition_create.py", "workflowy_mcp.client.create_transport"),
+    ("src/workflowy_mcp/client/api_client_nexus.py", "workflowy_mcp.client.create_transport"),
+    ("src/workflowy_mcp/client/api_client_nexus.py", "workflowy_mcp.coherence.transition_create"),
+}
+
+
+TRANSPORT_MODULES = {"create_transport", "transition_create"}
+
+
+def _dotted_module(path, level, module):
+    """Resolve a relative `from . import x` spelling to its dotted module."""
+    package = list(path.relative_to(ROOT / "src").with_suffix("").parts[:-1])
+    base = package[: len(package) - (level - 1)] if level else []
+    return ".".join(base + ([module] if module else []))
+
+
+def _transport_import_edges():
+    edges = []
+    for path in (ROOT / "src/workflowy_mcp").rglob("*.py"):
+        relative = path.relative_to(ROOT).as_posix()
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                edges.extend((relative, alias.name) for alias in node.names
+                             if alias.name.rsplit(".", 1)[-1] in TRANSPORT_MODULES)
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module.rsplit(".", 1)[-1] in TRANSPORT_MODULES:
+                    edges.append((relative, _dotted_module(path, node.level, module)))
+                elif not module:
+                    edges.extend((relative, _dotted_module(path, node.level, alias.name))
+                                 for alias in node.names if alias.name in TRANSPORT_MODULES)
+    return sorted(edges)
+
+
 REQUIRED_BODIES = [
     (MANIFEST_PATHS[0], "PublicV1CreateTransport.create", {"create_node"}),
     (MANIFEST_PATHS[0], "LlmInsertAfterTransport.insert_after", {"_send_workflowy_write"}),
@@ -150,19 +190,34 @@ def test_one_endpoint_one_lane_and_no_production_caller(monkeypatch):
             return source + "\nhttpx.AsyncClient()\n" if path == ROOT / MANIFEST_PATHS[2] else source
         monkeypatch.setattr(Path, "read_text", source_copy)
     source_dir = ROOT / "src/workflowy_mcp"
-    definitions, references = [], []
+    definitions = []
     for path in source_dir.rglob("*.py"):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "LLM_DOC_EDIT_PATH" for t in node.targets):
                 definitions.append((path.relative_to(ROOT).as_posix(), ast.literal_eval(node.value)))
-            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(("create_transport", "transition_create")):
-                references.append((path.relative_to(ROOT).as_posix(), node.module))
     assert definitions == [(MANIFEST_PATHS[0], "/api/llm/doc/edit")]
-    assert references == [(MANIFEST_PATHS[2], "client.create_transport")]
+    assert _transport_import_edges() == sorted(N04_TRANSPORT_IMPORTS)
     for path in MANIFEST_PATHS[:3]:
         calls = _calls(ast.parse((ROOT / path).read_text()))
         assert not ({"AsyncClient", "CartoWriteGovernor", "_WriteSchedule", "derive_account_scope_id", "acquire_write_slot", "sleep"} & set(calls))
+
+
+def test_n03_transport_import_census_is_exact(monkeypatch):
+    """The census is a closed set, not a subset: one extra importer fails it."""
+    original = Path.read_text
+    rogue = ROOT / "src/workflowy_mcp/coherence/checkpoint.py"
+
+    def source_copy(path, *args, **kwargs):
+        text = original(path, *args, **kwargs)
+        if Path(path) == rogue:
+            return text + "\nfrom workflowy_mcp.client.create_transport import LlmInsertAfterTransport\n"
+        return text
+
+    monkeypatch.setattr(Path, "read_text", source_copy)
+    edges = _transport_import_edges()
+    assert ("src/workflowy_mcp/coherence/checkpoint.py", "workflowy_mcp.client.create_transport") in edges
+    assert edges != sorted(N04_TRANSPORT_IMPORTS)
 
 
 def test_existing_neighbor_preservation_pin_still_rejects_damage(monkeypatch):

@@ -10927,7 +10927,7 @@ def _carto_scheduling_failure_result(spec, terminal, exception) -> dict[str, Any
 #   id=carto-runtime@run-job,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Uses the existing isolated daemon task and one exit door: the admitted file reservation becomes the same whole-job graph grant; the runner validates that exact reservation on the loop and joins the same-stem job-directory creation before freshness or effects; data offloads never receive registry authority; terminal proof and memory cooldown precede release. No worker or cleanup supervisor.,
+#   comment=Binds and forwards the same whole-job graph grant in the existing daemon task and exit door; terminal proof and memory cooldown precede release. Data offloads never receive ownership authority and no new hold or cleanup supervisor is introduced.,
 # ]
 async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
     """Ownership core shared by every job family, never the launcher's pin."""
@@ -10985,7 +10985,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                         region_factory=lambda proof: _carto_job_regions(spec, proof),
                         hold_mode="long_lived", expected_duration_seconds=None,
                     )
-                    async with grant_scope:
+                    async with grant_scope as held_grant:
                         control.presentation_status = "preparing" if spec.preparation is not None else "running"
                         try:
                             await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
@@ -11004,9 +11004,9 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                                     outcome.update(gate)
                                     outcome.setdefault("status", "failed")
                                 else:
-                                    outcome["result"] = await _execute_carto_job(spec, control)
+                                    outcome["result"] = await _execute_carto_job(spec, control, held_grant=held_grant)
                             else:
-                                outcome["result"] = await _execute_carto_job(spec, control)
+                                outcome["result"] = await _execute_carto_job(spec, control, held_grant=held_grant)
                             # Folder/bulk stop only at another group head; a
                             # completed last group wins normally (N06). FILE
                             # joins its complete reconcile before observing.
@@ -11031,8 +11031,8 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                     _carto_operation_jobs.pop(operation_id)
 
 
-async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> Any:
-    """Dispatch existing work under the caller's complete hold, never repin."""
+async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl, *, held_grant=None) -> Any:
+    """Forward the exact caller-held grant across every existing job path."""
     client = get_client()
     control.presentation_status = "running"
     if spec.job_type == "CARTO_REFRESH":
@@ -11042,11 +11042,13 @@ async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> An
             return await client.refresh_folder_cartographer_sync(
                 folder_node_id=spec.root_uuid, cancel_callback=control.user_cancel_requested,
                 carto_claim_id=spec.claim_id, force=spec.force,
+                held_grant=held_grant,
             )
         result = await client.refresh_file_node_beacons(
             file_node_id=spec.root_uuid, dry_run=False,
             cancel_callback=control.user_cancel_requested, source_path_override=spec.source_path_override,
             carto_claim_id=spec.claim_id, force=spec.force,
+            held_grant=held_grant,
         )
         if spec.delete_temp_file_after and spec.source_path_override and isinstance(result, Mapping) and result.get("success"):
             await run_carto_cpu("temporary-source-cleanup", _delete_carto_temp_source, spec.source_path_override)
@@ -11054,7 +11056,7 @@ async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> An
     if spec.job_type == "CARTO_MARKDOWN_GENERATE":
         from .markdown_generate_pipeline import run_markdown_generate_pipeline
         control.phase = "markdown-generate"
-        return await run_markdown_generate_pipeline(client=client, root_uuid=spec.root_uuid, job_file=str(spec.job_file))
+        return await run_markdown_generate_pipeline(client=client, root_uuid=spec.root_uuid, job_file=str(spec.job_file), held_grant=held_grant)
     if spec.job_type == "CARTO_BULK_APPLY":
         from .carto_job_runtime import _thaw_job_data
         control.phase = "bulk-apply"
@@ -11066,6 +11068,7 @@ async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> An
             str(spec.job_file), root, spec.mode, prepared_groups=groups,
             grouping_warnings=spec.preparation_payload.get("grouping_warnings") or (),
             skipped_unchanged=spec.preparation_payload.get("skipped_unchanged") or 0,
+            held_grant=held_grant,
         )
         return await run_carto_cpu("bulk-result", _read_carto_job_payload, str(spec.job_file))
     raise ValueError(f"Unsupported Cartographer task type {spec.job_type!r}")
@@ -12666,12 +12669,13 @@ def _write_bulk_job_artifacts(job_file, log_file, batch):
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Runs frozen groups under one grant retaining ordered node receipts actual disk effects and one final finding set per touched file; complete refresh warnings and local failures feed R3 while saved owned summaries survive cancellation before the common exit. Existing counters callbacks and group boundaries remain.,
+#   comment=Runs frozen groups and forwards the caller's one held grant to FILE refresh; ordered disk receipts findings warnings and saved cancellation work retain their existing R3 projection and common exit.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str, *,
     prepared_groups: Mapping[str, Any] | None = None,
     grouping_warnings=(), skipped_unchanged=0,
+    held_grant=None,
 ) -> None:
     """Join bulk node history and final-file evidence without another writer.
 
@@ -12991,6 +12995,7 @@ async def _run_carto_bulk_visible_apply_job(
                         file_node_id=file_id,
                         dry_run=False,
                         carto_claim_id=str(job.get("claim_id") or ""),
+                        held_grant=held_grant,
                     )
                     refresh_data = dict(refresh_result or {})
                     active_file.update({k: v for k, v in refresh_data.items()
