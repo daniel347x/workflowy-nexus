@@ -1,7 +1,7 @@
 'use strict';
 // glimpse-lightbox.js's pure parts, offline: local-path detection and mapping input, live folder/glob lines, file
 // names and captions, group labels, heading groups, the gallery test (estates too) and the key bindings; the live-line
-// expansion and the grouping on a few fake elements. The DOM parts (mapImages, sheets, collect, wire, open) run in the
+// expansion and the grouping on a few fake elements; side by side's picks, stepping, nudges, keys and geometry. The DOM parts (mapImages, sheets, collect, wire, open) run in the
 // pane's Chrome fixture (opencode-companion transcription-pane/tests/glimpse-lightbox.html)
 // on the actual View page with the actual shared renderer and the vendored PhotoSwipe.
 // Run: node tests/js/test_glimpse_lightbox.js
@@ -23,7 +23,8 @@ const plain = value => JSON.parse(JSON.stringify(value));
 
 check('frozen API', () => {
   assert(Object.isFrozen(LB));
-  assert.deepStrictEqual(Object.keys(LB).sort(), ['applySizes', 'blocks', 'collect', 'expandLive', 'fileCaption', 'fileName', 'groupImages', 'groupLabel',
+  assert.deepStrictEqual(Object.keys(LB).sort(), ['applySizes', 'blocks', 'collect', 'compare', 'compareGeometry', 'compareKey', 'comparePick', 'comparePicks',
+    'compareRange', 'compareShown', 'compareStep', 'expandLive', 'fileCaption', 'fileName', 'groupImages', 'groupLabel',
     'imageOnly', 'isImageOnly', 'keyAction', 'liveKind', 'livePaths', 'localPath', 'mapImages', 'markMissing', 'open', 'sheets', 'wire']);
 });
 
@@ -166,9 +167,82 @@ check('keyAction: groups by Page/arrow keys (arrows pan instead while zoomed), H
   assert.strictEqual(LB.keyAction('PageDown', true), 'next-group');
 });
 
+// ---- side by side (compare): the arithmetic; the viewer itself runs in the pane's Chrome fixture (glimpse-lightbox-compare.html)
+check('comparePicks and comparePick: the first two or three groups; a chip swaps one in or out, three at most, one always stays', () => {
+  assert.deepStrictEqual(plain(LB.comparePicks(2)), [0, 1]);
+  assert.deepStrictEqual(plain(LB.comparePicks(3)), [0, 1, 2]);
+  assert.deepStrictEqual(plain(LB.comparePicks(6)), [0, 1, 2], 'an estate of two galleries: the first three');
+  assert.deepStrictEqual(plain(LB.comparePicks(1)), [0]);
+  assert.deepStrictEqual(plain(LB.comparePicks(0)), []);
+  assert.deepStrictEqual(plain(LB.comparePick([0, 1, 2], 2)), [0, 1], 'a lit chip: its panel goes');
+  assert.deepStrictEqual(plain(LB.comparePick([0, 1], 4)), [0, 1, 4], 'another comes in beside them');
+  assert.deepStrictEqual(plain(LB.comparePick([0, 2], 1)), [0, 1, 2], 'panels keep document order');
+  assert.deepStrictEqual(plain(LB.comparePick([0, 1, 2], 3)), [0, 1, 3], 'with three shown, it takes the right-most panel\'s place');
+  assert.deepStrictEqual(plain(LB.comparePick([1, 2, 3], 0)), [0, 1, 2]);
+  assert.deepStrictEqual(plain(LB.comparePick([3], 3)), [3], 'one panel always stays');
+});
+
+check('compareStep: the panels step together by position, stop where the last one ends, and a nudge moves one panel only', () => {
+  const step = (m, ...actions) => actions.reduce((x, a) => (Array.isArray(a) ? LB.compareStep(x, a[0], a[1]) : LB.compareStep(x, a)), m);
+  const start = {lengths: [42, 33, 70], offsets: [0, 0, 0], position: 0};
+  assert.deepStrictEqual(plain(LB.compareShown(start)), [0, 0, 0]);
+  const seventh = step(start, 'next', 'next', 'next', 'next', 'next', 'next');
+  assert.deepStrictEqual(plain(LB.compareShown(seventh)), [6, 6, 6], 'image 7 of each group');
+  assert.deepStrictEqual(plain(LB.compareRange(start)), {lo: 0, hi: 69});
+  const end = step(start, 'last');
+  assert.deepStrictEqual(plain([end.position, LB.compareShown(end)]), [69, [-1, -1, 69]], 'past a shorter group\'s last image its panel shows none');
+  assert.strictEqual(step(end, 'next').position, 69, 'no step past the longest group');
+  assert.strictEqual(step(start, 'prev').position, 0);
+  // a nudge: one panel on (or back) one image; the others stay
+  const nudged = step(seventh, ['nudge-next', 1]);
+  assert.deepStrictEqual(plain([nudged.offsets, LB.compareShown(nudged)]), [[0, 1, 0], [6, 7, 6]]);
+  assert.deepStrictEqual(plain(LB.compareShown(step(nudged, 'next'))), [7, 8, 7], 'then they step together again, the nudge kept');
+  assert.deepStrictEqual(plain(LB.compareShown(step(nudged, ['nudge-prev', 1], ['nudge-prev', 1]))), [6, 5, 6]);
+  // the range follows the nudges: Fable ahead by one ends a step earlier, and starts a step earlier
+  const ahead = step(start, ['nudge-next', 1]);
+  assert.deepStrictEqual(plain(LB.compareRange(ahead)), {lo: -1, hi: 69});
+  assert.deepStrictEqual(plain(LB.compareShown(step(ahead, 'first'))), [-1, 0, -1], 'before the others\' first image');
+  // a nudge never leaves its own group; from none past its end, a nudge back shows its last
+  assert.deepStrictEqual(plain(LB.compareShown(step(start, ['nudge-prev', 0])).slice(0, 1)), [0]);
+  const late = step(start, 'last', ['nudge-prev', 0]);
+  assert.deepStrictEqual(plain([LB.compareShown(late)[0], late.offsets[0]]), [41, -28]);
+  assert.deepStrictEqual(plain(LB.compareShown(step({lengths: [3, 3], offsets: [0, 0], position: 2}, ['nudge-next', 0]))), [2, 2], 'already at its last');
+  // Line up: the nudges go, the shared position stays
+  const lined = step(nudged, 'align');
+  assert.deepStrictEqual(plain([lined.offsets, lined.position, LB.compareShown(lined)]), [[0, 0, 0], 6, [6, 6, 6]]);
+  assert.deepStrictEqual(plain(step(start, 'mystery')), plain(start), 'an unknown action changes nothing');
+  assert.deepStrictEqual(plain(start), {lengths: [42, 33, 70], offsets: [0, 0, 0], position: 0}, 'the model given is never changed');
+});
+
+check('compareKey: the keys every panel shares (zoom keys as in the lightbox)', () => {
+  const keys = ['ArrowRight', 'ArrowLeft', 'Home', 'End', '+', '=', '-', '_', '0', '1', 'a', 'A', ' ', 'f', 'F', 'Escape', 'ArrowUp', 'PageDown', 'x'];
+  assert.deepStrictEqual(keys.map(LB.compareKey), ['next', 'prev', 'first', 'last', 'zoom-in', 'zoom-in', 'zoom-out', 'zoom-out', 'zoom-fit', 'zoom-actual',
+    'align', 'align', 'chrome', 'fullscreen', 'fullscreen', 'close', null, null, null]);
+});
+
+check('compareGeometry: fitted and centred; at a shared zoom the same point of each image sits mid-panel, never leaving a gap', () => {
+  const view = {width: 460, height: 600}, shot = {width: 1500, height: 950};
+  const fit = LB.compareGeometry(view, shot, null);
+  assert.strictEqual(fit.scale, 460 / 1500);
+  assert.deepStrictEqual(plain([fit.width, fit.height, fit.left, fit.top].map(Math.round)), [460, 291, 0, 154]);
+  const actual = LB.compareGeometry(view, shot, 1);
+  assert.deepStrictEqual(plain([actual.width, actual.height, actual.left, actual.top]), [1500, 950, 230 - 750, 300 - 475], '1:1, the middle of the image mid-panel');
+  const corner = LB.compareGeometry(view, shot, 1, 0, 0);
+  assert.deepStrictEqual(plain([corner.left, corner.top]), [0, 0], 'panned to the top-left corner: no gap past the edge');
+  const far = LB.compareGeometry(view, shot, 1, 1, 1);
+  assert.deepStrictEqual(plain([far.left, far.top]), [460 - 1500, 600 - 950]);
+  // two panels of the same screenshot at the same zoom and centre draw it identically (aligned)
+  assert.deepStrictEqual(plain(LB.compareGeometry(view, shot, 2, 0.3, 0.7)), plain(LB.compareGeometry(view, shot, 2, 0.3, 0.7)));
+  const small = LB.compareGeometry(view, {width: 100, height: 50}, 1);
+  assert.deepStrictEqual(plain([small.left, small.top]), [180, 275], 'smaller than its panel: centred');
+  assert.strictEqual(LB.compareGeometry({width: 0, height: 600}, shot, null), null);
+  assert.strictEqual(LB.compareGeometry(view, null, null), null, 'no size yet: nothing drawn');
+});
+
 check('without PhotoSwipe or images, open returns null and draws nothing', () => {
   assert.strictEqual(LB.open([{label: 'A', heading: 'A', images: [{src: '/x.png', mapped: '/files/x.png'}]}]), null);
   assert.strictEqual(LB.open([]), null);
+  assert.strictEqual(LB.compare([{label: 'A', heading: 'A', images: [{src: '/x.png', mapped: '/files/x.png'}]}]), null, 'no document: no side by side');
 });
 
 check('the vendored PhotoSwipe is the 5.4.4 UMD core, with its MIT licence', () => {

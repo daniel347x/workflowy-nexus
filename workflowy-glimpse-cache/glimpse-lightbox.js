@@ -8,6 +8,7 @@
 //   imageOnly(root)          whether the document is a gallery (headings, images, an intro line or two)
 //   wire(container, {onOpen}) a tap on an image opens it; a broken image becomes a labelled missing tile
 //   open(groups, options)    the full-screen lightbox (PhotoSwipe 5, vendored in photoswipe/, loaded before this file)
+//   compare(groups, options) side by side: two or three groups in panels stepping together (a wide screen's own viewer)
 // Nothing here fetches: the host maps paths to URLs, lists live folders and globs, and passes image sizes in (PhotoSwipe
 // needs them up front).
 // Load after photoswipe/photoswipe.umd.min.js; style with glimpse-lightbox.css after photoswipe/photoswipe.css.
@@ -15,7 +16,7 @@
 //   id=md-lightbox@module,
 //   slice_labels=nexus--md-preview,
 //   kind=ast,
-//   comment=Publishes the frozen GlimpseLightbox API (path mapping, live folder/glob expansion from a host's listing, contact sheets, heading groups, the gallery test, tap wiring and the PhotoSwipe lightbox) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
+//   comment=Publishes the frozen GlimpseLightbox API (path mapping, live folder/glob expansion from a host's listing, contact sheets, heading groups, the gallery test, tap wiring, the PhotoSwipe lightbox and the side-by-side viewer) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
 // ]
 (function installGlimpseLightbox() {
   'use strict';
@@ -121,6 +122,86 @@
       case 'f': case 'F': return 'fullscreen';
       default: return null;
     }
+  }
+
+  // ---- side by side, the arithmetic (compare draws it). Panel k shows image position + offsets[k] of its group: the
+  // panels step together by position (image 7 of each), and a nudge moves one panel's offset for sets that do not line
+  // up one for one. model: {lengths: [images per shown group], offsets: [per panel], position}.
+  const COMPARE_MAX = 3;
+  // The groups shown at first: the first two or three.
+  function comparePicks(count) { return Array.from({length: Math.min(COMPARE_MAX, Math.max(0, count | 0))}, (_, g) => g); }
+  // A tap on a group's chip: a shown group goes (one panel always stays); another comes in beside them or, with three
+  // shown, in place of the right-most. Panels keep document order.
+  function comparePick(picks, g) {
+    const now = [...(picks || [])];
+    if (now.includes(g)) return now.length > 1 ? now.filter(x => x !== g) : now;
+    return (now.length < COMPARE_MAX ? [...now, g] : [...now.slice(0, -1), g]).sort((a, b) => a - b);
+  }
+  // The positions worth stepping to: from the first where any panel shows its first image to the last where any shows
+  // its last.
+  function compareRange(model) {
+    let lo = Infinity, hi = -Infinity;
+    (model.lengths || []).forEach((n, k) => { if (n > 0) { const o = model.offsets[k] || 0; lo = Math.min(lo, 0 - o); hi = Math.max(hi, n - 1 - o); } });
+    return lo > hi ? {lo: 0, hi: 0} : {lo, hi};
+  }
+  // Each panel's image index in its group at the model's position, or -1 (before its first or past its last).
+  function compareShown(model) {
+    return (model.lengths || []).map((n, k) => { const i = model.position + (model.offsets[k] || 0); return i >= 0 && i < n ? i : -1; });
+  }
+  // @beacon[
+  //   id=md-lightbox@compare-step,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=The side-by-side viewer's stepping as pure arithmetic (no DOM): next/prev/first/last move the shared position within compareRange (every panel together, a panel past its last image showing none); nudge-next/nudge-prev move one panel's offset by one image, clamped to its own group (from none past its end, a nudge back shows its last); align drops every nudge and keeps the shared position. Returns a new model.,
+  // ]
+  function compareStep(model, action, panel) {
+    const lengths = [...(model.lengths || [])], offsets = lengths.map((_, k) => model.offsets?.[k] || 0);
+    let position = Number(model.position) || 0;
+    const {lo, hi} = compareRange({lengths, offsets});
+    switch (action) {
+      case 'next': position = Math.min(hi, position + 1); break;
+      case 'prev': position = Math.max(lo, position - 1); break;
+      case 'first': position = lo; break;
+      case 'last': position = hi; break;
+      case 'nudge-next': case 'nudge-prev': {
+        const n = lengths[panel];
+        if (!(n > 0)) break;
+        const to = Math.max(0, Math.min(n - 1, position + offsets[panel] + (action === 'nudge-next' ? 1 : -1)));
+        offsets[panel] = to - position;
+        break;
+      }
+      case 'align': offsets.fill(0); position = Math.max(0, Math.min(Math.max(0, ...lengths) - 1, position)); break;
+      default: break;
+    }
+    return {lengths, offsets, position};
+  }
+  // The side-by-side viewer's keys, shared by every panel; null = not its own.
+  function compareKey(key) {
+    switch (key) {
+      case 'ArrowRight': return 'next';
+      case 'ArrowLeft': return 'prev';
+      case 'Home': return 'first';
+      case 'End': return 'last';
+      case '+': case '=': return 'zoom-in';
+      case '-': case '_': return 'zoom-out';
+      case '0': return 'zoom-fit';
+      case '1': return 'zoom-actual';
+      case 'a': case 'A': return 'align';
+      case ' ': return 'chrome';
+      case 'f': case 'F': return 'fullscreen';
+      case 'Escape': return 'close';
+      default: return null;
+    }
+  }
+  // Where one panel draws its image: fitted (zoom null) or at zoom × its own pixels (1 = actual pixels), the point at
+  // (cx, cy) of the image (fractions) in the middle of the panel, never leaving a gap at an edge it overflows; an image
+  // smaller than the panel is centred. Every panel shares zoom, cx and cy, so same-size screenshots stay aligned.
+  function compareGeometry(view, natural, zoom, cx = 0.5, cy = 0.5) {
+    const W = view?.width, H = view?.height, w = natural?.width, h = natural?.height;
+    if (!(W > 0 && H > 0 && w > 0 && h > 0)) return null;
+    const fit = Math.min(W / w, H / h), scale = zoom > 0 ? zoom : fit, dw = w * scale, dh = h * scale;
+    const place = (V, d, c) => (d <= V ? (V - d) / 2 : Math.max(V - d, Math.min(0, V / 2 - c * d)));
+    return {fit, scale, width: dw, height: dh, left: place(W, dw, cx), top: place(H, dh, cy)};
   }
 
   // ---- the document (an inert parse before mounting, or the mounted document)
@@ -345,7 +426,35 @@
 
   // ---- the lightbox (PhotoSwipe 5)
 
-  let backing = null;  // the history.back() of a lightbox just closed, until its popstate arrives
+  let backing = null;  // the history.back() of a lightbox (or side by side) just closed, until its popstate arrives
+  // One history entry while an overlay (the lightbox, side by side) is open, so Back closes it: key names it in the
+  // history state (a lightbox opened over side by side keeps both names); onBack runs when Back took it; release() takes
+  // it back when the overlay closed some other way. One opened while an earlier one's Back is still on its way adds its
+  // entry once that Back has arrived (else that Back would close it).
+  function backEntry(key, onBack) {
+    const win = globalThis, token = key + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    let pushed = false, done = false;
+    const onPop = () => { if (win.history?.state?.[key] !== token) { pushed = false; win.removeEventListener('popstate', onPop); onBack(); } };
+    const add = () => {
+      if (done) return;
+      try { win.history.pushState({...(win.history.state || {}), [key]: token}, ''); pushed = true; win.addEventListener('popstate', onPop); }
+      catch (_) { /* a document without session history: Esc and ✕ (and the lightbox's downward drag) still close it */ }
+    };
+    if (backing) backing.then(add); else add();
+    return {release() {
+      done = true;
+      win.removeEventListener('popstate', onPop);
+      if (!pushed || win.history?.state?.[key] !== token) return;
+      pushed = false;
+      const mine = new Promise(resolve => {
+        const finish = () => { win.removeEventListener('popstate', finish); clearTimeout(timer); if (backing === mine) backing = null; resolve(); };
+        const timer = setTimeout(finish, 700);
+        win.addEventListener('popstate', finish);
+      });
+      backing = mine;
+      win.history.back();
+    }};
+  }
   const ICON = {
     full: '<svg aria-hidden="true" class="pswp__icn" viewBox="0 0 32 32" width="32" height="32"><path d="M8 13V8h5M19 8h5v5M24 19v5h-5M13 24H8v-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     actual: '<span class="glimpse-lb-actual-text" aria-hidden="true">1:1</span>'
@@ -537,30 +646,12 @@
       observer.observe(pswp.element, {attributes: true, attributeFilter: ['class']});
     });
 
-    // Back closes it: one history entry while it is open; closing it any other way takes that entry back. A lightbox
-    // opened while the previous one's Back is still on its way adds its entry after it (else that Back would close it).
-    const token = 'glimpse-lightbox-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-    let pushed = false;
-    const onPop = () => { if (win.history?.state?.glimpseLightbox !== token) { pushed = false; pswp.close(); } };
-    const addEntry = () => {
-      if (closed) return;
-      try { win.history.pushState({...(win.history.state || {}), glimpseLightbox: token}, ''); pushed = true; win.addEventListener('popstate', onPop); }
-      catch (_) { /* a document without session history: Esc, ✕ and a downward drag still close it */ }
-    };
-    if (opts.history !== false) { if (backing) backing.then(addEntry); else addEntry(); }
+    // Back closes it: one history entry while it is open; closing it any other way takes that entry back (backEntry).
+    const entry = opts.history !== false ? backEntry('glimpseLightbox', () => pswp.close()) : null;
     pswp.on('destroy', () => {
       closed = true;
       observer?.disconnect();
-      win.removeEventListener('popstate', onPop);
-      if (pushed && win.history?.state?.glimpseLightbox === token) {
-        pushed = false;
-        backing = new Promise(resolve => {
-          const done = () => { win.removeEventListener('popstate', done); clearTimeout(timer); backing = null; resolve(); };
-          const timer = setTimeout(done, 700);
-          win.addEventListener('popstate', done);
-        });
-        win.history.back();
-      }
+      entry?.release();
       if (fullscreenEntered && doc.fullscreenElement) doc.exitFullscreen?.().catch?.(() => {});
       opts.onImmersive?.(false);
       opts.onClose?.(index, items[index]?.image);
@@ -578,8 +669,310 @@
     };
   }
 
+  // ---- side by side: a simple viewer of its own beside PhotoSwipe (which shows one image at a time)
+  const ZOOM_MAX = 8;  // side by side zooms to 8× actual pixels at most
+  // @beacon[
+  //   id=md-lightbox@compare,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Opens the side-by-side viewer over the page for an A/B or A/B/C comparison of the collected groups (a wide screen's; the host decides where to offer it): two or three panels (options.picks, else the first two or three groups; a group chip swaps one in or out), each with its group, position and nudge ‹ › in its head and the image's caption, title and file name under a fitted image; the panels step together by position (compareStep: ← → Home End and the bar's ‹ ›), a nudge moves one panel, A or Line up drops the nudges; one shared zoom (+ − 0 fit, 1 actual pixels, the wheel at the pointer) and pan (drag) keep same-size screenshots aligned; a click on a panel's image opens it in the ordinary lightbox (options.onOpen(index), else open), whose keys then win; Space hides the chrome, F fullscreen, Esc ✕ and Back close it (its own history entry); sizes from options.sizes(image) or the loaded image; neighbours preloaded. Returns a controller, or null without a document or groups.,
+  // ]
+  function compare(groups, options) {
+    const doc = globalThis.document, win = globalThis, opts = options || {};
+    const sets = Array.isArray(groups) ? groups : [];
+    if (!doc?.body || !sets.some(g => g?.images?.length)) return null;
+    const sizes = typeof opts.sizes === 'function' ? opts.sizes : () => null;
+    const known = new Set(sets.map((_, g) => g));
+    let picks = Array.isArray(opts.picks) ? [...new Set(opts.picks.filter(g => known.has(g)))].sort((a, b) => a - b).slice(0, COMPARE_MAX) : [];
+    if (!picks.length) picks = comparePicks(sets.length);
+    const nudges = new Map();  // a group's nudge, kept while its panel is swapped out
+    let model = {lengths: picks.map(g => sets[g].images.length), offsets: picks.map(() => 0), position: Math.max(0, Number(opts.start) || 0)};
+    model = {...model, position: Math.min(compareRange(model).hi, model.position)};
+    const view = {zoom: null, cx: 0.5, cy: 0.5};
+    let closed = false, fullscreenEntered = false, panels = [];
+    const make = (tag, className, text) => { const el = doc.createElement(tag); if (className) el.className = className; if (text != null) el.textContent = text; return el; };
+    const root = make('div', 'glimpse-cmp');
+    root.tabIndex = -1;
+    root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', 'Side by side');
+    // A button acts, then gives the keys back to the viewer (Space never presses it twice).
+    const button = (text, title, onClick, className = '') => {
+      const b = make('button', 'glimpse-cmp-btn' + (className ? ' ' + className : ''), text);
+      b.type = 'button'; b.title = title;
+      b.addEventListener('click', event => { event.preventDefault(); onClick(event); root.focus?.({preventScroll: true}); });
+      return b;
+    };
+
+    // The bar: the group chips (lit with their panel's number), the shared step, Line up, zoom, fullscreen, close
+    const bar = make('div', 'glimpse-cmp-bar');
+    const chips = make('div', 'glimpse-cmp-chips');
+    const chipButtons = sets.map((group, g) => {
+      const chip = button('', (group.heading || group.label) + ' · tap to show or hide it (three at most: another then takes the right-most panel\'s place)', () => pickGroup(g), 'glimpse-cmp-chip');
+      chip.dataset.group = String(g);
+      return chip;
+    });
+    chips.append(...chipButtons);
+    const prev = button('‹', 'Every panel back one image (←)', () => act('prev'));
+    const stepPos = make('span', 'glimpse-cmp-steppos');
+    const next = button('›', 'Every panel on one image (→)', () => act('next'));
+    const step = make('div', 'glimpse-cmp-step'); step.append(prev, stepPos, next);
+    const align = button('⟲ Line up', 'Drop every panel\'s nudge: they step by position again (A)', () => act('align'));
+    const zoomOut = button('−', 'Zoom out, every panel (−)', () => act('zoom-out'));
+    const fit = button('Fit', 'Fit every image to its panel (0)', () => act('zoom-fit'));
+    const actual = button('1:1', 'Actual pixels, every panel, aligned (1)', () => act('zoom-actual'));
+    const zoomIn = button('+', 'Zoom in, every panel (+; or the wheel)', () => act('zoom-in'));
+    const full = doc.fullscreenEnabled ? button('⛶', 'Full screen (F)', () => act('fullscreen')) : null;
+    const shut = button('✕', 'Close (Esc)', () => close(), 'glimpse-cmp-close');
+    bar.append(make('span', 'glimpse-cmp-title', '⧉ Side by side'), chips, step, align, zoomOut, fit, actual, zoomIn, ...(full ? [full] : []), shut);
+    const box = make('div', 'glimpse-cmp-panels');
+    root.append(bar, box);
+
+    const shownImage = panel => { const i = compareShown(model)[panel.k]; return i >= 0 ? {i, image: sets[panel.g].images[i]} : {i, image: null}; };
+    function natural(panel, image) {
+      const info = sizes(image) || {};
+      if (info.width > 0 && info.height > 0) return {width: info.width, height: info.height};
+      const img = panel.img;
+      return img.complete && img.naturalWidth > 0 && img.getAttribute('src') === image.mapped ? {width: img.naturalWidth, height: img.naturalHeight} : null;
+    }
+    function layout(panel) {
+      const {image} = shownImage(panel);
+      panel.geometry = null;
+      if (!image || panel.img.hidden) return;
+      const size = natural(panel, image), rect = {width: panel.view.clientWidth, height: panel.view.clientHeight};
+      const g = size ? compareGeometry(rect, size, view.zoom, view.cx, view.cy) : null;
+      panel.img.style.visibility = g ? '' : 'hidden';  // its size comes with the image: until then, nothing at a wrong size
+      if (!g) return;
+      panel.geometry = {...g, natural: size, view: rect};
+      Object.assign(panel.img.style, {width: g.width + 'px', height: g.height + 'px', transform: 'translate(' + g.left + 'px, ' + g.top + 'px)'});
+    }
+    const layoutAll = () => { if (closed) return; for (const panel of panels) layout(panel); root.dataset.zoomed = String(view.zoom != null); };
+    // The smallest fit among the panels: zooming out to it (or below) is back to fit.
+    const minFit = () => Math.min(...panels.map(p => p.geometry?.fit).filter(f => f > 0), Infinity);
+    function gone(panel, what, detail) {
+      panel.img.hidden = true; panel.gone.hidden = false;
+      panel.gone.replaceChildren(make('div', 'glimpse-cmp-gone-what', what), ...(detail ? [make('code', '', detail)] : []));
+    }
+    function paintPanel(panel) {
+      const {i, image} = shownImage(panel), group = sets[panel.g], n = group.images.length, o = model.offsets[panel.k] || 0;
+      panel.pos.textContent = (i >= 0 ? i + 1 : '–') + ' / ' + n;
+      panel.off.textContent = o ? (o > 0 ? '+' : '−') + Math.abs(o) : '';
+      panel.off.title = o ? 'Nudged ' + Math.abs(o) + (o > 0 ? ' on' : ' back') + ' from the others (Line up drops it)' : '';
+      panel.back.disabled = i === 0; panel.fwd.disabled = i === n - 1;
+      panel.section.dataset.index = String(i);
+      if (!image) {
+        panel.img.removeAttribute('src');
+        gone(panel, '—', (model.position + o < 0 ? 'before the first of ' : 'past the last of ') + group.label + '\'s ' + n + (n === 1 ? ' image' : ' images'));
+        panel.caption.textContent = ''; panel.titleLine.textContent = ''; panel.titleLine.hidden = true; panel.file.textContent = '';
+        panel.geometry = null;
+        return;
+      }
+      panel.caption.textContent = image.alt || image.file;
+      panel.titleLine.textContent = image.title || ''; panel.titleLine.hidden = !image.title;
+      panel.file.textContent = image.file + (group.heading ? ' · ' + group.heading : '');
+      panel.file.title = image.path || image.src || '';
+      const info = sizes(image) || {};
+      if (info.exists === false) { panel.img.removeAttribute('src'); gone(panel, '⚠ ' + String(info.error || 'no such file').replace(/^./, c => c.toUpperCase()), image.path || image.src); return; }
+      if (panel.failed === image.mapped) { gone(panel, '⚠ This image could not be loaded', image.path || image.src); return; }
+      panel.gone.hidden = true; panel.img.hidden = false;
+      panel.img.alt = image.alt || image.file;
+      if (panel.img.getAttribute('src') !== image.mapped) { panel.img.style.visibility = 'hidden'; panel.img.src = image.mapped; }
+      layout(panel);
+    }
+    const warm = new Map();  // the neighbours' images, loading ahead of a step or a nudge
+    function preload() {
+      const want = new Set();
+      for (const panel of panels) {
+        const i = compareShown(model)[panel.k] >= 0 ? compareShown(model)[panel.k] : model.position + (model.offsets[panel.k] || 0);
+        for (const j of [i - 1, i + 1]) { const image = sets[panel.g].images[j]; if (image?.mapped) want.add(image.mapped); }
+      }
+      for (const url of want) if (!warm.has(url)) { const probe = new win.Image(); probe.decoding = 'async'; probe.src = url; warm.set(url, probe); }
+      if (warm.size > 48) for (const url of [...warm.keys()]) { if (warm.size <= 24) break; if (!want.has(url)) warm.delete(url); }
+    }
+    function paint() {
+      if (closed) return;
+      const {lo, hi} = compareRange(model);
+      stepPos.textContent = (model.position - lo + 1) + ' / ' + (hi - lo + 1);
+      stepPos.title = 'Step ' + (model.position - lo + 1) + ' of ' + (hi - lo + 1) + ': each panel shows its own image there';
+      prev.disabled = model.position <= lo; next.disabled = model.position >= hi;
+      align.hidden = !model.offsets.some(Boolean);
+      chipButtons.forEach((chip, g) => {
+        const k = picks.indexOf(g);
+        chip.setAttribute('aria-pressed', String(k >= 0));
+        chip.replaceChildren(...(k >= 0 ? [make('span', 'glimpse-cmp-chip-k', String(k + 1))] : []), doc.createTextNode(sets[g].label + ' '), make('span', 'glimpse-cmp-chip-n', String(sets[g].images.length)));
+      });
+      for (const panel of panels) paintPanel(panel);
+      root.dataset.zoomed = String(view.zoom != null);
+      preload();
+    }
+
+    // A panel: a drag pans every panel together (when the image is larger than its panel), the wheel zooms them all at
+    // the pointer, a click (no drag) opens that image in the ordinary lightbox.
+    function centreRange(g, axis) {
+      const V = axis === 'x' ? g.view.width : g.view.height, d = axis === 'x' ? g.width : g.height;
+      return d <= V ? [0.5, 0.5] : [V / 2 / d, 1 - V / 2 / d];
+    }
+    const clampTo = (value, [a, b]) => Math.max(a, Math.min(b, value));
+    function zoomAt(panel, factor, clientX, clientY) {
+      const g = panel.geometry;
+      if (!g) return;
+      const rect = panel.view.getBoundingClientRect(), mx = clientX - rect.left, my = clientY - rect.top;
+      const px = (mx - g.left) / g.width, py = (my - g.top) / g.height, floor = minFit();
+      const to = Math.min(ZOOM_MAX, g.scale * factor);
+      if (factor < 1 && to <= floor * 1.001) { view.zoom = null; view.cx = view.cy = 0.5; layoutAll(); return; }
+      const dw = g.natural.width * to, dh = g.natural.height * to;
+      view.zoom = to;
+      const after = {view: g.view, width: dw, height: dh};
+      view.cx = clampTo((g.view.width / 2 - mx) / dw + px, centreRange(after, 'x'));
+      view.cy = clampTo((g.view.height / 2 - my) / dh + py, centreRange(after, 'y'));
+      layoutAll();
+    }
+    function wirePanel(panel) {
+      let drag = null;
+      panel.view.addEventListener('pointerdown', event => {
+        if (event.button) return;
+        event.preventDefault();
+        try { panel.view.setPointerCapture?.(event.pointerId); } catch (_) { /* the drag still works over the panel */ }
+        drag = {id: event.pointerId, x: event.clientX, y: event.clientY, cx: view.cx, cy: view.cy, moved: false};
+      });
+      panel.view.addEventListener('pointermove', event => {
+        if (!drag || drag.id !== event.pointerId) return;
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y, g = panel.geometry;
+        if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+        drag.moved = true; panel.view.classList.add('dragging');
+        if (!g || view.zoom == null && g.width <= g.view.width && g.height <= g.view.height) return;
+        view.cx = clampTo(drag.cx - dx / g.width, centreRange(g, 'x'));
+        view.cy = clampTo(drag.cy - dy / g.height, centreRange(g, 'y'));
+        layoutAll();
+      });
+      const finish = event => {
+        if (!drag || drag.id !== event.pointerId) return;
+        const click = !drag.moved && event.type === 'pointerup';
+        drag = null; panel.view.classList.remove('dragging');
+        if (click) openImage(panel);
+      };
+      for (const type of ['pointerup', 'pointercancel']) panel.view.addEventListener(type, finish);
+      panel.view.addEventListener('wheel', event => {
+        if (!panel.geometry) return;
+        event.preventDefault();
+        zoomAt(panel, event.deltaY < 0 ? 1.2 : 1 / 1.2, event.clientX, event.clientY);
+      }, {passive: false});
+      panel.img.addEventListener('load', () => { if (panel.failed === panel.img.getAttribute('src')) panel.failed = null; layout(panel); });
+      panel.img.addEventListener('error', () => { if (!panel.img.getAttribute('src')) return; panel.failed = panel.img.getAttribute('src'); paintPanel(panel); });
+    }
+    function buildPanels() {
+      panels = picks.map((g, k) => {
+        const group = sets[g], panel = {g, k, failed: null, geometry: null};
+        panel.section = make('section', 'glimpse-cmp-panel');
+        panel.section.dataset.panel = String(k); panel.section.dataset.group = String(g);
+        const head = make('div', 'glimpse-cmp-head'), name = make('span', 'glimpse-cmp-name', group.label);
+        name.title = group.heading || group.label;
+        panel.back = button('‹', 'Nudge this panel back one image (the others stay)', () => act('nudge-prev', k), 'glimpse-cmp-nudge');
+        panel.pos = make('span', 'glimpse-cmp-pos');
+        panel.fwd = button('›', 'Nudge this panel on one image (the others stay)', () => act('nudge-next', k), 'glimpse-cmp-nudge');
+        panel.off = make('span', 'glimpse-cmp-off');
+        head.append(name, panel.back, panel.pos, panel.fwd, panel.off);
+        panel.view = make('div', 'glimpse-cmp-view');
+        panel.view.title = 'Click: this image in the lightbox · drag: pan every panel · wheel: zoom every panel';
+        panel.img = make('img', 'glimpse-cmp-img');
+        panel.img.decoding = 'async'; panel.img.draggable = false; panel.img.alt = '';
+        panel.gone = make('div', 'glimpse-cmp-gone'); panel.gone.hidden = true;
+        panel.view.append(panel.img, panel.gone);
+        const foot = make('div', 'glimpse-cmp-foot');
+        panel.caption = make('div', 'glimpse-cmp-caption'); panel.titleLine = make('div', 'glimpse-cmp-titleline'); panel.file = make('div', 'glimpse-cmp-file');
+        foot.append(panel.caption, panel.titleLine, panel.file);
+        panel.section.append(head, panel.view, foot);
+        wirePanel(panel);
+        return panel;
+      });
+      box.style.setProperty('--glimpse-cmp-n', String(panels.length));
+      box.replaceChildren(...panels.map(panel => panel.section));
+    }
+    // A chip: its group in or out (comparePick); each group keeps its nudge while it is out; the step stays in range.
+    function pickGroup(g) {
+      const now = comparePick(picks, g);
+      if (now.join() === picks.join()) return;
+      picks.forEach((x, k) => nudges.set(x, model.offsets[k] || 0));
+      picks = now;
+      const next = {lengths: picks.map(x => sets[x].images.length), offsets: picks.map(x => nudges.get(x) || 0), position: model.position};
+      const {lo, hi} = compareRange(next);
+      model = {...next, position: Math.max(lo, Math.min(hi, next.position))};
+      buildPanels(); paint();
+    }
+    function openImage(panel) {
+      const {image} = shownImage(panel);
+      if (!image || panel.gone.hidden === false) return;
+      if (typeof opts.onOpen === 'function') opts.onOpen(image.index, image);
+      else open(sets, {sizes, start: image.index, fullscreenElement: opts.fullscreenElement});
+    }
+    function zoomBy(factor) {
+      const base = view.zoom ?? (Number.isFinite(minFit()) ? minFit() : 1), floor = minFit();
+      const to = Math.min(ZOOM_MAX, base * factor);
+      view.zoom = factor < 1 && Number.isFinite(floor) && to <= floor * 1.001 ? null : to;
+      if (view.zoom == null) view.cx = view.cy = 0.5;
+      layoutAll();
+    }
+    function toggleFullscreen() {
+      if (doc.fullscreenElement) { doc.exitFullscreen?.().catch?.(() => {}); return; }
+      (opts.fullscreenElement || doc.documentElement).requestFullscreen?.().then(() => { fullscreenEntered = true; layoutAll(); }, () => {});
+    }
+    function act(action, panel) {
+      switch (action) {
+        case 'next': case 'prev': case 'first': case 'last': case 'align': case 'nudge-next': case 'nudge-prev':
+          model = compareStep(model, action, panel); paint(); break;
+        case 'zoom-in': zoomBy(1.5); break;
+        case 'zoom-out': zoomBy(1 / 1.5); break;
+        case 'zoom-fit': view.zoom = null; view.cx = view.cy = 0.5; layoutAll(); break;
+        case 'zoom-actual': view.zoom = 1; layoutAll(); break;
+        case 'chrome': root.classList.toggle('glimpse-cmp--bare'); layoutAll(); break;
+        case 'fullscreen': if (doc.fullscreenEnabled) toggleFullscreen(); break;
+        case 'close': close(); break;
+        default: return false;
+      }
+      return true;
+    }
+    // The keys are every panel's; a lightbox opened over the viewer has them while it is open.
+    const onKey = event => {
+      if (closed || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || doc.querySelector('.pswp')) return;
+      if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      if (act(compareKey(event.key))) event.preventDefault();
+    };
+    const onResize = () => layoutAll();
+    const resized = win.ResizeObserver ? new win.ResizeObserver(onResize) : null;
+    let entry = null;
+    function close() {
+      if (closed) return;
+      closed = true;
+      doc.removeEventListener('keydown', onKey);
+      win.removeEventListener?.('resize', onResize);
+      resized?.disconnect();
+      entry?.release();
+      if (fullscreenEntered && doc.fullscreenElement) doc.exitFullscreen?.().catch?.(() => {});
+      root.remove();
+      opts.onImmersive?.(false);
+      opts.onClose?.();
+    }
+    doc.body.append(root);
+    buildPanels();
+    paint();
+    doc.addEventListener('keydown', onKey);
+    win.addEventListener?.('resize', onResize);
+    resized?.observe(box);
+    root.focus?.({preventScroll: true});
+    if (opts.history !== false) entry = backEntry('glimpseCompare', close);
+    opts.onImmersive?.(true);
+    return {
+      element: root,
+      get picks() { return [...picks]; },
+      get model() { return {lengths: [...model.lengths], offsets: [...model.offsets], position: model.position}; },
+      get view() { return {...view}; },
+      // what each panel shows: its group, its image's index in the group (-1: none) and the image
+      shown: () => panels.map(panel => ({group: panel.g, ...shownImage(panel)})),
+      act, pick: pickGroup, close, isOpen: () => !closed
+    };
+  }
+
   globalThis.GlimpseLightbox = Object.freeze({
     localPath, liveKind, fileName, fileCaption, groupLabel, groupImages, isImageOnly, keyAction,
-    mapImages, livePaths, expandLive, sheets, collect, blocks, imageOnly, markMissing, applySizes, wire, open
+    comparePicks, comparePick, compareRange, compareShown, compareStep, compareKey, compareGeometry,
+    mapImages, livePaths, expandLive, sheets, collect, blocks, imageOnly, markMissing, applySizes, wire, open, compare
   });
 })();
