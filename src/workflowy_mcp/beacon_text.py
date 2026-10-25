@@ -10,10 +10,10 @@ from fastmcp.server.middleware import Middleware
 #   id=beacon-text@BeaconFindingsTextMiddleware,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,beacon-writeback,
 #   kind=ast,
-#   comment=Pretty-prints only FastMCP's text copy of full Beacon findings/fix reports including check previews tags sync and snippet JSON; handlers structured payloads inputs and all non-Beacon content stay unchanged.,
+#   comment=Pretty-prints only FastMCP's text copy of full Beacon findings/fix reports including check previews tags sync snippet JSON and extraction-error evidence; handlers structured payloads inputs and all non-Beacon content stay unchanged.,
 # ]
 class BeaconFindingsTextMiddleware(Middleware):
-    """Format the display copy, never the handler's or structured JSON payload."""
+    """Format full reports/errors for display, never their structured JSON payload."""
 
     async def on_call_tool(self, context, call_next):
         result = await call_next(context)
@@ -22,6 +22,7 @@ class BeaconFindingsTextMiddleware(Middleware):
             return result
         if payload.get("operation") not in {
             "beacon.check", "beacon.fix", "beacon.tags.ensure", "beacon.tags.remove", "beacon.sync_node",
+            "beacon.snippet",
         } and "findings" not in payload:
             return result
         content = []

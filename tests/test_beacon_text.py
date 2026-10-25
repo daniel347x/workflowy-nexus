@@ -108,10 +108,13 @@ def test_full_beacon_reports_are_pretty_only_in_fastmcp_text_copy():
     assert any(isinstance(item, BeaconFindingsTextMiddleware) for item in server.mcp.middleware)
 
 
-@pytest.mark.parametrize("operation", ["beacon.fix", "beacon.tags.ensure", "beacon.tags.remove", "beacon.sync_node", None])
+@pytest.mark.parametrize("operation", ["beacon.fix", "beacon.tags.ensure", "beacon.tags.remove", "beacon.sync_node", "beacon.snippet", None])
 def test_all_full_findings_surfaces_preserve_structured_data_and_framing(operation):
     payload = ({"operation": operation, "detail": {"dry_run": True, "findings": [_finding()]}}
                if operation else {"text": "raw source", "findings": [_finding()]})
+    if operation == "beacon.snippet":
+        payload = {"operation": operation, "error": {"code": "source_extraction_failed",
+                   "extra": {"findings": [_finding("error")], "observed": {"file_sha256": "abc"}}}}
     result = ToolResult(content=[TextContent(type="text", text=json.dumps(payload)),
                                  TextContent(type="text", text="separate advisory")],
                         structured_content=payload, meta={"witness": "kept"}, is_error=True)
