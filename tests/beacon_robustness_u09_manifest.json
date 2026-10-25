@@ -621,11 +621,11 @@
           "qualname": "WorkFlowyClientNexus.refresh_file_node_beacons",
           "range": [
             16738,
-            17468
+            17479
           ],
-          "body_sha256": "1ab685db30abea686626d0d4f0bcf952b2cc9746bc2b487dcd3bc3f4040b2ea7",
-          "sha256": "079b102547b172dbea2b9fe6abe12d93f867da4a85b8a57c263e88b7cf7f318e",
-          "ast_sha256": "a3832fde1675601eb892cf1f4f44236baf2e1132b199a4465d3dc20f5b329610"
+          "body_sha256": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
+          "sha256": "70f5cd74d3fc811acc63b59cce37427015d912cc0e78f3f1689293b6b1a659d4",
+          "ast_sha256": "fc49ebf6ceb0546b296fdd4780866558540221ef583872fa38f57c2cf28611dd"
         }
       },
       "disposition": "byte-identical"
@@ -682,8 +682,8 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.update_beacon_from_node",
           "range": [
-            17477,
-            17520
+            17488,
+            17531
           ],
           "body_sha256": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
           "sha256": "adaaf6dcc58f8985a83e9b2f6bf237739b16639d4cef62ad174cb125b1d140e2",
@@ -867,8 +867,8 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_folder_cartographer_sync",
           "range": [
-            17620,
-            18408
+            17631,
+            18419
           ],
           "body_sha256": "a93a79479b8af1ea162377972909b804c20eb18290b63270ca60e2d3924af4a2",
           "sha256": "4e806144778354631db7b7d366f823ef84ddc9d5598094d91692758560d2f460",
@@ -15336,11 +15336,11 @@
         "kind": "ClassDef",
         "range": [
           7569,
-          18408
+          18419
         ],
-        "sha256": "2b9926cbf494e6a52aab797cf849b31de2c3f4568a06204b0b20963e0a062e0a",
-        "body_sha256": "a8392a5206c8197e1bb838bbf4509ac4842bb4c98286fd8a20ebd8ffd8a5a9f8",
-        "ast_sha256": "e2f8e3fa45945c5b15f35199fa0f959ea45803adc561f8e331168ce4f9b350df"
+        "sha256": "8e861bfab1f9b8ae4df0921e72b192e2cc97f5b8818d2bed3771656a5402fa29",
+        "body_sha256": "fc04a10d55199041f1e187bd9f137fea4c32d6ebd6bb4a99d67627fe6c97c9ca",
+        "ast_sha256": "97166bba48dd491babf7aceb046e140ee751df9df382ade22bbbc856eda12e82"
       },
       "disposition": "changed"
     },
@@ -15363,8 +15363,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          17589,
-          17611
+          17600,
+          17622
         ],
         "sha256": "79d5e711c517f6b02eec766d6865aaf215d6e5fdc24992f71fe8b46f6628abfd",
         "body_sha256": "65dd503615b051fedea096d9822d5fecc3a07121656dcbf45aa8772848e641d3",
@@ -15447,8 +15447,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          17560,
-          17580
+          17571,
+          17591
         ],
         "sha256": "e3917836fff8d47566ad54d82904f28c717934b18807f72305fdefe900a359bd",
         "body_sha256": "247f446ce64dfd595d85cd4ef43e8adc6c4daad697b98bf6e2af4fc08c444429",
@@ -15476,8 +15476,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          17529,
-          17551
+          17540,
+          17562
         ],
         "sha256": "c76c87f657bba298fdb38047ea3f4c84b45e4032215dd03c38d3235d3f5d0787",
         "body_sha256": "3fdf7620bfabc9057502e49bf5005099b3a4160b6d70afbff31c163a46006772",

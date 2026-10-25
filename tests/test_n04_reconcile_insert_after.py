@@ -1184,7 +1184,17 @@ def _source_copy(module, owner, name, changes, extra_globals=None):
             f"N04 G1 mutant seam moved in {name}: {old!r} is not present exactly once "
             "-- re-point the counterfactual, never weaken it")
         source = source.replace(old, new, 1)
-    namespace = dict(vars(module))
+    class LiveModuleGlobals(dict):
+        # A copied body must see preparation patches installed AFTER the copy,
+        # just as the real function does. A frozen globals snapshot can turn a
+        # missing fixture path into a false feature RED.
+        def __missing__(self, key):
+            try:
+                return getattr(module, key)
+            except AttributeError:
+                raise KeyError(key) from None
+    namespace = LiveModuleGlobals({key: vars(module)[key] for key in
+                                  ("__name__", "__package__", "__spec__") if key in vars(module)})
     namespace.update(extra_globals or {})
     exec(compile(source, f"<n04-g1-mutant:{name}>", "exec"), namespace)
     return namespace[name]
@@ -1253,8 +1263,8 @@ N04_MUTANTS = {
     "conclude-after-bare": lambda mp: mp.setattr(
         acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
         _source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", [(
-            "            await conclude_create_parent(parent_uuid)\n            if not identifiers:",
-            "            pass\n            if not identifiers:",
+            "                await conclude_create_parent(parent_uuid)\n                if not identifiers:",
+            "                pass\n                if not identifiers:",
         )])),
     "conclude-after-move": lambda mp: mp.setattr(
         driver, "reconcile_tree", _source_copy(driver, driver, "reconcile_tree", [(
@@ -1334,4 +1344,7 @@ def test_n04_named_mutants_turn_their_witnesses_red(tmp_path_factory, mutant, wi
     # A fixture/setup defect must never masquerade as RED: the same witness
     # must succeed after restoration, on a fresh offline account.
     with pytest.MonkeyPatch.context() as restored:
+        # Exercise the copier on restoration too, not only the original body.
+        restored.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
+            _source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", []))
         witness(tmp_path_factory.mktemp("restored-" + mutant), restored, **kwargs)

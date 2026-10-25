@@ -16733,7 +16733,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Retains failed source scopes and executes the FILE reconcile under the caller's grant; singleton and maximal k-runs share verified insert-after while unavailable acceleration takes bare v1. A1 never resends a verified prefix; concluded parent segments and saved work retain J attribution.,
+    #   comment=Retains failed source scopes and executes the FILE reconcile under the caller's grant; each identifiable k-run selects before Layer C so unavailable acceleration stays bare v1. Endpoint-only A1 and all failures retain verified prefixes; concluded segments preserve J attribution.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16758,8 +16758,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           ``workflowy_move_reconcile.reconcile_tree``.
         - Invokes ``reconcile_tree(...)`` with create/update/delete/move wrappers
           to apply an incremental plan for this FILE node (no full rebuild).
-          Eligible sibling runs use one verified insert vector per unique-
-          fingerprint subrun; fresh-parent descendants remain sequential v1.
+          Eligible sibling runs use one verified insert vector per identifiable
+          subrun, selected separately so degradation between repeats stays bare
+          v1; fresh-parent descendants remain sequential v1.
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
         - Joins data-only facts, hierarchy, source hygiene/parse and sequential
@@ -17094,6 +17095,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             error.reconcile_create_result = result_data()
                             raise
 
+                def retain_prefix(error):
+                    nonlocal witness
+                    prefix = active_create.verified_prefix
+                    witness = active_create._latest
+                    physical.extend("after" for _ in prefix)
+                    # No await here: preserve the original failure even when
+                    # progress reporting would observe cancellation again.
+                    for node in prefix:
+                        identifiers.append(node.id)
+                        stats["nodes_created"] += 1
+                        stats["api_calls"] += 1
+                        if not dry_run:
+                            _carto_pending["nodes_created"] += 1
+                    if identifiers:
+                        error.reconcile_create_result = result_data()
+
                 requests = []
                 for data in run.items:
                     explicit_top = data.get("_position_hint") == "top"
@@ -17107,10 +17124,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             await _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
                         except Exception:
                             pass
-                selection = (self._insert_capability.select_for_insert()
+                # Identity boundaries are shared with Layer C; select anew before
+                # every subrun so unavailability never buys a verification GET.
+                for group in TransitionCreateTransaction.identifiable_runs(self, requests):
+                    requests = list(group)
+                    previous_count = len(identifiers)
+                    selection = (self._insert_capability.select_for_insert()
                         if region is not None and run.placement == "after" and usable_predecessor
                         and all(req.layoutMode in (None, "bullets") for req in requests) else None)
-                if selection is not None and selection.transport == "llm":
+                    if selection is not None and selection.transport == "llm":
                         try:
                             if active_create_parent != parent_uuid:
                                 await conclude_create_parent(None)
@@ -17127,6 +17149,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             except RateLimitError as error:
                                 if not (getattr(error, "llm_endpoint_429", False)
                                         and getattr(error, "llm_dispatch_started", False)):
+                                    retain_prefix(error)
                                     raise
                                 # A repeated-fingerprint subrun may already be
                                 # verified. Never resend that current-call prefix.
@@ -17145,19 +17168,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 await conclude_create_parent(parent_uuid)
                                 break
                             except BaseException as error:
-                                prefix = active_create.verified_prefix
-                                witness = active_create._latest
-                                physical.extend("after" for _ in prefix)
-                                # Counters are retained even if the progress await
-                                # observes cancellation again; never count an attempt.
-                                for node in prefix:
-                                    identifiers.append(node.id)
-                                    stats["nodes_created"] += 1
-                                    stats["api_calls"] += 1
-                                    if not dry_run:
-                                        _carto_pending["nodes_created"] += 1
-                                if identifiers:
-                                    error.reconcile_create_result = result_data()
+                                retain_prefix(error)
                                 raise
                             else:
                                 witness = verified.order_witness
@@ -17167,24 +17178,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 outcome = "llm_committed" if verified.transport == "llm" else "llm_absent_then_v1"
                                 await account(verified.created_nodes)
                                 break
-                        if len(identifiers) == len(run.items):
-                            return result_data()
+                        if len(identifiers) > previous_count:
+                            continue
                     # Unavailable/no-grant/boundary work is today's bare v1,
                     # without a transaction baseline or mandatory-list surcharge.
-                await conclude_create_parent(parent_uuid)
-                if not identifiers:
-                    witness = None
-                for req in requests:
-                    try:
-                        node = await self.create_node(req, _internal_call=True, fetch_created_node=False)
-                    except BaseException as error:
-                        if identifiers:
-                            error.reconcile_create_result = result_data()
-                        raise
-                    physical.append(req.position)
-                    debt = debt or run.placement == "after"
-                    outcome = "v1_order_debt" if debt else "v1_boundary"
-                    await account((node,))
+                    await conclude_create_parent(parent_uuid)
+                    if not identifiers:
+                        witness = None
+                    for req in requests:
+                        try:
+                            node = await self.create_node(req, _internal_call=True, fetch_created_node=False)
+                        except BaseException as error:
+                            if identifiers:
+                                error.reconcile_create_result = result_data()
+                            raise
+                        physical.append(req.position)
+                        debt = debt or run.placement == "after"
+                        outcome = "v1_order_debt" if debt else "v1_boundary"
+                        await account((node,))
                 return result_data()
 
             async def update_wrapper(node_uuid: str, data: dict) -> None:

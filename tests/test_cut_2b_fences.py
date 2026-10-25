@@ -83,7 +83,7 @@ J_PINS = {
     "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
     "srv._run_carto_bulk_visible_apply_job": "93cbf2bff5bc6ad3c9a69ac05d3f39cada20454cae6c59c7c6f8039ffe994fa2",
     "srv._carto_task_terminal_payload": "e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6",
-    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "1ab685db30abea686626d0d4f0bcf952b2cc9746bc2b487dcd3bc3f4040b2ea7",
+    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
     "acn._prepare_carto_source_file": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",

@@ -206,10 +206,10 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller-held singleton and k-run transaction on one verifier; partitions only repeated fingerprints, retains current-call verified prefixes and joins mandatory verification before cancellation or fallback.,
+#   comment=Caller-held singleton and k-run transaction on one verifier; shares pure fingerprint partitioning with the caller's preselection, retains current-call prefixes and joins verification before cancellation or fallback.,
 # ]
 class TransitionCreateTransaction:
-    """Shared singleton/k handoff with current baselines and current-call prefixes."""
+    """Shared singleton/k handoff and pure identity partitions for caller selection."""
     def __init__(self, client, parent_id, held_region: MutationRegionGrant, *, transaction_id=None,
                  parent_region, governance_coverage_hint=None):
         """Receive an explicit child-set request and its caller-owned covering grant."""
@@ -376,6 +376,24 @@ class TransitionCreateTransaction:
         """Singleton compatibility name; no independent execution or verifier."""
         return await self.create_many((request,), placement, selection=selection)
 
+    @staticmethod
+    def identifiable_runs(client, requests):
+        """Pure canonical repeat partition, shared with the loop-side selector."""
+        requests = tuple(requests)
+        if len(requests) <= 1:
+            return (requests,) if requests else ()
+        groups, start, seen = [], 0, set()
+        for index, request in enumerate(requests):
+            fingerprint = _content(
+                html.unescape(client.encode_for_workflowy_api(request.name, "name", operation="create")),
+                client.encode_for_workflowy_api(request.note, "note", operation="create"))
+            if fingerprint in seen:
+                groups.append(requests[start:index])
+                start, seen = index, set()
+            seen.add(fingerprint)
+        groups.append(requests[start:])
+        return tuple(groups)
+
     async def create_many(self, requests, placement: PlacementIntent, *, selection=None) -> TransitionCreateResult:
         """Send maximal unique-fingerprint subruns; retain only this call's prefix.
 
@@ -388,30 +406,15 @@ class TransitionCreateTransaction:
             requests = tuple(request.model_copy(deep=True) for request in requests)
             if not requests:
                 raise ValueError("N04 create_many requires a nonempty run")
-            if len(requests) == 1:
-                selected, selection = selection, None
-                return await self._create_run(requests, placement, selection=selected)
-            start, seen = 0, set()
             result, debt, transport = None, False, "llm"
-            for index, request in enumerate(requests):
-                fingerprint = _content(
-                    html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create")),
-                    self.client.encode_for_workflowy_api(request.note, "note", operation="create"))
-                if fingerprint in seen:
-                    selected, selection = selection, None
-                    result = await self._create_run(requests[start:index], placement, selection=selected)
-                    debt = debt or result.reorder_required
-                    if result.transport == "v1":
-                        transport = "v1"
-                    if placement.kind == "after":
-                        placement = PlacementIntent.after(result.created_ids[-1])
-                    start, seen = index, set()
-                seen.add(fingerprint)
-            selected, selection = selection, None
-            result = await self._create_run(requests[start:], placement, selection=selected)
-            debt = debt or result.reorder_required
-            if result.transport == "v1":
-                transport = "v1"
+            for group in self.identifiable_runs(self.client, requests):
+                selected, selection = selection, None
+                result = await self._create_run(group, placement, selection=selected)
+                debt = debt or result.reorder_required
+                if result.transport == "v1":
+                    transport = "v1"
+                if placement.kind == "after":
+                    placement = PlacementIntent.after(result.created_ids[-1])
             return TransitionCreateResult(CreateClassification.COMMITTED, transport, self.verified_prefix,
                                           result.order_witness, debt)
         finally:

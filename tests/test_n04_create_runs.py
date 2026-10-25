@@ -1,4 +1,4 @@
-"""N04 G1 Layer-C faces: real held grants, governed fake HTTP, source copies."""
+"""N04 singleton/k faces: real grants, governed fake HTTP and source copies."""
 import asyncio
 import ast
 import inspect
@@ -582,7 +582,7 @@ def test_t07_new_nodes_children_stay_nonrecursive_bare_v1(tmp_path, monkeypatch)
     assert run.account.contents(parent) == [("child_one", ""), ("child_two", "")]
 
 
-@pytest.mark.parametrize("damage", ["item_zero", "split_run", "no_partition", "ignore_run_order", "drop_prefix", "short_tail", "partial_is_absent"])
+@pytest.mark.parametrize("damage", ["item_zero", "split_run", "no_partition", "ignore_run_order", "drop_prefix", "short_tail", "partial_is_absent", "uninstalled_suffix"])
 def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
     """Meaningful assertion RED, then the identical restored real-path witness."""
     from test_n04_reconcile_insert_after import _source_copy
@@ -590,9 +590,9 @@ def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
         if damage == "item_zero":
             _damage(mp, "_attempt", "placement.predecessor_uuid, requests,", "placement.predecessor_uuid, requests[:1],")
         elif damage == "split_run":
-            _damage(mp, "create_many", "if fingerprint in seen:", "if seen:")
+            _damage(mp, "identifiable_runs", "if fingerprint in seen:", "if seen:")
         elif damage == "no_partition":
-            _damage(mp, "create_many", "if fingerprint in seen:", "if False:")
+            _damage(mp, "identifiable_runs", "if fingerprint in seen:", "if False:")
         elif damage == "drop_prefix":
             _damage(mp, "_verify", "self.verified_prefix += tuple(", "discarded = tuple(")
         elif damage == "short_tail":
@@ -604,6 +604,10 @@ def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
             mp.setattr(tc, "classify_create_run", _source_copy(tc, tc, "classify_create_run", [(
                 'return AttemptClassification(ambiguous, post, detail="nonunique_or_unexpected_additions")',
                 'return AttemptClassification(CreateClassification.CONCLUSIVELY_ABSENT, post)')]))
+        elif damage == "uninstalled_suffix":
+            from workflowy_mcp.client import carto_reconcile_cpu as cpu
+            mp.setattr(cpu, "_adopt_create_order", _source_copy(cpu, cpu, "_adopt_create_order", [(
+                '            if identifier not in order:\n                # A run\'s verified prefix is installed one source row at a time.\n                continue\n', '')]))
         else:
             mp.setattr(tc, "classify_create_run", _source_copy(tc, tc, "classify_create_run", [(
                 "if projected[first:first + len(created_ids)] != created_ids:", "if False:")]))
@@ -617,6 +621,8 @@ def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
         witness = test_t07_repeat_boundary_is_maximal_and_preserves_all_nodes
     elif damage == "drop_prefix":
         witness = test_t11_fallback_failure_retains_only_verified_prefix
+    elif damage == "uninstalled_suffix":
+        witness = lambda path, mp: test_t08_a1_and_unknown_outcomes_on_runs(path, mp, [429, 429], 2)
     else:
         witness = lambda path, mp: test_t07_maximal_run_is_one_ordered_insert(path, mp, 9, False)
     with pytest.MonkeyPatch.context() as mp:
@@ -625,3 +631,183 @@ def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
             witness(tmp_path / "damaged", mp)
     with pytest.MonkeyPatch.context() as mp:
         witness(tmp_path / "restored", mp)
+
+
+@pytest.mark.parametrize("geometry_name,count,index", [("app_js_scattered", 9, 5), ("server_py_group", 3, 128)])
+def test_t07_named_large_parent_contiguous_run(tmp_path, monkeypatch, geometry_name, count, index):
+    import test_n04_reconcile_insert_after as h
+    original = getattr(h, geometry_name)()
+    nodes, new_indices = [], []
+    for i, row in enumerate(original.rows):
+        nodes.append(h._node(row["name"], handle=row["id"]))
+        if i == index:
+            for added in range(count):
+                new_indices.append(len(nodes))
+                nodes.append(h._node(f"run_{added}"))
+    geometry = h.Geometry(nodes, original.rows, [node["name"] for node in nodes], new_indices)
+    run = h.run_refresh(tmp_path, monkeypatch, geometry=geometry)
+    run.assertion_prelude()
+    assert run.account.counts["llm_ops"] == 1 and run.account.counts["llm_items"] == count
+    assert run.account.counts["move_top"] == 0
+    assert run.account.contents() == [(name, "") for name in geometry.expected_names]
+
+
+def _diagnostic_run_witness(tmp_path, monkeypatch, *, damage=False):
+    import test_n04_reconcile_insert_after as h
+    from workflowy_mcp.client import carto_reconcile_cpu as cpu
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    entries = []
+    changes = [("e = dict(entry)", "e = dict(entry); _n04_entries.append(dict(e))")]
+    if damage:
+        changes.append(('"op": "create",\n                                "status": "completed"',
+                        '"op": "create",\n                                "status": "started"'))
+    copied = h._source_copy(cpu, cpu, "_reconcile_steps", changes, extra_globals={"_n04_entries": entries})
+    monkeypatch.setattr(driver, "_reconcile_steps", copied)
+    run = h.run_refresh(tmp_path, monkeypatch, geometry=_run_geometry(["one", "two", "three"]))
+    run.assertion_prelude()
+    started = [entry for entry in entries if entry.get("op") == "create" and entry["status"] == "started"]
+    completed = [entry for entry in entries if entry.get("op") == "create" and entry["status"] == "completed"]
+    assert len(started) == len(completed) == 3
+    assert [entry["source_path"] for entry in started] == [[1], [2], [3]]
+    assert [entry["source_path"] for entry in completed] == [[1], [2], [3]]
+    assert [entry["node_id"] for entry in completed] == run.account.created
+
+
+def test_t11_run_keeps_each_node_diagnostic_pair_and_source_path(tmp_path, monkeypatch):
+    _diagnostic_run_witness(tmp_path, monkeypatch)
+
+
+def test_t11_diagnostic_pair_source_copy_red_then_green(tmp_path):
+    with pytest.MonkeyPatch.context() as mp:
+        with pytest.raises(AssertionError):
+            _diagnostic_run_witness(tmp_path / "damaged", mp, damage=True)
+    with pytest.MonkeyPatch.context() as mp:
+        _diagnostic_run_witness(tmp_path / "restored", mp)
+
+
+def test_t11_absent_run_then_v1_cancel_keeps_the_verified_prefix(tmp_path, monkeypatch):
+    import test_n04_reconcile_insert_after as h
+    class CancelSecond(h.FakeAccount):
+        def _v1_create(self, request):
+            if self.counts["v1_create"] == 1:
+                self.cancel = asyncio.CancelledError("known-unsent second fallback item")
+                raise self.cancel
+            return super()._v1_create(request)
+    account = CancelSecond()
+    account.llm_script = [404]
+    geometry = _run_geometry(["one", "two", "three"])
+    run = h.run_refresh(tmp_path, monkeypatch, geometry=geometry, account=account)
+    assert run.error is account.cancel
+    evidence = getattr(run.error, "reconcile_create_result", None)
+    assert evidence is not None and evidence.created_ids == (account.created[0],)
+    assert geometry.source_nodes[1]["id"] == account.created[0]
+    assert not geometry.source_nodes[2].get("id")
+    assert h.FILE in run.client._capture_view_and_dirty()[1]
+    assert account.counts["llm_ops"] == account.counts["v1_create"] == 1
+    assert account.counts["move_top"] == 0
+
+
+@pytest.mark.parametrize("seam", ["first_candidate", "a1", "v1_unknown"])
+def test_t06_shared_engine_retains_n03_counterfactual_teeth(tmp_path, seam):
+    """Retargeted N03 source copies reach the actual engine, not its delegate."""
+    import test_n03_transition_create as n03
+    import test_n04_reconcile_insert_after as h
+    def witness(path, mp):
+        recovery = []
+        async def schedule():
+            recovery.append("fresh recovery scheduled")
+        mp.setattr(tc, "_request_recovery", schedule)
+        if seam == "first_candidate":
+            baseline = tc._order(PARENT, [n03.row(PREDECESSOR, "left", 100)])
+            evidence = {"recognized": True, "rows": [n03.row(PREDECESSOR, "left", 100),
+                n03.row(n03.CREATED, "ours", 200), n03.row(n03.GUI, "ours", 300)]}
+            result = tc.classify_create_attempt(PARENT, baseline, evidence, "ours", "",
+                                                PlacementIntent.after(PREDECESSOR))
+            assert result.classification == tc.CreateClassification.AMBIGUOUS
+        elif seam == "a1":
+            n03.test_a1_listing_auth_propagates_original_without_barrier(path, recovery)
+        else:
+            n03.test_final_v1_unknown_outcome_still_takes_mandatory_listing(path, mp, "network")
+    with pytest.MonkeyPatch.context() as mp:
+        if seam == "first_candidate":
+            mp.setattr(tc, "classify_create_run", h._source_copy(tc, tc, "classify_create_run", [(
+                "any(len(matches) != 1 for matches in matching)", "any(not matches for matches in matching)")]))
+        elif seam == "a1":
+            _damage(mp, "_attempt", "original_auth = response.response", "await self.client._handle_response(response.response)")
+        else:
+            _damage(mp, "_attempt", 'if transport == "llm" and not stage.dispatch_started:',
+                    'if transport != "llm" or not stage.dispatch_started:')
+        with pytest.raises(AssertionError):
+            witness(tmp_path / "damaged", mp)
+    with pytest.MonkeyPatch.context() as mp:
+        witness(tmp_path / "restored", mp)
+
+
+def _degraded_repeat_witness(tmp_path, monkeypatch):
+    import test_n04_reconcile_insert_after as h
+    geometry = _run_geometry(["a", "b", "a", "c"])
+    account = h.FakeAccount()
+    account.llm_script = ["malformed"]  # first subrun committed; capability degraded
+    run = h.run_refresh(tmp_path, monkeypatch, geometry=geometry, account=account)
+    run.assertion_prelude()
+    assert account.contents() == [(name, "") for name in geometry.expected_names]
+    assert account.counts["llm_ops"] == 1 and account.counts["v1_create"] == 2
+    assert account.counts["list"] == 1, "unavailable next subrun took Layer-C verification reads"
+    assert account.counts["move_top"] == 6
+
+
+def test_t08_unavailable_between_identifiable_subruns_is_bare_v1(tmp_path, monkeypatch):
+    _degraded_repeat_witness(tmp_path, monkeypatch)
+
+
+def test_t08_caller_repeat_partition_source_copy_red_then_green(tmp_path):
+    import test_n04_reconcile_insert_after as h
+    from workflowy_mcp.client import api_client_nexus as acn
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
+            h._source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", [(
+                "for group in TransitionCreateTransaction.identifiable_runs(self, requests):",
+                "for group in (tuple(requests),):")]))
+        with pytest.raises(AssertionError, match="unavailable next subrun"):
+            _degraded_repeat_witness(tmp_path / "damaged", mp)
+    with pytest.MonkeyPatch.context() as mp:
+        _degraded_repeat_witness(tmp_path / "restored", mp)
+
+
+def _rate_prefix_witness(tmp_path, monkeypatch):
+    import test_n04_reconcile_insert_after as h
+    class RateSecond(h.FakeAccount):
+        def _v1_create(self, request):
+            if self.counts["v1_create"] == 1:
+                if not hasattr(self, "failure"):
+                    self.failure = RateLimitError(retry_after=1)
+                raise self.failure
+            return super()._v1_create(request)
+    account = RateSecond()
+    account.llm_script = [404]
+    run = h.run_refresh(tmp_path, monkeypatch, geometry=_run_geometry(["one", "two", "three"]), account=account)
+    assert hasattr(account, "failure"), run.error
+    assert run.error is account.failure or run.error.__cause__ is account.failure
+    evidence = getattr(account.failure, "reconcile_create_result", None)
+    assert evidence is not None, "an untagged rate failure discarded the verified prefix"
+    assert evidence.created_ids == (account.created[0],)
+    assert account.counts["llm_ops"] == 1 and account.counts["v1_create"] == 1
+    assert not account.counts["move_top"]
+
+
+def test_t11_untagged_rate_keeps_prefix_without_a1_resend(tmp_path, monkeypatch):
+    _rate_prefix_witness(tmp_path, monkeypatch)
+
+
+def test_t11_rate_prefix_source_copy_red_then_green(tmp_path):
+    import test_n04_reconcile_insert_after as h
+    from workflowy_mcp.client import api_client_nexus as acn
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
+            h._source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", [(
+                "                                retain_prefix(error)\n",
+                "                                pass\n")]))
+        with pytest.raises(AssertionError, match="untagged rate failure discarded"):
+            _rate_prefix_witness(tmp_path / "damaged", mp)
+    with pytest.MonkeyPatch.context() as mp:
+        _rate_prefix_witness(tmp_path / "restored", mp)
