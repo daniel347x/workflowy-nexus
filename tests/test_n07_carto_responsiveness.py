@@ -162,9 +162,18 @@ async def _effect_and_threshold_fixture(env, ids, remaining):
     async def listed(parent):
         nodes, _ = await env.client.list_nodes(NodeListRequest(parentId=parent))
         return [node.model_dump(exclude_none=True) for node in nodes]
-    async def created(parent, data):
-        return (await env.client.create_node(NodeCreateRequest(name=data.get("name"), note=data.get("note"),
-            parent_id=parent, position="bottom"), _internal_call=True, fetch_created_node=False)).id
+    async def created(run):
+        """One plain N04 create run; the real client performs the bare-v1 insert."""
+        from workflowy_mcp.client.carto_reconcile_cpu import ReconcileCreateRun, ReconcileCreateResult
+        assert isinstance(run, ReconcileCreateRun), "reconcile must hand one plain create run"
+        position = "top" if run.placement == "top" else "bottom"
+        created_ids = []
+        for item in run.items:
+            created_ids.append((await env.client.create_node(NodeCreateRequest(
+                name=item.get("name"), note=item.get("note"), parent_id=run.parent_uuid,
+                position=position), _internal_call=True, fetch_created_node=False)).id)
+        return ReconcileCreateResult(tuple(created_ids), tuple(position for _ in created_ids),
+                                     outcome="v1_boundary")
     async def updated(node, data):
         await env.client.update_node(node, NodeUpdateRequest(name=data.get("name"), note=data.get("note")))
     for force in (False, True):

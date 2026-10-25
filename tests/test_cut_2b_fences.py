@@ -71,20 +71,26 @@ ALIASES = {
     "cjg": PACKAGE + "carto_job_governance.py",
     "ww": PACKAGE + "weave_worker.py",
 }
+# N04 G1 ([ap:TIGASU] §14.1): four of these bodies — srv's bulk executor, both
+# acn refresh bodies and mgp's inline phase 8 — are re-measured by the N04
+# gate's regeneration script after the production edit; the fifth changed body
+# (mgp.run_markdown_generate_pipeline) is manifest-only and has no entry here.
+# The remaining thirteen pins, the 17-key count and J_LAUNCHER_FULL stay exactly
+# as the historical 7afe1f4 measurement.
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
-    "srv._run_carto_bulk_visible_apply_job": "b3cbd7d9e242c5346bcbf3e49308d41b5ff15b8be4257a26fc68f574872bf281",
+    "srv._run_carto_bulk_visible_apply_job": "93cbf2bff5bc6ad3c9a69ac05d3f39cada20454cae6c59c7c6f8039ffe994fa2",
     "srv._carto_task_terminal_payload": "e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6",
-    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f",
+    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
     "acn._prepare_carto_source_file": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",
     "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
-    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff",
+    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "a93a79479b8af1ea162377972909b804c20eb18290b63270ca60e2d3924af4a2",
     "mgp._write_generated_markdown": "324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b",
-    "mgp._run_phase8_refresh_inline": "a80b6e7b83c15a7acb80bc311935fb98a1d4c65d3b83a7da5ea5e5099c390503",
+    "mgp._run_phase8_refresh_inline": "4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
     "srv._bulk_apply_per_file_inner_loop": "3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4",
     "srv.update_beacon_from_node": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
@@ -229,6 +235,7 @@ def _coherence_scope_offenders(sources, *, inventory=True):
         "refresh_authority.py::_write_claim_status": 1, "refresh_authority.py::_acquire_or_join": 1,
         "refresh_authority.py::_own_full_refresh": 1, "refresh_authority.py::run_compat_patch": 1,
         "epoch_publisher.py::publish_epoch": 1,
+        "transition_create.py::record_external_additions": 1,
     }
     if inventory and sites != expected and not os.environ.get("CUT2B_NEUTRALIZE_LOCK_INVENTORY"):
         offenders.append(f"coherence site inventory: {sites}")

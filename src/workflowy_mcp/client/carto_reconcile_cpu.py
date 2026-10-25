@@ -2,7 +2,8 @@
 
 No client, publisher, registry, task or arbitrary callback lives in this module.
 The generator is exclusively owned and advanced sequentially in empty-Context
-default-executor calls. Policy, source annotations and write order are unchanged.
+default-executor calls. CREATE consumes verified order; later phase policies
+and the dry-run plan shape remain unchanged.
 """
 from __future__ import annotations
 
@@ -14,6 +15,61 @@ from typing import Any, Dict, List, Optional, Iterable, Union
 
 
 Node = Dict
+
+
+@dataclass(frozen=True)
+class ReconcileCreateRun:
+    parent_uuid: str
+    items: tuple[dict, ...]
+    placement: str
+    predecessor_uuid: str | None = None
+    parent_created: bool = False
+
+
+@dataclass(frozen=True)
+class ReconcileCreateResult:
+    created_ids: tuple[str, ...]
+    physical_placements: tuple[str, ...]
+    ordered_child_ids: tuple[str, ...] = ()
+    priority_by_id: dict = field(default_factory=dict)
+    reorder_required: bool = False
+    outcome: str = "v1_boundary"
+
+
+# @beacon[
+#   id=mci-n04@adopt-create-order,
+#   slice_labels=ra-reconcile,
+#   kind=ast,
+#   comment=Adopts whole verified sibling order or actual v1 effects as each run-prefix row enters the private maps; imports no GUI content and publishes no predicted priorities.,
+# ]
+def _adopt_create_order(target, children, parent, result):
+    """Adopt observed order or actual boundary effects for the installed run prefix."""
+    tracked = children[parent]
+    if result.ordered_child_ids:
+        # Do not import GUI additions as tracked content/delete candidates.
+        order = [identifier for identifier in result.ordered_child_ids if identifier in tracked]
+        order.extend(identifier for identifier in tracked if identifier not in order)
+    else:
+        priorities = {}
+        for identifier in tracked:
+            value = target[identifier].get("priority")
+            if value is None:
+                value = (target[identifier].get("data") or {}).get("priority")
+            try:
+                priorities[identifier] = int(value)
+            except (TypeError, ValueError):
+                priorities[identifier] = 0
+        order = sorted(tracked, key=priorities.get)
+        for identifier, placement in zip(result.created_ids, result.physical_placements):
+            if identifier not in order:
+                # A run's verified prefix is installed one source row at a time.
+                continue
+            order.remove(identifier)
+            order.insert(0 if placement == "top" else len(order), identifier)
+    tracked[:] = order
+    # Private ranks only; never server priority predictions or cache writes.
+    for rank, identifier in enumerate(order):
+        target[identifier] = {**dict(target[identifier]), "priority": rank}
 
 
 @dataclass(frozen=True)
@@ -657,23 +713,56 @@ def _reconcile_steps(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.ensure_created-u4k9,
     #   role=reconcile_tree.ensure_created,
-    #   comment=Mechanically retained H decision body now advanced only in the data worker; typed requests return original loop-side results or exceptions in order.,
+    #   comment=Plans maximal eligible sibling after-runs including long tails before bare boundaries; accounts each verified node and adopts whole observed order without authority in the worker.,
     #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def ensure_created(nodes: List[Node], desired_parent: Optional[str], source_path_prefix: List[int] | None = None):
+        """Emit maximal after-runs before bare boundaries, then descend to children."""
         nonlocal create_count
         if source_path_prefix is None:
             source_path_prefix = []
 
-        for idx, n in enumerate(nodes):
+        new_indices = {i for i, node in enumerate(nodes) if not node.get('id') or node['id'] not in Map_T}
+        ordinary = lambda node: ((node.get('data') or {}).get('layoutMode') in (None, 'bullets')
+                                 and not node.get('_position_hint'))
+        after_indices = set()
+        for i in sorted(new_indices):
+            if not ordinary(nodes[i]):
+                continue
+            start = i
+            while start > 0 and start - 1 in new_indices and ordinary(nodes[start - 1]):
+                start -= 1
+            before = nodes[start - 1].get('id') if start else None
+            later_existing = any(j not in new_indices for j in range(i + 1, len(nodes)))
+            end = i + 1
+            while end < len(nodes) and end in new_indices and ordinary(nodes[end]):
+                end += 1
+            long_tail = end == len(nodes) and end - start >= 3
+            if before in Map_T and Parent_T.get(before) == desired_parent and (later_existing or long_tail):
+                after_indices.add(i)
+        # A3(a): one eligible segment precedes every bare-v1 create.
+        indices = sorted(after_indices) + [i for i in range(len(nodes)) if i not in after_indices]
+        parent_created = desired_parent in created_in_pass
+        parent_had_children = bool(Children_T.get(desired_parent))
+        leading = []
+        pending_results = {}
+        if not dry_run:
+            for i in range(len(nodes)):
+                if i not in new_indices or not (nodes[i].get('_position_hint') == 'top'
+                        or (ordinary(nodes[i]) and not parent_created and parent_had_children)):
+                    break
+                leading.append(i)
+            indices = [i for i in indices if i not in leading] + list(reversed(leading))
+        for idx in indices:
+            n = nodes[idx]
             # @beacon[
             #   id=carto-cancel@reconcile_tree.create_loop_cancel_check,
             #   role=reconcile_tree create loop cancellation check,
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=span,
             # ]
-            if (yield from _check_cancel(where="create")):
+            if idx not in pending_results and (yield from _check_cancel(where="create")):
                 return
             # @beacon-close[
             #   id=carto-cancel@reconcile_tree.create_loop_cancel_check,
@@ -684,6 +773,7 @@ def _reconcile_steps(
             (yield from log(f"   Checking if exists: {nid} (name: {node_name})"))
             if not nid or nid not in Map_T:
                 create_count += 1
+                pending_create_error = None
                 if dry_run:
                     new_id = nid or f"DRYRUN-CREATE-{create_count}"
                     (yield from log(f"      [DRY-RUN] Would CREATE '{node_name}' under parent {desired_parent} -> {new_id}"))
@@ -695,6 +785,7 @@ def _reconcile_steps(
                         'data': n.get('data'),
                         'completed': bool(n.get('completed', False)),
                         '_position_hint': n.get('_position_hint'),  # Pass through if present
+                        'source_path': tuple(current_path),
                     }
                     (yield from log(f"      >>> Payload prepared: name={payload.get('name')}, note_length={len(payload.get('note') or '')}, data={payload.get('data')}"))
 
@@ -704,7 +795,8 @@ def _reconcile_steps(
                         raise ValueError(f"Cannot create node '{node_name}' - desired_parent is None. Check parent_id in JSON.")
 
                     # Journal: node-level CREATE operation started.
-                    (yield from journal(
+                    if idx not in pending_results:
+                        (yield from journal(
                         {
                             "op": "create",
                             "status": "started",
@@ -717,10 +809,46 @@ def _reconcile_steps(
                                 "RESUMABILITY UNSAFE"
                             ),
                         }
-                    ))
+                        ))
 
                     try:
-                        new_id = (yield ReconcileRequest('create', (desired_parent, payload), {}))
+                        predecessor = nodes[idx - 1].get('id') if idx else None
+                        placement = 'after' if (idx in after_indices and predecessor in Map_T
+                            and Parent_T.get(predecessor) == desired_parent and not parent_created) else 'bottom'
+                        if payload.get('_position_hint') == 'top':
+                            placement = 'top'
+                        elif idx in leading:
+                            placement = 'top'
+                        if idx not in pending_results:
+                            run_indices, items = [idx], [payload]
+                            if placement == 'after':
+                                end = idx + 1
+                                while end in after_indices:
+                                    sibling = nodes[end]
+                                    sibling_path = source_path_prefix + [end]
+                                    items.append({'name': sibling.get('name'), 'note': sibling.get('note'),
+                                        'data': sibling.get('data'), 'completed': bool(sibling.get('completed', False)),
+                                        '_position_hint': sibling.get('_position_hint'), 'source_path': tuple(sibling_path)})
+                                    run_indices.append(end)
+                                    (yield from journal({'op': 'create', 'status': 'started',
+                                        'source_path': sibling_path, 'node_name': sibling.get('name', 'unnamed'),
+                                        'node_id': None, 'resumability_safe': False,
+                                        'message': f"node operation CREATE started for path {sibling_path} - RESUMABILITY UNSAFE"}))
+                                    end += 1
+                            run = ReconcileCreateRun(desired_parent, tuple(items), placement,
+                                                     predecessor if placement == 'after' else None, parent_created)
+                            run_error = None
+                            try:
+                                created_result = (yield ReconcileRequest('create', (run,), {}))
+                            except BaseException as error:
+                                created_result = getattr(error, 'reconcile_create_result', None)
+                                if created_result is None or not created_result.created_ids:
+                                    raise
+                                run_error = error
+                            for offset, identifier in enumerate(created_result.created_ids):
+                                pending_results[run_indices[offset]] = (identifier, created_result,
+                                    run_error if offset == len(created_result.created_ids) - 1 else None)
+                        new_id, created_result, pending_create_error = pending_results.pop(idx)
                         (yield from log(f"      >>> CREATED with new UUID: {new_id}"))
 
                         # Journal: CREATE completed.
@@ -749,53 +877,17 @@ def _reconcile_steps(
                     nid = new_id
                     # reflect in target maps immediately
                     #
-                    # Synthetic-priority fix (Dan, May 2026): Workflowy's create API
-                    # always appends the new node to the BOTTOM of the parent's
-                    # children list. We must reflect that physical reality in
-                    # Map_T so that Phase 3 REORDER's priority-based ordering
-                    # comparison sees the new node at the bottom (where it
-                    # actually is in the GUI) rather than at priority=0 (which
-                    # would sort it to the TOP and falsely report
-                    # current_ids == desired_ids when the node belonged at the
-                    # top of source order). Symptom of the missing fix: F12+1
-                    # on a Markdown file where the user inserted a new heading
-                    # mid-content required TWO presses to land the new node in
-                    # its correct position (first pass left it at the bottom of
-                    # its siblings; second pass picked up Workflowy's now-real
-                    # priority and reordered correctly).
-                    #
-                    # Strategy: assign synthetic_priority = max(existing sibling
-                    # priorities) + 1. This is a monotonically-increasing value
-                    # so multiple new siblings created in source order keep
-                    # their relative bottom-append order, and any single new
-                    # sibling sorts strictly after all existing siblings. The
-                    # priority field shape matches what snapshot_target writes
-                    # for real Workflowy nodes, so Phase 3's _priority_of()
-                    # picks it up without modification.
-                    def _existing_sibling_priority(cid: str) -> int:
-                        node = Map_T.get(cid, {}) or {}
-                        prio = node.get('priority')
-                        data = node.get('data') or {}
-                        if prio is None and isinstance(data, dict):
-                            prio = data.get('priority')
-                        try:
-                            return int(prio)
-                        except (TypeError, ValueError):
-                            return 0
-                    sibling_priorities = [
-                        _existing_sibling_priority(cid)
-                        for cid in Children_T.get(desired_parent, [])
-                    ] if desired_parent is not None else []
-                    synthetic_priority = (max(sibling_priorities) + 1) if sibling_priorities else 1
                     Map_T[nid] = {
                         'id': nid,
                         'parent_id': desired_parent,
-                        'priority': synthetic_priority,
+                        'priority': len(Children_T[desired_parent]),
                         **payload,
                     }
                     Parent_T[nid] = desired_parent
                     if desired_parent is not None:
                         Children_T[desired_parent].append(nid)
+                    _adopt_create_order(Map_T, Children_T, desired_parent, created_result)
+                    created_in_pass.add(nid)
 
                 # Simulate ID and maps so later phases can plan (both dry-run and real for summary)
                 n['id'] = new_id
@@ -806,28 +898,10 @@ def _reconcile_steps(
                     'source_path': current_path,
                 })
                 if dry_run:
-                    # Mirror the synthetic-priority semantics from the real-create
-                    # branch so dry-run plans reflect the same Phase 3 REORDER
-                    # behavior the real run will produce.
-                    def _existing_sibling_priority_dry(cid: str) -> int:
-                        node = Map_T.get(cid, {}) or {}
-                        prio = node.get('priority')
-                        data = node.get('data') or {}
-                        if prio is None and isinstance(data, dict):
-                            prio = data.get('priority')
-                        try:
-                            return int(prio)
-                        except (TypeError, ValueError):
-                            return 0
-                    sibling_priorities_dry = [
-                        _existing_sibling_priority_dry(cid)
-                        for cid in Children_T.get(desired_parent, [])
-                    ] if desired_parent is not None else []
-                    synthetic_priority_dry = (max(sibling_priorities_dry) + 1) if sibling_priorities_dry else 1
                     Map_T[n['id']] = {
                         'id': n['id'],
                         'parent_id': desired_parent,
-                        'priority': synthetic_priority_dry,
+                        'priority': len(Children_T[desired_parent]),
                         'name': n.get('name'),
                         'note': n.get('note'),
                         'data': n.get('data'),
@@ -836,15 +910,25 @@ def _reconcile_steps(
                     Parent_T[n['id']] = desired_parent
                     if desired_parent is not None:
                         Children_T[desired_parent].append(n['id'])
+                    _adopt_create_order(Map_T, Children_T, desired_parent,
+                        ReconcileCreateResult((new_id,), ('top' if n.get('_position_hint') == 'top' else 'bottom',)))
+                    created_in_pass.add(new_id)
+                if pending_create_error is not None:
+                    raise pending_create_error
             else:
                 (yield from log(f"      (already exists, skipping create)"))
-            # recurse
+        if new_indices and not dry_run:
+            yield ReconcileRequest('create_parent_done', (desired_parent,), {})
+        # Direct siblings and their parent transaction are complete first.
+        for idx, n in enumerate(nodes):
+            current_path = source_path_prefix + [idx]
             (yield from ensure_created(n.get('children', []), n.get('id'), current_path))
 
     (yield from log(f"\n[PHASE 1] START - CREATE (top-down)"))
     if (yield from _check_cancel(force=True, where="before_create_phase")):
         return (yield from log_summary_and_close(note="Cancelled before CREATE phase"))
 
+    created_in_pass = set()
     (yield from ensure_created(source_nodes, parent_uuid))
 
     if (yield from _check_cancel(force=True, where="after_create_phase")):

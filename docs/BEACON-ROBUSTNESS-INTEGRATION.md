@@ -133,12 +133,13 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 |---|---|---|
 | acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
-## Current J-1/J-2/J-3/J-4 measurements (base 481c27e)
+## J-1/J-2/J-3/J-4 delivery measurements (base 481c27e)
 
-Body hashes use the convention below. All present protected merged records in
-edited files and every moved live program-symbol row are remeasured together.
+These hashes are J delivery history, not current HEAD measurements. Current
+protected merged records and moved live program-symbol rows are remeasured
+together in the manifest when later work, including N04, evolves these bodies.
 
-| Current symbol | def–end | body SHA-256 |
+| Symbol at J delivery | def–end | body SHA-256 |
 |---|---|---|
 | acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
 | acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |

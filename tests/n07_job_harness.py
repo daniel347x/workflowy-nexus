@@ -703,11 +703,21 @@ def reconcile_oracle_cases():
 
 
 async def run_reconcile_oracle(case, monkeypatch, *, engine=None):
-    """Record exact request bytes/order/plans with no network or real clock wait."""
+    """Record exact request bytes/order/plans with no network or real clock wait.
+
+    N04: create_node receives exactly one plain ReconcileCreateRun per request
+    and must return one plain ReconcileCreateResult. The fake below owns only
+    the bare-v1 boundary — it appends a bottom create and honours an explicit
+    top, implements no insert-after, and returns no verified parent listing — so
+    its `physical_placements` states what physically happened and the engine has
+    to model the resulting parent order from that, not from a made-up order.
+    """
     from copy import deepcopy
+    from dataclasses import asdict
     from datetime import datetime
     import json
     from workflowy_mcp.client import workflowy_move_reconcile as reconcile
+    from workflowy_mcp.client.carto_reconcile_cpu import ReconcileCreateRun, ReconcileCreateResult
 
     class FrozenClock(datetime):
         @classmethod
@@ -737,7 +747,7 @@ async def run_reconcile_oracle(case, monkeypatch, *, engine=None):
         events.append(json.loads(json.dumps([kind, args, kwargs], ensure_ascii=False)))
         if kind == failed_operation:
             raise ValueError("fixture " + kind + " failed")
-        if kind in {"create", "move", "update", "delete"}:
+        if kind in {"move", "update", "delete"}:
             writes += 1
 
     async def listing(parent):
@@ -748,12 +758,48 @@ async def run_reconcile_oracle(case, monkeypatch, *, engine=None):
         record("export", parent)
         return {"nodes": deepcopy(list(store.values()))}
 
-    async def create(parent, payload):
-        record("create", parent, payload)
-        node_id = "CREATED-" + str(sum(event[0] == "create" for event in events))
-        priority = max([row["priority"] for row in store.values() if row["parent_id"] == parent] or [0]) + 100
-        store[node_id] = {"id": node_id, "parent_id": parent, "priority": priority, **deepcopy(payload)}
-        return node_id
+    created_total = 0
+
+    def place(parent, node_id, payload, placement):
+        """Store the row where this boundary create physically put it."""
+        siblings = [row for row in store.values() if row["parent_id"] == parent]
+        if placement == "top":
+            priorities = [int(row.get("priority") or 0) for row in siblings]
+            priority, reported = ((min(priorities) - 100) if priorities else 0), "top"
+        else:
+            # No insert-after here: the bare-v1 boundary appends, and the
+            # reported placement is that physical bottom, never the wish.
+            priority = max([int(row.get("priority") or 0) for row in siblings] or [0]) + 100
+            reported = "bottom"
+        store[node_id] = {"id": node_id, "parent_id": parent, "priority": priority,
+                          **deepcopy(payload)}
+        return reported
+
+    async def create(run):
+        nonlocal writes, created_total
+        assert isinstance(run, ReconcileCreateRun), (
+            "N04 driver must hand create_node exactly one plain ReconcileCreateRun")
+        record("create", asdict(run))  # a failing create raises before any row exists
+        writes += len(run.items)  # stop_after counts created nodes, never events
+        created_ids, placements = [], []
+        for payload in run.items:
+            created_total += 1
+            node_id = "CREATED-" + str(created_total)
+            created_ids.append(node_id)
+            placements.append(place(run.parent_uuid, node_id, payload, run.placement))
+        return ReconcileCreateResult(tuple(created_ids), tuple(placements), outcome="v1_boundary")
+
+    async def conclude(parent_uuid):
+        """Normal parent conclusion for parents with new nodes.
+
+        The driver also calls this once with None in its finally block to close
+        whatever create transaction it opened; that is transport life-cycle, not
+        a normal parent-done request, so it is never recorded here (recording it
+        would move every H-preserved digest).
+        """
+        if parent_uuid is None:
+            return
+        record("create_parent_done", parent_uuid)
 
     async def move(node_id, parent, *, position):
         record("move", node_id, parent, position=position)
@@ -790,7 +836,8 @@ async def run_reconcile_oracle(case, monkeypatch, *, engine=None):
         result = await (engine or reconcile.reconcile_tree)(
             source, "ROOT", listing, create, update, delete, move,
             export_nodes=None if bfs else export, cancel_callback=cancelled,
-            log_weave_entry=journals.append, log_to_file_msg=diagnostic, **settings,
+            log_weave_entry=journals.append, log_to_file_msg=diagnostic,
+            conclude_create_parent=conclude, **settings,
         )
     except Exception as exc:
         result, error = None, [type(exc).__name__, str(exc)]

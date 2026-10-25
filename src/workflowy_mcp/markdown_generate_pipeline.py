@@ -417,9 +417,9 @@ def _pipeline_checkpoint(phase: str) -> None:
 #   id=carto-runtime@phase8-inline,
 #   slice_labels=ra-carto-jobs,ra-reconcile,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Awaits one parent-owned FILE refresh and retains its complete outcome before the existing return checkpoint; local file failures carry exact CPU provenance while typed run-wide errors and cancellation propagate through the existing grant and exit.,
+#   comment=Forwards the exact parent-held grant to one awaited FILE refresh and retains its complete outcome before the existing checkpoint; local provenance and typed run-wide propagation keep their existing exit semantics.,
 # ]
-async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, file_path=None, outcome_holder=None) -> dict[str, Any]:
+async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, file_path=None, outcome_holder=None, held_grant=None) -> dict[str, Any]:
     """Keep completed inline findings even when its return checkpoint stops the parent."""
     from .coherence.admission import require_coherence_mutation_admission
     control = job_context.job_control if job_context is not None else None
@@ -433,6 +433,7 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, fil
             file_node_id=str(root_uuid), dry_run=False,
             cancel_callback=control.user_cancel_requested if control is not None else None,
             carto_claim_id=job_context.claim_id if job_context is not None else None,
+            held_grant=held_grant,
         )
     except Exception as error:
         from .carto_job_governance import GovernanceError
@@ -483,15 +484,16 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, fil
 # @beacon[
 #   id=auto-beacon@run_markdown_generate_pipeline-9qq5,
 #   role=run_markdown_generate_pipeline,
-#   slice_labels=carto-rev-markdown-full,
+#   slice_labels=carto-rev-markdown-full,ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=Observes the old target before rendering and prepares all heading beacon and EOF bytes in memory before one atomic U08 publication; saves actual disk receipts before inline phase8 and on cancellation so refresh failure never implies rollback while typed coherence refusals retain their existing finalizer.,
+#   comment=Prepares one atomic U08 publication and forwards the same caller-held grant to inline phase8; disk receipts survive refresh failure and cancellation while typed coherence refusals retain the existing finalizer.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
     client: Any,
     root_uuid: str,
     job_file: str,
+    held_grant=None,
 ) -> dict[str, Any]:
     """Prepare and publish F12+3 once, then report its separate inline refresh.
 
@@ -734,6 +736,7 @@ async def run_markdown_generate_pipeline(
         phase8 = await _run_phase8_refresh_inline(
             client, job_context=current_carto_job_context(), root_uuid=root_uuid, file_path=file_path,
             outcome_holder=phase8_receipt,
+            held_grant=held_grant,
         )
         progress["current_phase"] = "done"
         job["cache_refresh_required"] = True  # Inline phase8 may have written.

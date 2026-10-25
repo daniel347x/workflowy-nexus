@@ -1,10 +1,10 @@
-"""Move-aware tree reconciliation: loop I/O driver for the unchanged H engine.
+"""Move-aware tree reconciliation: loop I/O driver for owned data decisions.
 
 The data generator in carto_reconcile_cpu retains PHASE 0 (maps), PHASE 1
 (CREATE), PHASE 2 (MOVE), PHASE 3 (REORDER), PHASE 4 (UPDATE) and PHASE 5
 (DELETE), including original_ids_seen / explicitly_preserved_ids guardrails,
-synthetic priorities, import policies and dry-run plans. No reorder is optimized
-away by this scheduling separation. Every callback and synchronous cache
+physical CREATE-order adoption, import policies and dry-run plans. Genuine
+reorder detection remains unchanged. Every callback and synchronous cache
 publication remains in the caller's task; only owned data decisions go to the
 default executor. Threads are not native-parser fault/GIL isolation.
 """
@@ -16,7 +16,7 @@ from ..carto_job_runtime import current_carto_job_context, run_carto_cpu
 from ..config import get_runtime_subdir
 from .carto_reconcile_cpu import (
     CartoDiagnosticSink, _advance_reconcile_steps, _reconcile_steps,
-    _reset_reconcile_debug,
+    _reset_reconcile_debug, ReconcileCreateRun, ReconcileCreateResult,
 )
 
 Node = Dict
@@ -27,13 +27,13 @@ Node = Dict
 #   role=reconcile_tree,
 #   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,ra-carto-jobs,
 #   kind=ast,
-#   comment=Keeps the public reconcile signature and original ordered I/O in the owning loop task while sequential empty-Context executor advances perform every data decision; task-path debug failures retain FILE best-effort behavior and journal or arbitrary callback failures return to H phase handlers without a cache or ownership authority in the worker.,
+#   comment=Dispatches plain CREATE run/results and parent conclusion on the owning loop while sequential empty-Context advances perform data decisions; unwind concludes before releasing the grant and genuine reorder detection remains in the generator. Diagnostics retain their original failure handlers.,
 # ]
 async def reconcile_tree(
     source_json: Union[List[Node], Dict],
     parent_uuid: str,
     list_nodes: Callable[[str], List[Node]],
-    create_node: Callable[[str, Dict], str],
+    create_node: Callable[[ReconcileCreateRun], ReconcileCreateResult],
     update_node: Callable[[str, Dict], None],
     delete_node: Callable[[str], None],
     move_node: Callable[..., None],
@@ -50,8 +50,12 @@ async def reconcile_tree(
     allow_pure_reorder: bool = False,
     cancel_callback: Optional[Callable[[], bool]] = None,
     cancel_check_interval: int = 25,
+    conclude_create_parent: Callable[..., Any] | None = None,
 ) -> Optional[Dict[str, Any]]:
-    """Return the identical dry-run plan or apply the identical ordered sends.
+    """Return the conservative v1 dry-run plan or apply verified CREATE order.
+
+    Dry-run never selects a transport and may show interior v1 reorder debt
+    which an applied healthy insert-after avoids. Its plan shape stays unchanged.
 
     The caller exclusively owns source_json during this await, as in H (CREATE
     IDs and desired annotations remain observable after return). Arbitrary
@@ -120,6 +124,9 @@ async def reconcile_tree(
                         response = await export_nodes(*request.args, **request.kwargs)
                     elif request.kind == "create":
                         response = await create_node(*request.args, **request.kwargs)
+                    elif request.kind == "create_parent_done":
+                        response = (await conclude_create_parent(*request.args, **request.kwargs)
+                                    if conclude_create_parent is not None else None)
                     elif request.kind == "move":
                         response = await move_node(*request.args, **request.kwargs)
                     elif request.kind == "update":
@@ -132,14 +139,20 @@ async def reconcile_tree(
                         response = cancel_callback()
                     else:
                         raise RuntimeError(f"Unknown internal reconcile request: {request.kind}")
-            except Exception as exc:
+            except BaseException as exc:
                 # Even callback and diagnostics failures re-enter the original
                 # generator try/except; no phase's logging or policy is replaced.
+                if not isinstance(exc, Exception) and not getattr(exc, "reconcile_create_result", None):
+                    raise
                 error = exc
     finally:
         # No detached generator/future survives the caller's grant. Closing is
         # data-only too and the exact executor future is joined by the wrapper.
-        await run_carto_cpu("reconcile:close", steps.close)
+        try:
+            if conclude_create_parent is not None:
+                await conclude_create_parent(None)
+        finally:
+            await run_carto_cpu("reconcile:close", steps.close)
 
 
 __all__ = ['reconcile_tree']

@@ -29,6 +29,7 @@ Resolution order (first match wins):
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
 | `write_governor` | object | no | One in-process write scheduler and persisted breaker/Retry-After settings; subkeys use the snake_case names below. |
+| `v1_only` | bool | no | Default `false`. On first insert selection, `true` latches public-v1-only placement for this client/daemon's life. No capability probe, wait or setup is required; unavailable acceleration otherwise falls back to v1. The N03 transport is not connected to Cartographer until N04. |
 | `admission` | object | no | Configurable post-terminal CARTO memory cooldown. |
 | `governance` | object | no | Existing short governor-lock budget and unchanged Cartographer deletion thresholds. |
 | `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
@@ -120,6 +121,7 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_API_URL` | API base URL |
 | `WORKFLOWY_TIMEOUT` | Request timeout in seconds |
 | `WORKFLOWY_MAX_RETRIES` | Max retry attempts |
+| `WORKFLOWY_V1_ONLY` | `v1_only`; explicit nonblank environment values win over JSON; blank remains unset. Restart the daemon to reset the first-selection latch. |
 | `MUTATION_LOCK_ACQUIRE_TIMEOUT_SECONDS` | `mutationLockAcquireTimeoutSeconds` |
 | `MUTATION_LOCK_LONG_LIVED_RETRY_AFTER_SECONDS` | `mutationLockLongLivedRetryAfterSeconds` |
 | `DEBUG` | Debug mode (truthy: `1`, `true`, `yes`, `on`) |

@@ -16,6 +16,7 @@ from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
 from ..coherence.cache_view import is_unpopulated_view, unpopulated_cache_view
 from ..coherence.cache_view import CacheView, CacheViewPublisher
 from ..coherence.canonical_node import (
+    _BARE_UPDATE_AMPERSAND_RE,
     _dewhiten_text as _coherence_dewhiten_text,
 )
 from ..coherence.canonical_node import (
@@ -224,23 +225,18 @@ def _canonical_name_spacing(text: str) -> str:
     return text
 
 
-# Mirrors the note encoder's local _entity_re: only semicolon-terminated entities.
-_BARE_UPDATE_AMPERSAND_RE = re.compile(
-    r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)"
-)
-
-
 # @beacon[
 #   id=node-ops@canonical-update-value,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=Pure wire comparison for name and note: one-layer entities with literal-markup provenance, auto-links, inline presentation, protected-name joins and field-specific whitespace; never a write codec.,
+#   comment=Pure wire comparison for name and note: one-layer entities with literal-markup provenance, auto-links merged before URL folding, inline presentation, protected-name joins and field-specific whitespace; never a write codec.,
 # ]
 def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
     """Project wire text lexically, preserving content and literal markup provenance.
 
     Parse literal tags BEFORE decoding entities; decoded text is never parsed
-    again. Adjacent text is merged after presentation wrappers are removed.
+    again. Adjacent text is merged after presentation wrappers are removed,
+    before terminal URL slashes are folded, regardless of following punctuation.
     This comparison does not modify requests, live models or the cache codec.
     """
     import re
@@ -259,9 +255,11 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             ))
         else:
             text = text.replace("\r\n", "\n").replace("\r", "\n")
-        # Auto-linker spelling of a bare www URL and terminal slash is display,
-        # not a new named-link target. Do not lowercase arbitrary user text.
-        text = re.sub(r"https?://(?=www\.)", "", text, flags=re.I)
+        # A scheme added to bare www is display. Keep the label's slash until
+        # auto-links have been removed and their surrounding text merged.
+        return re.sub(r"https?://(?=www\.)", "", text, flags=re.I)
+
+    def url_value(text: str) -> str:
         return re.sub(r"(?:https?://|www\.)[^\s<>]+", lambda m: m.group().rstrip("/"), text)
 
     class WireTokens(HTMLParser):
@@ -318,7 +316,7 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             attributes = dict(attrs)
             if tag == "a" and len(children) == 1 and isinstance(children[0], str):
                 href = attributes.get("href")
-                if href is not None and text_value(href) == children[0]:
+                if href is not None and url_value(text_value(href)) == url_value(children[0]):
                     append(children[0])
                     continue
             if field == "name" and tag == "u" and len(children) == 1 and isinstance(children[0], str):
@@ -336,10 +334,17 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
             append((tag, attrs, tuple(children)))
         return result
 
+    def fold_merged_urls(items):
+        # Fold once on each complete text run, not on an auto-link's isolated
+        # child: punctuation outside the anchor must be seen on both sides.
+        return [url_value(item) if isinstance(item, str) else
+                (item[0], item[1], tuple(fold_merged_urls(item[2])))
+                for item in items]
+
     parser = WireTokens()
     parser.feed(_BARE_UPDATE_AMPERSAND_RE.sub("&amp;", wire_value or ""))
     parser.close()
-    tokens = project(parser.root)
+    tokens = fold_merged_urls(project(parser.root))
     if field == "note":
         # Only the end of the whole note: never trim indentation or an inner
         # text token merely because a formatting boundary follows it.
@@ -507,7 +512,7 @@ class WorkFlowyClientCore:
         write_governor_config: WriteGovernorConfiguration | None = None,
         governance_config: GovernanceConfiguration | None = None,
     ):
-        """Initialize the WorkFlowy API client."""
+        """Initialize one API client and its inert, memory-only insert controller."""
         self.config = config
         self.base_url = config.base_url
         self._client: httpx.AsyncClient | None = None
@@ -537,6 +542,12 @@ class WorkFlowyClientCore:
                 ),
                 mutex_wait_seconds=mutex_config.mutex_wait_seconds,
             ),
+        )
+
+        from .insert_capability import InsertCapabilityController
+
+        self._insert_capability = InsertCapabilityController(
+            self._write_governor.paths.account_scope_id
         )
 
         # /nodes-export cache and dirty tracking.
@@ -1751,7 +1762,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket acquisition then one optional awaited before_send callback then final breaker/cancellation recheck and one send; callback failure creates no write task. Retains exhaustive WFB/probe/429 outcomes and raw-response handoff. Archive write guard remains first and refuses augmented write operations.,
+    #   comment=The sole mutating HTTP authority: archive guard then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1762,9 +1773,13 @@ class WorkFlowyClientCore:
         diagnostic_label: str | None = None,
         diagnostic_context: str = "",
         before_send: Callable[[], Awaitable[None]] | None = None,
+        _send_stage: Any = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        """Acquire a ticket, await the optional preflight, recheck, then send once."""
+        """Acquire, preflight, recheck, record optional dispatch evidence, send once.
+
+        No redirect replay. The caller-owned stage is untouched before dispatch.
+        """
 
         # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
         # transport refuses loudly when the running operation is augmented
@@ -1795,6 +1810,9 @@ class WorkFlowyClientCore:
 
         logger = _ClientLogger()
         started = time.monotonic()
+        kwargs["follow_redirects"] = False
+        if _send_stage is not None:
+            _send_stage.dispatch_started = True
         send_task = asyncio.create_task(self.client.request(method, url, **kwargs))
         try:
             if diagnostic_label is None:
@@ -1954,6 +1972,9 @@ class WorkFlowyClientCore:
                     cancel_check=cancel_check,
                 )
             return response
+
+        if 300 <= status < 400:
+            raise APIResponseError(status, f"Workflowy write redirect refused: {status}")
 
         return response
 
@@ -3854,13 +3875,16 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.list_nodes,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
+    #   comment=Lists children with unchanged pacing/retries and two-tuple return; an optional private carrier records raw envelope and row presence for held-parent create verification.,
     # ]
-    async def list_nodes(self, request: NodeListRequest, max_retries: int = 10) -> tuple[list[WorkFlowyNode], int]:
+    async def list_nodes(self, request: NodeListRequest, max_retries: int = 10, *, _listing_evidence: dict[str, Any] | None = None) -> tuple[list[WorkFlowyNode], int]:
         """List nodes with optional filtering and exponential backoff retry.
 
         Args:
             request: Node list request
             max_retries: Maximum retry attempts (default 10)
+            _listing_evidence: Private caller-owned raw envelope/row evidence;
+                ordinary callers retain the same result and parsing behavior.
         """
         logger = _ClientLogger()
         retry_count = 0
@@ -3879,6 +3903,17 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     params['parent_id'] = request.parentId
                 response = await self.client.get("/nodes", params=params)
                 response_data: list[Any] | dict[str, Any] = await self._handle_response(response)
+
+                if _listing_evidence is not None:
+                    import copy
+                    raw_rows = response_data if isinstance(response_data, list) else (
+                        response_data.get("nodes") if isinstance(response_data, dict) else None
+                    )
+                    _listing_evidence.clear()
+                    _listing_evidence.update(
+                        recognized=isinstance(raw_rows, list),
+                        rows=copy.deepcopy(raw_rows) if isinstance(raw_rows, list) else (),
+                    )
 
                 # Assuming API returns an array of nodes directly
                 # (Need to verify actual response structure)

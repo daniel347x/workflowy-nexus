@@ -20,7 +20,8 @@ both are hard-won, working, and LOCKED:
   ``encode_for_workflowy_api``.  The three merge profiles pin THESE
   semantics.  Substituting ``_dewhiten_text`` into any live-GET/merge seam
   is FORBIDDEN, and neither decoder's implementation may be 'corrected'
-  inside this program.
+  inside this program, except for Unit N02′ / CF-101's bare-ampersand
+  protection in the live note decoder (entity decode depth stays unchanged).
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from typing import Any
 from .errors import CoherenceSchemaError, EffectValidationError
 
 # ---------------------------------------------------------------------------
-# Pinned wire→semantic decoders (verbatim extractions; do not 'fix')
+# Pinned wire→semantic decoders (CF-101 / Unit N02′ protects bare note ampersands)
 # ---------------------------------------------------------------------------
 
 
@@ -93,26 +94,39 @@ def _semantic_name_non_cascading(raw_name: str) -> str:
 _AUTOLINK_RE = re.compile(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>')
 
 
+# Shared with the UPDATE comparator; only semicolon-terminated entities decode.
+_BARE_UPDATE_AMPERSAND_RE = re.compile(
+    r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)"
+)
+
+
+def _unescape_note_entities(text: str) -> str:
+    """Decode one entity layer without interpreting bare ampersands (CF-101)."""
+    return html.unescape(_BARE_UPDATE_AMPERSAND_RE.sub("&amp;", text))
+
+
 def _note_wire_to_semantic(note: str) -> str:
-    """VERBATIM extraction of ``_note_wire_to_semantic`` (logic unchanged).
+    """Decode live notes, preserving bare ampersands (CF-101 / Unit N02′).
 
     1. Unwrap Workflowy AUTO-LINK wrappers in the WIRE form (literal
        ``<a href="URL">`` tags; entity-encoded source is invisible to the
        literal-tag regex).  Fingerprint: one-layer-decoded anchor text ==
        one-layer-decoded href.  NAMED links are preserved.
-    2. ONE layer of ``html.unescape`` (single-pass: ``&amp;lt;`` ->
+    2. ONE layer of entity decoding (single-pass: ``&amp;lt;`` ->
        ``&lt;`` and ``&lt;`` -> ``<`` — the GUI's decode depth).
+       Protect bare ampersands before EVERY unescape, including the anchor
+       comparison and returned href, using the UPDATE comparator's one rule.
     """
 
     def _unwrap_autolink(m: re.Match[str]) -> str:
         href = m.group(1)
         anchor_text = m.group(2)
-        if html.unescape(anchor_text) == html.unescape(href):
-            return html.unescape(href)  # bare URL
+        if _unescape_note_entities(anchor_text) == _unescape_note_entities(href):
+            return _unescape_note_entities(href)  # bare URL
         return m.group(0)  # named link — preserve
 
     text = _AUTOLINK_RE.sub(_unwrap_autolink, note)
-    return html.unescape(text)
+    return _unescape_note_entities(text)
 
 
 # ---------------------------------------------------------------------------

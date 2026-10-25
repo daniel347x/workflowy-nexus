@@ -565,10 +565,10 @@ def _set_nested_value(container: dict[str, Any], path: tuple[str, ...], value: A
 #   role=_merge_env_overrides,
 #   slice_labels=nexus--config,nexus-loading-flow,
 #   kind=ast,
-#   comment=Apply environment-variable precedence over JSON-file values when building the resolved ServerConfig,
+#   comment=Apply nonblank environment precedence over JSON/default values including the boolean WORKFLOWY_V1_ONLY placement setting; blank remains unset.,
 # ]
 def _merge_env_overrides(config_data: dict[str, Any]) -> dict[str, Any]:
-    """Apply environment-variable overrides on top of file/default config data."""
+    """Apply nonblank environment overrides, including v1_only, over file/defaults."""
     merged: dict[str, Any] = dict(config_data or {})
 
     env_map: list[tuple[str, tuple[str, ...], Any]] = [
@@ -576,6 +576,7 @@ def _merge_env_overrides(config_data: dict[str, Any]) -> dict[str, Any]:
         ("WORKFLOWY_API_URL", ("WORKFLOWY_API_URL",), str),
         ("WORKFLOWY_TIMEOUT", ("WORKFLOWY_TIMEOUT",), int),
         ("WORKFLOWY_MAX_RETRIES", ("WORKFLOWY_MAX_RETRIES",), int),
+        ("WORKFLOWY_V1_ONLY", ("v1_only",), _parse_env_bool),
         ("DEBUG", ("DEBUG",), _parse_env_bool),
         ("LOG_LEVEL", ("LOG_LEVEL",), str),
         ("WORKFLOWY_MCP_PROFILE", ("mcpProfile",), str),

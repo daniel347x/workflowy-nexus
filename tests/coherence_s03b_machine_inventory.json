@@ -33,6 +33,7 @@
     "src/workflowy_mcp/server.py::_manifest_base_usable"
   ],
   "consumer_dispositions": {
+    "coherence.transition_create.TransitionCreateTransaction._baseline": "same-operation read (N03 WO-1: the existing welded view-and-dirty accessor and boundary-status hook check current parent cleanliness before reusing its adopted baseline; no newer view is adopted, no cache mutation or new boundary; transition retirement owner N08)",
     "beacon_refresh_support.prepare_beacon_source": "cache-free (caller owns claim; delegates disk hygiene/map/check, no cache access or Workflowy execution)",
     "beacon_refresh_support.beacon_refresh_projection": "cache-free (supplied map and existing children only; data-only retention policy)",
     "beacon_refresh_support.aggregate_beacon_outcomes": "cache-free (supplied outcomes only; complete result detail and exact preview totals)",
@@ -115,7 +116,8 @@
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)",
-    "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, §9.3)"
+    "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, §9.3)",
+    "src/workflowy_mcp/coherence/transition_create.py::TransitionCreateTransaction._joined_verification": "same_operation_inherit (N03 joined verification child retains its caller's snapshot and parent grant until classified and joined through cancellation; transition retirement owner N08)"
   },
   "ws_actions": {
     "owns_boundary": {
@@ -203,6 +205,7 @@
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write [create_task]",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node [create_task]",
     "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due [create_isolated_context_task]",
+    "src/workflowy_mcp/coherence/transition_create.py::TransitionCreateTransaction._joined_verification [create_task]",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.request_restart [create_isolated_context_task]",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.run_admitted [create_task]",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.spawn_admitted_child [create_isolated_context_task]",

@@ -16733,7 +16733,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Prepares one final source observation and executes its retention policy before headers or descendant reconcile; keeps failed scopes and UUIDs intact while usable scopes proceed under the existing view and grant. Complete preparation findings and seeded ambiguity data return beside legacy counters.,
+    #   comment=Retains failed source scopes and executes the FILE reconcile under the caller's grant; each identifiable k-run selects before Layer C so unavailable acceleration stays bare v1. Endpoint-only A1 and all failures retain verified prefixes; concluded segments preserve J attribution.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16746,6 +16746,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         source_path_override: str | None = None,
         carto_claim_id: str | None = None,
         force: bool = False,
+        held_grant=None,
     ) -> dict[str, Any]:
         """Incremental, beacon-aware per-file refresh (F12).
 
@@ -16757,6 +16758,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           ``workflowy_move_reconcile.reconcile_tree``.
         - Invokes ``reconcile_tree(...)`` with create/update/delete/move wrappers
           to apply an incremental plan for this FILE node (no full rebuild).
+          Eligible sibling runs use one verified insert vector per identifiable
+          subrun, selected separately so degradation between repeats stays bare
+          v1; fresh-parent descendants remain sequential v1.
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
         - Joins data-only facts, hierarchy, source hygiene/parse and sequential
@@ -16886,6 +16890,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     progress_callback=progress_callback,
                     carto_claim_id=carto_claim_id,
                     force=force,
+                    held_grant=held_grant,
                 )
                 if isinstance(folder_result, dict):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
@@ -16956,6 +16961,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # WEAVE but scoped to a single file.
             from ..models import NodeListRequest
             from .workflowy_move_reconcile import reconcile_tree as _reconcile_tree_for_f12
+            from .carto_reconcile_cpu import ReconcileCreateResult
+            from .create_transport import PlacementIntent
+            from ..coherence.transition_create import TransitionCreateTransaction
+            from ..mutation_lease_governance import build_region_child_set, MutationRegionError
+            from ..mutation_locks import _regions_cover_request
+            from ..models import RateLimitError
+            from uuid import UUID
 
             stats: dict[str, Any] = {
                 "api_calls": 0,
@@ -17028,35 +17040,163 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 stats["api_calls"] += 1
                 return await run_carto_cpu("file:list-values", _carto_list_node_values, nodes)
 
-            async def create_wrapper(parent_uuid: str, data: dict) -> str:
-                # Respect _position_hint if present (used by warning nodes to force top placement)
-                position = data.get("_position_hint") or "bottom"
-                # Pass-through to create_node which is the single point of
-                # NAME/NOTE encoding via encode_for_workflowy_api.
-                req = NodeCreateRequest(
-                    name=data.get("name"),
-                    parent_id=parent_uuid,
-                    note=data.get("note"),
-                    layoutMode=(data.get("data") or {}).get("layoutMode"),
-                    position=position,
-                )
-                await file_log(f"F12 CREATE: {data.get('name')}")
-                if not dry_run:
+            active_create = None
+            active_create_parent = None
+
+            async def conclude_create_parent(parent_uuid):
+                nonlocal active_create, active_create_parent
+                if active_create is None or (parent_uuid is not None and parent_uuid != active_create_parent):
+                    return None
+                transaction = active_create
+                active_create = active_create_parent = None
+                witness = await transaction.conclude(relist=False)
+                if witness is not None:
+                    return ReconcileCreateResult((), (), tuple(witness.ordered_child_ids), dict(witness.priority_by_id))
+
+            async def create_wrapper(run):
+                nonlocal active_create, active_create_parent
+                parent_uuid = run.parent_uuid
+                region = None
+                if (held_grant is not None and not run.parent_created
+                        and parent_uuid in held_grant.snapshot.nodes_by_id):
                     try:
-                        await _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
-                    except Exception:
+                        candidate = build_region_child_set(parent_uuid, cache_by_id=held_grant.snapshot.nodes_by_id)
+                        if _regions_cover_request(held_grant.regions, (candidate,),
+                                                  cache_by_id=held_grant.snapshot.nodes_by_id):
+                            region = candidate
+                    except MutationRegionError:
+                        # Unrepresentable coverage is unavailable acceleration,
+                        # not a new refusal of the existing refresh.
                         pass
-                node = await self.create_node(
-                    req,
-                    _internal_call=True,
-                    fetch_created_node=False,
-                )
-                stats["api_calls"] += 1
-                stats["nodes_created"] += 1
-                if not dry_run:
-                    _carto_pending["nodes_created"] += 1
-                    await _carto_flush_progress(phase="apply_reconcile")
-                return node.id
+                try:
+                    usable_predecessor = str(UUID(run.predecessor_uuid)) == run.predecessor_uuid
+                except (ValueError, TypeError, AttributeError):
+                    usable_predecessor = False
+                identifiers, physical = [], []
+                witness = None
+                outcome, debt = "v1_boundary", False
+
+                def result_data():
+                    return ReconcileCreateResult(tuple(identifiers), tuple(physical),
+                        tuple(witness.ordered_child_ids) if witness is not None else (),
+                        dict(witness.priority_by_id) if witness is not None else {}, debt, outcome)
+
+                async def account(nodes):
+                    for node in nodes:
+                        identifiers.append(node.id)
+                        stats["api_calls"] += 1
+                        stats["nodes_created"] += 1
+                        if not dry_run:
+                            _carto_pending["nodes_created"] += 1
+                    if not dry_run:
+                        try:
+                            await _carto_flush_progress(phase="apply_reconcile")
+                        except BaseException as error:
+                            error.reconcile_create_result = result_data()
+                            raise
+
+                def retain_prefix(error):
+                    nonlocal witness
+                    prefix = active_create.verified_prefix
+                    witness = active_create._latest
+                    physical.extend("after" for _ in prefix)
+                    # No await here: preserve the original failure even when
+                    # progress reporting would observe cancellation again.
+                    for node in prefix:
+                        identifiers.append(node.id)
+                        stats["nodes_created"] += 1
+                        stats["api_calls"] += 1
+                        if not dry_run:
+                            _carto_pending["nodes_created"] += 1
+                    if identifiers:
+                        error.reconcile_create_result = result_data()
+
+                requests = []
+                for data in run.items:
+                    explicit_top = data.get("_position_hint") == "top"
+                    position = "top" if explicit_top or (region is not None and run.placement == "top") else "bottom"
+                    req = NodeCreateRequest(name=data.get("name"), parent_id=parent_uuid,
+                        note=data.get("note"), layoutMode=(data.get("data") or {}).get("layoutMode"), position=position)
+                    requests.append(req)
+                    await file_log(f"F12 CREATE: {data.get('name')}")
+                    if not dry_run:
+                        try:
+                            await _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
+                        except Exception:
+                            pass
+                # Identity boundaries are shared with Layer C; select anew before
+                # every subrun so unavailability never buys a verification GET.
+                for group in TransitionCreateTransaction.identifiable_runs(self, requests):
+                    requests = list(group)
+                    previous_count = len(identifiers)
+                    selection = (self._insert_capability.select_for_insert()
+                        if region is not None and run.placement == "after" and usable_predecessor
+                        and all(req.layoutMode in (None, "bullets") for req in requests) else None)
+                    if selection is not None and selection.transport == "llm":
+                        try:
+                            if active_create_parent != parent_uuid:
+                                await conclude_create_parent(None)
+                                active_create = TransitionCreateTransaction(self, parent_uuid, held_grant, parent_region=region)
+                                active_create_parent = parent_uuid
+                        except BaseException:
+                            self._insert_capability.record_neutral(selection)
+                            raise
+                        placement = PlacementIntent.after(identifiers[-1] if identifiers else run.predecessor_uuid)
+                        resent_prefix = None
+                        while True:
+                            try:
+                                verified = await active_create.create_many(requests, placement, selection=selection)
+                            except RateLimitError as error:
+                                if not (getattr(error, "llm_endpoint_429", False)
+                                        and getattr(error, "llm_dispatch_started", False)):
+                                    retain_prefix(error)
+                                    raise
+                                # A repeated-fingerprint subrun may already be
+                                # verified. Never resend that current-call prefix.
+                                prefix = active_create.verified_prefix
+                                if prefix:
+                                    witness = active_create._latest
+                                    physical.extend("after" for _ in prefix)
+                                    await account(prefix)
+                                    requests = requests[len(prefix):]
+                                    placement = PlacementIntent.after(prefix[-1].id)
+                                if resent_prefix != len(identifiers):
+                                    resent_prefix = len(identifiers)
+                                    selection = self._insert_capability.select_for_insert()
+                                    if selection.transport == "llm":
+                                        continue
+                                await conclude_create_parent(parent_uuid)
+                                break
+                            except BaseException as error:
+                                retain_prefix(error)
+                                raise
+                            else:
+                                witness = verified.order_witness
+                                physical.extend(verified.transport == "llm" and "after" or "bottom"
+                                                for _ in verified.created_nodes)
+                                debt = debt or verified.reorder_required
+                                outcome = "llm_committed" if verified.transport == "llm" else "llm_absent_then_v1"
+                                await account(verified.created_nodes)
+                                break
+                        if len(identifiers) > previous_count:
+                            continue
+                    # Unavailable/no-grant/boundary work is today's bare v1,
+                    # without a transaction baseline or mandatory-list surcharge.
+                    await conclude_create_parent(parent_uuid)
+                    if not identifiers:
+                        witness = None
+                    for req in requests:
+                        try:
+                            node = await self.create_node(req, _internal_call=True, fetch_created_node=False)
+                        except BaseException as error:
+                            if identifiers:
+                                error.reconcile_create_result = result_data()
+                            raise
+                        physical.append(req.position)
+                        debt = debt or run.placement == "after"
+                        outcome = "v1_order_debt" if debt else "v1_boundary"
+                        await account((node,))
+                return result_data()
 
             async def update_wrapper(node_uuid: str, data: dict) -> None:
                 # Pass-through to update_node which is the single point of
@@ -17199,6 +17339,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     parent_uuid=str(file_node_id),
                     list_nodes=list_wrapper,
                     create_node=create_wrapper,
+                    conclude_create_parent=conclude_create_parent,
                     update_node=update_wrapper,
                     delete_node=delete_wrapper,
                     move_node=move_wrapper,
@@ -17485,7 +17626,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder sync retains topology and grants while aggregating every attempted file through shared outcomes; exact caught mapper provenance including ordinary coded file errors and saved cancellation work survive to one terminal projection. Named run-wide errors propagate and sends or stops stay loop-owned.,
+    #   comment=Folder sync forwards the exact caller-held grant to each existing FILE while retaining topology and shared outcomes; caught mapper provenance and saved cancellation work survive the same terminal projection and named run-wide errors remain fatal.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17496,6 +17637,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         progress_callback: Callable[[str, int, int], None] | None = None,
         carto_claim_id: str | None = None,
         force: bool = False,
+        held_grant=None,
     ) -> dict[str, Any]:
         """Multi-file Cartographer sync for a FOLDER subtree.
 
@@ -17813,6 +17955,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     diagnostic_parent_id=str(folder_node_id),
                     carto_claim_id=carto_claim_id,
                     force=force,
+                    held_grant=held_grant,
                     **({"cancel_callback": folder_context.job_control.user_cancel_requested} if folder_context is not None else {}),
                 )
                 row.clear()
