@@ -91,7 +91,8 @@ async def test_bridge_build_failure_leaves_publisher_and_dirty_unchanged(real_jo
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_synchronous_publication_preserves_write_and_resets_scopes(real_job_environment, monkeypatch):
+@pytest.mark.parametrize("damage", [False, True], ids=["restored-copy", "omit-update-progress-await"])
+async def test_cancel_after_synchronous_publication_preserves_write_and_resets_scopes(real_job_environment, monkeypatch, damage):
     """P02: stop at the FIRST actual safe await after the real HTTP/cache write.
 
     Observe resets inside the owning task, not just in the isolated observer.
@@ -120,17 +121,26 @@ async def test_cancel_after_synchronous_publication_preserves_write_and_resets_s
             after = scopes()
             run_resets.append((prior, after))
             assert all(left is right for left, right in zip(prior, after)), "P02 runner leaked a job/operation/cancel scope"
-    async def execute(spec, control):
+    async def execute(spec, control, *, held_grant=None):
+        assert held_grant is not None and held_grant.is_active
         prior = current_archive_context()
         try:
             with archive_operation_scope(inner):
                 assert current_archive_context() is inner
-                return await original_execute(spec, control)
+                return await original_execute(spec, control, held_grant=held_grant)
         finally:
             scope_resets.append((prior, current_archive_context()))
             assert current_archive_context() is prior, "P02 cancellation leaked its nested archive scope"
     monkeypatch.setattr(env.server, "_run_carto_job", run)
     monkeypatch.setattr(env.server, "_execute_carto_job", execute)
+    # G1 threaded the grant; the old two-argument spy stopped at TypeError,
+    # before ANY publication or progress await. Production still has the safe
+    # update-progress await. Remove only that await in the named source copy.
+    from test_n04_reconcile_insert_after import _source_copy
+    changes = [('_carto_pending["nodes_updated"] += 1\n                await _carto_flush_progress(phase="apply_reconcile")',
+                '_carto_pending["nodes_updated"] += 1\n                pass')] if damage else []
+    monkeypatch.setattr(nexus.WorkFlowyClientNexus, "refresh_file_node_beacons",
+        _source_copy(nexus, nexus.WorkFlowyClientNexus, "refresh_file_node_beacons", changes))
     def after_patch(kind, node):
         if not publication:
             assert kind == "_apply_update_to_nodes_export_cache" and node == target
@@ -165,7 +175,14 @@ async def test_cancel_after_synchronous_publication_preserves_write_and_resets_s
                 await asyncio.sleep(0)
                 assert current_archive_context() is outer and current_operation_cache().operation_id == caller.operation_id
             assert current_operation_cache() is caller and current_archive_context() is None
-    assert stops == ["file:progress"] and control.user_observed and control.terminal_result["status"] == "cancelled"
+    assert publication, control.terminal_result  # never count a fixture failure as RED
+    def safe_await_witness():
+        assert stops == ["file:progress"] and control.user_observed and control.terminal_result["status"] == "cancelled", "P02 safe await was not observed"
+    if damage:
+        with pytest.raises(AssertionError, match="P02 safe await"):
+            safe_await_witness()
+        return
+    safe_await_witness()
     assert scope_resets == [(None, None)] and len(run_resets) == 1
     assert all(value is None for value in run_resets[0][1])
     assert len(publication) == 1 and publisher.capture() is publication[0][0], "cancellation rolled back an acknowledged cache write"

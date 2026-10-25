@@ -490,25 +490,36 @@ async def test_phase8_inline_inherits_parent_without_refresh(tmp_path, monkeypat
     from workflowy_mcp.carto_job_runtime import CartoJobControl, CartoJobContext, carto_job_scope
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
     from workflowy_mcp.markdown_generate_pipeline import _run_phase8_refresh_inline
+    from workflowy_mcp.mutation_locks import mutation_region_locks
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    file_uuid = "c02cdc51-0000-4000-8000-000000000001"
+    parent_grant = None
     seen = []
     async def refresh(**kwargs):
+        assert kwargs["held_grant"] is parent_grant and parent_grant.is_active
         seen.append((asyncio.current_task(), current_operation_cache(), kwargs))
         return {"success": True}
     client = make_boundary_capable(SimpleNamespace(_coherence_paths=lambda: paths,
-                                                  refresh_file_node_beacons=refresh), nodes=[s02_node("file")])
+                                                  refresh_file_node_beacons=refresh), nodes=[s02_node(file_uuid)])
     def forbidden(*args, **kwargs):
         raise AssertionError("inline phase8 requested freshness, a child or file bootstrap")
     monkeypatch.setattr(server, "_carto_select_snapshot", forbidden)
     monkeypatch.setattr(gov, "launch_carto_refresh_job", forbidden)
     control = CartoJobControl(task=asyncio.current_task())
     context = CartoJobContext(tmp_path / "parent.json", tmp_path, None, control, claim_id="parent-claim")
-    with carto_job_scope(context):
-        async with cache_operation_boundary(client, "parent-markdown") as parent:
-            result = await _run_phase8_refresh_inline(client, job_context=context, root_uuid="file")
-            assert seen == [(asyncio.current_task(), parent, {"file_node_id": "file", "dry_run": False,
-                "cancel_callback": control.user_cancel_requested, "carto_claim_id": "parent-claim"})]
-            assert current_operation_cache() is parent
+    async with cache_operation_boundary(client, "parent-markdown") as parent:
+        async with mutation_region_locks(client=client, operation_label="parent-markdown",
+                region_factory=lambda snapshot: (build_region_subtree(file_uuid, cache_by_id=snapshot.nodes_by_id),)) as held:
+            parent_grant = held
+            with carto_job_scope(context):
+                result = await _run_phase8_refresh_inline(client, job_context=context,
+                                                         root_uuid=file_uuid, held_grant=held)
+                assert seen == [(asyncio.current_task(), parent, {"file_node_id": file_uuid, "dry_run": False,
+                    "cancel_callback": control.user_cancel_requested, "carto_claim_id": "parent-claim",
+                    "held_grant": held})]
+                assert seen[0][2]["held_grant"] is held
+                assert current_operation_cache() is parent
     assert result["execution"] == "inline" and result["status"] == "completed"
     assert control.may_have_workflowy_effects is True
     assert not list(tmp_path.glob("*.json"))
