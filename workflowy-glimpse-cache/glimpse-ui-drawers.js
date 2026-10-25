@@ -311,8 +311,6 @@
     return p;
   }
   function slicesDelete(g) {
-    const ok = window.confirm('Delete the slice group “' + (g.name || g.id) + '” on this machine?');
-    if (!ok) return;
     const groups = api().groups().filter((x) => x.id !== g.id);
     api().persistGroups(groups, api().activeGroupId());
     slices.editingId = null;
