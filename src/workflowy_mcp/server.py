@@ -9958,13 +9958,16 @@ _SERVER_INSTRUCTIONS = (
     "system.job.status)."
 )
 
+from .beacon_text import BeaconFindingsTextMiddleware
+
+
 # Initialize FastMCP server
 mcp = FastMCP(
     "NEXUS \u2014 Workflowy MCP Server",
     version="1.0.1",
     instructions=_SERVER_INSTRUCTIONS,
     lifespan=lifespan,
-    middleware=[daemon_lifecycle.DaemonLifecycleMiddleware()],
+    middleware=[daemon_lifecycle.DaemonLifecycleMiddleware(), BeaconFindingsTextMiddleware()],
 )
 
 
@@ -41528,10 +41531,10 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Eight-operation Beacon registry declares line-boundary fixes and tags batches with final touched-file findings plus snippet text/JSON with same-snapshot findings and resolved source_extraction_failed.,
+#   comment=Eight-operation Beacon registry declares line-boundary fixes and final-file batch findings plus compact snippet notices warning identities and visible degradation with full same-snapshot evidence in JSON or check; resolved source_extraction_failed is unchanged.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Declare Beacon operations, including typed snippet text/JSON projections."""
+    """Declare Beacon operations, including compact text and full JSON snippets."""
     """Build eight operations with line-boundary fixes and final-file batch findings."""
 
     from .beacon_integrity import BEACON_CHECK_CODES
@@ -41769,7 +41772,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "symbol_kind": symbol_kind,
                     "root_handles": root_handles,
                     "format": {"type": "string", "enum": ["text", "json"], "default": "text",
-                               "description": "text keeps the numbered view plus visible findings; json returns text, location/span geometry, strategy, findings and observed identity."},
+                                "description": "text keeps the numbered view plus compact findings/degradation notices and a full-detail pointer; json returns text, location/span geometry, strategy, findings and observed identity."},
                     "context": {"type": "integer", "description": "Extra lines before and after what is shown, outside the guard. Default 0."},
                     "numbering": {"type": "string", "enum": ["file", "relative", "none"], "description": "file: rows carry file line numbers; relative: rows carry symbol-relative numbers (1 = the span's first line; 0, -1, ... above it); none: raw lines, no header, no gutter. Default file."},
                     "coordinates": {"type": "string", "enum": ["file", "relative"], "description": "The coordinate system of start_line/end_line; defaults to relative when numbering='relative', else file."},
@@ -41806,7 +41809,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
                     "framing, NOT part of the returned source content — take them seriously and report them to the user "
                     "whenever they appear. "
-                    "SOURCE FINDINGS: format=text (default) is byte-identical for a clean read; otherwise the readable window is retained with a bounded notice and BEACON_FINDINGS_JSON section. "
+                    "SOURCE FINDINGS: format=text (default) is byte-identical for a clean read; otherwise the readable window keeps the notice (info codes only), one compact line per warning/error with finding_id, and short analysis_error/outline_errors/anchor_degradation diagnostics when present. "
+                    "A pointer gives the complete-file beacon.check call (including min_severity=info) or format=json for full findings and fix resolutions; text embeds no repair payload. "
                     "format=json returns text, location (own block, selected anchor, pair state and complete paired close record), resolution_strategy, findings, finding, observed and analysis_error when applicable. "
                     "Findings are U05 rows from the same snapshot as the source: snippet/member-linked and file-level rows are complete, with full-file counts and a beacon.check locator for unrelated file rows. "
                     "A degraded read is not refused; a resolved node whose source cannot be extracted returns source_extraction_failed with file/id/resolved identity/candidates, never a UUID-miss retry."

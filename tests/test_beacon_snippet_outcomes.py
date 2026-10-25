@@ -123,7 +123,11 @@ def test_near_close_findings_and_closed_geometry_in_both_formats(tmp_path):
     assert {"span_without_close", "orphan_close"} <= {row["code"] for row in read["findings"]}
     view = normalize_snippet_view_params({"max_lines": 3})
     text = format_beacon_snippet_result(read, view, renderer=render_snippet_view)
-    assert "BEACON_FINDINGS_JSON" in text and "degraded" in text
+    assert "BEACON_FINDINGS_JSON" not in text and "⚠ Snippet degraded:" in text
+    assert "Full findings and fix resolutions:" in text
+    for finding in read["findings"]:
+        if finding["severity"] != "info":
+            assert f"finding_id {finding['finding_id']}" in text
     structured = format_beacon_snippet_result(read, view, renderer=render_snippet_view, output_format="json")
     assert structured["text"] == render_snippet_view(read, view)
     assert structured["findings"] == read["findings"]

@@ -78,25 +78,61 @@ def snippet_error_extra(error, existing=None):
     return {**(existing or {}), **getattr(error, "source_extraction", {})}
 
 
+# @beacon[
+#   id=beacon-snippet@append_snippet_findings,
+#   slice_labels=ra-read-text-snippet,nexus--mcp-api,
+#   kind=ast,
+#   comment=Appends only a notice compact warning/error rows and short degradation diagnostics to source text; full repair evidence stays one check or JSON read away and clean text is byte-identical.,
+# ]
 def append_snippet_findings(text, read):
-    """Clean text stays byte-identical; degradation cannot masquerade as clean."""
+    """Compact text only; degradation cannot masquerade as clean.
+
+    Info codes live in the notice, warning/error rows keep actionable identities,
+    and check/format=json retain the full findings and fix-resolution payload.
+    """
     findings = read.get("findings") or []
-    if not findings and not read.get("analysis_error") and read.get("resolution_strategy") != "degraded":
+    if (not findings and not any(read.get(key) for key in
+                                ("analysis_error", "outline_errors", "anchor_degradation"))
+            and read.get("resolution_strategy") != "degraded"):
         return text
     codes = sorted({row["code"] for row in findings})
     notice = (f"⚠ Snippet {read.get('resolution_strategy') or 'read'}: {len(findings)} finding(s)"
               + (" (" + ", ".join(codes) + ")" if codes else "")
               + ("; analysis_error" if read.get("analysis_error") else "") + ". Source was not changed.")
-    data = {key: read[key] for key in ("findings", "finding", "observed", "analysis_error", "finding_scope", "outline_errors", "anchor_degradation")
-            if key in read}
-    return text + "\n\n" + notice + "\nBEACON_FINDINGS_JSON\n```json\n" + json.dumps(data, ensure_ascii=False) + "\n```"
+    lines = [notice]
+    for row in findings:
+        if row.get("severity") == "info":
+            continue
+        parts = [row.get("severity", "warning"), row["code"], f"line {row.get('line', '?')}"]
+        if row.get("beacon_id"):
+            parts.append(row["beacon_id"])
+        parts.extend((row["message"], f"finding_id {row['finding_id']}"))
+        lines.append("- " + " · ".join(" ".join(str(part).split()) for part in parts))
+    for key in ("analysis_error", "outline_errors", "anchor_degradation"):
+        values = read.get(key)
+        if not values:
+            continue
+        for value in values if isinstance(values, (list, tuple)) else [values]:
+            if isinstance(value, dict):
+                value = " · ".join(str(value[field]) for field in ("code", "exception", "message")
+                                   if value.get(field)) or str(value)
+            lines.append(f"- {key} · " + " ".join(str(value).split()))
+    locator = (read.get("finding_scope") or {}).get("complete_file") or {}
+    params = locator.get("params")
+    if not params and read.get("file_path"):
+        params = {"file_path": read["file_path"], "min_severity": "info"}
+    pointer = "Full findings and fix resolutions: "
+    if params:
+        pointer += "beacon(verb='check', params=" + json.dumps(params, ensure_ascii=False) + ") or "
+    lines.append(pointer + "format=json.")
+    return text + "\n\n" + "\n".join(lines)
 
 
 # @beacon[
 #   id=beacon-snippet@format_beacon_snippet_result,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Projects the existing shared snippet renderer into text or JSON with strategy, own/paired-close location and same-snapshot findings; clean text is unchanged and degraded text carries a readable notice plus machine-readable complete snippet findings and a full-file check locator.,
+#   comment=Projects the shared snippet renderer into compact text notices warnings and degradation diagnostics or unchanged full JSON evidence; clean text and source window guards are unchanged and check retains complete repair detail.,
 # ]
 def format_beacon_snippet_result(read, view, *, renderer, output_format="text"):
     """Presentation only; shared snippet_view owns all line/window/size guards."""
