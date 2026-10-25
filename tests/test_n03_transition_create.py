@@ -59,6 +59,7 @@ def mutants(monkeypatch):
         "stage_early": ('await governor.recheck_before_send(ticket, cancel_check=cancel_check)', 'if _send_stage is not None:\n    _send_stage.dispatch_started = True\nawait governor.recheck_before_send(ticket, cancel_check=cancel_check)'),
         "v1_unknown": ('if transport == "llm" and not stage.dispatch_started:', 'if transport != "llm" or not stage.dispatch_started:'),
         "region_identity": ('description.get("kind") != "child_set" or description.get(parent_field) != parent', 'False'),
+        "snapshot_only_baseline": ('and parent_clean_now', ''),
     }
     if mutant == "region_coverage":
         monkeypatch.setattr(tc, "_regions_cover_request", lambda *a, **kw: True)
@@ -82,6 +83,8 @@ def mutants(monkeypatch):
         name = "create" if mutant in ("a1", "v1_unknown") else "_preflight"
     elif mutant == "region_identity":
         owner, name = tc.TransitionCreateTransaction, "_require_hold"
+    elif mutant == "snapshot_only_baseline":
+        owner, name = tc.TransitionCreateTransaction, "_baseline"
     elif mutant in ("wire_order", "dirt_generation", "empty_note"):
         name = {"wire_order": "_order", "dirt_generation": "record_external_additions", "empty_note": "_content"}[mutant]
     elif mutant in ("no_raise", "no_recovery", "no_dirty", "no_hold"):
@@ -1051,3 +1054,96 @@ def test_acknowledged_v1_id_cannot_override_contrary_listing(tmp_path, recovery,
             assert account.v1_count == account.list_count == 1 and not account.llm_count
             assert recovery == ["fresh recovery scheduled"]
     asyncio.run(run())
+
+
+async def _assert_sequential_parent_baseline(tmp_path, monkeypatch, recovery, *, second_mode,
+                                           identical=False, first_kind="llm", same_transaction=False):
+    """Port of adjudicator F1: two real creates share one operation and N05 grant."""
+    account, phase = Account(), {"first": True}
+    async def server(request):
+        llm = request.url.path.endswith("/api/llm/doc/edit")
+        if not phase["first"] and request.method == "POST":
+            if second_mode in ("transport_absent", "schema_absent", "v1_unknown_absent") and (llm or second_mode == "v1_unknown_absent"):
+                account.calls.append((request.method, request.url.path))
+                if llm:
+                    account.llm_count += 1
+                else:
+                    account.v1_count += 1
+                if second_mode == "transport_absent":
+                    raise httpx.ConnectError("no insert landed")
+                return httpx.Response(200, json={"accepted_without_identity": True})
+        response = await account(request)
+        if phase["first"] and first_kind == "v1_unknown" and request.method == "POST":
+            return httpx.Response(200, json={"accepted_without_item_id": True})
+        return response
+    client, _, _, _ = setup_client(tmp_path, account)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(server))
+    errors = one_final_v1_attempt(monkeypatch, client)
+    patch = client._apply_create_to_nodes_export_cache
+    async with client._client, transaction(client) as first:
+        if first_kind == "patch_failed":
+            def failed(*args): raise RuntimeError("eager publication failed")
+            monkeypatch.setattr(client, "_apply_create_to_nodes_export_cache", failed)
+        elif first_kind == "unpopulated":
+            from workflowy_mcp.coherence.cache_view import unpopulated_cache_view
+            client._cache_view_publisher.publish(unpopulated_cache_view())
+        placement = PlacementIntent.bottom() if first_kind.startswith("v1") else PlacementIntent.after(PREDECESSOR)
+        first_result = await first.create(NodeCreateRequest(parent_id=PARENT, name="first"), placement)
+        assert first_result.created_ids == (CREATED,)
+        assert first_result.transport == ("v1" if first_kind.startswith("v1") else "llm")
+        if not same_transaction:
+            await first.conclude()
+        monkeypatch.setattr(client, "_apply_create_to_nodes_export_cache", patch)
+        before_dirt = read_external_dirt(client._coherence_paths(), required=False)
+        lists_before, v1_before, llm_before = account.list_count, account.v1_count, account.llm_count
+        phase["first"] = False
+        account.mode = second_mode if second_mode not in ("transport_absent", "schema_absent", "v1_unknown_absent") else "ok"
+        second = first if same_transaction else tc.TransitionCreateTransaction(
+            client, PARENT, first.held_region, parent_region=first.parent_region)
+        request = NodeCreateRequest(parent_id=PARENT, name="first" if identical else "second")
+        placement = PlacementIntent.bottom() if second_mode == "v1_unknown_absent" else PlacementIntent.after(PREDECESSOR if identical else TAIL)
+        if second_mode == "v1_unknown_absent":
+            with pytest.raises(core.NetworkError) as caught:
+                await second.create(request, placement)
+            assert caught.value is errors[-1]
+            assert account.ids == [CREATED]
+        else:
+            result = await second.create(request, placement)
+            assert result.classification == tc.CreateClassification.COMMITTED
+            assert result.created_ids == (OTHER,) and result.created_ids != first_result.created_ids
+            assert result.transport == ("llm" if second_mode == "ok" else "v1")
+            assert result.reorder_required == (second_mode != "ok")
+            assert account.ids == [CREATED, OTHER]
+            assert await second.conclude() == result.order_witness
+        after_dirt = read_external_dirt(client._coherence_paths(), required=False)
+        assert after_dirt.generation == before_dirt.generation and not after_dirt.active
+        assert account.llm_count - llm_before == int(second_mode != "v1_unknown_absent")
+        assert account.v1_count - v1_before == int(second_mode != "ok")
+        post_lists = 1 if second_mode in ("ok", "v1_unknown_absent") else 2
+        assert account.list_count - lists_before == post_lists + int(not same_transaction)
+        assert not recovery and not (await hard_stop_state(client._coherence_paths())).hard_dirty
+        assert first.held_region.is_active
+
+
+@pytest.mark.parametrize("identical", [False, True])
+@pytest.mark.parametrize("second_mode", [404, 405, 410, 501, 307, 308, "op_error", "read_required", "absent", "transport_absent", "schema_absent", "ok", "v1_unknown_absent"])
+def test_later_transaction_under_same_grant_uses_current_parent_baseline(tmp_path, monkeypatch, recovery, identical, second_mode):
+    """WO-1 T-a/b/c: earlier verified daemon IDs are never new identity or GUI dirt."""
+    asyncio.run(_assert_sequential_parent_baseline(tmp_path, monkeypatch, recovery,
+                                                 second_mode=second_mode, identical=identical))
+
+
+@pytest.mark.parametrize("first_kind", ["v1", "v1_unknown", "patch_failed", "unpopulated"])
+@pytest.mark.parametrize("second_mode", ["ok", "absent"])
+def test_later_transaction_after_verified_commit_publication_variants(tmp_path, monkeypatch, recovery, first_kind, second_mode):
+    """WO-1 X1/C21: both transports and failed/unpopulated patches obey V6."""
+    asyncio.run(_assert_sequential_parent_baseline(tmp_path, monkeypatch, recovery,
+                                                 first_kind=first_kind, second_mode=second_mode))
+
+
+@pytest.mark.parametrize("second_mode", ["ok", 404])
+def test_same_transaction_reuses_post_listing_without_another_pre_listing(tmp_path, monkeypatch, recovery, second_mode):
+    """WO-1 T-d: V2 still costs one post-listing per accepted/unknown attempt."""
+    asyncio.run(_assert_sequential_parent_baseline(tmp_path, monkeypatch, recovery,
+                                                 second_mode=second_mode, same_transaction=True))

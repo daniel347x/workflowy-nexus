@@ -185,10 +185,10 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller supplies the parent child-set region and active covering grant: clean or live baseline then one invocation and mandatory listing including final v1 unknown errors. Ambiguity raises and heals before fallback; joined cancellation retains the hold.,
+#   comment=Caller-held child-set transaction: reuse its last post-listing or a currently clean adopted baseline; later transactions re-list after verified writes even when their eager patch failed. Mandatory verification and joined cancellation retain the hold; ambiguity raises and heals before fallback.,
 # ]
 class TransitionCreateTransaction:
-    """Transition-only handoff; caller builds the parent region and owns its hold."""
+    """Caller-held handoff with current baseline cleanliness across transactions."""
     def __init__(self, client, parent_id, held_region: MutationRegionGrant, *, transaction_id=None,
                  parent_region, governance_coverage_hint=None):
         """Receive an explicit child-set request and its caller-owned covering grant."""
@@ -226,15 +226,22 @@ class TransitionCreateTransaction:
         return evidence
 
     async def _baseline(self):
-        if self._latest is not None and not self._external:
+        """Reuse local evidence; require current cleanliness before adopted-view reuse."""
+        current_status = self.client._coherence_boundary_status()
+        external_dirty = getattr(current_status, "external_dirty", False)
+        if self._latest is not None and not self._external and not external_dirty:
             return self._latest
         snapshot = current_operation_cache(required=False)
         if self._latest is None and snapshot is not None and snapshot is self.held_region.snapshot:
+            current_view, dirty_ids = self.client._capture_view_and_dirty()
+            rows = [row for row in snapshot.nodes_by_id.values()
+                    if row.get("parent_id", row.get("parentId")) == self.parent_id]
+            parent_ids = {self.parent_id, "*", *(row.get("id") for row in rows)}
+            parent_clean_now = (current_view is snapshot.view
+                                and parent_ids.isdisjoint(dirty_ids) and not external_dirty)
             status = snapshot.boundary_status
             if (not snapshot.dirty_ids and not getattr(status, "external_dirty", False)
-                    and self.parent_id in snapshot.nodes_by_id):
-                rows = [row for row in snapshot.nodes_by_id.values()
-                        if row.get("parent_id", row.get("parentId")) == self.parent_id]
+                    and parent_clean_now and self.parent_id in snapshot.nodes_by_id):
                 try:
                     return _order(self.parent_id, rows)
                 except (ValueError, TypeError, AttributeError):

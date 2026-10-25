@@ -94,6 +94,7 @@
     "src/workflowy_mcp/coherence/transition_create.py::TransitionCreateTransaction._joined_verification": "same_operation_inherit (N03 joined verification child retains its caller's snapshot and parent grant until classified and joined through cancellation; transition retirement owner N08)"
   },
   "consumer_dispositions": {
+    "coherence.transition_create.TransitionCreateTransaction._baseline": "same-operation read (N03 WO-1: the existing welded view-and-dirty accessor and boundary-status hook check current parent cleanliness before reusing its adopted baseline; no newer view is adopted, no cache mutation or new boundary; transition retirement owner N08)",
     "beacon_refresh_support.prepare_beacon_source": "cache-free (caller owns claim; delegates disk hygiene/map/check, no cache access or Workflowy execution)",
     "beacon_refresh_support.beacon_refresh_projection": "cache-free (supplied map and existing children only; data-only retention policy)",
     "beacon_refresh_support.aggregate_beacon_outcomes": "cache-free (supplied outcomes only; complete result detail and exact preview totals)",
