@@ -106,9 +106,13 @@ REQUIRED_BODIES = [
     (MANIFEST_PATHS[0], "PublicV1CreateTransport.create", {"create_node"}),
     (MANIFEST_PATHS[0], "LlmInsertAfterTransport.insert_after", {"_send_workflowy_write"}),
     (MANIFEST_PATHS[1], "InsertCapabilityController.select_for_insert", {"_v1_only", "InsertSelection"}),
-    (MANIFEST_PATHS[2], "TransitionCreateTransaction.create", {"_joined_verification", "LlmInsertAfterTransport", "PublicV1CreateTransport"}),
-    (MANIFEST_PATHS[2], "TransitionCreateTransaction._verify", {"classify_create_attempt", "_apply_create_to_nodes_export_cache"}),
-    (MANIFEST_PATHS[2], "classify_create_attempt", {"_order", "_content"}),
+    (MANIFEST_PATHS[2], "TransitionCreateTransaction.create", {"create_many"}),
+    (MANIFEST_PATHS[2], "TransitionCreateTransaction.create_many", {"_create_run", "_content"}),
+    (MANIFEST_PATHS[2], "TransitionCreateTransaction._create_run", {"_attempt"}),
+    (MANIFEST_PATHS[2], "TransitionCreateTransaction._attempt", {"_joined_verification", "LlmInsertAfterTransport", "PublicV1CreateTransport"}),
+    (MANIFEST_PATHS[2], "TransitionCreateTransaction._verify", {"classify_create_run", "_apply_create_to_nodes_export_cache"}),
+    (MANIFEST_PATHS[2], "classify_create_attempt", {"classify_create_run"}),
+    (MANIFEST_PATHS[2], "classify_create_run", {"_order", "_content"}),
     (MANIFEST_PATHS[2], "record_external_additions", {"coherence_lock_async", "read_external_dirt", "write_external_dirt"}),
     (MANIFEST_PATHS[2], "_request_recovery", {"_request_nodes_export_cache_refresh_async"}),
     (MANIFEST_PATHS[2], "TransitionCreateTransaction._ambiguous", {"raise_global_dirty_barrier_async", "_request_recovery", "CoherenceBarrierActiveError"}),
@@ -125,7 +129,7 @@ def _assert_manifest(sources):
         assert required <= set(_calls(_definition(sources[path], name))), (path, name)
     for name in ("PlacementIntent", "CreateTransport", "PublicV1CreateTransport", "LlmInsertAfterTransport"):
         _definition(sources[MANIFEST_PATHS[0]], name)
-    for name in ("TransitionCreateTransaction", "ParentOrderWitness", "TransitionCreateResult", "classify_create_attempt"):
+    for name in ("TransitionCreateTransaction", "ParentOrderWitness", "TransitionCreateResult", "classify_create_attempt", "classify_create_run"):
         _definition(sources[MANIFEST_PATHS[2]], name)
     sender = _definition(sources[MANIFEST_PATHS[3]], "WorkFlowyClientCore._send_workflowy_write")
     assert any(a.arg == "_send_stage" for a in sender.args.kwonlyargs)

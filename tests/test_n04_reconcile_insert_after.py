@@ -1253,8 +1253,8 @@ N04_MUTANTS = {
     "conclude-after-bare": lambda mp: mp.setattr(
         acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
         _source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", [(
-            "                await conclude_create_parent(parent_uuid)\n                witness = None",
-            "                pass\n                witness = None",
+            "            await conclude_create_parent(parent_uuid)\n            if not identifiers:",
+            "            pass\n            if not identifiers:",
         )])),
     "conclude-after-move": lambda mp: mp.setattr(
         driver, "reconcile_tree", _source_copy(driver, driver, "reconcile_tree", [(
@@ -1268,8 +1268,8 @@ N04_MUTANTS = {
                      "insert_after", [("error.llm_endpoint_429 = True",
                                        "error.llm_endpoint_429 = False")])),
     "omit-decoding-verification": lambda mp: mp.setattr(
-        tc.TransitionCreateTransaction, "create",
-        _source_copy(tc, tc.TransitionCreateTransaction, "create", [(
+        tc.TransitionCreateTransaction, "_attempt",
+        _source_copy(tc, tc.TransitionCreateTransaction, "_attempt", [(
             "            except (httpx.TransportError, httpx.DecodingError, NetworkError, WorkflowyTimeoutError,\n",
             "            except (httpx.TransportError, NetworkError, WorkflowyTimeoutError,\n",
         ), (

@@ -40,10 +40,10 @@ class ReconcileCreateResult:
 #   id=mci-n04@adopt-create-order,
 #   slice_labels=ra-reconcile,
 #   kind=ast,
-#   comment=Replaces every tracked sibling's private order from the verified listing or the actual v1 boundary effect; imports no GUI content and publishes no predicted priorities.,
+#   comment=Adopts whole verified sibling order or actual v1 effects as each run-prefix row enters the private maps; imports no GUI content and publishes no predicted priorities.,
 # ]
 def _adopt_create_order(target, children, parent, result):
-    """Adopt listing order only, or model the actual bare-v1 boundary effect."""
+    """Adopt observed order or actual boundary effects for the installed run prefix."""
     tracked = children[parent]
     if result.ordered_child_ids:
         # Do not import GUI additions as tracked content/delete candidates.
@@ -61,6 +61,9 @@ def _adopt_create_order(target, children, parent, result):
                 priorities[identifier] = 0
         order = sorted(tracked, key=priorities.get)
         for identifier, placement in zip(result.created_ids, result.physical_placements):
+            if identifier not in order:
+                # A run's verified prefix is installed one source row at a time.
+                continue
             order.remove(identifier)
             order.insert(0 if placement == "top" else len(order), identifier)
     tracked[:] = order
@@ -710,11 +713,12 @@ def _reconcile_steps(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.ensure_created-u4k9,
     #   role=reconcile_tree.ensure_created,
-    #   comment=Plans siblings before descendants and after placements before boundaries; adopts authoritative order as owned data without any client or grant in the worker.,
+    #   comment=Plans maximal eligible sibling after-runs including long tails before bare boundaries; accounts each verified node and adopts whole observed order without authority in the worker.,
     #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def ensure_created(nodes: List[Node], desired_parent: Optional[str], source_path_prefix: List[int] | None = None):
+        """Emit maximal after-runs before bare boundaries, then descend to children."""
         nonlocal create_count
         if source_path_prefix is None:
             source_path_prefix = []
@@ -731,14 +735,19 @@ def _reconcile_steps(
                 start -= 1
             before = nodes[start - 1].get('id') if start else None
             later_existing = any(j not in new_indices for j in range(i + 1, len(nodes)))
-            if before in Map_T and Parent_T.get(before) == desired_parent and later_existing:
+            end = i + 1
+            while end < len(nodes) and end in new_indices and ordinary(nodes[end]):
+                end += 1
+            long_tail = end == len(nodes) and end - start >= 3
+            if before in Map_T and Parent_T.get(before) == desired_parent and (later_existing or long_tail):
                 after_indices.add(i)
         # A3(a): one eligible segment precedes every bare-v1 create.
         indices = sorted(after_indices) + [i for i in range(len(nodes)) if i not in after_indices]
         parent_created = desired_parent in created_in_pass
         parent_had_children = bool(Children_T.get(desired_parent))
+        leading = []
+        pending_results = {}
         if not dry_run:
-            leading = []
             for i in range(len(nodes)):
                 if i not in new_indices or not (nodes[i].get('_position_hint') == 'top'
                         or (ordinary(nodes[i]) and not parent_created and parent_had_children)):
@@ -753,7 +762,7 @@ def _reconcile_steps(
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=span,
             # ]
-            if (yield from _check_cancel(where="create")):
+            if idx not in pending_results and (yield from _check_cancel(where="create")):
                 return
             # @beacon-close[
             #   id=carto-cancel@reconcile_tree.create_loop_cancel_check,
@@ -786,7 +795,8 @@ def _reconcile_steps(
                         raise ValueError(f"Cannot create node '{node_name}' - desired_parent is None. Check parent_id in JSON.")
 
                     # Journal: node-level CREATE operation started.
-                    (yield from journal(
+                    if idx not in pending_results:
+                        (yield from journal(
                         {
                             "op": "create",
                             "status": "started",
@@ -799,7 +809,7 @@ def _reconcile_steps(
                                 "RESUMABILITY UNSAFE"
                             ),
                         }
-                    ))
+                        ))
 
                     try:
                         predecessor = nodes[idx - 1].get('id') if idx else None
@@ -809,16 +819,36 @@ def _reconcile_steps(
                             placement = 'top'
                         elif idx in leading:
                             placement = 'top'
-                        run = ReconcileCreateRun(desired_parent, (payload,), placement,
-                                                 predecessor if placement == 'after' else None, parent_created)
-                        try:
-                            created_result = (yield ReconcileRequest('create', (run,), {}))
-                        except BaseException as error:
-                            created_result = getattr(error, 'reconcile_create_result', None)
-                            if created_result is None or not created_result.created_ids:
-                                raise
-                            pending_create_error = error
-                        new_id = created_result.created_ids[0]
+                        if idx not in pending_results:
+                            run_indices, items = [idx], [payload]
+                            if placement == 'after':
+                                end = idx + 1
+                                while end in after_indices:
+                                    sibling = nodes[end]
+                                    sibling_path = source_path_prefix + [end]
+                                    items.append({'name': sibling.get('name'), 'note': sibling.get('note'),
+                                        'data': sibling.get('data'), 'completed': bool(sibling.get('completed', False)),
+                                        '_position_hint': sibling.get('_position_hint'), 'source_path': tuple(sibling_path)})
+                                    run_indices.append(end)
+                                    (yield from journal({'op': 'create', 'status': 'started',
+                                        'source_path': sibling_path, 'node_name': sibling.get('name', 'unnamed'),
+                                        'node_id': None, 'resumability_safe': False,
+                                        'message': f"node operation CREATE started for path {sibling_path} - RESUMABILITY UNSAFE"}))
+                                    end += 1
+                            run = ReconcileCreateRun(desired_parent, tuple(items), placement,
+                                                     predecessor if placement == 'after' else None, parent_created)
+                            run_error = None
+                            try:
+                                created_result = (yield ReconcileRequest('create', (run,), {}))
+                            except BaseException as error:
+                                created_result = getattr(error, 'reconcile_create_result', None)
+                                if created_result is None or not created_result.created_ids:
+                                    raise
+                                run_error = error
+                            for offset, identifier in enumerate(created_result.created_ids):
+                                pending_results[run_indices[offset]] = (identifier, created_result,
+                                    run_error if offset == len(created_result.created_ids) - 1 else None)
+                        new_id, created_result, pending_create_error = pending_results.pop(idx)
                         (yield from log(f"      >>> CREATED with new UUID: {new_id}"))
 
                         # Journal: CREATE completed.

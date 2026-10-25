@@ -16733,7 +16733,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Retains failed source scopes and executes the usable FILE reconcile under the caller's existing grant; eligible creates use verified insert-after order while unavailable acceleration takes bare v1 immediately. Parent transactions conclude before direct creates or MOVE; findings and saved work retain J attribution.,
+    #   comment=Retains failed source scopes and executes the FILE reconcile under the caller's grant; singleton and maximal k-runs share verified insert-after while unavailable acceleration takes bare v1. A1 never resends a verified prefix; concluded parent segments and saved work retain J attribution.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16758,6 +16758,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           ``workflowy_move_reconcile.reconcile_tree``.
         - Invokes ``reconcile_tree(...)`` with create/update/delete/move wrappers
           to apply an incremental plan for this FILE node (no full rebuild).
+          Eligible sibling runs use one verified insert vector per unique-
+          fingerprint subrun; fresh-parent descendants remain sequential v1.
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
         - Joins data-only facts, hierarchy, source hygiene/parse and sequential
@@ -17092,22 +17094,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             error.reconcile_create_result = result_data()
                             raise
 
+                requests = []
                 for data in run.items:
-                    previous_count = len(identifiers)
                     explicit_top = data.get("_position_hint") == "top"
                     position = "top" if explicit_top or (region is not None and run.placement == "top") else "bottom"
                     req = NodeCreateRequest(name=data.get("name"), parent_id=parent_uuid,
                         note=data.get("note"), layoutMode=(data.get("data") or {}).get("layoutMode"), position=position)
+                    requests.append(req)
                     await file_log(f"F12 CREATE: {data.get('name')}")
                     if not dry_run:
                         try:
                             await _carto_flush_progress(force=True, phase=f"create:{data.get('name')}")
                         except Exception:
                             pass
-                    selection = (self._insert_capability.select_for_insert()
+                selection = (self._insert_capability.select_for_insert()
                         if region is not None and run.placement == "after" and usable_predecessor
-                        and req.layoutMode in (None, "bullets") else None)
-                    if selection is not None and selection.transport == "llm":
+                        and all(req.layoutMode in (None, "bullets") for req in requests) else None)
+                if selection is not None and selection.transport == "llm":
                         try:
                             if active_create_parent != parent_uuid:
                                 await conclude_create_parent(None)
@@ -17117,14 +17120,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             self._insert_capability.record_neutral(selection)
                             raise
                         placement = PlacementIntent.after(identifiers[-1] if identifiers else run.predecessor_uuid)
-                        for attempt in range(2):
+                        resent_prefix = None
+                        while True:
                             try:
-                                verified = await active_create.create(req, placement, selection=selection)
+                                verified = await active_create.create_many(requests, placement, selection=selection)
                             except RateLimitError as error:
                                 if not (getattr(error, "llm_endpoint_429", False)
                                         and getattr(error, "llm_dispatch_started", False)):
                                     raise
-                                if attempt == 0:
+                                # A repeated-fingerprint subrun may already be
+                                # verified. Never resend that current-call prefix.
+                                prefix = active_create.verified_prefix
+                                if prefix:
+                                    witness = active_create._latest
+                                    physical.extend("after" for _ in prefix)
+                                    await account(prefix)
+                                    requests = requests[len(prefix):]
+                                    placement = PlacementIntent.after(prefix[-1].id)
+                                if resent_prefix != len(identifiers):
+                                    resent_prefix = len(identifiers)
                                     selection = self._insert_capability.select_for_insert()
                                     if selection.transport == "llm":
                                         continue
@@ -17153,14 +17167,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 outcome = "llm_committed" if verified.transport == "llm" else "llm_absent_then_v1"
                                 await account(verified.created_nodes)
                                 break
-                        if len(identifiers) > previous_count:
-                            continue
+                        if len(identifiers) == len(run.items):
+                            return result_data()
                     # Unavailable/no-grant/boundary work is today's bare v1,
                     # without a transaction baseline or mandatory-list surcharge.
-                    await conclude_create_parent(parent_uuid)
+                await conclude_create_parent(parent_uuid)
+                if not identifiers:
                     witness = None
-                    node = await self.create_node(req, _internal_call=True, fetch_created_node=False)
-                    physical.append(position)
+                for req in requests:
+                    try:
+                        node = await self.create_node(req, _internal_call=True, fetch_created_node=False)
+                    except BaseException as error:
+                        if identifiers:
+                            error.reconcile_create_result = result_data()
+                        raise
+                    physical.append(req.position)
                     debt = debt or run.placement == "after"
                     outcome = "v1_order_debt" if debt else "v1_boundary"
                     await account((node,))

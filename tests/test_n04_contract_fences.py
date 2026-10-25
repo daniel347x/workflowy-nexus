@@ -306,6 +306,10 @@ def layer_c_caller_offenders(sources):
         offenders.append(f"acn defines {len(wrappers)} create_wrapper closures; expected exactly one")
     elif [arg.arg for arg in wrappers[0].args.args] != ["run"]:
         offenders.append("create_wrapper must take exactly one typed run argument")
+    else:
+        engine_calls = [_callee(node) for node in ast.walk(wrappers[0]) if isinstance(node, ast.Call)]
+        if engine_calls.count("create_many") != 1 or "create" in engine_calls:
+            offenders.append("all production runs, singleton included, must use the one create_many call")
     calls = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Call) and _callee(node) in {"_reconcile_tree_for_f12", "reconcile_tree"}
@@ -448,7 +452,11 @@ DAMAGE = {
     "a1_origin": (
         a1_origin_tag_offenders,
         lambda sources: {**sources, "tc": sources["tc"] + (
-            "\n\ndef _rogue_tag(self):\n    self.llm_endpoint_429 = True\n")}),
+                "\n\ndef _rogue_tag(self):\n    self.llm_endpoint_429 = True\n")}),
+    "singleton_alternate": (
+        layer_c_caller_offenders,
+        lambda sources: {**sources, "acn": sources["acn"].replace(
+            "active_create.create_many(requests", "active_create.create(requests", 1)}),
 }
 
 

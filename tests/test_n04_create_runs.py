@@ -42,7 +42,7 @@ def _drop_forwarded_grant(module, function, callee, expected=1):
 @pytest.mark.parametrize("damage", [False, True])
 def test_t10_decoding_error_verifies_committed_identity(tmp_path, monkeypatch, transport, damage):
     if damage or os.getenv("N04_MUTANT") == "omit_decoding_verification":
-        _damage(monkeypatch, "create", "httpx.DecodingError, ", "")
+        _damage(monkeypatch, "_attempt", "httpx.DecodingError, ", "")
     async def run():
         account = Account()
         client, _, _, _ = setup_client(tmp_path, account, forced=transport == "v1")
@@ -316,7 +316,8 @@ def test_t04_order_adoption_detaches_immutable_snapshot_rows(monkeypatch):
     witness()
 
 
-def test_t09_cancelled_commit_accounts_prefix_under_hold_and_outside_write_proceeds(tmp_path, monkeypatch):
+@pytest.mark.parametrize("count", [1, 5])
+def test_t09_cancelled_commit_accounts_prefix_under_hold_and_outside_write_proceeds(tmp_path, monkeypatch, count):
     from test_n04_reconcile_insert_after import (
         FILE, OTHER as OUTSIDE, LLM_PATH, FakeAccount, small_interior, _build_client,
         _install_outer_preparation, _source, _invoke,
@@ -327,7 +328,8 @@ def test_t09_cancelled_commit_accounts_prefix_under_hold_and_outside_write_proce
     if os.getenv("N04_MUTANT") == "drop_verified_prefix":
         _damage(monkeypatch, "_verify", "self.verified_prefix += tuple(", "discarded_prefix = tuple(")
     async def run():
-        geometry, account = small_interior(), FakeAccount()
+        geometry = small_interior() if count == 1 else _run_geometry([f"item_{i}" for i in range(count)])
+        account = FakeAccount()
         account.seed(FILE, geometry.rows)
         client, governor, _, _, _, _ = _build_client(tmp_path, account)
         _install_outer_preparation(monkeypatch, tmp_path, _source(geometry.source_nodes), [])
@@ -377,14 +379,249 @@ def test_t09_cancelled_commit_accounts_prefix_under_hold_and_outside_write_proce
                 assert result is None and isinstance(error, asyncio.CancelledError)
                 assert active_on_post_listing == [True]
                 assert conclusions == [(True, True, False)]
-                inserted = account.rows[FILE][1]["id"]
-                assert geometry.source_nodes[geometry.new_indices[0]].get("id") == inserted
-                assert error.reconcile_create_result.created_ids == (inserted,)
+                inserted = tuple(row["id"] for row in account.rows[FILE][1:1 + count])
+                assert tuple(geometry.source_nodes[i].get("id") for i in geometry.new_indices) == inserted
+                assert error.reconcile_create_result.created_ids == inserted
                 current = client._cache_view_publisher.capture().nodes_by_id
-                assert inserted in current and peer_node.id in current
+                assert set(inserted) <= current.keys() and peer_node.id in current
                 assert FILE in client._capture_view_and_dirty()[1]
                 assert account.counts["llm_ops"] == 1
                 assert account.counts["v1_create"] == 1  # peer only, never a replacement
                 assert account.counts["move_top"] == account.counts["move_bottom"] == 0
                 assert len(tickets) == 2
     asyncio.run(run())
+def _run_geometry(names, *, tail=False):
+    from test_n04_reconcile_insert_after import Geometry, _node, _row, FILE, EXISTING_PREFIX, _identifier
+    left, right = (_identifier(EXISTING_PREFIX, i) for i in range(2))
+    existing = [_node("left", handle=left), _node("right", handle=right)]
+    additions = [_node(name) for name in names]
+    nodes = existing + additions if tail else [existing[0], *additions, existing[1]]
+    rows = [_row(left, "left", 100, FILE), _row(right, "right", 200, FILE)]
+    return Geometry(nodes, rows, [node["name"] for node in nodes],
+                    list(range(2 if tail else 1, (2 if tail else 1) + len(names))))
+
+
+@pytest.mark.parametrize("count,tail", [(1, False), (9, False), (150, False), (5, True)])
+def test_t07_maximal_run_is_one_ordered_insert(tmp_path, monkeypatch, count, tail):
+    from test_n04_reconcile_insert_after import run_refresh, FILE
+    geometry = _run_geometry([f"new_{i}" for i in range(count)], tail=tail)
+    run = run_refresh(tmp_path, monkeypatch, geometry=geometry)
+    run.assertion_prelude()
+    assert run.account.counts["llm_ops"] == 1
+    assert run.account.counts["llm_items"] == count
+    assert not run.account.counts["v1_create"]
+    assert not run.account.counts["move_top"]
+    assert run.account.contents(FILE) == [(name, "") for name in geometry.expected_names]
+    event = next(event for event in run.account.events if event[0] == "llm")
+    assert event[1] == tuple(f"new_{i}" for i in range(count))
+
+
+def test_t07_repeat_boundary_is_maximal_and_preserves_all_nodes(tmp_path, monkeypatch):
+    from test_n04_reconcile_insert_after import run_refresh, FILE
+    geometry = _run_geometry(["a", "b", "a", "c", "d", "c"])
+    run = run_refresh(tmp_path, monkeypatch, geometry=geometry)
+    run.assertion_prelude()
+    assert [event[1] for event in run.account.events if event[0] == "llm"] == [
+        ("a", "b"), ("a", "c", "d"), ("c",)]
+    assert run.account.contents(FILE) == [(name, "") for name in geometry.expected_names]
+    assert not run.account.counts["move_top"]
+
+
+def test_t08_repeated_run_429_never_resends_the_verified_prefix(tmp_path, monkeypatch):
+    from test_n04_reconcile_insert_after import run_refresh, FakeAccount, FILE
+    geometry = _run_geometry(["a", "b", "a", "c", "c"])
+    account = FakeAccount()
+    account.llm_script = [429, "ok", 429, "ok", "ok"]
+    run = run_refresh(tmp_path, monkeypatch, geometry=geometry, account=account)
+    run.assertion_prelude()
+    assert [event[1] for event in account.events if event[0] == "llm"] == [
+        ("a", "b"), ("a", "b"), ("a", "c"), ("a", "c"), ("c",)]
+    assert account.contents(FILE) == [(name, "") for name in geometry.expected_names]
+    assert len(account.created) == 5
+    assert not account.counts["v1_create"] and not account.counts["move_top"]
+
+
+@pytest.mark.parametrize("mode", ["ok", "timeout", "absent", "op_error", 404])
+def test_t06_n03_account_consumes_whole_vector(tmp_path, monkeypatch, mode):
+    from test_n03_transition_create import Account, setup_client, transaction
+    async def recovery():
+        raise AssertionError("a complete vector must not request recovery")
+    monkeypatch.setattr(tc, "_request_recovery", recovery)
+    async def run():
+        account = Account(mode, omitted_note=True)
+        client, _, _, _ = setup_client(tmp_path, account)
+        requests = tuple(NodeCreateRequest(parent_id=PARENT, name=f"item_{i}", note="") for i in range(5))
+        async with client._client, transaction(client) as tx:
+            result = await tx.create_many(requests, PlacementIntent.after(PREDECESSOR))
+            assert tuple(node.name for node in result.created_nodes) == tuple(r.name for r in requests)
+            assert tuple(account.ids) == result.created_ids
+            assert tx.verified_prefix == result.created_nodes
+            assert account.llm_count == 1
+            assert account.v1_count == (0 if mode in ("ok", "timeout") else 5)
+            assert account.list_count == 1 + account.v1_count
+            assert len({row["id"] for row in client._capture_view_and_dirty()[0].nodes_export["nodes"]}) == 8
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", ["ok", "absent", "partial", "duplicate", "order", "placement", "content", "malformed", "gui", "old_changes"])
+@pytest.mark.parametrize("count", [1, 4, 150])
+def test_t06_k_rule_truth_table(count, fault):
+    from uuid import UUID
+    from test_n03_transition_create import row, TAIL, GUI
+    def identifier(i):
+        return str(UUID(int=1000 + i))
+    baseline_rows = [row(PREDECESSOR, "left", 100), row(TAIL, "right", 200)]
+    baseline = tc._order(PARENT, baseline_rows)
+    expected = tuple((f"item_{i}", "") for i in range(count))
+    additions = [row(identifier(i), name, 0) for i, (name, _) in enumerate(expected)]
+    for addition in additions:
+        addition.pop("note")  # missing note is the declared null/empty equivalence
+        addition["additive"] = {"future": True}
+    rows = [baseline_rows[0], *additions, baseline_rows[1]]
+    if fault in ("absent", "old_changes"):
+        rows = list(reversed(baseline_rows))
+        if fault == "old_changes":
+            rows[0]["name"] = "GUI edit of old content"
+            rows.pop()
+    elif fault == "partial":
+        # k=1 partial with another addition is ambiguous, not proven absent.
+        rows.remove(additions[-1])
+        rows.insert(1, row(GUI, "different GUI", 0))
+    elif fault == "duplicate":
+        rows.insert(1, row(GUI, "item_0", 0))
+    elif fault == "order":
+        rows = [baseline_rows[0], *reversed(additions), baseline_rows[1]] if count > 1 else [*baseline_rows, *additions]
+    elif fault == "placement":
+        rows = [*baseline_rows, *additions]
+    elif fault == "content":
+        additions[-1]["name"] = "wrong content"
+    elif fault == "gui":
+        rows.insert(1 + count // 2, row(GUI, "different GUI", 0))
+    for i, item in enumerate(rows):
+        item["priority"] = (i + 1) * 100
+    evidence = {"recognized": fault != "malformed", "rows": list(reversed(rows))}
+    result = tc.classify_create_run(PARENT, baseline, evidence, expected, PlacementIntent.after(PREDECESSOR))
+    verdict = (tc.CreateClassification.COMMITTED if fault in ("ok", "gui") else
+               tc.CreateClassification.CONCLUSIVELY_ABSENT if fault in ("absent", "old_changes") else
+               tc.CreateClassification.AMBIGUOUS)
+    assert result.classification == verdict
+    if verdict == tc.CreateClassification.COMMITTED:
+        assert result.created_ids == tuple(identifier(i) for i in range(count))
+        assert result.external_ids == ((GUI,) if fault == "gui" else ())
+
+
+@pytest.mark.parametrize("script,ops", [([429, "ok"], 2), ([429, 429], 2), (["timeout"], 1), (["schema"], 1), ([404], 1)])
+def test_t08_a1_and_unknown_outcomes_on_runs(tmp_path, monkeypatch, script, ops):
+    from test_n04_reconcile_insert_after import run_refresh, FakeAccount, FILE
+    geometry = _run_geometry([f"item_{i}" for i in range(5)])
+    account = FakeAccount()
+    account.llm_script = list(script)
+    run = run_refresh(tmp_path, monkeypatch, geometry=geometry, account=account)
+    run.assertion_prelude()
+    assert account.counts["llm_ops"] == ops
+    assert account.contents(FILE) == [(name, "") for name in geometry.expected_names]
+    fallback = script in ([429, 429], [404], ["schema"])
+    assert account.counts["v1_create"] == (5 if fallback else 0)
+    assert account.counts["move_top"] == (7 if fallback else 0)
+
+
+def test_t11_fallback_failure_retains_only_verified_prefix(tmp_path, monkeypatch):
+    from test_n04_reconcile_insert_after import run_refresh, FakeAccount
+    class FailedSecondV1(FakeAccount):
+        def _v1_create(self, request):
+            if self.counts["v1_create"] == 1:
+                self.failure = httpx.DecodingError("unknown second v1, absent")
+                raise self.failure
+            return super()._v1_create(request)
+    account = FailedSecondV1()
+    account.llm_script = [404]
+    run = run_refresh(tmp_path, monkeypatch, geometry=_run_geometry(["one", "two", "three"]), account=account)
+    assert run.error.__cause__ is account.failure
+    evidence = getattr(account.failure, "reconcile_create_result", None)
+    assert evidence is not None, "the verified fallback prefix was dropped"
+    prefix = evidence.created_ids
+    assert len(prefix) == 1
+    assert account.counts["llm_ops"] == 1
+    assert account.counts["v1_create"] == 1
+    assert prefix[0] in run.client._capture_view_and_dirty()[0].nodes_by_id
+    assert not account.counts["move_top"]
+
+
+@pytest.mark.parametrize("fault", ["partial", "order", "duplicate"])
+def test_t08_partial_or_reordered_batch_stops_without_fill_in(tmp_path, monkeypatch, fault):
+    from test_n04_reconcile_insert_after import run_refresh, FakeAccount, FILE
+    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+    class BrokenRun(FakeAccount):
+        async def _llm(self, request):
+            response = await super()._llm(request)
+            if fault == "partial":
+                self.rows[FILE].pop(2)
+            elif fault == "order":
+                self.rows[FILE][1:4] = reversed(self.rows[FILE][1:4])
+            self._renumber(FILE)
+            return response
+    account = BrokenRun()
+    account.llm_script = ["duplicate" if fault == "duplicate" else "ok"]
+    run = run_refresh(tmp_path, monkeypatch, geometry=_run_geometry(["one", "two", "three"]), account=account)
+    assert isinstance(run.error.__cause__, CoherenceBarrierActiveError)
+    assert run.recovery
+    assert account.counts["llm_ops"] == 1
+    assert account.counts["v1_create"] == account.counts["move_top"] == 0
+
+
+def test_t07_new_nodes_children_stay_nonrecursive_bare_v1(tmp_path, monkeypatch):
+    from test_n04_reconcile_insert_after import run_refresh, FILE, _node
+    geometry = _run_geometry(["new_parent", "next"])
+    geometry.source_nodes[1]["children"] = [_node("child_one"), _node("child_two")]
+    run = run_refresh(tmp_path, monkeypatch, geometry=geometry)
+    run.assertion_prelude()
+    assert run.account.counts["llm_ops"] == 1
+    assert run.account.counts["v1_create"] == 2
+    assert not run.account.counts["move_top"]
+    parent = run.account.rows[FILE][1]["id"]
+    assert run.account.contents(parent) == [("child_one", ""), ("child_two", "")]
+
+
+@pytest.mark.parametrize("damage", ["item_zero", "split_run", "no_partition", "ignore_run_order", "drop_prefix", "short_tail", "partial_is_absent"])
+def test_t06_t07_t11_named_source_copy_negatives(tmp_path, damage):
+    """Meaningful assertion RED, then the identical restored real-path witness."""
+    from test_n04_reconcile_insert_after import _source_copy
+    def install(mp):
+        if damage == "item_zero":
+            _damage(mp, "_attempt", "placement.predecessor_uuid, requests,", "placement.predecessor_uuid, requests[:1],")
+        elif damage == "split_run":
+            _damage(mp, "create_many", "if fingerprint in seen:", "if seen:")
+        elif damage == "no_partition":
+            _damage(mp, "create_many", "if fingerprint in seen:", "if False:")
+        elif damage == "drop_prefix":
+            _damage(mp, "_verify", "self.verified_prefix += tuple(", "discarded = tuple(")
+        elif damage == "short_tail":
+            from workflowy_mcp.client import carto_reconcile_cpu as cpu
+            from workflowy_mcp.client import workflowy_move_reconcile as driver
+            mp.setattr(driver, "_reconcile_steps", _source_copy(cpu, cpu, "_reconcile_steps", [(
+                "(later_existing or long_tail)", "later_existing")]))
+        elif damage == "partial_is_absent":
+            mp.setattr(tc, "classify_create_run", _source_copy(tc, tc, "classify_create_run", [(
+                'return AttemptClassification(ambiguous, post, detail="nonunique_or_unexpected_additions")',
+                'return AttemptClassification(CreateClassification.CONCLUSIVELY_ABSENT, post)')]))
+        else:
+            mp.setattr(tc, "classify_create_run", _source_copy(tc, tc, "classify_create_run", [(
+                "if projected[first:first + len(created_ids)] != created_ids:", "if False:")]))
+    if damage == "ignore_run_order":
+        witness = lambda path, mp: test_t06_k_rule_truth_table(4, "order")
+    elif damage == "partial_is_absent":
+        witness = lambda path, mp: test_t06_k_rule_truth_table(4, "partial")
+    elif damage == "short_tail":
+        witness = lambda path, mp: test_t07_maximal_run_is_one_ordered_insert(path, mp, 5, True)
+    elif damage == "no_partition":
+        witness = test_t07_repeat_boundary_is_maximal_and_preserves_all_nodes
+    elif damage == "drop_prefix":
+        witness = test_t11_fallback_failure_retains_only_verified_prefix
+    else:
+        witness = lambda path, mp: test_t07_maximal_run_is_one_ordered_insert(path, mp, 9, False)
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp)
+        with pytest.raises(AssertionError):
+            witness(tmp_path / "damaged", mp)
+    with pytest.MonkeyPatch.context() as mp:
+        witness(tmp_path / "restored", mp)

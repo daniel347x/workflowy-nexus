@@ -44,9 +44,9 @@ def mutants(monkeypatch):
     mutant = os.getenv("N03_G3_MUTANT")
     if not mutant:
         return
-    owner, name, namespace = tc, "classify_create_attempt", vars(tc)
+    owner, name, namespace = tc, "classify_create_run", vars(tc)
     changes = {
-        "first_candidate": ('if len(matching) != 1:', 'if not matching:'),
+        "first_candidate": ('any(len(matches) != 1 for matches in matching)', 'any(not matches for matches in matching)'),
         "missing_note": ('note = row.get("note")', 'note = row["note"]'),
         "empty_note": ('_decode_text(note, profile, field="note") or ""', '_decode_text(note, profile, field="note")'),
         "wire_order": ('owned.sort(key=lambda row: row["priority"])', 'pass'),
@@ -80,7 +80,7 @@ def mutants(monkeypatch):
         owner, name, namespace = core.WorkFlowyClientCore, "_send_workflowy_write", vars(core)
     elif mutant in ("a1", "post_slot", "v1_unknown"):
         owner = tc.TransitionCreateTransaction
-        name = "create" if mutant in ("a1", "v1_unknown") else "_preflight"
+        name = "_attempt" if mutant in ("a1", "v1_unknown") else "_preflight"
     elif mutant == "region_identity":
         owner, name = tc.TransitionCreateTransaction, "_require_hold"
     elif mutant == "snapshot_only_baseline":
@@ -157,17 +157,22 @@ class Account:
                     self.entered.set()
                     await self.release.wait()
                 raise httpx.ReadTimeout("lost acknowledgement")
-            item = body["operations"][0]["items"][0]
-            name, note = item["n"], item.get("d", "")
+            items = body["operations"][0]["items"]
             predecessor = body["operations"][0]["after"]
             index = next(i for i, r in enumerate(self.rows) if r["id"] == predecessor) + 1
         else:
             self.v1_count += 1
             name, note = html.unescape(body["name"]), body.get("note")
+            items = [{"n": name, "d": note}]
             index = 0 if body.get("position") == "top" else len(self.rows)
-        identifier = str(UUID(int=UUID(CREATED).int + len(self.ids)))
-        self.ids.append(identifier)
-        self.rows.insert(index, row(identifier, name, 0, note=note))
+        for offset, item in enumerate(items):
+            name, note = item["n"], item.get("d", "")
+            # Preserve the two singleton fixture identities; additional vector
+            # members must not collide with the reserved GUI/TAIL identities.
+            identifier = (CREATED if not self.ids else OTHER if len(self.ids) == 1 else
+                          str(UUID(int=UUID(CREATED).int + 0x10000 * len(self.ids))))
+            self.ids.append(identifier)
+            self.rows.insert(index + offset, row(identifier, name, 0, note=note))
         if llm and self.mode in ("two", "gui", "wrong"):
             if self.mode == "wrong":
                 self.rows[index]["name"] = "unexpected stored bytes"
@@ -191,7 +196,7 @@ class Account:
             return httpx.Response(200, json={"item_id": identifier})
         if self.mode == "schema":
             return httpx.Response(200, json={"new_schema": True})
-        return httpx.Response(200, json={"results": [{"op": "insert", "status": "ok", "created": 1, "message": "additive"}]})
+        return httpx.Response(200, json={"results": [{"op": "insert", "status": "ok", "created": len(items), "message": "additive"}]})
 
 
 def setup_client(tmp_path, account, *, forced=False, dirty=False):

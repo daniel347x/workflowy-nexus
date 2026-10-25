@@ -1,4 +1,4 @@
-"""N03 held-parent singleton verification, not N08's durable create lifecycle.
+"""Held-parent singleton and k-run verification, not N08's durable lifecycle.
 
 The Cartographer caller retains its real N05 grant until
 conclusion/unwind, including joined cancellation verification. Legacy v1 retries
@@ -109,14 +109,26 @@ def _content(name, note):
 #   id=mci-n03@classify-create-attempt,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Frozen singleton ID-diff and encoded-payload fingerprint rule: count content matches before checking physical placement in priority order. Raw evidence cannot default to absence; omitted note alone means null.,
+#   comment=Singleton compatibility delegate to the shared k-item fingerprint and adjacency classifier; omitted note alone means null.,
 # ]
 def classify_create_attempt(
     parent_id: str | None, baseline: ParentOrderWitness,
     evidence: Mapping[str, Any], expected_name: str, expected_note: str | None,
     physical_placement: PlacementIntent, *, returned_id: str | None = None,
 ) -> AttemptClassification:
-    """Classify one invocation, never an acknowledgement or predicted priority."""
+    """The singleton name uses exactly the k-item identity rule."""
+    return classify_create_run(parent_id, baseline, evidence, ((expected_name, expected_note),),
+                               physical_placement, returned_id=returned_id)
+
+
+# @beacon[
+#   id=mci-n04@classify-create-run,
+#   slice_labels=mci-create-transport,
+#   kind=ast,
+#   comment=Counts every complete fingerprint before request-order and adjacency checks; nonmatching GUI additions may intervene but partial or duplicate matches never permit fallback.,
+# ]
+def classify_create_run(parent_id, baseline, evidence, expected_items, physical_placement, *, returned_id=None):
+    """Classify the whole uniquely fingerprinted run from authoritative evidence."""
     ambiguous = CreateClassification.AMBIGUOUS
     try:
         if not evidence.get("recognized") or baseline.parent_uuid != parent_id:
@@ -124,8 +136,8 @@ def classify_create_attempt(
         post = _order(parent_id, evidence["rows"])
         old_ids = set(baseline.ordered_child_ids)
         additions = [row for row in post.rows if row["id"] not in old_ids]
-        expected = _content(expected_name, expected_note)
-        matching = []
+        expected = tuple(_content(name, note) for name, note in expected_items)
+        matching = [[] for _ in expected]
         for row in additions:
             # A2: absence of note alone is the declared null/empty equivalence.
             if "name" not in row or not isinstance(row["name"], str):
@@ -136,14 +148,23 @@ def classify_create_attempt(
             observed_parent = row.get("parent_id", row.get("parentId", parent_id))
             if observed_parent != parent_id:
                 raise ValueError("foreign listing parent")
-            if _content(row["name"], note) == expected:
-                matching.append(row["id"])
+            observed = _content(row["name"], note)
+            for index, fingerprint in enumerate(expected):
+                if observed == fingerprint:
+                    matching[index].append(row["id"])
         if not additions:
             return AttemptClassification(CreateClassification.CONCLUSIVELY_ABSENT, post)
-        if len(matching) != 1:
+        if not matching or any(len(matches) != 1 for matches in matching):
             return AttemptClassification(ambiguous, post, detail="nonunique_or_unexpected_additions")
-        created = matching[0]
+        created_ids = tuple(matches[0] for matches in matching)
+        if len(set(created_ids)) != len(created_ids):
+            return AttemptClassification(ambiguous, post, detail="repeated_requested_fingerprint")
+        created = created_ids[0]
         order = post.ordered_child_ids
+        projected = tuple(identifier for identifier in order if identifier in old_ids or identifier in created_ids)
+        first = projected.index(created)
+        if projected[first:first + len(created_ids)] != created_ids:
+            return AttemptClassification(ambiguous, post, detail="run_order_or_adjacency_conflict")
         index = order.index(created)
         if physical_placement.kind == "after":
             predecessor = physical_placement.predecessor_uuid
@@ -152,11 +173,11 @@ def classify_create_attempt(
         elif physical_placement.kind == "top":
             placed = not any(i in old_ids for i in order[:index])
         else:
-            placed = not any(i in old_ids for i in order[index + 1:])
-        if not placed or (returned_id is not None and returned_id != created):
+            placed = not any(i in old_ids for i in order[order.index(created_ids[-1]) + 1:])
+        if not placed or (returned_id is not None and (len(created_ids) != 1 or returned_id != created)):
             return AttemptClassification(ambiguous, post, detail="placement_or_returned_id_conflict")
-        external = tuple(row["id"] for row in additions if row["id"] != created)
-        return AttemptClassification(CreateClassification.COMMITTED, post, (created,), external)
+        external = tuple(row["id"] for row in additions if row["id"] not in created_ids)
+        return AttemptClassification(CreateClassification.COMMITTED, post, created_ids, external)
     except (KeyError, ValueError, TypeError, AttributeError):
         return AttemptClassification(ambiguous, detail="unreliable_listing_evidence")
 
@@ -185,10 +206,10 @@ async def _request_recovery() -> None:
 #   id=mci-n03@transition-create-transaction,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=Caller-held child-set transaction with one-use caller selection and current-call verified-prefix evidence; reuse retained listings or a currently clean parent baseline. Mandatory verification includes decoding failures and joined cancellation; ambiguity raises and heals before fallback.,
+#   comment=Caller-held singleton and k-run transaction on one verifier; partitions only repeated fingerprints, retains current-call verified prefixes and joins mandatory verification before cancellation or fallback.,
 # ]
 class TransitionCreateTransaction:
-    """Caller-held handoff with current baseline cleanliness across transactions."""
+    """Shared singleton/k handoff with current baselines and current-call prefixes."""
     def __init__(self, client, parent_id, held_region: MutationRegionGrant, *, transaction_id=None,
                  parent_region, governance_coverage_hint=None):
         """Receive an explicit child-set request and its caller-owned covering grant."""
@@ -283,8 +304,8 @@ class TransitionCreateTransaction:
         if self._committed:
             self.client._mark_nodes_export_dirty([self.parent_id, *self._affected])
 
-    async def _verify(self, baseline, request, physical, transport, returned_id, original_auth):
-        """Verify either transport; patch once when no acknowledged v1 ID arrived."""
+    async def _verify(self, baseline, requests, physical, transport, returned_id, original_auth):
+        """Verify the entire attempt; publish each listed addition in request order."""
         try:
             evidence = await self._listing()
         except (AuthenticationError, APIResponseError) as exc:
@@ -296,9 +317,10 @@ class TransitionCreateTransaction:
             raise
         except Exception:
             return await self._ambiguous("listing_failure")
-        name = html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create"))
-        note = self.client.encode_for_workflowy_api(request.note, "note", operation="create")
-        verdict = classify_create_attempt(self.parent_id, baseline, evidence, name, note, physical,
+        expected = tuple((html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create")),
+                          self.client.encode_for_workflowy_api(request.note, "note", operation="create"))
+                         for request in requests)
+        verdict = classify_create_run(self.parent_id, baseline, evidence, expected, physical,
                                            returned_id=returned_id)
         if verdict.classification == CreateClassification.AMBIGUOUS:
             return await self._ambiguous(verdict.detail)
@@ -310,16 +332,17 @@ class TransitionCreateTransaction:
                 # Acknowledged v1 already used the legacy patcher. A final
                 # unknown v1 error did not deliver that ID; publish its verified
                 # addition here through the same existing COW door as LLM.
-                row = next(row for row in verdict.witness.rows if row["id"] == verdict.created_ids[0])
-                try:
-                    self.client._apply_create_to_nodes_export_cache(WorkFlowyNode(**row), self.parent_id)
-                except Exception:
-                    LOGGER.exception("N03 verified create patch failed; retaining UUID and dirty fallback")
+                for identifier in verdict.created_ids:
+                    row = next(row for row in verdict.witness.rows if row["id"] == identifier)
+                    try:
+                        self.client._apply_create_to_nodes_export_cache(WorkFlowyNode(**row), self.parent_id)
+                    except Exception:
+                        LOGGER.exception("N03 verified create patch failed; retaining UUID and dirty fallback")
             # Mark before any asynchronous dirt publication or cancellation returns.
             self._dirty()
             self.verified_prefix += tuple(
-                WorkFlowyNode(**row) for row in verdict.witness.rows
-                if row["id"] in verdict.created_ids)
+                WorkFlowyNode(**next(row for row in verdict.witness.rows if row["id"] == identifier))
+                for identifier in verdict.created_ids)
             if verdict.external_ids:
                 self._external = True
                 await record_external_additions(self.paths, self.parent_id)
@@ -350,32 +373,101 @@ class TransitionCreateTransaction:
                     break
 
     async def create(self, request: NodeCreateRequest, placement: PlacementIntent, *, selection=None) -> TransitionCreateResult:
-        """Verify singleton identity even with a lost acknowledgement.
+        """Singleton compatibility name; no independent execution or verifier."""
+        return await self.create_many((request,), placement, selection=selection)
 
-        A verified healthy commit proves capability; verified LLM absence alone
-        permits one v1 invocation. Cancellation and independent drift stay neutral
-        or degraded as specified, never a second LLM send.
-        A caller selection is consumed once and released on every exit. A
-        verified prefix remains available before cancellation propagates.
-        A final unknown v1 error, decoding failures included, is listed too: use a verified commit, propagate
-        that original error on absence, or raise/heal ambiguity without resending.
+    async def create_many(self, requests, placement: PlacementIntent, *, selection=None) -> TransitionCreateResult:
+        """Send maximal unique-fingerprint subruns; retain only this call's prefix.
+
+        A repeated complete fingerprint is the only batch boundary. Each next
+        subrun follows the preceding verified UUID, never a predicted identity.
         """
         controller = self.client._insert_capability
         self.verified_prefix = ()
         try:
+            requests = tuple(request.model_copy(deep=True) for request in requests)
+            if not requests:
+                raise ValueError("N04 create_many requires a nonempty run")
+            if len(requests) == 1:
+                selected, selection = selection, None
+                return await self._create_run(requests, placement, selection=selected)
+            start, seen = 0, set()
+            result, debt, transport = None, False, "llm"
+            for index, request in enumerate(requests):
+                fingerprint = _content(
+                    html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create")),
+                    self.client.encode_for_workflowy_api(request.note, "note", operation="create"))
+                if fingerprint in seen:
+                    selected, selection = selection, None
+                    result = await self._create_run(requests[start:index], placement, selection=selected)
+                    debt = debt or result.reorder_required
+                    if result.transport == "v1":
+                        transport = "v1"
+                    if placement.kind == "after":
+                        placement = PlacementIntent.after(result.created_ids[-1])
+                    start, seen = index, set()
+                seen.add(fingerprint)
+            selected, selection = selection, None
+            result = await self._create_run(requests[start:], placement, selection=selected)
+            debt = debt or result.reorder_required
+            if result.transport == "v1":
+                transport = "v1"
+            return TransitionCreateResult(CreateClassification.COMMITTED, transport, self.verified_prefix,
+                                          result.order_witness, debt)
+        finally:
+            if selection is not None:
+                controller.record_neutral(selection)
+            self._dirty()
+
+    async def _create_run(self, requests, placement, *, selection=None):
+        """The one attempt engine for singleton/k runs and per-item v1 fallback."""
+        controller = self.client._insert_capability
+        prefix_start = len(self.verified_prefix)
+        try:
             self._require_hold()
-            if request.parent_id != self.parent_id:
+            if any(request.parent_id != self.parent_id for request in requests):
                 raise ValueError("N03 request parent differs from held transaction")
             await self._preflight()
             self.client._raise_if_operation_cancelled("create")
             baseline = await self._baseline()
-            eligible = self._eligible(request, placement, baseline)
+            eligible = all(self._eligible(request, placement, baseline) for request in requests)
             if selection is None and eligible:
                 selection = controller.select_for_insert()
             llm = eligible and selection is not None and selection.transport == "llm"
             # Two explicit attempts at most: LLM, then legacy v1 only after absence.
             transports = ["llm", "v1"] if llm else ["v1"]
             for transport in transports:
+                groups = (requests,) if transport == "llm" else tuple((request,) for request in requests)
+                for group in groups:
+                    verdict, cancelled, result, original_v1_error = await self._attempt(
+                        group, placement, baseline, transport, selection)
+                    if cancelled is not None:
+                        raise cancelled
+                    self.client._raise_if_operation_cancelled("create")
+                    if verdict.classification == CreateClassification.COMMITTED:
+                        if transport == "llm" and (result is None or result.kind == LlmResultKind.ACKNOWLEDGED):
+                            controller.record_success(selection)
+                        baseline = verdict.witness
+                        continue
+                    baseline = verdict.witness
+                    if transport == "v1":
+                        if original_v1_error is not None:
+                            raise original_v1_error
+                        raise NetworkError("N03 v1 invocation was conclusively absent; no outer retry was sent")
+                    break
+                else:
+                    return TransitionCreateResult(CreateClassification.COMMITTED, transport,
+                        self.verified_prefix[prefix_start:], baseline,
+                        transport == "v1" and placement.kind == "after")
+        finally:
+            if selection is not None:
+                controller.record_neutral(selection)
+            self._dirty()
+
+    async def _attempt(self, requests, placement, baseline, transport, selection):
+                """Send once and join the same mandatory verifier on either transport."""
+                controller = self.client._insert_capability
+                request = requests[0]
                 stage, result, cancelled, original_auth = SendStage(), None, None, None
                 physical = placement if transport == "llm" else (
                     PlacementIntent.bottom() if placement.kind == "after" else placement)
@@ -383,9 +475,10 @@ class TransitionCreateTransaction:
                 original_v1_error = None
                 try:
                     if transport == "llm":
-                        result = await LlmInsertAfterTransport(self.client).create(
-                            request, placement, before_send=self._preflight, send_stage=stage)
-                        response = result.llm_response
+                        result = await LlmInsertAfterTransport(self.client).insert_after(
+                            self.parent_id, placement.predecessor_uuid, requests,
+                            before_send=self._preflight, send_stage=stage)
+                        response = result
                         if response.kind in (LlmResultKind.UNSUPPORTED_ENDPOINT, LlmResultKind.SCHEMA_DRIFT):
                             capability_reason = response.kind.value
                         if response.response.status_code in (401, 403):
@@ -423,31 +516,11 @@ class TransitionCreateTransaction:
                         original_v1_error = exc
                 if capability_reason:
                     controller.record_capability_failure(selection, capability_reason)
-                returned_id = result.returned_nodes[0].id if result and result.returned_nodes else None
+                returned_id = (result.returned_nodes[0].id
+                               if transport == "v1" and result and result.returned_nodes else None)
                 verdict, cancelled = await self._joined_verification(
-                    baseline, request, physical, transport, returned_id, original_auth, cancelled=cancelled)
-                if cancelled is not None:
-                    raise cancelled
-                self.client._raise_if_operation_cancelled("create")
-                if verdict.classification == CreateClassification.COMMITTED:
-                    if transport == "llm" and (result is None or result.llm_response.kind == LlmResultKind.ACKNOWLEDGED):
-                        # A verified commit proves the actual insert worked even
-                        # when its acknowledgement was lost. Cancellation has
-                        # already propagated above; independent drift stays degraded.
-                        controller.record_success(selection)
-                    rows = verdict.witness.rows
-                    nodes = tuple(WorkFlowyNode(**row) for row in rows if row["id"] in verdict.created_ids)
-                    return TransitionCreateResult(verdict.classification, transport, nodes, verdict.witness,
-                                                  transport == "v1" and placement.kind == "after")
-                baseline = verdict.witness
-                if transport == "v1":
-                    if original_v1_error is not None:
-                        raise original_v1_error
-                    raise NetworkError("N03 v1 invocation was conclusively absent; no outer retry was sent")
-        finally:
-            if selection is not None:
-                controller.record_neutral(selection)
-            self._dirty()
+                    baseline, requests, physical, transport, returned_id, original_auth, cancelled=cancelled)
+                return verdict, cancelled, result, original_v1_error
 
     async def conclude(self, *, relist=False) -> ParentOrderWitness | None:
         """Return the last observed order, optionally after caller-owned reorder."""

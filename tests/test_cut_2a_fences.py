@@ -886,12 +886,12 @@ BASE_PINS = {
     # N04 G1 CPU: BASE (b1c6f35b) definitions, regions, total remainder and the
     # data-only module surface; the disposed CREATE surface uses its own
     # current-algorithm pins, emitted by the N04 gate's regeneration script.
-    "cpu:algorithm:_adopt_create_order": "a5d73936681d917f7ba9a11462357736fe1e27d93faa5e0a80a280489576d6d4",
-    "cpu:algorithm:_reconcile_steps": "254182aaaf0de5fc001abc4c2709d4e9ab9b6178bad917ff0f3c952c340b0c42",
-    "cpu:algorithm:_reconcile_steps.ensure_created": "3a577b3d042a6817214478a5b1a521a1a3f4b07bf0094b4319ea98940bc92906",
+    "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
+    "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",
+    "cpu:algorithm:_reconcile_steps.ensure_created": "71c64ab539c03f3cf5adf7146300dc95ed242626c27309aec64611b1f27985e9",
     "cpu:algorithm:ReconcileCreateRun": "0b20db94070a71b862dbb4ef5f37ed1ec9091d1a982210aa80c88b48d73d7ffb",
     "cpu:algorithm:ReconcileCreateResult": "17521150fe971085333f907cd3bcd2d640167a3e3d53b031c22ce4123051ff8b",
-    "cpu:algorithm-region:phase1-create": "bc8868bc6984917bd5222f19b3623e74b4fa93178ec891ec08c521fe9b0e8327",
+    "cpu:algorithm-region:phase1-create": "8440c7b25c94ce1dc85e2feef47cdcd27c12e94f3930f1a2e4055fc17e5499bc",
     "cpu:definition:CartoDiagnosticSink": "4b392e089dfd1ef107135f558f39a982d72d09b2012007219fb2b489727b7d58",
     "cpu:definition:CartoDiagnosticSink._append_batch": "8f262e75591456f56139bb436c0b03b36270fa753bf7d9ba0feef6dd9f28043c",
     "cpu:definition:CartoDiagnosticSink.append_batch": "c1a63aef42b3da876d66a861e7e06aa15a573868d41f0ad0c309164e88728e8e",
