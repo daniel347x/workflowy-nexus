@@ -389,13 +389,17 @@ function makeUi(cfg) {
     'applySavedTabsEntry', '_minimizeUuidNavigatorWidget',
     'openSavedTabsFileImport', 'requestSavedTabsRecentDockRuns', 'requestSavedTabsDockRunPayload',
     'extensionSettings', 'persistMdPreviewSetting', 'GlimpseHotkeys',
+    // "The Rail, side by side": dialogs mount on the deck's float layer (glimpseFloatLayer), never
+    // on document.body; the harness's stand-in layer is the fake body.
+    'glimpseFloatLayer',
     body
   )(win, doc, { clipboard: undefined }, quietConsole, BRIDGE_SENTINEL, 'harness',
     statusEl, DOCK_RUN_PREFIX,
     normalize, currentExpandGroupsCopy,
     applySavedTabsEntry, minimize,
     fileImport, recentRuns, runPayload,
-    extensionSettings, persistMdPreviewSetting, GlimpseHotkeys);
+    extensionSettings, persistMdPreviewSetting, GlimpseHotkeys,
+    () => doc.body);
   return { mod, win, doc, statusEl, statusLog, calls, extensionSettings, persistLog };
 }
 
@@ -1154,12 +1158,14 @@ function lastStatus(calls) {
     const exp = new Function(
       'document', 'navigator', 'console', 'GLIMPSE_VERSION', 'setSavedTabsStatus',
       'savedTabsSpecKind', 'savedTabsExportFilename', 'downloadTextFile', 'fallbackCopy',
+      'glimpseFloatLayer',   // "The Rail, side by side": the dialog mounts on the deck's float layer
       'let savedTabsPopupEscHandler = null;\n' + closePopupSrc + '\n' + classifySrc + '\n'
       + rowDisplayNameSrc + '\n' + buildPayloadSrc + '\n' + buildJsonSrc + '\n' + exportPopupSrc
       + '\nreturn { showSavedTabsExportPopup };'
     )(doc, { clipboard: undefined }, quietConsole, 'harness', (m) => statusLog.push(m),
       (sp) => (sp && sp.kind) || 'raw_root', () => 'saved-tabs.json',
-      (text, fname) => downloads.push({ text, fname }), (text, done) => done(true));
+      (text, fname) => downloads.push({ text, fname }), (text, done) => done(true),
+      () => doc.body);
     exp.showSavedTabsExportPopup(rows);
     const pop = doc.byId['glimpse-saved-tabs-popup'];
     const rowEls = findAll(pop, (c) => c.getAttribute && c.getAttribute('data-endpoint-id') != null);

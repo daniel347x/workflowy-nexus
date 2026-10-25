@@ -86,6 +86,11 @@ const brokerTokenToggle = document.getElementById('broker-token-toggle');
 // the deck's Settings drawer and the Reader's View popover; same storage.
 const glimpseUiThemeInput = document.getElementById('glimpse-ui-theme');
 const glimpseUiOutlineInput = document.getElementById('glimpse-ui-outline');
+// "The Rail, side by side" (ui-next): push Workflowy aside, panel side, and the
+// first-run tips reset (clears glimpse_help_dismissed so the three cards return).
+const glimpseUiPushInput = document.getElementById('glimpse-ui-push');
+const glimpseUiFlipInput = document.getElementById('glimpse-ui-flip');
+const glimpseHelpTipsResetBtn = document.getElementById('glimpse-help-tips-reset');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -242,6 +247,13 @@ function renderSettings() {
   if (glimpseUiOutlineInput) {
     const o = String(currentSettings.glimpse_ui_outline || 'auto');
     glimpseUiOutlineInput.value = (o === 'side' || o === 'top') ? o : 'auto';
+  }
+  if (glimpseUiPushInput) {
+    // Default true: only show unchecked when the user explicitly disabled it.
+    glimpseUiPushInput.checked = currentSettings.glimpse_ui_push !== false;
+  }
+  if (glimpseUiFlipInput) {
+    glimpseUiFlipInput.checked = !!currentSettings.glimpse_ui_flip;
   }
   updateTabTitleExample();
 }
@@ -792,6 +804,24 @@ if (glimpseUiThemeInput) {
 if (glimpseUiOutlineInput) {
   glimpseUiOutlineInput.addEventListener('change', () => {
     persistSettings({ glimpse_ui_outline: glimpseUiOutlineInput.value });
+  });
+}
+
+if (glimpseUiPushInput) {
+  glimpseUiPushInput.addEventListener('change', () => {
+    persistSettings({ glimpse_ui_push: glimpseUiPushInput.checked });
+  });
+}
+
+if (glimpseUiFlipInput) {
+  glimpseUiFlipInput.addEventListener('change', () => {
+    persistSettings({ glimpse_ui_flip: glimpseUiFlipInput.checked });
+  });
+}
+
+if (glimpseHelpTipsResetBtn) {
+  glimpseHelpTipsResetBtn.addEventListener('click', () => {
+    persistSettings({ glimpse_help_dismissed: [] });
   });
 }
 

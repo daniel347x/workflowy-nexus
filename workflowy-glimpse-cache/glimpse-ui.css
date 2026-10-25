@@ -137,12 +137,23 @@
 }
 .nx-deck[data-side="right"] .nx-drawer { border-right: 1px solid var(--nx-line); }
 .nx-drawer[data-open="1"] { display: flex; }
-/* Narrow deck: the drawer overlays the Reader (never wider than the deck); a
-   click in the Reader closes it (glimpse-ui.js), so the document stays reachable. */
-.nx-body[data-overlay="1"] .nx-drawer[data-open="1"] {
-  position: absolute; top: 0; bottom: 0; left: 0; z-index: 4; box-shadow: var(--nx-shadow);
-  width: min(300px, 100%); flex-basis: auto;
-}
+/* ── "The Rail, side by side": direction, the divider, the transient sheet ──
+   A panel sits on the Reader's INNER side: left of a right dock, right of a left dock
+   (data-flip="1" swaps a persistent panel to the outer side; a transient sheet always takes
+   the inner side, the only side with room). Top/bottom docks keep the panel at the left. */
+.nx-drawer { order: 1; } .nx-divider { order: 2; } .nx-reader { order: 3; }
+.nx-deck[data-side="left"][data-flip="0"] .nx-reader, .nx-deck[data-side="right"][data-flip="1"] .nx-reader { order: 1; }
+.nx-deck[data-side="left"][data-flip="0"] .nx-drawer, .nx-deck[data-side="right"][data-flip="1"] .nx-drawer { order: 3; border-right: 0; border-left: 1px solid var(--nx-line); }
+/* the divider between a persistent panel and the Reader */
+.nx-divider { flex: 0 0 6px; cursor: col-resize; background: var(--nx-bg-2); border-left: 1px solid var(--nx-line); border-right: 1px solid var(--nx-line); position: relative; }
+.nx-divider::after { content: ''; position: absolute; left: 1px; top: 50%; width: 2px; height: 28px; margin-top: -14px; border-radius: 1px; background: var(--nx-fg-3); opacity: 0.5; }
+.nx-divider:hover, .nx-divider.is-dragging { background: var(--nx-accent-bg); }
+/* a transient picker: a content-fitted sheet outside the body box, over Workflowy, never over the Reader */
+.nx-drawer[data-transient="1"][data-open="1"] { position: absolute; top: 0; bottom: 0; z-index: 7; box-shadow: var(--nx-shadow); border: 1px solid var(--nx-line); }
+.nx-deck[data-side="right"] .nx-drawer[data-transient="1"] { right: 100%; left: auto; }
+.nx-deck[data-side="left"] .nx-drawer[data-transient="1"] { left: 100%; right: auto; }
+.nx-deck[data-side="bottom"] .nx-drawer[data-transient="1"] { bottom: 100%; top: auto; left: 0; }
+.nx-deck[data-side="top"] .nx-drawer[data-transient="1"] { top: 100%; bottom: auto; left: 0; }
 .nx-drawer-head {
   display: flex; align-items: center; gap: 6px; padding: 8px 10px 6px 12px;
   border-bottom: 1px solid var(--nx-line);
@@ -435,3 +446,54 @@
   background: var(--nx-bg); color: var(--nx-fg); border: 1px solid var(--nx-line); border-radius: var(--nx-radius);
   box-shadow: var(--nx-shadow); font-size: 12px; line-height: 1.4;
 }
+
+/* ───────────────────────── "The Rail, side by side": picker rows, summary, bylines, the float layer ───────────────────────── */
+/* picker rows: fit or split, never an ellipsis, no 8-hex sub line; the actions overlay the row's end on hover */
+.nx-drawer[data-picker="1"] .nx-tree-label { overflow: visible; text-overflow: clip; white-space: normal; }
+.nx-drawer[data-picker="1"] .nx-tree-sub { display: none; }
+.nx-drawer[data-picker="1"] .nx-tree-row { position: relative; min-height: 24px; }
+.nx-drawer[data-picker="1"] .nx-row-actions { position: absolute; right: 4px; top: 2px; background: var(--nx-row-hover); border-radius: 6px; padding: 0 2px; }
+.nx-drawer[data-picker="1"] .nx-tree-tags { margin-left: 8px; flex: 0 0 auto; }
+.nx-name { display: block; min-width: 0; white-space: nowrap; }
+.nx-name-sep { color: var(--nx-fg-3); }
+.nx-name-tail { color: var(--nx-fg-2); }
+.nx-tree-row.is-split { align-items: flex-start; padding-top: 3px; padding-bottom: 4px; }
+.nx-tree-row.is-split .nx-caret { margin-top: 1px; }
+.nx-tree-row.is-split .nx-name { white-space: normal; }
+.nx-tree-row.is-split .nx-name-head { display: block; white-space: nowrap; }
+.nx-tree-row.is-split .nx-name-sep { display: none; }
+.nx-tree-row.is-split .nx-name-tail { display: block; font-size: 11px; line-height: 1.35; color: var(--nx-fg-3); }
+/* summary (pinned, narrow): one line per row, heads always whole; the second line only where two heads collide */
+.nx-drawer[data-mode="summary"] .nx-tree-row.is-split .nx-name-tail { display: none; }
+.nx-drawer[data-mode="summary"] .nx-tree-row.is-split .nx-name-head::after { content: ' …'; color: var(--nx-fg-3); }
+.nx-drawer[data-mode="summary"] .nx-tree-row.is-split.is-dup .nx-name-tail { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-drawer[data-mode="summary"] .nx-tree-row.is-split.is-dup .nx-name-head::after { content: ''; }
+/* the byline under a drawer title */
+.nx-drawer-head { align-items: flex-start; }
+.nx-drawer-byline { font-size: 10.5px; font-weight: 400; color: var(--nx-fg-3); letter-spacing: 0; margin-top: 1px; }
+/* the shared float layer under <html>: it has no box of its own */
+.nx-layer { position: static; width: 0; height: 0; margin: 0; padding: 0; }
+/* the palette's type-to-go lists: full Dock and slice group names, wrapping */
+.nx-palette-list .nx-menu-item > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+/* the slice-group row's definition line: name; then tags · sort · root (secondary) */
+.nx-tree-row.has-meta { align-items: flex-start; padding-top: 4px; padding-bottom: 5px; }
+.nx-tree-row.has-meta .nx-caret { margin-top: 1px; }
+.nx-slice-meta { display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; row-gap: 2px; margin-top: 2px;
+  font-size: 10.5px; line-height: 1.35; color: var(--nx-fg-3); font-weight: 400; min-width: 0; }
+.nx-slice-meta-a { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; flex: 0 1 auto; min-width: 0; }
+.nx-slice-meta-b { display: inline-flex; align-items: baseline; gap: 4px; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; }
+.nx-slice-meta.is-wrapped .nx-slice-meta-b { flex-basis: 100%; }
+.nx-slice-meta.is-wrapped .nx-slice-meta-b > .nx-meta-dot { display: none; }
+.nx-slice-meta .nx-tree-tags { margin-left: 0; display: inline-flex; flex-wrap: wrap; gap: 3px; overflow: visible; }
+.nx-drawer[data-picker="1"] .nx-slice-meta .nx-tree-tags { margin-left: 0; }
+.nx-slice-meta .nx-tag { font-size: 10px; padding: 0 5px; line-height: 15px; }
+.nx-meta-dot { color: var(--nx-fg-3); padding: 0 1px; }
+.nx-tree-sort { font-style: italic; color: var(--nx-fg-3); white-space: nowrap; }
+.nx-tree-root-id { font-family: var(--nx-mono); color: var(--nx-fg-2); font-size: 10px; }
+.nx-tree-root-name { color: var(--nx-fg-3); white-space: nowrap; min-width: 0; }
+.nx-slice-meta-b.is-root { cursor: pointer; }
+.nx-slice-meta-b.is-root:hover .nx-tree-root-id { color: var(--nx-accent); }
+.nx-tree-meta-dim { font-style: italic; }
+.nx-slice-meta.is-measure { flex-wrap: nowrap; width: max-content; }
+.nx-slice-meta.is-measure .nx-slice-meta-a { flex-wrap: nowrap; }
+.nx-slice-meta-a > .nx-tree-sort, .nx-slice-meta-a > .nx-meta-dot { flex: 0 0 auto; }

@@ -245,9 +245,12 @@ console.log('— PAINT (Anchors drawer) —');
     'the row’s ⭐ button lights from is_favorite');
   ok(!anchorsRegion.includes("' ⭐'"),
     'the name text stays clean: ⭐ is the star button’s state, never appended to the name');
+  // Re-pinned for "The Rail, side by side" (ui-next/rail-side-by-side): the 8-hex sub-line under
+  // each Dock name is gone (the row clean-up: no id line, no ellipsis), so the local mark moved
+  // from the sub-label into the row's tooltip; the label class stays.
   ok(anchorsRegion.includes("labelClass: node.is_local ? 'is-local' : ''")
-      && anchorsRegion.includes("(node.is_local ? ' · local' : '')"),
-    'local Docks are marked from is_local (label class + the · local sub-label)');
+      && anchorsRegion.includes("(node.is_local ? '  ·  local Dock' : '')"),
+    'local Docks are marked from is_local (label class + the tooltip’s local Dock mark)');
   ok(anchorsRegion.includes("const fav = btn('Favorites'"),
     'favorites-only/all toggle button exists in the drawer tools');
   ok(anchorsRegion.includes('anchors.opts.favoritesOnly = !anchors.opts.favoritesOnly; anchorsLoad(); anchorsRender();'),

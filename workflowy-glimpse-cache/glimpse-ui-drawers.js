@@ -69,7 +69,9 @@
     if (opts.hasChildren && opts.onToggle) caret.addEventListener('click', (ev) => { ev.stopPropagation(); opts.onToggle(!opts.open); });
     row.appendChild(caret);
     const label = el('span', 'nx-tree-label' + (opts.labelClass ? ' ' + opts.labelClass : ''));
-    label.textContent = opts.label;
+    // A picker row's name is fit-or-split (glimpse-ui.js nameEl): whole on one line when it fits,
+    // else a head plus a small grey second line, never an ellipsis.
+    if (opts.nameSplit && UI.nameEl) label.appendChild(UI.nameEl(opts.label)); else label.textContent = opts.label;
     label.title = opts.title || opts.label;
     if (opts.sub) { const s = el('span', 'nx-tree-sub', opts.sub); label.appendChild(s); }
     row.appendChild(label);
@@ -104,6 +106,7 @@
         anchors.res = res;
         UI.setStatus('anchors', '', true);
         anchorsRender();
+        if (anchors.onLoaded) { const f = anchors.onLoaded; anchors.onLoaded = null; try { f(); } catch (e) { /* ignore */ } }
       })
       .catch((e) => { anchors.loading = false; UI.setStatus('anchors', 'Could not list Anchor Docks: ' + (e && e.message ? e.message : String(e)), false); });
   }
@@ -131,13 +134,16 @@
         const hasKids = kids.length > 0;
         const open = q ? true : !anchors.collapsed.has(id);
         const name = String(node.name || '(unnamed)');
+        // The Dock's description (its note, as the daemon sends it) is the row's tooltip; the
+        // 8-hex id is no longer a second line (the copy buttons and the tooltip still carry it).
+        const desc = (typeof node.description === 'string') ? node.description.trim().split('\n')[0] : '';
         const star = iconBtn('star', node.is_favorite ? 'Remove from favorites' : 'Add to favorites', () => anchorsToggleFavorite(node, star), 'nx-star' + (node.is_favorite ? ' is-on' : ''));
         const copyBtn = iconBtn('copy', 'Copy `name` and `uuid`', () => copyText('`' + name + '`\n`' + id + '`', (ok) => toast(ok ? 'Copied name + uuid.' : 'Copy failed.', 1800)));
         const idBtn = iconBtn('hash', 'Copy the Workflowy search string id:' + id, () => copyText('id:' + id, (ok) => toast(ok ? 'Copied id:' + id : 'Copy failed.', 1800)));
         const row = makeRow({
           depth, hasChildren: hasKids, open,
-          label: name, title: name + '\n' + id, labelClass: node.is_local ? 'is-local' : '',
-          sub: id.slice(0, 8) + (node.is_local ? ' · local' : ''),
+          label: name, nameSplit: true, labelClass: node.is_local ? 'is-local' : '',
+          title: name + (node.is_local ? '  ·  local Dock' : '') + (desc ? '\n' + desc : '') + '\n' + id,
           onToggle: (o) => { if (o) anchors.collapsed.delete(id); else anchors.collapsed.add(id); LS.set('glimpse_anchor_collapsed', Array.from(anchors.collapsed)); anchorsRender(); },
           onPrimary: () => anchorsOpen(id, name),
           actions: [star, copyBtn, idBtn],
@@ -150,12 +156,32 @@
     };
     walk(list, 0);
     if (!count) t.host.appendChild(el('div', 'nx-empty', res ? (q ? 'No Dock matches the filter.' : 'No Anchor Docks returned.') : 'Loading…'));
+    try { UI.fitDrawer(); } catch (e) { /* ignore */ }
   }
   function anchorsOpen(uuid, name) {
     if (!uuid) return;
     toast('Opening ' + (name || uuid.slice(0, 8)) + '…', 2500);
-    UI.closeDrawer();
+    UI.afterPick();
     try { api().renderAnchor(uuid); } catch (e) { toast('⚠ Render failed: ' + (e && e.message ? e.message : String(e)), 6000, 'warn'); }
+  }
+  // The Dock list as a flat array for the palette's type-to-go ({id, name, path}); null until loaded.
+  function anchorsFlat() {
+    const res = anchors.res;
+    if (!res) return null;
+    const list = (res.anchor_tree && Array.isArray(res.anchor_tree.children)) ? res.anchor_tree.children : (Array.isArray(res.sessions) ? res.sessions : []);
+    const out = [];
+    const walk = (nodes, path) => nodes.forEach((n) => {
+      const id = String(n.id || n.uuid || n.node_id || ''); const name = String(n.name || '(unnamed)');
+      out.push({ id, name, path: path.join(' › ') });
+      if (Array.isArray(n.children)) walk(n.children, path.concat([name]));
+    });
+    walk(list, []);
+    return out;
+  }
+  function anchorsEnsure(cb) {
+    if (anchors.res) { if (cb) cb(); return; }
+    anchors.onLoaded = cb || null;
+    anchorsLoad();
   }
   function anchorsToggleFavorite(node, starBtn, families) {
     const uid = String(node.id || node.uuid || node.node_id || '');
@@ -179,7 +205,7 @@
     });
   }
   UI.registerDrawer('anchors', {
-    title: 'Anchors', icon: 'anchor', order: 10, hint: 'your Anchor Docks; click one to open it in the Reader',
+    title: 'Anchor Docks', icon: 'anchor', order: 10, picker: true, hint: 'where things go',
     build(container) {
       const tools = el('div', 'nx-drawer-tools');
       const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = 'Filter Docks…';
@@ -202,13 +228,69 @@
     onOpen() { anchorsLoad(); },
     commands() { return [{ label: 'Reload the Anchor Dock list', run: () => { UI.openDrawer('anchors'); anchorsLoad(); } }]; },
   });
-  UI.anchors = { reload: anchorsLoad, render: anchorsRender };
+  UI.anchors = { reload: anchorsLoad, render: anchorsRender, flat: anchorsFlat, ensure: anchorsEnsure, open: anchorsOpen };
 
   // ═════════════════════════ SLICES ═════════════════════════
   const slices = {
     collapsed: new Set(LS.get('glimpse_slice_collapsed', [])), filter: '', editingId: null, tree: null, status: null,
+    rootTitles: {},            // uuid -> {title, exists, is_dock} from the daemon's resolve_node_titles
+    titlesPending: new Set(),
   };
   function groupPathSegments(g) { try { return api().parseName(g.name).segments || []; } catch (e) { return [String(g.name || '')]; } }
+  function sliceSortLabel(g) {
+    const sb = g.default_sort_by || 'none', sd = g.default_sort_direction || 'asc';
+    if (sb === 'none') return 'doc order';
+    return (sd === 'desc' ? '▼ ' : '▲ ') + (sb === 'created' ? 'created' : 'modified');
+  }
+  // Ask the daemon for the root titles the rows still lack. An older daemon never answers (the
+  // request times out to null): the rows keep the 8-hex handle alone, nothing waits on it.
+  function slicesRequestTitles(uuids) {
+    const need = Array.from(new Set(uuids)).filter((u) => !(u in slices.rootTitles) && !slices.titlesPending.has(u));
+    if (!need.length || typeof api().resolveNodeTitles !== 'function') return;
+    need.forEach((u) => slices.titlesPending.add(u));
+    Promise.resolve(api().resolveNodeTitles(need)).then((res) => {
+      need.forEach((u) => slices.titlesPending.delete(u));
+      if (!res || res.success !== true || !res.titles || typeof res.titles !== 'object') return;
+      Object.keys(res.titles).forEach((u) => { slices.rootTitles[u] = res.titles[u]; });
+      slicesRender();
+    }).catch(() => { need.forEach((u) => slices.titlesPending.delete(u)); });
+  }
+  // Middle elision to a pixel width (the beginning and the end both stay visible).
+  function elideMiddleToWidth(s, maxPx, measure) {
+    const cps = Array.from(String(s || ''));
+    if (!cps.length || measure(cps.join('')) <= maxPx) return cps.join('');
+    let lo = 1, hi = cps.length - 1, best = '…';
+    while (lo <= hi) {
+      const k = (lo + hi) >> 1;
+      const head = Math.ceil(k * 0.6), tail = k - head;
+      const cand = cps.slice(0, head).join('').trimEnd() + ' … ' + cps.slice(cps.length - tail).join('').trimStart();
+      if (measure(cand) <= maxPx) { best = cand; lo = k + 1; } else hi = k - 1;
+    }
+    return best;
+  }
+  // After the rows are laid out: decide per row whether the root part fits beside the tags and
+  // sort or takes its own line, then elide the root title in the middle to the width it has.
+  let metaCtx = null;
+  function slicesFitMeta() {
+    if (!slices.tree) return;
+    if (!metaCtx) metaCtx = document.createElement('canvas').getContext('2d');
+    slices.tree.host.querySelectorAll('.nx-slice-meta').forEach((m) => {
+      const a = m.querySelector('.nx-slice-meta-a'), b = m.querySelector('.nx-slice-meta-b');
+      const nm = m.querySelector('.nx-tree-root-name');
+      if (!a || !b) return;
+      const total = m.clientWidth || 0;
+      if (!total) return;
+      const idEl = m.querySelector('.nx-tree-root-id');
+      const fixedB = (idEl ? idEl.offsetWidth : 0) + 26;   // the dot, the gaps
+      const full = nm ? (nm.getAttribute('data-full') || '') : '';
+      let fullW = 0;
+      if (nm) { const cs = getComputedStyle(nm); metaCtx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily; fullW = metaCtx.measureText(full).width; }
+      const besideW = total - a.offsetWidth - 8;
+      const wrapped = nm ? (fullW + fixedB > besideW) : (b.offsetWidth > besideW);
+      m.classList.toggle('is-wrapped', wrapped);
+      if (nm) nm.textContent = elideMiddleToWidth(full, Math.max(60, (wrapped ? total : besideW) - fixedB), (s) => metaCtx.measureText(s).width);
+    });
+  }
   function slicesRender() {
     const t = slices.tree;
     if (!t) return;
@@ -219,6 +301,7 @@
     try { items = api().buildSliceTree(groups); } catch (e) { items = groups.map((g) => ({ kind: 'leaf', group: g, name: g.name, depth: 0 })); }
     let skipBelow = null;
     let count = 0;
+    const wantTitles = [];
     items.forEach((item) => {
       if (skipBelow != null) { if (item.depth > skipBelow) return; skipBelow = null; }
       if (item.kind === 'expander') {
@@ -249,21 +332,65 @@
       const g = item.group;
       if (q && !(groupPathSegments(g).join('|') + ' ' + (g.prefixes || []).join(' ') + ' ' + (g.description || '')).toLowerCase().includes(q)) return;
       const tags = el('span', 'nx-tree-tags');
-      (g.prefixes || []).slice(0, 3).forEach((p) => tags.appendChild(el('span', 'nx-tag', '#' + p)));
-      if ((g.prefixes || []).length > 3) tags.appendChild(el('span', 'nx-tag', '+' + ((g.prefixes || []).length - 3)));
-      const play = iconBtn('play', 'Apply this slice into the Reader', (ev) => slicesApplyPop(g, ev.currentTarget.closest('.nx-tree-row')));
+      const prefixes = g.prefixes || [];
+      prefixes.forEach((p) => { const c = el('span', 'nx-tag', '#' + p); c.title = 'Members carry a tag starting with ' + p + ' (postfixes --expand / --suppress / --deprecated shape the view)'; tags.appendChild(c); });
+      if (!prefixes.length) tags.appendChild(el('span', 'nx-tree-meta-dim', 'no tags yet'));
+      const play = iconBtn('play', 'Apply this slice group into the Reader', (ev) => slicesApplyPop(g, ev.currentTarget.closest('.nx-tree-row')));
       const edit = iconBtn('pencil', 'Edit path, description, tags, root, default sort', () => slicesEdit(g.id));
       const row = makeRow({
-        depth: item.depth, hasChildren: false, label: item.name || g.name, title: (g.name || '') + (g.description ? '\n' + g.description : ''),
+        depth: item.depth, hasChildren: false, label: item.name || g.name, nameSplit: true, title: (g.name || '') + (g.description ? '\n' + g.description : ''),
         extra: tags, actions: [play, edit],
         onPrimary: (ev) => slicesApplyPop(g, ev && ev.currentTarget ? ev.currentTarget : null),
       });
       row.setAttribute('data-group-id', g.id);
+      // The definition line (R2, Dan's item 4): beneath the name, smaller and grey, what defines
+      // the group: its tags, its default sort, and its root as the 8-hex handle plus the root's
+      // title (trailing tags stripped by the daemon's resolve_node_titles; the handle alone until
+      // it answers), elided in the middle so the beginning and the end both show.
+      row.classList.add('has-meta');
+      const meta = el('div', 'nx-slice-meta');
+      const partA = el('span', 'nx-slice-meta-a');
+      partA.appendChild(tags);   // the chips move from the row's extra slot into the definition line
+      partA.appendChild(el('span', 'nx-meta-dot', '·'));
+      const sortEl = el('span', 'nx-tree-sort', sliceSortLabel(g));
+      sortEl.title = 'Default sort when applied (the View popover can override it for one view)';
+      partA.appendChild(sortEl);
+      const partB = el('span', 'nx-slice-meta-b');
+      partB.appendChild(el('span', 'nx-meta-dot', '·'));
+      const rootU = String(g.root_uuid || '').trim();
+      if (rootU) {
+        const known = slices.rootTitles[rootU];
+        const rootName = el('span', 'nx-tree-root-name', '');
+        rootName.setAttribute('data-full', known ? (known.exists === false ? '(not in the nodes cache)' : String(known.title || '')) : '');
+        partB.appendChild(el('span', 'nx-tree-root-id', rootU.slice(0, 8)));
+        partB.appendChild(rootName);
+        partB.title = 'Root: the group is taken beneath this node' + (known && known.title ? '\n' + known.title : '') + '\n' + rootU + '\nClick to read the root in the Reader';
+        partB.classList.add('is-root');
+        partB.addEventListener('click', (ev) => { ev.stopPropagation(); UI.afterPick(); try { api().renderAnchor(rootU); } catch (e) { /* ignore */ } });
+        wantTitles.push(rootU);
+      } else {
+        partB.appendChild(el('span', 'nx-tree-meta-dim', 'whole outline'));
+        partB.title = 'No root set: the group is taken over your whole Workflowy outline';
+      }
+      meta.appendChild(partA); meta.appendChild(partB);
+      row.querySelector('.nx-tree-label').appendChild(meta);
       if (slices.editingId === g.id) row.classList.add('is-open');
       t.host.appendChild(row); count++;
       if (slices.editingId === g.id) t.host.appendChild(slicesEditPanel(g));
     });
-    if (!count) t.host.appendChild(el('div', 'nx-empty', q ? 'No slice matches the filter.' : 'No slice groups yet. Use + New.'));
+    if (!count) t.host.appendChild(el('div', 'nx-empty', q ? 'No slice group matches the filter.' : 'No slice groups yet. Use + New.'));
+    try { UI.fitDrawer(); } catch (e) { /* ignore */ }
+    slicesFitMeta(); setTimeout(slicesFitMeta, 0); setTimeout(slicesFitMeta, 200);
+    slicesRequestTitles(wantTitles);
+  }
+  // Apply a group with the remembered Apply options (the palette's type-to-go path).
+  function slicesApplyDefault(gid) {
+    const g = api().groups().find((x) => x.id === gid);
+    if (!g) return;
+    const opts = api().readApplyOpts();
+    UI.afterPick();
+    toast('Applying “' + api().displayName(g.name) + '”…', 2500);
+    api().applyGroup(gid, { matchScope: opts.matchTitleBody ? 'name_and_note' : 'name', descendPolicy: opts.descendThroughDocks ? 'all' : 'stop_at_child_anchors' });
   }
   function slicesEdit(gid) { slices.editingId = (slices.editingId === gid) ? null : gid; slicesRender(); }
   function slicesEditPanel(g) {
@@ -334,7 +461,7 @@
     const doApply = (makeDefault) => {
       close();
       if (makeDefault) { try { api().setThisTabAsDefault(); } catch (e) { /* ignore */ } }
-      UI.closeDrawer();
+      UI.afterPick();
       toast('Applying “' + leaf + '”…', 2500);
       api().applyGroup(gid, {
         matchScope: opts.matchTitleBody ? 'name_and_note' : 'name',
@@ -343,7 +470,7 @@
       });
     };
     const doCopy = () => {
-      close(); UI.closeDrawer();
+      close(); UI.afterPick();
       api().copySearch(gid, (txt) => { if (txt && txt !== '✓') toast('Copy search terms: ' + txt, 3000); });
     };
     const executeKey = (key) => {
@@ -438,10 +565,10 @@
     }, { width: 460, align: 'left' });
   }
   UI.registerDrawer('slices', {
-    title: 'Slices', icon: 'layers', order: 20, hint: 'slice groups; Apply renders one into the Reader',
+    title: 'Slice groups', icon: 'layers', order: 20, picker: true, hint: 'what you look at',
     build(container) {
       const tools = el('div', 'nx-drawer-tools');
-      const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = 'Filter slices…';
+      const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = 'Filter slice groups…';
       filter.addEventListener('input', () => { slices.filter = filter.value; slicesRender(); });
       filter.addEventListener('keydown', (e) => { if (e.key === 'Escape') { filter.value = ''; slices.filter = ''; slicesRender(); } e.stopPropagation(); });
       filter.addEventListener('keyup', (e) => e.stopPropagation());
@@ -450,19 +577,21 @@
       container.appendChild(tools);
       slices.status = el('div', 'nx-status'); container.appendChild(slices.status); UI.registerStatus('slices', slices.status);
       slices.tree = makeTreeHost(container, {});
+      try { new ResizeObserver(() => slicesFitMeta()).observe(slices.tree.host); } catch (e) { /* ignore */ }
       slicesRender();
     },
     headActions(host) { host.appendChild(iconBtn('more', 'New, export, import, syntax help', (ev) => slicesMenu(ev.currentTarget))); },
     refresh() { slicesRender(); },
     commands() { return [{ label: 'New slice group', run: () => { UI.openDrawer('slices'); slicesNew(); } }, { label: 'Export slice groups to the clipboard', run: () => copyText(api().exportJson(), (ok) => toast(ok ? 'Exported.' : 'Copy failed.', 2500)) }]; },
   });
-  UI.slices = { refresh: slicesRender };
+  UI.slices = { refresh: slicesRender, applyDefault: slicesApplyDefault };
 
   // ═════════════════════════ LIGHTNING ROD ═════════════════════════
   const rod = { mode: 'search', scope: 'name', scoped: false, els: {} };
   function rodFire() {
     const mode = rod.mode === 'tags' ? 'render_tags' : 'render_search';
     api().lightning(mode, rod.els.query.value, rod.scope, rod.scoped);
+    UI.afterPick();   // a fired search is the Rod's pick: a transient sheet closes, a pinned one stays
   }
   function rodPaint() {
     const st = UI.state() || {};
@@ -480,7 +609,7 @@
     return s;
   }
   UI.registerDrawer('rod', {
-    title: 'Lightning Rod', icon: 'zap', order: 30, hint: 'search or filter the node shown in the Reader, with no saved group',
+    title: 'Lightning Rod', icon: 'zap', order: 30, picker: true, hint: 'one-off search, nothing saved',
     build(container) {
       container.appendChild(el('div', 'nx-note', 'A temporary, in-memory selection over the node currently shown in the Reader: search it, filter it by tags, or gather every tag beneath it.'));
       const q = el('div', 'nx-drawer-tools');
@@ -502,7 +631,7 @@
       const hint = el('div', 'nx-note'); container.appendChild(hint);
       container.appendChild(el('div', 'nx-drawer-section', 'More'));
       const r3 = el('div', 'nx-drawer-tools');
-      r3.appendChild(btn('Gather tags', 'List every tag under the Reader’s root as a prefix-grouped outline', () => api().lightning('gather', '', rod.scope, rod.scoped), '', 'tag'));
+      r3.appendChild(btn('Gather tags', 'List every tag under the Reader’s root as a prefix-grouped outline', () => { api().lightning('gather', '', rod.scope, rod.scoped); UI.afterPick(); }, '', 'tag'));
       r3.appendChild(btn('Dyn slice', 'Render a dynamic slice group rooted at the one selected Reader row', () => api().dynSlice(), '', 'layers'));
       container.appendChild(r3);
       rod.els = { query, modeSeg, scopeSeg, scopedSeg, hint };
@@ -517,7 +646,7 @@
   // ═════════════════════════ TABS ═════════════════════════
   const tabs = { els: {} };
   UI.registerDrawer('tabs', {
-    title: 'Tabs', icon: 'tabs', order: 40, hint: 'this tab’s alias and default status; Saved Tabs',
+    title: 'Tabs', icon: 'tabs', order: 40, opensAlone: true, hint: 'name this tab for your agents',
     build(container) {
       container.appendChild(el('div', 'nx-drawer-section', 'This tab'));
       const r1 = el('div', 'nx-drawer-tools');
@@ -576,7 +705,7 @@
     b.querySelector('span').textContent = 'Skipping refreshes · ' + rem + ' s';
   }
   UI.registerDrawer('jobs', {
-    title: 'Jobs', icon: 'activity', order: 50, hint: 'Cartographer jobs, the nodes cache, and the activity log',
+    title: 'Jobs', icon: 'activity', order: 50, opensAlone: true, hint: 'what the daemon is doing',
     build(container) {
       container.appendChild(el('div', 'nx-drawer-section', 'Cartographer jobs'));
       const host = el('div', 'nx-jobs'); host.id = 'glimpse-carto-jobs'; host.textContent = 'No active CARTO jobs.';
@@ -617,7 +746,7 @@
   // ═════════════════════════ SETTINGS ═════════════════════════
   let settingsPaint = null;
   UI.registerDrawer('settings', {
-    title: 'Settings', icon: 'settings', order: 90, bottom: true, hint: 'appearance and the read-only tag vocabulary',
+    title: 'Settings', icon: 'settings', order: 90, bottom: true, opensAlone: true, hint: 'appearance here; everything else in Options',
     build(container) {
       const paint = () => {
         container.innerHTML = '';
@@ -630,9 +759,17 @@
         r2.appendChild(seg([{ value: 'auto', label: 'Auto' }, { value: 'side', label: 'Beside' }, { value: 'top', label: 'Above' }], String(s.glimpse_ui_outline || 'auto'), (v) => { api().persistSetting('glimpse_ui_outline', v); UI.applyLayout(); paint(); }));
         container.appendChild(r2);
         const r3 = el('div', 'nx-drawer-tools'); r3.appendChild(el('span', 'nx-note', 'Dock side'));
-        r3.appendChild(seg([{ value: 'left', label: 'Left' }, { value: 'top', label: 'Top' }, { value: 'bottom', label: 'Bottom' }, { value: 'right', label: 'Right' }], String(s.md_preview_dock_position || 'right'), (v) => { api().persistSetting('md_preview_dock_position', v); UI.applyLayout(); paint(); }));
+        r3.appendChild(seg([{ value: 'left', label: 'Left' }, { value: 'top', label: 'Top' }, { value: 'bottom', label: 'Bottom' }, { value: 'right', label: 'Right' }, { value: 'auto', label: 'Auto', title: 'Bottom on a window taller than wide (pickers get the width), right otherwise' }], String(s.md_preview_dock_position || 'right'), (v) => { api().persistSetting('md_preview_dock_position', v); UI.applyLayout(); paint(); }));
         container.appendChild(r3);
-        container.appendChild(el('div', 'nx-note', 'Width and height: drag the deck’s inner edge. Outline share: drag the splitter. Top offset: Options page.'));
+        // "The Rail, side by side": push and the panel side.
+        const r4 = el('div', 'nx-drawer-tools'); r4.appendChild(el('span', 'nx-note', 'Workflowy'));
+        r4.appendChild(seg([{ value: true, label: 'Pushed aside', title: 'The Reader and a pinned panel take real space: Workflowy narrows beside them (left and right docks)' }, { value: false, label: 'Covered', title: 'The deck covers the page, as the old modal did' }], s.glimpse_ui_push !== false, (v) => { api().persistSetting('glimpse_ui_push', !!v); UI.applyLayout(); paint(); }));
+        container.appendChild(r4);
+        if (UI.pushFellBack && UI.pushFellBack()) container.appendChild(el('div', 'nx-note', 'Push is off in this tab: Workflowy’s header or outline did not fit beside the panel, so the deck covers the page (details in the Activity log). Reload the tab to try again.'));
+        const r5 = el('div', 'nx-drawer-tools'); r5.appendChild(el('span', 'nx-note', 'Panels'));
+        r5.appendChild(seg([{ value: false, label: 'Inner side', title: 'A panel opens between the Reader and the page' }, { value: true, label: 'Outer side', title: 'A panel opens between the Reader and the screen edge' }], !!s.glimpse_ui_flip, (v) => { api().persistSetting('glimpse_ui_flip', !!v); UI.applyLayout(); paint(); }));
+        container.appendChild(r5);
+        container.appendChild(el('div', 'nx-note', 'Width and height: drag the deck’s inner edge. A pinned panel: drag the divider. Outline share: drag the splitter. Top offset (when the deck covers the page): Options page.'));
         container.appendChild(el('div', 'nx-drawer-section', 'Global tags'));
         const tags = Array.isArray(s.global_tags) ? s.global_tags : [];
         const tw = el('div', 'nx-note');
@@ -651,7 +788,7 @@
 
   // ═════════════════════════ HELP ═════════════════════════
   UI.registerDrawer('help', {
-    title: 'Help', icon: 'help', order: 95, bottom: true, hint: 'the F-key cheat sheet and the F12 menu numbers',
+    title: 'Help', icon: 'help', order: 95, bottom: true, opensAlone: true, hint: 'keys, menus, and how it fits together',
     build(container) {
       const hk = api().hotkeys() || {};
       const labels = (root.GlimpseHotkeys && root.GlimpseHotkeys.HOTKEY_ACTIONS) || {};

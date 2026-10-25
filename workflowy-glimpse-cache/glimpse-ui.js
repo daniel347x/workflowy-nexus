@@ -135,7 +135,38 @@
     lastState: null,
     viewPopRefresh: null,
     activity: [],
+    // "The Rail, side by side" (ui-next/rail-side-by-side; R1 [ap:FQ2UWA], S [ap:HFOLEJ]).
+    readerHidden: false,      // 'a panel alone': a drawer is open and the Reader pane is hidden
+    pinned: new Set(readStoredList('glimpse_ui_pinned')),   // picker drawers kept open beside the Reader
+    widened: false,           // a pinned picker temporarily widened into the full sheet
+    pushFallback: false,      // the push self-check failed in this tab: the deck overlays instead
+    pushActive: false,        // Workflowy is pushed aside right now
+    pushPx: 0, pushSide: null,
+    fitNeed: 0, fitNeedH: 0, sheetW: 0,
   };
+  function readStoredList(key) {
+    try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+  }
+  const RAIL_PX = 36, DIVIDER_PX = 6;
+  // Below this window width a pinned panel overlays Workflowy instead of pushing it (S's sizing
+  // rule: at 1280 px a pinned summary beside a 640 px Reader would leave Workflowy about 155 px).
+  const PIN_PUSH_MIN_VW = 1500;
+  // Drawer roles (the brief's contract). A PICKER (Anchor Docks, Slice groups, the Lightning Rod)
+  // picks something to render INTO the Reader: it opens with the Reader beside it, as a TRANSIENT
+  // sheet over Workflowy (never over the Reader) that closes after a pick, unless pinned. A drawer
+  // that OPENS ALONE (Jobs, Tabs, Settings, Help) opens without the Reader when the deck is closed.
+  function drawerDef(id) { const d = id ? S.drawers.get(id) : null; return d ? d.def : null; }
+  function isPicker(id) { const def = drawerDef(id); return !!(def && def.picker); }
+  function opensAlone(id) { const def = drawerDef(id); return !!(def && def.opensAlone); }
+  function isTransient(id) { return !!id && isPicker(id) && (!S.pinned.has(id) || S.widened); }
+  function drawerWidthFor(id) {
+    let w = null;
+    try { w = Number(localStorage.getItem('glimpse_ui_drawer_w_' + id)); } catch (e) { w = null; }
+    if (Number.isFinite(w) && w >= 260) return w;
+    return isPicker(id) ? 440 : 340;   // 440 px: the head of every one of Dan's 82 real Dock names fits (R1 measured 430 px max)
+  }
+  function pushEnabled() { try { return S.api.settings().glimpse_ui_push !== false; } catch (e) { return true; } }
+  function flipEnabled() { try { return !!S.api.settings().glimpse_ui_flip; } catch (e) { return false; } }
 
   // ───────────────────────── theme ─────────────────────────
   function luminanceOf(color) {
@@ -282,37 +313,255 @@
   }
 
   // ───────────────────────── layout ─────────────────────────
-  function sideNow() {
+  function sidePref() {
     let s = 'right';
     try { s = String(S.api.settings().md_preview_dock_position || 'right').toLowerCase(); } catch (e) { /* ignore */ }
-    return ['right', 'left', 'top', 'bottom'].includes(s) ? s : 'right';
+    return ['right', 'left', 'top', 'bottom', 'auto'].includes(s) ? s : 'right';
   }
+  // 'auto' is orientation-aware: a window taller than wide docks the Reader at the bottom, so a
+  // picker sheet gets the whole width (77 of Dan's 82 Dock names on one line at 1080 px); any
+  // other window docks it at the right edge. The four fixed sides are taken as given.
+  function sideNow() {
+    const s = sidePref();
+    if (s !== 'auto') return s;
+    const vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
+    return (vh > vw) ? 'bottom' : 'right';
+  }
+  // The layout model ("The Rail, side by side"; R1's prototype [ap:FQ2UWA] made production).
+  // PERSISTENT panes take real space: the Reader, and a pinned slide-out beside it with a divider;
+  // on a left or right dock their width pushes Workflowy aside (applyPush) instead of covering it.
+  // A TRANSIENT picker sheet floats beside the Reader, over Workflowy and never over the Reader, as
+  // wide as its names need. The rail gives three display states: a panel alone (the Reader pane
+  // hidden), the Reader alone, or both with the divider. Direction: a panel sits on the Reader's
+  // inner side (left of a right dock, right of a left dock; glimpse_ui_flip swaps it); on a top or
+  // bottom dock a sheet rises above or drops below the band.
   function applyLayout() {
     const d = S.els.deck, body = S.els.body;
     if (!d || !body) return;
     const side = sideNow();
     d.setAttribute('data-side', side);
-    const top = S.api.dockTopOffset();
+    d.setAttribute('data-flip', flipEnabled() ? '1' : '0');
+    const vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
+    const open = isOpen();
+    const id = S.drawerId;
+    const drawerOn = open && !!id;
+    const transient = drawerOn && isTransient(id) && !S.readerHidden;
+    const persistentDrawer = drawerOn && !transient;
+    const readerOn = open && !(drawerOn && S.readerHidden);
+    const vertical = (side === 'right' || side === 'left');
+    const R = vertical ? Math.round(S.api.dockWidth()) : 0;
+    const Sw = drawerOn ? drawerWidthFor(id) : 0;
+    // A pushed deck starts at the top: Workflowy's header sits beside it, not under it. An
+    // overlay keeps the configured top offset (so Workflowy's search box stays visible).
+    S.pushActive = pushEnabled() && !S.pushFallback && vertical;
+    const top = S.pushActive ? 0 : S.api.dockTopOffset();
     d.style.top = ''; d.style.bottom = ''; d.style.height = ''; body.style.width = ''; body.style.height = '';
-    if (side === 'right' || side === 'left') {
+    S.els.reader.style.display = readerOn ? '' : 'none';
+    S.els.divider.style.display = (readerOn && persistentDrawer) ? '' : 'none';
+    const dr = S.els.drawer;
+    dr.setAttribute('data-transient', transient ? '1' : '0');
+    dr.setAttribute('data-picker', (drawerOn && isPicker(id)) ? '1' : '0');
+    dr.setAttribute('data-mode', !drawerOn ? '' : (transient ? 'full' : (isPicker(id) ? 'summary' : 'normal')));
+    let bodyW = 0;
+    if (vertical) {
       d.style.top = Math.round(top) + 'px'; d.style.bottom = '0';
-      body.style.width = Math.round(S.api.dockWidth()) + 'px';
+      bodyW = (readerOn ? R : 0) + (persistentDrawer ? Sw + DIVIDER_PX : 0);
+      body.style.width = bodyW + 'px';
     } else if (side === 'top') {
       d.style.top = Math.round(top) + 'px'; d.style.height = Math.round(S.api.dockHeight()) + 'px';
     } else {
       d.style.bottom = '0'; d.style.height = Math.round(S.api.dockHeight()) + 'px';
     }
-    // Drawer overlays the Reader when the body is too narrow for both.
-    const drawerOpen = !!S.drawerId;
-    const bw = body.clientWidth || S.api.dockWidth();
-    body.setAttribute('data-overlay', (drawerOpen && bw < 640) ? '1' : '0');
+    // Drawer geometry. Persistent: a flex column of Sw px beside the Reader. Transient: a
+    // content-fitted sheet outside the body box (its width comes from measureDrawer).
+    dr.style.width = ''; dr.style.height = ''; dr.style.flex = '';
+    if (persistentDrawer) { dr.style.width = Sw + 'px'; dr.style.flex = '0 0 ' + Sw + 'px'; }
+    if (transient) {
+      const avail = Math.max(320, vw - RAIL_PX - (vertical ? bodyW : 0) - 16);
+      const need = Math.max(360, S.fitNeed || 0);
+      const w = Math.min(need, avail);
+      dr.style.width = w + 'px'; dr.style.flex = '0 0 auto';
+      if (!vertical) {
+        const band = Math.round(S.api.dockHeight());
+        const room = (side === 'bottom') ? (vh - band - 8) : (vh - top - band - 8);
+        dr.style.height = Math.max(200, Math.min(room, (S.fitNeedH || room))) + 'px';
+      }
+      S.sheetW = w;
+    }
     // Outline orientation: a wide Reader puts the outline beside the document.
     let pref = 'auto';
     try { pref = String(S.api.settings().glimpse_ui_outline || 'auto'); } catch (e) { /* ignore */ }
-    const readerW = S.els.reader ? S.els.reader.clientWidth : bw;
+    const readerW = vertical ? R : (vw - (persistentDrawer ? Sw + DIVIDER_PX : 0) - RAIL_PX);
     const orient = (pref === 'side' || pref === 'top') ? pref : (readerW >= 720 ? 'side' : 'top');
     S.els.split.setAttribute('data-outline', orient);
     try { S.api.applyListFraction(); } catch (e) { /* ignore */ }
+    // Push by the persistent width: the rail, the Reader, and a pinned panel on a wide enough
+    // window (below PIN_PUSH_MIN_VW the pinned panel overlays Workflowy instead).
+    const pushW = RAIL_PX + (open ? ((readerOn ? R : 0) + ((persistentDrawer && vw >= PIN_PUSH_MIN_VW) ? Sw + DIVIDER_PX : 0)) : 0);
+    applyPush(side, pushW);
+    if (transient) applyRowSplit();
+    syncReaderBtn();
+  }
+  // @beacon[
+  //   id=glimpse-ui@applyPush,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Pushes Workflowy aside by px on a left or right dock: one <style> on <html> narrows <body> (border-box, so Workflowy's own sidebar padding comes out of it) and gives it a transform, which confines Workflowy's fixed header, sidebars and body-level menus to the free area; the deck and the float layer live under <html>, so they stay put. Off for top/bottom docks, when glimpse_ui_push is false, or after the self-check (pushSelfCheck) fell back to the overlay. Carries a print guard.,
+  // ]
+  function applyPush(side, px) {
+    let st = document.getElementById('glimpse-nx-push');
+    const want = pushEnabled() && !S.pushFallback && (side === 'right' || side === 'left') && px > 0;
+    if (!want) { if (st) st.textContent = ''; S.pushPx = 0; S.pushSide = null; return; }
+    if (!st) { st = el('style'); st.id = 'glimpse-nx-push'; document.documentElement.appendChild(st); }
+    const css = 'html{overflow:hidden!important}'
+      + 'body{box-sizing:border-box!important;transform:translateZ(0)!important;width:calc(100% - ' + px + 'px)!important;'
+      + (side === 'left' ? 'margin-left:' + px + 'px!important;' : '') + '}'
+      + '@media print{html{overflow:visible!important}body{width:auto!important;margin-left:0!important;transform:none!important}}';
+    if (st.textContent !== css) st.textContent = css;
+    S.pushPx = px; S.pushSide = side;
+    schedulePushCheck();
+  }
+  let pushCheckTimer = null;
+  function schedulePushCheck() {
+    if (!S.pushPx) return;
+    if (pushCheckTimer) clearTimeout(pushCheckTimer);
+    pushCheckTimer = setTimeout(() => { pushCheckTimer = null; pushSelfCheck(); }, 450);
+  }
+  // The built-in self-check: after a push, Workflowy's header, its outline scroller and any open
+  // menu must lie inside the free area. If one does not (a Workflowy build that does not reflow
+  // under a narrowed, transformed <body>), the push is dropped for this tab, the deck overlays the
+  // page as before, and one Activity line says so. Runs after every push, on resize, and whenever
+  // Workflowy writes <body>'s inline style (its own sidebar push).
+  function pushSelfCheck() {
+    if (!S.pushPx || !S.pushSide || S.pushFallback) return;
+    const vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
+    const free = (S.pushSide === 'right') ? { l: 0, r: vw - S.pushPx } : { l: S.pushPx, r: vw };
+    const probes = [];
+    const header = document.querySelector('.wf-header');
+    if (header) probes.push(['header', header]);
+    const root = document.querySelector('div.project.root[projectid]') || document.querySelector('div[projectid]');
+    let sc = root ? root.parentElement : null;
+    while (sc && sc !== document.body) {
+      let o = ''; try { o = getComputedStyle(sc).overflowY; } catch (e) { o = ''; }
+      if (o === 'auto' || o === 'scroll') break;
+      sc = sc.parentElement;
+    }
+    if (sc && sc !== document.body) probes.push(['outline', sc]);
+    document.querySelectorAll('.wf-menu').forEach((m) => probes.push(['menu', m]));
+    const offenders = [];
+    probes.forEach(([what, node]) => {
+      let r = null; try { r = node.getBoundingClientRect(); } catch (e) { r = null; }
+      if (!r) return;
+      const onScreen = r.width > 20 && r.height > 20 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
+      if (!onScreen) return;
+      if (r.right > free.r + 2 || r.left < free.l - 2) offenders.push(what);
+    });
+    if (!offenders.length) return;
+    S.pushFallback = true;
+    logActivity('Push disabled in this tab: Workflowy’s ' + offenders.join(' and ') + ' did not fit beside the panel, so the deck covers the page instead (Settings → Push Workflowy aside).');
+    try { toast('Push disabled in this tab: the deck covers the page instead (see Activity).', 5000, 'warn'); } catch (e) { /* ignore */ }
+    applyLayout();
+  }
+  // Fit-or-split (R1): a picker row shows its whole name on one line when it fits the sheet;
+  // otherwise the name splits at its first separator (' — ', ': ', ' (', ' - ') into a head line
+  // and a smaller grey second line. There is never an ellipsis in the full sheet.
+  let measureCtx = null;
+  function oneLineWidth(row) {
+    const nm = row.querySelector('.nx-name');
+    if (!nm) return 0;
+    if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+    const cs = getComputedStyle(nm);
+    measureCtx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+    const txt = nm.getAttribute('data-full') || nm.textContent;
+    const pad = parseFloat(getComputedStyle(row).paddingLeft) || 0;
+    // A slice-group row's secondary line (tags · sort · root) also asks for room, up to 620 px.
+    let metaW = 0;
+    const meta = row.querySelector('.nx-slice-meta');
+    if (meta) { meta.classList.add('is-measure'); metaW = Math.min(620, meta.scrollWidth); meta.classList.remove('is-measure'); }
+    return Math.max(Math.ceil(measureCtx.measureText(txt).width), metaW) + pad + 18 + 4 + 14;
+  }
+  function measureDrawer() {
+    const rows = Array.from(S.els.drawerBody.querySelectorAll('.nx-tree-row'));
+    let need = 0;
+    rows.forEach((r) => { r._oneLine = oneLineWidth(r); if (r._oneLine > need) need = r._oneLine; });
+    S.fitNeed = need + 8;
+    S.fitNeedH = Math.min(2000, rows.length * 27 + 140);
+  }
+  function applyRowSplit() {
+    const w = (S.sheetW || 0) || (S.els.drawer.clientWidth || 440);
+    S.els.drawerBody.querySelectorAll('.nx-tree-row').forEach((r) => {
+      const ol = r._oneLine || oneLineWidth(r);
+      r.classList.toggle('is-split', ol > w - 10 && !!r.querySelector('.nx-name-tail'));
+    });
+  }
+  // Called by a picker drawer after it paints its rows: size the sheet to the names, then split
+  // the rows that still do not fit. Pinned (summary) mode shows every head whole on one line, with
+  // ' …' where a second line is hidden, and the second line only where two heads collide.
+  function fitDrawer() {
+    if (!S.drawerId || !isPicker(S.drawerId)) return;
+    measureDrawer();
+    applyLayout();
+    if (!isTransient(S.drawerId)) {
+      const w = S.els.drawer.clientWidth || drawerWidthFor(S.drawerId);
+      const rows = Array.from(S.els.drawerBody.querySelectorAll('.nx-tree-row'));
+      const heads = new Map();
+      rows.forEach((r) => { const h = r.querySelector('.nx-name-head'); const k = h ? h.textContent.trim() : ''; heads.set(k, (heads.get(k) || 0) + 1); });
+      rows.forEach((r) => {
+        const h = r.querySelector('.nx-name-head'); const k = h ? h.textContent.trim() : '';
+        const split = (r._oneLine || 0) > w - 10 && !!r.querySelector('.nx-name-tail');
+        r.classList.toggle('is-split', split);
+        r.classList.toggle('is-dup', split && heads.get(k) > 1);
+      });
+    }
+  }
+  function splitName(name) {
+    const s = String(name || '');
+    const seps = [' — ', ' – ', ': ', ' (', ' - '];
+    let best = -1, sep = null;
+    seps.forEach((x) => { const i = s.indexOf(x); if (i >= 8 && (best < 0 || i < best)) { best = i; sep = x; } });
+    if (best < 0) return { head: s, sep: '', tail: '' };
+    return { head: s.slice(0, best), sep: (sep === ' (' ? ' ' : sep), tail: s.slice(best + (sep === ' (' ? 1 : sep.length)) };
+  }
+  function nameEl(name) {
+    const p = splitName(name);
+    const n = el('span', 'nx-name');
+    n.setAttribute('data-full', String(name || ''));
+    n.appendChild(el('span', 'nx-name-head', p.head));
+    if (p.tail) { n.appendChild(el('span', 'nx-name-sep', p.sep)); n.appendChild(el('span', 'nx-name-tail', p.tail)); }
+    return n;
+  }
+  // The divider between a persistent slide-out and the Reader trades width between them: the
+  // slide-out's width is remembered per drawer (localStorage), the Reader's in the dock setting.
+  function initDivider() {
+    const dv = S.els.divider;
+    let dragging = false, startX = 0, startS = 0, startR = 0;
+    const onMove = (e) => {
+      if (!dragging || !S.drawerId) return;
+      const side = sideNow();
+      const dx = e.clientX - startX;
+      const drawerLeftOfReader = (side === 'right') !== flipEnabled();   // moving the grip towards the Reader widens the drawer
+      const sign = drawerLeftOfReader ? 1 : -1;
+      const ns = clamp(Math.round(startS + sign * dx), 260, 900);
+      const delta = ns - startS;
+      try { localStorage.setItem('glimpse_ui_drawer_w_' + S.drawerId, String(ns)); } catch (err) { /* ignore */ }
+      if (side === 'right' || side === 'left') S.api.persistSetting('md_preview_dock_width_px', clamp(startR - delta, 360, 2400));
+      applyLayout();
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false; dv.classList.remove('is-dragging');
+      document.removeEventListener('mousemove', onMove, true);
+      document.removeEventListener('mouseup', onUp, true);
+      document.body.style.userSelect = '';
+    };
+    dv.addEventListener('mousedown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dragging = true; dv.classList.add('is-dragging');
+      startX = e.clientX; startS = drawerWidthFor(S.drawerId); startR = S.api.dockWidth();
+      document.body.style.userSelect = 'none';
+      document.addEventListener('mousemove', onMove, true);
+      document.addEventListener('mouseup', onUp, true);
+    });
   }
   function initResize() {
     const h = S.els.resize;
@@ -389,9 +638,16 @@
     if (open === lastOpenState) return;
     lastOpenState = open;
     if (S.els.deck) S.els.deck.setAttribute('data-open', open ? '1' : '0');
-    if (S.els.railReader) S.els.railReader.classList.toggle('is-active', open);
     if (!open) { closePop(); }
     applyLayout();
+  }
+  function syncReaderBtn() {
+    if (!S.els.railReader) return;
+    const showing = isOpen() && !(S.drawerId && S.readerHidden);
+    S.els.railReader.classList.toggle('is-active', showing);
+    S.els.railReader.title = (isOpen() && S.drawerId)
+      ? (showing ? 'Reader — hide the Reader pane (the panel stays)' : 'Reader — show the Reader pane beside the panel')
+      : 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)';
   }
   function registerDrawer(id, def) {
     S.drawers.set(id, { id, def, container: null, built: false });
@@ -400,12 +656,17 @@
   function openDrawer(id) {
     const d = S.drawers.get(id);
     if (!d) return;
-    if (!isOpen()) { try { S.api.openReader(); } catch (e) { /* ignore */ } }
+    // The three states: a drawer that opens alone hides the Reader pane when the deck was closed;
+    // a picker always brings the Reader (it picks something to render there).
+    if (!isOpen()) { S.readerHidden = opensAlone(id); try { S.api.openReader(); } catch (e) { /* ignore */ } }
+    else if (isPicker(id)) { S.readerHidden = false; }
     closePop();
+    S.widened = false;
     S.drawerId = id;
     const dr = S.els.drawer;
     dr.setAttribute('data-open', '1');
     S.els.drawerTitle.textContent = d.def.title;
+    if (d.def.hint) S.els.drawerTitle.appendChild(el('div', 'nx-drawer-byline', d.def.hint));   // the byline: the title's second half
     S.els.drawerActions.innerHTML = '';
     S.els.drawerBody.innerHTML = '';
     if (!d.built) {
@@ -415,13 +676,34 @@
     }
     S.els.drawerBody.appendChild(d.container);
     try { if (d.def.headActions) d.def.headActions(S.els.drawerActions, publicApi); } catch (e) { /* ignore */ }
+    if (isPicker(id)) {
+      // Pin keeps a picker open beside the Reader as a narrow summary; widen opens the full sheet again.
+      const pinned = S.pinned.has(id);
+      if (pinned) {
+        S.els.drawerActions.appendChild(iconBtn('columns', 'Widen: the full names, over Workflowy (narrows back after a pick)', (ev) => {
+          S.widened = !S.widened;
+          try { ev.currentTarget.classList.toggle('is-on', S.widened); } catch (e) { /* ignore */ }
+          fitDrawer();
+        }));
+      }
+      S.els.drawerActions.appendChild(iconBtn('pin', pinned ? 'Unpin: open as a wide sheet that closes after a pick' : 'Pin beside the Reader: a narrow summary that stays open', () => {
+        if (S.pinned.has(id)) S.pinned.delete(id); else S.pinned.add(id);
+        try { localStorage.setItem('glimpse_ui_pinned', JSON.stringify(Array.from(S.pinned))); } catch (e) { /* ignore */ }
+        openDrawer(id);
+      }, pinned ? 'is-on' : ''));
+    }
     try { if (d.def.onOpen) d.def.onOpen(publicApi); } catch (e) { console.warn('[GlimpseUI] drawer open failed:', id, e); }
+    S.els.drawerBody.scrollTop = 0;
     S.drawers.forEach((x) => { if (x.railBtn) x.railBtn.classList.toggle('is-active', x.id === id); });
     applyLayout();
+    setTimeout(fitDrawer, 0);
   }
   function closeDrawer() {
     const prev = S.drawerId ? S.drawers.get(S.drawerId) : null;
     S.drawerId = null;
+    S.widened = false;
+    // Closing the last pane closes the deck: a panel that was open alone takes the deck with it.
+    if (S.readerHidden) { S.readerHidden = false; try { S.api.closeReader(); } catch (e) { /* ignore */ } }
     if (S.els.drawer) S.els.drawer.setAttribute('data-open', '0');
     S.drawers.forEach((x) => { if (x.railBtn) x.railBtn.classList.remove('is-active'); });
     try { if (prev && prev.def.onClose) prev.def.onClose(publicApi); } catch (e) { /* ignore */ }
@@ -432,6 +714,30 @@
     const d = S.drawers.get(id);
     if (!d || !d.built) return;
     try { if (d.def.refresh) d.def.refresh(publicApi); } catch (e) { /* ignore */ }
+  }
+  // After a pick (a Dock opened, a slice group applied, a search fired): a transient picker
+  // closes; a pinned one stays, and a widened one narrows back to its summary.
+  function afterPick() {
+    const id = S.drawerId;
+    if (!id || !isPicker(id)) return;
+    if (!S.pinned.has(id)) { closeDrawer(); return; }
+    if (S.widened) { S.widened = false; fitDrawer(); }
+  }
+  // An agent's push lands in the Reader: re-show a hidden Reader pane (the 'panel alone' state)
+  // and close a transient picker, so what the agent sent is on screen.
+  function showReaderPane() {
+    S.readerHidden = false;
+    if (S.drawerId && isTransient(S.drawerId)) closeDrawer();
+    if (!isOpen()) { try { S.api.openReader(); } catch (e) { /* ignore */ } }
+    applyLayout();
+  }
+  // One mount root for every floating element the extension draws outside the deck (cursor menus,
+  // dialogs, tooltips): a child of <html>, not <body>, so a push (which transforms <body>) never
+  // moves them. Absolute children keep document coordinates; fixed children keep the viewport.
+  function layer() {
+    let l = document.getElementById('glimpse-nx-layer');
+    if (!l) { l = el('div', 'nx-layer'); l.id = 'glimpse-nx-layer'; document.documentElement.appendChild(l); }
+    return l;
   }
 
   // ───────────────────────── rail ─────────────────────────
@@ -446,8 +752,14 @@
     top.appendChild(dot);
     const readerBtn = el('button', 'nx-rail-btn');
     readerBtn.type = 'button'; readerBtn.innerHTML = icon('reader');
-    readerBtn.title = 'Reader — the rendered document (click a Workflowy node to show it here)';
-    readerBtn.addEventListener('click', () => { if (isOpen() && !S.drawerId) S.api.closeReader(); else if (isOpen()) closeDrawer(); else S.api.openReader(); });
+    readerBtn.title = 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)';
+    // With a panel open the Reader icon hides or shows the Reader pane (the panel stays);
+    // otherwise it opens or closes the deck.
+    readerBtn.addEventListener('click', () => {
+      if (isOpen() && S.drawerId) { S.readerHidden = !S.readerHidden; applyLayout(); }
+      else if (isOpen()) S.api.closeReader();
+      else S.api.openReader();
+    });
     S.els.railReader = readerBtn;
     top.appendChild(readerBtn);
     rail.appendChild(top);
@@ -744,8 +1056,10 @@
         row5.appendChild(el('label', '', 'Dock side'));
         const sideWrap = el('span', 'nx-seg');
         const sideIcons = { left: 'left', top: 'up', bottom: 'down', right: 'right' };
-        ['left', 'top', 'bottom', 'right'].forEach((s) => {
-          const b = el('button', (sideNow() === s) ? 'is-on' : ''); b.type = 'button'; b.innerHTML = icon(sideIcons[s], 13); b.title = 'Dock ' + s;
+        ['left', 'top', 'bottom', 'right', 'auto'].forEach((s) => {
+          const b = el('button', (sidePref() === s) ? 'is-on' : ''); b.type = 'button';
+          if (s === 'auto') { b.textContent = 'Auto'; b.title = 'Auto: bottom on a window taller than wide (pickers get the width), right otherwise'; }
+          else { b.innerHTML = icon(sideIcons[s], 13); b.title = 'Dock ' + s; }
           b.addEventListener('click', (ev) => { ev.stopPropagation(); S.api.persistSetting('md_preview_dock_position', s); applyLayout(); buildRail(); paint(); });
           sideWrap.appendChild(b);
         });
@@ -802,6 +1116,9 @@
   function allCommands() {
     const cmds = [];
     const hk = (a) => hotkeyLabel(a);
+    // Type-to-go: the fast path when the name is known (browsing stays in the sheets).
+    cmds.push({ group: 'Go to', label: 'Go to Dock…', detail: 'type a Dock name; Enter opens it in the Reader', run: () => openPalette('docks') });
+    cmds.push({ group: 'Go to', label: 'Apply slice group…', detail: 'type a slice group name; Enter applies it', run: () => openPalette('slices') });
     cmds.push({ group: 'Deck', label: isOpen() ? 'Close the deck' : 'Open the deck', kbd: hk('toggle_deck'), run: () => toggleDeck() });
     S.drawers.forEach((d) => cmds.push({ group: 'Deck', label: 'Open ' + d.def.title, run: () => openDrawer(d.id) }));
     const st = S.lastState || (S.api ? S.api.state() : {});
@@ -817,7 +1134,7 @@
     cmds.push({ group: 'Appearance', label: 'Theme: follow Workflowy', run: () => { S.api.persistSetting('glimpse_ui_theme', 'auto'); applyTheme(); } });
     cmds.push({ group: 'Appearance', label: 'Theme: light', run: () => { S.api.persistSetting('glimpse_ui_theme', 'light'); applyTheme(); } });
     cmds.push({ group: 'Appearance', label: 'Theme: dark', run: () => { S.api.persistSetting('glimpse_ui_theme', 'dark'); applyTheme(); } });
-    ['right', 'left', 'top', 'bottom'].forEach((s) => cmds.push({ group: 'Appearance', label: 'Dock ' + s, run: () => { S.api.persistSetting('md_preview_dock_position', s); applyLayout(); buildRail(); } }));
+    ['right', 'left', 'top', 'bottom', 'auto'].forEach((s) => cmds.push({ group: 'Appearance', label: 'Dock ' + s, run: () => { S.api.persistSetting('md_preview_dock_position', s); applyLayout(); buildRail(); } }));
     cmds.push({ group: 'Tools', label: 'Resolve a UUID path…', run: () => openUuidPathPrompt() });
     S.drawers.forEach((d) => { try { if (d.def.commands) d.def.commands(publicApi).forEach((c) => cmds.push(Object.assign({ group: d.def.title }, c))); } catch (e) { /* ignore */ } });
     return cmds;
@@ -869,13 +1186,38 @@
   }
   let paletteEl = null;
   function closePalette() { if (paletteEl) { try { paletteEl.remove(); } catch (e) { /* ignore */ } paletteEl = null; } }
-  function openPalette() {
-    if (paletteEl) { closePalette(); return; }
+  // Type-to-go (R1's option 1, kept as a complement to the sheets): openPalette('docks') lists every
+  // Dock by its full name and Enter opens it in the Reader; openPalette('slices') lists every slice
+  // group by its full path and Enter applies it. The plain palette lists every command.
+  function paletteItems(mode) {
+    if (mode === 'docks') {
+      const docks = (publicApi.anchors && publicApi.anchors.flat) ? publicApi.anchors.flat() : null;
+      if (!docks) return { items: [], pending: true };
+      return { items: docks.map((dk) => ({ group: 'Anchor Docks', label: dk.name, detail: dk.path || '', run: () => publicApi.anchors.open(dk.id, dk.name) })) };
+    }
+    if (mode === 'slices') {
+      let groups = []; try { groups = S.api.groups(); } catch (e) { groups = []; }
+      return { items: groups.map((g) => {
+        const segs = String(g.name || '').split('|');
+        const cat = segs.slice(0, -1).join(' › ');
+        const tg = (g.prefixes || []).length ? '#' + (g.prefixes || []).join(' #') : '';
+        return { group: 'Slice groups', label: S.api.fmt.sliceGroupDisplayName(g.name), detail: [cat, tg].filter(Boolean).join('  ·  '), run: () => { if (publicApi.slices && publicApi.slices.applyDefault) publicApi.slices.applyDefault(g.id); } };
+      }) };
+    }
+    return { items: allCommands() };
+  }
+  function openPalette(mode) {
+    const m = (mode === 'docks' || mode === 'slices') ? mode : null;
+    if (paletteEl && !m) { closePalette(); return; }
+    closePalette();
     const wrap = el('div', 'nx-palette-wrap');
     const box = el('div', 'nx-palette');
     box.setAttribute('data-theme', S.theme);
     box.className = 'nx-palette nx-float';
-    const input = el('input'); input.type = 'text'; input.placeholder = 'Type a command…';
+    const input = el('input'); input.type = 'text';
+    input.placeholder = (m === 'docks') ? 'Type a Dock name… (Enter opens it in the Reader)'
+      : (m === 'slices') ? 'Type a slice group name… (Enter applies it)'
+        : 'Type a command… (↑ ↓ choose, Enter runs, Esc closes)';
     const list = el('div', 'nx-palette-list');
     box.appendChild(input); box.appendChild(list); wrap.appendChild(box);
     wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) closePalette(); });
@@ -883,21 +1225,24 @@
     let focus = 0, shown = [];
     const paint = () => {
       const q = input.value.trim().toLowerCase();
-      const all = allCommands();
-      shown = all.filter((c) => !q || (c.label + ' ' + (c.group || '')).toLowerCase().includes(q));
+      const src = paletteItems(m);
+      shown = src.items.filter((c) => !q || (c.label + ' ' + (c.detail || '') + ' ' + (c.group || '')).toLowerCase().includes(q));
       list.innerHTML = '';
       let lastGroup = null;
       shown.forEach((c, i) => {
         if (c.group !== lastGroup) { list.appendChild(el('div', 'nx-palette-group', c.group || '')); lastGroup = c.group; }
         const b = el('button', 'nx-menu-item' + (i === focus ? ' is-focus' : ''));
         b.type = 'button';
-        b.appendChild(el('span', '', c.label));
+        const lab = el('span', '', c.label);
+        if (c.detail) lab.appendChild(el('span', 'nx-menu-detail', c.detail));
+        b.appendChild(lab);
         if (c.kbd) b.appendChild(el('kbd', 'nx-kbd', c.kbd));
         b.addEventListener('click', () => { closePalette(); try { c.run(); } catch (e) { console.warn('[GlimpseUI] command failed:', e); } });
         list.appendChild(b);
       });
-      if (!shown.length) list.appendChild(el('div', 'nx-empty', 'No matching command.'));
+      if (!shown.length) list.appendChild(el('div', 'nx-empty', src.pending ? 'Loading the Dock list…' : (m ? 'No match.' : 'No matching command.')));
     };
+    if (m === 'docks' && publicApi.anchors && publicApi.anchors.ensure) publicApi.anchors.ensure(() => { if (paletteEl === wrap) paint(); });
     input.addEventListener('input', () => { focus = 0; paint(); });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown') { e.preventDefault(); focus = Math.min(shown.length - 1, focus + 1); paint(); }
@@ -938,10 +1283,14 @@
     const reader = buildReader();
     const toasts = el('div', 'nx-toasts');
     const sink = el('div', 'nx-sink');
-    body.appendChild(resize); body.appendChild(drawer); body.appendChild(reader); body.appendChild(toasts); body.appendChild(sink);
+    const divider = el('div', 'nx-divider'); divider.title = 'Drag to trade width between the panel and the Reader';
+    body.appendChild(resize); body.appendChild(drawer); body.appendChild(divider); body.appendChild(reader); body.appendChild(toasts); body.appendChild(sink);
     deck.appendChild(body); deck.appendChild(rail);
-    Object.assign(S.els, { deck, rail, body, resize, drawer, drawerTitle: dtitle, drawerActions: dactions, drawerBody: dbody, toasts, sink });
-    document.body.appendChild(deck);
+    Object.assign(S.els, { deck, rail, body, resize, divider, drawer, drawerTitle: dtitle, drawerActions: dactions, drawerBody: dbody, toasts, sink });
+    // The deck lives under <html>, outside <body>: a push transforms <body>, and the deck must stay
+    // fixed to the real viewport. Every other float the extension draws mounts on layer().
+    document.documentElement.appendChild(deck);
+    layer();
     S.mounted = true;
     // The client shows/hides the body by writing style.display; mirror that.
     try { new MutationObserver(() => syncOpenState()).observe(body, { attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
@@ -954,14 +1303,23 @@
     try { new MutationObserver(() => logActivity(sinkText())).observe(sink, { childList: true, characterData: true, subtree: true }); } catch (e) { /* ignore */ }
     applyTheme(); watchTheme();
     buildRail();
-    initResize(); initSplitter();
+    initResize(); initSplitter(); initDivider();
     applyLayout();
     window.addEventListener('resize', () => applyLayout());
-    // Narrow deck: the open drawer overlays the Reader (see applyLayout), so a
-    // click in the Reader closes it and the document is reachable again.
-    reader.addEventListener('mousedown', () => {
-      if (S.drawerId && body.getAttribute('data-overlay') === '1') closeDrawer();
+    // A transient picker sheet closes on a click outside the deck, or on Escape (a popover's own
+    // Escape wins while one is open; Escape inside the sheet's filter box only clears the filter).
+    document.addEventListener('mousedown', (e) => {
+      if (S.drawerId && isTransient(S.drawerId) && !S.readerHidden && !deck.contains(e.target) && !layer().contains(e.target)) closeDrawer();
     }, true);
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || S.pop || paletteEl || uuidPromptEl) return;
+      if (!(S.drawerId && isTransient(S.drawerId) && !S.readerHidden)) return;
+      const t = e.target;
+      if (t && t.closest && t.closest('.nx-drawer') && /^(INPUT|TEXTAREA)$/.test(t.tagName)) return;
+      e.preventDefault(); e.stopPropagation(); closeDrawer();
+    }, true);
+    // Workflowy writes <body>'s inline style when its own sidebar opens: re-run the push self-check.
+    try { new MutationObserver(() => schedulePushCheck()).observe(document.body, { attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
     // Keep a legacy style id around: tests and old code look for it.
     if (!document.getElementById('glimpse-md-dock-style')) {
       const style = el('style'); style.id = 'glimpse-md-dock-style';
@@ -988,6 +1346,10 @@
     applyLayout, applyTheme, themeName: () => S.theme,
     updateReader,
     renderMenu,
+    // "The Rail, side by side"
+    fitDrawer, splitName, nameEl, afterPick, showReaderPane, layer,
+    sideNow, isPushing: () => !!(S.pushActive && S.pushPx), pushFellBack: () => S.pushFallback,
+    isTransient: () => isTransient(S.drawerId), isPinned: (id) => S.pinned.has(id),
     openPalette, closePalette, openUuidPathPrompt,
     setConnected(on) { S.connected = !!on; if (S.els.dot) { S.els.dot.classList.toggle('is-on', S.connected); S.els.dot.title = S.connected ? 'Connected to the NEXUS broker' : 'Not connected (the service worker may be waking)'; } },
     setJobsCount(n) { S.jobs = Number(n) || 0; if (S.els.jobsBadge) { S.els.jobsBadge.textContent = S.jobs ? String(S.jobs) : ''; S.els.jobsBadge.classList.toggle('is-on', S.jobs > 0); } },

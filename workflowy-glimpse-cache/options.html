@@ -2,13 +2,14 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Workflowy GLIMPSE Cache — Options</title>
+    <title>NEXUS for Workflowy — Options</title>
     <link rel="stylesheet" href="options.css" />
   </head>
   <body>
     <div class="nx-options">
       <aside class="nx-options-nav">
         <div class="nx-options-brand">GLIMPSE <span>Options</span></div>
+        <div class="nx-options-subline">Workflowy context management, with your agents</div>
         <a href="#hotkeys">Hotkeys</a>
         <a href="#broker">Broker</a>
         <a href="#appearance">Appearance</a>
@@ -26,7 +27,7 @@
 
       <main class="nx-options-main">
         <header class="nx-options-head">
-          <h1>Workflowy GLIMPSE Cache</h1>
+          <h1>NEXUS for Workflowy</h1>
           <p class="subtitle">
             Settings for the extension: hotkeys, the broker pairing, the deck's appearance and the
             tag vocabularies. Changes save as you make them. Hotkeys and settings sync across every
@@ -134,6 +135,33 @@
           <div class="setting-help">
             Default: <strong>Auto</strong>. The Reader's outline (the table-of-contents rows) sits
             beside the document when the Reader is at least 720 px wide, above it otherwise.
+          </div>
+          <div class="setting-row">
+            <label for="glimpse-ui-push">Push Workflowy aside</label>
+            <input type="checkbox" id="glimpse-ui-push" />
+          </div>
+          <div class="setting-help">
+            Default: <strong>on</strong>. On a left or right dock the Reader and a pinned panel take
+            real space: Workflowy narrows to the room beside them instead of being covered. If
+            Workflowy’s header or outline would not fit, the deck falls back to covering the page and
+            says so once in the Jobs drawer’s Activity log. Top and bottom docks always cover.
+          </div>
+          <div class="setting-row">
+            <label for="glimpse-ui-flip">Panels open on the outer side</label>
+            <input type="checkbox" id="glimpse-ui-flip" />
+          </div>
+          <div class="setting-help">
+            Default: <strong>off</strong>. A panel (Anchor Docks, Slice groups, Jobs …) opens on the
+            Reader’s inner side, towards the page; on, it opens on the outer side, towards the screen
+            edge.
+          </div>
+          <div class="setting-row">
+            <label for="glimpse-help-tips-reset">First-run tips</label>
+            <button type="button" class="small-toggle" id="glimpse-help-tips-reset">Show the first-run tips again</button>
+          </div>
+          <div class="setting-help">
+            Three short cards shown the first time the rail appears: the rail, Anchor Docks, slice
+            groups.
           </div>
         </section>
 

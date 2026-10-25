@@ -8506,6 +8506,116 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
         await _reply({"success": False, "error": str(e)})
 
 
+_RESOLVE_NODE_TITLES_MAX_UUIDS = 500
+
+
+# @beacon[
+#   id=anchor-widget@handle-resolve-node-titles,
+#   role=async _handle_resolve_node_titles(data, websocket),
+#   slice_labels=nexus--config,nexus--anchors,
+#   kind=ast,
+#   comment=Browser-initiated correlated title lookup (action=resolve_node_titles, full UUIDs only, capped at 500 with truncated:true) used by the Slice groups drawer to show each group's root title. Reads names from the nodes-export cache and replies resolve_node_titles_result echoing request_id with titles[uuid]={title (split_name_and_tags, html-unescaped), name, exists, is_dock}. TASK-DISPATCHED because is_dock needs the nested Direction-A Dock-vocabulary read (_resolve_note_session_config); if that read fails is_dock is null and the titles still succeed.,
+# ]
+@_ws_cache_boundary("ws:resolve_node_titles")
+async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
+    """Return cached titles for a list of node UUIDs to the browser.
+
+    Reply ``titles`` maps every requested UUID to ``{title, name, exists,
+    is_dock}``: ``name`` is the raw cached name (html-unescaped), ``title``
+    the same name with trailing tags split off by the ONE vetted splitter.
+    Unknown UUIDs get ``exists: false`` and null title/name. ``is_dock`` is
+    best-effort: ``None`` for every entry when the Dock vocabulary cannot be
+    read from the tab.
+    """
+    import html as _html
+
+    request_id = data.get("request_id")
+    endpoint_id = data.get("endpoint_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "resolve_node_titles_result")
+        payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        log_event(
+            "resolve_node_titles received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        uuids = data.get("uuids")
+        if not isinstance(uuids, list) or not uuids:
+            await _reply({"success": False, "error": "uuids must be a non-empty list of node UUIDs."})
+            return
+        if any(not isinstance(u, str) for u in uuids):
+            await _reply({"success": False, "error": "uuids entries must be strings (full node UUIDs)."})
+            return
+        truncated = len(uuids) > _RESOLVE_NODE_TITLES_MAX_UUIDS
+        uuids = uuids[:_RESOLVE_NODE_TITLES_MAX_UUIDS]
+
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+        client = get_client()
+        export_data = await client.export_nodes(node_id=None, use_cache=True)
+        wanted = set(uuids)
+        names_by_id: dict[str, str] = {}
+        for n in export_data.get("nodes", []) or []:
+            nid = n.get("id")
+            if nid in wanted:
+                names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
+
+        # Best-effort Dock vocabulary: the titles are the point, so a failed
+        # nested config read degrades is_dock to None instead of failing.
+        try:
+            base_tags, _global_tags, _default_parent, reply = (
+                await _resolve_note_session_config(str(endpoint_id) if endpoint_id else None)
+            )
+            base_tags = [t for t in (base_tags or []) if t]
+            postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
+        except Exception as e:  # noqa: BLE001
+            log_event(f"resolve_node_titles: Dock vocabulary unavailable ({e}); is_dock=null", "WS_HANDLER")
+            base_tags = None
+            postfix_kwargs = {}
+
+        titles: dict[str, dict[str, Any]] = {}
+        for uuid in uuids:
+            if uuid not in names_by_id:
+                titles[uuid] = {"title": None, "name": None, "exists": False, "is_dock": False}
+                continue
+            raw_name = names_by_id[uuid]
+            try:
+                base_name, tags = split_name_and_tags(raw_name)
+            except Exception:  # noqa: BLE001
+                base_name, tags = raw_name, []
+            if base_tags is None:
+                is_dock = None
+            elif not base_tags:
+                is_dock = False
+            else:
+                is_dock = bool(
+                    classify_anchor_tags(tags, base_tags, **postfix_kwargs).get("is_anchor")
+                )
+            titles[uuid] = {
+                "title": _html.unescape(str(base_name)),
+                "name": _html.unescape(raw_name),
+                "exists": True,
+                "is_dock": is_dock,
+            }
+
+        payload: dict[str, Any] = {"success": True, "titles": titles}
+        if truncated:
+            payload["truncated"] = True
+        await _reply(payload)
+    except Exception as e:  # noqa: BLE001
+        log_event(f"resolve_node_titles handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
 # @beacon[
 #   id=auto-beacon@websocket_handler-kgmz,
 #   role=websocket_handler,
@@ -8851,6 +8961,7 @@ _WS_WORK_ACTIONS = frozenset({
     "render_slice_modal", "render_slice_row", "render_lightning_dom_capture",
     "mutate_node_tags", "merge_slice_groups", "anchor_dock_update",
     "carto_list_jobs", "carto_clear_job_history", "carto_cancel_job",
+    "resolve_node_titles",
 })
 
 
@@ -8918,6 +9029,12 @@ async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
         # deadlock this pump exactly like compile_slice_search.
         if action == 'list_anchors_for_widget':
             create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
+            return
+
+        # Slice groups drawer root-title lookup. TASK-dispatched: is_dock
+        # needs the nested get_extension_settings Direction-A read.
+        if action == 'resolve_node_titles':
+            create_isolated_context_task(_handle_resolve_node_titles(data, websocket))
             return
 
         # Explicit cache refresh request from GLIMPSE client.

@@ -123,14 +123,19 @@ def test_slice_apply_dialog_state_closes_state() -> None:
 def test_copy_closes_and_minimizes_at_intent_time() -> None:
     """Leg 3: Copy search terms closes the popover AND the drawer before the
     copy round-trip (the old closeSliceApplyDialog + _minimizeUuidNavigatorWidget
-    pair), so the Reader is unobstructed when the toast lands."""
+    pair), so the Reader is unobstructed when the toast lands.
+
+    "The Rail, side by side" (ui-next/rail-side-by-side): the drawer close became
+    UI.afterPick(): a transient picker sheet closes, a pinned one stays open (Dan's
+    call: pickers close after a pick, with a pin to keep them open). Same intent,
+    same place in the handler: before the copy round-trip."""
     source = _source()
     pop = _apply_pop()
     start = pop.index("const doCopy = () => {")
     end = pop.index("const executeKey = (key) => {", start)
     handler = pop[start:end]
 
-    assert handler.index("close(); UI.closeDrawer();") < handler.index("api().copySearch(gid")
+    assert handler.index("close(); UI.afterPick();") < handler.index("api().copySearch(gid")
     assert "copySearch: (gid, flash) => _copySliceGroupSearchString(gid, flash)," in source
 
 

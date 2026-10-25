@@ -927,6 +927,16 @@
   let markerPickerEl = null;
   let markerPickerState = null;
 
+  // Every floating element the client draws (cursor menus, pickers, dialogs, the tooltip) mounts
+  // on the deck's shared layer under <html>, never on <body>: "The Rail, side by side" pushes
+  // Workflowy aside by transforming <body>, which would offset a body-mounted float by the
+  // panel's width on a left dock. Only three invisible helpers stay on <body> (the clipboard
+  // textarea, the file input, the download anchor): tests/js/test_rail_layout.js counts them.
+  function glimpseFloatLayer() {
+    try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.layer) return GlimpseUI.layer(); } catch (e) { /* ignore */ }
+    return document.body;
+  }
+
   function ensureMarkerPickerPopup() {
     if (markerPickerEl) return markerPickerEl;
     const el = document.createElement('div');
@@ -936,7 +946,7 @@
     el.style.zIndex = '10000';
     el.style.display = 'none';
     try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
-    document.body.appendChild(el);
+    glimpseFloatLayer().appendChild(el);
     markerPickerEl = el;
     return el;
   }
@@ -1032,7 +1042,7 @@
     el.style.zIndex = '10000';
     el.style.display = 'none';
     try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
-    document.body.appendChild(el);
+    glimpseFloatLayer().appendChild(el);
     ambiguousMdPickerEl = el;
     return el;
   }
@@ -2686,6 +2696,10 @@
             // client-minted request_id (broker routed this reply back to this
             // tab). See requestCompileSliceSearch.
             handleCompileSliceSearchResult(request);
+          } else if (request.action === 'resolve_node_titles_result') {
+            // Reply to the Slice groups drawer's root-title lookup (browser-initiated,
+            // correlated; see requestResolveNodeTitles).
+            handleResolveNodeTitlesResult(request);
           } else if (request.action === 'mutate_node_tags_result') {
             // Reply to a Q4 batch Workflowy tag-mutation request. Resolve the
             // pending promise keyed on the client-minted request_id (broker
@@ -2948,6 +2962,11 @@
                 //    symptom. We now inspect the RESOLVED result: a null/
                 //    unsuccessful render shows an explicit dock toast so a
                 //    render-half failure can never again be invisible. ──
+                //
+                //    "The Rail, side by side": the Reader pane may be hidden
+                //    (a panel open alone) or a picker sheet may be open; an
+                //    agent's push re-shows the Reader so what it sent is seen.
+                try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.isMounted() && GlimpseUI.showReaderPane) GlimpseUI.showReaderPane(); } catch (e) { /* ignore */ }
                 applySliceGroupIntoDock(gid, {
                   // ALL view knobs come from the push's ONE render_spec blob
                   // (reconstructed as pushSpec above) -- the server-initiated
@@ -3275,7 +3294,7 @@
     el.style.display = 'none';
     el.style.pointerEvents = 'none';
     try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
-    document.body.appendChild(el);
+    glimpseFloatLayer().appendChild(el);
     uuidTooltipEl = el;
     return el;
   }
@@ -3443,7 +3462,7 @@
     el.style.zIndex = '10000';
     el.style.display = 'none';
     try { el.setAttribute('data-theme', GlimpseUI.themeName()); } catch (e) { /* ignore */ }
-    document.body.appendChild(el);
+    glimpseFloatLayer().appendChild(el);
     f12PopupEl = el;
     return el;
   }
@@ -8314,8 +8333,8 @@
       + classified.filter((c) => !c.cls.exportable).length + ' not exportable (listed below).';
     status.style.color = '#aaa';
 
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
+    glimpseFloatLayer().appendChild(backdrop);
+    glimpseFloatLayer().appendChild(pop);
     savedTabsPopupEscHandler = (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
     };
@@ -9097,8 +9116,8 @@
         + (nameOnlyCount ? (', ' + nameOnlyCount + ' \uD83C\uDFF7\uFE0F name-only') : '') + ') — click one to apply it to THIS tab, or tick several and Go (N) to drive them into NEW tabs.', true);
     });
 
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
+    glimpseFloatLayer().appendChild(backdrop);
+    glimpseFloatLayer().appendChild(pop);
     savedTabsPopupEscHandler = (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
     };
@@ -9975,8 +9994,8 @@
       body.appendChild(empty);
     }
 
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
+    glimpseFloatLayer().appendChild(backdrop);
+    glimpseFloatLayer().appendChild(pop);
     savedTabsPopupEscHandler = (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
     };
@@ -11744,6 +11763,8 @@
       bindJobsHost: (hostEl) => { cartoJobsEl = hostEl; },
       resolveUuidPath: (uuid) => { uuidNavigatorFullMode = true; requestUuidPath(uuid); },
       extractUuid: extractUuidFromText,
+      // root titles for the Slice groups drawer's definition line (null when the daemon does not answer)
+      resolveNodeTitles: (uuids) => requestResolveNodeTitles(uuids),
       wsOpen,
     };
   }
@@ -14854,8 +14875,8 @@
     tagsInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); } });
     sinceInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); } });
 
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
+    glimpseFloatLayer().appendChild(backdrop);
+    glimpseFloatLayer().appendChild(pop);
     // Robust Escape: document-level capture-phase handler.
     _dynSliceEscHandler = (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeDynamicSliceGroupDialog(); }
@@ -15983,6 +16004,45 @@
     });
   }
 
+  // ── resolve_node_titles ("The Rail, side by side") ──────────────────────
+  // The Slice groups drawer asks the daemon for the TITLES of its groups' root nodes (each
+  // root's cached name with its trailing tags stripped by the daemon's one vetted splitter),
+  // one browser-originated correlated request per render. A daemon that does not know the
+  // action never answers: the promise resolves null after the interactive timeout and the
+  // drawer keeps showing the 8-hex handle alone. Mirrors requestCompileSliceSearch.
+  const pendingNodeTitleLookups = new Map();
+  let nodeTitleReqCounter = 0;
+  function handleResolveNodeTitlesResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingNodeTitleLookups.get(rid);
+    if (!pending) return;
+    pendingNodeTitleLookups.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+  async function requestResolveNodeTitles(uuids) {
+    const list = Array.isArray(uuids) ? uuids.map((u) => String(u || '').trim()).filter(Boolean) : [];
+    if (!list.length) return null;
+    let ready = false;
+    try { ready = await ensureSocketReady(4000); } catch (e) { ready = !!(ws && ws.readyState === WebSocket.OPEN); }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return null;
+    return new Promise((resolve) => {
+      const rid = `nodetitles-${Date.now()}-${++nodeTitleReqCounter}`;
+      const timer = setTimeout(() => { pendingNodeTitleLookups.delete(rid); resolve(null); }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
+      pendingNodeTitleLookups.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      try {
+        ws.send(JSON.stringify({ action: 'resolve_node_titles', request_id: rid, endpoint_id: endpointId, uuids: list }));
+      } catch (e) {
+        pendingNodeTitleLookups.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
   // Resolve the pending mutate_node_tags promise keyed on request_id.
   function handleMutateNodeTagsResult(message) {
     const rid = message && message.request_id;
@@ -16635,8 +16695,8 @@
     pop.appendChild(head);
 
     const mount = () => {
-      document.body.appendChild(backdrop);
-      document.body.appendChild(pop);
+      glimpseFloatLayer().appendChild(backdrop);
+      glimpseFloatLayer().appendChild(pop);
       _tagMutationPopupEscHandler = (ev) => {
         if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeTagMutationPopup(); }
       };
