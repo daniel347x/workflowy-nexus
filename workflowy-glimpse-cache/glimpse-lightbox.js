@@ -1,0 +1,509 @@
+// The image lightbox for rendered NEXUS documents: host-neutral, beside the shared renderer (glimpse-md-render.js).
+// A host renders Markdown with GlimpseMd.toHtml, parses that HTML inertly (a template element), then:
+//   mapImages(root, mapSrc)  local image paths (/…, X:/…, file://…) → the host's URL for them, before any request
+//   sheets(root)             a paragraph of two or more images → a contact-sheet grid of captioned tiles
+//   collect(root, {title})   the document's images in groups, one group per heading, in document order
+//   imageOnly(root)          whether the document is a gallery (headings, images, an intro line or two)
+//   wire(container, {onOpen}) a tap on an image opens it; a broken image becomes a labelled missing tile
+//   open(groups, options)    the full-screen lightbox (PhotoSwipe 5, vendored in photoswipe/, loaded before this file)
+// Nothing here fetches: the host maps paths to URLs and passes image sizes in (PhotoSwipe needs them up front).
+// Load after photoswipe/photoswipe.umd.min.js; style with glimpse-lightbox.css after photoswipe/photoswipe.css.
+// @beacon[
+//   id=md-lightbox@module,
+//   slice_labels=nexus--md-preview,
+//   kind=ast,
+//   comment=Publishes the frozen GlimpseLightbox API (path mapping, contact sheets, heading groups, the gallery test, tap wiring and the PhotoSwipe lightbox) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
+// ]
+(function installGlimpseLightbox() {
+  'use strict';
+
+  const esc = text => String(text == null ? '' : text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const HEADING = /^H[1-6]$/;
+  const PROSE_MAX = 400;  // the longest paragraph a gallery may still have (an intro line or two), in characters
+
+  // ---- pure helpers (no DOM)
+
+  // The absolute local path an image source names, as a WSL path (/mnt/e/…), or null for a remote, data or blob
+  // source. Accepted: /abs/path, X:/path (any drive letter, forward slashes), file:///abs/path, file:///X:/path;
+  // percent-escapes are decoded (a space is written %20 in a note).
+  function localPath(src) {
+    let s = String(src == null ? '' : src).trim();
+    if (!s || /^(?:https?|data|blob):/i.test(s)) return null;
+    const file = /^file:(?:\/\/(?:localhost)?)?(\/.*)$/i.exec(s);
+    if (file) s = file[1];
+    else if (/^[a-z][a-z0-9+.-]*:(?![\\/])/i.test(s) && !/^[a-z]:/i.test(s)) return null;  // another URL scheme
+    try { s = decodeURIComponent(s); } catch (_) { /* a lone % stays as written */ }
+    s = s.replace(/\\/g, '/');
+    const drive = /^\/?([a-z]):\/(.*)$/i.exec(s);
+    if (drive) return '/mnt/' + drive[1].toLowerCase() + '/' + drive[2];
+    if (s.startsWith('//') || !s.startsWith('/')) return null;  // protocol-relative (remote), or relative to nothing
+    return s;
+  }
+  // A path that names a set of files, not one: a folder (ending in /) or a glob (* or ? in its last segment).
+  // Live sets are a host's to expand; until it does, they show as a labelled tile and never join the lightbox.
+  function liveKind(path) {
+    const p = String(path || '');
+    if (p.endsWith('/')) return 'folder';
+    return /[*?]/.test(p.slice(p.lastIndexOf('/') + 1)) ? 'glob' : null;
+  }
+  function fileName(src) {
+    const s = String(src || '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+    let name = s.slice(s.lastIndexOf('/') + 1);
+    try { name = decodeURIComponent(name); } catch (_) { /* as written */ }
+    return name || s;
+  }
+  // A group's short label: its heading up to the first ' · ', without a leading [ap:…] handle or trailing #tags.
+  function groupLabel(heading) {
+    let t = String(heading || '').replace(/\s+/g, ' ').trim().replace(/^\[ap:[a-z0-9]+\]\s*/i, '');
+    const cut = t.indexOf(' · ');
+    if (cut > 0) t = t.slice(0, cut);
+    return t.replace(/(?:\s+#[^\s#]+)+$/, '').trim();
+  }
+  // Group a document-order sequence of {heading: text} and {image: record}: every heading starts a group, the images
+  // after it (up to the next heading) are its own; images before any heading belong to the document's title. Empty
+  // groups are dropped. Each image gets its flat index in the whole sequence (the lightbox is one sequence).
+  function groupImages(sequence, title) {
+    const groups = [];
+    let current = {label: groupLabel(title) || 'Images', heading: String(title || '').trim(), images: []}, index = 0;
+    for (const item of sequence || []) {
+      if (item && typeof item.heading === 'string') {
+        if (current.images.length) groups.push(current);
+        current = {label: groupLabel(item.heading) || 'Images', heading: item.heading.replace(/\s+/g, ' ').trim(), images: []};
+      } else if (item && item.image) {
+        item.image.index = index++;
+        item.image.group = groups.length;
+        current.images.push(item.image);
+      }
+    }
+    if (current.images.length) groups.push(current);
+    return groups;
+  }
+  // A document is a gallery when it is images: besides headings, rules and the daemon's own render_scope lines it has
+  // at least one image and at most one short paragraph per heading (plus one), none longer than PROSE_MAX.
+  // blocks: [{kind: 'heading' | 'images' | 'meta' | 'prose', count?, chars?}]
+  function isImageOnly(blocks) {
+    let images = 0, headings = 0, prose = 0;
+    for (const b of blocks || []) {
+      if (b.kind === 'images') images += b.count || 0;
+      else if (b.kind === 'heading') headings++;
+      else if (b.kind === 'prose') { if ((b.chars || 0) > PROSE_MAX) return false; prose++; }
+    }
+    return images > 0 && prose <= headings + 1;
+  }
+  // The lightbox's key bindings beyond PhotoSwipe's own (← → next/previous, Esc close, Z zoom); null = not ours.
+  function keyAction(key, zoomed) {
+    switch (key) {
+      case 'PageDown': return 'next-group';
+      case 'PageUp': return 'prev-group';
+      case 'ArrowDown': return zoomed ? null : 'next-group';  // zoomed in, the arrows pan (PhotoSwipe)
+      case 'ArrowUp': return zoomed ? null : 'prev-group';
+      case 'Home': return 'group-first';
+      case 'End': return 'group-last';
+      case '+': case '=': return 'zoom-in';
+      case '-': case '_': return 'zoom-out';
+      case '0': return 'zoom-fit';
+      case '1': return 'zoom-actual';
+      case ' ': return 'chrome';
+      case 'f': case 'F': return 'fullscreen';
+      default: return null;
+    }
+  }
+
+  // ---- the document (an inert parse before mounting, or the mounted document)
+
+  // @beacon[
+  //   id=md-lightbox@map-images,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Before the HTML goes live (call it on a template's content): each image whose source is a local path gets the host's URL for it (mapSrc(path)), its original kept in data-glimpse-src and the path in data-glimpse-path, lazy and async; http(s)/data/blob sources stay; a folder or glob path gets no source and is marked data-glimpse-live for the host to expand.,
+  // ]
+  function mapImages(root, mapSrc) {
+    let mapped = 0;
+    for (const img of root?.querySelectorAll?.('img') || []) {
+      const raw = img.getAttribute('src');
+      if (raw == null || img.hasAttribute('data-glimpse-src')) continue;
+      img.setAttribute('data-glimpse-src', raw);
+      img.setAttribute('loading', 'lazy');
+      img.setAttribute('decoding', 'async');
+      const path = localPath(raw);
+      if (!path) continue;
+      img.setAttribute('data-glimpse-path', path);
+      const live = liveKind(path);
+      if (live) { img.removeAttribute('src'); img.setAttribute('data-glimpse-live', live); continue; }
+      const url = typeof mapSrc === 'function' ? mapSrc(path, raw) : null;
+      if (url) { img.setAttribute('src', url); mapped++; }
+    }
+    return mapped;
+  }
+  // The images of one paragraph made only of images (and line breaks, and links around single images), else null.
+  function imageRun(p) {
+    const images = [];
+    for (const node of p.childNodes) {
+      if (node.nodeType === 3) { if (node.textContent.trim()) return null; continue; }
+      if (node.nodeType !== 1) continue;
+      if (node.tagName === 'IMG') images.push(node);
+      else if (node.tagName === 'A' && node.children.length === 1 && node.children[0].tagName === 'IMG' && !node.textContent.trim()) images.push(node.children[0]);
+      else if (node.tagName !== 'BR') return null;
+    }
+    return images;
+  }
+  function tileFor(doc, img) {
+    const figure = doc.createElement('figure'), caption = doc.createElement('figcaption');
+    figure.className = 'glimpse-lb-tile';
+    const live = img.getAttribute('data-glimpse-live'), path = img.getAttribute('data-glimpse-path') || img.getAttribute('data-glimpse-src') || '';
+    caption.textContent = img.getAttribute('alt') || fileName(path);
+    if (img.getAttribute('title')) caption.title = img.getAttribute('title');
+    figure.append(img, caption);
+    if (live) {
+      figure.setAttribute('data-live', live);
+      const note = doc.createElement('span');
+      note.className = 'glimpse-lb-note';
+      note.textContent = (live === 'folder' ? '📁 folder · ' : '🔎 files matching · ') + path;
+      figure.insertBefore(note, caption);
+    }
+    return figure;
+  }
+  // @beacon[
+  //   id=md-lightbox@sheets,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Turns every paragraph made only of two or more images into a contact sheet: a grid of tiles (div.glimpse-lb-sheet > figure.glimpse-lb-tile), each image with its caption (the alt text, else the file name) under it; a folder or glob line becomes a labelled tile; single images and images inside prose stay inline.,
+  // ]
+  function sheets(root) {
+    const doc = root?.ownerDocument || globalThis.document;
+    let made = 0;
+    for (const p of [...(root?.querySelectorAll?.('p') || [])]) {
+      const images = imageRun(p);
+      if (!images || images.length < 2 && !images.some(i => i.hasAttribute('data-glimpse-live'))) continue;
+      const sheet = doc.createElement('div');
+      sheet.className = 'glimpse-lb-sheet';
+      for (const img of images) sheet.append(tileFor(doc, img));
+      p.replaceWith(sheet);
+      made++;
+    }
+    return made;
+  }
+  // @beacon[
+  //   id=md-lightbox@collect,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Collects every shown image of a (mapped) document into groups by heading, in document order (groupImages): each record {src (as written), path, mapped (the URL shown), alt, title, file, element}; each image element gets data-glimpse-lb, its index in the one sequence; a live folder/glob line waits for its host and is left out.,
+  // ]
+  function collect(root, options) {
+    const sequence = [];
+    for (const node of root?.querySelectorAll?.('h1,h2,h3,h4,h5,h6,img') || []) {
+      if (HEADING.test(node.tagName)) { sequence.push({heading: node.textContent || ''}); continue; }
+      if (node.hasAttribute('data-glimpse-live')) continue;
+      const shown = node.getAttribute('src');
+      if (!shown) continue;
+      const src = node.getAttribute('data-glimpse-src') || shown, path = node.getAttribute('data-glimpse-path') || null;
+      sequence.push({image: {src, path, mapped: shown, alt: node.getAttribute('alt') || '', title: node.getAttribute('title') || '',
+        file: fileName(path || src), element: node}});
+    }
+    const groups = groupImages(sequence, options?.title);
+    for (const group of groups) for (const image of group.images) image.element.setAttribute('data-glimpse-lb', String(image.index));
+    return groups;
+  }
+  // The document's top-level blocks as isImageOnly reads them.
+  function blocks(root) {
+    const out = [];
+    for (const node of root?.children || []) {
+      const text = (node.textContent || '').trim();
+      if (HEADING.test(node.tagName)) out.push({kind: 'heading'});
+      else if (node.classList?.contains('glimpse-lb-sheet')) out.push({kind: 'images', count: node.querySelectorAll('img').length});
+      else if (node.tagName === 'HR' || node.tagName === 'BLOCKQUOTE' && /^render_scope:/.test(text)) out.push({kind: 'meta'});
+      else if (node.tagName === 'P' && !text && !node.querySelector('img')) out.push({kind: 'meta'});
+      else {
+        const images = node.querySelectorAll ? node.querySelectorAll('img').length : 0;
+        if (images && node.tagName === 'P' && text.length <= PROSE_MAX) out.push({kind: 'images', count: images}, ...(text ? [{kind: 'prose', chars: text.length}] : []));
+        else out.push({kind: 'prose', chars: text.length + (images ? PROSE_MAX + 1 : 0)});
+      }
+    }
+    return out;
+  }
+  function imageOnly(root) { return isImageOnly(blocks(root)); }
+  // A tile (or inline image) whose file is missing or unreadable: dimmed, with its path, never a broken icon.
+  function markMissing(img, why) {
+    if (!img || img.getAttribute('data-glimpse-missing')) return;
+    img.setAttribute('data-glimpse-missing', why || 'missing');
+    const figure = img.closest?.('.glimpse-lb-tile');
+    if (!figure) return;
+    figure.setAttribute('data-missing', 'true');
+    const note = (img.ownerDocument || document).createElement('span');
+    note.className = 'glimpse-lb-note';
+    note.textContent = '⚠ ' + (why || 'missing') + ' · ' + (img.getAttribute('data-glimpse-path') || img.getAttribute('data-glimpse-src') || '');
+    figure.insertBefore(note, figure.querySelector('figcaption'));
+  }
+  // Sizes and existence from the host (lookup(path) → {exists, width, height, error}): width/height reserve each
+  // image's room before it loads; a missing file becomes a missing tile.
+  function applySizes(root, lookup) {
+    for (const img of root?.querySelectorAll?.('img[data-glimpse-path]') || []) {
+      const info = typeof lookup === 'function' ? lookup(img.getAttribute('data-glimpse-path')) : null;
+      if (!info) continue;
+      if (info.exists === false) { markMissing(img, info.error || 'no such file'); continue; }
+      if (info.width > 0 && info.height > 0 && !img.hasAttribute('width') && !img.hasAttribute('height')) {
+        img.setAttribute('width', String(info.width)); img.setAttribute('height', String(info.height));
+      }
+    }
+  }
+  // @beacon[
+  //   id=md-lightbox@wire,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Wires one mounted document container once: a plain click or tap on a collected image (or its tile) calls onOpen(index, element) instead of following a link around it; an image that fails to load becomes a missing tile (capturing the error event, which does not bubble).,
+  // ]
+  function wire(container, options) {
+    if (!container?.addEventListener || container.glimpseLightboxWired) return;
+    container.glimpseLightboxWired = true;
+    container.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const tile = event.target?.closest?.('.glimpse-lb-tile'), img = tile ? tile.querySelector('img[data-glimpse-lb]') : event.target?.closest?.('img[data-glimpse-lb]');
+      if (!img || !container.contains(img) || img.getAttribute('data-glimpse-missing')) return;
+      event.preventDefault();
+      options?.onOpen?.(Number(img.getAttribute('data-glimpse-lb')), img);
+    });
+    container.addEventListener('error', event => {
+      if (event.target?.tagName === 'IMG' && event.target.hasAttribute('data-glimpse-src')) markMissing(event.target, 'could not load');
+    }, true);
+  }
+
+  // ---- the lightbox (PhotoSwipe 5)
+
+  let backing = null;  // the history.back() of a lightbox just closed, until its popstate arrives
+  const ICON = {
+    full: '<svg aria-hidden="true" class="pswp__icn" viewBox="0 0 32 32" width="32" height="32"><path d="M8 13V8h5M19 8h5v5M24 19v5h-5M13 24H8v-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    actual: '<span class="glimpse-lb-actual-text" aria-hidden="true">1:1</span>'
+  };
+  // @beacon[
+  //   id=md-lightbox@open,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Opens the full-screen lightbox over the page on the collected groups as one sequence (PhotoSwipe 5: swipe, pinch to about 4x, double-tap zoom, pan, drag down to close, preloading ±2); top bar: position within the group, group chips with counts (a tap jumps to the group), 1:1, ⛶ where the Fullscreen API is allowed, zoom and close; bottom: caption, title, file name and heading, and the group's filmstrip. Keys beyond PhotoSwipe's: PageUp/Down and Up/Down (unzoomed) groups, Home/End in the group, + − 0 1 zoom, Space chrome, F fullscreen. Sizes come from options.sizes(image) or the loaded image; an unknown size is measured once and the slide refreshed; a missing file is its own slide. Pushes one history entry so Back closes it; onImmersive(true/false) around it; onClose(lastIndex). Returns a controller, or null without PhotoSwipe or images.,
+  // ]
+  function open(groups, options) {
+    const PhotoSwipe = globalThis.PhotoSwipe, opts = options || {};
+    const items = [];
+    (groups || []).forEach((group, g) => group.images.forEach((image, k) => items.push({image, group: g, k})));
+    if (typeof PhotoSwipe !== 'function' || !items.length) return null;
+    const doc = globalThis.document, win = globalThis;
+    const sizes = typeof opts.sizes === 'function' ? opts.sizes : () => null;
+    const measured = new Map(), waiting = new Set();
+    const touch = !!win.matchMedia?.('(pointer: coarse)').matches;
+    const still = !!win.matchMedia?.('(prefers-reduced-motion: reduce)').matches;  // no fade or zoom animation then
+    const ui = {};
+    let closed = false, fullscreenEntered = false, lastGroup = -1, index = Math.max(0, Math.min(items.length - 1, Number(opts.start) || 0));
+    let pswp = null;
+    const chromeShown = () => !!pswp?.element?.classList.contains('pswp--ui-visible');
+
+    function natural(element) {
+      return element?.complete && element.naturalWidth > 0 ? {width: element.naturalWidth, height: element.naturalHeight} : null;
+    }
+    function measure(i) {
+      if (measured.has(i)) return;
+      measured.set(i, null);
+      const probe = new win.Image();
+      probe.decoding = 'async';
+      probe.onload = () => { measured.set(i, {width: probe.naturalWidth, height: probe.naturalHeight}); if (!closed) pswp.refreshSlideContent(i); };
+      probe.onerror = () => { measured.set(i, {failed: true}); if (!closed) pswp.refreshSlideContent(i); };
+      probe.src = items[i].image.mapped;
+    }
+    function gone(image, why) {
+      const what = String(why || '').replace(/^./, c => c.toUpperCase());
+      return '<div class="glimpse-lb-gone"><div class="glimpse-lb-gone-what">⚠ ' + esc(what) + '</div><code>' + esc(image.path || image.src) + '</code></div>';
+    }
+    function itemData(i) {
+      const {image} = items[i], info = sizes(image) || {};
+      if (info.exists === false) return {html: gone(image, info.error || 'No such file'), alt: image.alt};
+      let size = info.width > 0 && info.height > 0 ? info : measured.get(i) || natural(image.element);
+      if (size?.failed) return {html: gone(image, 'This image could not be loaded'), alt: image.alt};
+      if (!(size?.width > 0 && size?.height > 0)) { waiting.add(i); measure(i); return {html: '<div class="glimpse-lb-wait">Loading…</div>', alt: image.alt}; }
+      waiting.delete(i);
+      return {src: image.mapped, width: size.width, height: size.height, alt: image.alt || image.file};
+    }
+    // The chrome's room (the bar above, the caption and filmstrip below) while it shows, from the first fit on; none
+    // while a tap or Space has hidden it.
+    let uiShown = true;
+    function padding() {
+      if (!uiShown) return {top: 0, bottom: 0, left: 0, right: 0};
+      return {top: pswp?.topBar?.offsetHeight || 60, bottom: ui.footHeight || 104, left: 0, right: 0};
+    }
+    pswp = new PhotoSwipe({
+      dataSource: items, index, mainClass: 'glimpse-lb', bgOpacity: 1, showHideAnimationType: still ? 'none' : 'fade', loop: false,
+      ...(still ? {zoomAnimationDuration: 0} : {}),
+      preload: [2, 2], wheelToZoom: !touch, imageClickAction: 'zoom', tapAction: 'toggle-controls', doubleTapAction: 'zoom',
+      bgClickAction: 'close', counter: false, paddingFn: padding, errorMsg: 'This image could not be loaded',
+      closeTitle: 'Close (Esc)', zoomTitle: 'Zoom (Z · + − · 0 fit · 1 actual pixels)', arrowPrevTitle: 'Previous (←)', arrowNextTitle: 'Next (→)'
+    });
+    pswp.addFilter('itemData', (_data, i) => itemData(i));
+
+    const groupOf = i => items[i]?.group ?? 0;
+    const firstOf = g => items.findIndex(item => item.group === g);
+    const lastOf = g => { for (let i = items.length - 1; i >= 0; i--) if (items[i].group === g) return i; return -1; };
+    function go(i) { if (i >= 0 && i < items.length && i !== pswp.currIndex) pswp.goTo(i); }
+    function zoomTo(level) {
+      const slide = pswp.currSlide;
+      if (!slide?.isZoomable()) return;
+      const {initial, max} = slide.zoomLevels;
+      slide.zoomTo(Math.max(initial, Math.min(Math.max(max, 1), level)), pswp.getViewportCenterPoint(), still ? 0 : 200);
+    }
+    function toggleFullscreen() {
+      if (doc.fullscreenElement) { doc.exitFullscreen?.().catch?.(() => {}); return; }
+      const target = opts.fullscreenElement || doc.documentElement;
+      target.requestFullscreen?.().then(() => { fullscreenEntered = true; }, () => {});
+    }
+    function act(action) {
+      const slide = pswp.currSlide, g = groupOf(pswp.currIndex);
+      switch (action) {
+        case 'next-group': go(firstOf(Math.min(groups.length - 1, g + 1))); break;
+        case 'prev-group': go(firstOf(Math.max(0, g - 1))); break;
+        case 'group-first': go(firstOf(g)); break;
+        case 'group-last': go(lastOf(g)); break;
+        case 'zoom-in': if (slide) zoomTo(slide.currZoomLevel * 1.5); break;
+        case 'zoom-out': if (slide) zoomTo(slide.currZoomLevel / 1.5); break;
+        case 'zoom-fit': if (slide) zoomTo(slide.zoomLevels.initial); break;
+        case 'zoom-actual': zoomTo(1); break;
+        case 'chrome': pswp.element?.classList.toggle('pswp--ui-visible'); break;
+        case 'fullscreen': if (doc.fullscreenEnabled) toggleFullscreen(); break;
+        default: return false;
+      }
+      return true;
+    }
+    pswp.on('keydown', event => {
+      const key = event.originalEvent;
+      if (key.ctrlKey || key.metaKey || key.altKey) return;
+      const slide = pswp.currSlide, zoomed = !!slide && slide.currZoomLevel > slide.zoomLevels.initial + 1e-3;
+      if (act(keyAction(key.key, zoomed))) { event.preventDefault(); key.preventDefault(); }
+    });
+    // Our own chrome never starts a swipe: a drag along the chips or the filmstrip scrolls them.
+    const own = element => { element.addEventListener('pointerdown', event => event.stopPropagation()); return element; };
+
+    function paintChips() {
+      ui.chips.replaceChildren(...groups.map((group, g) => {
+        const chip = doc.createElement('button');
+        chip.type = 'button'; chip.className = 'glimpse-lb-chip';
+        chip.title = group.heading || group.label;
+        chip.innerHTML = esc(group.label) + ' <span class="glimpse-lb-chip-n">' + group.images.length + '</span>';
+        chip.addEventListener('click', () => go(firstOf(g)));
+        return chip;
+      }));
+      ui.chips.hidden = groups.length < 2;
+    }
+    function paintStrip(g) {
+      ui.strip.replaceChildren(...items.map((item, i) => [item, i]).filter(([item]) => item.group === g).map(([item, i]) => {
+        const thumb = doc.createElement('button'), img = doc.createElement('img');
+        thumb.type = 'button'; thumb.className = 'glimpse-lb-thumb'; thumb.dataset.index = String(i);
+        thumb.title = item.image.alt || item.image.file;
+        img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = item.image.mapped;
+        thumb.append(img);
+        thumb.addEventListener('click', () => go(i));
+        return thumb;
+      }));
+      ui.strip.hidden = ui.strip.children.length < 2;
+    }
+    function paintCurrent() {
+      const i = pswp.currIndex, item = items[i];
+      if (!item || !ui.pos || !ui.foot) return;  // the chrome is built during init
+      index = i;
+      const group = groups[item.group];
+      if (item.group !== lastGroup) { lastGroup = item.group; paintStrip(item.group); }
+      ui.pos.textContent = (item.k + 1) + ' / ' + group.images.length;
+      ui.pos.title = 'Image ' + (i + 1) + ' of ' + items.length + ' in all';
+      [...ui.chips.children].forEach((chip, g) => chip.setAttribute('aria-current', String(g === item.group)));
+      ui.chips.children[item.group]?.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+      const {image} = item;
+      ui.caption.textContent = image.alt || image.file;
+      ui.title.textContent = image.title;
+      ui.title.hidden = !image.title;
+      ui.file.textContent = image.file + (group.heading ? ' · ' + group.heading : '');
+      for (const thumb of ui.strip.children) {
+        const on = Number(thumb.dataset.index) === i;
+        thumb.setAttribute('aria-current', String(on));
+        if (on) {
+          const left = thumb.offsetLeft - (ui.strip.clientWidth - thumb.offsetWidth) / 2;
+          ui.strip.scrollLeft = Math.max(0, left);
+        }
+      }
+      // The foot as painted (a title line, a filmstrip or none) is the room the image leaves free below: refit on a change.
+      const footHeight = ui.foot.offsetHeight;
+      if (footHeight && footHeight !== ui.footHeight) { ui.footHeight = footHeight; if (uiShown) pswp.updateSize(true); }
+    }
+    pswp.on('uiRegister', () => {
+      pswp.ui.registerElement({name: 'glimpse-pos', order: 5, onInit: el => { ui.pos = el; el.className = 'pswp__counter glimpse-lb-pos'; }});
+      pswp.ui.registerElement({name: 'glimpse-chips', order: 6, onInit: el => { ui.chips = own(el); el.className = 'glimpse-lb-chips'; paintChips(); }});
+      pswp.ui.registerElement({name: 'glimpse-actual', order: 11, isButton: true, title: 'Actual pixels (1) · fit (0)', html: ICON.actual,
+        onClick: () => act('zoom-actual')});
+      if (doc.fullscreenEnabled) pswp.ui.registerElement({name: 'glimpse-full', order: 12, isButton: true, title: 'Full screen (F)', html: ICON.full,
+        onClick: () => act('fullscreen')});
+      pswp.ui.registerElement({name: 'glimpse-foot', order: 30, appendTo: 'root', onInit: el => {
+        ui.foot = el; el.className = 'glimpse-lb-foot pswp__hide-on-close';
+        const text = doc.createElement('div'); text.className = 'glimpse-lb-text';
+        ui.caption = doc.createElement('div'); ui.caption.className = 'glimpse-lb-caption';
+        ui.title = doc.createElement('div'); ui.title.className = 'glimpse-lb-title';
+        ui.file = doc.createElement('div'); ui.file.className = 'glimpse-lb-file';
+        text.append(ui.caption, ui.title, ui.file);
+        ui.strip = own(doc.createElement('div')); ui.strip.className = 'glimpse-lb-strip';
+        el.append(text, ui.strip);
+      }});
+    });
+    pswp.on('change', paintCurrent);
+    pswp.on('afterInit', paintCurrent);
+    // Slides are resized only once the lightbox is open: then the fit takes the painted chrome's room.
+    pswp.on('openingAnimationEnd', () => { if (ui.foot) ui.footHeight = ui.foot.offsetHeight || ui.footHeight; pswp.updateSize(true); });
+    // Showing or hiding the chrome (a tap, Space) gives the image the room back: the fit is recomputed.
+    let observer = null;
+    pswp.on('afterInit', () => {
+      if (!win.MutationObserver || !pswp.element) return;
+      observer = new win.MutationObserver(() => {
+        if (closed || pswp.opener?.isClosing || !pswp.opener?.isOpen) return;  // the chrome fading in or out with the lightbox
+        const now = chromeShown();
+        if (now !== uiShown) { uiShown = now; pswp.updateSize(true); }
+      });
+      observer.observe(pswp.element, {attributes: true, attributeFilter: ['class']});
+    });
+
+    // Back closes it: one history entry while it is open; closing it any other way takes that entry back. A lightbox
+    // opened while the previous one's Back is still on its way adds its entry after it (else that Back would close it).
+    const token = 'glimpse-lightbox-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    let pushed = false;
+    const onPop = () => { if (win.history?.state?.glimpseLightbox !== token) { pushed = false; pswp.close(); } };
+    const addEntry = () => {
+      if (closed) return;
+      try { win.history.pushState({...(win.history.state || {}), glimpseLightbox: token}, ''); pushed = true; win.addEventListener('popstate', onPop); }
+      catch (_) { /* a document without session history: Esc, ✕ and a downward drag still close it */ }
+    };
+    if (opts.history !== false) { if (backing) backing.then(addEntry); else addEntry(); }
+    pswp.on('destroy', () => {
+      closed = true;
+      observer?.disconnect();
+      win.removeEventListener('popstate', onPop);
+      if (pushed && win.history?.state?.glimpseLightbox === token) {
+        pushed = false;
+        backing = new Promise(resolve => {
+          const done = () => { win.removeEventListener('popstate', done); clearTimeout(timer); backing = null; resolve(); };
+          const timer = setTimeout(done, 700);
+          win.addEventListener('popstate', done);
+        });
+        win.history.back();
+      }
+      if (fullscreenEntered && doc.fullscreenElement) doc.exitFullscreen?.().catch?.(() => {});
+      opts.onImmersive?.(false);
+      opts.onClose?.(index, items[index]?.image);
+    });
+    opts.onImmersive?.(true);
+    pswp.init();
+    return {
+      pswp, items,
+      get index() { return index; },
+      close: () => { if (!closed) pswp.close(); },
+      goTo: go,
+      // New sizes from the host (after the lightbox opened): the slides still waiting for theirs are rebuilt.
+      refresh: () => { if (closed) return; for (const i of [...waiting]) { measured.delete(i); pswp.refreshSlideContent(i); } },
+      isOpen: () => !closed
+    };
+  }
+
+  globalThis.GlimpseLightbox = Object.freeze({
+    localPath, liveKind, fileName, groupLabel, groupImages, isImageOnly, keyAction,
+    mapImages, sheets, collect, blocks, imageOnly, markMissing, applySizes, wire, open
+  });
+})();
