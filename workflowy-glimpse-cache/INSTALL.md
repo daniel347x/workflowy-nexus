@@ -53,7 +53,7 @@ You can also verify the in-page side:
 
 - Click any Workflowy bullet: the deck opens with that node rendered as Markdown in the Reader.
 - Hover any bullet and press **F3**: the full Markdown path (ending with the bullet's UUID) is copied to your clipboard.
-- Click the rail's **Anchors** icon: your favorite Anchor Docks appear as a tree; click one to open it in the Reader.
+- Click the rail's **Anchor Docks** icon: your favorite Docks appear as a wide sheet beside the Reader; click one to open it in the Reader.
 
 If those work, you're done.
 
@@ -61,7 +61,7 @@ If those work, you're done.
 
 ✅ **`workflowy_glimpse()` reads from the DOM, not the API**: orders of magnitude less data transferred.
 
-✅ **The rail and the deck**: Anchors, Slices, Lightning Rod, Tabs, Jobs, Settings and Help drawers beside the Reader, which renders any subtree, slice group, Anchor Dock or agent push as one Markdown document.
+✅ **The rail and the deck**: Anchor Docks, Slice groups, Lightning Rod, Tabs, Jobs, Settings and Help beside the Reader, which renders any subtree, slice group, Anchor Dock or agent push as one Markdown document. On a left or right dock the Reader pushes Workflowy aside instead of covering it.
 
 ✅ **F2 / F3 / F8 / F9 / Ctrl+F10 / Ctrl+F12 gestures** on the node under the mouse: path copying, `#nexus--*` expansion, the Windsurf jump, marker tags, the Cartographer menus. **Ctrl+Shift+K** opens the command palette, **Alt+N** toggles the deck; every binding is editable on the Options page.
 

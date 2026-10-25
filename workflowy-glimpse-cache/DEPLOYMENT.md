@@ -1,12 +1,12 @@
-# Workflowy GLIMPSE Cache — Deployment & Troubleshooting
+# NEXUS for Workflowy — Deployment & Troubleshooting
 
 ## Architecture recap
 
-This extension is a single main-world content script. `manifest.json` loads `glimpse-cache-client.js` into the Workflowy page context (`"world": "MAIN"`). From there:
+Three worlds, one seam (README.md → Architecture has the full picture):
 
-- A WebSocket client connects to `ws://localhost:8765` (the Python MCP server).
-- DOM extraction happens directly in the same script, in page context — no service worker, no isolated-world bridge.
-- F2 / F3 / F8 / F9 / F12 hotkeys, the UUID Navigator widget, and the CARTO jobs widget are all installed by the same script.
+- `background.js`, the service worker, owns the one real WebSocket to the local NEXUS broker (`ws://localhost:8765`) and `chrome.storage`.
+- `content-bridge.js`, in the isolated world, relays frames between the page and the service worker.
+- The MAIN-world scripts (`"world": "MAIN"` in `manifest.json`) run inside the Workflowy page: DOM extraction, the F2 / F3 / F8 / F9 / Ctrl+F10 / Ctrl+F12 hotkeys, and the rail with its deck (the Reader and the drawers) are all installed there.
 
 If the script doesn't load, or doesn't connect, the MCP server's `workflowy_glimpse()` tool transparently falls back to the API path and you'll see `"_source": "api"` in responses.
 
