@@ -16,6 +16,40 @@
   };
   function toast(msg, ms, kind) { UI.toast(msg, ms, kind); }
 
+  // ───────────────────────── the words (glimpse-ui-help.js, loaded just before this file) ─────────────────────────
+  // R2's text verbatim ([ap:PA0EIU]), published as GlimpseUiHelp. Every read is guarded, so the
+  // drawers still work, with their built-in fallbacks, if the module is missing.
+  const HELP = (root.GlimpseUiHelp && typeof root.GlimpseUiHelp === 'object') ? root.GlimpseUiHelp : null;
+  const WORDS = (HELP && HELP.strings) || {};
+  function word(key, fallback) { return (typeof WORDS[key] === 'string') ? WORDS[key] : fallback; }
+  // Tiny inline Markdown (**bold**, *italic*, `code`) for the Help sections and the Syntax help.
+  function mdInline(target, text) {
+    String(text == null ? '' : text).split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/).forEach((part) => {
+      if (!part) return;
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) target.appendChild(el('b', '', part.slice(2, -2)));
+      else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) target.appendChild(el('code', 'nx-help-code', part.slice(1, -1)));
+      else if (part.startsWith('*') && part.endsWith('*') && part.length > 2) target.appendChild(el('i', '', part.slice(1, -1)));
+      else target.appendChild(document.createTextNode(part));
+    });
+    return target;
+  }
+  // The one sentence at the top of a drawer, ending in More…, which opens the Help drawer at that
+  // drawer's section with a Back link (the reveal: the drawer itself never grows a second paragraph).
+  function oneLiner(key, sectionId, backId) {
+    const text = HELP && HELP.oneLiners && HELP.oneLiners[key];
+    if (!text) return null;
+    const n = el('div', 'nx-note nx-oneliner', text + ' ');
+    const more = el('a', 'nx-link', 'More…'); more.href = '#';
+    more.title = 'More about this, in the Help drawer';
+    more.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); UI.openHelpAt(sectionId, backId); });
+    n.appendChild(more);
+    return n;
+  }
+  // The ? in a drawer's head: the same reveal as More….
+  function helpBtn(sectionId, backId) {
+    return iconBtn('help', 'What this is and how it fits (Help)', () => UI.openHelpAt(sectionId, backId));
+  }
+
   // ───────────────────────── status lines (shared by the client's status writers) ─────────────────────────
   const statusEls = new Map();
   const statusPending = new Map();
@@ -110,13 +144,27 @@
       })
       .catch((e) => { anchors.loading = false; UI.setStatus('anchors', 'Could not list Anchor Docks: ' + (e && e.message ? e.message : String(e)), false); });
   }
+  // The favorites line, composed here from the counts the daemon already sends (R2, S): under the
+  // zero-favorites fallback R2's sentence; otherwise '⭐ N favorites · K local hidden'. A daemon
+  // that sends neither still has its own favorites_notice painted verbatim (the pre-favorites shape).
+  function anchorsFavoritesLine(res) {
+    if (res && res.favorites_fallback === true && WORDS.favoritesNone) return WORDS.favoritesNone;
+    if (res && res.favorites_fallback === false && typeof res.favorite_count === 'number') {
+      const n = res.favorite_count, k = (typeof res.local_anchor_count === 'number') ? res.local_anchor_count : 0;
+      if (n === 0 && WORDS.favoritesNone) return WORDS.favoritesNone;
+      const bits = ['⭐ ' + n + ' favorite' + (n === 1 ? '' : 's')];
+      if (k > 0) bits.push(k + ' local' + (anchors.opts.showLocal ? '' : ' hidden'));
+      return bits.join(' · ');
+    }
+    return (res && typeof res.favorites_notice === 'string') ? res.favorites_notice.trim() : '';
+  }
   function anchorsRender() {
     const t = anchors.tree;
     if (!t) return;
     t.host.innerHTML = '';
     const res = anchors.res;
     const q = anchors.filter.trim().toLowerCase();
-    const notice = (res && typeof res.favorites_notice === 'string') ? res.favorites_notice.trim() : '';
+    const notice = anchorsFavoritesLine(res);
     anchors.notice.textContent = notice;
     anchors.notice.style.display = notice ? '' : 'none';
     Object.keys(anchors.toggles).forEach((k) => anchors.toggles[k].classList.toggle('is-on', k === 'descend' ? !!api().readAnchorOpts().descendThroughDocks : !!anchors.opts[k]));
@@ -207,6 +255,7 @@
   UI.registerDrawer('anchors', {
     title: 'Anchor Docks', icon: 'anchor', order: 10, picker: true, hint: 'where things go',
     build(container) {
+      const intro = oneLiner('anchors', 'nx-help-docks', 'anchors'); if (intro) container.appendChild(intro);
       const tools = el('div', 'nx-drawer-tools');
       const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = 'Filter Docks…';
       filter.addEventListener('input', () => { anchors.filter = filter.value; anchorsRender(); });
@@ -224,7 +273,7 @@
       anchors.tree = makeTreeHost(container, {});
       anchorsRender();
     },
-    headActions(host) { host.appendChild(iconBtn('refresh', 'Reload the Dock list', () => anchorsLoad())); },
+    headActions(host) { host.appendChild(helpBtn('nx-help-docks', 'anchors')); host.appendChild(iconBtn('refresh', 'Reload the Dock list', () => anchorsLoad())); },
     onOpen() { anchorsLoad(); },
     commands() { return [{ label: 'Reload the Anchor Dock list', run: () => { UI.openDrawer('anchors'); anchorsLoad(); } }]; },
   });
@@ -395,6 +444,7 @@
   function slicesEdit(gid) { slices.editingId = (slices.editingId === gid) ? null : gid; slicesRender(); }
   function slicesEditPanel(g) {
     const p = el('div', 'nx-edit');
+    if (WORDS.editorHead) p.appendChild(el('div', 'nx-edit-head', WORDS.editorHead));   // what defines a group (R2)
     const mk = (labelText, inputEl) => { p.appendChild(el('label', '', labelText)); p.appendChild(inputEl); return inputEl; };
     const name = mk('Path', el('input', 'nx-input')); name.type = 'text'; name.value = g.name || '';
     name.title = 'Pipe | nests categories; a trailing [n] on the last segment sets the order; a leading [n] makes this row a category header.';
@@ -429,7 +479,7 @@
       api().persistGroups(groups, api().activeGroupId());
       slices.editingId = null;
       slicesRender();
-      toast('Saved. Slice groups live on this machine only (storage.local).', 3000);
+      toast(word('savedToast', 'Saved. Slice groups live on this machine only (storage.local).'), 3000);
     };
     p.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.preventDefault(); slices.editingId = null; slicesRender(); } e.stopPropagation(); });
     p.addEventListener('keyup', (e) => e.stopPropagation());
@@ -481,6 +531,7 @@
     };
     UI.openPop(anchorEl || (slices.tree && slices.tree.host), (pop) => {
       pop.appendChild(el('div', 'nx-pop-title', 'Apply · ' + leaf));
+      if (WORDS.applyHint) pop.appendChild(el('div', 'nx-pop-hint is-apply', WORDS.applyHint));   // what Apply does (R2)
       const row = el('div', 'nx-pop-row');
       shortcut = el('input', 'nx-input nx-apply-shortcut'); shortcut.type = 'text'; shortcut.id = 'glimpse-sliceapply-shortcut';
       shortcut.setAttribute('maxlength', '8'); shortcut.setAttribute('autocomplete', 'off'); shortcut.placeholder = '1·2';
@@ -547,16 +598,24 @@
     toast('Imported ' + res.count + ' slice group' + (res.count === 1 ? '' : 's') + '.', 3000);
     slicesRender();
   }
+  // The Syntax help: R2's four paragraphs (bold leads, inline code) and its note that a plain
+  // picker is a planned enhancement; the live explanation of the current arrangement stays.
   function slicesHelp(anchor) {
+    const sh = (HELP && HELP.syntaxHelp) || null;
     UI.openPop(anchor, (pop) => {
-      pop.appendChild(el('div', 'nx-pop-title', 'Slice-group paths'));
-      const ul = el('div', 'nx-note');
-      [
-        'A group’s name is a path: pipes nest it under categories (nexus|glimpse|extension).',
-        'A trailing [n] on the last segment orders it among its siblings; no [n] sorts last, alphabetically.',
-        'A leading [n] makes the row itself a category header; categories referenced only by children are created automatically.',
-        'Two headers for the same category: the lowest [n] wins; the other renders empty (delete or renumber it).',
-      ].forEach((t) => { const d = el('div', '', '• ' + t); d.style.margin = '2px 0'; ul.appendChild(d); });
+      pop.appendChild(el('div', 'nx-pop-title', sh ? sh.title : 'Slice-group paths'));
+      const ul = el('div', 'nx-note nx-help-text');
+      if (sh) {
+        (sh.paras || []).forEach((t) => ul.appendChild(mdInline(el('p', 'nx-help-p'), t)));
+        if (sh.note) ul.appendChild(el('p', 'nx-help-p nx-help-note', sh.note));
+      } else {
+        [
+          'A group’s name is a path: pipes nest it under categories (nexus|glimpse|extension).',
+          'A trailing [n] on the last segment orders it among its siblings; no [n] sorts last, alphabetically.',
+          'A leading [n] makes the row itself a category header; categories referenced only by children are created automatically.',
+          'Two headers for the same category: the lowest [n] wins; the other renders empty (delete or renumber it).',
+        ].forEach((t) => { const d = el('div', '', '• ' + t); d.style.margin = '2px 0'; ul.appendChild(d); });
+      }
       pop.appendChild(ul);
       pop.appendChild(el('div', 'nx-drawer-section', 'Your current arrangement'));
       const host = el('div', 'nx-note'); host.style.maxHeight = '40vh'; host.style.overflow = 'auto';
@@ -567,8 +626,9 @@
   UI.registerDrawer('slices', {
     title: 'Slice groups', icon: 'layers', order: 20, picker: true, hint: 'what you look at',
     build(container) {
+      const intro = oneLiner('slices', 'nx-help-slices', 'slices'); if (intro) container.appendChild(intro);
       const tools = el('div', 'nx-drawer-tools');
-      const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = 'Filter slice groups…';
+      const filter = el('input', 'nx-input is-grow'); filter.type = 'text'; filter.placeholder = word('filterSlices', 'Filter slice groups…');
       filter.addEventListener('input', () => { slices.filter = filter.value; slicesRender(); });
       filter.addEventListener('keydown', (e) => { if (e.key === 'Escape') { filter.value = ''; slices.filter = ''; slicesRender(); } e.stopPropagation(); });
       filter.addEventListener('keyup', (e) => e.stopPropagation());
@@ -577,10 +637,12 @@
       container.appendChild(tools);
       slices.status = el('div', 'nx-status'); container.appendChild(slices.status); UI.registerStatus('slices', slices.status);
       slices.tree = makeTreeHost(container, {});
-      try { new ResizeObserver(() => slicesFitMeta()).observe(slices.tree.host); } catch (e) { /* ignore */ }
+      // The refit changes row heights, so it runs on the next frame (a refit inside the observer's
+      // own callback trips "ResizeObserver loop completed with undelivered notifications").
+      try { new ResizeObserver(() => { requestAnimationFrame(slicesFitMeta); }).observe(slices.tree.host); } catch (e) { /* ignore */ }
       slicesRender();
     },
-    headActions(host) { host.appendChild(iconBtn('more', 'New, export, import, syntax help', (ev) => slicesMenu(ev.currentTarget))); },
+    headActions(host) { host.appendChild(helpBtn('nx-help-slices', 'slices')); host.appendChild(iconBtn('more', 'New, export, import, syntax help', (ev) => slicesMenu(ev.currentTarget))); },
     refresh() { slicesRender(); },
     commands() { return [{ label: 'New slice group', run: () => { UI.openDrawer('slices'); slicesNew(); } }, { label: 'Export slice groups to the clipboard', run: () => copyText(api().exportJson(), (ok) => toast(ok ? 'Exported.' : 'Copy failed.', 2500)) }]; },
   });
@@ -637,6 +699,7 @@
       rod.els = { query, modeSeg, scopeSeg, scopedSeg, hint };
       rodPaint();
     },
+    headActions(host) { host.appendChild(helpBtn('nx-help-rod', 'rod')); },
     onOpen() { rodPaint(); try { rod.els.query.focus(); } catch (e) { /* ignore */ } },
     refresh() { if (rod.els.query) rodPaint(); },
     commands() { return [{ label: 'Gather tags under the Reader’s root', run: () => api().lightning('gather', '', 'name', false) }, { label: 'Dynamic slice group from the selected row', run: () => api().dynSlice() }]; },
@@ -679,6 +742,7 @@
       try { api().bindAliasInput(alias); } catch (e) { /* ignore */ }
       tabsPaint();
     },
+    headActions(host) { host.appendChild(helpBtn('nx-help-tabs', 'tabs')); },
     onOpen() { tabsPaint(); },
     refresh() { tabsPaint(); },
     commands() { return [{ label: 'Set this tab as the default GLIMPSE target', run: () => api().setThisTabAsDefault() }, { label: 'Saved tabs: export', run: () => api().savedTabsExport() }, { label: 'Saved tabs: import', run: () => api().savedTabsImport(false) }]; },
@@ -707,6 +771,7 @@
   UI.registerDrawer('jobs', {
     title: 'Jobs', icon: 'activity', order: 50, opensAlone: true, hint: 'what the daemon is doing',
     build(container) {
+      const intro = oneLiner('jobs', 'nx-help-jobs', 'jobs'); if (intro) container.appendChild(intro);
       container.appendChild(el('div', 'nx-drawer-section', 'Cartographer jobs'));
       const host = el('div', 'nx-jobs'); host.id = 'glimpse-carto-jobs'; host.textContent = 'No active CARTO jobs.';
       container.appendChild(host);
@@ -740,6 +805,7 @@
       try { api().bindJobsHost(host); } catch (e) { /* ignore */ }
       jobsPaintSkip();
     },
+    headActions(host) { host.appendChild(helpBtn('nx-help-jobs', 'jobs')); },
     commands() { return [{ label: 'Refresh the nodes cache', run: () => api().refreshCache() }, { label: 'Clear finished Cartographer jobs', run: () => api().clearJobHistory() }]; },
   });
 
@@ -770,6 +836,13 @@
         r5.appendChild(seg([{ value: false, label: 'Inner side', title: 'A panel opens between the Reader and the page' }, { value: true, label: 'Outer side', title: 'A panel opens between the Reader and the screen edge' }], !!s.glimpse_ui_flip, (v) => { api().persistSetting('glimpse_ui_flip', !!v); UI.applyLayout(); paint(); }));
         container.appendChild(r5);
         container.appendChild(el('div', 'nx-note', 'Width and height: drag the deck’s inner edge. A pinned panel: drag the divider. Outline share: drag the splitter. Top offset (when the deck covers the page): Options page.'));
+        // The first-run tips come back on request only (R2): clear glimpse_help_dismissed and show card 1 now.
+        const r6 = el('div', 'nx-drawer-tools'); r6.appendChild(el('span', 'nx-note', 'First-run tips'));
+        r6.appendChild(btn('Show the first-run tips again', 'Three short cards shown the first time the rail appears: the rail, Anchor Docks, slice groups', () => {
+          api().persistSetting('glimpse_help_dismissed', []);
+          if (UI.showTips) UI.showTips(true);
+        }, '', 'help'));
+        container.appendChild(r6);
         container.appendChild(el('div', 'nx-drawer-section', 'Global tags'));
         const tags = Array.isArray(s.global_tags) ? s.global_tags : [];
         const tw = el('div', 'nx-note');
@@ -777,7 +850,7 @@
         else tags.forEach((t) => { const c = el('span', 'nx-tag', '#' + t); c.style.margin = '2px 4px 2px 0'; tw.appendChild(c); });
         container.appendChild(tw);
         container.appendChild(el('div', 'nx-drawer-section', 'Everything else'));
-        container.appendChild(el('div', 'nx-note', 'Hotkeys, the broker token, limits, F8 postfix words, note-session tags and the tab-title affix live on the extension’s Options page: chrome://extensions → Workflowy GLIMPSE Cache → Details → Extension options.'));
+        container.appendChild(el('div', 'nx-note', 'Hotkeys, the broker token, limits, F8 postfix words, note-session tags and the tab-title affix live on the extension’s Options page: chrome://extensions → ' + word('manifestName', 'NEXUS for Workflowy') + ' → Details → Extension options.'));
       };
       paint();
       settingsPaint = paint;
@@ -787,11 +860,43 @@
   });
 
   // ═════════════════════════ HELP ═════════════════════════
+  // More… / ? : open the Help drawer scrolled to one section, with that section's '← Back to …'
+  // link shown (every other Back link hidden). From the rail, Help opens at its top with no Back.
+  UI.openHelpAt = function openHelpAt(sectionId, backId) {
+    UI.openDrawer('help');
+    const body = UI.els().drawerBody;
+    if (!body) return;
+    body.querySelectorAll('.nx-help-back').forEach((b) => { b.style.display = 'none'; });
+    const sec = sectionId ? body.querySelector('#' + sectionId) : null;
+    if (!sec) return;
+    const back = sec.querySelector('.nx-help-back');
+    if (back && backId) back.style.display = '';
+    const scroll = () => { try { body.scrollTop = sec.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 4; } catch (e) { /* ignore */ } };
+    scroll(); setTimeout(scroll, 0);
+  };
   UI.registerDrawer('help', {
     title: 'Help', icon: 'help', order: 95, bottom: true, opensAlone: true, hint: 'keys, menus, and how it fits together',
     build(container) {
       const hk = api().hotkeys() || {};
       const labels = (root.GlimpseHotkeys && root.GlimpseHotkeys.HOTKEY_ACTIONS) || {};
+      // The in-app README (R2): the system line, one paragraph, then one section per rail item
+      // (Reader, Anchor Docks, Slice groups, Lightning Rod, Tabs, Jobs), each a Back link to the
+      // drawer it explains (shown only when More… or ? brought us here), its heading, byline and
+      // paragraphs. The keys, the F12 numbers and the deck's own keys follow, as before.
+      if (HELP) {
+        container.appendChild(el('div', 'nx-help-system', HELP.systemLine));
+        container.appendChild(el('div', 'nx-note nx-help-intro', HELP.helpIntro));
+        (HELP.sections || []).forEach((sec) => {
+          const s = el('div', 'nx-help-sec'); s.id = sec.id;
+          const back = el('a', 'nx-link nx-help-back', '← Back to ' + sec.backLabel); back.href = '#'; back.style.display = 'none';
+          back.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); if (sec.backId === 'reader') UI.closeDrawer(); else UI.openDrawer(sec.backId); });
+          s.appendChild(back);
+          s.appendChild(el('div', 'nx-help-h', sec.heading));
+          if (sec.byline) s.appendChild(el('div', 'nx-drawer-byline', sec.byline));
+          (sec.paras || []).forEach((p) => s.appendChild(mdInline(el('p', 'nx-help-p'), p)));
+          container.appendChild(s);
+        });
+      }
       container.appendChild(el('div', 'nx-drawer-section', 'Keys (act on the node under the mouse)'));
       const list = el('div', 'nx-note');
       Object.keys(hk).forEach((action) => {
@@ -803,15 +908,18 @@
       container.appendChild(list);
       container.appendChild(el('div', 'nx-drawer-section', 'Ctrl+F12 menu numbers'));
       const f12 = el('div', 'nx-note');
-      [
+      // R2's corrected numbers (the Folder row and the second-step line), from glimpse-ui-help.js.
+      const f12Rows = (HELP && Array.isArray(HELP.f12Numbers)) ? HELP.f12Numbers : [
         ['File', '1 async refresh from disk · 2 bulk visible beacon/tag apply · 3 regenerate the Markdown file · 0 forced refresh (two-step)'],
-        ['Folder', '1 async folder refresh · 2 bulk visible apply · 3 bulk regenerate Markdown files (when offered) · 0 forced refresh'],
+        ['Folder', '1 async folder refresh · 2 bulk visible beacon/tag apply · 3 bulk regenerate Markdown files (when offered) · 0 forced refresh (press twice)'],
         ['Node', '1 fast beacon update · 2 async containing-file refresh · 3 bulk apply on the containing file · 4 materialize / explode (when offered)'],
         ['Note', '4 materialize into a Markdown file · 5 explode into a subtree · bulk variants when the server offers them'],
-      ].forEach(([k, v]) => { const d = el('div', ''); d.style.margin = '3px 0'; const b = el('b', '', k + ': '); d.appendChild(b); d.appendChild(document.createTextNode(v)); f12.appendChild(d); });
+      ];
+      f12Rows.forEach(([k, v]) => { const d = el('div', ''); d.style.margin = '3px 0'; const b = el('b', '', k + ': '); d.appendChild(b); d.appendChild(document.createTextNode(v)); f12.appendChild(d); });
       container.appendChild(f12);
       container.appendChild(el('div', 'nx-drawer-section', 'Inside the deck'));
       container.appendChild(el('div', 'nx-note', 'Drawers: ↑ ↓ move, Enter opens, ← → fold, Esc closes. Apply popover: 1 / 2 / Esc. Reader: ↑ ↓ move the selection, Ctrl+F finds, Ctrl-click and Shift-click select several rows in a slice or frozen view. Palette: ' + (hk.command_palette || 'Ctrl+Shift+K') + ' (every command by name, including “Resolve a UUID path…”, whose answer lands in the Jobs drawer’s Activity log).'));
     },
+    onOpen() { try { UI.els().drawerBody.querySelectorAll('.nx-help-back').forEach((b) => { b.style.display = 'none'; }); } catch (e) { /* ignore */ } },
   });
 })(typeof globalThis !== 'undefined' ? globalThis : window);

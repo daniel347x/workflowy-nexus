@@ -8,7 +8,7 @@
 (function() {
   'use strict';
 
-  const GLIMPSE_VERSION = '3.52.0';
+  const GLIMPSE_VERSION = '3.53.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -11157,9 +11157,13 @@
     if (dockedListEl) dockedListEl.innerHTML = '';
     if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
     if (dockedRenderEl) {
-      dockedRenderEl.innerHTML = composedMarkdownToHtml(
-        '_Please click or select a node in Workflowy to display it here._'
-      );
+      // The empty state says what the Reader is and where to start (R2's words, glimpse-ui-help.js;
+      // {hotkey} is the palette's current binding). The old one-line prompt is the fallback.
+      const help = (typeof GlimpseUiHelp !== 'undefined' && GlimpseUiHelp) ? GlimpseUiHelp : null;
+      const emptyMd = (help && typeof help.readerEmpty === 'string')
+        ? help.readerEmpty.replace('{hotkey}', (hotkeyConfig && hotkeyConfig.command_palette) || 'Ctrl+Shift+K')
+        : '_Please click or select a node in Workflowy to display it here._';
+      dockedRenderEl.innerHTML = composedMarkdownToHtml(emptyMd);
       dockedRenderEl.scrollTop = 0;
     }
     // Empty-state: the pane no longer holds good content, so a subsequent
@@ -11208,7 +11212,7 @@
   //   id=glimpse-md-dock@apply-freeze-ui,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Reflect freeze + render-provenance state in the ribbon freeze button label/tooltip and the under-ribbon note bar. SLICE mode (dockedRenderSource==='slice') relabels to 'Frozen (slice)' with slice-specific copy (edit Workflowy freely; refresh nodes cache + Refresh to re-apply; unfreeze to return to live DOM); the button stays a TRUE toggle in every mode (unfreeze in slice mode is the deliberate exit). Pure UI; reads dockedFrozen + dockedRenderSource, mutates only the button + note DOM.,
+  //   comment=Reflect freeze + render-provenance state in the Reader's freeze button label/tooltip and the freeze note bar. SLICE mode (dockedRenderSource==='slice') relabels to 'Frozen (slice)' and paints R2's shorter slice notice (GlimpseUiHelp.strings.sliceNotice; the older sentence is the fallback); the button stays a TRUE toggle in every mode (unfreeze in slice mode is the deliberate exit). Pure UI; reads dockedFrozen + dockedRenderSource, mutates only the button + note DOM.,
   // ]
   function applyFreezeUi() {
     // SLICE mode is frozen-by-construction. The freeze button remains a TRUE
@@ -11234,9 +11238,12 @@
     }
     if (dockedFreezeNoteEl) {
       dockedFreezeNoteEl.style.display = dockedFrozen ? 'block' : 'none';
+      const sliceNotice = (typeof GlimpseUiHelp !== 'undefined' && GlimpseUiHelp && GlimpseUiHelp.strings && typeof GlimpseUiHelp.strings.sliceNotice === 'string')
+        ? GlimpseUiHelp.strings.sliceNotice
+        : ('\uD83D\uDD12 Slice applied \u2014 a complete, cache-sourced document; Workflowy clicks do not disturb it. '
+          + 'To pull in edits: refresh the nodes cache, then \u21bb Refresh. Unfreeze returns to the live view.');
       dockedFreezeNoteEl.textContent = inSlice
-        ? '\uD83D\uDD12 Slice applied \u2014 a complete, cache-sourced document; Workflowy clicks do not disturb it. '
-          + 'To pull in edits: refresh the nodes cache, then \u21bb Refresh. Unfreeze returns to the live view.'
+        ? sliceNotice
         : '\uD83D\uDD12 Frozen \u2014 browsing a snapshot. Collapse, scroll or edit freely in Workflowy; unfreeze to resync.';
     }
     // FIX 1 desync fix (Dan repro, this session): freeze/unfreeze flips whether

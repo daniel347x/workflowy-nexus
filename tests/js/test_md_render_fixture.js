@@ -120,7 +120,9 @@ check('manifest MAIN load order', () => {
   const main = JSON.parse(read('manifest.json')).content_scripts.find(s=>s.world === 'MAIN');
   // "The Rail" (ui-bakeoff/fable): the presentation modules load AFTER the shared
   // renderer and BEFORE the client (they publish GlimpseUI, which the client mounts).
-  assert.deepStrictEqual(main.js, ['hotkeys-shared.js','marked.min.js','katex/katex.min.js','marked-katex-init.js','glimpse-md-render.js','glimpse-ui.js','glimpse-ui-drawers.js','glimpse-cache-client.js']);
+  // Re-pinned for "The Rail, side by side" (ui-next/rail-side-by-side, leg 2): glimpse-ui-help.js
+  // (the words: GlimpseUiHelp) loads between glimpse-ui.js and the drawers that read it.
+  assert.deepStrictEqual(main.js, ['hotkeys-shared.js','marked.min.js','katex/katex.min.js','marked-katex-init.js','glimpse-md-render.js','glimpse-ui.js','glimpse-ui-help.js','glimpse-ui-drawers.js','glimpse-cache-client.js']);
   assert.deepStrictEqual(main.css, ['katex/katex.min.css','katex-overrides.css','glimpse-md-render.css','glimpse-ui.css']);
 });
 function cssRules(css) {

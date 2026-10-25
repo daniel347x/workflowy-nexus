@@ -12,8 +12,9 @@
  * sync painters keep working unchanged. Design note: [ap:VX7YBY].
  *
  * Load order (manifest, MAIN world): hotkeys-shared → marked → katex →
- * marked-katex-init → glimpse-md-render → glimpse-ui → glimpse-ui-drawers →
- * glimpse-cache-client. This file publishes globalThis.GlimpseUI.
+ * marked-katex-init → glimpse-md-render → glimpse-ui → glimpse-ui-help (the
+ * words: bylines, one-liners, the Help sections, the first-run tips) →
+ * glimpse-ui-drawers → glimpse-cache-client. This file publishes globalThis.GlimpseUI.
  */
 (function installGlimpseUi(root) {
   'use strict';
@@ -143,6 +144,7 @@
     pushActive: false,        // Workflowy is pushed aside right now
     pushPx: 0, pushSide: null,
     fitNeed: 0, fitNeedH: 0, sheetW: 0,
+    tipsShown: false,         // the first-run tips were offered once this session (showTips)
   };
   function readStoredList(key) {
     try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
@@ -167,6 +169,15 @@
   }
   function pushEnabled() { try { return S.api.settings().glimpse_ui_push !== false; } catch (e) { return true; } }
   function flipEnabled() { try { return !!S.api.settings().glimpse_ui_flip; } catch (e) { return false; } }
+  // The words module (glimpse-ui-help.js) is read at paint time, each string with its own fallback.
+  function wordOf(key, fallback) {
+    const h = root.GlimpseUiHelp;
+    const v = (h && h.strings) ? h.strings[key] : null;
+    return (typeof v === 'string') ? v : fallback;
+  }
+  function dotTitle(on) {
+    return on ? wordOf('dotConnected', 'Connected to the NEXUS broker') : wordOf('dotDisconnected', 'Not connected (the service worker may be waking)');
+  }
 
   // ───────────────────────── theme ─────────────────────────
   function luminanceOf(color) {
@@ -640,6 +651,9 @@
     if (S.els.deck) S.els.deck.setAttribute('data-open', open ? '1' : '0');
     if (!open) { closePop(); }
     applyLayout();
+    // The first deck open of a session offers the first-run tips, once (showTips decides whether
+    // a card is still undismissed).
+    if (open && !S.tipsShown) { S.tipsShown = true; setTimeout(() => { try { showTips(false); } catch (e) { /* ignore */ } }, 350); }
   }
   function syncReaderBtn() {
     if (!S.els.railReader) return;
@@ -647,7 +661,7 @@
     S.els.railReader.classList.toggle('is-active', showing);
     S.els.railReader.title = (isOpen() && S.drawerId)
       ? (showing ? 'Reader — hide the Reader pane (the panel stays)' : 'Reader — show the Reader pane beside the panel')
-      : 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)';
+      : wordOf('readerRailTooltip', 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)');
   }
   function registerDrawer(id, def) {
     S.drawers.set(id, { id, def, container: null, built: false });
@@ -740,6 +754,64 @@
     return l;
   }
 
+  // ───────────────────────── first-run tips ("1 of 3") ─────────────────────────
+  // Three dismissible cards (R2's words and pictures, glimpse-ui-help.js) at the deck body's
+  // bottom-right, above the toasts, offered once per session when the deck first opens. A card's
+  // id lands in the synced setting glimpse_help_dismissed when it is passed (Next) or when the set
+  // is dismissed (Don't show these again, ×, Done, Open Help), so the cards never return unless the
+  // Settings drawer or the Options page clears the list. force=true (those reset buttons) shows
+  // card 1 again at once.
+  const TIP_IDS = ['tip-rail', 'tip-docks', 'tip-slices'];
+  function tipsDismissed() {
+    let arr = [];
+    try { arr = S.api.settings().glimpse_help_dismissed; } catch (e) { arr = []; }
+    return Array.isArray(arr) ? arr.slice() : [];
+  }
+  function dismissTips(ids) {
+    const next = tipsDismissed();
+    ids.forEach((id) => { if (TIP_IDS.includes(id) && !next.includes(id)) next.push(id); });
+    try { S.api.persistSetting('glimpse_help_dismissed', next); } catch (e) { /* ignore */ }
+  }
+  function closeTip() {
+    if (S.els.tip) { try { S.els.tip.remove(); } catch (e) { /* ignore */ } S.els.tip = null; }
+  }
+  function showTips(force) {
+    const help = root.GlimpseUiHelp;
+    const tips = (help && Array.isArray(help.tips)) ? help.tips : null;
+    if (!tips || !tips.length || !S.els.body || !isOpen()) return false;
+    const seen = force ? [] : tipsDismissed();
+    const idx = tips.findIndex((t) => t && !seen.includes(t.id));
+    if (idx < 0) return false;
+    paintTip(tips, idx);
+    return true;
+  }
+  function paintTip(tips, idx) {
+    closeTip();
+    const t = tips[idx];
+    const last = idx >= tips.length - 1;
+    const card = el('div', 'nx-tip');
+    card.setAttribute('data-tip', t.id);
+    card.addEventListener('mousedown', (e) => e.stopPropagation());
+    const head = el('div', 'nx-tip-head');
+    head.appendChild(el('span', 'nx-tip-title', t.title));
+    head.appendChild(iconBtn('x', 'Close these tips (they stay away; Settings → First-run tips brings them back)', () => { dismissTips(TIP_IDS); closeTip(); }));
+    card.appendChild(head);
+    if (t.image) { const img = el('div', 'nx-tip-img'); img.innerHTML = t.image; card.appendChild(img); }
+    card.appendChild(el('div', 'nx-tip-body', t.body));
+    if (t.closing) card.appendChild(el('div', 'nx-tip-closing', t.closing));
+    const acts = el('div', 'nx-tip-actions');
+    if (!last) {
+      acts.appendChild(btn('Don’t show these again', 'Dismiss all ' + tips.length + ' cards', () => { dismissTips(TIP_IDS); closeTip(); }, 'is-ghost'));
+      acts.appendChild(btn('Next', 'Tip ' + (idx + 2) + ' of ' + tips.length, () => { dismissTips([t.id]); paintTip(tips, idx + 1); }, 'is-primary'));
+    } else {
+      acts.appendChild(btn('Open Help', 'The Help drawer explains each part', () => { dismissTips(TIP_IDS); closeTip(); openDrawer('help'); }, 'is-ghost', 'help'));
+      acts.appendChild(btn('Done', '', () => { dismissTips(TIP_IDS); closeTip(); }, 'is-primary', 'check'));
+    }
+    card.appendChild(acts);
+    S.els.body.appendChild(card);
+    S.els.tip = card;
+  }
+
   // ───────────────────────── rail ─────────────────────────
   function buildRail() {
     const rail = S.els.rail;
@@ -747,12 +819,12 @@
     rail.innerHTML = '';
     const top = el('div', 'nx-rail-top');
     const dot = el('span', 'nx-dot' + (S.connected ? ' is-on' : ''));
-    dot.title = S.connected ? 'Connected to the NEXUS broker' : 'Not connected (the service worker may be waking)';
+    dot.title = dotTitle(S.connected);
     S.els.dot = dot;
     top.appendChild(dot);
     const readerBtn = el('button', 'nx-rail-btn');
     readerBtn.type = 'button'; readerBtn.innerHTML = icon('reader');
-    readerBtn.title = 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)';
+    readerBtn.title = wordOf('readerRailTooltip', 'Reader — what your agent sees, rendered (click a Workflowy node to show it here)');
     // With a panel open the Reader icon hides or shows the Reader pane (the panel stays);
     // otherwise it opens or closes the deck.
     readerBtn.addEventListener('click', () => {
@@ -772,7 +844,7 @@
     const bottom = el('div', 'nx-rail-bottom');
     ordered.filter((d) => d.def.bottom).forEach((d) => bottom.appendChild(railButtonFor(d)));
     const pal = el('button', 'nx-rail-btn'); pal.type = 'button'; pal.innerHTML = icon('command');
-    pal.title = 'Command palette (' + hotkeyLabel('command_palette') + ')';
+    pal.title = wordOf('paletteRailTooltip', 'Command palette — every command, by name ({hotkey})').replace('{hotkey}', hotkeyLabel('command_palette') || 'Ctrl+Shift+K');
     pal.addEventListener('click', () => openPalette());
     bottom.appendChild(pal);
     const col = el('button', 'nx-rail-btn'); col.type = 'button'; col.innerHTML = icon(sideNow() === 'left' ? 'expand' : 'collapse');
@@ -1217,7 +1289,7 @@
     const input = el('input'); input.type = 'text';
     input.placeholder = (m === 'docks') ? 'Type a Dock name… (Enter opens it in the Reader)'
       : (m === 'slices') ? 'Type a slice group name… (Enter applies it)'
-        : 'Type a command… (↑ ↓ choose, Enter runs, Esc closes)';
+        : wordOf('palettePlaceholder', 'Type a command… (↑ ↓ choose, Enter runs, Esc closes)');
     const list = el('div', 'nx-palette-list');
     box.appendChild(input); box.appendChild(list); wrap.appendChild(box);
     wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) closePalette(); });
@@ -1351,7 +1423,8 @@
     sideNow, isPushing: () => !!(S.pushActive && S.pushPx), pushFellBack: () => S.pushFallback,
     isTransient: () => isTransient(S.drawerId), isPinned: (id) => S.pinned.has(id),
     openPalette, closePalette, openUuidPathPrompt,
-    setConnected(on) { S.connected = !!on; if (S.els.dot) { S.els.dot.classList.toggle('is-on', S.connected); S.els.dot.title = S.connected ? 'Connected to the NEXUS broker' : 'Not connected (the service worker may be waking)'; } },
+    showTips, closeTip,
+    setConnected(on) { S.connected = !!on; if (S.els.dot) { S.els.dot.classList.toggle('is-on', S.connected); S.els.dot.title = dotTitle(S.connected); } },
     setJobsCount(n) { S.jobs = Number(n) || 0; if (S.els.jobsBadge) { S.els.jobsBadge.textContent = S.jobs ? String(S.jobs) : ''; S.els.jobsBadge.classList.toggle('is-on', S.jobs > 0); } },
     api: () => S.api,
     state: () => S.lastState,

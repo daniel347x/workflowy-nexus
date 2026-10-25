@@ -47,8 +47,10 @@ def test_extension_versions_make_reload_provable() -> None:
 
     # Both move together on every UI change so a reload is provable in the
     # console AND on chrome://extensions ('The Rail', ui-bakeoff/fable).
-    assert "const GLIMPSE_VERSION = '3.52.0';" in source
-    assert manifest["version"] == "3.52.0"
+    # Re-pinned for "The Rail, side by side" leg 2 (ui-next/rail-side-by-side): the words and
+    # help layer, the manifest name "NEXUS for Workflowy" and the new glimpse-ui-help.js module.
+    assert "const GLIMPSE_VERSION = '3.53.0';" in source
+    assert manifest["version"] == "3.53.0"
 
 
 def test_no_early_keyboard_ingress_machinery_remains() -> None:

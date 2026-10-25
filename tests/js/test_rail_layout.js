@@ -14,6 +14,10 @@
  *  D. Settings through the ONE merge authority: glimpse_ui_push defaults ON, glimpse_ui_flip
  *     OFF, glimpse_help_dismissed keeps only known ids, md_preview_dock_position accepts 'auto'.
  *  E. applyPush: left/right docks only, a print guard, the deck and the layer under <html>.
+ *  F. The words and the help layer (leg 2): glimpse-ui-help.js loads between glimpse-ui.js and the
+ *     drawers and publishes the keys they read; the manifest carries Dan's name and description;
+ *     the drawers paint the one-liners with More…, a ? on five drawers, the Help sections with
+ *     their Back links and the tips reset; the tips persist through the ONE settings key.
  *
  * Dependency-free; reads the extension sources as text (the tests/js idiom).
  */
@@ -138,6 +142,40 @@ check('E: applyPush pushes on left/right docks only, carries a print guard, and 
   assert(ui.includes('S.pushFallback = true;'), 'fallback flag');
   assert(ui.includes('const PIN_PUSH_MIN_VW = 1500;'), 'S’s sizing rule: a pinned panel overlays below 1500 px');
   assert(ui.includes("function pushEnabled() { try { return S.api.settings().glimpse_ui_push !== false; } catch (e) { return true; } }"), 'the Settings switch');
+});
+
+// ── F ── the words and the help layer
+check('F: glimpse-ui-help.js loads between glimpse-ui.js and the drawers and publishes the keys they read; the manifest carries Dan’s name', () => {
+  const manifest = JSON.parse(read('manifest.json'));
+  const main = manifest.content_scripts.find((s) => s.world === 'MAIN');
+  const i = main.js.indexOf('glimpse-ui-help.js');
+  assert(i > main.js.indexOf('glimpse-ui.js') && i < main.js.indexOf('glimpse-ui-drawers.js'), 'the words load after glimpse-ui.js and before the drawers');
+  assert.strictEqual(manifest.name, 'NEXUS for Workflowy', 'Dan’s call 4: the name');
+  assert.strictEqual(manifest.description, 'Workflowy context management, with your agents', 'Dan’s call 4: the description');
+  const ctx = {}; ctx.self = ctx; ctx.globalThis = ctx; ctx.window = ctx;
+  vm.runInNewContext(read('glimpse-ui-help.js'), ctx);
+  const H = ctx.GlimpseUiHelp;
+  assert(H && Object.isFrozen(H), 'GlimpseUiHelp published, frozen');
+  ['systemLine', 'helpIntro', 'bylines', 'titles', 'oneLiners', 'readerEmpty', 'sections', 'f12Numbers', 'syntaxHelp', 'tips', 'strings'].forEach((k) => assert(k in H, 'key ' + k));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(H.tips.map((t) => t.id))), ['tip-rail', 'tip-docks', 'tip-slices'], 'the tip ids are the ones the settings sanitiser knows');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(H.sections.map((s) => s.id))), ['nx-help-reader', 'nx-help-docks', 'nx-help-slices', 'nx-help-rod', 'nx-help-tabs', 'nx-help-jobs']);
+  assert(H.readerEmpty.includes('{hotkey}'), 'the empty state carries the hotkey token');
+  ['anchors', 'slices', 'jobs'].forEach((k) => assert(typeof H.oneLiners[k] === 'string' && H.oneLiners[k].length > 40, 'one-liner ' + k));
+  assert.strictEqual(H.strings.manifestName, manifest.name);
+  assert.strictEqual(H.strings.manifestDescription, manifest.description);
+});
+check('F: the drawers paint the one-liners with More…, a ? on five drawers, the Help sections with Back links and the tips reset; the client reads the words', () => {
+  assert(countOcc(drawers, "oneLiner('") >= 3, 'Anchor Docks, Slice groups and Jobs carry the one sentence');
+  ['nx-help-docks', 'nx-help-slices', 'nx-help-rod', 'nx-help-tabs', 'nx-help-jobs'].forEach((id) => assert(drawers.includes("helpBtn('" + id + "'"), '? for ' + id));
+  assert(drawers.includes('UI.openHelpAt = function openHelpAt(sectionId, backId)'), 'the reveal: More… and ? open Help at a section');
+  assert(drawers.includes("'← Back to ' + sec.backLabel"), 'the Back link');
+  assert(drawers.includes("api().persistSetting('glimpse_help_dismissed', []);"), 'the Settings drawer resets the tips');
+  assert(drawers.includes("(res && typeof res.favorites_notice === 'string') ? res.favorites_notice.trim() : ''"), 'the verbatim favorites_notice stays the else-branch of the composed line');
+  assert(ui.includes("const TIP_IDS = ['tip-rail', 'tip-docks', 'tip-slices'];"), 'the tips live in glimpse-ui.js');
+  assert(ui.includes("S.api.persistSetting('glimpse_help_dismissed', next)"), 'a dismissal persists through the ONE settings key');
+  assert(ui.includes('if (open && !S.tipsShown) { S.tipsShown = true;'), 'offered once per session, on the first deck open');
+  assert(client.includes("help.readerEmpty.replace('{hotkey}'"), 'the Reader empty state reads the words module');
+  assert(client.includes('GlimpseUiHelp.strings.sliceNotice'), 'the slice notice reads the words module');
 });
 
 console.log('\n' + (total - fails) + ' of ' + total + ' checks passed' + (fails ? ' — ' + fails + ' FAILURE(S)' : ''));

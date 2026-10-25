@@ -497,3 +497,36 @@
 .nx-slice-meta.is-measure { flex-wrap: nowrap; width: max-content; }
 .nx-slice-meta.is-measure .nx-slice-meta-a { flex-wrap: nowrap; }
 .nx-slice-meta-a > .nx-tree-sort, .nx-slice-meta-a > .nx-meta-dot { flex: 0 0 auto; }
+
+/* ───────────────────────── "The Rail, side by side" leg 2: the words and the help layer ───────────────────────── */
+/* a drawer's one sentence, ending in More… */
+.nx-oneliner { padding: 6px 12px 4px; color: var(--nx-fg-2); font-size: 11.5px; line-height: 1.45; }
+.nx-link { color: var(--nx-accent); text-decoration: none; cursor: pointer; white-space: nowrap; }
+.nx-link:hover { text-decoration: underline; }
+/* the Help drawer as the in-app README: the system line, the intro, one section per rail item */
+.nx-help-system { padding: 6px 12px 2px; font-weight: 700; font-size: 12.5px; color: var(--nx-fg); }
+.nx-help-intro { padding-bottom: 10px; border-bottom: 1px solid var(--nx-line); margin-bottom: 2px; line-height: 1.5; }
+.nx-help-sec { padding: 8px 12px 10px; border-bottom: 1px solid var(--nx-line); }
+.nx-help-back { display: inline-block; font-size: 11px; margin: 0 0 6px; }
+.nx-help-h { font-weight: 600; font-size: 13px; color: var(--nx-fg); }
+.nx-help-sec > .nx-drawer-byline { margin: 0 0 6px; }
+.nx-help-p { margin: 0 0 7px; font-size: 11.5px; line-height: 1.5; color: var(--nx-fg-2); overflow-wrap: anywhere; }
+.nx-help-p:last-child { margin-bottom: 0; }
+.nx-help-p b { color: var(--nx-fg); font-weight: 600; }
+.nx-help-code { font-family: var(--nx-mono); font-size: 10.5px; background: var(--nx-bg-2); border: 1px solid var(--nx-line); border-radius: 4px; padding: 0 3px; white-space: nowrap; }
+.nx-help-note { font-style: italic; color: var(--nx-fg-3); }
+.nx-pop .nx-help-text { padding: 0 4px 6px; }
+/* the Apply popover's hint under its title; the inline editor's head line */
+.nx-pop-hint.is-apply { padding: 0 4px 8px; font-size: 11px; line-height: 1.4; color: var(--nx-fg-2); }
+.nx-edit-head { grid-column: 1 / -1; font-size: 11px; color: var(--nx-fg-3); line-height: 1.4; }
+/* the first-run tips ("1 of 3"): a small card at the deck body's bottom-right, above the toasts */
+.nx-tip { position: absolute; right: 12px; bottom: 40px; z-index: 8; width: 300px; max-width: calc(100% - 24px);
+  background: var(--nx-bg); color: var(--nx-fg); border: 1px solid var(--nx-line); border-radius: var(--nx-radius);
+  box-shadow: var(--nx-shadow); padding: 8px 12px 10px; font-size: 12px; line-height: 1.45; }
+.nx-tip-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.nx-tip-title { font-weight: 600; font-size: 12px; }
+.nx-tip-img { color: var(--nx-fg-3); background: var(--nx-bg-2); border-radius: 6px; padding: 4px; display: flex; justify-content: center; margin-bottom: 8px; }
+.nx-tip-img svg { display: block; max-width: 100%; height: auto; }
+.nx-tip-body { color: var(--nx-fg-2); margin-bottom: 8px; }
+.nx-tip-closing { color: var(--nx-fg-3); font-size: 11px; margin-bottom: 10px; }
+.nx-tip-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
