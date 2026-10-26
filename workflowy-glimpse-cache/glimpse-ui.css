@@ -79,6 +79,10 @@
 .nx-deck[data-side="right"] .nx-body { order: 1; }
 .nx-deck:not([data-side="right"]) .nx-rail { order: 1; border-right: 1px solid var(--nx-line); }
 .nx-deck:not([data-side="right"]) .nx-body { order: 2; }
+/* The deck's panes scroll on their own: reaching a pane's end never hands the wheel on to
+   Workflowy's page, which keeps scrolling the document beside the deck (applyPush). */
+.nx-deck .nx-drawer-body, .nx-deck .nx-outline, .nx-deck .nx-render,
+.nx-palette-list, .nx-dialog-list { overscroll-behavior: contain; }
 
 /* rail */
 .nx-rail {

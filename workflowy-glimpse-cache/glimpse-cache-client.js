@@ -8,7 +8,7 @@
 (function() {
   'use strict';
 
-  const GLIMPSE_VERSION = '3.53.0';
+  const GLIMPSE_VERSION = '3.53.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -929,9 +929,10 @@
 
   // Every floating element the client draws (cursor menus, pickers, dialogs, the tooltip) mounts
   // on the deck's shared layer under <html>, never on <body>: "The Rail, side by side" pushes
-  // Workflowy aside by transforming <body>, which would offset a body-mounted float by the
-  // panel's width on a left dock. Only three invisible helpers stay on <body> (the clipboard
-  // textarea, the file input, the download anchor): tests/js/test_rail_layout.js counts them.
+  // Workflowy aside by narrowing <body> (shifting it on a left dock) and moving Workflowy's fixed
+  // chrome off the deck's edge, and the floats stay out of all of that. Only three invisible
+  // helpers stay on <body> (the clipboard textarea, the file input, the download anchor):
+  // tests/js/test_rail_layout.js counts them.
   function glimpseFloatLayer() {
     try { if (typeof GlimpseUI !== 'undefined' && GlimpseUI.layer) return GlimpseUI.layer(); } catch (e) { /* ignore */ }
     return document.body;
