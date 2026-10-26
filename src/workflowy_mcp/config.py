@@ -406,7 +406,7 @@ def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Under the existing status RLock reads only the record head for sticky precedence and warning accumulation; writes an indented summary-head/1 head and C-encoded compact evidence tail, retrying replace on Windows sharing collisions with the existing 2-second policy. JSON is presentation only.,
+#   comment=Under the existing status RLock reads only the head for sticky precedence and warnings; writes an indented summary-head/1 head and C-encoded compact evidence tail, then reuses governance's one replace retry loop with its existing 2-second collision policy. Temp naming cleanup and no-fsync behavior stay unchanged; JSON is presentation only.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
     """Best-effort atomic CARTO status merge under the existing data-writer lock.
@@ -416,7 +416,7 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
     cancelling beats every non-terminal write. Loop-owned control supplies
     current task truth independently of this presentation transaction.
     Reads only head keys for precedence/warnings. Evidence stays complete in a
-    compact tail; only a replace collision enters the existing Windows retry.
+    compact tail; only a replace collision enters governance's shared retry.
     Returns False instead of raising, logging a failed write.
     """
     with _CARTO_JOB_STATUS_WRITE_LOCK:
@@ -495,17 +495,10 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
                     jf.write("\n  }\n}")
                 else:
                     jf.write(json.dumps(record, indent=2))
-            # Same replace-only retry as carto_job_governance.atomic_write_text;
-            # ported here to retain this writer's existing temp/cleanup census.
-            replace_deadline = time.monotonic() + 2.0
-            while True:
-                try:
-                    os.replace(tmp_path, job_path)
-                    break
-                except PermissionError:
-                    if time.monotonic() >= replace_deadline:
-                        raise
-                    time.sleep(0.005)
+            # Local import avoids governance's module-level config dependency.
+            # Reuse only replacement: keep this writer's temp and no-fsync IO.
+            from .carto_job_governance import _replace_with_retry
+            _replace_with_retry(tmp_path, job_path)
 
             return True
         except Exception as exc:

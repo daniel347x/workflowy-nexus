@@ -759,7 +759,7 @@ def validate_tombstone(value: Mapping[str, Any]) -> dict[str, Any]:
 #   id=carto-governance@durable-writer,
 #   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=THE one durable write loop (temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place) now lives in atomic_write_text; atomic_write_json is its JSON front (compact separators, byte-identical historical contract). W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
+#   comment=THE one replace retry loop lives in _replace_with_retry and is shared by atomic_write_text and the job-status merge writer. atomic_write_text owns temp + flush + fsync + cleanup and optional directory sync; atomic_write_json is its compact JSON front. Existing DurableFileOps seams and the two-argument defaults stay unchanged; never an in-place fallback.,
 # ]
 @dataclass(frozen=True)
 class DurableFileOps:
@@ -846,6 +846,30 @@ def _resolve_durable_ops(fs_ops: DurableFileOps | None) -> dict[str, Any]:
     }
 
 
+def _replace_with_retry(tmp: Path, target: Path, *, ops: Mapping[str, Any] | None = None) -> None:
+    """Replace one already-written temp using the shared Windows collision policy.
+
+    The caller owns writing and cleanup. Resolved durable ops pass through
+    unchanged; other callers get the same defaults, with replace looked up at
+    call time by _default_replace. No write, fsync or in-place fallback here.
+    """
+    if ops is None:
+        ops = _resolve_durable_ops(None)
+    replace_deadline = ops["monotonic"]() + 2.0
+    while True:
+        try:
+            ops["replace"](tmp, target)
+            break
+        except PermissionError:
+            # Windows readers do not necessarily open with FILE_SHARE_DELETE,
+            # so a lock-free scanner can briefly deny replacement while it
+            # has the old complete file open. Retry the atomic replace only;
+            # never expose torn text with an in-place fallback.
+            if ops["monotonic"]() >= replace_deadline:
+                raise
+            ops["sleep"](0.005)
+
+
 def atomic_write_text(
     path: str | os.PathLike[str],
     text: str,
@@ -865,7 +889,8 @@ def atomic_write_text(
     ``text`` must be a ``str`` (a non-str raises TypeError before the
     directory is created).  :func:`atomic_write_json` is this loop's JSON
     front; callers with a different serialization hand the finished text
-    here directly.
+    here directly. The replace-only retry is shared through
+    :func:`_replace_with_retry`; this function retains temp and fsync ownership.
     """
 
     if not isinstance(text, str):
@@ -878,20 +903,7 @@ def atomic_write_text(
     tmp = ops["tmp_name"](target)
     try:
         ops["write_fsync"](tmp, text)
-        replace_deadline = ops["monotonic"]() + 2.0
-        while True:
-            try:
-                ops["replace"](tmp, target)
-                break
-            except PermissionError:
-                # Windows readers do not necessarily open with FILE_SHARE_DELETE,
-                # so a lock-free scanner can briefly deny replacement while it
-                # has the old complete file open.  Retry the atomic replace only;
-                # never fall back to an in-place write (which would expose torn
-                # text). POSIX does not normally enter this branch.
-                if ops["monotonic"]() >= replace_deadline:
-                    raise
-                ops["sleep"](0.005)
+        _replace_with_retry(tmp, target, ops=ops)
         if sync_parent_dir:
             ops["dir_sync"](target.parent)
         return target

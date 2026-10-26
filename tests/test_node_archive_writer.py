@@ -1,16 +1,17 @@
-"""Tests for the durable writer split (Unit 1, Gate 1a): the one
-temp-write-fsync-replace loop lives in ``atomic_write_text``;
-``atomic_write_json`` is its byte-identical JSON front."""
+"""Tests for the durable writer split (Unit 1, Gate 1a): atomic_write_text
+owns temp/write/fsync/cleanup; its replace retry is shared with the status
+writer through one governance helper. atomic_write_json remains its JSON front."""
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 from pathlib import Path
 
 import pytest
 
-from workflowy_mcp import carto_job_governance
+from workflowy_mcp import carto_job_governance, config as carto_config
 from workflowy_mcp.carto_job_governance import (
     DurableFileOps,
     atomic_write_json,
@@ -132,11 +133,30 @@ def test_t15_atomic_write_json_delegates_and_one_loop_exists():
     for forbidden in ("replace_deadline", "PermissionError", "write_fsync", "tmp_name"):
         assert forbidden not in source, (
             f"atomic_write_json still mentions {forbidden}: the loop must "
-            "live only in atomic_write_text"
+            "live only in the shared governance helper"
         )
     text_source = inspect.getsource(atomic_write_text)
-    for marker in ("replace_deadline", "PermissionError", "write_fsync", "tmp_name"):
+    for marker in ("write_fsync", "tmp_name"):
         assert marker in text_source
+    retry_source = inspect.getsource(carto_job_governance._replace_with_retry)
+    for marker in ("replace_deadline", "PermissionError"):
+        assert marker not in text_source
+        assert marker in retry_source
+    for forbidden in ("write_fsync", "tmp_name"):
+        assert forbidden not in retry_source
+
+    # Retarget the closed conformance check to JR1's shared retry extraction:
+    # one actual loop, and one delegation edge from each writer/front.
+    trees = {name: ast.parse(text) for name, text in {
+        "json": source, "text": text_source, "retry": retry_source,
+        "merge": inspect.getsource(carto_config.merge_write_carto_job_status),
+    }.items()}
+    assert {name: sum(isinstance(node, ast.While) for node in ast.walk(tree))
+            for name, tree in trees.items()} == {"json": 0, "text": 0, "retry": 1, "merge": 0}
+    for owner, callee in (("json", "atomic_write_text"), ("text", "_replace_with_retry"),
+                           ("merge", "_replace_with_retry")):
+        assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                   and node.func.id == callee for node in ast.walk(trees[owner])) == 1
 
     hits = []
     for path in sorted(REPO_SRC.rglob("*.py")):
@@ -145,14 +165,13 @@ def test_t15_atomic_write_json_delegates_and_one_loop_exists():
         ):
             if "os.replace(" in line:
                 hits.append((path.relative_to(REPO_SRC).as_posix(), number))
-    # CUT-2B removed the governor's quarantine rename (2B-3) and config's
-    # cancellation-sentinel corrective rewrite (2B-2), not the durable loop.
+    # CUT-2B removed the quarantine/sentinel sites; JR1 now delegates config's
+    # replacement to governance's existing primitive rather than adding a site.
     expected_owners = [
         "workflowy_mcp/carto_job_governance.py",
         "workflowy_mcp/coherence/journal_store.py",
-        "workflowy_mcp/config.py",
         "workflowy_mcp/server.py",
     ]
     assert [owner for owner, _ in hits] == expected_owners, (
-        f"expected exactly four owned os.replace( sites, found {hits}"
+        f"expected exactly three owned os.replace( sites, found {hits}"
     )

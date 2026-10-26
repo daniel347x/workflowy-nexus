@@ -313,7 +313,7 @@ def test_replace_retries_only_the_collision_with_the_existing_ceiling(tmp_path, 
         if not clears or len(attempts) <= 2:
             raise PermissionError("reader has the old record open")
         return replace(src, dst)
-    monkeypatch.setattr(config, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep), raising=False)
+    monkeypatch.setattr(gov, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep), raising=False)
     monkeypatch.setattr(config.os, "replace", collide)
     assert config.merge_write_carto_job_status(path, record) is clears
     assert sleeps and set(sleeps) == {0.005}

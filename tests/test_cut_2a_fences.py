@@ -324,6 +324,7 @@ CONFIG_RETIRED_ADMISSION_FIELDS = ("start_grace_seconds", "spawn_grace_seconds",
 # list).
 GOVERNANCE_ADDED_DEFINITIONS = {
     "admission_lock", "_configured_cooldown_seconds", "_hold_footprint",
+    "_replace_with_retry",
 }
 # §14 A 938 adds the job-directory helper used by the startup/GC path.
 SERVER_ADDED_DEFINITIONS = {"_ensure_carto_job_directory"}
@@ -397,6 +398,10 @@ JOB_LIST_EVOLUTION = {"_project_carto_widget_reply", "_handle_carto_list_jobs"}
 # two existing detail definitions restore the requested job's full summary.
 # Exclude only their names from historical 481c27e; pin each current algorithm.
 JR1_DETAIL_EVOLUTION = {"_project_carto_job_status", "_system_job_status_impl"}
+# JR1 W5 fix-forward ([ap:H80Q82]): the audited writer delegates replacement
+# to one governance-owned helper. Historical remainder is derived from b1c6f35b;
+# both the evolved writer and the declared new helper get current algorithm pins.
+JR1_DURABLE_WRITE_EVOLUTION = {"atomic_write_text"}
 # 2026-10-26 The Rail ([ap:Q7K9VR], merged at 82fc0f3): the GLIMPSE drawer's
 # `resolve_node_titles` WebSocket action. Exactly one definition is added (the
 # task-dispatched `_handle_resolve_node_titles`) and one gains a single branch
@@ -786,8 +791,10 @@ def _preservation_parts(sources):
         if "." not in name
         and name not in {"admit_carto_job"}
         | CUT2B_GOVERNANCE_DELETIONS | GOVERNANCE_ADDED_DEFINITIONS
-        | GOVERNANCE_RETAINED_SHAPE_CHANGED
+        | GOVERNANCE_RETAINED_SHAPE_CHANGED | JR1_DURABLE_WRITE_EVOLUTION
     )
+    for name in sorted(JR1_DURABLE_WRITE_EVOLUTION | {"_replace_with_retry"}):
+        parts["governance:algorithm:" + name] = _without_docstrings(gov[name][0])
     compat = _definitions(sources[RA])["run_compat_patch"][1]
     parts["compat materialization/patch computation"] = compat[compat.index("        # 2. Materialize"):compat.index("        # 4. Serialize")]
     for path, names in (
@@ -960,7 +967,11 @@ BASE_PINS = {
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
     "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
-    "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
+    # JR1 shared-retry extraction: re-derived from b1c6f35b with only the
+    # evolved atomic_write_text and declared helper additionally excluded.
+    "governance:other definitions": "74f0e975eb2b60b8e6370b1414cb1ce614e85a0f02eee9cf67a08a44bad97132",
+    "governance:algorithm:atomic_write_text": "4831642dbe2f57e03279c7ed51ac30ab24fe58da284eddcfa74f586853e8a7ae",
+    "governance:algorithm:_replace_with_retry": "7daa69c3502a3da435f5b04c22512584d183997989b23bfb081d08a792b4f68d",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
     # RAIL_SERVER_EVOLUTION and JR1_DETAIL_EVOLUTION also excluded;
@@ -1355,3 +1366,12 @@ def test_jr1_detail_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", ("atomic_write_text", "_replace_with_retry"))
+def test_jr1_durable_algorithm_pins_reject_source_copy_damage(name):
+    """The shared retry extraction leaves neither definition unpinned."""
+    sources = _sources()
+    path = PACKAGE + "carto_job_governance.py"
+    sources[path] = _insert_in_function(sources[path], name, "pass")
+    assert "governance:algorithm:" + name in _preservation_offenders(sources)
