@@ -393,6 +393,10 @@ N04_SERVER_EVOLUTION = {"_execute_carto_job"}
 # presentation definitions change; `server:other definitions` is re-derived
 # from merged pre-J 481c27e with them excluded (the changed tree agrees).
 JOB_LIST_EVOLUTION = {"_project_carto_widget_reply", "_handle_carto_list_jobs"}
+# JR1 W1 ([ap:NERMWX]): list scans skip terminal proof evidence while these
+# two existing detail definitions restore the requested job's full summary.
+# Exclude only their names from historical 481c27e; pin each current algorithm.
+JR1_DETAIL_EVOLUTION = {"_project_carto_job_status", "_system_job_status_impl"}
 # 2026-10-26 The Rail ([ap:Q7K9VR], merged at 82fc0f3): the GLIMPSE drawer's
 # `resolve_node_titles` WebSocket action. Exactly one definition is added (the
 # task-dispatched `_handle_resolve_node_titles`) and one gains a single branch
@@ -756,9 +760,11 @@ def _preservation_parts(sources):
         and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
-        | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION
+        | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(JR1_DETAIL_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(
@@ -956,15 +962,18 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION and
-    # RAIL_SERVER_EVOLUTION also excluded; the changed tree yields the
-    # identical digest.
-    "server:other definitions": "79fa1746c2ea93c66bc389c6911d988b7a9925d9a922b9686ece39efce43058c",
+    # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
+    # RAIL_SERVER_EVOLUTION and JR1_DETAIL_EVOLUTION also excluded;
+    # the changed tree independently yields the identical remainder.
+    "server:other definitions": "d6f237afcf15928c7d095f512b46e439af1d94804b11074a1a1d063654118b5b",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
     # forwarding body (`_execute_carto_job`), re-measured after the production
     # edit by the N04 gate's regeneration script.
     "server:algorithm:_run_carto_job": "93be62de1a59ae86d49a0c32be75fc91ecbc8b6def136d9420ce84cf956971aa",
     "server:algorithm:_execute_carto_job": "7a0bf477f780fe6d7019f1bb342c2f4060eb076fbd04581d8a9cddcb32efb10a",
+    # JR1 current algorithms: exact detail assembly admissions, not exemptions.
+    "server:algorithm:_project_carto_job_status": "5d1ed21fffe2f3b474f8a5e87f4fa28d70dd3a33a0a2ac465f635c6b46d1710a",
+    "server:algorithm:_system_job_status_impl": "eafbb5b9ff3a718e5f47dd270eea3f9823d944ac183fed7841665c6266884460",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -1338,3 +1347,11 @@ def test_n04_server_remainder_still_binds_untouched_definitions():
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], "_delete_carto_temp_source", "pass")
     assert "server:other definitions" in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(JR1_DETAIL_EVOLUTION))
+def test_jr1_detail_algorithm_pins_reject_source_copy_damage(name):
+    """Exact-name admission does not leave either detail algorithm unpinned."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)

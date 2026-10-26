@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from types import SimpleNamespace
+from collections.abc import Mapping
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -46,6 +48,122 @@ def test_failed_terminal_write_keeps_unpersisted_proof_evidence_in_detail(tmp_pa
     monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
     detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
     assert detail["result_summary"] == terminal["result_summary"]
+
+
+class _EvidenceTrap(Mapping):
+    """A visit/copy of any frozen evidence container fails, independent of time."""
+    def __getitem__(self, key):
+        raise AssertionError("finished proof evidence was visited")
+
+    def __iter__(self):
+        raise AssertionError("finished proof evidence was visited")
+
+    def __len__(self):
+        raise AssertionError("finished proof evidence was visited")
+
+
+def _trap_evidence(proof):
+    summary = dict(proof["result_summary"])
+    for key in config.CARTO_RESULT_SUMMARY_TAIL_KEYS:
+        summary[key] = (_EvidenceTrap(),) * 500 if key == "files" else _EvidenceTrap()
+    return MappingProxyType({**proof, "result_summary": MappingProxyType(summary)})
+
+
+def _install_proofs(monkeypatch, tmp_path, source, proofs):
+    for name in ("_carto_startup_failed_jobs", "_carto_final_obligations", "_carto_inprocess_tasks",
+                 "_carto_job_controls", "_jobs"):
+        monkeypatch.setattr(srv, name, {})
+    monkeypatch.setattr(srv, "_governance_holds", lambda: ())
+    monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
+    for jid, proof in proofs.items():
+        if source == "obligation":
+            srv._carto_final_obligations[jid] = SimpleNamespace(terminal_proof={"job_status": proof})
+        elif source == "done_task":
+            srv._carto_inprocess_tasks[jid] = SimpleNamespace(done=lambda: True)
+            srv._carto_job_controls[jid] = SimpleNamespace(presentation=proof, terminal_result=proof)
+        else:
+            srv._carto_startup_failed_jobs[jid] = proof
+
+
+@pytest.mark.parametrize("source", ["obligation", "done_task", "startup"])
+@pytest.mark.parametrize("surface", ["widget", "status_list"])
+def test_finished_500_file_list_never_visits_proof_evidence(tmp_path, monkeypatch, source, surface):
+    record = {**_record(500), "status": "completed_with_warnings"}
+    path = tmp_path / "jr1.json"
+    assert config.merge_write_carto_job_status(path, record)
+    proof = _trap_evidence(_freeze_job_data({**record, "path": str(path)}))
+    _install_proofs(monkeypatch, tmp_path, source, {"jr1": proof})
+    if surface == "widget":
+        (row,) = srv._scan_carto_job_files(str(tmp_path), widget_view=True,
+                                         live_projection=srv._carto_live_job_projection())
+        assert row["status"] == record["status"]
+        assert not set(config.CARTO_RESULT_SUMMARY_TAIL_KEYS) & row["result_summary"].keys()
+    else:
+        result = asyncio.run(srv._system_job_status_impl(status="all"))
+        assert result["inactive_count"] == 1 and result["returned"] == 1
+        assert result["detached_jobs"][0]["job_id"] == "jr1"
+
+
+@pytest.mark.parametrize("source", ["obligation", "done_task"])
+@pytest.mark.parametrize("missing_disk", [False, True])
+@pytest.mark.parametrize("unrelated_proof", [False, True])
+def test_targeted_detail_keeps_all_500_rows_and_thaws_only_its_proof(
+        tmp_path, monkeypatch, source, missing_disk, unrelated_proof):
+    path = tmp_path / "jr1.json"
+    disk = _record(1)
+    disk["result_summary"]["disk_only"] = "baseline proof replacement must remove this"
+    if not missing_disk:
+        assert config.merge_write_carto_job_status(path, disk)
+    terminal = {**_record(500), "path": str(path), "status": "failed",
+                "status_write_error": "fixture terminal write failed"}
+    for index, row in enumerate(terminal["result_summary"]["files"]):
+        row["findings"] = [{"code": "retained", "ordinal": index}]
+        row["warnings"] = [{"type": "file_warning", "ordinal": index}]
+    terminal["result_summary"]["findings"] = [{"code": "preview", "unknown": None}]
+    terminal["result_summary"]["node_outcomes"] = [{"unknown": None, "empty": []}]
+    proofs = {"jr1": _freeze_job_data(terminal)}
+    if unrelated_proof:
+        other_path = tmp_path / "other.json"
+        other = {**_record(500), "id": "other", "status": "completed"}
+        assert config.merge_write_carto_job_status(other_path, other)
+        proofs["other"] = _trap_evidence(_freeze_job_data({**other, "path": str(other_path)}))
+    _install_proofs(monkeypatch, tmp_path, source, proofs)
+
+    detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
+    assert detail["success"] is True and detail["status"] == "failed"
+    assert detail["result_summary"] == terminal["result_summary"]
+    assert len(detail["result_summary"]["files"]) == 500
+    assert set(config.CARTO_RESULT_SUMMARY_TAIL_KEYS) <= detail["result_summary"].keys()
+    assert detail["result_summary"]["files"][0]["projection"] == []
+    assert detail["result_summary"]["files"][1]["projection"] is None
+
+
+def test_summary_overlay_merges_instead_of_replacing_disk_evidence(tmp_path):
+    record = _record()
+    path = tmp_path / "jr1.json"
+    assert config.merge_write_carto_job_status(path, record)
+    live = {"jr1": _freeze_job_data({"path": str(path), "status": "completed",
+                                    "result_summary": {"files_refreshed": 3},
+                                    "progress": {"completed_files": 3}})}
+    (row,) = srv._scan_carto_job_files(str(tmp_path), live_projection=live)
+    assert row["result_summary"] == {**record["result_summary"], "files_refreshed": 3}
+    assert row["progress"] == {"completed_files": 3, "nodes_created": 7}
+
+
+@pytest.mark.parametrize("proof_last", [False, True])
+def test_targeted_detail_keeps_baseline_last_path_wins_for_duplicate_ids(tmp_path, monkeypatch, proof_last):
+    path, other_path = tmp_path / "proof.json", tmp_path / "other.json"
+    disk, other = _record(1), {**_record(2), "status": "completed_with_warnings"}
+    assert config.merge_write_carto_job_status(path, disk)
+    assert config.merge_write_carto_job_status(other_path, other)
+    terminal = {**_record(3), "path": str(path), "status": "completed_with_warnings"}
+    _install_proofs(monkeypatch, tmp_path, "obligation", {"jr1": _freeze_job_data(terminal)})
+    order = [other_path, path] if proof_last else [path, other_path]
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda directory: iter(order) if directory == tmp_path else iterdir(directory))
+    detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
+    assert detail["carto_job_file"] == str(order[-1])
+    assert detail["result_summary"] == (terminal if proof_last else other)["result_summary"]
 
 
 def test_aggregation_and_owned_outcome_do_not_deepcopy_nested_evidence():

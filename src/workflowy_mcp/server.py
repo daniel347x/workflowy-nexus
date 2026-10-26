@@ -1294,11 +1294,19 @@ def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory:
     return inventory if include_inventory else inventory["rows"]
 
 
+# @beacon[
+#   id=carto-runtime@scan-job-inventory,
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Selects finished overlays without visiting result-summary evidence before thawing; merges summary heads into disk history while preserving complete frozen proofs for targeted detail outside the scan. No PID or ownership authority.,
+# ]
 def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_record=None):
     """Data-only history merge; loop-owned tasks arrive as immutable values.
 
     ``read_record`` replaces the whole-record decode (the widget passes its
     head reader); it returns a fresh dict or raises like ``json.load``.
+    Terminal overlays contribute summary keys only; detail restores its one
+    full proof later, so no inventory scan thaws finished per-file evidence.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -1315,6 +1323,7 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
         job_paths = []
 
     from .carto_job_runtime import _thaw_job_data
+    from .config import CARTO_RESULT_SUMMARY_TAIL_KEYS
     projected = {str(value["path"]): value for value in (live_projection or {}).values()
                  if Path(value["path"]).parent == base_dir}
     known_paths = {str(path) for path in job_paths}
@@ -1337,10 +1346,21 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
                 continue
             job = {}
         if overlay is not None:
-            values = _thaw_job_data(overlay)
+            values = overlay
+            summary = overlay.get("result_summary")
+            if is_carto_job_terminal(overlay.get("status")) and isinstance(summary, Mapping):
+                values = {key: item for key, item in overlay.items() if key != "result_summary"}
+                values["result_summary"] = {key: summary[key] for key in summary
+                                            if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
+            values = _thaw_job_data(values)
             if "progress" in values:
                 values["progress"] = {**(job.get("progress") if isinstance(job.get("progress"), Mapping) else {}),
                                       **values["progress"]}
+            if isinstance(values.get("result_summary"), Mapping):
+                values["result_summary"] = {
+                    **(job.get("result_summary") if isinstance(job.get("result_summary"), Mapping) else {}),
+                    **values["result_summary"],
+                }
             job.update(values)
 
         job_type = job.get("type")
@@ -1596,16 +1616,23 @@ async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=Fa
 #   id=carto-runtime@project-job-status,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Projects exclusively returned scanner rows and fixed-scalar generic snapshots off-loop through the unchanged bounded status view or last-id-wins detail lookup; no task handle control table client or publisher enters presentation work.,
+#   comment=Projects scanner rows and generic scalar snapshots off-loop through the bounded list view; targeted detail restores only its requested job's complete proof summary over disk evidence, including failed terminal writes. No task handle control table client or publisher enters the worker.,
 # ]
-def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status="active", kind=None, limit=50):
-    """Data-only list sorting/counting/byte-budget work and full-detail indexing."""
+def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status="active", kind=None, limit=50,
+                              detail_overlay=None):
+    """Format lists, or thaw only the requested detail's full proof summary."""
     if job_id is None:
         from .job_status_view import summarize_job_inventory
         return summarize_job_inventory(in_memory_jobs, carto_jobs, status=status, kind=kind, limit=limit)
     carto_map = {job["job_id"]: job for job in carto_jobs}
     if job_id in carto_map:
         merged = dict(carto_map[job_id])
+        if (detail_overlay is not None and merged.get("carto_job_file") == str(detail_overlay.get("path"))
+                and "result_summary" in detail_overlay):
+            from .carto_job_runtime import _thaw_job_data
+            # Baseline replaced this whole summary with the frozen proof's;
+            # merging would leak stale disk-only fields or lose unwritten rows.
+            merged["result_summary"] = _thaw_job_data(detail_overlay["result_summary"])
         merged["success"] = True
         return merged
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
@@ -13407,7 +13434,7 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=Captures loop task truth and only the fixed scalar generic-list fields before joining history scan bounded summary formatting and CARTO detail indexing off-loop; ignored payloads progress trees and task handles never enter presentation workers. Generic full detail and all existing status shapes remain unchanged, with no PID authority for daemon tasks.,
+#   comment=Joins summary-only history scans and bounded list formatting off-loop; a targeted CARTO detail captures just its full loop projection for the worker to restore complete proof evidence over disk, even after a failed terminal write. Generic detail redaction and all existing status shapes stay unchanged.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
@@ -13420,6 +13447,8 @@ async def _system_job_status_impl(
     and limit (default 50, maximum 200). The pure view also bounds UTF-8 size.
     These are MCP presentation choices, NOT scanner/widget/lifecycle changes.
     Unknown statuses remain active via the shared classification authority.
+    Inventory scans omit terminal proof evidence; only a per-job request
+    hands that job's full projection to the joined detail formatter.
     """
     from .job_status_view import normalize_job_status_options
 
@@ -13449,8 +13478,11 @@ async def _system_job_status_impl(
         return {"success": True, **view}
 
     # Check CARTO_REFRESH jobs (JSON-based)
+    # Capture before the scan's first await: its own loop projection observes
+    # the same turn. Full proofs stay available to detail/cancel, not list work.
+    detail_overlay = _carto_live_job_projection().get(job_id)
     return await run_carto_cpu("job-status-detail", _project_carto_job_status,
-        (), await _scan_carto_job_files_async(carto_jobs_base), job_id=job_id)
+        (), await _scan_carto_job_files_async(carto_jobs_base), job_id=job_id, detail_overlay=detail_overlay)
 
 
 # @beacon[
