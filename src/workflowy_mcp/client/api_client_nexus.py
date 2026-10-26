@@ -6650,10 +6650,10 @@ def _log_carto_source_messages(messages):
 #   id=carto-runtime@file-artifact,
 #   slice_labels=ra-carto-jobs,ra-reconcile,ra-logging,
 #   kind=ast,
-#   comment=Serializes ordered FILE source journal log and atomic FILE or folder progress snapshots off-loop from explicit paths and owned values; returns acknowledged retry counters as data and preserves best-effort diagnostic failures without a client publisher registry or mutable task context.,
+#   comment=Serializes ordered FILE source journal log and atomic progress snapshots off-loop; folder summaries replace their complete evidence from a head-only read while FILE progress retains its whole-record read; returns retry counters and best-effort failures as data without live task state.,
 # ]
 def _write_carto_file_artifact(kind, values):
-    """One synchronous job-local disk phase; the owning task joins each call."""
+    """Joined job-local disk phase; folder summaries supply their complete tail."""
     import datetime
     import json
     from pathlib import Path
@@ -6721,8 +6721,8 @@ def _write_carto_file_artifact(kind, values):
         return CartoDiagnosticSink(debug_path=Path(values["path"])).append_batch((("log", values["message"], timestamp),))
     if kind == "folder-summary":
         try:
-            with open(values["path"], encoding="utf-8") as stream:
-                job = json.load(stream)
+            from ..config import read_carto_job_record_head
+            job = read_carto_job_record_head(values["path"])
             job.setdefault("result_summary", {}).update(values["summary"])
             job.setdefault("progress", {}).update(values["progress"])
             if values.get("stopping"):
@@ -17626,7 +17626,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder sync forwards the exact caller-held grant to each existing FILE while retaining topology and shared outcomes; caught mapper provenance and saved cancellation work survive the same terminal projection and named run-wide errors remain fatal.,
+    #   comment=Folder sync forwards the caller-held grant to each FILE and saves complete shallow-aggregated evidence at every boundary using an owned outcome; topology provenance cancellation work and terminal projection stay complete and run-wide errors remain fatal.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17655,7 +17655,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         - Newly discovered files use claimed preparation and return their
           complete findings; unavailable outlines never create sentinel FILEs.
         - Every attempted file has one final result row; ordinary coded mapper
-          errors are local too. Complete summaries are saved before safe stops.
+          errors are local too. Complete summaries consume their just-built
+          aggregate without a deep copy and are saved before safe stops.
 
         This is effectively a "direct Cartographer sync" for the subtree
         rooted at folder_node_id.
@@ -17831,7 +17832,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # in ONE joined phase so an observed stop cannot lose the summary
             # between a completed aggregation and its status-artifact write.
             from ..beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
-            summary = beacon_job_outcome(aggregate_beacon_outcomes(rows, events=[{"type": "file_refresh_error", "error": message} for message in counters["errors"]]), cancelled=stopping)
+            summary = beacon_job_outcome(aggregate_beacon_outcomes(rows, events=[{"type": "file_refresh_error", "error": message} for message in counters["errors"]]), cancelled=stopping, owns_aggregate=True)
             if not rows and not stopping and not counters["errors"]:
                 summary.update(success=True, status="completed")
             summary.update(counters)

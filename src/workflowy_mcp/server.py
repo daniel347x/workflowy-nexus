@@ -12808,7 +12808,7 @@ def _write_bulk_job_artifacts(job_file, log_file, batch):
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Runs frozen groups and forwards the caller's one held grant to FILE refresh; ordered disk receipts findings warnings and saved cancellation work retain their existing R3 projection and common exit.,
+#   comment=Runs frozen groups with the caller's held grant and consumes just-built aggregates without deep-copying the run; ordered disk receipts findings warnings and saved cancellation work retain their complete R3 projection and common exit.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str, *,
@@ -12821,6 +12821,7 @@ async def _run_carto_bulk_visible_apply_job(
     Actual disk receipts, not successful-call or graph counters, own changed
     files. The existing artifact join persists complete rows before its safe
     checkpoint, including a committed receipt returned only through the holder.
+    Each saved batch consumes its just-built aggregate without a deep copy.
     """
     client = get_client()
     context = current_carto_job_context()
@@ -12864,7 +12865,7 @@ async def _run_carto_bulk_visible_apply_job(
         # before its cancellation checkpoint can unwind the owning task.
         from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
         summary = beacon_job_outcome(aggregate_beacon_outcomes(rows, warnings=group_warnings,
-            events=[{"type": "bulk_error", "error": e} for e in state["result_summary"].get("errors", [])]))
+            events=[{"type": "bulk_error", "error": e} for e in state["result_summary"].get("errors", [])]), owns_aggregate=True)
         if not rows:
             summary.update(success=True, status="completed")
         state["result_summary"].update(summary)

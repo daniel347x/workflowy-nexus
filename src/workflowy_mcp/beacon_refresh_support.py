@@ -281,7 +281,7 @@ def beacon_refresh_projection(prepared, *, existing_children=()):
 #   id=beacon-refresh@aggregate_beacon_outcomes,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Keeps every attempted file and historical repair omission relocation or warning in result detail while projecting a 200-finding preview with exact global totals and current check locators; performs no IO or analysis.,
+#   comment=Shallow-copies each attempted file row and supplies missing defaults without changing caller rows; keeps complete evidence and historical events beside a 200-finding preview with exact totals; performs no IO or analysis.,
 # ]
 def aggregate_beacon_outcomes(outcomes, *, warnings=(), events=()):
     """Aggregate final per-file observations, not every candidate's analysis.
@@ -289,11 +289,12 @@ def aggregate_beacon_outcomes(outcomes, *, warnings=(), events=()):
     Supply one final finding set per file version. Per-node historical outcomes
     belong inside that file's detail. Neither the preview nor a severity changes
     file success. Full current findings and all historic events remain in files.
+    Rows are shallow copies: only their missing top-level defaults are written.
     """
     files = []
     findings, all_warnings, all_events = [], list(copy.deepcopy(warnings)), list(copy.deepcopy(events))
     for outcome in outcomes:
-        row = copy.deepcopy({k: v for k, v in outcome.items() if k not in {"snapshot", "analysis_inputs"}})
+        row = {k: v for k, v in outcome.items() if k not in {"snapshot", "analysis_inputs"}}
         row.setdefault("status", "failed" if row.get("error") else "completed")
         row.setdefault("changed", False)
         row.setdefault("findings", [])
@@ -320,9 +321,10 @@ def aggregate_beacon_outcomes(outcomes, *, warnings=(), events=()):
 #   id=beacon-refresh@beacon_job_outcome,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Presents complete aggregated file outcomes as completed completed_with_warnings or failed with exact success failure skip counts; run-wide cancellation and infrastructure stay failures while committed disk work survives a later refresh failure.,
+#   comment=Presents complete file outcomes with exact success failure skip counts; an owned aggregate avoids a run-wide deep copy and copies only phase8-mutated containers and rows; cancellation and infrastructure stay failures while committed disk work survives refresh failure.,
 # ]
-def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False, phase8=None):
+def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False, phase8=None,
+                       owns_aggregate=False):
     """Format terminal data independently of work already completed.
 
     Failed/skipped files never erase successful neighbours. Error-severity
@@ -331,8 +333,10 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
     Its ``files`` carry complete final findings (even [] for a clean file), not
     a capped top-level preview. They replace that file's pre-refresh finding
     set; historic disk events and the original publication outcome remain.
+    ``owns_aggregate`` consumes a just-built aggregate the caller discards;
+    phase8 still copies the containers and rows it changes, never caller rows.
     """
-    result = copy.deepcopy(aggregate)
+    result = aggregate if owns_aggregate else copy.deepcopy(aggregate)
     files = result["files"]
     failed = sum(r["status"] in {"failed", "error", "unavailable", "parse_failed"} for r in files)
     skipped = sum(r["status"] == "skipped" for r in files)
@@ -340,12 +344,17 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
     useful = successful > 0 or bool(result["files_changed"])
     phase8_failed = bool(phase8 is not None and (phase8.get("success") is False or phase8.get("error")))
     if phase8 is not None:
+        if owns_aggregate:
+            result["warnings"] = list(result["warnings"])
+            files = result["files"] = list(files)
         result["phase8"] = copy.deepcopy(phase8)
         result["warnings"].extend(copy.deepcopy(phase8.get("warnings") or []))
         refreshed = {r["file"]: r for r in phase8.get("files") or []}
-        for row in files:
+        for index, row in enumerate(files):
             current = refreshed.pop(row["file"], None)
             if current is not None:
+                if owns_aggregate:
+                    row = files[index] = dict(row)
                 row["findings"] = copy.deepcopy(current.get("findings") or [])
                 row["refresh_outcome"] = copy.deepcopy(current)
                 result["warnings"].extend(copy.deepcopy(current.get("warnings") or []))

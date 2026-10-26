@@ -416,7 +416,7 @@ def test_job_records_are_written_head_first_and_read_without_the_evidence(tmp_pa
     # The summary leads; result_summary is last, its per-file evidence at its end.
     assert text.startswith('{\n  "record_layout": "summary-head/1",\n  "id": "carto-refresh-folder-1",')
     assert text.index('"status"') < text.index('"error"') < text.index('"progress"') < text.index('"result_summary"')
-    assert text.index('"summary_line"') < text.index('"files_changed"') < text.index('"files": [')
+    assert text.index('"summary_line"') < text.index('"files_changed"') < text.index('"files":[')
     # Key order only: every reader of the full record sees the same values.
     assert json.loads(text) == {"record_layout": carto_config.CARTO_JOB_RECORD_LAYOUT, **record}
 

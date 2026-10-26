@@ -8,6 +8,7 @@ import logging.handlers
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -405,7 +406,7 @@ def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=One existing process-local RLock serializes job-status read/merge/replace, retaining exact terminal/cancelling precedence and warning accumulation, and writes the record head-first (carto_job_record_layout). Cancellation authority is loop control; JSON is presentation only.,
+#   comment=Under the existing status RLock reads only the record head for sticky precedence and warning accumulation; writes an indented summary-head/1 head and C-encoded compact evidence tail, retrying replace on Windows sharing collisions with the existing 2-second policy. JSON is presentation only.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
     """Best-effort atomic CARTO status merge under the existing data-writer lock.
@@ -414,7 +415,9 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
     completed/non-terminal writes; completed beats non-terminal writes; and
     cancelling beats every non-terminal write. Loop-owned control supplies
     current task truth independently of this presentation transaction.
-    Returns False instead of raising.
+    Reads only head keys for precedence/warnings. Evidence stays complete in a
+    compact tail; only a replace collision enters the existing Windows retry.
+    Returns False instead of raising, logging a failed write.
     """
     with _CARTO_JOB_STATUS_WRITE_LOCK:
         job_path = Path(job_file)
@@ -422,8 +425,7 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
         # Re-read current on-disk state (best-effort; absent/corrupt => no sticky).
         on_disk: dict[str, Any] | None = None
         try:
-            with job_path.open("r", encoding="utf-8") as jf:
-                loaded = json.load(jf)
+            loaded = read_carto_job_record_head(job_path)
             if isinstance(loaded, dict):
                 on_disk = loaded
         except Exception:
@@ -477,11 +479,37 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
             job_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.tmp")
             with tmp_path.open("w", encoding="utf-8") as jf:
-                json.dump(carto_job_record_layout(payload), jf, indent=2)
-            os.replace(tmp_path, job_path)
+                record = carto_job_record_layout(payload)
+                summary = record.get("result_summary")
+                tail = ({key: value for key, value in summary.items() if key in CARTO_RESULT_SUMMARY_TAIL_KEYS}
+                        if isinstance(summary, dict) else {})
+                if tail:
+                    head_summary = {key: value for key, value in summary.items() if key not in tail}
+                    record["result_summary"] = head_summary
+                    # Remove only the last two object closers (summary, record).
+                    # dumps with no indent uses CPython's C encoder for the tail;
+                    # dump, even without indent, would stream in Python instead.
+                    head = json.dumps(record, indent=2).rsplit("}", 2)[0].rstrip()
+                    jf.write(head + ("," if head_summary else "") + "\n    ")
+                    jf.write(json.dumps(tail, separators=(",", ":"))[1:-1])
+                    jf.write("\n  }\n}")
+                else:
+                    jf.write(json.dumps(record, indent=2))
+            # Same replace-only retry as carto_job_governance.atomic_write_text;
+            # ported here to retain this writer's existing temp/cleanup census.
+            replace_deadline = time.monotonic() + 2.0
+            while True:
+                try:
+                    os.replace(tmp_path, job_path)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= replace_deadline:
+                        raise
+                    time.sleep(0.005)
 
             return True
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not persist Cartographer job status to %s: %s", job_path, exc)
             try:
                 if "tmp_path" in locals() and tmp_path.exists():
                     tmp_path.unlink()
