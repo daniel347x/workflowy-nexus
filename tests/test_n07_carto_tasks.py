@@ -4211,8 +4211,11 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
         assert threading.get_ident() == loop_thread and marker.get() == "caller"
         sent.append(text)
     if front == "widget":
+        # Job-list fix [ap:FK5O8K]: the widget gets compact rows (no
+        # error_extra / result_summary evidence), same filter and order.
         expected = json.dumps({"action": "carto_list_jobs_result", "success": True,
-            "jobs": [row for row in rows if str(row.get("status") or "unknown").lower() not in {"completed", "cancelled"}]})
+            "jobs": [{key: value for key, value in row.items() if key != "error_extra"}
+                     for row in rows if str(row.get("status") or "unknown").lower() not in {"completed", "cancelled"}]})
     elif front == "widget-error":
         expected = json.dumps({"action": "carto_list_jobs_result", "success": False, "error": "fixture inventory error"})
     elif front == "compact":

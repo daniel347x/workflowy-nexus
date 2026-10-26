@@ -331,8 +331,8 @@
           "present": true,
           "qualname": "_handle_refresh_file_node",
           "range": [
-            3017,
-            3194
+            3033,
+            3210
           ],
           "body_sha256": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
           "sha256": "6781dcd26e23a96f4a76a7c4c217dc1cd9e3d2de404e031ed59ec26a7b210092",
@@ -393,8 +393,8 @@
           "present": true,
           "qualname": "_start_carto_refresh_job",
           "range": [
-            11351,
-            11433
+            11373,
+            11455
           ],
           "body_sha256": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
           "sha256": "791798740ce1df1b665f4c8f81a5c44e66fa51429998091c53dc5407f500cde3",
@@ -455,8 +455,8 @@
           "present": true,
           "qualname": "_start_carto_bulk_visible_apply_job",
           "range": [
-            13107,
-            13262
+            13129,
+            13284
           ],
           "body_sha256": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
           "sha256": "289d3d1f8ffcba1063d762e94df02e37a10693430f73ba4ba7d8e2d78f0a3e62",
@@ -517,8 +517,8 @@
           "present": true,
           "qualname": "_run_carto_bulk_visible_apply_job",
           "range": [
-            12674,
-            13097
+            12696,
+            13119
           ],
           "body_sha256": "93cbf2bff5bc6ad3c9a69ac05d3f39cada20454cae6c59c7c6f8039ffe994fa2",
           "sha256": "e2db1328f0d250905f3ba034b1100db048984c3c15b644f67200ca8e4347d71d",
@@ -558,8 +558,8 @@
           "present": true,
           "qualname": "_carto_task_terminal_payload",
           "range": [
-            11115,
-            11175
+            11137,
+            11197
           ],
           "body_sha256": "e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6",
           "sha256": "e4ffffcaa7a6add4524613c4d89c296fe14ff4b4d1b0ea67f38028b99fa89007",

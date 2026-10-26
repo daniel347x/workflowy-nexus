@@ -244,12 +244,168 @@ def _select_carto_status(disk_status: str, incoming_status: str) -> str:
 
 _CARTO_JOB_STATUS_WRITE_LOCK = threading.RLock()
 
+# HEAD-FIRST JOB RECORDS (2026-10-26, job-list fix [ap:FK5O8K]). A folder
+# refresh keeps per-file evidence in result_summary (tens of MB for ~500
+# files), and the widget's once-a-second job list used to decode every record
+# in full. Every write now lays the record out summary-first: the layout
+# marker, then status, error, progress and warnings, then the remaining small
+# top-level fields, and result_summary LAST with its per-file lists at its own
+# end. A reader that needs only the summary decodes the head and stops at the
+# first tail key (read_carto_job_record_head). Values never change; only key
+# order does, so every json.load reader sees the same record.
+CARTO_JOB_RECORD_LAYOUT = "summary-head/1"
+_CARTO_JOB_RECORD_HEAD_KEYS = (
+    "id", "type", "mode", "root_uuid", "status", "error", "error_kind",
+    "created_at", "updated_at", "progress", "warning_count", "warnings",
+)
+# Per-file / per-node evidence inside result_summary, written after every
+# aggregate (counts, errors, summary_line, status) and never read by the head.
+CARTO_RESULT_SUMMARY_TAIL_KEYS = (
+    "warnings", "events", "files_changed", "present_paths",
+    "findings", "phase8", "node_outcomes", "files",
+)
+# A head larger than this (a pathological error or warning list) is decoded
+# whole instead; correctness never depends on the window.
+CARTO_JOB_HEAD_MAX_CHARS = 8 * 1024 * 1024
+_CARTO_JOB_HEAD_FIRST_WINDOW = 64 * 1024
+
+
+# @beacon[
+#   id=carto-jobstatus@record-layout,
+#   role=carto_job_record_layout(payload),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Orders one job record summary-first for every write: layout marker; status error progress warnings; other top-level fields; result_summary last with its per-file evidence lists (files findings events ...) at its own end. Key order only; values untouched.,
+# ]
+def carto_job_record_layout(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return ``payload`` re-ordered head-first (see CARTO_JOB_RECORD_LAYOUT)."""
+    record: dict[str, Any] = {"record_layout": CARTO_JOB_RECORD_LAYOUT}
+    for key in _CARTO_JOB_RECORD_HEAD_KEYS:
+        if key in payload:
+            record[key] = payload[key]
+    for key, value in payload.items():
+        if key not in record and key != "result_summary":
+            record[key] = value
+    if "result_summary" in payload:
+        summary = payload["result_summary"]
+        if isinstance(summary, dict):
+            ordered = {key: value for key, value in summary.items()
+                       if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
+            ordered.update((key, summary[key]) for key in CARTO_RESULT_SUMMARY_TAIL_KEYS if key in summary)
+            summary = ordered
+        record["result_summary"] = summary
+    return record
+
+
+def _without_carto_result_tail(record: Any) -> Any:
+    """Drop result_summary's per-file evidence from a fully decoded record."""
+    if isinstance(record, dict) and isinstance(record.get("result_summary"), dict):
+        record = dict(record)
+        record["result_summary"] = {key: value for key, value in record["result_summary"].items()
+                                    if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
+    return record
+
+
+def _decode_carto_job_head(text: str, at_eof: bool) -> dict[str, Any] | bool | None:
+    """Decode a head-first record's head from ``text``.
+
+    Returns the head (every top-level key, result_summary without its tail
+    keys), ``False`` when the text is not a head-first record (decode it
+    whole), or ``None`` when the head runs past ``text`` (read more).
+    """
+    decoder = json.JSONDecoder()
+    skip = json.decoder.WHITESPACE.match
+    # Only the layout marker decides "not head-first"; after it, any decode
+    # trouble is a window that ends mid-value (read more), or at end of file
+    # a malformed record (decode it whole, which raises like json.load).
+    incomplete = False if at_eof else None
+    try:
+        index = skip(text, 0).end()
+        if text[index] != "{":
+            return False
+        index = skip(text, index + 1).end()
+        if text[index] != '"':
+            return False
+        key, index = decoder.raw_decode(text, index)
+        index = skip(text, index).end()
+        if key != "record_layout" or text[index] != ":":
+            return False
+        marker, index = decoder.raw_decode(text, skip(text, index + 1).end())
+        if marker != CARTO_JOB_RECORD_LAYOUT:
+            return False
+    except (IndexError, json.JSONDecodeError):
+        return incomplete
+    head: dict[str, Any] = {"record_layout": marker}
+    summary: dict[str, Any] | None = None
+    try:
+        while True:
+            index = skip(text, index).end()
+            if text[index] == "}":
+                if summary is not None:
+                    head["result_summary"] = summary
+                return head
+            if text[index] != ",":
+                return incomplete
+            key, index = decoder.raw_decode(text, skip(text, index + 1).end())
+            index = skip(text, index).end()
+            if not isinstance(key, str) or text[index] != ":":
+                return incomplete
+            index = skip(text, index + 1).end()
+            if summary is not None and key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
+                head["result_summary"] = summary
+                return head
+            if summary is None and key == "result_summary" and text[index] == "{":
+                # result_summary is the last top-level key: its aggregates
+                # are read, its per-file evidence never is.
+                summary = {}
+                index = skip(text, index + 1).end()
+                if text[index] == "}":
+                    head["result_summary"] = summary
+                    return head
+                key, index = decoder.raw_decode(text, index)
+                index = skip(text, index).end()
+                if not isinstance(key, str) or text[index] != ":":
+                    return incomplete
+                index = skip(text, index + 1).end()
+                if key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
+                    head["result_summary"] = summary
+                    return head
+            value, index = decoder.raw_decode(text, index)
+            (summary if summary is not None else head)[key] = value
+    except (IndexError, json.JSONDecodeError):
+        return incomplete
+
+
+# @beacon[
+#   id=carto-jobstatus@read-record-head,
+#   role=read_carto_job_record_head(job_file),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Reads a job record without its per-file evidence. A head-first record is decoded key by key from the top until result_summary's first tail key in a growing window (64 KiB up to 8 Mi chars); any other record (legacy order or an oversized head) is decoded whole once and stripped. Raises like json.load on unreadable or malformed records.,
+# ]
+def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
+    """Return one job record minus result_summary's tail keys, reading the head only when possible."""
+    with Path(job_file).open("r", encoding="utf-8") as handle:
+        window = _CARTO_JOB_HEAD_FIRST_WINDOW
+        text = handle.read(window)
+        while True:
+            at_eof = len(text) < window
+            head = _decode_carto_job_head(text, at_eof)
+            if isinstance(head, dict):
+                return head
+            if head is False or at_eof or window >= CARTO_JOB_HEAD_MAX_CHARS:
+                break
+            window = min(window * 4, CARTO_JOB_HEAD_MAX_CHARS)
+            text += handle.read(window - len(text))
+        text += handle.read()
+    return _without_carto_result_tail(json.loads(text))
+
 
 # @beacon[
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=One existing process-local RLock serializes job-status read/merge/replace, retaining exact terminal/cancelling precedence and warning accumulation. Cancellation authority is loop control; JSON is presentation only.,
+#   comment=One existing process-local RLock serializes job-status read/merge/replace, retaining exact terminal/cancelling precedence and warning accumulation, and writes the record head-first (carto_job_record_layout). Cancellation authority is loop control; JSON is presentation only.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
     """Best-effort atomic CARTO status merge under the existing data-writer lock.
@@ -315,12 +471,13 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
                 payload["warning_count"] = len(merged)
 
         # Atomic write: temp file in the same dir + os.replace so readers never
-        # observe a partially-written file.
+        # observe a partially-written file. Head-first, so the widget's job
+        # list reads the summary without decoding the per-file evidence.
         try:
             job_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.tmp")
             with tmp_path.open("w", encoding="utf-8") as jf:
-                json.dump(payload, jf, indent=2)
+                json.dump(carto_job_record_layout(payload), jf, indent=2)
             os.replace(tmp_path, job_path)
 
             return True

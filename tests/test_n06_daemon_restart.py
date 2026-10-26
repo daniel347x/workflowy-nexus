@@ -1229,7 +1229,8 @@ def test_real_poll_child_stays_counted_through_send_and_finally(monkeypatch):
 
     monkeypatch.setattr(server, "_carto_list_jobs_in_flight", False)
     monkeypatch.setattr(server, "_carto_list_jobs_last_started", float("-inf"))
-    monkeypatch.setattr(server, "_scan_carto_job_files", lambda: [{"id": "visible", "status": "running"}])
+    # A real scanner row's key (job_id): the widget reply keeps only widget fields.
+    monkeypatch.setattr(server, "_scan_carto_job_files", lambda **_view: [{"job_id": "visible", "status": "running"}])
     async def run():
         started, release = asyncio.Event(), asyncio.Event()
         exits, replies = [], []
@@ -1250,7 +1251,7 @@ def test_real_poll_child_stays_counted_through_send_and_finally(monkeypatch):
         release.set()
         await bounded(ctl.wait_restart(attempt["restart_id"]))
         assert not server._carto_list_jobs_in_flight and exits == ["exit"]
-        assert replies == [{"action": "carto_list_jobs_result", "success": True, "jobs": [{"id": "visible", "status": "running"}]}]
+        assert replies == [{"action": "carto_list_jobs_result", "success": True, "jobs": [{"job_id": "visible", "status": "running"}]}]
     asyncio.run(run())
 
 

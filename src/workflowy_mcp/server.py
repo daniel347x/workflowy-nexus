@@ -1278,18 +1278,28 @@ def _get_carto_file_refresh_dir() -> str:
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=History workers consume immutable loop projections, including pending admissions, without ownership/PID/heartbeat reads. Current controls and final proof outrank disk presentation; job GC preserves actual active/pending responsibility by id and path.,
+#   comment=History workers consume immutable loop projections, including pending admissions, without ownership/PID/heartbeat reads. Current controls and final proof outrank disk presentation; job GC preserves actual active/pending responsibility by id and path. widget_view reads record heads through the widget's mtime/size cache (no per-file evidence) instead of whole records.,
 # ]
-def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None):
+def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None,
+                          widget_view: bool = False):
     """Read one conservative data-only inventory; no locks or publication writes."""
     base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
-    inventory = (_scan_carto_job_inventory_locked(base_dir, live_projection=live_projection)
-                 if live_projection else _scan_carto_job_inventory_locked(base_dir))
+    kwargs = {"live_projection": live_projection} if live_projection else {}
+    if widget_view:
+        from .carto_job_widget import prune_carto_widget_record_cache, read_carto_widget_record
+        kwargs["read_record"] = read_carto_widget_record
+    inventory = _scan_carto_job_inventory_locked(base_dir, **kwargs)
+    if widget_view:
+        prune_carto_widget_record_cache()
     return inventory if include_inventory else inventory["rows"]
 
 
-def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
-    """Data-only history merge; loop-owned tasks arrive as immutable values."""
+def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_record=None):
+    """Data-only history merge; loop-owned tasks arrive as immutable values.
+
+    ``read_record`` replaces the whole-record decode (the widget passes its
+    head reader); it returns a fresh dict or raises like ``json.load``.
+    """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
@@ -1314,8 +1324,11 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
     for job_path in job_paths:
         overlay = projected.get(str(job_path))
         try:
-            with job_path.open("r", encoding="utf-8") as jf:
-                job = json_module.load(jf)
+            if read_record is not None:
+                job = read_record(job_path)
+            else:
+                with job_path.open("r", encoding="utf-8") as jf:
+                    job = json_module.load(jf)
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
         except Exception as exc:
@@ -1568,11 +1581,13 @@ def _carto_live_job_projection():
     return MappingProxyType(projected)
 
 
-async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=False):
+async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=False, widget_view=False):
     projection = _carto_live_job_projection()
     kwargs = {"include_inventory": True} if include_inventory else {}
     if projection:
         kwargs["live_projection"] = projection
+    if widget_view:
+        kwargs["widget_view"] = True
     return await run_carto_cpu("job-inventory", _scan_carto_job_files,
                                *((base_dir_str,) if base_dir_str is not None else ()), **kwargs)
 
@@ -1597,11 +1612,12 @@ def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status
 
 
 def _project_carto_widget_reply(jobs, hidden_statuses, *, error=None):
-    """Preserve widget filtering, field order and JSON defaults on owned data."""
+    """Widget filtering and order on owned data; compact rows under a byte budget."""
     if error is not None:
         return json.dumps({"action": "carto_list_jobs_result", "success": False, "error": error})
+    from .carto_job_widget import encode_carto_widget_reply
     visible = [job for job in jobs if str(job.get("status") or "unknown").lower() not in hidden_statuses]
-    return json.dumps({"action": "carto_list_jobs_result", "success": True, "jobs": visible})
+    return encode_carto_widget_reply(visible)
 
 
 def _carto_job_incarnation(job, job_path):
@@ -8668,7 +8684,10 @@ async def _spawn_ws_result_handler(
 # interactive reply (APPLY's nested get_slice_group_config read) queued behind
 # the backlog until it timed out.  Polls are now coalesced and answered off the
 # pump.  The reply is untargeted, so the broker broadcasts it to every tab:
-# a dropped poll loses nothing.
+# a dropped poll loses nothing.  Job-list fix ([ap:FK5O8K], 2026-10-26): the
+# scan reads only record heads, cached by mtime/size, and the reply carries
+# compact rows under a hard byte budget (carto_job_widget); a 522-file
+# folder refresh's full records had pushed it past the 16 MiB frame limit.
 _CARTO_LIST_JOBS_MIN_SPACING_S = 0.5
 # Statuses the widget hides on arrival (handleCartoJobsResult: exactly
 # 'completed' and 'cancelled', lowercased); every other status is sent.
@@ -8710,7 +8729,7 @@ def _carto_list_jobs_poll(websocket) -> bool:
 #   role=⚡ _handle_carto_list_jobs(websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Answers the coalesced widget poll by capturing loop task truth then joining history scan visible filtering and JSON serialization off-loop on owned data; the actual send and single-flight reset remain loop-side with unchanged reply shapes and legacy diagnostics, never PID liveness authority for daemon tasks.,
+#   comment=Answers the coalesced widget poll by capturing loop task truth then joining a head-only history scan (record heads cached by mtime/size, never per-file evidence) visible filtering and compact byte-budgeted serialization off-loop on owned data; the actual send and single-flight reset remain loop-side with unchanged reply shapes and legacy diagnostics, never PID liveness authority for daemon tasks.,
 # ]
 async def _handle_carto_list_jobs(websocket) -> None:
     """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
@@ -8718,7 +8737,7 @@ async def _handle_carto_list_jobs(websocket) -> None:
 
     try:
         try:
-            jobs = await _scan_carto_job_files_async()
+            jobs = await _scan_carto_job_files_async(widget_view=True)
             reply = await run_carto_cpu("job-widget-reply", _project_carto_widget_reply,
                                         jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES)
             await websocket.send(reply)

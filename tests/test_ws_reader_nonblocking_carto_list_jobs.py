@@ -16,6 +16,12 @@ Post-fix (``_carto_list_jobs_poll`` + ``_handle_carto_list_jobs``):
   untargeted, so the broker broadcasts it to every tab;
 * the reply omits exactly the rows the widget hides (completed / cancelled).
 
+Job-list fix ([ap:FK5O8K], 2026-10-26): a 522-file folder refresh's records
+(per-file evidence, tens of MB each) made every poll decode ~230 MB and send
+17-27 MB, past the 16 MiB frame limit, and starved the refresh.  Records are
+now written head-first; the widget scan reads only heads, cached by
+mtime/size, and the reply carries compact rows under a hard byte budget.
+
 Sits beside ``test_ws_reader_nonblocking_refresh`` (the nodes-cache-refresh /
 F12 fix) and ``test_ws_reader_nonblocking_long_handlers`` (U4), and reuses
 their pump harness.
@@ -24,10 +30,13 @@ their pump harness.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import threading
 import time
+from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -38,6 +47,8 @@ if _SRC not in sys.path:
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from workflowy_mcp import carto_job_widget as widget  # noqa: E402
+from workflowy_mcp import config as carto_config  # noqa: E402
 from workflowy_mcp import server as srv  # noqa: E402
 from test_ws_reader_nonblocking_refresh import (  # noqa: E402
     PUMP_TIMEOUT_S,
@@ -48,9 +59,10 @@ from test_ws_reader_nonblocking_refresh import (  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _fresh_poll_state(monkeypatch):
-    """Every test starts with no scan in flight and no recent scan."""
+    """Every test starts with no scan in flight, no recent scan, no cached record."""
     monkeypatch.setattr(srv, "_carto_list_jobs_in_flight", False, raising=False)
     monkeypatch.setattr(srv, "_carto_list_jobs_last_started", float("-inf"), raising=False)
+    monkeypatch.setattr(widget, "_record_cache", {})
 
 
 async def _drain_until(predicate, *, timeout=PUMP_TIMEOUT_S):
@@ -79,7 +91,7 @@ def test_pump_answers_ping_while_the_jobs_scan_is_blocked(monkeypatch):
     release = threading.Event()
     scan_threads: list[int] = []
 
-    def _blocked_scan(base_dir_str=None):
+    def _blocked_scan(base_dir_str=None, **_view):
         scan_threads.append(threading.get_ident())
         assert release.wait(timeout=PUMP_TIMEOUT_S), (
             "the jobs scan was never released: the pump could not answer the "
@@ -129,7 +141,7 @@ def test_correlated_reply_behind_a_poll_burst_is_delivered_while_the_scan_runs(m
     release = threading.Event()
     scan_started = threading.Event()
 
-    def _slow_scan(base_dir_str=None):
+    def _slow_scan(base_dir_str=None, **_view):
         scan_started.set()
         release.wait(timeout=1.0)  # one "slow" scan (pre-fix: blocks the pump)
         return []
@@ -180,7 +192,7 @@ def test_a_burst_of_polls_runs_one_scan_and_sends_one_broadcast(monkeypatch):
     _install_client_stub(monkeypatch)
     calls: list[float] = []
 
-    def _scan(base_dir_str=None):
+    def _scan(base_dir_str=None, **_view):
         calls.append(time.monotonic())
         time.sleep(0.05)
         return [{"job_id": "J-run", "status": "running"}]
@@ -243,7 +255,7 @@ def test_reply_omits_exactly_the_rows_the_widget_hides(monkeypatch):
         {"job_id": "f", "status": "some_future_status"},
         {"job_id": "g", "status": None},
     ]
-    monkeypatch.setattr(srv, "_scan_carto_job_files", lambda base_dir_str=None: rows)
+    monkeypatch.setattr(srv, "_scan_carto_job_files", lambda base_dir_str=None, **_view: rows)
 
     async def exercise():
         ws = _QueueWebSocket()
@@ -261,7 +273,7 @@ def test_reply_omits_exactly_the_rows_the_widget_hides(monkeypatch):
 def test_scan_failure_keeps_the_failure_frame_and_log_line(monkeypatch):
     logged: list[str] = []
 
-    def _boom(base_dir_str=None):
+    def _boom(base_dir_str=None, **_view):
         raise RuntimeError("disk gone")
 
     monkeypatch.setattr(srv, "_scan_carto_job_files", _boom)
@@ -282,7 +294,7 @@ def test_scan_failure_keeps_the_failure_frame_and_log_line(monkeypatch):
 
 
 def test_closed_socket_on_send_releases_the_single_flight(monkeypatch):
-    monkeypatch.setattr(srv, "_scan_carto_job_files", lambda base_dir_str=None: [])
+    monkeypatch.setattr(srv, "_scan_carto_job_files", lambda base_dir_str=None, **_view: [])
     monkeypatch.setattr(srv, "log_event", lambda *a, **k: None)
     srv._carto_list_jobs_in_flight = True
 
@@ -327,3 +339,226 @@ def test_no_inline_scan_remains_in_the_reader_loop():
     assert "_scan_carto_job_files" not in source
     source = inspect.getsource(srv._dispatch_ws_work)
     assert "_carto_list_jobs_poll(websocket)" in source
+
+
+# ---------------------------------------------------------------------------
+# Payload size: head-first records, head-only reads, compact rows, a budget
+# (job-list fix [ap:FK5O8K]; incident [ap:3VXWG7])
+# ---------------------------------------------------------------------------
+
+
+_TAIL = carto_config.CARTO_RESULT_SUMMARY_TAIL_KEYS
+_WIDGET_FIELDS = {"job_id", "kind", "status", "mode", "root_uuid", "detached", "created_at", "updated_at",
+                  "progress", "error", "error_kind", "warning_count", "warnings", "heartbeat"}
+
+
+def _file_evidence(index):
+    """One file's retained evidence, shaped like a J-3 folder-refresh row."""
+    path = f"/repo/src/pkg/module_{index:04d}.py"
+    return {
+        "file": path, "status": "refreshed", "changed": index % 7 == 0, "success": True,
+        "findings": [{"code": "beacon_unanchored", "severity": "warning", "line": n * 10,
+                      "message": f"beacon {n} in {path} has no anchor", "sha256": f"{index:08x}{n:056x}"}
+                     for n in range(6)],
+        "warnings": [], "events": [{"type": "repair", "file": path, "outcome": "kept"}],
+        "check_target": {"verb": "check", "params": {"file_path": path, "min_severity": "info"}},
+        "before_sha256": "a" * 64, "after_sha256": "b" * 64,
+    }
+
+
+def _folder_job(job_id, *, status, files, created_at, warnings=0):
+    """A folder-refresh record in the pre-fix key order (status after result_summary)."""
+    evidence = [_file_evidence(index) for index in range(files)]
+    warning_rows = [{"type": "file_refresh_failed", "file": f"/repo/src/w{n}.py", "error": f"warning {n}",
+                     "disk_committed": False} for n in range(warnings)]
+    return {
+        "id": job_id, "type": "CARTO_REFRESH", "mode": "folder",
+        "root_uuid": "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976",
+        "created_at": created_at, "updated_at": created_at, "execution_model": "daemon_task",
+        "detached": False, "cache_refresh_required": True,
+        "progress": {"total_files": 522, "completed_files": files, "current_phase": "folder:file-complete",
+                     "current_file": "0bdc6f99-aa99-445a-8ac1-2dc80500908f",
+                     "current_file_relpath": f"src/pkg/module_{files:04d}.py",
+                     "nodes_created": 16, "nodes_updated": 37, "nodes_moved": 398, "nodes_deleted": 0},
+        "result_summary": {
+            "files_refreshed": files, "errors": [], "warnings_total": warnings,
+            "summary_line": f"{files} files", "status": status, "files": evidence,
+            "findings": [finding for row in evidence for finding in row["findings"]],
+            "warnings": warning_rows, "files_changed": [row["file"] for row in evidence if row["changed"]],
+        },
+        "error": None, "logs_path": f"/logs/{job_id}.log", "status": status,
+        "warnings": warning_rows, "warning_count": warnings, "pid": 4242,
+    }
+
+
+def _write_legacy(path, record):
+    """A record written before the fix: plain key order, no layout marker."""
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=2)
+
+
+def _poll():
+    async def exercise():
+        ws = _QueueWebSocket()
+        await srv._handle_carto_list_jobs(ws)
+        return ws
+
+    (result,) = _results(asyncio.run(exercise()))
+    return result
+
+
+def test_job_records_are_written_head_first_and_read_without_the_evidence(tmp_path):
+    path = tmp_path / "job.json"
+    record = _folder_job("carto-refresh-folder-1", status="running", files=500,
+                         created_at="2026-10-26T09:27:39+00:00", warnings=3)
+    assert carto_config.merge_write_carto_job_status(path, dict(record))
+    text = path.read_text(encoding="utf-8")
+    # The summary leads; result_summary is last, its per-file evidence at its end.
+    assert text.startswith('{\n  "record_layout": "summary-head/1",\n  "id": "carto-refresh-folder-1",')
+    assert text.index('"status"') < text.index('"error"') < text.index('"progress"') < text.index('"result_summary"')
+    assert text.index('"summary_line"') < text.index('"files_changed"') < text.index('"files": [')
+    # Key order only: every reader of the full record sees the same values.
+    assert json.loads(text) == {"record_layout": carto_config.CARTO_JOB_RECORD_LAYOUT, **record}
+
+    head = carto_config.read_carto_job_record_head(path)
+    assert head == {"record_layout": carto_config.CARTO_JOB_RECORD_LAYOUT, **record, "result_summary": {
+        key: value for key, value in record["result_summary"].items() if key not in _TAIL}}
+    assert len(json.dumps(head)) < len(text) // 100
+
+
+def test_head_decoder_never_mistakes_a_cut_window_for_a_head():
+    """Every prefix of a head-first record either asks for more text or yields
+    exactly its head (a window can end mid-number: ``1.`` is not ``1``); a
+    record in the old key order is never taken for a head-first one."""
+    record = _folder_job("carto-refresh-folder-2", status="running", files=2,
+                         created_at="2026-10-26T09:27:39+00:00", warnings=2)
+    record["progress"]["ratio"] = 0.625
+    head_first = json.dumps(carto_config.carto_job_record_layout(record), indent=2)
+    expected = carto_config._without_carto_result_tail(json.loads(head_first))
+    for cut in range(len(head_first)):
+        found = carto_config._decode_carto_job_head(head_first[:cut], False)
+        assert found is None or found == expected, cut
+    assert carto_config._decode_carto_job_head(head_first, True) == expected
+    legacy = json.dumps(record, indent=2)
+    for cut in range(0, len(legacy) + 1, 5):
+        assert carto_config._decode_carto_job_head(legacy[:cut], cut >= len(legacy)) in (None, False), cut
+
+
+def test_widget_reply_for_large_folder_jobs_stays_small_and_compact(tmp_path, monkeypatch):
+    """The incident's shape: one running 500-file folder refresh plus four
+    finished ones with warnings, two of them written before the fix."""
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    running_id = "carto-refresh-folder-84cef45f"
+    running_path = jobs / f"20261026-092739_{running_id}.json"
+    assert carto_config.merge_write_carto_job_status(running_path, _folder_job(
+        running_id, status="running", files=500, created_at="2026-10-26T09:27:39+00:00"))
+    for day in range(4):
+        job_id = f"carto-refresh-folder-old{day}"
+        path = jobs / f"2026102{day}-010000_{job_id}.json"
+        record = _folder_job(job_id, status="completed_with_warnings", files=500,
+                             created_at=f"2026-10-2{day}T01:00:00+00:00", warnings=146)
+        if day % 2:
+            _write_legacy(path, record)
+        else:
+            assert carto_config.merge_write_carto_job_status(path, record)
+    live = MappingProxyType({running_id: MappingProxyType({
+        "id": running_id, "type": "CARTO_REFRESH", "mode": "folder", "path": str(running_path),
+        "status": "running", "execution_model": "daemon_task", "detached": False,
+        "cache_refresh_required": True, "progress": MappingProxyType({"nodes_moved": 401}),
+    })})
+    monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    monkeypatch.setattr(srv, "_carto_live_job_projection", lambda: live)
+
+    result = _poll()
+    reply_bytes = len(json.dumps(result))
+    # What the pre-fix poll decoded and sent: every row's full result_summary.
+    full_rows = srv._scan_carto_job_files(str(jobs), live_projection=live)
+    assert len(json.dumps(full_rows)) > 5_000_000
+    assert all(len(row["result_summary"]["files"]) == 500 for row in full_rows)  # full reads unchanged
+    assert reply_bytes < 64 * 1024 < widget.CARTO_WIDGET_REPLY_BUDGET_BYTES
+    assert set(result) == {"action", "success", "jobs"}  # under budget: nothing left out
+    rows = {row["job_id"]: row for row in result["jobs"]}
+    assert len(rows) == 5 and all(set(row) <= _WIDGET_FIELDS for row in rows.values())
+    running = rows[running_id]
+    assert running["status"] == "running"
+    assert running["progress"]["completed_files"] == 500 and running["progress"]["nodes_moved"] == 401
+    assert running["progress"]["current_file_relpath"] == "src/pkg/module_0500.py"
+    for day in range(4):
+        finished = rows[f"carto-refresh-folder-old{day}"]
+        assert finished["status"] == "completed_with_warnings" and finished["warning_count"] == 146
+        assert len(finished["warnings"]) == 146
+        assert finished["warnings"][0] == {"type": "file_refresh_failed", "file": "/repo/src/w0.py", "error": "warning 0"}
+
+
+def test_repeat_polls_never_decode_the_full_record(tmp_path, monkeypatch):
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    running_path = jobs / "20261026-092739_carto-refresh-folder-run.json"
+    finished_path = jobs / "20261025-010000_carto-refresh-folder-done.json"
+    legacy_path = jobs / "20261024-010000_carto-refresh-folder-old.json"
+    running = _folder_job("carto-refresh-folder-run", status="running", files=300,
+                          created_at="2026-10-26T09:27:39+00:00")
+    assert carto_config.merge_write_carto_job_status(running_path, dict(running))
+    assert carto_config.merge_write_carto_job_status(finished_path, _folder_job(
+        "carto-refresh-folder-done", status="failed", files=300, created_at="2026-10-25T01:00:00+00:00"))
+    _write_legacy(legacy_path, _folder_job("carto-refresh-folder-old", status="completed_with_warnings",
+                                           files=300, created_at="2026-10-24T01:00:00+00:00", warnings=5))
+    live = MappingProxyType({"carto-refresh-folder-run": MappingProxyType({
+        "id": "carto-refresh-folder-run", "type": "CARTO_REFRESH", "path": str(running_path), "status": "running"})})
+    monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    monkeypatch.setattr(srv, "_carto_live_job_projection", lambda: live)
+    heads, whole = [], []
+    read_head, strip = carto_config.read_carto_job_record_head, carto_config._without_carto_result_tail
+    monkeypatch.setattr(widget, "read_carto_job_record_head", lambda path: heads.append(Path(path).name) or read_head(path))
+    # Called only when a record is decoded whole (legacy order or no head).
+    monkeypatch.setattr(carto_config, "_without_carto_result_tail", lambda record: whole.append(record["id"]) or strip(record))
+
+    first = _poll()
+    assert sorted(heads) == sorted(path.name for path in (running_path, finished_path, legacy_path))
+    assert whole == ["carto-refresh-folder-old"]  # the pre-fix record, decoded whole once
+    assert _poll() == first
+    assert len(heads) == 3 and len(whole) == 1  # unchanged files: no read at all
+
+    # The running job writes progress: only its head is read again.
+    running["progress"] = {**running["progress"], "completed_files": 301,
+                           "current_file_relpath": "src/pkg/a_much_longer_module_name_0301.py"}
+    assert carto_config.merge_write_carto_job_status(running_path, dict(running))
+    third = _poll()
+    assert heads[3:] == [running_path.name] and len(whole) == 1
+    shown = next(row for row in third["jobs"] if row["job_id"] == "carto-refresh-folder-run")
+    assert shown["progress"]["completed_files"] == 301
+
+    # Cleared history leaves the cache with the files.
+    legacy_path.unlink()
+    assert len(_poll()["jobs"]) == 2
+    assert set(widget._record_cache) == {str(running_path), str(finished_path)}
+
+
+def test_reply_over_budget_omits_the_oldest_finished_jobs_first_and_says_so():
+    def finished(n):
+        return {"job_id": f"done-{n}", "kind": "CARTO_REFRESH", "status": "completed_with_warnings",
+                "created_at": f"2026-10-2{n}T00:00:00", "warning_count": 200, "result_summary": {"files": ["x"] * 999},
+                "warnings": [{"type": "w", "message": "m" * 400, "file": f"/f{n}/{i}.py", "extra": "dropped"}
+                             for i in range(200)]}
+
+    rows = [finished(0), finished(1), {"job_id": "live", "kind": "CARTO_REFRESH", "status": "running",
+                                       "created_at": "2026-10-19T00:00:00", "progress": {"completed_files": 5}}]
+    rows += [finished(n) for n in range(2, 6)]
+    budget = 200_000
+    text = widget.encode_carto_widget_reply(rows, budget=budget)
+    reply = json.loads(text)
+    assert len(text) <= budget
+    # The active job stays although it is the oldest; the oldest finished go first.
+    assert [row["job_id"] for row in reply["jobs"]] == ["live", "done-4", "done-5"]
+    assert reply["truncated"]["jobs_omitted"] == 4 and reply["truncated"]["budget_bytes"] == budget
+    assert reply["truncated"]["warnings_trimmed_to"] is None
+    assert all(set(warning) == {"type", "message", "file"} for row in reply["jobs"] for warning in row.get("warnings", []))
+    assert all("result_summary" not in row for row in reply["jobs"])
+
+    # An active job's own warnings trim to the tooltip's 40 before it is dropped.
+    loud = {**finished(9), "job_id": "loud", "status": "running"}
+    reply = json.loads(widget.encode_carto_widget_reply([finished(0), loud], budget=30_000))
+    assert [row["job_id"] for row in reply["jobs"]] == ["loud"]
+    assert len(reply["jobs"][0]["warnings"]) == 40 and reply["jobs"][0]["warning_count"] == 200
+    assert reply["truncated"] == {**reply["truncated"], "jobs_omitted": 1, "warnings_trimmed_to": 40}
