@@ -417,17 +417,25 @@
   //   id=glimpse-ui@applyPush,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Pushes Workflowy aside by px on a left or right dock: one <style> on <html> narrows <body> (border-box, so Workflowy's own sidebar padding comes out of it) and gives it a transform, which confines Workflowy's fixed header, sidebars and body-level menus to the free area; the deck and the float layer live under <html>, so they stay put. Off for top/bottom docks, when glimpse_ui_push is false, or after the self-check (pushSelfCheck) fell back to the overlay. Carries a print guard.,
+  //   comment=Pushes Workflowy aside by px on a left or right dock: one screen-only <style> on <html> narrows <body> (border-box, so Workflowy's own sidebar padding comes out of it; a left dock adds margin-left), so the outline lays out in the free area, and gives Workflowy's fixed chrome a margin on the deck's edge (the header, the dialog backdrop, and any .fixed element whose Tailwind classes anchor it to that edge or inset it), so the header, sidebars, banners and dialogs sit beside the deck. It never touches <html>'s overflow or gives <body> a transform: the document stays Workflowy's scroller (wheel, Page Up/Down, Home/End) and fixed overlays (the delete confirmation, the loading logo) stay anchored to the viewport. The deck and the float layer live under <html>. Off for top/bottom docks, when glimpse_ui_push is false, or after the self-check (pushSelfCheck) fell back to the overlay.,
   // ]
   function applyPush(side, px) {
     let st = document.getElementById('glimpse-nx-push');
     const want = pushEnabled() && !S.pushFallback && (side === 'right' || side === 'left') && px > 0;
     if (!want) { if (st) st.textContent = ''; S.pushPx = 0; S.pushSide = null; return; }
     if (!st) { st = el('style'); st.id = 'glimpse-nx-push'; document.documentElement.appendChild(st); }
-    const css = 'html{overflow:hidden!important}'
-      + 'body{box-sizing:border-box!important;transform:translateZ(0)!important;width:calc(100% - ' + px + 'px)!important;'
+    // Workflowy scrolls the document itself (window.scrollY, document.scrollingElement), so
+    // nothing here may change the scroller or make <body> a containing block: html{overflow:hidden}
+    // killed the wheel and Page keys, and a transform on <body> anchored Workflowy's fixed dialogs
+    // and loading logo to the top of the document. Fixed chrome is moved off the deck's edge by
+    // a margin instead (it composes with Workflowy's own left/right offsets).
+    const edge = (side === 'left') ? 'left' : 'right';
+    const chrome = 'body :is(.wf-header,.dialog-backdrop,.fixed[class*="' + edge + '-"],.fixed[class*="inset-"])';
+    const css = '@media screen{'
+      + 'body{box-sizing:border-box!important;width:calc(100% - ' + px + 'px)!important;'
       + (side === 'left' ? 'margin-left:' + px + 'px!important;' : '') + '}'
-      + '@media print{html{overflow:visible!important}body{width:auto!important;margin-left:0!important;transform:none!important}}';
+      + chrome + '{margin-' + edge + ':' + px + 'px!important}'
+      + '}';
     if (st.textContent !== css) st.textContent = css;
     S.pushPx = px; S.pushSide = side;
     schedulePushCheck();
@@ -438,11 +446,14 @@
     if (pushCheckTimer) clearTimeout(pushCheckTimer);
     pushCheckTimer = setTimeout(() => { pushCheckTimer = null; pushSelfCheck(); }, 450);
   }
-  // The built-in self-check: after a push, Workflowy's header, its outline scroller and any open
-  // menu must lie inside the free area. If one does not (a Workflowy build that does not reflow
-  // under a narrowed, transformed <body>), the push is dropped for this tab, the deck overlays the
-  // page as before, and one Activity line says so. Runs after every push, on resize, and whenever
-  // Workflowy writes <body>'s inline style (its own sidebar push).
+  // The built-in self-check: after a push, Workflowy's header, its outline's page container and
+  // any open menu must lie inside the free area, and no fixed element of Workflowy's may reach
+  // under the deck's inner edge at the header line (a hit-test, so a renamed header class is
+  // caught too).
+  // If one does not (a Workflowy build that does not reflow under a narrowed <body>, or whose
+  // fixed chrome no longer takes the edge margin), the push is dropped for this tab, the deck
+  // overlays the page as before, and one Activity line says so. Runs after every push, on
+  // resize, and whenever Workflowy writes <body>'s inline style (its own sidebar push).
   function pushSelfCheck() {
     if (!S.pushPx || !S.pushSide || S.pushFallback) return;
     const vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
@@ -467,6 +478,22 @@
       if (!onScreen) return;
       if (r.right > free.r + 2 || r.left < free.l - 2) offenders.push(what);
     });
+    try {
+      // The fixed element's own box counts, not a child overflowing it (at 1280 px Workflowy's
+      // header icons overflow a header that did take the margin, as they always have).
+      const lay = document.getElementById('glimpse-nx-layer');
+      const x = (S.pushSide === 'right') ? free.r + 4 : free.l - 4;
+      document.elementsFromPoint(x, 24).some((n) => {
+        if (n === document.documentElement || n === document.body || (S.els.deck && S.els.deck.contains(n)) || (lay && lay.contains(n))) return false;
+        let f = n;
+        while (f && f !== document.body && getComputedStyle(f).position !== 'fixed') f = f.parentElement;
+        if (!f || f === document.body) return false;
+        const r = f.getBoundingClientRect();
+        if (r.right <= free.r + 2 && r.left >= free.l - 2) return false;
+        if (!offenders.includes('header')) offenders.push('header');
+        return true;
+      });
+    } catch (e) { /* ignore */ }
     if (!offenders.length) return;
     S.pushFallback = true;
     logActivity('Push disabled in this tab: Workflowy’s ' + offenders.join(' and ') + ' did not fit beside the panel, so the deck covers the page instead (Settings → Push Workflowy aside).');
@@ -746,8 +773,9 @@
     applyLayout();
   }
   // One mount root for every floating element the extension draws outside the deck (cursor menus,
-  // dialogs, tooltips): a child of <html>, not <body>, so a push (which transforms <body>) never
-  // moves them. Absolute children keep document coordinates; fixed children keep the viewport.
+  // dialogs, tooltips): a child of <html>, not <body>, so a push (which narrows <body> and, on a
+  // left dock, shifts it) never moves them. Absolute children keep document coordinates; fixed
+  // children keep the viewport.
   function layer() {
     let l = document.getElementById('glimpse-nx-layer');
     if (!l) { l = el('div', 'nx-layer'); l.id = 'glimpse-nx-layer'; document.documentElement.appendChild(l); }
@@ -1359,8 +1387,9 @@
     body.appendChild(resize); body.appendChild(drawer); body.appendChild(divider); body.appendChild(reader); body.appendChild(toasts); body.appendChild(sink);
     deck.appendChild(body); deck.appendChild(rail);
     Object.assign(S.els, { deck, rail, body, resize, divider, drawer, drawerTitle: dtitle, drawerActions: dactions, drawerBody: dbody, toasts, sink });
-    // The deck lives under <html>, outside <body>: a push transforms <body>, and the deck must stay
-    // fixed to the real viewport. Every other float the extension draws mounts on layer().
+    // The deck lives under <html>, outside <body>: a push narrows <body> and moves Workflowy's fixed
+    // chrome off the deck's edge, and none of that may touch the deck. Every other float the
+    // extension draws mounts on layer().
     document.documentElement.appendChild(deck);
     layer();
     S.mounted = true;

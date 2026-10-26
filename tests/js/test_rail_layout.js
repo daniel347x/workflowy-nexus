@@ -6,14 +6,17 @@
  *  A. The float layer: every visible float the client draws (cursor menus, pickers, dialogs,
  *     the tooltip) mounts on GlimpseUI.layer() under <html>; ONLY the three invisible helpers
  *     (the clipboard textarea, the file input, the download anchor) still mount on
- *     document.body. A push transforms <body>, which would offset a body-mounted float.
+ *     document.body. A push narrows <body> (and shifts it on a left dock); the floats stay out of it.
  *  B. Fit-or-split: splitName splits a long name at its FIRST semantic separator (at index 8
  *     or later) into a head and a tail, never elides, and reconstructs the name.
  *  C. Drawer roles, as the brief locks them: pickers (Anchor Docks, Slice groups, the Lightning
  *     Rod) and drawers that open alone (Jobs, Tabs, Settings, Help).
  *  D. Settings through the ONE merge authority: glimpse_ui_push defaults ON, glimpse_ui_flip
  *     OFF, glimpse_help_dismissed keeps only known ids, md_preview_dock_position accepts 'auto'.
- *  E. applyPush: left/right docks only, a print guard, the deck and the layer under <html>.
+ *  E. applyPush: left/right docks only, screen only; it narrows <body> and moves Workflowy's fixed
+ *     chrome off the deck's edge, and never touches <html>'s overflow or gives <body> a transform
+ *     (the document stays Workflowy's scroller; fixed dialogs and the logo stay on the viewport).
+ *     The deck's panes scroll on their own (overscroll-behavior: contain).
  *  F. The words and the help layer (leg 2): glimpse-ui-help.js loads between glimpse-ui.js and the
  *     drawers and publishes the keys they read; the manifest carries Dan's name and description;
  *     the drawers paint the one-liners with More…, a ? on five drawers, the Help sections with
@@ -55,7 +58,7 @@ function extractFunction(src, name) {
 // ── A ── the float layer
 check('A: only the three invisible helpers still mount on document.body (textarea, file input, download anchor)', () => {
   assert.strictEqual(countOcc(client, 'document.body.appendChild('), 3,
-    'a new visible float must mount on glimpseFloatLayer(), never on document.body (a push transforms <body>)');
+    'a new visible float must mount on glimpseFloatLayer(), never on document.body (a push narrows and shifts <body>)');
   assert(client.includes('function glimpseFloatLayer()'), 'glimpseFloatLayer helper');
   assert(countOcc(client, 'glimpseFloatLayer().appendChild(') >= 13, 'the 13 float sites use the layer');
 });
@@ -132,16 +135,55 @@ check('D: mergeExtensionSettings declares the three new keys and accepts dock po
 });
 
 // ── E ── push
-check('E: applyPush pushes on left/right docks only, carries a print guard, and the self-check falls back to the overlay', () => {
+// Runs the real applyPush against a stub document and reads the one <style> it writes.
+function runPush(side, px, enabled) {
+  const sheets = {};
+  const doc = { getElementById: (id) => sheets[id] || null, documentElement: { appendChild: (n) => { sheets[n.id] = n; } } };
+  const S = { pushFallback: false, pushPx: -1, pushSide: 'unset' };
+  const applyPush = new Function('document', 'el', 'S', 'pushEnabled', 'schedulePushCheck',
+    extractFunction(ui, 'applyPush') + '\nreturn applyPush;')(doc, () => ({ id: '', textContent: '' }), S, () => enabled !== false, () => {});
+  applyPush(side, px);
+  return { css: sheets['glimpse-nx-push'] ? sheets['glimpse-nx-push'].textContent : null, S };
+}
+check('E: applyPush keeps the document Workflowy’s scroller: no overflow on <html>, no containing block on <body> (wheel, Page keys, viewport-anchored dialogs and logo)', () => {
+  ['right', 'left'].forEach((side) => {
+    const { css } = runPush(side, 676);
+    assert(css && css.startsWith('@media screen{') && css.endsWith('}'), side + ': one screen-only sheet (print is untouched)');
+    assert(!/html\s*\{/.test(css), side + ': nothing on <html>');
+    assert(!/overflow/.test(css), side + ': never changes the scroller (html{overflow:hidden} killed the wheel and Page keys)');
+    assert(!/transform|filter|perspective|contain|will-change/.test(css),
+      side + ': never makes <body> a containing block (a transform anchored Workflowy’s dialogs and loading logo to the document top)');
+  });
+  assert(!ui.includes('overflow:hidden!important'), 'no html{overflow:hidden} anywhere in glimpse-ui.js');
+});
+check('E: applyPush narrows <body> and moves Workflowy’s fixed chrome off the deck’s edge, on left/right docks only', () => {
+  const r = runPush('right', 676);
+  assert(r.css.includes('body{box-sizing:border-box!important;width:calc(100% - 676px)!important;}'), 'right: <body> narrowed, border-box');
+  assert(r.css.includes('body :is(.wf-header,.dialog-backdrop,.fixed[class*="right-"],.fixed[class*="inset-"]){margin-right:676px!important}'),
+    'right: the header, the dialog backdrop and right-anchored or inset fixed elements take a right margin');
+  assert.strictEqual(r.S.pushPx, 676); assert.strictEqual(r.S.pushSide, 'right');
+  const l = runPush('left', 500);
+  assert(l.css.includes('body{box-sizing:border-box!important;width:calc(100% - 500px)!important;margin-left:500px!important;}'), 'left: <body> narrowed and shifted');
+  assert(l.css.includes('body :is(.wf-header,.dialog-backdrop,.fixed[class*="left-"],.fixed[class*="inset-"]){margin-left:500px!important}'), 'left: the left edge');
+  ['top', 'bottom'].forEach((side) => {
+    const t = runPush(side, 676);
+    assert(t.css === null || t.css === '', side + ': no push');
+    assert.strictEqual(t.S.pushPx, 0);
+  });
+  assert.strictEqual(runPush('right', 676, false).css, null, 'glimpse_ui_push off: no push');
   const body = extractFunction(ui, 'applyPush');
   assert(body.includes("(side === 'right' || side === 'left')"), 'left/right only');
-  assert(body.includes('@media print{'), 'print guard');
-  assert(body.includes('transform:translateZ(0)!important'), 'the transform that confines fixed descendants');
-  assert(body.includes('box-sizing:border-box!important'), 'border-box: Workflowy’s own sidebar padding comes out of the width');
   assert(ui.includes('function pushSelfCheck()'), 'self-check');
+  const sc = extractFunction(ui, 'pushSelfCheck');
+  assert(sc.includes("document.elementsFromPoint(x, 24)") && sc.includes("getComputedStyle(f).position !== 'fixed'"),
+    'the self-check also hit-tests the header line for a fixed element whose own box reaches under the deck');
   assert(ui.includes('S.pushFallback = true;'), 'fallback flag');
   assert(ui.includes('const PIN_PUSH_MIN_VW = 1500;'), 'S’s sizing rule: a pinned panel overlays below 1500 px');
   assert(ui.includes("function pushEnabled() { try { return S.api.settings().glimpse_ui_push !== false; } catch (e) { return true; } }"), 'the Settings switch');
+});
+check('E: the deck’s panes scroll on their own: reaching a pane’s end never scrolls Workflowy’s page', () => {
+  const css = read('glimpse-ui.css');
+  assert(css.includes('.nx-deck .nx-drawer-body, .nx-deck .nx-outline, .nx-deck .nx-render,\n.nx-palette-list, .nx-dialog-list { overscroll-behavior: contain; }'));
 });
 
 // ── F ── the words and the help layer
