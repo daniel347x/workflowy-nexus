@@ -1699,10 +1699,36 @@ KEPT_COMPUTATION_PINS = {
     "server.py::_carto_job_incarnation":
         "3e31f67fcb14d47fb11b8da0a27d9529149541cb92b2ed83329dd808dca837eb",
 }
+# 2026-10-26 The Rail ([ap:Q7K9VR], merged at 82fc0f3) adds exactly one
+# statement to a kept computation: the nested `dispatch()` of
+# `_dispatch_ws_work` gains the `resolve_node_titles` branch that spawns
+# `_handle_resolve_node_titles`. The BASE pin above is not re-blessed: the hash
+# is taken with exactly that statement removed, and the statement itself is
+# pinned by the SHA-256 of its `ast.dump(include_attributes=False)`, so a
+# changed or missing branch, or any other edit to the dispatcher, still fails.
+KEPT_COMPUTATION_ADDED_STATEMENTS = {
+    "server.py::_dispatch_ws_work": (
+        "20c8d3ff82fc743498ef327e50d6c32a0f4b09198df2d8bbccb09d5cb735baf9",
+    ),
+}
 
 
-def _docstring_free_ast_hash(source, qualname):
+def _docstring_free_ast_hash(source, qualname, added=()):
     node = copy.deepcopy(qualified_definitions(source)[qualname])
+    remaining = list(added)
+    for part in ast.walk(node):
+        for field in ("body", "orelse", "finalbody"):
+            statements = getattr(part, field, None)
+            if not isinstance(statements, list):
+                continue
+            for statement in list(statements):
+                digest = hashlib.sha256(
+                    ast.dump(statement, include_attributes=False).encode("utf-8")).hexdigest()
+                if digest in remaining:
+                    remaining.remove(digest)
+                    statements.remove(statement)
+    if remaining:
+        return "missing added statement: " + ", ".join(remaining)
     for part in ast.walk(node):
         if isinstance(part, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and part.body:
             first = part.body[0]
@@ -1719,11 +1745,16 @@ def _kept_computation_sources():
     }
 
 
+def _kept_computation_hash(source, key):
+    return _docstring_free_ast_hash(
+        source, key.split("::", 1)[1], KEPT_COMPUTATION_ADDED_STATEMENTS.get(key, ()))
+
+
 def _kept_computation_mismatches(sources):
     return {
-        key: _docstring_free_ast_hash(sources[key.split("::", 1)[0]], key.split("::", 1)[1])
+        key: _kept_computation_hash(sources[key.split("::", 1)[0]], key)
         for key in KEPT_COMPUTATION_PINS
-        if _docstring_free_ast_hash(sources[key.split("::", 1)[0]], key.split("::", 1)[1])
+        if _kept_computation_hash(sources[key.split("::", 1)[0]], key)
         != KEPT_COMPUTATION_PINS[key]
     }
 
@@ -1744,7 +1775,7 @@ def test_cut2b_kept_computation_fence_rejects_mutants(key):
     node = qualified_definitions(source)[qualname]
     lines = source.splitlines(keepends=True)
     lines.insert(node.body[0].lineno - 1, " " * node.body[0].col_offset + "pass  # cut2b body mutant\n")
-    actual = _docstring_free_ast_hash("".join(lines), qualname)
+    actual = _kept_computation_hash("".join(lines), key)
     if os.environ.get("CUT2B_NEUTRALIZE_COMPUTATION_PINS"):
         actual = KEPT_COMPUTATION_PINS[key]
     assert actual != KEPT_COMPUTATION_PINS[key], f"computation pin missed {key}"

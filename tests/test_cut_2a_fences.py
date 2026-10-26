@@ -393,6 +393,13 @@ N04_SERVER_EVOLUTION = {"_execute_carto_job"}
 # presentation definitions change; `server:other definitions` is re-derived
 # from merged pre-J 481c27e with them excluded (the changed tree agrees).
 JOB_LIST_EVOLUTION = {"_project_carto_widget_reply", "_handle_carto_list_jobs"}
+# 2026-10-26 The Rail ([ap:Q7K9VR], merged at 82fc0f3): the GLIMPSE drawer's
+# `resolve_node_titles` WebSocket action. Exactly one definition is added (the
+# task-dispatched `_handle_resolve_node_titles`) and one gains a single branch
+# (`_dispatch_ws_work`, whose remainder CUT-2B's kept-computation fence still
+# holds to its BASE pin). `server:other definitions` is re-derived from merged
+# pre-J 481c27e with them excluded (the changed tree agrees).
+RAIL_SERVER_EVOLUTION = {"_handle_resolve_node_titles", "_dispatch_ws_work"}
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
@@ -749,7 +756,7 @@ def _preservation_parts(sources):
         and name not in SERVER_REMOVED_OR_MODIFIED | NOTE_WRITE_EVOLUTION
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
-        | JOB_LIST_EVOLUTION
+        | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -949,9 +956,10 @@ BASE_PINS = {
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     "governance:other definitions": "4a82ac363af869b5764ad1690147cc58044e0250a5c9f056ff309554247713b2",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
-    # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION also
-    # excluded; the changed tree yields the identical digest.
-    "server:other definitions": "6d7916df03273ed18a9d8591a3fdadcedc477efef05c87ed73f311fbba015559",
+    # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION and
+    # RAIL_SERVER_EVOLUTION also excluded; the changed tree yields the
+    # identical digest.
+    "server:other definitions": "79fa1746c2ea93c66bc389c6911d988b7a9925d9a922b9686ece39efce43058c",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
     # forwarding body (`_execute_carto_job`), re-measured after the production
     # edit by the N04 gate's regeneration script.
