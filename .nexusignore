@@ -32,3 +32,5 @@ katex
 .last_run.log
 # corrupted-file backups left by old Stage-2 repairs
 *.stage2-corrupted-*
+# Beacon Robustness's frozen test corpus (~650 data files, mostly .py.txt): tests read it from disk; mapping it only slows every refresh
+beacon_robustness_corpus
