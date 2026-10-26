@@ -58,12 +58,6 @@ def _neutralize_overlap(monkeypatch) -> None:
         monkeypatch.setattr(gov, "footprints_overlap", lambda _left, _right: False)
 
 
-# @beacon[
-#   id=auto-beacon@test_q3_vs_q3_real_process_refusal_then_acquire_after_release-qmof,
-#   role=test_q3_vs_q3_real_process_refusal_then_acquire_after_release,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-# ]
 def test_q3_vs_q3_real_process_refusal_then_acquire_after_release(
     tmp_path, monkeypatch
 ):
@@ -163,12 +157,6 @@ def test_q3_holder_blocks_carto_admission_real_process(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-# @beacon[
-#   id=auto-beacon@test_carto_claim_holder_blocks_q3_acquisition_real_process-bzrs,
-#   role=test_carto_claim_holder_blocks_q3_acquisition_real_process,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-# ]
 def test_carto_claim_holder_blocks_q3_acquisition_real_process(
     tmp_path, monkeypatch
 ):

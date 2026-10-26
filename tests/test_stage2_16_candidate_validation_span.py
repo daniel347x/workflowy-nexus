@@ -184,13 +184,6 @@ async def test_claim_guards_fire_before_candidate_error(tmp_path):
 
 
 @async_test
-# @beacon[
-#   id=auto-beacon@test_no_candidate_read_under_coherence_mutex-wsme,
-#   role=test_no_candidate_read_under_coherence_mutex,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Exactly one strict candidate open outside the in-process coherence lock and no candidate stat/read inside; actual publication retains its epoch/base oracle.,
-# ]
 async def test_no_candidate_read_under_coherence_mutex(tmp_path, monkeypatch):
     """Exactly one candidate open outside the lock; zero candidate stats."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)

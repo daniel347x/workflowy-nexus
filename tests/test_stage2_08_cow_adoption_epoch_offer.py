@@ -59,13 +59,6 @@ def test_epoch_offer_reload_preserves_journal_tail_and_racing_cow(tmp_path, monk
     assert view.epoch_number == 1 and view.epoch_id == outcome.epoch_id
 
 
-# @beacon[
-#   id=auto-beacon@test_clean_base_recovery_preserves_journal_tail_and_racing_cow-67co,
-#   role=test_clean_base_recovery_preserves_journal_tail_and_racing_cow,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Explicit failed warm load preserves the last good view; a lawful real S2 rebuild then carries the journal tail and a synchronous racing COW through the local publisher. No peer adopter or incremental recovery engine.,
-# ]
 def test_clean_base_recovery_preserves_journal_tail_and_racing_cow(tmp_path, monkeypatch):
     """Historical recovery name: failed explicit warm load, then lawful rebuild with racing COW."""
     client, paths = _make_lineage_client(tmp_path, monkeypatch, nodes=BASE_NODES)

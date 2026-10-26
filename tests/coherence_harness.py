@@ -188,12 +188,6 @@ def publish_fixture_head(client: Any, paths: CoherencePaths) -> Any:
 BOUNDARY_DOUBLE_EPOCH_ID = "1" * 32
 
 
-# @beacon[
-#   id=auto-beacon@make_boundary_capable-fcff,
-#   role=make_boundary_capable,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-# ]
 def make_boundary_capable(
     client: Any,
     *,
@@ -334,13 +328,6 @@ class FaultImage:
     files: dict[str, bytes]
 
 
-# @beacon[
-#   id=auto-beacon@snapshot_fault_image-9x2k,
-#   role=snapshot_fault_image,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-#   comment=Capture a test-only relative-path to bytes durable-state image of one isolated root; called BEFORE a named seam raises so the successor fixture restarts from the death state, never from post-unwind cleanup.,
-# ]
 def snapshot_fault_image(root: str | Path, *, point: str = "") -> FaultImage:
     """Capture an isolated test root's relative-path→bytes durable image."""
 
@@ -386,13 +373,6 @@ class SeamCapture:
         return image
 
 
-# @beacon[
-#   id=auto-beacon@restore_fault_image-2m4v,
-#   role=restore_fault_image,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-#   comment=Restore the isolated fixture's captured bytes before constructing its fresh-memory successor; same-root restoration preserves absolute snapshot references without reading post-unwind state.,
-# ]
 def restore_fault_image(root: str | Path, image: FaultImage) -> Path:
     """Restore captured bytes; reuse the origin to preserve absolute base paths."""
 
@@ -423,13 +403,6 @@ def restore_successor(
     return make_coherence_root(root, account, bootstrap=False)
 
 
-# @beacon[
-#   id=auto-beacon@reset-fixture-memory-7v1q,
-#   role=reset_fixture_memory,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-#   comment=Drop only one fixture root's publication/lock/governance/checkpoint-scheduler memory after its old tasks joined; the successor fixture starts with no inherited authority.,
-# ]
 def reset_fixture_memory(
     root: str | Path, *, accounts: Iterable[str] = ()
 ) -> None:
@@ -560,25 +533,12 @@ class _BoundaryOps:
         )
 
 
-# @beacon[
-#   id=auto-beacon@fault_ops-mrqz,
-#   role=fault_ops,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-# ]
 def fault_ops(fail_at: str | None) -> DurableFileOps:
     """Durable-writer seams that raise :class:`InjectedFault` at ``fail_at``."""
 
     return _BoundaryOps(fail_at).ops()
 
 
-# @beacon[
-#   id=auto-beacon@exit_ops-ek4t,
-#   role=exit_ops,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-#   comment=Named-seam EXCEPTION factory (historical name): raises InjectedFault at fail_at and optionally captures the isolated root's pre-raise image. No process exit or process launcher.,
-# ]
 def exit_ops(
     fail_at: str,
     *,
@@ -941,25 +901,12 @@ class _S02BoundaryOps:
         )
 
 
-# @beacon[
-#   id=auto-beacon@s02_fault_ops-1ypg,
-#   role=s02_fault_ops,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-# ]
 def s02_fault_ops(fail_at: str | None, *, times: int = 1) -> DurableFileOps:
     """Artifact-classified raising fault seams for S02 refresh tests."""
 
     return _S02BoundaryOps(fail_at, times=times).ops()
 
 
-# @beacon[
-#   id=auto-beacon@s02_exit_ops-4r8u,
-#   role=s02_exit_ops,
-#   slice_labels=mci-harness-faults,
-#   kind=ast,
-#   comment=Artifact-classified named-seam EXCEPTION factory (historical name): raises InjectedFault at the Nth matching boundary and optionally captures the isolated root's pre-raise image. No process exit or process launcher.,
-# ]
 def s02_exit_ops(
     fail_at: str,
     *,

@@ -58,13 +58,6 @@ def _cut_counterfactual(monkeypatch):
     monkeypatch.setattr(ep, "read_manifest", downgraded)
 
 
-# @beacon[
-#   id=auto-beacon@test_refresh_appender_barrier_folded_record_and_surviving_barrier-vs2s,
-#   role=test_refresh_appender_barrier_folded_record_and_surviving_barrier,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Refresh parks at the real fetch await after its memory cut; loop-task append folds into the base and the later barrier survives until a subsequent covering full refresh.,
-# ]
 def test_refresh_appender_barrier_folded_record_and_surviving_barrier(tmp_path, monkeypatch):
     """PAIR-003/017: append before incorporation; only the captured barrier clears."""
     from workflowy_mcp.coherence import refresh_authority as ra
@@ -108,13 +101,6 @@ def test_refresh_appender_barrier_folded_record_and_surviving_barrier(tmp_path, 
     asyncio.run(scenario())
 
 
-# @beacon[
-#   id=auto-beacon@test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives-h27f,
-#   role=test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=The candidate write callback appends and raises a later barrier after incorporation capture; publication keeps the exact tail and S2 base-plus-tail convergence without blocking the loop.,
-# ]
 def test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives(tmp_path, monkeypatch):
     """PAIR-003: watermark 1, floor/head 2, live seq-2 record and later barrier."""
     from workflowy_mcp.coherence import snapshot_store as store
@@ -149,13 +135,6 @@ def test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives(tmp
     assert manifest.dirty_status.active and manifest.dirty_status.generation == 2
 
 
-# @beacon[
-#   id=auto-beacon@test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing-e577,
-#   role=test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Each candidate write synchronously appends at the existing durable callback; bounded catch-up defers with six contiguous records and the old epoch, then a quiet rotation incorporates all six without clearing the barrier.,
-# ]
 def test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing(tmp_path):
     """PAIR-004: max_catchup_passes=2; no loop parked inside synchronous fsync."""
     paths, snapshot_dir = _based_root(tmp_path / "share", records=3)

@@ -99,12 +99,6 @@ def test_sgsort_render_scope_guard_rejects_unresolved_slice_sort():
     assert scope["sort_by"] == "none"
 
 
-# @beacon[
-#   id=auto-beacon@test_sgsort_push_path_preserves_explicit_none_vs_inherit-ug93,
-#   role=test_sgsort_push_path_preserves_explicit_none_vs_inherit,
-#   slice_labels=nexus--md-preview,
-#   kind=ast,
-# ]
 def test_sgsort_push_path_preserves_explicit_none_vs_inherit(monkeypatch):
     class FakeClient:
         def __init__(self):
@@ -162,12 +156,6 @@ def test_sgsort_push_path_preserves_explicit_none_vs_inherit(monkeypatch):
     assert fake_client.payloads[1]["render_spec"]["sort_by"] is None
 
 
-# @beacon[
-#   id=auto-beacon@test_sgsort_dispatch_slice_passes_raw_sort_by,
-#   role=test_sgsort_dispatch_slice_passes_raw_sort_by,
-#   slice_labels=nexus--md-preview,
-#   kind=ast,
-# ]
 def test_sgsort_dispatch_slice_passes_raw_sort_by_not_internal(monkeypatch):
     """SGSORT3 §4 / SGSORT4 §4 lock: _glimpse_dispatch_spec must hand the RAW
     spec.sort_by (four-state) to the slice resolve-point, NOT sort_by_internal()
@@ -202,12 +190,6 @@ def test_sgsort_dispatch_slice_passes_raw_sort_by_not_internal(monkeypatch):
     assert captured["sort_by"] == "none"
 
 
-# @beacon[
-#   id=auto-beacon@test_sgsort_update_preserves_default_sort,
-#   role=test_sgsort_update_preserves_default_sort,
-#   slice_labels=nexus--config,
-#   kind=ast,
-# ]
 def test_sgsort_update_slice_group_preserves_default_sort(monkeypatch):
     """SGSORT5 §2 lock: a harmless description/tag update must NOT erase a
     saved default sort. The read->modify->persist path carries the two fields
@@ -267,12 +249,6 @@ def test_sgsort_update_slice_group_preserves_default_sort(monkeypatch):
     assert result["slice_group"]["default_sort_direction"] == "desc"
 
 
-# @beacon[
-#   id=auto-beacon@test_sgsort_update_edits_default_sort,
-#   role=test_sgsort_update_edits_default_sort,
-#   slice_labels=nexus--config,
-#   kind=ast,
-# ]
 def test_sgsort_update_slice_group_edits_only_supplied_default_sort_fields(monkeypatch):
     """Companion to the preservation lock: supplying only default_sort_by edits
     that field while leaving default_sort_direction at its stored value.
@@ -320,12 +296,6 @@ def test_sgsort_update_slice_group_edits_only_supplied_default_sort_fields(monke
     assert result["slice_group"]["default_sort_direction"] == "desc"
 
 
-# @beacon[
-#   id=auto-beacon@test_sgsort_resolved_slice_writeback_happy_path,
-#   role=test_sgsort_resolved_slice_writeback_happy_path,
-#   slice_labels=nexus--md-preview,
-#   kind=ast,
-# ]
 def test_sgsort_resolved_slice_sort_writeback_passes_guard():
     """SGSORT6 §1 happy-path lock (the write-back anti-regression, distinct
     from SGSORT4's guard-DOES-raise-on-None lock).

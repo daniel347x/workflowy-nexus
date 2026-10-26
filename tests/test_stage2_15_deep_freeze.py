@@ -162,12 +162,6 @@ def _all_mutation_shapes(view: CacheView):
     }
 
 
-# @beacon[
-#   id=auto-beacon@test_every_mutation_shape_fails_loudly_at_the_site-6uj7,
-#   role=test_every_mutation_shape_fails_loudly_at_the_site,
-#   slice_labels=mci-harness-freeze,
-#   kind=ast,
-# ]
 def test_every_mutation_shape_fails_loudly_at_the_site(freeze_on):
     view = _build_view([_node("a", data={"tags": ["x", "y"]})])
     shapes = _all_mutation_shapes(view)
@@ -187,12 +181,6 @@ def test_every_mutation_shape_fails_loudly_at_the_site(freeze_on):
 # ---------------------------------------------------------------------------
 
 
-# @beacon[
-#   id=auto-beacon@test_cross_function_alias_mutation_fails_at_the_mutation_site-810u,
-#   role=test_cross_function_alias_mutation_fails_at_the_mutation_site,
-#   slice_labels=mci-harness-freeze,
-#   kind=ast,
-# ]
 def test_cross_function_alias_mutation_fails_at_the_mutation_site(freeze_on):
     """An alias extracted in one function and mutated in another raises at
     the SECOND site — the traceback names the mutating frame, exactly the

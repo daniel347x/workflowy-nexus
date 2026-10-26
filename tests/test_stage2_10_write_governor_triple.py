@@ -17,13 +17,6 @@ from test_carto_write_governor_a2 import FakeClock, _no_sleep
 from test_cut_2b_governor import _install_governor_mutants
 
 
-# @beacon[
-#   id=auto-beacon@test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens-lqfc,
-#   role=test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Three loop tasks retain stale-ticket recheck, one persisted half-open probe with exact-token outcomes, and monotonic +5/+2 Retry-After max-merge in the one shared schedule.,
-# ]
 def test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens(tmp_path, monkeypatch):
     """Each retained oracle is measured through the actual scheduler methods."""
     _install_governor_mutants(monkeypatch)

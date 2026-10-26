@@ -179,13 +179,6 @@ async def _run_kind_binding(root, mode, monkeypatch):
     return paths, result
 
 
-# @beacon[
-#   id=auto-beacon@test_exact_claim_kind_verification_real_processes-rr4c,
-#   role=test_exact_claim_kind_verification_real_processes,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Both memory-record kind mismatch directions reject at the real epoch authority without epoch movement; the lawful-kind substitution probe wrongly admits each.,
-# ]
 @pytest.mark.parametrize("mode,required", [
     ("checkpoint", "compat_patch publication requires a compat_patch"),
     ("compat", "checkpoint publication requires a checkpoint"),

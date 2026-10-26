@@ -124,13 +124,6 @@ async def _run_gc_publication(root, monkeypatch, *, neutralize=False):
         ra._PUBLICATION_RECORDS.pop(ra._publication_key(paths), None)
 
 
-# @beacon[
-#   id=auto-beacon@test_gc_protects_bases_and_job_basis_across_epoch_publication-5qds,
-#   role=test_gc_protects_bases_and_job_basis_across_epoch_publication,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Three GC passes protect old manifest base, active memory candidate before its single parse, and new manifest base; no job-basis owner or GC pin remains.,
-# ]
 @async_test
 async def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path, monkeypatch):
     """Historical name: B0 before publish, candidate before parse, B1 after."""
@@ -152,13 +145,6 @@ async def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path
     assert b1_name in run3["protected"] + run3["kept_recent"]
 
 
-# @beacon[
-#   id=auto-beacon@test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish-y5ft,
-#   role=test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Empty active-candidate projection deletes the candidate before the real publisher's single read; publication fails while the old manifest base and epoch survive.,
-# ]
 @async_test
 async def test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish(tmp_path, monkeypatch):
     """The named test-only projection neutralization predicts deletion and failure."""

@@ -41,13 +41,6 @@ def _based_root(root, *, records: int = 0):
     return paths, snapshot_dir
 
 
-# @beacon[
-#   id=auto-beacon@test_refresh_first_compat_never_dedupes_or_borrows_then_publishes-4l2l,
-#   role=test_refresh_first_compat_never_dedupes_or_borrows_then_publishes,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-#   comment=Two daemon tasks retain full-owner then compat-waiter ordering: no join or borrowed token; E+2 contains the actual compat patch.,
-# ]
 @async_test
 async def test_refresh_first_compat_never_dedupes_or_borrows_then_publishes(tmp_path, monkeypatch):
     """Full owner holds at fetch; compat acknowledges waiting, then owns E+2."""
