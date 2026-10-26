@@ -62,7 +62,7 @@
       default: 'F4',
     },
     expand_nexus_roots: {
-      label: 'Expand all visible expand-tag-prefix roots (see “Expand-tag prefixes” below)',
+      label: 'Expand every visible slice-tagged root in place (see “F8 postfixes”)',
       default: 'F8',
     },
     open_in_windsurf: {
@@ -77,13 +77,21 @@
       default: 'Ctrl+F10',
     },
     cartographer_popup: {
-      label: 'Cartographer refresh / update popup (F12+1/+2/+3)',
+      label: 'Cartographer menu for the hovered node (then a number)',
       // Chrome reserves bare F12 for DevTools, so the default is Ctrl+F12.
       default: 'Ctrl+F12',
     },
     markdown_preview_close: {
-      label: 'Close Markdown note preview popup',
+      label: 'Clear the Reader and close the deck',
       default: 'Ctrl+F1',
+    },
+    command_palette: {
+      label: 'Open the NEXUS command palette (every deck command by name)',
+      default: 'Ctrl+Shift+K',
+    },
+    toggle_deck: {
+      label: 'Open / close the NEXUS deck (the Reader and its drawers)',
+      default: 'Alt+N',
     },
   });
 
@@ -427,6 +435,22 @@
     // is a placeholder for in-memory settings object shape compatibility only.
     // The actual data lives exclusively in local storage.
     anchor_views: [],
+    // ── "The Rail" UI (designer F) ───────────────────────────────────────
+    // glimpse_ui_theme: 'auto' follows Workflowy's page theme; 'light' / 'dark' force one.
+    glimpse_ui_theme: 'auto',
+    // glimpse_ui_outline: where the Reader's outline sits: 'auto' (beside on a wide deck), 'side', 'top'.
+    glimpse_ui_outline: 'auto',
+    // ── "The Rail, side by side" (ui-next/rail-side-by-side) ─────────────
+    // glimpse_ui_push: the Reader and a pinned panel PUSH Workflowy aside (left/right docks)
+    // instead of covering it. On by default (Dan's call); the deck's self-check falls back to the
+    // overlay by itself when Workflowy's header or outline would not fit beside the panel.
+    glimpse_ui_push: true,
+    // glimpse_ui_flip: a slide-out opens on the Reader's OUTER side (towards the screen edge)
+    // instead of its inner side. Off by default.
+    glimpse_ui_flip: false,
+    // glimpse_help_dismissed: ids of the first-run tips the user has dismissed
+    // ('tip-rail', 'tip-docks', 'tip-slices'); [] shows them again.
+    glimpse_help_dismissed: [],
   });
 
   // ---------------------------------------------------------------------------
@@ -869,9 +893,10 @@
       if (Number.isFinite(dw)) {
         out.md_preview_dock_width_px = Math.max(320, Math.min(2400, Math.round(dw)));
       }
-      // Dock position: must be one of the four valid values.
+      // Dock position: one of the four sides, or 'auto' (the deck picks: bottom on a
+      // window taller than wide, so pickers get the width; right otherwise).
       const dp = String(userSettings.md_preview_dock_position || '').toLowerCase();
-      if (dp === 'right' || dp === 'left' || dp === 'top' || dp === 'bottom') {
+      if (dp === 'right' || dp === 'left' || dp === 'top' || dp === 'bottom' || dp === 'auto') {
         out.md_preview_dock_position = dp;
       }
       // Dock height (for top/bottom docking).
@@ -1116,6 +1141,29 @@
         if (words.length) {
           out.note_session_favorite_postfixes = words;
         }
+      }
+      // "The Rail" UI preferences: closed vocabularies, default on anything else.
+      if (userSettings.glimpse_ui_theme !== undefined) {
+        const t = String(userSettings.glimpse_ui_theme || '').toLowerCase();
+        out.glimpse_ui_theme = (t === 'light' || t === 'dark') ? t : 'auto';
+      }
+      if (userSettings.glimpse_ui_outline !== undefined) {
+        const o = String(userSettings.glimpse_ui_outline || '').toLowerCase();
+        out.glimpse_ui_outline = (o === 'side' || o === 'top') ? o : 'auto';
+      }
+      // "The Rail, side by side": two booleans and the dismissed-tips list.
+      if (userSettings.glimpse_ui_push !== undefined) {
+        out.glimpse_ui_push = !!userSettings.glimpse_ui_push;
+      }
+      if (userSettings.glimpse_ui_flip !== undefined) {
+        out.glimpse_ui_flip = !!userSettings.glimpse_ui_flip;
+      }
+      if (userSettings.glimpse_help_dismissed !== undefined) {
+        const known = ['tip-rail', 'tip-docks', 'tip-slices'];
+        const raw = Array.isArray(userSettings.glimpse_help_dismissed) ? userSettings.glimpse_help_dismissed : [];
+        const seen = [];
+        raw.forEach((id) => { const s = String(id || '').trim(); if (known.includes(s) && !seen.includes(s)) seen.push(s); });
+        out.glimpse_help_dismissed = seen;
       }
     }
     return out;

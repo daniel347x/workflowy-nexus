@@ -15,16 +15,20 @@
 //     carry note_session_favorite_postfixes with the ['fav'] fallback idiom
 //     (§6.11.4: get_extension_settings_result AND get_slice_group_config_result).
 //   • WIRE — requestAnchorListForWidget puts favorites_only in the
-//     list_anchors_for_widget frame; the Anchors popup orchestrator defaults
-//     favoritesOnly TRUE (the public shortlist default) while the Saved-Tabs
-//     Dock picker defaults favoritesOnly OFF in its orchestrator (full
-//     inventory) and sends the toggle state (U6 item 2; §6.11.5/§6.11.6).
-//   • PAINT — the popup paints ⭐ from is_favorite (tree + flat painters),
-//     the favorites-only/all toggle re-requests (NOT persisted), and the
-//     server-composed favorites_notice line tolerates a pre-favorites reply.
-//     The Saved-Tabs picker mirrors all three (U6 item 2): ⭐ in its addRows
-//     walker (before [local], OUT of nameStr), its own Favorites-only toggle
-//     with J6 mutual preservation, and the same absent-tolerant notice paint.
+//     list_anchors_for_widget frame; the Anchors DRAWER (glimpse-ui-drawers.js,
+//     'The Rail', ui-bakeoff/fable leg 3: the Anchors popup is deleted) defaults
+//     favoritesOnly TRUE (the public shortlist default) and sends BOTH flags
+//     from its state on every request, while the Saved-Tabs Dock picker
+//     defaults favoritesOnly OFF in its orchestrator (full inventory) and sends
+//     the toggle state (U6 item 2; §6.11.5/§6.11.6).
+//   • PAINT — the Anchors drawer lights the row's ⭐ button from is_favorite
+//     (tree and flat shapes through ONE row painter; the name text stays
+//     clean), marks local Docks from is_local, its Favorites / Local toggles
+//     flip state and re-request (NOT persisted; only the collapse state is),
+//     and the server-composed favorites_notice line tolerates a pre-favorites
+//     reply. The Saved-Tabs picker keeps its own three (U6 item 2): ⭐ in its
+//     addRows walker (before [local], OUT of nameStr), its own Favorites-only
+//     toggle with J6 mutual preservation, and the same absent-tolerant notice.
 //   • OPTIONS — the options.html field exists and options.js loads + persists
 //     it with the ['fav'] fallback (§6.11.3).
 //
@@ -53,9 +57,12 @@ const OPTIONS_JS_FILE = path.join(__dirname, '..', '..',
   'workflowy-glimpse-cache', 'options.js');
 const OPTIONS_HTML_FILE = path.join(__dirname, '..', '..',
   'workflowy-glimpse-cache', 'options.html');
+const DRAWERS_FILE = path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'glimpse-ui-drawers.js');
 
 const sharedSrc = fs.readFileSync(SHARED_FILE, 'utf8');
 const clientSrc = fs.readFileSync(CLIENT_FILE, 'utf8');
+const drawersSrc = fs.readFileSync(DRAWERS_FILE, 'utf8');
 const optionsJsSrc = fs.readFileSync(OPTIONS_JS_FILE, 'utf8');
 const optionsHtmlSrc = fs.readFileSync(OPTIONS_HTML_FILE, 'utf8');
 
@@ -205,11 +212,16 @@ console.log('— WIRE (§6.11.5/§6.11.6) —');
     "action: 'list_anchors_for_widget',", 'ws.send(JSON.stringify(frame));');
   ok(frameRegion.includes('favorites_only: favoritesOnly,'),
     'list_anchors_for_widget frame carries favorites_only beside show_local_anchors');
-  const orchRegion = regionBetween(clientSrc,
-    'async function openAnchorListPopupFromServer(opts) {',
-    'showAnchorListPopup(res, rawText, copied, !!o.showLocalAnchors, favoritesOnly);');
-  ok(orchRegion.includes('o.favoritesOnly !== false'),
-    'Anchors popup orchestrator defaults favoritesOnly TRUE (the public shortlist default)');
+  // Leg 3 ('The Rail'): the popup orchestrator is deleted; the Anchors drawer's
+  // state object is the one default, and every request sends both flags from it.
+  const anchorsRegion = regionBetween(drawersSrc,
+    '// ═════════════════════════ ANCHORS', '// ═════════════════════════ SLICES');
+  ok(anchorsRegion.includes('opts: { favoritesOnly: true, showLocal: false },'),
+    'Anchors drawer defaults favoritesOnly TRUE (the public shortlist default)');
+  ok(anchorsRegion.includes('api().listAnchors({ favoritesOnly: anchors.opts.favoritesOnly, showLocalAnchors: anchors.opts.showLocal })'),
+    'Anchors drawer sends favoritesOnly AND showLocalAnchors from its state on every request');
+  ok(clientSrc.includes("listAnchors: (opts) => requestAnchorListForWidget(Object.assign({ treeView: true, includeRawText: false }, opts || {})),"),
+    'api.listAnchors routes to requestAnchorListForWidget (the ONE list_anchors_for_widget sender)');
   const pickerRegion = regionBetween(clientSrc,
     'async function openSavedTabsDockPicker(opts) {',
     'showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors, favoritesOnly);');
@@ -219,36 +231,37 @@ console.log('— WIRE (§6.11.5/§6.11.6) —');
     'Saved-Tabs Dock picker sends the toggle state as favorites_only (default false = full inventory)');
 }
 
-console.log('— PAINT (popup) —');
+console.log('— PAINT (Anchors drawer) —');
 {
-  const treeRegion = regionBetween(clientSrc,
-    'function _renderAnchorTreeInto(treeChildren, container, depth, popupOpts) {',
-    'function _renderAnchorFlatInto(sessions, container, popupOpts) {');
-  ok(treeRegion.includes("node.is_favorite ? ' ⭐' : ''"),
-    'tree painter marks ⭐ from is_favorite');
-  ok(treeRegion.indexOf("node.is_favorite ? ' ⭐' : ''")
-      < treeRegion.indexOf("node.is_local ? '  [local]' : ''"),
-    '⭐ paints before [local] (server compact ⭐-before-Ⓛ order)');
-  const flatRegion = regionBetween(clientSrc,
-    'function _renderAnchorFlatInto(sessions, container, popupOpts) {',
-    'function copyTextForAnchorPopup(text) {');
-  ok(flatRegion.includes("(s && s.is_favorite) ? ' ⭐' : ''"),
-    'flat painter marks ⭐ from is_favorite');
-  const popupRegion = regionBetween(clientSrc,
-    'function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly) {',
-    'async function openAnchorListPopupFromServer(opts) {');
-  ok(popupRegion.includes('favoritesBtn'),
-    'favorites-only/all toggle button exists in headerControls');
-  ok(popupRegion.includes('openAnchorListPopupFromServer({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive })'),
-    'toggle re-requests with favorites_only flipped (show-local close-and-re-request idiom)');
-  ok(popupRegion.includes('openAnchorListPopupFromServer({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive })'),
-    'show-local toggle carries the favorites state (the two toggles never reset each other)');
-  ok(!popupRegion.includes('_saveAnchorPopupOptions({ descendThroughDocks, favoritesOnly'),
-    'favorites toggle is NOT persisted (show-local precedent)');
-  ok(popupRegion.includes('res.favorites_notice'),
-    'popup paints the server-composed favorites_notice verbatim');
-  ok(popupRegion.includes("typeof res.favorites_notice === 'string'"),
-    'notice paint tolerates a pre-favorites reply (absent key -> no line)');
+  // Leg 3 ('The Rail'): the popup's tree + flat painters are deleted. The drawer
+  // walks either server shape through ONE row painter: ⭐ is the row's star
+  // button lit from is_favorite (never appended to the name), local is a label
+  // class from is_local; the toggles flip state and re-request.
+  const anchorsRegion = regionBetween(drawersSrc,
+    '// ═════════════════════════ ANCHORS', '// ═════════════════════════ SLICES');
+  ok(anchorsRegion.includes("(res.anchor_tree && Array.isArray(res.anchor_tree.children)) ? res.anchor_tree.children : (Array.isArray(res.sessions) ? res.sessions : [])"),
+    'tree and flat reply shapes feed the ONE row painter');
+  ok(anchorsRegion.includes("'nx-star' + (node.is_favorite ? ' is-on' : '')"),
+    'the row’s ⭐ button lights from is_favorite');
+  ok(!anchorsRegion.includes("' ⭐'"),
+    'the name text stays clean: ⭐ is the star button’s state, never appended to the name');
+  // Re-pinned for "The Rail, side by side" (ui-next/rail-side-by-side): the 8-hex sub-line under
+  // each Dock name is gone (the row clean-up: no id line, no ellipsis), so the local mark moved
+  // from the sub-label into the row's tooltip; the label class stays.
+  ok(anchorsRegion.includes("labelClass: node.is_local ? 'is-local' : ''")
+      && anchorsRegion.includes("(node.is_local ? '  ·  local Dock' : '')"),
+    'local Docks are marked from is_local (label class + the tooltip’s local Dock mark)');
+  ok(anchorsRegion.includes("const fav = btn('Favorites'"),
+    'favorites-only/all toggle button exists in the drawer tools');
+  ok(anchorsRegion.includes('anchors.opts.favoritesOnly = !anchors.opts.favoritesOnly; anchorsLoad(); anchorsRender();'),
+    'Favorites toggle flips the flag and re-requests (the re-request idiom)');
+  ok(anchorsRegion.includes('anchors.opts.showLocal = !anchors.opts.showLocal; anchorsLoad(); anchorsRender();'),
+    'Local toggle flips its flag and re-requests; both flags ride every request, so the two toggles never reset each other');
+  ok(!/LS\.set\((?!'glimpse_anchor_collapsed')/.test(anchorsRegion)
+      && !anchorsRegion.includes('saveAnchorOpts({ favoritesOnly'),
+    'favorites / local toggles are NOT persisted (only the collapse state is; the show-local precedent)');
+  ok(anchorsRegion.includes("(res && typeof res.favorites_notice === 'string') ? res.favorites_notice.trim() : ''"),
+    'drawer paints the server-composed favorites_notice verbatim and tolerates a pre-favorites reply (absent key -> no line)');
 }
 
 console.log('— PAINT (picker — U6 item 2) —');

@@ -389,13 +389,17 @@ function makeUi(cfg) {
     'applySavedTabsEntry', '_minimizeUuidNavigatorWidget',
     'openSavedTabsFileImport', 'requestSavedTabsRecentDockRuns', 'requestSavedTabsDockRunPayload',
     'extensionSettings', 'persistMdPreviewSetting', 'GlimpseHotkeys',
+    // "The Rail, side by side": dialogs mount on the deck's float layer (glimpseFloatLayer), never
+    // on document.body; the harness's stand-in layer is the fake body.
+    'glimpseFloatLayer',
     body
   )(win, doc, { clipboard: undefined }, quietConsole, BRIDGE_SENTINEL, 'harness',
     statusEl, DOCK_RUN_PREFIX,
     normalize, currentExpandGroupsCopy,
     applySavedTabsEntry, minimize,
     fileImport, recentRuns, runPayload,
-    extensionSettings, persistMdPreviewSetting, GlimpseHotkeys);
+    extensionSettings, persistMdPreviewSetting, GlimpseHotkeys,
+    () => doc.body);
   return { mod, win, doc, statusEl, statusLog, calls, extensionSettings, persistLog };
 }
 
@@ -1154,12 +1158,14 @@ function lastStatus(calls) {
     const exp = new Function(
       'document', 'navigator', 'console', 'GLIMPSE_VERSION', 'setSavedTabsStatus',
       'savedTabsSpecKind', 'savedTabsExportFilename', 'downloadTextFile', 'fallbackCopy',
+      'glimpseFloatLayer',   // "The Rail, side by side": the dialog mounts on the deck's float layer
       'let savedTabsPopupEscHandler = null;\n' + closePopupSrc + '\n' + classifySrc + '\n'
       + rowDisplayNameSrc + '\n' + buildPayloadSrc + '\n' + buildJsonSrc + '\n' + exportPopupSrc
       + '\nreturn { showSavedTabsExportPopup };'
     )(doc, { clipboard: undefined }, quietConsole, 'harness', (m) => statusLog.push(m),
       (sp) => (sp && sp.kind) || 'raw_root', () => 'saved-tabs.json',
-      (text, fname) => downloads.push({ text, fname }), (text, done) => done(true));
+      (text, fname) => downloads.push({ text, fname }), (text, done) => done(true),
+      () => doc.body);
     exp.showSavedTabsExportPopup(rows);
     const pop = doc.byId['glimpse-saved-tabs-popup'];
     const rowEls = findAll(pop, (c) => c.getAttribute && c.getAttribute('data-endpoint-id') != null);
@@ -1248,22 +1254,31 @@ function lastStatus(calls) {
     // Wiring locks (the widget): the box is registered + filled by sync, its
     // input event marks an edit, blur commits NON-explicitly, Enter / Set
     // explicitly, the row-open path re-syncs, setEndpointAlias calls the sync.
-    const nav = clientSrc.slice(clientSrc.indexOf("const aliasInput = document.createElement('input');"),
-      clientSrc.indexOf('row.appendChild(pasteBtn);'));
-    ok(nav.indexOf('endpointAliasInputEl = aliasInput;') >= 0 && nav.indexOf('syncEndpointAliasBox();') >= 0,
+    // "The Rail" (ui-bakeoff/fable): the alias box lives in the Tabs drawer
+    // (glimpse-ui-drawers.js) and reaches the client ONLY through the api object
+    // built by buildGlimpseUiApi: bindAliasInput registers + syncs the box,
+    // markAliasEdited marks a typed edit, commitAlias delegates to
+    // commitEndpointAliasBox (explicit only for Enter). Same contract, new home.
+    const drawersSrc = require('fs').readFileSync(
+      require('path').join(__dirname, '../../workflowy-glimpse-cache/glimpse-ui-drawers.js'), 'utf8');
+    const navStart = drawersSrc.indexOf("const alias = el('input', 'nx-input is-grow');");
+    const nav = drawersSrc.slice(navStart, drawersSrc.indexOf('container.appendChild(r1);', navStart));
+    const apiSrc = clientSrc.slice(clientSrc.indexOf('function buildGlimpseUiApi()'), clientSrc.indexOf('function ensureDockedMarkdownPanel()'));
+    ok(apiSrc.indexOf('bindAliasInput: (inputEl) => { endpointAliasInputEl = inputEl; try { syncEndpointAliasBox(); }') >= 0
+      && drawersSrc.indexOf('api().bindAliasInput(alias)') >= 0,
       'widget: the box is registered and filled through syncEndpointAliasBox');
-    ok(nav.indexOf("aliasInput.addEventListener('input', () => { endpointAliasBoxEdited = true; });") >= 0,
+    ok(nav.indexOf("alias.addEventListener('input', () => api().markAliasEdited());") >= 0
+      && apiSrc.indexOf('markAliasEdited: () => { endpointAliasBoxEdited = true; }') >= 0,
       'widget: typing marks the box edited');
-    ok(nav.indexOf("aliasInput.addEventListener('blur', () => commitAliasFromInput(false));") >= 0,
+    ok(nav.indexOf("alias.addEventListener('blur', () => api().commitAlias(alias, false));") >= 0,
       'widget: blur commits non-explicitly (only a real edit)');
-    ok(nav.indexOf("aliasSetBtn.addEventListener('click', () => commitAliasFromInput(true));") >= 0
-      && nav.indexOf('commitAliasFromInput(true);\n        aliasInput.blur();') >= 0,
-      'widget: Set alias and Enter commit explicitly');
-    ok(nav.indexOf('commitEndpointAliasBox(aliasInput, explicit === true)') >= 0
-      && nav.indexOf('setEndpointAlias(value || null)') < 0,
+    ok(nav.indexOf("if (e.key === 'Enter') { api().commitAlias(alias, true); alias.blur(); }") >= 0,
+      'widget: Enter commits explicitly');
+    ok(apiSrc.indexOf('commitAlias: (inputEl, explicit) => commitEndpointAliasBox(inputEl, explicit === true)') >= 0
+      && drawersSrc.indexOf('setEndpointAlias(value || null)') < 0,
       'widget: the commit delegates to commitEndpointAliasBox (no direct unconditional write)');
-    ok(clientSrc.indexOf('if (!endpointAliasBoxEdited) syncEndpointAliasBox();') >= 0,
-      'widget: opening the alias row re-syncs the box first');
+    ok(drawersSrc.indexOf("if (document.activeElement !== tabs.els.alias) tabs.els.alias.value = api().getAlias() || '';") >= 0,
+      'widget: opening the Tabs drawer re-syncs the box (never over a box being typed in)');
     ok(setAliasSrc.indexOf('syncEndpointAliasBox();') >= 0, 'setEndpointAlias keeps the box in step');
   }
 
@@ -1545,7 +1560,13 @@ function lastStatus(calls) {
       && restoreFocusSrc.indexOf('renderDockedMultiSelection') >= 0
       && restoreFocusSrc.indexOf('updateDockRowMarkers') >= 0,
       'the helper rides the EXISTING selection paint paths (no second selection mechanism)');
-    eqJson(countOcc(clientSrc, '@beacon['), 260,
+    // 260 at E2; 272 after later units; 270 after "The Rail" (ui-bakeoff/fable)
+    // replaced the widget + dock builders (−4 widget/ribbon spans, +2 UI binder
+    // blocks: glimpse-ui@reader-snapshot, glimpse-ui@build-api); 245 after
+    // leg 3 deleted the dead widget/ribbon code (the Anchors popup, the slice
+    // table + Apply dialog, the anchor-views family, the dock-side picker, the
+    // ribbon toast shield) and the 25 beacon blocks that lived inside it.
+    eqJson(countOcc(clientSrc, '@beacon['), 245,
       'E2 adds NO beacon blocks (the helper is one step from its beaconed callers — curate; update this count when a later unit adds one)');
   }
 

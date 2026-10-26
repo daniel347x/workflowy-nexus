@@ -118,16 +118,23 @@ check('independent consumers do not leak state', () => {
 });
 check('manifest MAIN load order', () => {
   const main = JSON.parse(read('manifest.json')).content_scripts.find(s=>s.world === 'MAIN');
-  assert.deepStrictEqual(main.js, ['hotkeys-shared.js','marked.min.js','katex/katex.min.js','marked-katex-init.js','glimpse-md-render.js','glimpse-cache-client.js']);
-  assert.deepStrictEqual(main.css, ['katex/katex.min.css','katex-overrides.css','glimpse-md-render.css']);
+  // "The Rail" (ui-bakeoff/fable): the presentation modules load AFTER the shared
+  // renderer and BEFORE the client (they publish GlimpseUI, which the client mounts).
+  // Re-pinned for "The Rail, side by side" (ui-next/rail-side-by-side, leg 2): glimpse-ui-help.js
+  // (the words: GlimpseUiHelp) loads between glimpse-ui.js and the drawers that read it.
+  assert.deepStrictEqual(main.js, ['hotkeys-shared.js','marked.min.js','katex/katex.min.js','marked-katex-init.js','glimpse-md-render.js','glimpse-ui.js','glimpse-ui-help.js','glimpse-ui-drawers.js','glimpse-cache-client.js']);
+  assert.deepStrictEqual(main.css, ['katex/katex.min.css','katex-overrides.css','glimpse-md-render.css','glimpse-ui.css']);
 });
 function cssRules(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, '').match(/[^{}]+\{[^{}]*\}/g).map(s=>s.trim());
 }
-const styleStart = client.indexOf("style.id = 'glimpse-md-dock-style'");
-const arrayStart = client.indexOf('style.textContent = [', styleStart) + 'style.textContent = '.length;
-const arrayEnd = client.indexOf("].join('\\n')", arrayStart) + "].join('\\n')".length;
-const hostCss = vm.runInNewContext(client.slice(arrayStart, arrayEnd));
+// The host's injected box-sizing rule now lives in the presentation module
+// (glimpse-ui.js mounts the deck); the string is byte-identical to the old array.
+const ui = read('glimpse-ui.js');
+const styleStart = ui.indexOf("style.id = 'glimpse-md-dock-style'");
+const strStart = ui.indexOf('style.textContent = ', styleStart) + 'style.textContent = '.length;
+const strEnd = ui.indexOf(';\n', strStart);
+const hostCss = vm.runInNewContext(ui.slice(strStart, strEnd));
 check('render CSS migration: only ID to class; box sizing explicit', () => {
   const rules = cssRules(read('glimpse-md-render.css')).filter(r=>!r.includes('.glimpse-md-row-list'));
   assert.strictEqual(rules.shift(), '.glimpse-md-render, .glimpse-md-render * { box-sizing: border-box; }');
@@ -140,9 +147,15 @@ check('host rules unchanged; no render rules left in injected array', () => {
   assert.strictEqual([...cssRules(hostCss), ...rowRules].join('\n'), fixture.hostCss);
   assert(!/glimpse-md-dock-render|glimpse-md-render|glimpse-dock-src-hit/.test(hostCss));
 });
-check('render class, retained ID, inline host geometry', () => {
-  assert(client.includes("render.id = 'glimpse-md-dock-render';\n    render.classList.add('glimpse-md-render');"));
-  for (const s of ["render.style.flex = '1 1 auto'", "render.style.overflowY = 'auto'", "render.style.overflowX = 'auto'", "render.style.padding = '10px 14px'", "render.style.minHeight = '60px'"]) assert(client.includes(s), s);
+check('render class, retained ID, host geometry in the stylesheet', () => {
+  // The Reader's document pane is built by glimpse-ui.js and keeps the retained
+  // id + the renderer's scope class; its geometry moved from inline styles to
+  // glimpse-ui.css (.nx-render) with "The Rail".
+  assert(ui.includes("el('div', 'nx-render glimpse-md-render')"));
+  assert(ui.includes("render.id = 'glimpse-md-dock-render';"));
+  const uiCss = read('glimpse-ui.css');
+  assert(/\.nx-render \{[^}]*flex: 1 1 auto;[^}]*overflow: auto;/.test(uiCss), 'nx-render geometry');
+  assert(!client.includes("render.id = 'glimpse-md-dock-render'"), 'the client no longer builds the pane');
 });
 check('one transformation owner; client functions are delegates only', () => {
   for (const name of names.filter(n=>n !== 'composedContentToHtml')) {
