@@ -1566,7 +1566,8 @@ function lastStatus(calls) {
     // leg 3 deleted the dead widget/ribbon code (the Anchors popup, the slice
     // table + Apply dialog, the anchor-views family, the dock-side picker, the
     // ribbon toast shield) and the 25 beacon blocks that lived inside it.
-    eqJson(countOcc(clientSrc, '@beacon['), 245,
+    // JR4 adds seven entry-point beacons: raw list, visible poll, drawer-open render, Details request/reply/panel and late mutation reply.
+    eqJson(countOcc(clientSrc, '@beacon['), 252,
       'E2 adds NO beacon blocks (the helper is one step from its beaconed callers — curate; update this count when a later unit adds one)');
   }
 

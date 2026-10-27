@@ -154,6 +154,8 @@
         backLabel: 'Jobs',
         paras: Object.freeze([
           'Cartographer maps a repository into Workflowy, one node per file and symbol; its jobs run here with Cancel. The nodes cache is the snapshot every render reads; refresh it after editing Workflowy. Skip refreshes lets parallel runs share one cache. The Activity log keeps every status line.',
+          'The list polls only while this tab is visible; outcome labels distinguish completed with warnings or errors, and “N older jobs not shown” marks omitted history.',
+          'On a problem row, one Details click requests its errors, warnings and findings for this tab only; Load more reaches every problem row and item.',
         ]),
       }),
     ]),

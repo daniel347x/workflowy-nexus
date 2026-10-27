@@ -21,7 +21,8 @@ check('immutable pre-extraction oracle', () => {
   assert.strictEqual(sha(fixtureBytes), 'e07c2a2608df96366f4d37f56893541deae7c9b086cef80a8960469c3684c8fd');
   assert.strictEqual(fixture.provenance.commit, '8dd6e0f444e00c476bc912f50aa8d80cf0c76e3b');
   for (const [file, hash] of Object.entries(fixture.provenance.assets)) {
-    assert.strictEqual(sha(fs.readFileSync(path.join(dir, file))), hash, file);
+    // Git stores LF; normalize checkout CRLF for source assets only, not the oracle.
+    assert.strictEqual(sha(read(file).replace(/\r\n/g, '\n')), hash, file);
   }
 });
 const context = vm.createContext({console:{log(){},warn(){}}});

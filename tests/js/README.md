@@ -7,6 +7,9 @@ The repo's dependency-free JavaScript harnesses live here:
 - `test_md_row_list_fixture.js` — shared row painter, real dock delegate and canonical-name alias against immutable pre-move DOM/event/reference/CSS data; one owner, guides, scope class and load order.
 - `test_lens_modal_parity.js` — LensSpec modal carrier/timeout parity.
 - `test_carto_heartbeat_widget.js` — compact CARTO heartbeat triage and old-payload compatibility.
+- `test_carto_jobs_twenty_tabs.js` — recorded daemon stream and 20 shipped-code page VMs; received/parsed bytes, list rebuilds, badge writes, visibility polling and legacy compatibility.
+- `test_carto_jobs_details.js` — one targeted request per click, complete problem paging, Run first, evidence-version notice and the existing copy/cancel/clear controls.
+- `test_carto_jobs_feedback.js` — CF-151 branches 1–3: launch reason, visible display failure with re-poll, and unknown mutation outcome with a retained late-reply hook.
 - `test_saved_tabs_export_import.js` — Saved Tabs (Tier-0) export/import pure functions: the one-payload-format assembly (`{alias,title,spec}` — no page url since U02; older url-carrying payloads still parse) byte-diffed against the 10 harvested tab specs, the 4-way row classification, tolerant import parse, label derivation, and the exact-match group_id pre-validation.
 - `test_saved_tabs_tier1.js` — Saved Tabs (Tier-1) file + Anchor-Dock routes: timestamped export filename, dock-run name identification (emoji/AP-ID strip, prefix match), created-date recency pick, tolerant (```json fence OR bare JSON, E3) payload extraction from composed markdown, last-used-dock localStorage round-trip, and static one-serializer / read-only-dock-route wiring locks.
 - `test_f12_force_override_popup.js` — U5 fail-closed override row: `dispatchF12RefreshAction` carries `force:true` only on an explicit force; `executeF12PopupAction`'s two-step in-popup confirm arms before dispatching; source-shape locks for the row's key/alwaysLast/confirmFirst wiring and the widened 0-9 key gates. Also drives the real key listeners (`initializeUuidHoverHelper`: one physical key is one press — the arming 0's keyup never confirms, repeats never act, a sub-menu never takes the opening key's release, keyup alone still works), `showF12ActionPopup`'s late bulk verdicts (never written into a sub-menu or a newer menu on the same node), and the F9 duplicate-heading picker (digit and click dispatch the chosen file/line before the state is cleared).
@@ -30,6 +33,12 @@ node tests/js/test_slice_group_durable_read.js
 node tests/js/test_project_maps_location_setting.js
 node tests/js/test_saved_tabs_drive.js
 node tests/js/test_saved_tabs_drive_ui.js
+```
+
+Run the three CARTO Jobs harnesses together through the receipt-backed wrapper from the repository root:
+
+```sh
+env -u WORKFLOWY_API_KEY -u WORKFLOWY_NEXUS_CONFIG -u WORKFLOWY_BROKER_TOKEN_FILE -u WORKFLOWY_MCP_BEARER -u WORKFLOWY_MCP_HTTP_DIAL_HOST python3 scripts/run_tests.py --files tests/js/test_carto_jobs_twenty_tabs.js tests/js/test_carto_jobs_details.js tests/js/test_carto_jobs_feedback.js
 ```
 
 Exit code 0 = all pass, 1 = failure. **Zero dependencies** — no npm install, no

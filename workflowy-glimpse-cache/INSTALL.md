@@ -65,7 +65,7 @@ If those work, you're done.
 
 ✅ **F2 / F3 / F8 / F9 / Ctrl+F10 / Ctrl+F12 gestures** on the node under the mouse: path copying, `#nexus--*` expansion, the Windsurf jump, marker tags, the Cartographer menus. **Ctrl+Shift+K** opens the command palette, **Alt+N** toggles the deck; every binding is editable on the Options page.
 
-✅ **Live Cartographer jobs** in the Jobs drawer (with a count badge on the rail), plus the Activity log of everything the extension reports.
+✅ **Live Cartographer jobs** in the Jobs drawer (with a count badge on the rail), plus the Activity log of everything the extension reports. The list polls only while this tab is visible, labels outcomes and says “N older jobs not shown” when history is omitted. One Details click on a problem row requests its errors, warnings and findings for this tab alone; Load more reaches the rest.
 
 ✅ **Graceful fallback**: if the extension isn't loaded or the MCP server isn't running, `workflowy_glimpse()` falls back to the API path automatically.
 
