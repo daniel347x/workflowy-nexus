@@ -366,6 +366,14 @@
     // (trimmed); the options page renders its full root->node path for
     // confirmation via the existing Show-Path logic.
     default_note_sessions_parent: '',
+    // project_maps_location: a Workflowy NODE POINTER where the user keeps a
+    // Project Map — the node's UUID, the 8-hex start of it, or an [ap:…]
+    // AP-ID. A pointer and nothing more: NEXUS never interprets, validates or
+    // requires anything inside that node, and what a Project Map holds (or how
+    // many there are) is entirely up to the user. Agents find it through
+    // system.config.get (project_maps_location). Empty string = none. Stored
+    // trimmed; never resolved here.
+    project_maps_location: '',
     // note_session_local_postfixes: the LOCAL-ANCHOR postfix words (stored as
     // bare words, no leading '--', no '#'; same parse/sanitize as the F8
     // postfix words via sanitizeF8PostfixWord). Joined to a base anchor tag as
@@ -1085,6 +1093,16 @@
         out.default_note_sessions_parent =
           typeof userSettings.default_note_sessions_parent === 'string'
             ? userSettings.default_note_sessions_parent.trim()
+            : '';
+      }
+      // Project Maps location. Same shape as default_note_sessions_parent:
+      // trim surrounding whitespace, store verbatim, empty = none. It is only
+      // a pointer — never resolved, validated or interpreted, here or
+      // anywhere server-side.
+      if (userSettings.project_maps_location !== undefined) {
+        out.project_maps_location =
+          typeof userSettings.project_maps_location === 'string'
+            ? userSettings.project_maps_location.trim()
             : '';
       }
       // LOCAL-ANCHOR postfix words. Accept array OR comma-separated string;

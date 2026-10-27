@@ -8,7 +8,7 @@
 (function() {
   'use strict';
 
-  const GLIMPSE_VERSION = '3.53.1';
+  const GLIMPSE_VERSION = '3.54.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2514,6 +2514,20 @@
                 typeof extensionSettings.archive_folder === 'string'
                   ? extensionSettings.archive_folder.trim()
                   : '',
+              // Default Markdown folder (the F12+4 standalone case): public
+              // through system.config.get. Trimmed; blank/absent -> null.
+              default_markdown_folder:
+                (typeof extensionSettings.default_markdown_folder === 'string'
+                  ? extensionSettings.default_markdown_folder.trim()
+                  : '') || null,
+              // Project Maps location: the user's Workflowy node pointer
+              // (UUID, 8-hex or [ap:…]). Public through system.config.get as
+              // project_maps_location — a pointer only, never resolved or
+              // interpreted. Trimmed; blank/absent -> null.
+              project_maps_location:
+                (typeof extensionSettings.project_maps_location === 'string'
+                  ? extensionSettings.project_maps_location.trim()
+                  : '') || null,
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(reply));

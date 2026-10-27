@@ -17424,15 +17424,25 @@ async def _system_broker_status_impl() -> dict:
 #   role=⚡ _system_config_get_impl(target_tab),
 #   slice_labels=nexus--mcp-api,nexus--config,
 #   kind=ast,
-#   comment=System-family public config read. Reuses the tab-agnostic extension-settings transport and the one slice-policy parser, then exposes canonical tags, Anchor Dock vocabulary/defaults, postfix words, global-never tags, and the default Markdown folder in one stable public shape.,
+#   comment=System-family public config read. Reuses the tab-agnostic extension-settings transport and the one slice-policy parser, then exposes canonical tags, Anchor Dock vocabulary/defaults, postfix words, global-never tags, the default Markdown folder and the Project Maps location pointer in one stable public shape. project_maps_location is the extension's trimmed pointer string, or null when unset/blank/absent (an older extension); nothing here resolves, validates or interprets it.,
 # ]
 async def _system_config_get_impl(target_tab: str | None = None) -> dict:
-    """Return the consolidated public NEXUS configuration shape."""
+    """Return the consolidated public NEXUS configuration shape.
+
+    ``project_maps_location`` is the user's Project Maps pointer as the tab
+    reported it: the trimmed non-blank string, else ``None``. It is a pointer
+    and nothing more — this read never resolves, validates or interprets it.
+    """
 
     anchor_tags, canonical_tags, default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
     operands = parse_slice_policy_config(reply)
+    project_maps_location = reply.get("project_maps_location")
+    if not isinstance(project_maps_location, str):
+        project_maps_location = None
+    else:
+        project_maps_location = project_maps_location.strip() or None
     return {
         "canonical_tags": list(canonical_tags),
         "anchor_dock_tags": list(anchor_tags),
@@ -17447,6 +17457,9 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
         "global_never_tags": list(operands["global_never_expand"]),
         "default_dock_parent_uuid": default_parent,
         "default_markdown_folder": reply.get("default_markdown_folder") or None,
+        # Project Maps pointer (extension option). Pointer semantics only: no
+        # resolution, validation, memory or refusal — unset/blank/absent -> null.
+        "project_maps_location": project_maps_location,
     }
 
 
@@ -17563,7 +17576,7 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="config.get",
             cache_backed=False,
-            summary="Read canonical tags, Dock settings (incl. favorite_dock_postfixes and deprecated_dock_postfixes), postfixes, and defaults.",
+            summary="Read canonical tags, Dock settings (incl. favorite_dock_postfixes and deprecated_dock_postfixes), postfixes, defaults, the default Markdown folder and the Project Maps location pointer (project_maps_location).",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={

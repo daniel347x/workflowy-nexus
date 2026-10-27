@@ -686,6 +686,21 @@ in Workflowy, and read one of its old handles — you should see the banner
 and the 📦 mark. Then run `system(verb='archives.list')`: the file shows
 as `active`.
 
+## Project Maps: a pointer in extension settings
+
+NEXUS does not own your Project Maps — it only remembers where they live.
+The GLIMPSE extension's **Project Maps location** option (Options → Note
+sessions and Anchor Docks, directly under the Default Note Sessions parent)
+takes one Workflowy node: its UUID, the 8-hex start of it, or an `[ap:…]`
+AP-ID. It is a pointer and nothing more. What goes into a Project Map, and
+how many you keep there, is entirely up to you.
+
+`system(verb='config.get')` returns the stored pointer as
+`project_maps_location` — the trimmed string, or `null` when unset — so an
+agent can look there at the start of a task and scripts can use the same
+value to find a project's map. NEXUS never resolves, validates or requires
+anything inside that node; leave the option blank to keep no location.
+
 ## Release notes
 
 **Export archives are readable (Archive Reads).** `node.export` archives

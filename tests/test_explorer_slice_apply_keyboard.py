@@ -49,8 +49,9 @@ def test_extension_versions_make_reload_provable() -> None:
     # console AND on chrome://extensions ('The Rail', ui-bakeoff/fable).
     # Re-pinned for the Rail's page-scroll fix (fix/rail-page-scroll): the push no longer
     # transforms <body> or hides <html>'s overflow.
-    assert "const GLIMPSE_VERSION = '3.53.1';" in source
-    assert manifest["version"] == "3.53.1"
+    # Re-pinned for the Project Maps location option (3.54.0).
+    assert "const GLIMPSE_VERSION = '3.54.0';" in source
+    assert manifest["version"] == "3.54.0"
 
 
 def test_no_early_keyboard_ingress_machinery_remains() -> None:

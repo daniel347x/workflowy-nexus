@@ -483,6 +483,21 @@
             error rather than guessing a location.
           </div>
           <div class="setting-help path" id="default-note-sessions-parent-path"></div>
+          <div class="setting-row">
+            <label for="project-maps-location">Project Maps location</label>
+            <input id="project-maps-location" type="text" spellcheck="false"
+                   placeholder="a Workflowy node: UUID, 8-hex or [ap:…]" />
+          </div>
+          <div class="setting-help">
+            Where you keep your Project Maps: a Workflowy node (its UUID, the
+            8-hex start of it, or an <code>[ap:…]</code> AP-ID). It is a pointer
+            and nothing more. Agents read it through
+            <code>system.config.get</code> (<code>project_maps_location</code>),
+            and you can tell an agent to look there; scripts may use it to find
+            a project's map. What goes into a Project Map, and how many you keep
+            there, is entirely up to you: NEXUS never interprets, validates or
+            requires anything inside it. Leave blank for none.
+          </div>
         </section>
       </main>
     </div>

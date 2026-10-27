@@ -80,6 +80,7 @@ def test_config_get_shapes_extension_settings_and_policy(monkeypatch):
         "note_session_local_postfixes": ["local", "nested"],
         "default_note_sessions_parent": "PARENT",
         "default_markdown_folder": "C:/notes",
+        "project_maps_location": "  [ap:PMAPS1]  ",
         "f8_postfix_auto_expand": "open",
         "f8_postfix_suppress": "hide",
         "f8_postfix_deprecated": "old",
@@ -113,7 +114,35 @@ def test_config_get_shapes_extension_settings_and_policy(monkeypatch):
         "global_never_tags": ["wfy-suppress"],
         "default_dock_parent_uuid": "PARENT",
         "default_markdown_folder": "C:/notes",
+        # The Project Maps location is a pointer: the extension's trimmed
+        # string, verbatim (never resolved or validated).
+        "project_maps_location": "[ap:PMAPS1]",
     }
+
+    # Unset/older-extension shapes all collapse to a null pointer: a missing
+    # key, an empty string, whitespace only, and a non-string value.
+    for patch in (
+        {},
+        {"project_maps_location": ""},
+        {"project_maps_location": "   "},
+        {"project_maps_location": 42},
+    ):
+        async def resolve_variant(target_tab, _patch=patch):
+            assert target_tab == "tab-a"
+            variant = dict(raw)
+            variant.pop("project_maps_location", None)
+            variant.update(_patch)
+            return (
+                list(variant["note_session_tags"]),
+                list(variant["global_tags"]),
+                variant["default_note_sessions_parent"],
+                variant,
+            )
+
+        monkeypatch.setattr(server, "_resolve_note_session_config", resolve_variant)
+        variant_result = asyncio.run(server._system_config_get_impl("tab-a"))
+        assert variant_result["project_maps_location"] is None
+        assert variant_result["default_markdown_folder"] == "C:/notes"
 
 
 def test_legacy_ping_delegate_matches_system_ping(monkeypatch):

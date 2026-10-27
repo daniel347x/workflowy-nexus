@@ -76,6 +76,10 @@ const globalTagsInput = document.getElementById('global-tags');
 const defaultNoteSessionsParentInput = document.getElementById('default-note-sessions-parent');
 const defaultNoteSessionsParentActivateBtn = document.getElementById('default-note-sessions-parent-activate');
 const defaultNoteSessionsParentPathEl = document.getElementById('default-note-sessions-parent-path');
+// Project Maps location: a Workflowy node pointer (UUID, 8-hex or [ap:…]) —
+// stored verbatim and read back through system.config.get. No Activate and no
+// validation: NEXUS never interprets what is inside the node.
+const projectMapsLocationInput = document.getElementById('project-maps-location');
 // Placeholder alias used purely to illustrate the composed title in the
 // options-page live example (the real alias is per-tab and lives in the
 // Workflowy tab's sessionStorage, which the options page cannot see).
@@ -239,6 +243,9 @@ function renderSettings() {
   }
   if (defaultNoteSessionsParentInput) {
     defaultNoteSessionsParentInput.value = currentSettings.default_note_sessions_parent || '';
+  }
+  if (projectMapsLocationInput) {
+    projectMapsLocationInput.value = currentSettings.project_maps_location || '';
   }
   if (glimpseUiThemeInput) {
     const t = String(currentSettings.glimpse_ui_theme || 'auto');
@@ -742,6 +749,21 @@ if (defaultNoteSessionsParentInput) {
       defaultNoteSessionsParentInput.blur();
       // Enter doubles as Activate for convenience.
       activateDefaultNoteSessionsParentPath();
+    }
+  });
+}
+
+if (projectMapsLocationInput) {
+  // Project Maps location. Same commit-trim-store shape as the archive folder:
+  // persist the raw field value on change (mergeExtensionSettings trims it),
+  // empty allowed = no Project Maps node configured. No Activate, no
+  // resolution and no validation — the value is a pointer, nothing more.
+  projectMapsLocationInput.addEventListener('change', () => {
+    persistSettings({ project_maps_location: projectMapsLocationInput.value });
+  });
+  projectMapsLocationInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      projectMapsLocationInput.blur();
     }
   });
 }
