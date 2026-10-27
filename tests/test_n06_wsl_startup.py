@@ -1,4 +1,8 @@
-"""T03/E6: kernel-specific refusal, early entries and narrow suite override."""
+"""T03/E6: kernel-specific refusal, early entries and narrow suite override.
+
+Entries run in private Scenario roots and ports; their waits are hang guards,
+not idle-machine speed thresholds.
+"""
 
 from __future__ import annotations
 
@@ -99,7 +103,6 @@ def test_override_is_exact_and_warning_once(monkeypatch, capsys, value):
         assert capsys.readouterr().err.strip() == WSL.format(component="full server")
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("entry,component", [
     ("wsl-cli-http", "full server"), ("wsl-cli-stdio", "full server"),
     ("wsl-package", "full server"), ("wsl-direct", "full server"),
@@ -117,7 +120,6 @@ def test_wsl_entries_refuse_before_any_startup(entry, component):
     assert not Path(scenario.env["WORKFLOWY_BROKER_TOKEN_FILE"]).exists()
 
 
-@pytest.mark.timing
 def test_exact_override_still_loses_to_real_held_guard():
     scenario = Scenario.create()
     holder = scenario.start("holder", fault="model_wsl")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import copy
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
@@ -235,11 +236,38 @@ def _negative_offenders(sources):
 
 
 def _without_docstrings(node):
-    node = copy.deepcopy(node)
-    for part in ast.walk(node):
-        if isinstance(part, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and part.body and isinstance(part.body[0], ast.Expr) and isinstance(part.body[0].value, ast.Constant) and isinstance(part.body[0].value.value, str):
-            part.body.pop(0)
-    return ast.dump(node)
+    """The same AST dump, copying only paths that actually lose a docstring.
+
+    Never mutate the caller's AST. A full deepcopy of every definition made
+    every one-file negative repeat most of server.py's allocation work.
+    """
+    scopes = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def strip(part):
+        updates = {}
+        for field, original in ast.iter_fields(part):
+            if isinstance(original, ast.AST):
+                value = strip(original)
+                if value is not original:
+                    updates[field] = value
+            elif isinstance(original, list):
+                children = original
+                if field == "body" and isinstance(part, scopes) and children \
+                        and isinstance(children[0], ast.Expr) \
+                        and isinstance(children[0].value, ast.Constant) \
+                        and isinstance(children[0].value.value, str):
+                    children = children[1:]
+                value = [strip(child) if isinstance(child, ast.AST) else child for child in children]
+                if children is not original or any(a is not b for a, b in zip(value, original)):
+                    updates[field] = value
+        if not updates:
+            return part
+        clone = copy.copy(part)
+        for field, value in updates.items():
+            setattr(clone, field, value)
+        return clone
+
+    return ast.dump(strip(node))
 
 
 UNCHANGED_FILES = (
@@ -715,8 +743,49 @@ def _cpu_definition_inventory_offenders(sources):
     return sorted(current ^ declared)
 
 
+# @beacon[
+#   id=nexus-tests@preservation_sites,
+#   slice_labels=mci-harness,
+#   kind=ast,
+#   comment=Memoizes immutable per-file lock and enforcement facts by exact source text and skip sets; source-copy damage is always a different key and no AST is shared.,
+# ]
+@lru_cache(maxsize=256)
+def _preservation_sites(path, source, governance_deletions, markers):
+    """One file's unchanged scan, cached as tuples/strings, never mutable ASTs."""
+    coherence_calls, n03_dirt_calls, os_authority_calls, toctou, enforced = [], [], [], [], []
+    os_authority_callers = {(PACKAGE + "server_bootstrap.py", "acquire_single_writer_guard")}
+    tree = ast.parse(source)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for node, owner in _walk(tree):
+        if path == PACKAGE + "carto_job_governance.py" and owner.split(".", 1)[0] in governance_deletions:
+            continue
+        if owner.split(".", 1)[0] in markers and path == SERVER:
+            continue
+        if isinstance(node, ast.Call):
+            leaf = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            if leaf == "coherence_lock_async":
+                calls = n03_dirt_calls if (path, owner) == (
+                    PACKAGE + "coherence/transition_create.py", "record_external_additions"
+                ) else coherence_calls
+                calls.append((path, owner, ast.dump(node)))
+            if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (path, owner) in os_authority_callers:
+                os_authority_calls.append((path, owner, leaf, ast.dump(node)))
+            if path == EP and owner == "publish_epoch" and leaf == "validate_snapshot_lineage":
+                cursor, under_lock = node, False
+                while cursor in parents:
+                    cursor = parents[cursor]
+                    if isinstance(cursor, ast.AsyncWith):
+                        under_lock |= any("coherence_lock_async" in ast.unparse(item.context_expr) for item in cursor.items)
+                toctou.append((leaf, under_lock, ast.dump(node)))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Compare, ast.keyword)):
+            dumped = ast.dump(node)
+            if "coherence_mode" in dumped and "'enforced'" in dumped:
+                enforced.append((path, owner, dumped))
+    return tuple(tuple(rows) for rows in (coherence_calls, n03_dirt_calls, os_authority_calls, toctou, enforced))
+
+
 def _preservation_parts(sources):
-    """Text pins are BASE bytes; AST pins permit only sanctioned dated prose."""
+    """Keep all BASE pins; reuse only unchanged per-file syntax-scan facts."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
     # 2B-2 normalizes exactly the named mutation_locks/config definitions and
     # module constants from BASE: every other definition keeps its BASE bytes,
@@ -818,41 +887,15 @@ def _preservation_parts(sources):
     # §14 A 930 / §6.2.1: the in-process coherence facade keeps its exact held
     # spans; the two OS-acquisition context wrappers retire with their last
     # caller; the retained OS authority has only the N06 singleton guard.
-    OS_AUTHORITY_CALLERS = {
-        (PACKAGE + "server_bootstrap.py", "acquire_single_writer_guard"),
-    }
+    skip_governance, skip_markers = frozenset(CUT2B_GOVERNANCE_DELETIONS), frozenset(MARKERS)
     for path, source in sources.items():
         if not path.startswith(PACKAGE):
             continue
         if path in {PACKAGE + "coherence/adoption.py", PACKAGE + "weave_worker.py"}:
             continue
-        tree = ast.parse(source)
-        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-        for node, owner in _walk(tree):
-            if path == gov_path and owner.split(".", 1)[0] in CUT2B_GOVERNANCE_DELETIONS:
-                continue
-            if owner.split(".", 1)[0] in MARKERS and path == SERVER:
-                continue
-            if isinstance(node, ast.Call):
-                leaf = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                if leaf == "coherence_lock_async":
-                    calls = n03_dirt_calls if (path, owner) == (
-                        PACKAGE + "coherence/transition_create.py", "record_external_additions"
-                    ) else coherence_calls
-                    calls.append((path, owner, ast.dump(node)))
-                if leaf in {"acquire_os_lock", "acquire_os_lock_async"} and (path, owner) in OS_AUTHORITY_CALLERS:
-                    os_authority_calls.append((path, owner, leaf, ast.dump(node)))
-                if path == EP and owner == "publish_epoch" and leaf == "validate_snapshot_lineage":
-                    cursor, under_lock = node, False
-                    while cursor in parents:
-                        cursor = parents[cursor]
-                        if isinstance(cursor, ast.AsyncWith):
-                            under_lock |= any("coherence_lock_async" in ast.unparse(item.context_expr) for item in cursor.items)
-                    toctou.append((leaf, under_lock, ast.dump(node)))
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Compare, ast.keyword)):
-                dumped = ast.dump(node)
-                if "coherence_mode" in dumped and "'enforced'" in dumped:
-                    enforced.append((path, owner, dumped))
+        facts = _preservation_sites(path, source, skip_governance, skip_markers)
+        for destination, rows in zip((coherence_calls, n03_dirt_calls, os_authority_calls, toctou, enforced), facts):
+            destination.extend(rows)
     parts["coherence async lock sites"] = repr(sorted(coherence_calls))
     parts["N03 exact external dirt lock site"] = repr(sorted(n03_dirt_calls))
     parts["retained OS-lock authority calls"] = repr(sorted(os_authority_calls))

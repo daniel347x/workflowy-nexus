@@ -1153,7 +1153,9 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
     """§9.6 real-clock Cartesian workload; thresholds are TEST assertions only.
 
     Existing boundary acquisition is measured, not cache construction/adoption
-    or fake HTTP. One-region edit and three-region MOVE use depth64 keys;
+    or fake HTTP. Reuse one deep-frozen account view per size, but give every
+    cell its own publisher, lookup counters, holders and root. One-region edit
+    and three-region MOVE use depth64 keys;
     holders cycle E/C/S on 100 disjoint depth64 branches. The 0/12/100
     claim-count dimension is INERT legacy on-disk fixture bytes written by
     this test itself: the deleted memo observer is gone, so those artifacts
@@ -1180,14 +1182,17 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
     lookups_by_cell = {}
     for size in (38_700, 100_000):
         rows, branches = large_region_tree(size)
+        seed_client = make_boundary_capable(SimpleNamespace(), nodes=rows)
+        pristine_view = seed_client._cache_view_publisher.capture()
         for count_regions in (1, 3):
             for count_holders in (0, 12, 100):
                 for count_claims in (0, 12, 100):
                     root = tmp_path / f"{size}-{count_regions}-{count_holders}-{count_claims}"
                     client = SimpleNamespace(api_key="n05-cost-fake-key",
                         _write_governor=SimpleNamespace(paths=SimpleNamespace(jobs_root=root, account_scope_id=ACCOUNT_A)))
-                    make_boundary_capable(client, nodes=rows)
+                    make_boundary_capable(client)
                     publisher = client._cache_view_publisher
+                    publisher.publish(pristine_view)
                     view = publisher.capture()
                     counted_map = LookupOnlyMap(view.nodes_by_id)
                     # The frozen original records stay frozen. Only the read

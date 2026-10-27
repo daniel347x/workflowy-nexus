@@ -1505,9 +1505,9 @@ def qualified_definitions(source):
     return result
 
 
-def definition_record(source, qualname):
-    """Use the existing J UTF-8 normalized-line hash convention."""
-    node = qualified_definitions(source)[qualname]
+def definition_record(source, qualname, *, definitions=None):
+    """The same J line/body/AST hashes, optionally using this call's parsed map."""
+    node = (qualified_definitions(source) if definitions is None else definitions)[qualname]
     lines = source.splitlines(keepends=True)
     digest = lambda value: hashlib.sha256(value.encode("utf-8")).hexdigest()
     return {
@@ -1524,13 +1524,17 @@ def j_sources():
 
 
 def verify_j_pins(sources):
-    """These independent BASE pins cannot be weakened by editing the manifest."""
+    """Check every independent BASE pin, parsing each source once per call."""
     if os.environ.get("CUT2B_NEUTRALIZE_J_PINS"):
         return  # Test-only fence sensitivity; never product source execution.
     assert len(J_PINS) == 14 + 3
+    definitions = {}
     for key, expected in J_PINS.items():
         alias, qualname = key.split(".", 1)
-        actual = definition_record(sources[ALIASES[alias]], qualname)
+        path = ALIASES[alias]
+        if path not in definitions:
+            definitions[path] = qualified_definitions(sources[path])
+        actual = definition_record(sources[path], qualname, definitions=definitions[path])
         assert actual["body_sha256"] == expected, f"J independent body pin: {key}"
         if key == "cjg.launch_carto_refresh_job":
             assert actual["sha256"] == J_LAUNCHER_FULL, f"J launcher full-definition pin: {key}"
@@ -1541,12 +1545,14 @@ def verify_j_register(sources, manifest):
 
     Definition ranges are evidence coordinates, never identity: an unrelated
     insertion must not invalidate unchanged full-source/body/AST hashes.
+    Parse each file once per call, keeping source-copy mutants independent.
     """
     if os.environ.get("CUT2B_NEUTRALIZE_J_REGISTER"):
         return  # Test-only fence sensitivity; never a production exception policy.
     assert len(manifest["protected"]) == 17
     assert ALIASES["ww"] not in sources, "retired worker file is present"
     pipeline = qualified_definitions(sources[ALIASES["mgp"]])
+    definitions = {ALIASES["mgp"]: pipeline}
     assert "_launch_phase8_refresh_via_authority" not in pipeline, "retired phase8 launcher is present"
     for row in manifest["protected"]:
         key, current = row["key"], row["versions"]["merged"]
@@ -1554,7 +1560,10 @@ def verify_j_register(sources, manifest):
             assert current == {"present": False}, key
             continue
         assert current["present"], key
-        actual = definition_record(sources[row["file"]], current["qualname"])
+        path = row["file"]
+        if path not in definitions:
+            definitions[path] = qualified_definitions(sources[path])
+        actual = definition_record(sources[path], current["qualname"], definitions=definitions[path])
         for field in ("qualname", "body_sha256", "sha256", "ast_sha256"):
             assert current[field] == actual[field], (key, field)
         if key in J_CHANGED:

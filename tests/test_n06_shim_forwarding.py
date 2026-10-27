@@ -2,7 +2,9 @@
 
 Pure attach schedules use a fake negotiation/transport, not fake forwarding.
 The real-SDK tests separately prove ProxyTool conversion and request isolation.
-The old/new *process* upgrade and cold-start measurements remain separate.
+The old/new *process* upgrade witnesses remain separate. The cold-start
+measurement and 100ms proxy-timeout witness stay serial; other real-SDK session
+witnesses use private Scenario roots/ports with hang guards, not elapsed thresholds.
 """
 from __future__ import annotations
 
@@ -316,7 +318,6 @@ def test_real_proxy_preserves_typed_failure_before_forward_and_recovers_next_cal
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_downstream_cancellation_logs_unknown_without_cancelling_accepted_body(monkeypatch, capsys, isolated_environment):
     async def run():
         value = state(isolated_environment)
@@ -941,7 +942,6 @@ def test_resource_prompt_not_sent_error_is_preserved_and_loss_is_unknown(monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_two_real_downstream_sessions_with_equal_ids_never_cross_replies(monkeypatch, isolated_environment):
     async def run():
         value = state(isolated_environment)

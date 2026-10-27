@@ -267,6 +267,84 @@ def test_parse_failed_tests_is_empty_on_a_green_run() -> None:
     assert rt.parse_failed_tests("3835 passed, 4 skipped in 40.00s\n") == []
 
 
+def test_duration_tables_sum_all_phases_and_preserve_parameter_ids() -> None:
+    output = (
+        "================ slowest durations ================\n"
+        "3.25s call     tests/test_a.py::test_one[value with spaces]\n"
+        "0.12s setup    tests/test_a.py::test_one[value with spaces]\n"
+        "0.03s teardown tests/test_a.py::test_one[value with spaces]\n"
+        "0.00s call     tests/test_a.py::test_two\n"
+        "1.50s call     tests/test_b.py::TestB::test_three\n"
+        "3 passed in 4.00s\n"
+    )
+    tests, files = rt.parse_durations(output)
+    assert tests == {
+        "tests/test_a.py::test_one[value with spaces]": 3.4,
+        "tests/test_a.py::test_two": 0.0,
+        "tests/test_b.py::TestB::test_three": 1.5,
+    }
+    assert files == {"tests/test_a.py": 3.4, "tests/test_b.py": 1.5}
+
+
+def test_duration_parser_ignores_captured_output_and_uses_last_terminal_table() -> None:
+    output = (
+        "999.00s call tests/test_invented.py::not_a_duration\n"
+        "================ slowest 1 durations ================\n"
+        "100.00s call tests/test_nested_run.py::not_this_pass\n"
+        "captured output ends here\n"
+        "================ slowest durations ================\n"
+        "0.01s call tests/test_real.py::test_result\n"
+        "================ short test summary info ================\n"
+        "FAILED tests/test_real.py::test_result - AssertionError\n"
+    )
+    assert rt.parse_durations(output) == (
+        {"tests/test_real.py::test_result": 0.01}, {"tests/test_real.py": 0.01},
+    )
+    assert rt.parse_durations("1 passed in 0.01s\n") == ({}, {})
+    assert rt.parse_durations("no tests ran in 0.01s\n") == ({}, {})
+
+
+@pytest.mark.parametrize("arguments, markers", [
+    ([], ["not timing", "timing"]),
+    (["--tier", "fast"], ["not timing"]),
+    (["--files", "tests/test_new.py"], [None]),
+    (["--serial"], [None]),
+])
+def test_new_timing_tests_keep_the_existing_pass_and_seed_policy(
+    temp_repo, monkeypatch, arguments, markers,
+):
+    (temp_repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["timing: serial performance witnesses"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(rt, "repo_root", lambda: temp_repo)
+    calls = []
+
+    def fake_run_pytest(py, args, cwd, extra_env=None):
+        calls.append((args, extra_env))
+        return 0, (
+            "================ slowest durations ================\n"
+            "0.25s call tests/test_new.py::test_new\n"
+            "1 passed in 0.25s\n"
+        ), 0.25
+
+    monkeypatch.setattr(rt, "run_pytest", fake_run_pytest)
+    assert rt.main(["--in-place", *arguments]) == 0
+    assert [args[args.index("-m") + 1] if "-m" in args else None for args, _ in calls] == markers
+    for (args, env), marker in zip(calls, markers):
+        assert "--durations=0" in args and "--durations-min=0" in args
+        if marker == "timing":
+            assert "-n" not in args and "--dist" not in args
+            assert env == {"PYTHONHASHSEED": "0"}
+        else:
+            assert env is None
+    receipt = rt.load_receipt(temp_repo)
+    assert receipt["test_durations_s"]["parallel"] == {"tests/test_new.py::test_new": 0.25}
+    assert receipt["test_durations_s"]["timing"] == (
+        {"tests/test_new.py::test_new": 0.25} if "timing" in markers else {}
+    )
+
+
 def test_window_keeps_the_newest_n_and_mirrors_the_newest(temp_repo: Path) -> None:
     for i in range(12):
         receipt = _green_receipt(temp_repo)
@@ -639,18 +717,30 @@ def test_main_files_mixed_py_and_js_partitions_targets(
 
     def fake_run_pytest(py, args, cwd, extra_env=None):
         calls.append(list(args))
-        return 0, "2 passed in 0.01s\n", 0.01
+        return 0, (
+            "================ slowest durations ================\n"
+            "0.02s call tests/test_a.py::test_one\n"
+            "0.01s setup tests/test_a.py::test_one\n"
+            "0.00s call tests/test_a.py::test_two\n"
+            "2 passed in 0.05s\n"
+        ), 0.05
 
     monkeypatch.setattr(rt, "run_pytest", fake_run_pytest)
     assert rt.main(["--in-place", "--files", "tests/test_a.py", rel]) == 0
     assert len(calls) == 1
     assert "tests/test_a.py" in calls[0]
     assert rel not in calls[0]  # the .js target never reaches pytest
+    assert "--durations=0" in calls[0] and "--durations-min=0" in calls[0]
     receipt = rt.load_receipt(temp_repo)
     assert receipt["passed"] == 3  # 2 pytest + 1 node harness
     assert receipt["failed"] == 0 and receipt["pytest_exit"] == 0
     assert "pytest" in receipt["command"] and rel in receipt["command"]
     assert " ; " in receipt["command"]  # both invocations named
+    assert receipt["file_durations_s"] == {"parallel": {"tests/test_a.py": 0.03}, "timing": {}}
+    assert receipt["test_durations_s"]["parallel"] == {
+        "tests/test_a.py::test_one": 0.03, "tests/test_a.py::test_two": 0.0,
+    }
+    assert "slowest files (parallel, summed phase seconds)" in capsys.readouterr().out
 
 
 def test_main_files_js_without_node_fails_closed(

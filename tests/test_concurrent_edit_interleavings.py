@@ -1,4 +1,8 @@
-"""N02 family interleavings through real client/sender, regions and dispatch."""
+"""N02 family interleavings through real client/sender, regions and dispatch.
+
+The N02 controlled-cost witness counts GETs and advances the governor's fake
+clock, so it does not depend on idle-machine speed.
+"""
 
 import asyncio
 import json
@@ -255,7 +259,6 @@ def test_family_interleaving(tmp_path, monkeypatch, isolated_neutralization, cas
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_n02_one_direct_get_increment(tmp_path, capsys):
     """Controlled transport cost, not a live probe or a wall-clock product bound."""
     import statistics

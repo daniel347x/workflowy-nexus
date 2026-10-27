@@ -1,7 +1,9 @@
 """N06 T04/T05: real source ordering and actual artifact hook, isolated installs.
 
-No daemon/shim/broker is started here. N06_TEST_MUTATION is test-only and
-provides the explicit red probes recorded in the implementation Result.
+No daemon/shim/broker is started here. Real builds use tmp_path fixtures with
+fixed source timestamps, so their subprocess bounds are hang guards rather than
+idle-machine speed thresholds. N06_TEST_MUTATION is test-only and provides the
+explicit red probes recorded in the implementation Result.
 """
 
 from __future__ import annotations
@@ -325,7 +327,6 @@ def _build(root, target, destination):
     return destination / result.stdout.strip().splitlines()[-1]
 
 
-@pytest.mark.timing
 def test_actual_hook_wheel_sdist_and_no_git_rebuild_preserve_source_identity(tmp_path):
     root, commit = _build_fixture(tmp_path)
     expected = {"SOURCE_COMMIT": commit, "SOURCE_COMMIT_TIME": SOURCE_TIME, "SOURCE_IDENTITY_KIND": "git", "SOURCE_IDENTITY_SCHEMA": 1}
@@ -360,7 +361,6 @@ def test_actual_hook_wheel_sdist_and_no_git_rebuild_preserve_source_identity(tmp
     assert _command(["git", "status", "--porcelain", "--untracked-files=no"], root).stdout == ""
 
 
-@pytest.mark.timing
 def test_actual_hook_dirty_and_sourceless_builds_are_honest_and_do_not_fail(tmp_path):
     root, _ = _build_fixture(tmp_path)
     (root / "src/workflowy_mcp/__init__.py").write_text('__version__ = "1.0.1"\n# fixture dirty\n', encoding="utf-8")
@@ -410,7 +410,6 @@ def test_hook_staging_and_finalization_failure_cannot_fail_build(monkeypatch, ca
     assert "WARNING:" in capsys.readouterr().err
 
 
-@pytest.mark.timing
 def test_actual_build_survives_hook_error_with_no_generated_identity(tmp_path):
     root, _ = _build_fixture(tmp_path)
     hook = root / "hatch_build.py"

@@ -1,7 +1,10 @@
 """CUT-G1 E1/E5: real package dispatch and shim body, isolated from all services.
 
-CUT_G1_TEST_MUTATION is a test-only source-overlay selector for archived red
-receipts. It has no production reader and never changes the working source.
+These are process/event witnesses: every real entry runs in a private Scenario
+root and port, and its subprocess wait is a hang guard, never an elapsed
+acceptance threshold. CUT_G1_TEST_MUTATION is a test-only source-overlay
+selector for archived red receipts. It has no production reader and never
+changes the working source.
 """
 from __future__ import annotations
 
@@ -211,19 +214,16 @@ def assert_clean_shim(value, wsl=False):
     assert names.count("probe") == (1 if wsl else 0)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("wsl", [False, True])
 def test_main_empty_argv_runs_real_shim_path(wsl):
     assert_clean_shim(entry_case(wsl=wsl), wsl)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("wsl", [False, True])
 def test_package_module_empty_argv_runs_real_shim_path(wsl):
     assert_clean_shim(entry_case(wsl=wsl, module=True), wsl)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize(("explicit", "env", "expected", "warn"), [
     (None, None, "shim", False), (None, "", "shim", False), (None, " \t", "shim", False),
     ("", "stdio", "shim", False), (" \t", "http", "shim", False),
@@ -251,7 +251,6 @@ def test_transport_selection_cli_env_and_warnings(explicit, env, expected, warn)
         assert ["full-run", expected] in value["events"] and "shim-entry" not in kinds(value)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 @pytest.mark.parametrize("via_env", [False, True])
 @pytest.mark.parametrize("wsl", [False, True])
@@ -266,7 +265,6 @@ def test_explicit_full_modes_dispatch_after_refusal(transport, via_env, wsl):
         assert value["events"] == [["refusal", "full server"], ["server-import"], ["full-run", transport]], "full dispatch order"
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("dial_fallback", [False, True])
 def test_shim_http_flags_preserve_resolver_precedence(dial_fallback):
     # Only no-network recorders see these values; every real socket is forbidden.
@@ -278,7 +276,6 @@ def test_shim_http_flags_preserve_resolver_precedence(dial_fallback):
     assert value["exception"] is None and ["proxy-run", "stdio"] in value["events"]
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("wsl", [False, True])
 def test_default_wsl_unreachable_has_native_host_remedy(wsl):
     value = entry_case(wsl=wsl, ready=False)
@@ -294,7 +291,6 @@ def test_default_wsl_unreachable_has_native_host_remedy(wsl):
         assert expected.error == {"code": "daemon_unavailable", "message": f"Workflowy daemon is not reachable at {url}; this shim cannot start it on that host OS. Start the native-host shim with workflowy-mcp-shim. No local full-server fallback was attempted.", "retryable": True, "retry_after": 30, "outcome": "not_sent", "recovery": "start_native_host_shim"}
 
 
-@pytest.mark.timing
 def test_help_starts_nothing():
     value = entry_case(argv=("--help",))
     assert value["events"] == [], "help reached dispatch/import/I/O"

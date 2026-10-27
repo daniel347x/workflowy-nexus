@@ -2,6 +2,8 @@
 
 Clock jumps advance the attempt deadline, never lower the production floor.
 The process overlays keep the real package entry, guard, lifecycle and runner.
+Every process/event witness here is event-driven in a private Scenario root and
+port, and its wait is a hang guard, not an idle-machine speed threshold.
 """
 
 from __future__ import annotations
@@ -211,7 +213,6 @@ def test_drain_bound_is_lengthen_only_with_disabled_call_timeout(drain, call, re
         assert "Active work will never be cancelled by this bound." in warning.message
 
 
-@pytest.mark.timing
 def test_drain_reserves_before_await_retains_cancelled_waiter_and_rejects_new_body():
     async def run():
         exits, effects = [], []
@@ -250,7 +251,6 @@ def test_drain_reserves_before_await_retains_cancelled_waiter_and_rejects_new_bo
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_actual_sdk_peer_cancellation_cannot_cancel_admitted_body():
     async def run():
         effects, exits, startups = [], [], []
@@ -292,7 +292,6 @@ def test_actual_sdk_peer_cancellation_cannot_cancel_admitted_body():
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_actual_governor_wait_send_and_publication_stay_in_the_same_admitted_operation(monkeypatch, isolated_controller_environment):
     """A real ticket wait with no key yet cannot fall between drain counters."""
     from coherence_harness import make_boundary_capable
@@ -366,7 +365,6 @@ def test_actual_governor_wait_send_and_publication_stay_in_the_same_admitted_ope
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_registered_prepared_task_enters_its_own_boundary_after_drain_begins():
     async def run():
         exits = []
@@ -391,7 +389,6 @@ def test_registered_prepared_task_enters_its_own_boundary_after_drain_begins():
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_cancel_before_waiter_first_instruction_still_keeps_reserved_body():
     async def run():
         exits = []
@@ -434,7 +431,6 @@ def test_failed_coordinator_schedule_restores_service_without_leaking_coroutine(
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_job_registered_before_coordinator_first_step_gets_one_stop_and_join_waits():
     async def run():
         requested, exits = [], []
@@ -464,7 +460,6 @@ def test_job_registered_before_coordinator_first_step_gets_one_stop_and_join_wai
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_registered_refresh_recovery_handoff_remains_counted_after_pointer_clears(monkeypatch):
     from workflowy_mcp import server
 
@@ -513,7 +508,6 @@ def test_registered_refresh_recovery_handoff_remains_counted_after_pointer_clear
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_restart_stop_hook_never_clears_an_already_observed_boundary(monkeypatch):
     from workflowy_mcp import server
 
@@ -535,7 +529,6 @@ def test_restart_stop_hook_never_clears_an_already_observed_boundary(monkeypatch
     asyncio.run(run())
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("groups", [1, 2])
 def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_release(monkeypatch, isolated_controller_environment, groups):
     from pathlib import Path
@@ -709,7 +702,6 @@ def test_finalizer_default_and_explicit_boundary_persist_before_release(monkeypa
     assert not hasattr(gov, "allow_legacy_cancelled")
 
 
-@pytest.mark.timing
 def test_probe_alone_blocks_exit_until_authority_reports_clear():
     async def run():
         held, exits = [True], []
@@ -831,7 +823,6 @@ def test_owned_runner_uses_real_host_policy_lifespan_and_no_grace_cut(monkeypatc
     assert observed["app"]["stateless_http"] is True and observed["teardown"]
 
 
-@pytest.mark.timing
 def test_expiry_restores_running_keeps_work_and_one_deadline_for_twenty_joiners(monkeypatch):
     async def run():
         clock, exits = Clock(), []
@@ -879,7 +870,6 @@ def test_expiry_restores_running_keeps_work_and_one_deadline_for_twenty_joiners(
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_independent_child_reserved_during_drain_survives_parent_and_finally():
     async def run():
         ctl = controller(exit_callback=lambda: exits.append("exit"))
@@ -920,7 +910,6 @@ def test_independent_child_reserved_during_drain_survives_parent_and_finally():
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_an_inherited_token_is_not_authority_for_an_independent_task():
     async def run():
         ctl = controller(exit_callback=lambda: None)
@@ -944,7 +933,6 @@ def test_an_inherited_token_is_not_authority_for_an_independent_task():
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_probe_and_background_finalization_are_not_replaced_by_status_strings(capsys):
     async def run():
         clock, exits, states = Clock(), [], {"held": True}
@@ -1119,7 +1107,6 @@ def test_unknown_forwarded_outcome_never_authorizes_a_blind_retry():
     assert "Start the native-host shim with workflowy-mcp-shim" in str(unavailable)
 
 
-@pytest.mark.timing
 def test_control_auth_stale_instance_and_long_poll_do_not_own_coordinator(isolated_controller_environment):
     async def run():
         ctl = controller(exit_callback=lambda: exits.append("exit"))
@@ -1223,7 +1210,6 @@ def test_every_ws_action_refuses_before_effects_with_exact_correlation(monkeypat
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_real_poll_child_stays_counted_through_send_and_finally(monkeypatch):
     from workflowy_mcp import server
 
@@ -1255,7 +1241,6 @@ def test_real_poll_child_stays_counted_through_send_and_finally(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_ws_inline_body_is_shielded_after_pump_waiter_disconnect(monkeypatch):
     from workflowy_mcp import server
 
@@ -1285,7 +1270,6 @@ def test_ws_inline_body_is_shielded_after_pump_waiter_disconnect(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_ws_pump_routes_direction_a_and_ping_while_child_drains(monkeypatch):
     from workflowy_mcp import server
 
@@ -1339,7 +1323,6 @@ def test_ws_pump_routes_direction_a_and_ping_while_child_drains(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.timing
 def test_real_server_lifespan_registers_one_controller_and_identity_without_second_bootstrap(monkeypatch):
     from workflowy_mcp import daemon_identity, server
 
@@ -1386,7 +1369,6 @@ def test_real_server_lifespan_registers_one_controller_and_identity_without_seco
     assert events == ["guard", "client", "close"]
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize(("count", "hold_exit", "crash"), [(1, False, False), (2, False, False), (20, False, False), (1, True, False), (1, False, True)])
 def test_real_old_daemon_to_new_shim_overlay_drains_write_exits_and_respawns(monkeypatch, count, hold_exit, crash):
     """T06 real package/guard/runner/stdio-shim; only external work is fake."""
@@ -1526,7 +1508,6 @@ def test_real_old_daemon_to_new_shim_overlay_drains_write_exits_and_respawns(mon
             print("N06_DAEMON_STDERR", outcome.stderr)
 
 
-@pytest.mark.timing
 def test_real_wsl_shim_to_windows_peer_warns_forwards_and_never_stops_or_spawns(monkeypatch):
     """Real HTTP/stdio forwarding; only OS-affinity inputs are modeled on WSL."""
     from fastmcp.client.transports import StdioTransport
@@ -1567,7 +1548,6 @@ def test_real_wsl_shim_to_windows_peer_warns_forwards_and_never_stops_or_spawns(
         cleanup(process)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("wsl", [False, True])
 def test_real_legacy_peer_disappearance_native_cold_recovers_but_wsl_does_not(monkeypatch, wsl):
     """ZOV1IB: an existing proxy survives legacy → absent without a stale veto."""

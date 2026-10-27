@@ -1,7 +1,10 @@
-"""N04 D11 injected-clock model: no live API, benchmark, or production switch."""
+"""N04 D11 injected-clock model: no live API, benchmark, or production switch.
+
+Every modelled second comes from the injected clock, so the accounting is
+independent of idle-machine speed.
+"""
 import json
 import inspect
-from pathlib import Path
 
 import httpx
 import pytest
@@ -22,7 +25,6 @@ def _assert_accounting(record):
     assert all(right - left >= 1.0 - 1e-9 for left, right in zip(starts, starts[1:]))
 
 
-@pytest.mark.timing
 def test_t12_d11_serial_clock_model(tmp_path, monkeypatch, _negative=False):
     """Both exact geometries, warm/cold healthy and forced-v1, one serial cell."""
     records = []
@@ -109,7 +111,7 @@ def test_t12_d11_serial_clock_model(tmp_path, monkeypatch, _negative=False):
                         with pytest.raises(AssertionError):
                             _assert_accounting({**record, field: 0})
                 records.append(record)
-    output = Path("/mnt/c/tmp/mci-051/n04-leg3/d11-model.json")
+    output = tmp_path / "d11-model.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(records, indent=2) + "\n")
     if not _negative:

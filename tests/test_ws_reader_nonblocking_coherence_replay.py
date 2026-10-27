@@ -6,9 +6,12 @@ No network, live state home, production journal or publication offload.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import os
+from pathlib import Path
+import shutil
 import statistics
 import time
 from types import SimpleNamespace
@@ -92,8 +95,37 @@ async def measure(call):
         logger.setLevel(previous_level)
 
 
-def _seed(client, root, snapshots, payload, count):
+@dataclass(frozen=True)
+class _SeedTemplate:
+    account_scope_id: str
+    base: Path
+    journal: Path
+    count: int
+
+
+def _seed(client, root, snapshots, payload, count, *, template=None):
+    """Seed private route inputs; optionally copy a pristine real-writer image.
+
+    The caller still constructs a fresh, unpopulated client FIRST. Only setup
+    is reused: each measured route reads/replays its own base and journal, and
+    checkpoint catch-up still appends through the real writer inside measure().
+    """
     paths = make_coherence_root(root, client._safe_account_scope_id())
+    if template is not None and template.account_scope_id == paths.account_root.name \
+            and 0 <= count <= template.count:
+        from workflowy_mcp.coherence.paths import journal_record_filename
+        base = new_snapshot_candidate_path(snapshots)
+        # Independent files, not shared inodes: even an in-place-write regression
+        # in one route cannot poison another repetition's setup image.
+        shutil.copyfile(template.base, base)
+        for sequence in range(1, count + 1):
+            name = journal_record_filename(sequence)
+            shutil.copyfile(template.journal / name, paths.journal_dir / name)
+        s04_install_base_manifest(paths, base_snapshot_path=base, epoch_id="b" * 32,
+                                 journal_head=count)
+        return paths, snapshot_store.read_journal_records(paths, 1, count)
+    # A future larger workload or different account keeps the original real
+    # setup path rather than being limited by this fixture's prepared image.
     base = write_snapshot_candidate(new_snapshot_candidate_path(snapshots), payload,
         account_scope_id=paths.account_root.name, epoch_number=0, epoch_id="b" * 32,
         incorporated_through_seq=0, publication_kind="full_refresh")
@@ -103,6 +135,27 @@ def _seed(client, root, snapshots, payload, count):
         records.append(append_journal_transaction(paths, operation_kind="n01-test",
             effects=effects, producer=s04_producer()))
     return paths, records
+
+
+# @beacon[
+#   id=nexus-tests@seeded_journal_template,
+#   slice_labels=mci-harness,
+#   kind=ast,
+#   comment=Builds the unchanged full-size base and 500-record journal once through real writers; route repetitions copy private files before their measured windows.,
+# ]
+@pytest.fixture(scope="module")
+def seeded_journal_template(tmp_path_factory, full_fixture):
+    """Amortize quadratic journal construction, not any measured production work."""
+    root = tmp_path_factory.mktemp("n01-pristine-seed")
+    with pytest.MonkeyPatch.context() as patch:
+        client, _, snapshots = _make_client(root, patch)
+        try:
+            paths, _ = _seed(client, root, snapshots, full_fixture, 500)
+            manifest = read_manifest(paths, required=True)
+            return _SeedTemplate(manifest.account_scope_id,
+                                 Path(manifest.base_snapshot_path), paths.journal_dir, 500)
+        finally:
+            asyncio.run(client.close())
 
 
 def _instruments(monkeypatch):
@@ -205,7 +258,7 @@ def test_s2_full_size_segment_has_one_copy_and_matches_golden(full_fixture, coun
 @pytest.mark.timing
 @pytest.mark.parametrize("count", [200, 500])
 @pytest.mark.parametrize("route", ["warm_start", "full_refresh", "compat", "checkpoint"])
-def test_real_s2_routes_with_reader_heartbeat(full_fixture, tmp_path, monkeypatch, capsys, route, count):
+def test_real_s2_routes_with_reader_heartbeat(full_fixture, seeded_journal_template, tmp_path, monkeypatch, capsys, route, count):
     samples, gaps = [], []
     all_s2, components = _instruments(monkeypatch)
     for repetition in range(4):
@@ -213,7 +266,8 @@ def test_real_s2_routes_with_reader_heartbeat(full_fixture, tmp_path, monkeypatc
         # outside the measured operation. Repetition0 is the warm-up.
         root = tmp_path / str(repetition)
         client, _, snapshots = _make_client(root, monkeypatch)
-        paths, records = _seed(client, root, snapshots, full_fixture, count)
+        paths, records = _seed(client, root, snapshots, full_fixture, count,
+                               template=seeded_journal_template)
         before = read_manifest(paths, required=True)
         first = len(all_s2)
         first_component = len(components)

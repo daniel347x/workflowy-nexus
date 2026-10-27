@@ -1,17 +1,18 @@
-"""Controlled N03 verification cost, not a wall-clock acceptance threshold."""
+"""Controlled N03 verification cost, not a wall-clock acceptance threshold.
+
+The injected clock advances every simulated latency, so the measured cost does
+not depend on idle-machine speed.
+"""
 import asyncio
 import json
 import statistics
 from collections import Counter
-
-import pytest
 
 from test_n03_transition_create import Account, PARENT, PREDECESSOR, setup_client, transaction
 from workflowy_mcp.client.create_transport import PlacementIntent
 from workflowy_mcp.models import NodeCreateRequest
 
 
-@pytest.mark.timing
 def test_n03_verified_insert_cost(tmp_path, capsys):
     async def sample(path, profile, live):
         account, holder = Account("absent" if profile == "fallback" else "ok"), {}

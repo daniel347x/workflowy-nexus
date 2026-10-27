@@ -3,10 +3,10 @@
 
 Why this exists
 ---------------
-The suite costs 5-10 minutes serially on the Windows / DrvFs working path, which
-dominated every agent's loop. A RECON ([ap:KHO5EA]) measured the same suite from
-an ext4 clone with pytest-xdist at ~26-32 s — ~18x faster than WSL/DrvFs serial,
-~7.5x faster than ext4 serial — and found the suite red at its base commit.
+Running from an ext4 clone avoids the Windows / DrvFs filesystem penalty and
+keeps each worktree's imports isolated. The suite has grown well beyond the
+original ~30 s xdist run: full-tier performance witnesses still run serially,
+so targeted --files checks are the normal development loop.
 
 What it does
 ------------
@@ -42,6 +42,12 @@ Every run is also archived into `tests/.runs/` — newest `--keep N` kept (defau
 alongside in a matching `.log`. `tests/.last_run.json` stays as a mirror of the
 newest, and a red run records `failed_tests:` so it can say what failed without
 anyone re-reading a pipe.
+
+Every pytest pass also records all rounded setup/call/teardown durations in the
+log and in `test_durations_s` / `file_durations_s`, grouped by pass. File totals
+are inclusive worker-seconds, NOT the parallel pass's elapsed wall time; the
+existing `duration_parallel_s` / `duration_tail_s` fields measure that. The five
+slowest files in each pass are printed after the receipt.
 
 The ext4 clone mirrors the repo by construction: its file list comes from
 `git ls-files -co --exclude-standard` — the same set the receipt's `tree_hash`
@@ -88,8 +94,11 @@ DEFAULT_N = 8
 DEFAULT_KEEP = 10
 DEFAULT_DIST = "loadfile"
 # `-p no:cacheprovider` keeps `.pytest_cache` out of the repo; `-q` keeps the
-# output compact (the final one-line summary is still emitted).
-BASE_PYTEST_ARGS = ["-p", "no:cacheprovider", "-q"]
+# progress compact. Keep every phase duration in the archived log so receipts
+# can name slow tests/files without another run (pytest rounds these to 0.01s).
+BASE_PYTEST_ARGS = [
+    "-p", "no:cacheprovider", "-q", "--color=no", "--durations=0", "--durations-min=0",
+]
 # Marker registered in pyproject.toml [tool.pytest.ini_options].
 TIMING_MARKER = "timing"
 # Fields excluded from the receipt's own integrity digest.
@@ -643,6 +652,42 @@ def parse_failed_tests(output: str) -> list[str]:
     return ids
 
 
+_DURATIONS_HEADER_RE = re.compile(r"^=+\s+slowest(?:\s+\d+)?\s+durations\s+=+$")
+_DURATION_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s\s+(?:setup|call|teardown)\s+(.+)$")
+
+
+# @beacon[
+#   id=wnmt-tests@parse_durations,
+#   slice_labels=mci-harness,
+#   kind=ast,
+#   comment=Aggregates pytest's final duration table by test and file for citable per-pass hot lists; earlier captured tables are ignored.,
+# ]
+def parse_durations(output: str) -> tuple[dict[str, float], dict[str, float]]:
+    """Summed setup/call/teardown wall seconds, by test and file.
+
+    These are pytest's 0.01s-rounded phase measurements, not the pass's wall
+    time: concurrent workers' durations add together. Only read the LAST
+    terminal duration table, never duration-shaped text in captured output.
+    """
+    lines = output.splitlines()
+    headers = [i for i, line in enumerate(lines) if _DURATIONS_HEADER_RE.match(line.strip())]
+    tests: dict[str, float] = {}
+    files: dict[str, float] = {}
+    if headers:
+        for line in lines[headers[-1] + 1:]:
+            match = _DURATION_RE.match(line.strip())
+            if not match:
+                break
+            seconds, nodeid = float(match.group(1)), match.group(2)
+            tests[nodeid] = tests.get(nodeid, 0.0) + seconds
+            path = nodeid.split("::", 1)[0]
+            files[path] = files.get(path, 0.0) + seconds
+    return (
+        {name: round(seconds, 2) for name, seconds in tests.items()},
+        {name: round(seconds, 2) for name, seconds in files.items()},
+    )
+
+
 def format_run_log(
     env_name: str, tier: str, parallel_cmd: str | None, out_parallel: str,
     tail_cmd: str | None, out_tail: str,
@@ -997,6 +1042,10 @@ def main(argv: list[str] | None = None) -> int:
     if pytest_exit == 0:
         pytest_exit = js_exit
 
+    test_durations_s, file_durations_s = {}, {}
+    for label, output in (("parallel", out_parallel), ("timing", out_tail)):
+        test_durations_s[label], file_durations_s[label] = parse_durations(output)
+
     receipt = {
         "schema": SCHEMA,
         "commit": commit,
@@ -1021,6 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
         "failed_tests": failed_tests,
         "duration_parallel_s": round(dur_parallel, 2),
         "duration_tail_s": round(dur_tail, 2),
+        # Inclusive worker-seconds from pytest's rounded phase tables. Separate
+        # pass maps retain the serial/parallel distinction as markers evolve.
+        "test_durations_s": test_durations_s,
+        "file_durations_s": file_durations_s,
     }
     log_text = format_run_log(
         env_name, tier, parallel_cmd, out_parallel,
@@ -1037,6 +1090,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{counts['failed']} failed, {counts['errors']} errors, "
         f"{counts['skipped']} skipped | exit {pytest_exit} | {duration_s}s"
     )
+    for label, durations in file_durations_s.items():
+        if durations:
+            slowest = sorted(durations.items(), key=lambda item: (-item[1], item[0]))[:5]
+            print(f"==> slowest files ({label}, summed phase seconds): " + "; ".join(
+                f"{path} {seconds:.2f}s" for path, seconds in slowest
+            ))
     if lock_fd is not None:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
     return 0 if pytest_exit == 0 else 1

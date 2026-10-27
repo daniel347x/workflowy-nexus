@@ -1,4 +1,8 @@
-"""T01/E2/E3 and T02/E4: real account locks, full entries and process death."""
+"""T01/E2/E3 and T02/E4: real account locks, full entries and process death.
+
+Processes run in private Scenario roots and ports; every wait is a hang guard,
+not an elapsed acceptance threshold.
+"""
 
 from __future__ import annotations
 
@@ -51,7 +55,6 @@ def assert_http_alive(scenario: Scenario, port: str | None = None) -> None:
     assert '"serverInfo"' in response.text
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("entry", ["http", "stdio", "direct", "imported"])
 def test_same_account_contender_loses_before_effects(entry):
     scenario = Scenario.create()
@@ -75,7 +78,6 @@ def test_same_account_contender_loses_before_effects(entry):
         cleanup(holder)
 
 
-@pytest.mark.timing
 def test_abrupt_death_releases_existing_file_without_finally():
     scenario = Scenario.create()
     holder = scenario.start("holder")
@@ -102,7 +104,6 @@ def test_abrupt_death_releases_existing_file_without_finally():
             cleanup(successor)
 
 
-@pytest.mark.timing
 def test_alias_urls_contend_but_different_accounts_do_not():
     scenario = Scenario.create()
     holder = scenario.start("holder")
@@ -127,7 +128,6 @@ def test_alias_urls_contend_but_different_accounts_do_not():
                 cleanup(process)
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("entry", ["http", "stdio", "package-http", "package-stdio", "daemon", "imported"])
 def test_every_full_entry_reaches_guard_before_startup_and_service(entry):
     scenario = Scenario.create()
@@ -145,7 +145,6 @@ def test_every_full_entry_reaches_guard_before_startup_and_service(entry):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.timing
 def test_direct_module_stdio_serves_with_binary_stdout_cf25():
     """CF-25 regression: the maintained direct module serves after the shared guard and preserves stderr diagnostics."""
     scenario = Scenario.create()
@@ -169,7 +168,6 @@ def test_direct_module_stdio_serves_with_binary_stdout_cf25():
         assert diagnostic in result.stderr
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("entry", ["http", "stdio", "direct", "imported"])
 def test_unavailable_lock_is_74_not_busy_and_never_serves(entry):
     scenario = Scenario.create()
@@ -186,7 +184,6 @@ def test_unavailable_lock_is_74_not_busy_and_never_serves(entry):
         cleanup(process)
 
 
-@pytest.mark.timing
 def test_real_bind_failure_exits_and_successor_acquires():
     scenario = Scenario.create()
     first = successor = None
@@ -212,7 +209,6 @@ def test_real_bind_failure_exits_and_successor_acquires():
                 cleanup(process)
 
 
-@pytest.mark.timing
 def test_guard_survives_lifespan_teardown_until_process_exit():
     scenario = Scenario.create()
     holder = scenario.start("holder", "post-teardown")
@@ -233,7 +229,6 @@ def test_guard_survives_lifespan_teardown_until_process_exit():
             cleanup(contender)
 
 
-@pytest.mark.timing
 def test_exec_child_cannot_inherit_writer_descriptor():
     scenario = Scenario.create()
     code = r'''
@@ -286,7 +281,6 @@ os._exit(73)
             cleanup(holder)
 
 
-@pytest.mark.timing
 def test_reentry_uses_one_attempt_and_second_scope_is_not_swapped():
     scenario = Scenario.create()
     result = run_subprocess(r'''
@@ -352,7 +346,6 @@ def test_writer_symlink_escape_is_rejected(tmp_path, monkeypatch):
         writer_lock_path(scope, tmp_path / "jobs")
 
 
-@pytest.mark.timing
 def test_containment_failure_is_typed_74_before_client_or_service():
     scenario = Scenario.create()
     result = run_subprocess(r'''
