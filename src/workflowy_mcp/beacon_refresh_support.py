@@ -20,6 +20,9 @@ from .client.api_client_nexus import (
     _is_cartographer_parse_error_sentinel, _WARN_NAME_TIMESTAMP_SUFFIX_RE,
     parse_cartographer_note_for_preview,
 )
+# The per-key identity and the receipt tally are the fold's own (§2.5): the
+# accumulator and the reader must agree on one canonical file key and one tally.
+from .carto_job_record import canonical_carto_file, tally_bulk_receipt
 
 
 def _walk(nodes):
@@ -382,3 +385,798 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
     result["summary_line"] = (f"{successful} successful · {failed} failed · {skipped} skipped · "
                               f"{result['findings_total']} findings · {len(result['events'])} events")
     return result
+
+
+# ---------------------------------------------------------------------------
+# G3 · the incremental terminal accumulator (§2.7)
+#
+# The two functions above stay exactly as JR1 wrote them: they are the batch
+# composition the accumulator must equal at every prefix.  Everything below is
+# a summary kept per key and counters updated only where a put touches them --
+# no row, finding, receipt or event object outlives the call that supplied it.
+# ---------------------------------------------------------------------------
+
+_FAILED_ROW_STATUSES = frozenset({"failed", "error", "unavailable", "parse_failed"})
+_SLIM_FINDING_KEYS = ("code", "severity", "message", "file", "line", "finding_id")
+_FINDINGS_PREVIEW = 20
+_FILES_CHANGED_PREVIEW = 50
+_EMPTY_TALLY = {"count": 0, "satisfied": 0, "changed": False, "rejected_error": None}
+
+
+def _slim_finding(finding):
+    """The six fields §2.2's ``findings_preview`` carries."""
+    return {key: finding.get(key) for key in _SLIM_FINDING_KEYS}
+
+
+def _warning_type(warning):
+    """``beacon_job_outcome``'s one warning-type expression."""
+    return (str(warning.get("type") or warning.get("code") or warning.get("reason") or "warning")
+            if isinstance(warning, dict) else "message")
+
+
+def _empty_findings_part():
+    return {"count": 0, "codes": Counter(), "severities": Counter(), "preview": []}
+
+
+def _empty_warnings_part():
+    return {"count": 0, "types": Counter()}
+
+
+def _extend_findings(part, values):
+    """Add findings to a contribution, keeping the first ≤20 slim ones."""
+    for finding in values or ():
+        finding = finding if isinstance(finding, dict) else {}
+        part["count"] += 1
+        part["codes"][finding.get("code", "")] += 1
+        part["severities"][str(finding.get("severity") or "info")] += 1
+        if len(part["preview"]) < _FINDINGS_PREVIEW:
+            part["preview"].append(_slim_finding(finding))
+    return part
+
+
+def _findings_part(values):
+    return _extend_findings(_empty_findings_part(), values)
+
+
+def _copy_findings_part(part):
+    return {"count": part["count"], "codes": Counter(part["codes"]),
+            "severities": Counter(part["severities"]), "preview": list(part["preview"])}
+
+
+def _extend_warnings(part, values):
+    """Add warnings to a contribution, keeping the count and the type tally."""
+    for warning in values or ():
+        part["count"] += 1
+        part["types"][_warning_type(warning)] += 1
+    return part
+
+
+def _warnings_part(values):
+    return _extend_warnings(_empty_warnings_part(), values)
+
+
+def _add_warning_type(part, warning_type):
+    part["count"] += 1
+    part["types"][warning_type] += 1
+
+
+def _part_add(target, part):
+    """Add one findings contribution into an aggregate one (counts only)."""
+    if part is None:
+        return
+    target["count"] += part["count"]
+    for code, count in part["codes"].items():
+        target["codes"][code] += count
+    for severity, count in part["severities"].items():
+        target["severities"][severity] += count
+
+
+def _part_sub(target, part):
+    """Remove one findings contribution from an aggregate one."""
+    if part is None:
+        return
+    target["count"] -= part["count"]
+    for source, destination in ((part["codes"], target["codes"]),
+                                (part["severities"], target["severities"])):
+        for key, count in source.items():
+            remaining = destination.get(key, 0) - count
+            if remaining:
+                destination[key] = remaining
+            else:
+                destination.pop(key, None)
+
+
+def _warning_part_add(target, part):
+    if part is None:
+        return
+    target["count"] += part["count"]
+    for name, count in part["types"].items():
+        target["types"][name] += count
+
+
+def _warning_part_sub(target, part):
+    if part is None:
+        return
+    target["count"] -= part["count"]
+    for name, count in part["types"].items():
+        remaining = target["types"].get(name, 0) - count
+        if remaining:
+            target["types"][name] = remaining
+        else:
+            target["types"].pop(name, None)
+
+
+def _event_counts(row):
+    """The three event sources the aggregate reads, counted per source key."""
+    return {name: len(list(row.get(name) or ()))
+            for name in ("events", "omissions", "relocations")}
+
+
+def _combined(*counters):
+    total = Counter()
+    for counter in counters:
+        total.update(counter)
+    return dict(sorted(total.items()))
+
+
+class _PreviewNode:
+    """One segment of the ordered contribution index with a bounded prefix."""
+
+    __slots__ = ("lo", "hi", "left", "right", "changed", "findings")
+
+    def __init__(self, lo, hi):
+        self.lo, self.hi = lo, hi
+        self.left = None
+        self.right = None
+        self.changed = []
+        self.findings = []
+
+
+def _merge_preview(node):
+    """Recompute one node's two bounded prefixes from its children."""
+    left, right = node.left, node.right
+    changed = list(left.changed) if left is not None else []
+    if right is not None and len(changed) < _FILES_CHANGED_PREVIEW:
+        seen = set(changed)
+        for label in right.changed:
+            if label in seen:
+                continue
+            seen.add(label)
+            changed.append(label)
+            if len(changed) >= _FILES_CHANGED_PREVIEW:
+                break
+    node.changed = changed
+    findings = ((left.findings if left is not None else [])
+                + (right.findings if right is not None else []))
+    node.findings = findings[:_FINDINGS_PREVIEW]
+
+
+class _PreviewSegment:
+    """First-appearance order with an exact bounded prefix at every node.
+
+    A leaf is one key's block (its changed file label and its first ≤20 slim
+    findings).  ``set_block`` repairs the leaf-to-root path only, so a put costs
+    O(p·log₂ n) for p ≤ 70 bounded entries and never scans a key; the root's
+    caches are the previews, which ``outcome`` reads without touching a node.
+    """
+
+    __slots__ = ("_root", "_capacity", "node_visits", "_changed", "_findings")
+
+    def __init__(self):
+        self._root = _PreviewNode(0, 1)
+        self._capacity = 1
+        self.node_visits = 0
+        self._changed, self._findings = [], []
+
+    @property
+    def changed(self):
+        return list(self._changed)
+
+    @property
+    def findings(self):
+        return list(self._findings)
+
+    def _expand(self):
+        """Double the root in O(1): the old root becomes the new left half."""
+        root = _PreviewNode(0, self._capacity * 2)
+        root.left = self._root
+        _merge_preview(root)
+        self._root, self._capacity = root, self._capacity * 2
+
+    def set_block(self, ordinal, *, changed_label=None, findings=()):
+        while self._capacity <= ordinal:
+            self._expand()
+        node = self._root
+        self.node_visits += 1
+        path = [node]
+        while node.hi - node.lo > 1:
+            middle = (node.lo + node.hi) // 2
+            if ordinal < middle:
+                if node.left is None:
+                    node.left = _PreviewNode(node.lo, middle)
+                node = node.left
+            else:
+                if node.right is None:
+                    node.right = _PreviewNode(middle, node.hi)
+                node = node.right
+            self.node_visits += 1
+            path.append(node)
+        node.changed = [changed_label] if changed_label is not None else []
+        node.findings = list(findings)[:_FINDINGS_PREVIEW]
+        for parent, child in zip(reversed(path[:-1]), reversed(path[1:])):
+            # Count distinct examined nodes, not only the descent: the other
+            # child's bounded cache is read too. Ancestors/path children were
+            # already counted on descent. At depth h this is at most 2h+1.
+            sibling = parent.right if parent.left is child else parent.left
+            self.node_visits += int(sibling is not None)
+            _merge_preview(parent)
+        self._changed = list(self._root.changed)
+        self._findings = list(self._root.findings)
+
+
+class _KeySummary:
+    """One key's contribution summary -- never a row (§2.7)."""
+
+    __slots__ = ("identity", "section", "file", "segment", "ordinal", "status",
+                 "status_present", "error", "changed", "findings", "warnings", "events",
+                 "local_cpu_failure", "nodes_satisfied", "reflected", "bulk", "tally",
+                 "phase8", "registered")
+
+    def __init__(self, section, file):
+        self.identity = None
+        self.section = section
+        self.file = file
+        self.segment = "rows"
+        self.ordinal = 0
+        self.status = None
+        self.status_present = False
+        self.error = False
+        self.changed = False
+        self.findings = _empty_findings_part()
+        self.warnings = _empty_warnings_part()
+        self.events = {"events": 0, "omissions": 0, "relocations": 0}
+        self.local_cpu_failure = None
+        self.nodes_satisfied = False
+        self.reflected = 0
+        self.bulk = False
+        self.tally = None
+        self.phase8 = None
+        self.registered = None
+
+
+# @beacon[
+#   id=beacon-refresh@carto-outcome-accumulator,
+#   role=CartoOutcomeAccumulator(warnings, events).put(row, section, delta, nodes_reflected),
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+#   comment=The batch composition in incremental form: one contribution summary per key and counters updated only for the parts a put, a delta, a receipt or a phase-8 envelope touches; first-appearance order is repaired along one leaf-to-root path per bounded-prefix segment, so outcome reads counters and materialized previews only and never a row, a key summary or an index node.,
+# ]
+class CartoOutcomeAccumulator:
+    """The batch composition for every prefix, without holding a single row.
+
+    ``put`` keeps one summary per ``(section, canonical file)`` -- status
+    presence and raw class, error presence, ``changed``, the findings
+    contribution (count, code and severity multiplicities, the first ≤20 slim
+    findings), the warnings contribution (count and type multiplicities), the
+    event counts per source key, a failed row's ``local_cpu_failure`` identity,
+    and, for a bulk key, its receipt tally and the receipt count its latest line
+    reflects.  A full put replaces every part; a delta line's ``{unset, extend}``
+    overlays only the parts whose source keys it touches, in the fold's
+    unset → set → extend order.
+
+    Order is kept by three bounded-prefix segments: the rows' first-put order,
+    the receipt-only base rows' first-receipt order (which follow every row, as
+    the fold places them), and the phase-8-only finding blocks (which follow
+    both, in the envelope's own order). Phase-8 rows may arrive individually
+    before or after their envelope. Only replacing an explicit envelope's
+    complete files list walks that list; a put never walks earlier keys.
+    """
+
+    def __init__(self, *, warnings=(), events=()):
+        self._keys = {}
+        self._row_order = []
+        self._base_order = []
+        self._row_ordinals = 0
+        self._base_ordinals = 0
+        self._row_count = 0
+        self._failed_rows = 0
+        self._skipped_rows = 0
+        self._node_errors = 0
+        self._label_changed = Counter()
+        self._findings = _empty_findings_part()
+        self._key_warnings = _empty_warnings_part()
+        self._key_events = 0
+        self._local_failures = {}
+        self._local_failure_counts = Counter()
+        self._primary_by_label = {}
+        self._rows = _PreviewSegment()
+        self._receipt_bases = _PreviewSegment()
+        self._phase8_only = _PreviewSegment()
+        self._phase8_findings = _empty_findings_part()
+        self._phase8_warnings = _empty_warnings_part()
+        self._phase8_rows = []
+        self._phase8_pending = {}
+        self._phase8_envelope = None
+        self._phase8_matched = []
+        self._phase8_failed = False
+        self._phase8_keys = {}
+        self._phase8_by_label = {}
+        self._phase8_ordinals = 0
+        self._phase8_failed_rows = 0
+        self._phase8_envelope_warnings = _empty_warnings_part()
+        self._run_warnings = _warnings_part(warnings)
+        self._run_events = len(list(events or ()))
+        self._findings_preview = []
+        self._files_changed_preview = []
+        self._refresh_previews()
+
+    # -- run-level entries --------------------------------------------------
+    def add_run_warning(self, warning):
+        """Add one run-level warning (the aggregate's ``warnings=`` list)."""
+        _extend_warnings(self._run_warnings, (warning,))
+
+    def add_run_event(self, event):
+        """Count one run-level event (the aggregate's ``events=`` list)."""
+        self._run_events += 1
+
+    # -- previews -----------------------------------------------------------
+    def _refresh_previews(self):
+        """Materialize the two previews ``outcome`` returns, from the roots."""
+        findings = (self._rows.findings + self._receipt_bases.findings
+                    + self._phase8_only.findings)[:_FINDINGS_PREVIEW]
+        self._findings_preview = findings
+        changed = list(self._rows.changed)
+        if len(changed) < _FILES_CHANGED_PREVIEW:
+            seen = set(changed)
+            for label in self._receipt_bases.changed:
+                if label in seen:
+                    continue
+                seen.add(label)
+                changed.append(label)
+                if len(changed) >= _FILES_CHANGED_PREVIEW:
+                    break
+        self._files_changed_preview = changed
+
+    # -- the key summary ----------------------------------------------------
+    def _key_for(self, section, canonical, file):
+        key = self._keys.get((section, canonical))
+        if key is not None:
+            return key, False
+        key = _KeySummary(section, file)
+        key.identity = (section, canonical)
+        self._keys[(section, canonical)] = key
+        if section == "files":
+            key.segment, key.ordinal = "rows", self._row_ordinals
+            self._row_ordinals += 1
+            self._row_order.append(key)
+            self._row_count += 1
+        return key, True
+
+    def _segment_for(self, key):
+        return self._receipt_bases if key.segment == "bases" else self._rows
+
+    def _composed_status(self, key):
+        status = key.status if key.status_present else ("failed" if key.error else "completed")
+        error = key.error
+        if self._applies_receipts(key) and (key.tally or _EMPTY_TALLY)["rejected_error"]:
+            status, error = "failed", True
+        return status, error
+
+    def _applies_receipts(self, key):
+        """§2.5's recompute condition, from presence bits alone."""
+        if key.tally is None and not key.bulk:
+            return False
+        return ((key.tally or _EMPTY_TALLY)["count"] > key.reflected
+                or not key.nodes_satisfied)
+
+    def _composed_changed(self, key):
+        changed = bool(key.changed)
+        if self._applies_receipts(key):
+            changed = changed or bool((key.tally or _EMPTY_TALLY)["changed"])
+        return changed
+
+    def _register(self, key):
+        """Recompute one key's composition into the counters and the index."""
+        if key.section == "phase8":
+            self._register_phase8(key)
+            return
+        previous = key.registered
+        if key.section == "files":
+            old_file = previous.get("file") if previous is not None else None
+            if old_file != key.file or previous is None:
+                if old_file is not None and self._primary_by_label.get(old_file) is key:
+                    self._primary_by_label.pop(old_file, None)
+                self._primary_by_label[key.file] = key
+                key.phase8 = None
+                for label in dict.fromkeys((old_file, key.file)):
+                    phase = self._phase8_by_label.get(label)
+                    if phase is not None:
+                        self._register_phase8(phase, skip_primary=key)
+        status, error = self._composed_status(key)
+        changed = self._composed_changed(key)
+        findings = key.phase8 if key.phase8 is not None else key.findings
+        files_section = key.section == "files"
+        findings_changed = files_section and (previous is None or previous["findings"] is not findings)
+        warnings_changed = files_section and (previous is None or previous["warnings"] is not key.warnings)
+        if previous is not None:
+            self._failed_rows -= previous["failed"]
+            self._skipped_rows -= previous["skipped"]
+            if previous["label"] is not None:
+                self._label_changed[previous["label"]] -= 1
+                if not self._label_changed[previous["label"]]:
+                    del self._label_changed[previous["label"]]
+            if findings_changed:
+                _part_sub(self._findings, previous["findings"])
+            if warnings_changed:
+                _warning_part_sub(self._key_warnings, previous["warnings"])
+            self._key_events -= previous["events"]
+        failed = int(files_section and status in _FAILED_ROW_STATUSES)
+        skipped = int(files_section and status == "skipped")
+        events = sum(key.events.values()) if files_section else 0
+        self._failed_rows += failed
+        self._skipped_rows += skipped
+        self._key_events += events
+        if files_section:
+            if changed:
+                self._label_changed[key.file] += 1
+            if findings_changed:
+                _part_add(self._findings, findings)
+            if warnings_changed:
+                _warning_part_add(self._key_warnings, key.warnings)
+        key.registered = {"failed": failed, "skipped": skipped,
+                          "file": key.file,
+                          "label": (key.file if changed else None) if files_section else None,
+                          "findings": findings if files_section else None,
+                          "warnings": key.warnings if files_section else None,
+                          "events": events}
+        self._set_local_failure(key.identity, key.file, status, error, key.local_cpu_failure,
+                                enabled=files_section)
+        if files_section:
+            self._segment_for(key).set_block(
+                key.ordinal, changed_label=(key.file if changed else None),
+                findings=findings["preview"])
+            self._refresh_previews()
+
+    # -- putting rows -------------------------------------------------------
+    def put(self, row, *, section="files", delta=None, nodes_reflected=None):
+        """Add or replace (or, with ``delta``, overlay) one key's contribution."""
+        if not isinstance(row, dict):
+            raise TypeError("put() needs a row mapping")
+        section = str(section or "files")
+        canonical = canonical_carto_file(row.get("file"))
+        key, created = self._key_for(section, canonical, row.get("file"))
+        if section == "phase8" and created:
+            key.ordinal = self._phase8_ordinals
+            self._phase8_ordinals += 1
+            self._phase8_keys[canonical] = key
+        # A delta line with no earlier line for its key (a lost line, or a key
+        # the fold knows only from node receipts) is overlaid on §2.5's base row.
+        seed_base = delta is not None and (created or key.segment == "bases")
+        if key.segment == "bases":
+            # The fold places a key with a row line in first-line order, whatever
+            # came before it: a promoted base row leaves its receipt-order slot.
+            self._receipt_bases.set_block(key.ordinal)
+            key.segment, key.ordinal = "rows", self._row_ordinals
+            self._row_ordinals += 1
+            self._row_order.append(key)
+        if seed_base:
+            self._seed_base_parts(key)
+        if delta is None:
+            self._replace_parts(key, row, nodes_reflected)
+        else:
+            self._overlay_parts(key, row, delta, nodes_reflected)
+        self._register(key)
+
+    def _replace_parts(self, key, row, nodes_reflected):
+        key.file = row.get("file")
+        key.status_present = "status" in row
+        key.status = row.get("status")
+        key.error = bool(row.get("error"))
+        key.changed = bool(row.get("changed"))
+        key.findings = _findings_part(row.get("findings"))
+        key.warnings = _warnings_part(row.get("warnings"))
+        key.events = _event_counts(row)
+        key.local_cpu_failure = copy.deepcopy(row.get("local_cpu_failure"))
+        key.nodes_satisfied = "nodes_satisfied" in row
+        key.reflected = int(nodes_reflected or 0) if nodes_reflected is not None else 0
+        if nodes_reflected is not None:
+            key.bulk = True
+
+    def _seed_base_parts(self, key):
+        """§2.5's ``_bulk_base_row``: a delta line with no earlier line for its key."""
+        key.status_present, key.status = True, "completed"
+        key.error = False
+        key.changed = False
+        key.findings = _empty_findings_part()
+        key.warnings = _empty_warnings_part()
+        key.events = {"events": 0, "omissions": 0, "relocations": 0}
+        key.local_cpu_failure = None
+        key.nodes_satisfied = False
+
+    def _overlay_parts(self, key, row, delta, nodes_reflected):
+        """Recompute only the parts whose source keys this delta line touches."""
+        unset = set(delta.get("unset") or ())
+        extend = delta.get("extend") or {}
+        if "file" in row:
+            key.file = row.get("file")
+        if "status" in row:
+            key.status_present, key.status = True, row["status"]
+        elif "status" in unset:
+            key.status_present, key.status = False, None
+        if "error" in row:
+            key.error = bool(row["error"])
+        elif "error" in unset:
+            key.error = False
+        if "changed" in row:
+            key.changed = bool(row["changed"])
+        elif "changed" in unset:
+            key.changed = False
+        if "local_cpu_failure" in row:
+            key.local_cpu_failure = copy.deepcopy(row["local_cpu_failure"])
+        elif "local_cpu_failure" in unset:
+            key.local_cpu_failure = None
+        if "nodes_satisfied" in row:
+            key.nodes_satisfied = True
+        elif "nodes_satisfied" in unset:
+            key.nodes_satisfied = False
+        if "findings" in row:
+            key.findings = _findings_part(row["findings"])
+        elif "findings" in unset:
+            key.findings = _empty_findings_part()
+        elif "findings" in extend:
+            key.findings = _copy_findings_part(key.findings)
+        if "findings" in extend:
+            _extend_findings(key.findings, extend["findings"])
+        if "warnings" in row:
+            key.warnings = _warnings_part(row["warnings"])
+        elif "warnings" in unset:
+            key.warnings = _empty_warnings_part()
+        elif "warnings" in extend:
+            key.warnings = {"count": key.warnings["count"],
+                            "types": Counter(key.warnings["types"])}
+        if "warnings" in extend:
+            _extend_warnings(key.warnings, extend["warnings"])
+        for name in ("events", "omissions", "relocations"):
+            if name in row:
+                key.events[name] = len(list(row[name] or ()))
+            elif name in unset:
+                key.events[name] = 0
+            if name in extend:
+                key.events[name] += len(list(extend[name] or ()))
+        key.reflected = int(nodes_reflected or 0) if nodes_reflected is not None else 0
+        if nodes_reflected is not None:
+            key.bulk = True
+
+    # -- bulk receipts ------------------------------------------------------
+    def put_nodes(self, receipts):
+        """Tally bulk node receipts by physical file, in return order (§2.5)."""
+        for entry in receipts or ():
+            if not isinstance(entry, dict):
+                continue
+            receipt = entry.get("row")
+            if not isinstance(receipt, dict):
+                continue
+            canonical = canonical_carto_file(entry.get("file"))
+            key, created = self._key_for("files", canonical, canonical)
+            if created:
+                key.segment, key.ordinal = "bases", self._base_ordinals
+                self._base_ordinals += 1
+                self._base_order.append(key)
+            key.bulk = True
+            key.tally = tally_bulk_receipt(key.tally, receipt)
+            if receipt.get("success") is False or receipt.get("error"):
+                self._node_errors += 1
+            self._register(key)
+
+    def receipt_tally(self, file):
+        """The key's whole tally so far (G5 passes it to ``apply_bulk_receipts``)."""
+        key = self._keys.get(("files", canonical_carto_file(file)))
+        return dict(key.tally) if key is not None and key.tally is not None else dict(_EMPTY_TALLY)
+
+    def reflected_nodes(self, file):
+        """The receipt count the key's latest line reflects (G5's ``reflected``)."""
+        key = self._keys.get(("files", canonical_carto_file(file)))
+        return key.reflected if key is not None else 0
+
+    # -- phase 8 ------------------------------------------------------------
+    def set_phase8(self, envelope):
+        """Update envelope metadata, or replace an explicit complete files list.
+
+        G5 stores an envelope without files and appends phase-8 rows separately;
+        those puts are incremental, not a rebuild of earlier row contributions.
+        An explicit files list replaces that section, in the supplied order.
+        """
+        if not isinstance(envelope, dict):
+            self._clear_phase8()
+            self._refresh_previews()
+            return
+        if "files" in envelope:
+            self._clear_phase8()
+        _warning_part_sub(self._phase8_warnings, self._phase8_envelope_warnings)
+        self._phase8_envelope_warnings = _warnings_part(envelope.get("warnings"))
+        self._phase8_failed = bool(envelope.get("success") is False or envelope.get("error"))
+        if self._phase8_failed:
+            _add_warning_type(self._phase8_envelope_warnings, "phase8_refresh_failed")
+        _warning_part_add(self._phase8_warnings, self._phase8_envelope_warnings)
+        self._phase8_envelope = {
+            "execution": envelope.get("execution"),
+            "success": envelope.get("success"),
+            "error": envelope.get("error"),
+            "files_total": len(self._phase8_keys),
+            "files_failed": self._phase8_failed_rows,
+        }
+        if "files" in envelope:
+            rows = list(envelope.get("files") or ())
+            for row in rows:
+                self.put(row, section="phase8")
+            # An explicitly supplied envelope may repeat a label. The batch's
+            # findings/warnings are last-row-wins, while its envelope still
+            # reports the raw row count/failures (not the folded key count).
+            self._phase8_envelope.update(files_total=len(rows), files_failed=sum(
+                row.get("status") in _FAILED_ROW_STATUSES for row in rows))
+        self._refresh_previews()
+
+    def _register_phase8(self, key, *, skip_primary=None):
+        """Replace one phase-8 contribution, touching only its matched primary."""
+        previous = key.registered
+        old_primary = previous.get("primary") if previous is not None else None
+        primary = self._primary_by_label.get(key.file)
+        warnings_changed = previous is None or previous["warnings"] is not key.warnings
+        findings_changed = (previous is None or previous["findings"] is not key.findings
+                            or (old_primary is None) != (primary is None))
+        if previous is not None:
+            if warnings_changed:
+                _warning_part_sub(self._phase8_warnings, previous["warnings"])
+            self._phase8_failed_rows -= previous["failed"]
+            if old_primary is None and findings_changed:
+                _part_sub(self._phase8_findings, previous["findings"])
+            old_file = previous["file"]
+            if old_file != key.file and self._phase8_by_label.get(old_file) is key:
+                self._phase8_by_label.pop(old_file, None)
+        self._phase8_by_label[key.file] = key
+        if old_primary is not None and old_primary is not primary:
+            old_primary.phase8 = None
+            if old_primary is not skip_primary:
+                self._register(old_primary)
+        if primary is not None:
+            primary.phase8 = key.findings
+            if primary is not skip_primary:
+                self._register(primary)
+        elif findings_changed:
+            _part_add(self._phase8_findings, key.findings)
+        self._phase8_only.set_block(key.ordinal, findings=key.findings["preview"] if primary is None else ())
+        if warnings_changed:
+            _warning_part_add(self._phase8_warnings, key.warnings)
+        failed = int(key.status_present and key.status in _FAILED_ROW_STATUSES)
+        self._phase8_failed_rows += failed
+        key.registered = {"primary": primary, "findings": key.findings, "warnings": key.warnings,
+                          "file": key.file, "failed": failed}
+        self._set_local_failure(key.identity, key.file, key.status, key.error, key.local_cpu_failure,
+                                enabled=primary is not None)
+        if self._phase8_envelope is None:
+            self._phase8_envelope = {"execution": None, "success": None, "error": None}
+        self._phase8_envelope.update(files_total=len(self._phase8_keys), files_failed=self._phase8_failed_rows)
+        self._refresh_previews()
+
+    def _clear_phase8(self):
+        previous = list(self._phase8_keys.values())
+        self._phase8_by_label = {}
+        self._phase8_keys = {}
+        for key in previous:
+            primary = key.registered.get("primary") if key.registered is not None else None
+            if primary is not None:
+                primary.phase8 = None
+                self._register(primary)
+            self._set_local_failure(key.identity, key.file, None, False, None, enabled=False)
+            self._keys.pop(key.identity, None)
+        self._phase8_matched = []
+        self._phase8_rows = []
+        self._phase8_pending = {}
+        self._phase8_envelope = None
+        self._phase8_failed = False
+        self._phase8_ordinals = 0
+        self._phase8_failed_rows = 0
+        self._phase8_findings = _empty_findings_part()
+        self._phase8_warnings = _empty_warnings_part()
+        self._phase8_envelope_warnings = _empty_warnings_part()
+        self._phase8_only = _PreviewSegment()
+
+    def _files_keys_in_order(self):
+        """The fold's row order: first-put rows, then receipt-only base rows."""
+        for key in self._row_order:
+            if key.segment == "rows":
+                yield key
+        for key in self._base_order:
+            if key.segment == "bases":
+                yield key
+
+    # -- attribution --------------------------------------------------------
+    def _set_local_failure(self, key, file, status, error, identity, *, enabled):
+        previous = self._local_failures.pop(key, None)
+        if previous is not None:
+            self._local_failure_counts[previous] -= 1
+            if not self._local_failure_counts[previous]:
+                del self._local_failure_counts[previous]
+        if (enabled and status == "failed" and error and isinstance(identity, dict)
+                and identity.get("file") == file):
+            signature = self._failure_signature(identity)
+            self._local_failures[key] = signature
+            self._local_failure_counts[signature] += 1
+
+    @staticmethod
+    def _failure_signature(identity):
+        import json
+        return json.dumps({key: value for key, value in identity.items() if key != "file"},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+    def local_cpu_failure(self, identity):
+        """Exact identity lookup without walking primary or phase-8 summaries."""
+        return bool(self._local_failure_counts.get(self._failure_signature(identity or {})))
+
+    # -- reads --------------------------------------------------------------
+    @property
+    def index_visits(self):
+        """Index nodes touched by puts so far (a structural counter, never timing)."""
+        return (self._rows.node_visits + self._receipt_bases.node_visits
+                + self._phase8_only.node_visits)
+
+    def reset_index_visits(self):
+        """Zero the three segments' visit counters."""
+        for segment in (self._rows, self._receipt_bases, self._phase8_only):
+            segment.node_visits = 0
+
+    def outcome(self, *, infrastructure_error=None, cancelled=False):
+        """``beacon_job_outcome(aggregate_beacon_outcomes(rows, …))``, minus its lists."""
+        findings_total = self._findings["count"] + self._phase8_findings["count"]
+        warnings_total = (self._run_warnings["count"] + self._key_warnings["count"]
+                          + self._phase8_warnings["count"])
+        events_total = self._run_events + self._key_events
+        successful = self._row_count - self._failed_rows - self._skipped_rows
+        files_changed_total = len(self._label_changed)
+        changed = bool(files_changed_total)
+        phase8_failed = self._phase8_failed
+        problematic = bool(self._failed_rows or self._skipped_rows or findings_total
+                           or warnings_total or events_total)
+        useful = successful > 0 or changed
+        status = ("failed" if infrastructure_error is not None or cancelled or not useful
+                  else "completed_with_warnings" if problematic else "completed")
+        result = {
+            "status": status,
+            "success": status != "failed",
+            "cancelled": bool(cancelled),
+            "successful": successful,
+            "failed": self._failed_rows,
+            "skipped": self._skipped_rows,
+            "partial_success": bool(useful and (
+                self._failed_rows or self._skipped_rows or phase8_failed
+                or infrastructure_error is not None or cancelled)),
+            "changed": changed,
+            "findings_total": findings_total,
+            "findings_by_code": _combined(self._findings["codes"],
+                                          self._phase8_findings["codes"]),
+            "findings_truncated": max(0, findings_total - 200),
+            "warnings_total": warnings_total,
+            "warnings_by_type": _combined(self._run_warnings["types"],
+                                          self._key_warnings["types"],
+                                          self._phase8_warnings["types"]),
+            "warnings_truncated": 0,
+            "summary_line": (f"{successful} successful · {self._failed_rows} failed · "
+                             f"{self._skipped_rows} skipped · {findings_total} findings · "
+                             f"{events_total} events"),
+            "errors_total": self._failed_rows + self._node_errors + int(phase8_failed),
+            "node_errors_total": self._node_errors,
+            "phase8_failed": phase8_failed,
+            "files_changed_total": files_changed_total,
+            "events_total": events_total,
+            "findings_by_severity": _combined(self._findings["severities"],
+                                              self._phase8_findings["severities"]),
+            "files_changed": list(self._files_changed_preview),
+            "findings_preview": [dict(finding) for finding in self._findings_preview],
+            "preview_totals": {"files_changed": files_changed_total,
+                               "findings_preview": findings_total},
+        }
+        if self._phase8_envelope is not None:
+            result["phase8_summary"] = dict(self._phase8_envelope)
+        if infrastructure_error is not None:
+            result["infrastructure_error"] = copy.deepcopy(infrastructure_error)
+        return result
