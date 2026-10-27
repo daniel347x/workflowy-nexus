@@ -620,12 +620,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_file_node_beacons",
           "range": [
-            16738,
-            17479
+            16781,
+            17525
           ],
-          "body_sha256": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
-          "sha256": "70f5cd74d3fc811acc63b59cce37427015d912cc0e78f3f1689293b6b1a659d4",
-          "ast_sha256": "fc49ebf6ceb0546b296fdd4780866558540221ef583872fa38f57c2cf28611dd"
+          "body_sha256": "77c6fb3ac4d024afca930ceaf8ea17bddc2fb28cbff47852298fd000cd8bd29a",
+          "sha256": "522cbb4fe11de607e0a53654cf8a1468c0891c20c5a0f17d120795df77550015",
+          "ast_sha256": "3393c6cdbade9c77a4a5c0611d677ec7ebeceffa86f8640f26c83bbe4b9cf6ef"
         }
       },
       "disposition": "byte-identical"
@@ -765,11 +765,11 @@
           "qualname": "_prepare_carto_source_file",
           "range": [
             6358,
-            6375
+            6379
           ],
-          "body_sha256": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",
-          "sha256": "64deea973998bcba3d32f911adb3f581825b6e9ec86b81b2ba2acdd916a64833",
-          "ast_sha256": "279b10c4f890a36691e4d4ab5a4a497075217a4c57b0b150e3aa66fcd290db90"
+          "body_sha256": "8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed",
+          "sha256": "b2539af2e5ef4bb5b30172c7f379e355a2ad74ee92c6865432e76b668165ae49",
+          "ast_sha256": "a146d152e95e64f23d58958fffde4818924760f27854863546c347dbd1d90d36"
         }
       },
       "disposition": "absent-on-branch"
@@ -867,12 +867,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_folder_cartographer_sync",
           "range": [
-            17631,
-            18420
+            17677,
+            18579
           ],
-          "body_sha256": "c0eb572f239745b0517239111090ec55462d68ea06be63d130e5c29cbdf5a981",
-          "sha256": "e74b088dce79063085fd9e02a00e208c40ad77c59c8389f9aa9f3ec93de6983d",
-          "ast_sha256": "1276ce811cfc79e9e7209ed0b4c98a0ec2f69a8362fc5f6d39858e8a4ba359c2"
+          "body_sha256": "22a9e630c3647266235b4ad340d744924ddc878e6a2312964565f7b11192f7c4",
+          "sha256": "8e3a808d582510ba93b8a015ed5392eeefee16410a11d3aa2771dc137172b686",
+          "ast_sha256": "d2bfc19b45d8da5783deb080bb81ee69e6a638fb068ce902cbf1e82b3650590b"
         }
       },
       "disposition": "byte-identical"
@@ -15335,12 +15335,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          7569,
-          18420
+          7612,
+          18579
         ],
-        "sha256": "6d16b23020a6264101a7f8904f94aacdd148e0431a7dc30d3f7d21b0570ec89c",
-        "body_sha256": "085f9631fd1591f11a904995daea591c0ca2b1b5da0d52210212af34051bc1c8",
-        "ast_sha256": "d992e6e2639743d2269756286a6e469b4cadf07bf18b4e55abe07b213a90a142"
+        "sha256": "12f3dfa750ab75f49fc56e9faf05632395f250510379820a2f726ec9cf8befc9",
+        "body_sha256": "c8dd92479fe910cac7e9485d58a79cd2fa068249f7a8c48efe12caf599829a3c",
+        "ast_sha256": "75a896d01be3006382343ee6e0a806276b3da332fa10ccf9b01b789bca33a096"
       },
       "disposition": "changed"
     },

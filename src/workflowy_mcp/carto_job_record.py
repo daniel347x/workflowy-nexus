@@ -377,7 +377,7 @@ def _restore_carto_value(record, key, value):
 #   role=stitch_carto_job_detail(record, folded),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Rebuilds the complete old FILE or aggregate result from folded evidence with projections receipts run-level lists and moved values restored; summary-only new aggregates stay out of complete detail and no evidence is previewed away.,
+#   comment=Rebuilds the complete old FILE or aggregate result, including an empty FOLDER selection, from folded evidence with projections receipts run-level lists and moved values restored; summary-only aggregates stay out of complete detail and no evidence is previewed away.,
 # ]
 def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]) -> dict[str, Any]:
     """Restore complete evidence without changing any old result's values.
@@ -390,6 +390,8 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     CF-159: FOLDER nexusignore_sources and missing_paths live completely in
     evidence item/set lines and in stitched result_summary; the record holds
     at most count-bounded previews, never their complete growing lists.
+    An empty FOLDER selection still has the batch's empty lists in detail,
+    without storing those tail lists in its small record.
     """
     result = copy.deepcopy(dict(record))
     result.pop("_pending_evidence", None)
@@ -400,7 +402,8 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     files = rows.get("files") or []
     summary = result.get("result_summary")
     summary = summary if isinstance(summary, dict) else {}
-    if files or rows.get("phase8"):
+    if (files or rows.get("phase8") or (result.get("type") == "CARTO_REFRESH"
+            and str(result.get("mode") or "").lower() == "folder" and "successful" in summary)):
         from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
         items, values = folded.get("items") or {}, folded.get("values") or {}
         phase8 = copy.deepcopy(values.get("phase8_envelope"))
@@ -1677,6 +1680,19 @@ class CartoJobRecord:
         self._is_file = payload.get("type") == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() == "file"
         return self.update_head(**payload)
 
+    def initial_payload(self, payload):
+        """Seed admission's sole writer and lay out its one atomic initial write.
+
+        Admission keeps its injectable atomic_writer and reservation rollback.
+        This prepares the same head as create without a second record write or
+        a read/resume of old evidence. Subsequent writes use the status funnel.
+        """
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK, carto_job_record_layout
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            self._is_file = payload.get("type") == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() == "file"
+            self._take_head(dict(payload))
+            return carto_job_record_layout(self._record_payload())
+
     def _append_bytes(self, name, data):
         """Append atomically as a line, repairing an injected partial failure.
 
@@ -1753,6 +1769,7 @@ class CartoJobRecord:
 
     def _take_summary(self, values):
         self._has_summary = True
+        own_summary = values.get(_WRITER_SUMMARY_MARKER) is True
         for key, value in values.items():
             if self._is_file and self._structured and key in self._file_row_keys:
                 # The FILE row is authoritative for its own keys, including
@@ -1762,6 +1779,11 @@ class CartoJobRecord:
             if key == _WRITER_SUMMARY_MARKER:
                 continue
             if isinstance(value, list) and self._structured:
+                if own_summary:
+                    # The exit door returns our already bounded previews, not
+                    # complete lists. Never replace their exact totals with
+                    # the preview lengths during finalization.
+                    continue
                 if key in _RECORD_PREVIEW_CAPS:
                     self._previews[key] = copy.deepcopy(value[:_RECORD_PREVIEW_CAPS[key]])
                     self._preview_totals[key] = len(value)
@@ -1799,30 +1821,38 @@ class CartoJobRecord:
                 seen.add(key)
         self._head["warnings"] = display
 
+    def _take_head(self, changes):
+        values = changes.pop("result_summary", None)
+        for key, value in changes.items():
+            if key in {"record_layout", "evidence", "in_flight", "_pending_evidence"}:
+                continue
+            if key == "progress" and isinstance(value, Mapping):
+                value = {**(self._head.get("progress") or {}), **value}
+            if key == "warnings" and isinstance(value, list):
+                # Display only; the accumulator/evidence carries all entries.
+                self._head["warning_count"] = changes.get("warning_count", len(value))
+                value = value[:200]
+            self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} else
+                               self._bounded_value((key,), value))
+        if isinstance(values, Mapping):
+            self._take_summary(values)
+
     def update_head(self, **changes):
         """Merge small head changes; preserve current on-disk foreign keys."""
         from .config import _CARTO_JOB_STATUS_WRITE_LOCK
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             if self._cleared():
                 return False
-            values = changes.pop("result_summary", None)
-            for key, value in changes.items():
-                if key in {"record_layout", "evidence", "in_flight", "_pending_evidence"}:
-                    continue
-                if key == "progress" and isinstance(value, Mapping):
-                    value = {**(self._head.get("progress") or {}), **value}
-                if key == "warnings" and isinstance(value, list):
-                    # Display only; the accumulator/evidence carries all entries.
-                    self._head["warning_count"] = changes.get("warning_count", len(value))
-                    value = value[:200]
-                self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} else
-                                   self._bounded_value((key,), value))
-            if isinstance(values, Mapping):
-                self._take_summary(values)
+            self._take_head(changes)
             return self._write_record()
 
-    def set_in_flight(self, row):
-        """Persist only the interrupted placeholder, never its working evidence."""
+    def set_in_flight(self, row, *, progress=None):
+        """Persist only the placeholder; a producer may keep its existing progress.
+
+        Folder boundaries display the mapped FILE UUID (and its relpath), not
+        the evidence's physical file key. Preserve that caller-owned progress
+        without changing the default standalone writer interface.
+        """
         from .config import _CARTO_JOB_STATUS_WRITE_LOCK
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             self._in_flight = None if row is None else {
@@ -1830,8 +1860,9 @@ class CartoJobRecord:
             if self._in_flight is not None:
                 self._in_flight.update(status="failed", changed=False, findings=[], warnings=[], events=[],
                     error="File attempt interrupted before completion", base_lines=self._lines["files"])
-            self._head["progress"] = {**(self._head.get("progress") or {}),
-                                      "current_file": row.get("file") if row is not None else None}
+            self._head["progress"] = ({**(self._head.get("progress") or {}),
+                "current_file": row.get("file") if row is not None else None} if progress is None
+                else {**(self._head.get("progress") or {}), **progress})
             return self._write_record()
 
     def append_file_row(self, row, *, section="files", delta=None, nodes_reflected=None):
@@ -1854,6 +1885,14 @@ class CartoJobRecord:
             if proj is not None:
                 line["proj"] = proj
             landed = self._append("files", line)
+            if not self._structured:
+                # A pre-first-file boundary carries empty list presence. Keep
+                # that presence when switching to structured summaries; later
+                # item lines already own any complete entries and exact totals.
+                for key, value in self._summary_values.items():
+                    if key in _RECORD_PREVIEW_CAPS and isinstance(value, list):
+                        self._previews.setdefault(key, copy.deepcopy(value[:_RECORD_PREVIEW_CAPS[key]]))
+                        self._preview_totals.setdefault(key, len(value))
             self._structured = True
             self._summary_values = {key: value for key, value in self._summary_values.items()
                                     if key not in _STRUCTURED_TAIL_KEYS and not isinstance(value, list)}

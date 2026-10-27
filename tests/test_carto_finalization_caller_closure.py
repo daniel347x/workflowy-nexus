@@ -881,9 +881,9 @@ def _assert_live_launcher_locked_outcomes(sources: Mapping[str, str]) -> None:
     ("old", "new", "diagnostic"),
     [
         (
-            "    try:\n        atomic_writer(job_file, payload)",
-            "    _queue_claim_finalize_obligation('job_file', 'claim_id')\n"
-            "    try:\n        atomic_writer(job_file, payload)",
+            "        atomic_writer(job_file, payload)",
+            "        _queue_claim_finalize_obligation('job_file', 'claim_id')\n"
+            "        atomic_writer(job_file, payload)",
             "no cleanup obligation/supervisor",
         ),
         ("_reserve_carto_hold(", "_reserve_carto_hold_omitted(", "one exact reservation"),

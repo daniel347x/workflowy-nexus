@@ -247,7 +247,7 @@ async def _joined_bulk_job(env, candidates):
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
     assert not env.probe.violations, env.probe.violations
-    return env.controls[ack["job_id"]].terminal_result
+    return await _joined_complete_detail(ack["job_id"])
 
 
 @pytest.mark.asyncio
@@ -368,7 +368,7 @@ async def test_r4_inflight_commit_receipt_survives_cpu_checkpoint(real_job_envir
     finally:
         release.set()
     await asyncio.wait_for(task, 60)
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     assert len(commits) == 2 and all(r["success"] and r["changed"] for r in commits)
     assert path.read_bytes() != before and not env.probe.violations
@@ -541,7 +541,7 @@ async def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(real_j
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
     control = env.controls[ack["job_id"]]
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     persisted = json.loads(Path(ack["job_file"]).read_text())
     assert persisted["status"] == terminal["status"]
     assert len(env.tasks) == 1 and not env.probe.violations
@@ -623,7 +623,7 @@ async def test_phase8_current_findings_replace_old_version_without_losing_histor
     monkeypatch.setattr(support, "analyze_beacon_snapshot", findings)
     ack = await launch_real_job(env, "markdown")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     assert summary["success"] and summary["findings_total"] == count
     assert len(summary["findings"]) == min(200, count) and summary["findings_truncated"] == max(0, count - 200)
@@ -665,7 +665,7 @@ async def test_r6_runwide_and_unattributed_failures_keep_committed_disk(real_job
     ack = await launch_real_job(env, "markdown")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
     control = env.controls[ack["job_id"]]
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "failed" and control.cpu_failure
     assert terminal["result_summary"]["publication"]["success"]
     assert terminal["result_summary"]["files_changed"] == [str(path.resolve())]
@@ -726,7 +726,7 @@ async def test_r5_r6_cancellation_keeps_real_publication_receipt(real_job_enviro
         release.set()
         refresh_release.set()
     await asyncio.wait_for(task, 30)
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "cancelled" and control.user_observed
     assert len(receipts) == 1 and receipts[0]["success"] and receipts[0]["changed"]
     assert path.read_bytes() != before and not env.probe.violations
@@ -751,7 +751,7 @@ async def test_phase8_completed_result_survives_return_checkpoint(real_job_envir
     monkeypatch.setattr(env.client, "refresh_file_node_beacons", returned)
     ack = await launch_real_job(env, "markdown")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "cancelled" and len(completed) == 1 and completed[0]["success"]
     summary = terminal["result_summary"]
     assert summary["publication"]["success"] and summary["phase8"]["success"]
@@ -1037,7 +1037,7 @@ async def _joined_file_job(env, *, preparation=None):
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
     assert not env.probe.violations, env.probe.violations
-    return env.controls[ack["job_id"]].terminal_result
+    return await _joined_complete_detail(ack["job_id"])
 
 
 def _observe_joined_file(monkeypatch):
@@ -1224,7 +1224,8 @@ async def test_r2_discovered_file_uses_claimed_preparation_and_keeps_unreadable_
     ack = await launch_real_job(env, "folder")
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
-    outcomes = {Path(row["file"]).name: row for row in rows[-1]["files"] if row.get("new_file")}
+    detail = await _joined_complete_detail(ack["job_id"])
+    outcomes = {Path(row["file"]).name: row for row in detail["result_summary"]["files"] if row.get("new_file")}
     assert outcomes[bad.name]["status"] == "failed" and outcomes[bad.name]["error_kind"] == "not_utf8"
     assert outcomes[bad.name]["findings"][0]["code"] == "file_unreadable"
     assert _state(bad) == before
@@ -1325,7 +1326,7 @@ async def test_br09_existing_markdown_file_retention_uses_real_job_claim(real_jo
         ack = await srv._start_carto_refresh_job(env.ids["markdown"], "file")
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     assert len(rows) == 1 and rows[0]["success"] is False
     row = rows[0]
     assert terminal["status"] == row["status"] == "failed"
@@ -1360,7 +1361,7 @@ async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(rea
     assert ack["success"], ack
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
     control = env.controls[ack["job_id"]]
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     assert terminal["status"] == ("failed" if target == "all-failed" else "completed_with_warnings"), terminal
     assert control.cpu_failure is not None and str(control.cpu_failure[1]) == "J-2 exact mapper boundary"
@@ -1402,7 +1403,7 @@ async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_envi
     _write(env.repo / "corrupt.py", corrupt("python", 1) + ["def useful():", "    pass"])
     ack = await launch_real_job(env, "folder")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     by_file = {Path(r["file"]).name: r for r in summary["files"]}
     assert set(by_file) == {"source.py", "other.py", "broken.py", "doc.md", "missing.py", "new.py", "corrupt.py", "unreadable.md"}
@@ -1449,7 +1450,7 @@ async def test_r3_runwide_mapper_escape_retains_prior_work_and_typed_failure(rea
     ack = await launch_real_job(env, "folder")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
     control = env.controls[ack["job_id"]]
-    terminal = control.terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     assert terminal["status"] == summary["status"] == "failed"
     assert summary["successful"] >= 3 and summary["partial_success"]
@@ -1481,7 +1482,7 @@ async def test_r3_terminal_honors_findings_only_status_and_exact_preview(real_jo
     monkeypatch.setattr(support, "analyze_beacon_snapshot", analyze)
     ack = await launch_real_job(env, "folder")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     summary = terminal["result_summary"]
     assert terminal["status"] == summary["status"] == "completed_with_warnings"
     assert summary["warnings"] == []
@@ -1506,7 +1507,7 @@ async def test_r3_folder_cancellation_recovers_saved_complete_rows(real_job_envi
     monkeypatch.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons", observed)
     ack = await launch_real_job(env, "folder")
     await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
-    terminal = env.controls[ack["job_id"]].terminal_result
+    terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "cancelled", terminal
     assert terminal["result_summary"]["cancelled"] is True
     assert terminal["result_summary"]["successful"] == 1

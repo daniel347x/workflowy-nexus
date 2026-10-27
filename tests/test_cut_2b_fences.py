@@ -77,20 +77,21 @@ ALIASES = {
 # (mgp.run_markdown_generate_pipeline) is manifest-only and has no entry here.
 # JR2 G4 C1 re-measures one more after the production edit: J's terminal
 # ingress recovers a registered writer's summary itself, so its joined-live-tree
-# body is pinned here. The remaining twelve pins and J_LAUNCHER_FULL stay
-# exactly as the historical 7afe1f4 measurement.
+# body is pinned here. JR2 G4 C2 re-measures the three acn bodies whose /2
+# preparation changed (both refresh bodies and the source-file carrier); the
+# remaining bodies and J_LAUNCHER_FULL keep their earlier measured bytes.
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
     "srv._run_carto_bulk_visible_apply_job": "22a8328f9f1a74feb2fbdb87b52768aac8a0cd76d05c00a813996a0db7931ce4",
     "srv._carto_task_terminal_payload": "d2c988a04936a373aede85db34cb61143bc5e6d9ae449fae654d48fb88e5d302",
-    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
+    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "77c6fb3ac4d024afca930ceaf8ea17bddc2fb28cbff47852298fd000cd8bd29a",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
-    "acn._prepare_carto_source_file": "702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e",
+    "acn._prepare_carto_source_file": "8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed",
     "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
-    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "c0eb572f239745b0517239111090ec55462d68ea06be63d130e5c29cbdf5a981",
+    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "22a9e630c3647266235b4ad340d744924ddc878e6a2312964565f7b11192f7c4",
     "mgp._write_generated_markdown": "324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b",
     "mgp._run_phase8_refresh_inline": "4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",

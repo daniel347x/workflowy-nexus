@@ -92,8 +92,8 @@ def install_j_counterfactual(monkeypatch):
                 'beacon_refresh_projection({**prepared, "map": source_root},',
                 'beacon_refresh_projection(prepared,'),
             "drop_new_failure_row": (
-                'aggregate_beacon_outcomes(rows, events=',
-                'aggregate_beacon_outcomes([r for r in rows if not (r.get("new_file") and r.get("status") == "failed")], events='),
+                '"rows": [(row, (deltas or {}).get(row["file"])) for row in rows],',
+                '"rows": [(row, (deltas or {}).get(row["file"])) for row in rows if not (row.get("new_file") and row.get("status") == "failed")],'),
             "drop_local_attribution": ('row["local_cpu_failure"] =', 'row["unused_local_cpu_failure"] ='),
             "all_coded_errors_runwide": ('or getattr(current, "code", None) in {', 'or getattr(current, "code", None) or False and None in {'),
             "promote_local_errors": ('structured = writer_summary or ("writer_job_file" not in metadata and isinstance(summary.get("files"), list) and "successful" in summary)', 'structured = False'),
@@ -143,7 +143,7 @@ def install_j_counterfactual(monkeypatch):
 
 # Exact def..end from 481c27e, body SHA256 7d23d785...9a7158. A test-only
 # historical source mutant, not another production preparation implementation.
-_LEGACY_PREPARATION = r'''def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
+_LEGACY_PREPARATION = r'''def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed, result_holder=None):
     """Prepare owned parse data; the task observes cancellation around the join.
 
     ``claimed`` is the existing opaque claim ID, not a new admission proof.

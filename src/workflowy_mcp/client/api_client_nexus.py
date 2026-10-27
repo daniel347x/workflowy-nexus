@@ -6353,15 +6353,16 @@ def _carto_list_node_values(nodes):
 #   id=carto-runtime@prepare-source-file,
 #   slice_labels=ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=Delegates the joined data-only source phase to Beacon preparation once; returns the complete final observation and compatibility children beside owned messages with no live task client or cancellation callback in the CPU worker.,
+#   comment=Delegates the joined data-only source phase to Beacon preparation once; returns the final observation and compatibility children beside owned messages, and fills an owned evidence holder before the CPU return checkpoint so a cancel cannot erase committed hygiene.,
 # ]
-def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
+def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed, result_holder=None):
     """Prepare one final map/check observation and complete findings as data.
 
     ``claimed`` is the existing opaque claim ID, not a new admission proof.
     The caller must hold the job's complete grant before this disk phase.
     No thread reads or stops the owning task: a user request is observed only
-    after the exact data future finishes, as required by N07's CPU contract.
+    after the exact data future finishes. The optional owned holder keeps the
+    serializable preparation before that checkpoint (CF-92), never live state.
     """
     import copy
     from ..beacon_refresh_support import prepare_beacon_source
@@ -6370,6 +6371,9 @@ def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
         path, dry_run=dry_run, claim_id=claimed, repo_root=repo_root,
         log_callback=messages.append,
     )
+    if result_holder is not None:
+        result_holder.update({key: value for key, value in prepared.items()
+                              if key not in {"snapshot", "analysis_inputs", "map"}})
     return {**prepared, "prepared": prepared, "file_map": prepared["map"],
             "new_children": copy.deepcopy(prepared["map"].get("children") or []),
             "messages": messages}
@@ -6650,10 +6654,16 @@ def _log_carto_source_messages(messages):
 #   id=carto-runtime@file-artifact,
 #   slice_labels=ra-carto-jobs,ra-reconcile,ra-logging,
 #   kind=ast,
-#   comment=Serializes ordered FILE source journal log and atomic progress snapshots off-loop; folder summaries replace their complete evidence from a head-only read while FILE progress retains its whole-record read; returns retry counters and best-effort failures as data without live task state.,
+#   comment=Serializes ordered FILE artifacts off-loop; registered refresh writers publish small progress and folder summaries without a record pre-read, append final full or repeated-key delta rows before checkpoints, and keep complete run lists in evidence. Unswitched callers retain their existing artifact path.,
 # ]
 def _write_carto_file_artifact(kind, values):
-    """Joined job-local disk phase; folder summaries supply their complete tail."""
+    """Joined job-local disk phase, routed by the one registered job writer.
+
+    FOLDER nexusignore_sources/missing_paths live completely in item evidence
+    and stitched detail; only count-bounded previews live in the small record.
+    No registered-writer progress or boundary reads earlier evidence or uses
+    the old whole-record path. Bulk/Markdown and nonjob callers stay unchanged.
+    """
     import datetime
     import json
     from pathlib import Path
@@ -6688,8 +6698,13 @@ def _write_carto_file_artifact(kind, values):
         acknowledged = {}
         counts = {}
         try:
-            with open(values["path"], encoding="utf-8") as stream:
-                job = json.load(stream)
+            from ..carto_job_record import record_for
+            writer = record_for(values["path"], create=False)
+            if writer is not None:
+                job = {"progress": dict(writer._head.get("progress") or {})}
+            else:
+                with open(values["path"], encoding="utf-8") as stream:
+                    job = json.load(stream)
             progress = job.get("progress") or {}
             job["progress"] = progress
             if values["phase"]:
@@ -6707,20 +6722,48 @@ def _write_carto_file_artifact(kind, values):
                     continue
                 acknowledged[key] = amount
             job["updated_at"] = datetime.datetime.utcnow().isoformat()
-            from ..config import merge_write_carto_job_status
-            if not merge_write_carto_job_status(values["path"], job):
+            if writer is not None:
+                saved = writer.update_head(**job)
+            else:
+                from ..config import merge_write_carto_job_status
+                saved = merge_write_carto_job_status(values["path"], job)
+            if not saved:
                 acknowledged = {}
             for key in pending:
                 counts[key] = progress.get(key, 0)
         except Exception:
             acknowledged = {}
         return {"acknowledged": acknowledged, "retry_counts": retry_counts, "counts": counts}
+    if kind == "in-flight":
+        from ..carto_job_record import record_for
+        writer = record_for(values["path"], create=False)
+        return writer.set_in_flight(values["row"], progress=dict(writer._head.get("progress") or {})) if writer is not None else None
     if kind == "log":
         from .carto_reconcile_cpu import CartoDiagnosticSink
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         return CartoDiagnosticSink(debug_path=Path(values["path"])).append_batch((("log", values["message"], timestamp),))
     if kind == "folder-summary":
         try:
+            from ..carto_job_record import record_for
+            writer = record_for(values["path"], create=False)
+            if writer is not None:
+                if not writer._has_summary:
+                    writer.update_head(result_summary={"errors": [], "refresh_errors": []})
+                for row, delta in values.get("rows", ()):
+                    writer.append_file_row(row, delta=delta)
+                for message in values.get("errors", ()):
+                    writer.append_item("errors", message)
+                    writer.append_item("refresh_errors", message)
+                    writer.append_item("run_events", {"type": "file_refresh_error", "error": message})
+                for key, items in values.get("items", {}).items():
+                    for item in items:
+                        writer.append_item(key, item)
+                changes = {"result_summary": values["summary"], "progress": values["progress"],
+                           "updated_at": datetime.datetime.utcnow().isoformat()}
+                if values.get("stopping"):
+                    changes["status"] = "cancelling"
+                writer.update_head(**changes)
+                return writer.summary(cancelled=bool(values.get("stopping")))
             from ..config import read_carto_job_record_head
             job = read_carto_job_record_head(values["path"])
             job.setdefault("result_summary", {}).update(values["summary"])
@@ -16733,7 +16776,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Retains failed source scopes and executes the FILE reconcile under the caller's grant; each identifiable k-run selects before Layer C so unavailable acceleration stays bare v1. Endpoint-only A1 and all failures retain verified prefixes; concluded segments preserve J attribution.,
+    #   comment=Retains failed source scopes and prepared evidence across joined stop/error boundaries under the caller's grant; registered folder jobs flush each operation through their small writer. Identifiable k-runs select before Layer C so unavailable acceleration stays bare v1 and failures retain verified prefixes.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16747,6 +16790,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         carto_claim_id: str | None = None,
         force: bool = False,
         held_grant=None,
+        prepared_outcome=None,
     ) -> dict[str, Any]:
         """Incremental, beacon-aware per-file refresh (F12).
 
@@ -16792,6 +16836,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
 
         incremental_probe: dict[str, Any] | None = None
+        prepared_outcome = prepared_outcome if prepared_outcome is not None else {}
         resolved_from_descendant = False
         # Structured, non-fatal WARNINGS accumulated during this per-file
         # refresh (surfaced up through the folder result + CARTO job JSON so
@@ -16901,7 +16946,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             hierarchical_tree = await run_carto_cpu("file:hierarchy", _prepare_carto_file_tree, flat_nodes)
             parsed = await run_carto_cpu(
                 "file:source", _prepare_carto_source_file, source_path, repo_root_abs,
-                dry_run=dry_run, claimed=carto_claim_id,
+                dry_run=dry_run, claimed=carto_claim_id, result_holder=prepared_outcome,
             )
             await run_carto_cpu("file:source-diagnostics", _log_carto_source_messages, parsed["messages"])
             metadata = {**facts, "file_node_id": str(file_node_id),
@@ -16993,7 +17038,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   role=refresh_file_node_beacons _carto_flush_progress,
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=ast,
-            #   comment=Snapshots per-task apply counters on-loop and joins their atomic status merge off-loop; retains buffered increments and retry targets until acknowledged and never lets a writer outlive this task.,
+            #   comment=Snapshots per-task apply counters on-loop and joins the registered small writer or unswitched status merge off-loop on every operation; retains increments and retry targets until acknowledged and never lets a writer outlive this task.,
             # ]
             async def _carto_flush_progress(*, force: bool = False, phase: str | None = None) -> None:
                 nonlocal _carto_ops
@@ -17412,6 +17457,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "file_node_id_effective": str(file_node_id),
                 "resolved_from_descendant": resolved_from_descendant,
                 "traceback": tb,
+                "prepared_data": prepared_outcome,
             }
             _log_to_file_helper(
                 "refresh_file_node_beacons incremental scaffold failed; no fallback exists: "
@@ -17626,7 +17672,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder sync forwards the caller-held grant to each FILE and saves complete shallow-aggregated evidence at every boundary using an owned outcome; topology provenance cancellation work and terminal projection stay complete and run-wide errors remain fatal.,
+    #   comment=Folder sync forwards the caller-held grant and streams final full or repeated-key delta rows through its one registered writer before each checkpoint, releasing completed rows. Incremental summaries retain all evidence, prepared stop/error facts and ordered run lists; run-wide errors remain fatal.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -17654,9 +17700,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           creating intermediate FOLDER nodes as needed.
         - Newly discovered files use claimed preparation and return their
           complete findings; unavailable outlines never create sentinel FILEs.
-        - Every attempted file has one final result row; ordinary coded mapper
-          errors are local too. Complete summaries consume their just-built
-          aggregate without a deep copy and are saved before safe stops.
+        - Every attempted file has a final evidence row; ordinary coded mapper
+          errors are local too. Registered jobs append then release each row
+          and use incremental contribution summaries, never a run aggregate.
+          Repeated physical keys still run: a returned result replaces the row,
+          otherwise only this attempt's changes overlay it (KPWAIX).
 
         This is effectively a "direct Cartographer sync" for the subtree
         rooted at folder_node_id.
@@ -17737,8 +17785,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # and missing_paths are final.  Compute the sweep's would-be deletion
         # count (the same count the 2b pass logs) and refuse BEFORE the 2a
         # per-file refresh loop and the 2b deletion pass when it exceeds the
-        # configured threshold — zero Workflowy writes have occurred on the
-        # refusal path.  The per-node safe_delete_missing_file_node
+        # configured threshold. Folder-plan note migrations may already have
+        # been written; no deletion has occurred. The per-node safe_delete_missing_file_node
         # conservatism above is untouched; this guards the count of nodes
         # that passed it.  force is explicit per-run, never defaulted;
         # dry_run plans without refusing (the real run refuses).
@@ -17760,7 +17808,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "Cartographer folder refresh REFUSED (mass-deletion guard): the missing-FILE "
                     f"sweep would delete {missing_count} FILE nodes, above the configured threshold "
                     f"of {_folder_delete_threshold} (folder_node_id={folder_node_id}, "
-                    f'root_path="{root_path}"). Nothing was deleted and no Workflowy write occurred. '
+                    f'root_path="{root_path}"). Nothing was deleted; folder-plan note updates may have been written. '
                     "This usually means the root's content moved or unmounted while the map stayed "
                     "behind. If this mass deletion is genuinely deliberate, re-run with the explicit "
                     "override: beacon.map.refresh(..., force=True) or the F12+1 popup's "
@@ -17791,20 +17839,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         new_folders_created = 0
         file_outcomes = {}
         folder_context = current_carto_job_context()
+        from ..carto_job_record import record_for
+        folder_writer = record_for(folder_context.job_file, create=False) if folder_context is not None else None
+        finalized_keys, row_deltas = set(), {}
+        refresh_error_count = 0
 
-        def file_attempt(path, **fields):
+        async def file_attempt(path, **fields):
             canonical = os.path.realpath(str(path))
-            row = file_outcomes.setdefault(canonical, {"file": canonical, "status": "failed",
-                "changed": False, "findings": [], "warnings": [], "events": [],
+            repeated = folder_writer is not None and canonical in finalized_keys
+            row = file_outcomes.setdefault(canonical, {"file": canonical} if repeated else {
+                "file": canonical, "status": "failed", "changed": False,
+                "findings": [], "warnings": [], "events": [],
                 "error": "File attempt interrupted before completion"})
+            row_deltas[canonical] = {"unset": [], "extend": {}} if repeated else None
             row.update(fields)
+            if folder_writer is not None and not repeated:
+                try:
+                    await run_carto_cpu("folder:in-flight", _write_carto_file_artifact, "in-flight", {
+                        "path": str(folder_context.job_file), "row": row,
+                    })
+                except BaseException:
+                    row = None
+                    await folder_boundary("folder:file-stopped")
+                    raise
             return row
 
-        async def file_error(row, error):
+        async def file_error(row, error, prepared=None):
             # Attribute the EXACT latched exception at its catch site, including
             # a FILE method's compatibility NetworkError wrapper/cause chain.
             from ..carto_job_governance import GovernanceError
-            row.update(status="failed", success=False, error=str(error), exception_type=type(error).__name__)
+            details = getattr(error, "details", None)
+            if isinstance(details, dict):
+                row.update(details.get("prepared_data") or {})
+            row.update(prepared or {})
+            cause = error.__cause__ or error
+            row.update(status="failed", success=False,
+                       error=str(details.get("error") or cause) if isinstance(details, dict) else str(cause),
+                       exception_type=type(cause).__name__)
             chain = []
             current = error
             while current is not None and all(current is not item for item in chain):
@@ -17814,6 +17885,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             "mutation_region_error", "mutation_serialization_conflict", "mutation_serialization_timeout",
                             "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
                             "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR"}):
+                    row = None
                     await folder_boundary("folder:run-wide-failure")
                     raise current
                 current = current.__cause__
@@ -17824,13 +17896,35 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         and phase in {"file:source", "file:plan", "folder:new-source", "folder:new-retention"}):
                     row["local_cpu_failure"] = {"file": row["file"], "phase": phase,
                         "exception_type": type(failure).__name__, "message": str(failure)}
-            row.setdefault("warnings", []).append({"type": "file_refresh_failed", "file": row["file"],
-                                                    "error": str(error)})
+            warning = {"type": "file_refresh_failed", "file": row["file"], "error": str(error)}
+            delta = row_deltas.get(os.path.realpath(str(row["file"])))
+            if delta is not None and "warnings" not in row:
+                delta["extend"].setdefault("warnings", []).append(warning)
+            else:
+                row.setdefault("warnings", []).append(warning)
 
-        def save_summary(path, rows, counters, progress, stopping=False):
-            # Only owned data crosses the worker boundary. Aggregate and save
-            # in ONE joined phase so an observed stop cannot lose the summary
-            # between a completed aggregation and its status-artifact write.
+        def save_summary(path, rows, counters, progress, stopping=False, deltas=None, errors=(), error_count=0):
+            # One joined save owns only this attempt's rows/errors for a
+            # registered job. Unswitched callers retain their batch composition;
+            # no live task state enters either data phase.
+            writer = record_for(path, create=False) if path else None
+            if writer is not None:
+                # Only owned rows/deltas enter this worker. Appending updates
+                # the accumulator; no earlier row or evidence line is read.
+                summary = {"cancelled": bool(stopping)}
+                result = _write_carto_file_artifact("folder-summary", {"path": path,
+                    "rows": [(row, (deltas or {}).get(row["file"])) for row in rows],
+                    "errors": errors, "summary": {**counters, **summary},
+                    "progress": progress, "stopping": stopping})
+                if not writer._structured:
+                    aggregate = writer.accumulator.outcome(cancelled=stopping)
+                    if not stopping and not error_count:
+                        aggregate.update(success=True, status="completed")
+                    from ..carto_job_record import _SUMMARY_ONLY_KEYS
+                    writer.update_head(result_summary={key: value for key, value in aggregate.items()
+                        if key not in _SUMMARY_ONLY_KEYS | {"files_changed"}})
+                    result = writer.summary(cancelled=stopping)
+                return result
             from ..beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
             summary = beacon_job_outcome(aggregate_beacon_outcomes(rows, events=[{"type": "file_refresh_error", "error": message} for message in counters["errors"]]), cancelled=stopping, owns_aggregate=True)
             if not rows and not stopping and not counters["errors"]:
@@ -17842,6 +17936,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return summary
 
         async def folder_boundary(phase, *, restart_boundary=False, current_file=None):
+            nonlocal file_outcomes, row_deltas, refresh_errors, refresh_error_count
             counters = {"files_refreshed": refreshed_count, "files_deleted": files_deleted,
                        "new_files_created": new_files_created, "new_folders_created": new_folders_created,
                        "errors": refresh_errors, "refresh_errors": refresh_errors}
@@ -17858,9 +17953,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             path = str(folder_context.job_file) if folder_context is not None else None
             if folder_context is not None:
                 folder_context.progress.update(progress)
+            if folder_writer is not None:
+                # Hand off only the current attempt, then release it before
+                # observing a checkpoint. A CPU-return stop must not append it
+                # or its run errors twice in the stopping save.
+                rows, deltas, errors = list(file_outcomes.values()), row_deltas, refresh_errors
+                finalized_keys.update(file_outcomes)
+                file_outcomes, row_deltas, refresh_errors = {}, {}, []
+                refresh_error_count += len(errors)
+                counters.pop("errors")
+                counters.pop("refresh_errors")
+            else:
+                rows, deltas, errors = list(file_outcomes.values()), None, ()
             try:
-                summary = await run_carto_cpu("folder:group-progress", save_summary, path,
-                                              list(file_outcomes.values()), counters, progress)
+                try:
+                    summary = await run_carto_cpu("folder:group-progress", save_summary, path,
+                        rows, counters, progress, False, deltas, errors, refresh_error_count)
+                finally:
+                    rows = deltas = errors = None
                 if folder_context is not None:
                     folder_context.job_control.checkpoint(phase, restart_boundary=restart_boundary)
                 return summary
@@ -17869,7 +17979,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # before that checkpoint never becomes a sticky stop; once
                 # observed, write real counters before the common exit.
                 await run_carto_cpu("folder:stopping-progress", save_summary, path,
-                                    list(file_outcomes.values()), counters, progress, True)
+                                    list(file_outcomes.values()), counters, progress, True,
+                                    row_deltas, (), refresh_error_count)
                 raise
 
         # Now perform per-file refresh only when the file exists on disk
@@ -17907,8 +18018,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             if ignored:
                 ignored_existing_files += 1
-                file_attempt(source_path, status="completed", error=None, skipped_by_ignore=True,
-                             skip_reason=ignore_reason)
+                await file_attempt(source_path, status="completed", error=None, skipped_by_ignore=True,
+                                   skip_reason=ignore_reason)
                 log_event(
                     "refresh_folder_cartographer_sync: SKIP ignored existing FILE (stale ok; leaving WF subtree as-is) "
                     f'node_id={s_nid} abs="{source_path}" reason="{ignore_reason}"',
@@ -17926,9 +18037,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             f'FILE node_id={s_nid} Path="{source_path}": {e}',
                             "BEACON",
                         )
+                if folder_writer is not None:
+                    await folder_boundary("folder:file-ignored")
                 continue
 
-            row = file_attempt(source_path, file_node_id=s_nid)
+            row = await file_attempt(source_path, file_node_id=s_nid)
+            prepared_holder = {}
+            result = None
             try:
                 log_event(
                     "refresh_folder_cartographer_sync: per-file refresh start "
@@ -17957,9 +18072,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     carto_claim_id=carto_claim_id,
                     force=force,
                     held_grant=held_grant,
+                    prepared_outcome=prepared_holder,
                     **({"cancel_callback": folder_context.job_control.user_cancel_requested} if folder_context is not None else {}),
                 )
                 row.clear()
+                row_deltas[os.path.realpath(str(source_path))] = None
                 row.update({**result, "file": os.path.realpath(str(source_path))} if isinstance(result, dict) else
                            {"file": os.path.realpath(str(source_path)), "status": "failed", "error": str(result)})
                 if isinstance(result, dict) and result.get("success"):
@@ -17967,7 +18084,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # Collect any non-fatal per-file warnings (duplicate beacon
                     # ids, etc.) so the folder result can escalate the job.
                     _file_warnings = result.get("warnings")
-                    if isinstance(_file_warnings, list) and _file_warnings:
+                    if folder_writer is None and isinstance(_file_warnings, list) and _file_warnings:
                         refresh_warnings = await run_carto_cpu("folder:file-warnings", _merge_carto_folder_warnings, refresh_warnings, _file_warnings)
                     log_event(
                         "refresh_folder_cartographer_sync: per-file refresh success "
@@ -17990,7 +18107,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     log_event(msg, "BEACON")
                     refresh_errors.append(msg)
             except Exception as e:  # noqa: BLE001
-                await file_error(row, e)
+                row = None
+                await file_error(file_outcomes[os.path.realpath(str(source_path))], e, prepared_holder)
                 msg = (
                     "refresh_folder_cartographer_sync: exception during per-file refresh "
                     f"node_id={s_nid} Path=\"{source_path}\": {e}"
@@ -17998,10 +18116,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 log_event(msg, "BEACON")
                 refresh_errors.append(msg)
             except asyncio.CancelledError:
+                row.update({key: value for key, value in prepared_holder.items()
+                            if key not in {"status", "success", "error"}})
+                row = result = prepared_holder = None
                 await folder_boundary("folder:file-stopped")
                 raise
             except BaseException as e:
+                row.update(prepared_holder)
                 row.update(status="failed", success=False, error=str(e), exception_type=type(e).__name__)
+                row = result = prepared_holder = None
                 await folder_boundary("folder:file-escaped")
                 raise
 
@@ -18017,6 +18140,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
                             "BEACON",
                         )
+            row = result = prepared_holder = _file_warnings = None
             await folder_boundary("folder:file-complete")
 
         # 2b) Delete FILE nodes whose source file no longer exists on disk
@@ -18030,7 +18154,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             for s_nid, source_path, exists in plan["missing_file_nodes"]:
                 await folder_boundary("folder:delete-head", restart_boundary=True)
 
-                row = file_attempt(source_path, file_node_id=s_nid, missing_file=True)
+                row = await file_attempt(source_path, file_node_id=s_nid, missing_file=True)
                 try:
                     deleted_ok = await self.delete_node(s_nid)
                     if deleted_ok:
@@ -18049,7 +18173,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         refresh_errors.append(msg)
                         row.update(error=msg)
                 except Exception as e:  # noqa: BLE001
-                    await file_error(row, e)
+                    row = None
+                    await file_error(file_outcomes[os.path.realpath(str(source_path))], e)
                     msg = (
                         "refresh_folder_cartographer_sync: failed to delete FILE node "
                         f"{s_nid} for missing Path=\"{source_path}\": {e}"
@@ -18057,8 +18182,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     log_event(msg, "BEACON")
                     refresh_errors.append(msg)
                 except asyncio.CancelledError:
+                    row = None
                     await folder_boundary("folder:delete-stopped")
                     raise
+                except BaseException as e:
+                    row.update(status="failed", success=False, error=str(e), exception_type=type(e).__name__)
+                    row = None
+                    await folder_boundary("folder:delete-escaped")
+                    raise
+                row = None
                 await folder_boundary("folder:delete-complete")
 
         # 3) Optional second phase: filesystem scan + creation of missing FILE nodes
@@ -18126,7 +18258,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 #   role=refresh_folder_cartographer_sync _carto_bump,
                 #   slice_labels=ra-carto-jobs,
                 #   kind=ast,
-                #   comment=Retains the existing throttled per-task disk-create counters and retry targets while joining their atomic status merge off-loop; no environment reader shared client setter or detached writer.,
+                #   comment=Retains the existing throttled per-task disk-create cadence and retry targets while joining the registered small writer or unswitched atomic merge off-loop; no environment reader shared client setter or detached writer.,
                 # ]
                 async def _carto_bump(*, nodes_created: int = 0, phase: str | None = None, force: bool = False) -> None:
                     """Best-effort update of CARTO job JSON progress.
@@ -18185,7 +18317,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     "refresh_folder_cartographer_sync: cancellation requested during create_subtree; stopping node creation",
                                     "BEACON",
                                 )
-                                return
+                                raise asyncio.CancelledError("File subtree creation cancelled")
                         except Exception as e:  # noqa: BLE001
                             log_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised during create_subtree: "
@@ -18323,20 +18455,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 "BEACON",
                             )
 
+                    prepared_holder = {}
+                    row = parsed = policy = None
                     try:
                         from ..beacon_refresh_support import beacon_refresh_projection
-                        row = file_attempt(file_path, new_file=True)
+                        row = await file_attempt(file_path, new_file=True)
                         parsed = await run_carto_cpu("folder:new-source", _prepare_carto_source_file,
-                                                     file_path, root_path, dry_run=False, claimed=carto_claim_id)
+                            file_path, root_path, dry_run=False, claimed=carto_claim_id, result_holder=prepared_holder)
                         policy = await run_carto_cpu("folder:new-retention", beacon_refresh_projection,
                                                      parsed["prepared"], existing_children=())
                         row.clear()
+                        row_deltas[os.path.realpath(str(file_path))] = None
                         row.update({key: value for key, value in parsed["prepared"].items()
                                     if key not in {"snapshot", "analysis_inputs", "map"}})
                         row.update(policy, new_file=True)
                         if policy["reconcile_children"] is None:
                             row.update(status="failed", success=False)
                             refresh_errors.append(f"Source outline unavailable for new file {file_path}; no FILE created")
+                            row = parsed = policy = prepared_holder = None
                             await folder_boundary("folder:create-file-failed")
                             continue
                         file_map = parsed["file_map"]
@@ -18346,32 +18482,48 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             f"refresh_folder_cartographer_sync: map_codebase failed for {file_path}: {e}",
                             "BEACON",
                         )
-                        await file_error(row, e)
+                        row = None
+                        await file_error(file_outcomes[os.path.realpath(str(file_path))], e, prepared_holder)
                         refresh_errors.append(f"Source preparation failed for new file {file_path}: {e}")
+                        row = parsed = policy = prepared_holder = None
                         await folder_boundary("folder:create-file-failed")
                         continue
                     except asyncio.CancelledError:
+                        if file_outcomes:
+                            next(iter(file_outcomes.values())).update({key: value for key, value in prepared_holder.items()
+                                if key not in {"status", "success", "error"}})
+                        row = parsed = policy = prepared_holder = None
                         await folder_boundary("folder:create-file-stopped")
                         raise
                     except BaseException as e:
                         row.update(status="failed", success=False, error=str(e), exception_type=type(e).__name__)
+                        row = parsed = policy = prepared_holder = None
                         await folder_boundary("folder:create-file-escaped")
                         raise
 
                     try:
                         await _create_subtree(parent_uuid, file_map)
                     except Exception as e:
-                        await file_error(row, e)
+                        row = None
+                        await file_error(file_outcomes[os.path.realpath(str(file_path))], e)
                         refresh_errors.append(f"FILE creation failed for {file_path}: {e}")
+                        row = parsed = policy = file_map = prepared_holder = None
                         await folder_boundary("folder:create-file-failed")
                         continue
                     except asyncio.CancelledError:
                         row.update(status="failed", success=False, error="File creation cancelled")
+                        row = parsed = policy = file_map = prepared_holder = None
                         await folder_boundary("folder:create-file-stopped")
+                        raise
+                    except BaseException as e:
+                        row.update(status="failed", success=False, error=str(e), exception_type=type(e).__name__)
+                        row = parsed = policy = file_map = prepared_holder = None
+                        await folder_boundary("folder:create-file-escaped")
                         raise
                     new_files_created += 1
                     row.update(status="partial_section" if policy["state"] == "partial_section" else "refreshed",
                                success=True, changed=True)
+                    row = parsed = policy = file_map = prepared_holder = None
                     await folder_boundary("folder:create-file-complete")
 
                 # Mark nodes-export cache dirty for the folder subtree
@@ -18396,8 +18548,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # terminal refresh; an uncontextualized in-memory cache dump must
         # never become authoritative lineage.
 
-        return {
-            **summary,
+        details = {
             "folder_node_id": folder_node_id,
             "root_path": root_path,
             "dry_run": dry_run,
@@ -18406,7 +18557,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "ignored_existing_files": ignored_existing_files,
             "ignored_disk_files": ignored_disk_files,
             "nexusignore_sources": ignore_summary["ignore_sources"],
-            "refresh_errors": refresh_errors,
             "warning_count": summary["warnings_total"],
             "present_paths": plan["present_paths"],
             "missing_paths": missing_paths,
@@ -18418,6 +18568,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "new_folders_created": new_folders_created,
             "files_deleted": files_deleted,
         }
+        if folder_writer is not None:
+            # CF-159: these lists live fully in evidence and stitched detail,
+            # with at most count-bounded record previews. Errors were streamed
+            # at their own boundaries and must not be appended a second time.
+            return await run_carto_cpu("folder:result", _write_carto_file_artifact, "folder-summary", {
+                "path": str(folder_context.job_file), "summary": details, "progress": {},
+                "items": {key: details[key] for key in ("nexusignore_sources", "present_paths", "missing_paths")},
+            })
+        return {**summary, **details, "refresh_errors": refresh_errors}
 
 # @beacon-close[
 #   id=ncv1@f12-refresh-and-notes,

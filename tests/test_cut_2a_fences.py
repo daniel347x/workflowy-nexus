@@ -631,6 +631,14 @@ CUT2B_GOVERNANCE_DELETIONS = {
     "load_usable_nodes_export_snapshot",
     "acquire_os_lock_async",
 }
+# JR2 G4 C2 (folder /2 admission): `admit_carto_job_locked` keeps its surviving
+# decision stages, but the initial writer now seeds the registered /2 record so
+# FOLDER refreshes start at summary-head. The converted definition is therefore
+# admitted here BY EXACT NAME with its own current docstring-free AST pin; it
+# stays in the deletion bucket for the syntax scans, and `governance:other
+# definitions` is re-derived from b1c6f35b with it excluded, never from the
+# changed tree.
+GOVERNANCE_ADMISSION_EVOLUTION = {"admit_carto_job_locked"}
 
 
 def _module_assignments(source, names):
@@ -910,8 +918,11 @@ def _preservation_parts(sources):
         and name not in {"admit_carto_job"}
         | CUT2B_GOVERNANCE_DELETIONS | GOVERNANCE_ADDED_DEFINITIONS
         | GOVERNANCE_RETAINED_SHAPE_CHANGED | JR1_DURABLE_WRITE_EVOLUTION
+        | GOVERNANCE_ADMISSION_EVOLUTION
     )
     for name in sorted(JR1_DURABLE_WRITE_EVOLUTION | {"_replace_with_retry"}):
+        parts["governance:algorithm:" + name] = _without_docstrings(gov[name][0])
+    for name in sorted(GOVERNANCE_ADMISSION_EVOLUTION):
         parts["governance:algorithm:" + name] = _without_docstrings(gov[name][0])
     compat = _definitions(sources[RA])["run_compat_patch"][1]
     parts["compat materialization/patch computation"] = compat[compat.index("        # 2. Materialize"):compat.index("        # 4. Serialize")]
@@ -1064,6 +1075,11 @@ BASE_PINS = {
     "governance:other definitions": "74f0e975eb2b60b8e6370b1414cb1ce614e85a0f02eee9cf67a08a44bad97132",
     "governance:algorithm:atomic_write_text": "4831642dbe2f57e03279c7ed51ac30ab24fe58da284eddcfa74f586853e8a7ae",
     "governance:algorithm:_replace_with_retry": "7daa69c3502a3da435f5b04c22512584d183997989b23bfb081d08a792b4f68d",
+    # JR2 G4 C2: the converted locked admission, admitted by exact name with
+    # its own current docstring-free AST (the /2 preparation before the one
+    # initial job JSON write). The historical remainder above still binds every
+    # definition it does not exclude.
+    "governance:algorithm:admit_carto_job_locked": "f0f59adf0b9b551761acf782d513fab336d4cb7ff328cbb694de21f96ec8cef6",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
     # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION, PROJECT_MAPS_EVOLUTION and
@@ -1519,6 +1535,15 @@ def test_j_data_algorithm_pins_reject_source_copy_damage(name):
 @pytest.mark.parametrize("name", ("atomic_write_text", "_replace_with_retry"))
 def test_jr1_durable_algorithm_pins_reject_source_copy_damage(name):
     """The shared retry extraction leaves neither definition unpinned."""
+    sources = _sources()
+    path = PACKAGE + "carto_job_governance.py"
+    sources[path] = _insert_in_function(sources[path], name, "pass")
+    assert "governance:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(GOVERNANCE_ADMISSION_EVOLUTION))
+def test_jr2_admission_algorithm_pins_reject_source_copy_damage(name):
+    """Exact-name admission of the converted locked admission is a re-pin."""
     sources = _sources()
     path = PACKAGE + "carto_job_governance.py"
     sources[path] = _insert_in_function(sources[path], name, "pass")

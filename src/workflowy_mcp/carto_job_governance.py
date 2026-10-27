@@ -1339,7 +1339,7 @@ async def negative_exact_intent_gate(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
-#   comment=One synchronous current-view typed consult plus symmetric active file-footprint exclusion and configured cooldown. Admission installs file metadata in the same registry entry the job later binds to its typed grant; no process claim or co-claim exemption.,
+#   comment=One synchronous current-view typed consult plus symmetric active file-footprint exclusion and configured cooldown. Admission reserves before its one injectable atomic initial write; FOLDER refreshes register their sole append-only evidence writer and start at summary-head/2, while unswitched kinds retain their layout.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -1367,8 +1367,9 @@ def admit_carto_job_locked(
     symmetric active file-footprint exclusion, then the one synchronous typed
     held-region consult.  In-memory cooldown is checked only for candidates
     still alive, after which the same registry entry is reserved and the
-    initial job JSON is written.  This remains an admission decision, with no
-    job lifetime hold.
+    initial job JSON is written. FOLDER refresh admission seeds its one /2
+    writer without an extra write; other kinds keep their existing creation.
+    This remains an admission decision, with no job lifetime hold.
     """
 
     paths = governance_paths(jobs_root)
@@ -1572,6 +1573,9 @@ def admit_carto_job_locked(
         }
     )
     try:
+        if job_type == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() == "folder":
+            from .carto_job_record import record_for
+            payload = record_for(job_file).initial_payload(payload)
         atomic_writer(job_file, payload)
     except BaseException as exc:
         target = normalized_footprint.get("path") or normalized_footprint["root_uuid"]
@@ -1600,6 +1604,8 @@ def admit_carto_job_locked(
             LOGGER.exception(
                 "Best-effort failed-job mark could not be persisted at %s", job_file
             )
+        from .carto_job_record import release_carto_job_record
+        release_carto_job_record(job_file)
         raise
     return {
         "success": True,
