@@ -675,7 +675,7 @@ def test_repository_documentation_matches_n07_task_contract(scrubbed_runtime, ta
             "cancellation additionally carries cancellation_pending=true beside the retained "
             "kill_refused_in_process_job outcome; no PID is signalled. Poll job.status until actual task completion.")
     elif target == "readme":
-        text = " ".join((root / "README.md").read_text().replace("`", "").split())
+        text = " ".join((root / "docs" / "REFERENCE.md").read_text().replace("`", "").split())
         assert ("The detached WEAVE enchanted/direct worker modes and the JEWEL UUID write-back machinery were removed "
                 "in that earlier pass. Cartographer refresh, Markdown generation (with inline phase 8), and bulk apply "
                 "now run as daemon tasks; CUT-2B removes the unused weave_worker entry and the remaining "

@@ -327,7 +327,7 @@ def test_direct_redirector_preserves_binary_stdout():
 
 def test_default_entry_documentation_and_script_bindings():
     import tomllib
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    readme = " ".join((ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8").split())
     config = (ROOT / "CONFIG_REFERENCE.md").read_text(encoding="utf-8")
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     main = (ROOT / "src/workflowy_mcp/__main__.py").read_text(encoding="utf-8")

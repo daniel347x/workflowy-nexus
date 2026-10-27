@@ -355,7 +355,7 @@ def test_scripts_and_guard_environment_contract():
 
 
 def test_documentation_describes_delivered_n06_guard_and_handshake():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
     config = (ROOT / "CONFIG_REFERENCE.md").read_text(encoding="utf-8")
     assert "<jobs_root>/.coherence/<32-hex account>/writer.lock" in readme
     assert "FATAL: another Workflowy full server already holds '{lock_path}'." in readme

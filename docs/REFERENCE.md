@@ -1,3 +1,5 @@
+*Formerly the top-level README: feature notes and release notes. Paths are relative to the repository root; the front page is now [README.md](../README.md).*
+
 # workflowy-nexus-mcp-tools
 
 Private staging repo for NEXUS Core v1 (Workflowy MCP server + Cartographer/GLIMPSE integration).
