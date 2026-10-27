@@ -25,7 +25,7 @@ NEXUS is an MCP server, a code mapper and a Chrome extension that turn one Workf
 
 An agent can see whatever you are looking at in Workflowy, at any moment.
 
-Zoom into a bullet. Expand what matters, collapse what doesn't, search if you like. Then say "GLIMPSE this." The agent calls `glimpse(verb='run')` and reads exactly that view (your zoom, your expansions, your filter) as one clean Markdown document. Nothing is copied, pasted or pathed. What you see, it sees. That bare core needs nothing else: no Docks, no slice groups, no setup.
+Zoom into a bullet. Expand what matters, collapse what doesn't, search if you like. Then say "GLIMPSE this." The agent calls `glimpse(verb='run')` and reads exactly that view (your zoom, your expansions, your filter) as one clean Markdown document. Nothing is copied or pasted, and there is no file path to give. What you see, it sees. That bare core needs nothing else: no Docks, no slice groups, no setup.
 
 It works the other way too. The extension docks a **Reader** beside your outline (*what your agent sees, rendered*): click any node in Workflowy and it appears there as one document, the same render your agents get. An agent can put any view in front of you (`push_to_modal: True`), and `render_spec: 'modal'` hands the agent exactly what your Reader shows. You and your agents point at the same thing, from either side.
 
@@ -78,7 +78,7 @@ A Dock is a container in your outline: a node with a tag on the end of its name.
 
 It has a name and a description (its note). That is all an agent needs: it lists your Docks, picks the right one by name, reads the description, and puts things there. You never have to tell an agent where something goes. **Making one is trivial:** put the Dock tag (`#wfy-ns` by default, yours to change) on the end of any node's name, or ask an agent to (`anchor(verb='dock.create')`).
 
-A Dock is also an inbox and a to-do list: agents *peek* at its newest arrivals without reading everything, and *render* it to read it whole. Docks nest, and a view stops at the next Dock, where the child appears as a signpost you step into. Star the Docks in play (⭐) and they become the shortlist you and your agents see first.
+A Dock is also an inbox and a to-do list: agents *peek* at its direct children, or just the newest few, without reading everything, and *render* it to read it whole. Docks nest, and a view stops at the next Dock, where the child appears as a signpost you step into. Star the Docks in play (⭐) and they become the shortlist you and your agents see first.
 
 ![The Anchor Docks drawer listing the example's three Docks (Pantry 2.0 release, Customer feedback, Meeting notes) beside the Reader, which shows the Customer feedback Dock rendered as one document.](docs/readme/readme-docks.png)
 
@@ -116,7 +116,7 @@ A slice group is a saved view that cuts across your Docks: the nodes under a roo
 
 *The Slice groups drawer, pinned beside the Reader: each group is a few tags, a sort and a root, filed under a category. The two entries here were staged for the screenshot; the document beside them is the real `#offline` render.*
 
-An agent's `glimpse(verb='run', params={'group_handle': …})` returns the same document you see, and `push_to_modal` puts it in your Reader. A view doesn't even need saving: a tags-and-root pair, like the call in [the agent side](#the-agent-side), is an unnamed slice group with the same postfix rules. Beyond that, a **lens** combines groups, inline tags and plain subtrees by union, intersection or difference without saving anything (`slice_group(verb='render')`), and `slice_group(verb='sift')` searches only inside one. `recent` narrows any view to the latest work: the ten newest items (`'last 10'`), or the last twelve hours of activity (`'12h'`).
+An agent's `glimpse(verb='run', params={'group_handle': …})` returns the same document you see, and `push_to_modal` puts it in your Reader. A view doesn't even need saving: a tags-and-root pair, like the call in [the agent side](#the-agent-side), is an unnamed slice group with the same postfix rules. Beyond that, a **lens** combines groups, inline tags and plain subtrees by union, intersection or difference without saving anything (`slice_group(verb='render')`), and `slice_group(verb='sift')` searches only inside one. `recent` narrows any view to the latest work: the ten newest items (`'last 10'`), or a twelve-hour window ending at the newest item in the view (`'12h'`).
 
 Curate the thinking once; reuse it all week. A slice is a snapshot of a decision you already made, not a query you re-run every morning.
 
@@ -134,7 +134,7 @@ A slice group is the tidy garage you come back to. The Lightning Rod is a day's 
 
 The other half of NEXUS is for code.
 
-A **beacon** is a comment block you write into a source file. **Cartographer** reads the repository on disk (every file, every function and class) and reflects it into Workflowy as a mapped subtree, one node per symbol; each beacon's labels become `#tags`. Workflowy holds a map of the code, refreshed from disk: the source of truth never leaves the repository. You don't adopt a tracker or a database. You add comments to code, and those comments become a map any agent can read.
+A **beacon** is a comment block you write into a source file. **Cartographer** reads the repository on disk and reflects it into Workflowy as a mapped subtree: one node per file and, for Python, JavaScript, TypeScript and Vue, one per function and class; each beacon's labels become `#tags`. Workflowy holds a map of the code, refreshed from disk: the source of truth never leaves the repository. You don't adopt a tracker or a database. You add comments to code, and those comments become a map any agent can read.
 
 ```python
 # @beacon[
@@ -148,9 +148,9 @@ def merge_offline_edits(list_id: str, queued: list[Edit]) -> ShoppingList:
 
 <sub>An illustrative beacon, in the example's world.</sub>
 
-A **beacon slice** is everything that carries a label, rendered as one document: each function's signature and its beacon comment, without the bodies. It is a table of contents with intent, assembled deterministically from disk with no model in the loop. Even a very large file becomes a short document an agent reads in one pass, after which it knows exactly which symbol to open. `beacon(verb='snippet')` then reads that function live from disk by name, with file line numbers, ready to edit; every function and class in a mapped file resolves by name, beaconed or not.
+A **beacon slice** is everything that carries a label, rendered as one document: each function's signature and its beacon comment, without the bodies. It is a table of contents with intent, assembled deterministically from disk with no model in the loop. Even a very large file becomes a short document an agent reads in one pass, after which it knows exactly which symbol to open. `beacon(verb='snippet')` then reads that function live from disk by name, with file line numbers, ready to edit; every function and class in the map resolves by name, beaconed or not.
 
-Because a slice is built from the code itself, it never drifts: it is the source code. Agents write beacons as they write the code, so the map never goes stale behind the work. The rule is **curate, don't carpet-bomb**: beacon nothing and slices rot; beacon everything and a slice that contains everything curates nothing.
+Because a slice is built from the code itself, it doesn't drift the way separate documentation does: it is the source code. Agents write beacons in the same edit as the code, and the next refresh carries them into the map. The rule is **curate, don't carpet-bomb**: beacon nothing and slices rot; beacon everything and a slice that contains everything curates nothing.
 
 Beacon slices complement RAG and LSP rather than replace them. RAG retrieves by similarity to a query; a beacon slice retrieves by location (the comment sits at the function) and by salience someone wrote down, deterministically, with zero tokens to assemble. Code becomes its own documentation and its own task surface: a beacon slice is the to-do list for agents, for people. With `repository_view: True`, a slice renders as clean Markdown you could commit.
 
@@ -166,11 +166,11 @@ The method also works without Workflowy: `agent-kit/` holds `code-map`, a standa
 
 Sometimes the constraints are as powerful as the flexibility. A file system can store anything, and that is its problem: it is too powerful to manage. Workflowy is one document.
 
-There is no Markdown tool that lets you click the equivalent of a folder and read every document inside it as one page; in Workflowy, that is simply what a subtree is. Tags filter that one document without creating a new one. The order is yours, not alphabetical or by date. Restructuring (indent, outdent, move) takes a fraction of a second. And you can't separate the store from the way people see it: the outline is the data and the view at once, so every map, slice and Dock is something a person can look at, not a table behind an app.
+With a folder of Markdown files, you can't just click the folder and read every document inside it as one page; in Workflowy, that is simply what a subtree is. Tags filter that one document without creating a new one. The order is yours, not alphabetical or by date. Restructuring (indent, outdent, move) takes a fraction of a second. And you can't separate the store from the way people see it: the outline is the data and the view at once, so every map, slice and Dock is something a person can look at, not a table behind an app.
 
-Context management is the foundational challenge of working with agents: the relevant material, not too much and not too little. There is no way to tag Markdown files on disk. In a node-based, tag-based outline, nodes are units of memory, and only a certain subset of them is relevant at any given time. Thousands of nodes in Workflowy is par for the course, and a sign of a good system; thousands of Markdown files is a sprawl.
+Context management is the foundational challenge of working with agents: the relevant material, not too much and not too little. In a node-based, tag-based outline, nodes are units of memory, and only a certain subset of them is relevant at any given time. A tag marks one node (a decision, a ticket, a paragraph) rather than a whole file, and a slice gathers exactly those nodes from across the outline without moving them. Thousands of nodes in Workflowy is par for the course, and a sign of a good system; thousands of Markdown files is a sprawl.
 
-Picture the nodes as points in space. A set of them lights up for one agent, another set for the next: little dots of light, lighting up and vanishing. That is context management. You can't do that with files.
+Picture the nodes as points in space. A set of them lights up for one agent, another set for the next: little dots of light, lighting up and vanishing. That is context management. With files, the smallest thing that can light up is a whole file.
 
 If Workflowy didn't exist, it would have to be invented.
 
@@ -181,7 +181,7 @@ Every agent session works in the same outline. That is what makes NEXUS a substr
 - **One daemon, every session.** Each MCP host (Claude Code, OpenCode, any MCP client) attaches to the one NEXUS daemon and sees the same tree, the same Docks and the same views.
 - **Every tab, addressable.** One local broker reaches the extension in every Workflowy tab. Give a tab an alias (*name this tab for your agents*) and agents address it as `target_tab`.
 - **Governed writes.** Writes to Workflowy are paced account-wide, and a batch that meets an uncertain write stops instead of guessing. Cartographer runs as governed jobs you can watch and cancel.
-- **Hand-offs by handle.** Anchor Points cite across sessions: in an agentic loop, the anchor is what survives the fork. A Dock is an inbox (`dock.peek`, newest first); `point.touch` sets a working order; `point.promote` moves the keepers into their topic Docks, each with a trail line saying where it came from; `node.export` archives stay readable after they leave the outline.
+- **Hand-offs by handle.** Anchor Points cite across sessions: in an agentic loop, the anchor is what survives the fork. A Dock is an inbox, and `dock.peek` with `recent` shows what arrived or changed last; `point.touch` sets a working order; `point.promote` moves the keepers into their topic Docks, each with a trail line saying where it came from; `node.export` archives stay readable after they leave the outline.
 - **Visible.** Each agent's working set is a handful of dots of light in one outline you can watch.
 
 ## The tools: eight families
@@ -230,7 +230,13 @@ The tools are the agent's side; the Rail is yours. The extension, **NEXUS for Wo
 | **Settings** | appearance here; everything else in Options |
 | **Help** | keys, menus, and how it fits together |
 
-Three first-run tips walk through the rail, Anchor Docks and slice groups. Anchor Docks, Slice groups and Jobs open with one sentence and a *More…* link; the `?` buttons open Help at the right section; the command palette (Ctrl+Shift+K) runs every command by name. The Help drawer is the in-app README, and its *Anchor Docks* and *Slice groups* sections end by pointing to their sections here. The last tip closes: "That is the whole idea. When you want more, the Help drawer (?) explains each part, and the README has the agent side." This page is that agent side.
+Three first-run tips walk through the rail, Anchor Docks and slice groups. Anchor Docks, Slice groups and Jobs open with one sentence and a *More…* link; the `?` buttons open Help at the right section; the command palette (Ctrl+Shift+K) runs every command by name. The Help drawer is the in-app README, and its *Anchor Docks* and *Slice groups* sections end by pointing to their sections here.
+
+![The Help drawer beside the Reader, opened from the Anchor Docks drawer's More… link: "← Back to Anchor Docks" above the Anchor Docks section of the in-app help, from "What a Dock is" through "The same words on both sides".](docs/readme/readme-help.png)
+
+*The Help drawer, opened by the Anchor Docks drawer's More… link: the in-app README, with a way back to where you were.*
+
+The last tip closes: "That is the whole idea. When you want more, the Help drawer (?) explains each part, and the README has the agent side." This page is that agent side.
 
 ![First-run tip "3 of 3 · Slice groups" over the Reader, with a small diagram of tagged nodes becoming one document, ending: "That is the whole idea. When you want more, the Help drawer (?) explains each part, and the README has the agent side."](docs/readme/readme-tip.png)
 
