@@ -844,6 +844,60 @@ def test_previous_front_acknowledgements_retain_findings(monkeypatch, tmp_path):
     assert direct["findings_basis"] == "current_disk_after_legacy_writer"
 
 
+# @beacon[
+#   id=mci-fences@program-symbol-content-pins,
+#   role=verifier,
+#   slice_labels=mci-harness,
+#   kind=ast,
+#   comment=Checks registered definition text by qualified AST identity and exact SHA-256, independent of line shifts; declaration spans keep their existing pins.,
+# ]
+def _assert_program_symbol_pins(source, symbols):
+    """Definition coordinates are evidence, not pins; exact source text is pinned."""
+    from test_cut_2b_fences import qualified_definitions
+    definitions = qualified_definitions(source)
+    lines = source.splitlines(keepends=True)
+    for row in symbols:
+        current = row["current"]
+        if not current:
+            continue
+        if current["kind"] == "declaration":
+            # P2(d) changes definition pins only, not the declaration-span fence.
+            a, b = current["range"]
+        else:
+            assert row["symbol"] in definitions, (row["file"], row["symbol"], "missing definition")
+            node = definitions[row["symbol"]]
+            assert type(node).__name__ == current["kind"], (row["file"], row["symbol"], "definition kind")
+            a, b = node.lineno, node.end_lineno
+        assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == current["sha256"], (row["file"], row["symbol"])
+
+
+@pytest.mark.parametrize("qualified", ["Container", "Container.chosen"])
+def test_program_definition_pins_follow_symbols_and_reject_text_damage(qualified):
+    """Line shifts pass; body, signature, comment, prose, whitespace or name edits fail."""
+    from test_cut_2b_fences import definition_record, qualified_definitions
+    source = ('class Container:\n'
+              '    async def chosen(value=1):\n'
+              '        """Pinned prose."""\n'
+              '        # pinned comment\n'
+              '        return value\n')
+    node = qualified_definitions(source)[qualified]
+    record = definition_record(source, qualified)
+    row = {"file": "source-copy.py", "symbol": qualified,
+           "current": {"kind": type(node).__name__, **record}}
+    _assert_program_symbol_pins(source, [row])
+    _assert_program_symbol_pins("# Unrelated insertion.\n\n" + source, [row])
+    for old, new in (
+        ("return value", "return None"),
+        ("value=1", "value=2"),
+        ("# pinned comment", "# changed comment"),
+        ("Pinned prose.", "Changed prose."),
+        ("return value", "return  value"),
+        ("Container", "Renamed"),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_program_symbol_pins(source.replace(old, new, 1), [row])
+
+
 def test_program_evidence_registers_are_complete_current_and_repository_local():
     """Before U09: closure manifests absent; no final test needs git/scratch."""
     root = Path(__file__).resolve().parents[1]
@@ -910,7 +964,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
             assert current["present"] == versions["main"]["present"], row["key"]
             assert current["qualname"] == versions["main"]["qualname"], row["key"]
             actual = definition_record((root / row["file"]).read_text(encoding="utf-8"), current["qualname"])
-            for field in ("range", "body_sha256", "sha256", "ast_sha256"):
+            for field in ("body_sha256", "sha256", "ast_sha256"):
                 assert current[field] == actual[field], (row["key"], field)
             if row["key"] in J_CHANGED:
                 assert current["body_sha256"] != versions["main"]["body_sha256"], row["key"]
@@ -927,7 +981,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
                          and row["symbol"] == "prepare_beacon_source")
     component_actual = definition_record(Path(support.__file__).read_text(), "prepare_beacon_source")
     assert component_actual["body_sha256"] == "4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec"
-    for field in ("range", "sha256", "body_sha256", "ast_sha256"):
+    for field in ("sha256", "body_sha256", "ast_sha256"):
         assert component_row["current"][field] == component_actual[field]
     for row in manifest["program_symbols"]:
         assert row["units"] and row["disposition"] in {"added", "removed", "changed"}
@@ -937,11 +991,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
         if not path.exists():
             assert all(r["current"] is None for r in symbols)
             continue
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-        for row in symbols:
-            if row["current"]:
-                a, b = row["current"]["range"]
-                assert hashlib.sha256("".join(lines[a-1:b]).encode()).hexdigest() == row["current"]["sha256"], (relative, row["symbol"])
+        _assert_program_symbol_pins(path.read_text(encoding="utf-8"), symbols)
 
 
 def test_components_have_no_parallel_source_or_execution_authority_and_docs_match():

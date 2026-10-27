@@ -409,6 +409,11 @@ JR1_DURABLE_WRITE_EVOLUTION = {"atomic_write_text"}
 # holds to its BASE pin). `server:other definitions` is re-derived from merged
 # pre-J 481c27e with them excluded (the changed tree agrees).
 RAIL_SERVER_EVOLUTION = {"_handle_resolve_node_titles", "_dispatch_ws_work"}
+# 79016ec adds only the Project Maps pointer to the public config read, outside
+# CUT-2A's CARTO/coherence planes. Admit exactly that definition, with its full
+# current source text pinned separately below; derive the remaining aggregate
+# from historical 481c27e, never by blessing the changed tree.
+PROJECT_MAPS_EVOLUTION = {"_system_config_get_impl"}
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
@@ -766,11 +771,14 @@ def _preservation_parts(sources):
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
+        | PROJECT_MAPS_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(JR1_DETAIL_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(PROJECT_MAPS_EVOLUTION):
+        parts["server:definition:" + name] = server[name][1]
     client = _definitions(sources[CLIENT])
     parts["client:other methods"] = "".join(
         name + "\n" + (_without_docstrings(node)
@@ -974,9 +982,11 @@ BASE_PINS = {
     "governance:algorithm:_replace_with_retry": "7daa69c3502a3da435f5b04c22512584d183997989b23bfb081d08a792b4f68d",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
-    # RAIL_SERVER_EVOLUTION and JR1_DETAIL_EVOLUTION also excluded;
+    # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION and PROJECT_MAPS_EVOLUTION excluded;
     # the changed tree independently yields the identical remainder.
-    "server:other definitions": "d6f237afcf15928c7d095f512b46e439af1d94804b11074a1a1d063654118b5b",
+    "server:other definitions": "08f3cc36a0fb510f80adf8296ef60785019ad0379bd7731e2a0db17826d71a7c",
+    # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
+    "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
     # forwarding body (`_execute_carto_job`), re-measured after the production
     # edit by the N04 gate's regeneration script.
@@ -1218,6 +1228,7 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:algorithm:__init__"),
         (PACKAGE + "models/config.py", 'schema_version: int = Field(1, alias="schemaVersion")', 'schema_version: int = Field(2, alias="schemaVersion")', "models/config.py:ServerConfig"),
         (PACKAGE + "models/config.py", 'v1_only: bool = Field(False,', 'v1_only: bool = Field(True,', "models/config.py:ServerConfig.v1_only"),
+        (SERVER, "project_maps_location.strip() or None", "project_maps_location.strip()", "server:definition:_system_config_get_impl"),
     ):
         damaged = dict(sources)
         assert old in damaged[path], path
@@ -1246,6 +1257,17 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         "_governance_cooldowns(jobs_root=paths.jobs_root, now_epoch=now, cooldown_seconds=cooldown_seconds)",
     )
     assert _admission_order_offenders(damaged[gov_path]), "decision-order probe missed"
+
+
+def test_server_definition_pins_ignore_unrelated_line_insertions():
+    """Every server pin follows content; the new config pin includes prose too."""
+    sources = _sources()
+    sources[SERVER] = "# Unrelated insertion above the protected definitions.\n\n" + sources[SERVER]
+    assert _preservation_offenders(sources) == []
+    sources[SERVER] = sources[SERVER].replace(
+        "and nothing more — this read never resolves, validates or interprets it.",
+        "and nothing more — altered pinned prose.", 1)
+    assert "server:definition:_system_config_get_impl" in _preservation_offenders(sources)
 
 
 @pytest.mark.parametrize("method", sorted(CLIENT_PROSE_ONLY))

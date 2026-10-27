@@ -1537,7 +1537,11 @@ def verify_j_pins(sources):
 
 
 def verify_j_register(sources, manifest):
-    """Two absences, frozen CUT-2B history and the closed landed J body set."""
+    """Two absences, frozen history and exact symbol-located J content pins.
+
+    Definition ranges are evidence coordinates, never identity: an unrelated
+    insertion must not invalidate unchanged full-source/body/AST hashes.
+    """
     if os.environ.get("CUT2B_NEUTRALIZE_J_REGISTER"):
         return  # Test-only fence sensitivity; never a production exception policy.
     assert len(manifest["protected"]) == 17
@@ -1551,7 +1555,7 @@ def verify_j_register(sources, manifest):
             continue
         assert current["present"], key
         actual = definition_record(sources[row["file"]], current["qualname"])
-        for field in ("qualname", "range", "body_sha256", "sha256", "ast_sha256"):
+        for field in ("qualname", "body_sha256", "sha256", "ast_sha256"):
             assert current[field] == actual[field], (key, field)
         if key in J_CHANGED:
             assert current["body_sha256"] != row["versions"]["main"]["body_sha256"], key
@@ -1609,6 +1613,15 @@ async def test_unpopulated_sentinel_moves_without_adoption_import(tmp_path, monk
 
 def test_cut2b_j_unchanged_bodies_and_seams():
     verify_j_pins(j_sources())
+
+
+def test_cut2b_j_content_pins_ignore_unrelated_line_insertions():
+    """Independent pins and the joined register both locate the same definitions."""
+    sources = j_sources()
+    sources[ALIASES["srv"]] = "# Unrelated insertion above the J definitions.\n\n" + sources[ALIASES["srv"]]
+    manifest = json.loads((ROOT / "tests/beacon_robustness_u09_manifest.json").read_text())
+    verify_j_pins(sources)
+    verify_j_register(sources, manifest)
 
 
 @pytest.mark.parametrize("key", tuple(J_PINS))
