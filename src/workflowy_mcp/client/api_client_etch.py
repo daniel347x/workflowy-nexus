@@ -9,6 +9,7 @@ from typing import Any
 from datetime import datetime
 
 from ..config import get_runtime_subdir
+from ..debug_log_rotation import append_debug_line
 from ..carto_job_runtime import run_carto_cpu
 from ..models import (
     NetworkError,
@@ -48,15 +49,19 @@ def weave_log_scope(json_file):
 #   role=_log_to_file_helper,
 #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=Retains best-effort per-file reconcile etch and nexus log routing but reads the task-local weave JSON path rather than a shared dict; explicit CartoDiagnosticSink paths carry proportional reconcile output off-loop and ordinary callers retain their global fallback.,
+#   comment=Best-effort task-local logging retains its original line bytes and global fallback; only the two daemon-wide logs rotate at 10 MiB with five generations through append_debug_line. Per-job and per-file destinations remain plain append.,
 # ]
 def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
-    """Log message to a tag-specific debug file (best-effort).
+    """Append one line to the debug log chosen by call context (best-effort).
 
     Args:
         message: The message to log
         log_type: "reconcile" -> reconcile_debug.log
                     "etch"      -> etch_debug.log
+
+    A daemon-wide global destination rotates at 10 MiB into five generations;
+    per-weave, per-file and per-job destinations retain their exact line bytes,
+    including the writer's original unconditional trailing newline.
     
     If the current task's weave JSON path is set, logs go to the same directory
     as the JSON file (tag-specific). Otherwise, falls back to global temp/.
@@ -88,9 +93,8 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
             log_path = os.path.join(str(get_runtime_subdir("logs")), filename)
         
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        
-        with open(log_path, "a", encoding="utf-8") as dbg:
-            dbg.write(f"[{ts}] {message}\n")
+
+        append_debug_line(log_path, f"[{ts}] {message}\n")
     except Exception:
         # Never let logging failures affect API behavior
         pass

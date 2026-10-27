@@ -17,14 +17,42 @@ def job(jid, status="running", kind="CARTO_REFRESH", **kwargs):
     return {"job_id": jid, "status": status, "kind": kind, **kwargs}
 
 
-def setup(monkeypatch, memory=None, detached=None):
+def setup(monkeypatch, memory=None, detached=None, directory="test-jobs"):
     monkeypatch.setattr(server, "_jobs", memory or {})
     scan = Mock(return_value=detached or [])
     monkeypatch.setattr(server, "_scan_carto_job_files", scan)
-    directory = Mock(return_value="test-jobs")
-    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", directory)
+    base_dir = Mock(return_value=directory)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", base_dir)
     monkeypatch.setattr(server, "get_client", Mock(side_effect=AssertionError("job.status must stay cache/client-free")))
-    return scan, directory
+    return scan, base_dir
+
+
+def _write_job_record(directory, job_id, record, *, stamp="20260101-000000"):
+    """One real record file: the one-job path locates it by its file name."""
+    path = directory / f"{stamp}_{job_id}.json"
+    path.write_text(json.dumps({"id": job_id, "type": "CARTO_REFRESH", **record}), encoding="utf-8")
+    return path
+
+
+def _complete_detail(job_id, **params):
+    """The complete detail, rebuilt from the detail view's own pages.
+
+    From JR2 G2 ``system.job.status(job_id)`` is the summary view; the complete
+    evidence is ``view="detail"``, delivered a page at a time (WaveSpec rev 3
+    §2.10.1).  ``join_carto_job_detail_pages`` is that view's pure join, so the
+    result is exactly one complete detail -- today's shape.
+    """
+    from workflowy_mcp.carto_job_record import join_carto_job_detail_pages
+
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = asyncio.run(server._system_job_status_impl(
+            job_id=job_id, view="detail", offset=offset, slice_offset=slice_offset, **params))
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            return join_carto_job_detail_pages(pages)
 
 
 def dispatch(params=None):
@@ -139,18 +167,35 @@ def test_empty_inventory_and_persisted_in_process_flag(monkeypatch):
     assert dispatch()["detached_jobs"][0]["detached"] is False
 
 
-def test_single_detached_detail_is_lossless_including_coherence_refusal(monkeypatch):
-    detail = job("failed", "failed", error_kind="coherence_barrier_active", error_extra={"refresh_required": True, "recovery": {"family": "system"}}, progress={"full": "detail"}, warnings=["keep"], carto_job_file="keep path")
+def test_single_detached_detail_is_lossless_including_coherence_refusal(tmp_path, monkeypatch):
+    detail = job("failed", "failed", error_kind="coherence_barrier_active", error_extra={"refresh_required": True, "recovery": {"family": "system"}}, progress={"full": "detail"}, warnings=["keep"])
+    # The record's own path, so the value is the same however the reply names it.
+    detail["carto_job_file"] = str(tmp_path / "20260101-000000_failed.json")
     before = copy.deepcopy(detail)
-    setup(monkeypatch, detached=[detail])
-    assert dispatch({"job_id": "failed"}) == {"success": True, **detail}
+    _write_job_record(tmp_path, "failed", detail)
+    setup(monkeypatch, directory=str(tmp_path))
+    # The default one-job reply is the summary view from G2; the complete
+    # detail is view="detail", joined across its pages.  Losslessness is the
+    # assertion: every value the record carried comes back whole (the typed
+    # error_extra and its recovery payload included), beside only the
+    # documented additive and page keys.
+    joined = _complete_detail("failed")
+    assert joined["success"] is True
+    assert {key: joined[key] for key in detail} == detail
     assert detail == before
 
 
 def test_memory_detail_keeps_original_redaction_and_does_not_scan(monkeypatch):
     stored = job("mem", "failed", payload="private", _task="private task", result={"full": "keep"}, error_extra={"preserved": True})
     scan, _ = setup(monkeypatch, memory={"mem": stored})
-    assert dispatch({"job_id": "mem"}) == {"success": True, **{k: v for k, v in stored.items() if k not in ("payload", "_task")}}
+    expected = {k: v for k, v in stored.items() if k not in ("payload", "_task")}
+    result = dispatch({"job_id": "mem", "view": "detail"})
+    assert result["success"] is True
+    # The in-memory detail view is the same reply as its summary view, paged
+    # rather than previewed: every stored value kept, the private execution
+    # state still redacted, and no record scan on the way.
+    assert {key: result[key] for key in expected} == expected
+    assert "payload" not in result and "_task" not in result
     scan.assert_not_called()
 
 
@@ -197,6 +242,8 @@ def test_discovery_exposes_safe_default_and_filters():
     spec = server.SYSTEM_REGISTRY.resolve("job.status")
     assert spec.cache_backed is False and spec.side_effects == ("pure_read",)
     described = server.SYSTEM_REGISTRY.describe_full("job.status")
-    assert {"job_id", "status", "kind", "limit"} == set(described["params_schema"]["properties"])
+    # The closed schema declares every one-job view parameter (WaveSpec §2.10.1).
+    assert {"job_id", "status", "kind", "limit", "view", "files", "file",
+            "files_offset", "files_limit", "offset", "slice_offset"} == set(described["params_schema"]["properties"])
     tool = next(tool for tool in asyncio.run(server.mcp.list_tools()) if tool.name == "system")
     assert "ACTIVE" in tool.description and "32 KiB" in tool.description

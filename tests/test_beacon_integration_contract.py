@@ -1370,6 +1370,26 @@ async def test_r3_caught_mapper_failure_is_local_with_exact_latch_provenance(rea
     assert not env.probe.violations
 
 
+async def _joined_complete_detail(job_id, **params):
+    """The detail view's complete evidence, joined across its pages (G2).
+
+    ``system.job.status(job_id)`` is the summary view from JR2 G2; today's
+    complete detail is ``view="detail"``, delivered a page at a time
+    (WaveSpec rev 3 §2.10.1) and rebuilt by the view's own pure join.
+    """
+    from workflowy_mcp.carto_job_record import join_carto_job_detail_pages
+
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = await srv._system_job_status_impl(
+            job_id=job_id, view="detail", offset=offset, slice_offset=slice_offset, **params)
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            return join_carto_job_detail_pages(pages)
+
+
 @pytest.mark.asyncio
 async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_environment, monkeypatch):
     env = real_job_environment
@@ -1387,7 +1407,7 @@ async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_envi
     assert summary["partial_success"] and by_file["corrupt.py"]["findings"]
     assert by_file["unreadable.md"]["error_kind"] == "not_utf8"
     assert by_file["new.py"]["status"] == "refreshed" and "new_file_outcomes" not in summary
-    detail = await srv._system_job_status_impl(ack["job_id"])
+    detail = await _joined_complete_detail(ack["job_id"])
     assert "unreadable.md" in json.dumps(detail)
     live = srv._carto_live_job_projection()
     jobs = await asyncio.to_thread(srv._scan_carto_job_files, str(env.jobs), live_projection=live)

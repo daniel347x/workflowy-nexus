@@ -32,6 +32,26 @@ def _record(count=2):
                 "findings": [], "phase8": None, "node_outcomes": [], "files": files}}
 
 
+def _complete_detail(job_id, **params):
+    """The detail view's complete evidence, joined across its pages.
+
+    JR2 G2 makes the default one-job reply the summary view; today's complete
+    detail is ``view="detail"``, delivered a page at a time (WaveSpec rev 3
+    §2.10.1), and ``join_carto_job_detail_pages`` is that view's own pure join.
+    """
+    from workflowy_mcp.carto_job_record import join_carto_job_detail_pages
+
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = asyncio.run(srv._system_job_status_impl(
+            job_id=job_id, view="detail", offset=offset, slice_offset=slice_offset, **params))
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            return join_carto_job_detail_pages(pages)
+
+
 def test_failed_terminal_write_keeps_unpersisted_proof_evidence_in_detail(tmp_path, monkeypatch):
     """Old behavior: the failed terminal write's complete proof outranks disk."""
     record = _record(1)
@@ -46,7 +66,7 @@ def test_failed_terminal_write_keeps_unpersisted_proof_evidence_in_detail(tmp_pa
         "jr1": SimpleNamespace(terminal_proof={"job_status": proof})})
     monkeypatch.setattr(srv, "_governance_holds", lambda: ())
     monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
-    detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
+    detail = _complete_detail("jr1")
     assert detail["result_summary"] == terminal["result_summary"]
 
 
@@ -66,6 +86,11 @@ def _trap_evidence(proof):
     summary = dict(proof["result_summary"])
     for key in config.CARTO_RESULT_SUMMARY_TAIL_KEYS:
         summary[key] = (_EvidenceTrap(),) * 500 if key == "files" else _EvidenceTrap()
+    # CF-164: inventories must not thaw any non-scalar summary value, even a
+    # head-resident mapping/list that JR1 did not classify as tail evidence.
+    summary["unknown_head"] = _EvidenceTrap()
+    summary["publication_policy"] = _EvidenceTrap()
+    summary["missing_paths"] = (_EvidenceTrap(),) * 500
     return MappingProxyType({**proof, "result_summary": MappingProxyType(summary)})
 
 
@@ -129,7 +154,7 @@ def test_targeted_detail_keeps_all_500_rows_and_thaws_only_its_proof(
         proofs["other"] = _trap_evidence(_freeze_job_data({**other, "path": str(other_path)}))
     _install_proofs(monkeypatch, tmp_path, source, proofs)
 
-    detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
+    detail = _complete_detail("jr1")
     assert detail["success"] is True and detail["status"] == "failed"
     assert detail["result_summary"] == terminal["result_summary"]
     assert len(detail["result_summary"]["files"]) == 500
@@ -146,7 +171,7 @@ def test_summary_overlay_merges_instead_of_replacing_disk_evidence(tmp_path):
                                     "result_summary": {"files_refreshed": 3},
                                     "progress": {"completed_files": 3}})}
     (row,) = srv._scan_carto_job_files(str(tmp_path), live_projection=live)
-    assert row["result_summary"] == {**record["result_summary"], "files_refreshed": 3}
+    assert row["result_summary"] == {**config._without_carto_result_tail(record)["result_summary"], "files_refreshed": 3}
     assert row["progress"] == {"completed_files": 3, "nodes_created": 7}
 
 
@@ -161,7 +186,10 @@ def test_targeted_detail_keeps_baseline_last_path_wins_for_duplicate_ids(tmp_pat
     order = [other_path, path] if proof_last else [path, other_path]
     iterdir = Path.iterdir
     monkeypatch.setattr(Path, "iterdir", lambda directory: iter(order) if directory == tmp_path else iterdir(directory))
-    detail = asyncio.run(srv._system_job_status_impl(job_id="jr1"))
+    # G2's one-job lookup never content-scans arbitrary filenames. Startup or
+    # an inventory populates its disposable id index in document order first.
+    srv._scan_carto_job_files(str(tmp_path), live_projection=srv._carto_live_job_projection())
+    detail = _complete_detail("jr1")
     assert detail["carto_job_file"] == str(order[-1])
     assert detail["result_summary"] == (terminal if proof_last else other)["result_summary"]
 

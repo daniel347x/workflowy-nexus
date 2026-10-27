@@ -58,6 +58,7 @@ def _isolated(monkeypatch, tmp_path):
         lambda: SimpleNamespace(
             admission=admission,
             governance=SimpleNamespace(mutex_wait_seconds=10),
+            retention=SimpleNamespace(carto_job_max_age_seconds=3600),
         ),
     )
     f12_dir = tmp_path / "f12"

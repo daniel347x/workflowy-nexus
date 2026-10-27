@@ -63,6 +63,7 @@ def final_environment(claimed_task_environment, monkeypatch):
     monkeypatch.setattr(srv, "get_server_config", lambda: SimpleNamespace(
         admission=SimpleNamespace(start_grace_seconds=30, spawn_grace_seconds=60,
                                   cooldown_seconds=60, orphan_grace_seconds=120),
+        retention=SimpleNamespace(carto_job_max_age_seconds=3600),
         governance=SimpleNamespace(mutex_wait_seconds=10)))
     async def no_event(*args, **kwargs):
         pass

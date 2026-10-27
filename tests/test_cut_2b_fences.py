@@ -1728,9 +1728,18 @@ KEPT_COMPUTATION_PINS = {
 # is taken with exactly that statement removed, and the statement itself is
 # pinned by the SHA-256 of its `ast.dump(include_attributes=False)`, so a
 # changed or missing branch, or any other edit to the dispatcher, still fails.
+# 2026-10-27 JR2 (WaveSpec §3.1) adds exactly two more, both removable without
+# touching the legacy computation: the protocol-2 poll INGRESS (`if action ==
+# 'carto_list_jobs' and 'since' in data:`) and the one-job Details sibling
+# (`if action == 'carto_job_detail':`). The deliberate ingress split leaves the
+# ORIGINAL `if action == 'carto_list_jobs': _carto_list_jobs_poll(websocket)`
+# statement exactly as at BASE, so the historical pin above is unchanged; with
+# all three statements removed the docstring-free AST still hashes to it.
 KEPT_COMPUTATION_ADDED_STATEMENTS = {
     "server.py::_dispatch_ws_work": (
         "20c8d3ff82fc743498ef327e50d6c32a0f4b09198df2d8bbccb09d5cb735baf9",
+        "6615927caf177ae3db82c7e56e69cd2a56bfa70c0e5e537329a873fe4582999c",
+        "9a9dc5749e52a42f81201c894b516682605d7be6ca599f331ad83ee7a896ef5c",
     ),
 }
 

@@ -62,7 +62,9 @@ def _fresh_poll_state(monkeypatch):
     """Every test starts with no scan in flight, no recent scan, no cached record."""
     monkeypatch.setattr(srv, "_carto_list_jobs_in_flight", False, raising=False)
     monkeypatch.setattr(srv, "_carto_list_jobs_last_started", float("-inf"), raising=False)
-    monkeypatch.setattr(widget, "_record_cache", {})
+    # The per-path record cache may move to the shared reader (G2); reset it
+    # wherever this module still exposes it.
+    monkeypatch.setattr(widget, "_record_cache", {}, raising=False)
 
 
 async def _drain_until(predicate, *, timeout=PUMP_TIMEOUT_S):
@@ -407,6 +409,79 @@ def _poll():
     return result
 
 
+def _complete_detail(job_id, **params):
+    """The detail view's complete evidence: walk its pages, then join them.
+
+    From G2 the list/scan reads are head-only; ``system.job.status(job_id)``
+    defaults to the summary view, so complete per-file rows come from
+    ``view="detail"``, a page at a time (WaveSpec rev 3 §2.10.1), joined by the
+    view's own pure join.
+    """
+    from workflowy_mcp.carto_job_record import join_carto_job_detail_pages
+
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = asyncio.run(srv._system_job_status_impl(
+            job_id=job_id, view="detail", offset=offset, slice_offset=slice_offset, **params))
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            return join_carto_job_detail_pages(pages)
+
+
+def _trap_shared_reader(monkeypatch, heads, reads, whole):
+    """Count the shared reader's record reads, head decodes and whole decodes.
+
+    From G2 the widget scan and ``system.job.status`` read recorded jobs through
+    the shared reader (``carto_job_record.read_carto_job_record_cached``); its
+    head decode is still ``read_carto_job_record_head``, and a whole decode is
+    marked by ``_without_carto_result_tail`` exactly as §2.9/§3.1's counters
+    take it.  ``reads`` counts the record file reads themselves, so "no whole
+    decode on a repeat poll" is proven the strong way: a decoded record must
+    have been read, and an unchanged signature is not read at all.
+    """
+    import builtins
+    import io
+
+    read_head = carto_config.read_carto_job_record_head
+    strip = carto_config._without_carto_result_tail
+    original_open = builtins.open
+
+    def head(path):
+        heads.append(Path(path).name)
+        return read_head(path)
+
+    def tail(record):
+        # The head path strips nothing; a head-first decode returns above this.
+        # A legacy-order (or oversized-head) record falls through to here: one
+        # whole decode, once per signature.
+        whole.append(record.get("id"))
+        return strip(record)
+
+    def counted_open(file, mode="r", *args, **kwargs):
+        if str(file).endswith(".json") and "r" in str(mode):
+            reads.append(Path(file).name)
+        return original_open(file, mode, *args, **kwargs)
+
+    # ``pathlib.Path.open``/``read_text`` go through ``io.open``; plain open()
+    # goes through ``builtins.open``.  Both count.
+    monkeypatch.setattr(io, "open", counted_open)
+    monkeypatch.setattr(builtins, "open", counted_open)
+    modules = [widget, carto_config]
+    try:
+        from workflowy_mcp import carto_job_record as record_module
+    except ImportError:  # the shared reader arrives with G2
+        record_module = None
+    if record_module is not None:
+        modules.append(record_module)
+    for module in modules:
+        if "read_carto_job_record_head" in vars(module):
+            monkeypatch.setattr(module, "read_carto_job_record_head", head)
+        if "_without_carto_result_tail" in vars(module):
+            monkeypatch.setattr(module, "_without_carto_result_tail", tail)
+
+
 def test_job_records_are_written_head_first_and_read_without_the_evidence(tmp_path):
     path = tmp_path / "job.json"
     record = _folder_job("carto-refresh-folder-1", status="running", files=500,
@@ -473,9 +548,13 @@ def test_widget_reply_for_large_folder_jobs_stays_small_and_compact(tmp_path, mo
     result = _poll()
     reply_bytes = len(json.dumps(result))
     # What the pre-fix poll decoded and sent: every row's full result_summary.
-    full_rows = srv._scan_carto_job_files(str(jobs), live_projection=live)
-    assert len(json.dumps(full_rows)) > 5_000_000
-    assert all(len(row["result_summary"]["files"]) == 500 for row in full_rows)  # full reads unchanged
+    full_records = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(jobs.glob("*.json"))]
+    assert len(json.dumps(full_records)) > 5_000_000
+    assert all(len(record["result_summary"]["files"]) == 500 for record in full_records)
+    # From G2 the scan is head-only (no per-file evidence); the evidence is
+    # still complete through the detail view, joined across its pages.
+    for job_id in [running_id, *(f"carto-refresh-folder-old{day}" for day in range(4))]:
+        assert len(_complete_detail(job_id)["result_summary"]["files"]) == 500
     assert reply_bytes < 64 * 1024 < widget.CARTO_WIDGET_REPLY_BUDGET_BYTES
     assert set(result) == {"action", "success", "jobs"}  # under budget: nothing left out
     rows = {row["job_id"]: row for row in result["jobs"]}
@@ -508,31 +587,38 @@ def test_repeat_polls_never_decode_the_full_record(tmp_path, monkeypatch):
         "id": "carto-refresh-folder-run", "type": "CARTO_REFRESH", "path": str(running_path), "status": "running"})})
     monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(srv, "_carto_live_job_projection", lambda: live)
-    heads, whole = [], []
-    read_head, strip = carto_config.read_carto_job_record_head, carto_config._without_carto_result_tail
-    monkeypatch.setattr(widget, "read_carto_job_record_head", lambda path: heads.append(Path(path).name) or read_head(path))
-    # Called only when a record is decoded whole (legacy order or no head).
-    monkeypatch.setattr(carto_config, "_without_carto_result_tail", lambda record: whole.append(record["id"]) or strip(record))
+    heads, reads, whole = [], [], []
+    _trap_shared_reader(monkeypatch, heads, reads, whole)
 
     first = _poll()
-    assert sorted(heads) == sorted(path.name for path in (running_path, finished_path, legacy_path))
+    names = sorted(path.name for path in (running_path, finished_path, legacy_path))
+    # One read per record and not one more; whenever the reader decodes a head
+    # it does so through the head reader, and only for these records.
+    assert sorted(reads) == names
+    assert set(heads) <= set(names)
     assert whole == ["carto-refresh-folder-old"]  # the pre-fix record, decoded whole once
     assert _poll() == first
-    assert len(heads) == 3 and len(whole) == 1  # unchanged files: no read at all
+    assert len(reads) == 3 and len(whole) == 1  # unchanged files: no read at all
 
     # The running job writes progress: only its head is read again.
     running["progress"] = {**running["progress"], "completed_files": 301,
                            "current_file_relpath": "src/pkg/a_much_longer_module_name_0301.py"}
     assert carto_config.merge_write_carto_job_status(running_path, dict(running))
+    heads_before, reads_before, whole_before = len(heads), len(reads), len(whole)
     third = _poll()
-    assert heads[3:] == [running_path.name] and len(whole) == 1
+    assert set(heads[heads_before:]) <= {running_path.name}
+    assert reads[reads_before:] == [running_path.name]  # one read, one head, never the whole record again
+    assert len(whole) == whole_before
     shown = next(row for row in third["jobs"] if row["job_id"] == "carto-refresh-folder-run")
     assert shown["progress"]["completed_files"] == 301
 
-    # Cleared history leaves the cache with the files.
+    # Cleared history: the remaining records stay cached by signature, so the
+    # poll answers from what it already holds -- no read, no decode.
+    reads_after_third, heads_after_third, whole_after_third = len(reads), len(heads), len(whole)
     legacy_path.unlink()
     assert len(_poll()["jobs"]) == 2
-    assert set(widget._record_cache) == {str(running_path), str(finished_path)}
+    assert len(reads) == reads_after_third and len(heads) == heads_after_third
+    assert len(whole) == whole_after_third  # no decode of a record it already holds
 
 
 def test_reply_over_budget_omits_the_oldest_finished_jobs_first_and_says_so():

@@ -385,9 +385,10 @@ def test_direct_module_authorized_hunk_preserves_all_existing_diagnostics():
 
 
 def assert_ws_dispatch_fence(source: str) -> None:
-    """One branch census, independent §6.6 table, no shadow work in the pump."""
+    """Exact branch census, including one guarded protocol-2 ingress, no shadow pump."""
+    from collections import Counter
     tree = ast.parse(source)
-    expected = set("resolve_uuid_path list_anchors_for_widget refresh_nodes_export_cache set_cache_refresh_skip save_nodes_export_cache open_node_in_windsurf refresh_file_node refresh_folder_node bulk_apply_visible_nodes generate_markdown_file materialize_markdown_file classify_bulk_materialize bulk_materialize_markdown classify_bulk_f12p3 bulk_generate_markdown render_markdown_modal compile_slice_search f8_expansion_plan render_slice_modal render_slice_row render_lightning_dom_capture mutate_node_tags merge_slice_groups anchor_dock_update carto_list_jobs carto_clear_job_history carto_cancel_job resolve_node_titles".split())
+    expected = set("resolve_uuid_path list_anchors_for_widget refresh_nodes_export_cache set_cache_refresh_skip save_nodes_export_cache open_node_in_windsurf refresh_file_node refresh_folder_node bulk_apply_visible_nodes generate_markdown_file materialize_markdown_file classify_bulk_materialize bulk_materialize_markdown classify_bulk_f12p3 bulk_generate_markdown render_markdown_modal compile_slice_search f8_expansion_plan render_slice_modal render_slice_row render_lightning_dom_capture mutate_node_tags merge_slice_groups anchor_dock_update carto_list_jobs carto_clear_job_history carto_cancel_job carto_job_detail resolve_node_titles".split())
     constant = next(node.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "_WS_WORK_ACTIONS" for target in node.targets))
     assert isinstance(constant, ast.Call) and dotted(constant.func) == "frozenset"
     assert set(ast.literal_eval(constant.args[0])) == expected
@@ -396,7 +397,15 @@ def assert_ws_dispatch_fence(source: str) -> None:
     def actions(node):
             return [term.value for child in ast.walk(node) if isinstance(child, ast.Compare) and all(isinstance(op, ast.Eq) for op in child.ops) and dotted(child.left) == "action" for term in child.comparators if isinstance(term, ast.Constant) and isinstance(term.value, str)]
     actual = actions(body)
-    assert set(actual) == expected and len(actual) == len(expected), "missing or duplicated work branch"
+    assert set(actual) == expected, "missing or unregistered work branch"
+    counts = Counter(actual)
+    assert counts.pop("carto_list_jobs", 0) == 2, "legacy poll and protocol-2 ingress must both survive"
+    assert all(count == 1 for count in counts.values()), "duplicated work branch"
+    ingress = [node for node in body.body if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp)
+               and actions(node.test) == ["carto_list_jobs"]]
+    assert len(ingress) == 1, "exactly one guarded protocol-2 ingress"
+    assert ast.dump(ingress[0].test) == ast.dump(ast.parse(
+        "action == 'carto_list_jobs' and 'since' in data", mode="eval").body), "protocol ingress must test since presence"
     pump = function(tree, "websocket_handler")
     assert set(actions(pump)) == {"hello", "ping", "notify_node_mutated"}
     calls = [node for node in ast.walk(pump) if isinstance(node, ast.Call)]
@@ -414,15 +423,19 @@ def test_ws_one_body_and_exact_known_action_table():
     assert_ws_dispatch_fence(text)
 
 
-@pytest.mark.parametrize("fault", ["missing", "duplicate", "pump_branch"])
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "pump_branch", "unguarded_protocol", "missing_details"])
 def test_ws_fence_detects_missing_duplicated_or_shadow_dispatch(fault):
     text = (PACKAGE / "server.py").read_text(encoding="utf-8")
     if fault == "missing":
         text = text.replace("if action == 'anchor_dock_update':", "if action == 'unregistered_alias':")
     elif fault == "duplicate":
         text += '\nasync def _dispatch_ws_work(data, websocket):\n    pass\n'
-    else:
+    elif fault == "pump_branch":
         text = text.replace("action in _WS_WORK_ACTIONS", "action == 'carto_list_jobs'")
+    elif fault == "unguarded_protocol":
+        text = text.replace("action == 'carto_list_jobs' and 'since' in data", "action == 'carto_list_jobs'")
+    else:
+        text = text.replace("action == 'carto_job_detail'", "action == 'unregistered_details'")
     with pytest.raises(AssertionError):
         assert_ws_dispatch_fence(text)
 

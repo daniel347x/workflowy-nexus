@@ -276,20 +276,33 @@ _CARTO_JOB_HEAD_FIRST_WINDOW = 64 * 1024
 #   role=carto_job_record_layout(payload),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Orders one job record summary-first for every write: layout marker; status error progress warnings; other top-level fields; result_summary last with its per-file evidence lists (files findings events ...) at its own end. Key order only; values untouched.,
+#   comment=Orders /1 records summary-first with their compact evidence tail; the funnel may preserve an already-/2 record on startup rewrite with evidence and in_flight before result_summary. Values and unknown keys stay untouched; new records remain /1 at G2.,
 # ]
-def carto_job_record_layout(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return ``payload`` re-ordered head-first (see CARTO_JOB_RECORD_LAYOUT)."""
-    record: dict[str, Any] = {"record_layout": CARTO_JOB_RECORD_LAYOUT}
-    for key in _CARTO_JOB_RECORD_HEAD_KEYS:
+def carto_job_record_layout(payload: dict[str, Any], *, preserve_v2: bool = False) -> dict[str, Any]:
+    """Order a record; only an already-/2 rewrite may preserve /2 at G2.
+
+    Q1 ([ap:0SNJXU]): the startup mark must not turn an existing sidecar-backed
+    record into /1. Admission and every new record still use the /1 layout.
+    ``preserve_v2`` is supplied only by the funnel after its on-disk read.
+    """
+    layout = "summary-head/2" if preserve_v2 else CARTO_JOB_RECORD_LAYOUT
+    record: dict[str, Any] = {"record_layout": layout}
+    head_keys = (_CARTO_JOB_RECORD_HEAD_KEYS if not preserve_v2 else (
+        "id", "type", "mode", "root_uuid", "status", "outcome", "has_errors", "has_warnings",
+        "has_findings", "error", "error_kind", "created_at", "updated_at", "progress", "warning_count", "warnings"))
+    for key in head_keys:
         if key in payload:
             record[key] = payload[key]
     for key, value in payload.items():
-        if key not in record and key != "result_summary":
+        if key not in record and key != "result_summary" and (not preserve_v2 or key not in {"evidence", "in_flight"}):
             record[key] = value
+    if preserve_v2:
+        for key in ("evidence", "in_flight"):
+            if key in payload:
+                record[key] = payload[key]
     if "result_summary" in payload:
         summary = payload["result_summary"]
-        if isinstance(summary, dict):
+        if isinstance(summary, dict) and not preserve_v2:
             ordered = {key: value for key, value in summary.items()
                        if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
             ordered.update((key, summary[key]) for key in CARTO_RESULT_SUMMARY_TAIL_KEYS if key in summary)
@@ -299,8 +312,9 @@ def carto_job_record_layout(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _without_carto_result_tail(record: Any) -> Any:
-    """Drop result_summary's per-file evidence from a fully decoded record."""
-    if isinstance(record, dict) and isinstance(record.get("result_summary"), dict):
+    """Strip old-layout evidence; a /2 record is already entirely summary."""
+    if (isinstance(record, dict) and record.get("record_layout") != "summary-head/2"
+            and isinstance(record.get("result_summary"), dict)):
         record = dict(record)
         record["result_summary"] = {key: value for key, value in record["result_summary"].items()
                                     if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
@@ -332,10 +346,16 @@ def _decode_carto_job_head(text: str, at_eof: bool) -> dict[str, Any] | bool | N
         if key != "record_layout" or text[index] != ":":
             return False
         marker, index = decoder.raw_decode(text, skip(text, index + 1).end())
-        if marker != CARTO_JOB_RECORD_LAYOUT:
+        if marker not in {CARTO_JOB_RECORD_LAYOUT, "summary-head/2"}:
             return False
     except (IndexError, json.JSONDecodeError):
         return incomplete
+    if marker == "summary-head/2":
+        # /2 is ALL head. Unlike /1 there is no evidence tail to stop before,
+        # and an empty result_summary cannot hide later unknown/evidence keys.
+        # Decode once, at EOF; a malformed /2 raises directly rather than
+        # performing a second whole decode through the old-layout fallback.
+        return json.loads(text) if at_eof else None
     head: dict[str, Any] = {"record_layout": marker}
     summary: dict[str, Any] | None = None
     try:
@@ -352,7 +372,7 @@ def _decode_carto_job_head(text: str, at_eof: bool) -> dict[str, Any] | bool | N
             if not isinstance(key, str) or text[index] != ":":
                 return incomplete
             index = skip(text, index + 1).end()
-            if summary is not None and key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
+            if summary is not None and marker == CARTO_JOB_RECORD_LAYOUT and key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
                 head["result_summary"] = summary
                 return head
             if summary is None and key == "result_summary" and text[index] == "{":
@@ -368,7 +388,7 @@ def _decode_carto_job_head(text: str, at_eof: bool) -> dict[str, Any] | bool | N
                 if not isinstance(key, str) or text[index] != ":":
                     return incomplete
                 index = skip(text, index + 1).end()
-                if key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
+                if marker == CARTO_JOB_RECORD_LAYOUT and key in CARTO_RESULT_SUMMARY_TAIL_KEYS:
                     head["result_summary"] = summary
                     return head
             value, index = decoder.raw_decode(text, index)
@@ -382,10 +402,10 @@ def _decode_carto_job_head(text: str, at_eof: bool) -> dict[str, Any] | bool | N
 #   role=read_carto_job_record_head(job_file),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Reads a job record without its per-file evidence. A head-first record is decoded key by key from the top until result_summary's first tail key in a growing window (64 KiB up to 8 Mi chars); any other record (legacy order or an oversized head) is decoded whole once and stripped. Raises like json.load on unreadable or malformed records.,
+#   comment=Reads all three layouts without old-layout evidence: /1 stops before its tail and all-head /2 decodes through EOF including fields after an empty summary. Legacy order or an oversized head decodes whole and strips only old-layout tails; unreadable records raise like json.load.,
 # ]
 def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
-    """Return one job record minus result_summary's tail keys, reading the head only when possible."""
+    """Read a /1 head, all /2 keys through EOF, or a stripped legacy record."""
     with Path(job_file).open("r", encoding="utf-8") as handle:
         window = _CARTO_JOB_HEAD_FIRST_WINDOW
         text = handle.read(window)
@@ -406,7 +426,7 @@ def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Under the existing status RLock reads only the head for sticky precedence and warnings; writes an indented summary-head/1 head and C-encoded compact evidence tail, then reuses governance's one replace retry loop with its existing 2-second collision policy. Temp naming cleanup and no-fsync behavior stay unchanged; JSON is presentation only.,
+#   comment=Under the existing status RLock keeps sticky precedence and legacy warning accumulation; writes /1 for new and old records but preserves an already-/2 startup rewrite without opening evidence. Reuses governance's one replace retry loop; no new record creates /2 at G2.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
     """Best-effort atomic CARTO status merge under the existing data-writer lock.
@@ -451,7 +471,8 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
             # so a pathological run cannot bloat the JSON. This is what makes
             # multiple warnings CONCATENATE (persist) rather than overwrite.
             disk_warnings = on_disk.get("warnings")
-            if isinstance(disk_warnings, list) and disk_warnings:
+            if (isinstance(disk_warnings, list) and disk_warnings
+                    and on_disk.get("record_layout") != "summary-head/2"):
                 incoming_warnings = payload.get("warnings")
                 if not isinstance(incoming_warnings, list):
                     incoming_warnings = []
@@ -479,10 +500,11 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
             job_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.tmp")
             with tmp_path.open("w", encoding="utf-8") as jf:
-                record = carto_job_record_layout(payload)
+                preserve_v2 = bool(on_disk is not None and on_disk.get("record_layout") == "summary-head/2")
+                record = carto_job_record_layout(payload, preserve_v2=preserve_v2)
                 summary = record.get("result_summary")
                 tail = ({key: value for key, value in summary.items() if key in CARTO_RESULT_SUMMARY_TAIL_KEYS}
-                        if isinstance(summary, dict) else {})
+                        if isinstance(summary, dict) and not preserve_v2 else {})
                 if tail:
                     head_summary = {key: value for key, value in summary.items() if key not in tail}
                     record["result_summary"] = head_summary

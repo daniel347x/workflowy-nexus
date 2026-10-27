@@ -4161,6 +4161,10 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
     The scanner already returns owned rows. Presentation must not bring their
     filtering/sort/byte-budget/JSON work back onto the loop, or transfer generic
     job task/payload/progress objects merely because the view ignores them.
+    From JR2 G2 a one-job call reads only that job: the detail leg's job is a
+    real record on disk (located by its file name) and asks for
+    ``view="detail"``; even an unknown job's filename lookup is off-loop, but
+    it scans no record contents and opens no unrelated record.
     """
     import contextvars
     import json
@@ -4186,6 +4190,11 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
     monkeypatch.setattr(server, "_jobs", memory)
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(scrubbed_runtime))
     monkeypatch.setattr(server, "_carto_list_jobs_in_flight", True)
+    # The one-job detail path locates its record by file name (*_<job_id>.json)
+    # and reads only that record; the list paths keep the scanned rows above.
+    detail_record = {"id": "duplicate", "type": "CARTO_REFRESH", **rows[-1]}
+    (scrubbed_runtime / "20261001-000000_duplicate.json").write_text(
+        json.dumps(detail_record), encoding="utf-8")
     scans, workers, sent = [], [], []
     async def scan(*args, **kwargs):
         assert threading.get_ident() == loop_thread and marker.get() == "caller"
@@ -4201,7 +4210,11 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
             assert marker.get() is None and runtime.current_carto_job_context() is None
             assert operation_cache.current_operation_cache(required=False) is None and mutation_locks.MUTATION_LOCK_STATE.get() is None
             if _name == "_project_carto_job_status":
-                assert all(not {"_task", "payload", "result", "progress"}.intersection(row) for row in args[0]), "private job execution state crossed into presentation worker"
+                for value in args:
+                    if isinstance(value, (list, tuple)):
+                        assert all(not {"_task", "payload", "result", "progress"}.intersection(row)
+                                   for row in value if hasattr(row, "keys")), \
+                            "private job execution state crossed into presentation worker"
             workers.append(_name)
             loop.call_soon_threadsafe(entered.set)
             assert release.wait(10), "fixture did not release presentation worker"
@@ -4221,14 +4234,20 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
     elif front == "compact":
         expected = summarize_job_inventory([{**row, "job_id": row.get("job_id") or key, "detached": False} for key, row in memory.items()], rows)
     elif front == "detail":
-        expected = {**rows[-1], "success": True}
+        # Asserted against its record below: a detail page carries the complete
+        # detail's own values (the frame plus this page's units), never a rewrite.
+        expected = None
     else:
         expected = {"success": False, "error": "Unknown job_id: not-present"}
     async def invoke():
         if front.startswith("widget"):
             await server._handle_carto_list_jobs(SimpleNamespace(send=send))
             return sent[-1] if sent else None
-        return await server._system_job_status_impl(None if front == "compact" else "duplicate" if front == "detail" else "not-present")
+        if front == "compact":
+            return await server._system_job_status_impl(None)
+        if front == "detail":
+            return await server._system_job_status_impl("duplicate", view="detail")
+        return await server._system_job_status_impl("not-present")
     marker_token = marker.set("caller")
     cache_token = operation_cache._OPERATION_CACHE_SNAPSHOT.set(object())
     lock_token = mutation_locks.MUTATION_LOCK_STATE.set(object())
@@ -4250,7 +4269,17 @@ async def test_job_presentation_finishes_proportional_work_off_loop(scrubbed_run
         mutation_locks.MUTATION_LOCK_STATE.reset(lock_token)
         operation_cache._OPERATION_CACHE_SNAPSHOT.reset(cache_token)
         marker.reset(marker_token)
-    assert result == expected, result
-    assert len(scans) == len(workers) == 1
+    if front == "detail":
+        # Complete evidence: every value the record carries reaches the client
+        # whole, beside only §2.10's added and page keys.
+        assert result["success"] is True
+        assert {key: result[key] for key in detail_record} == detail_record
+    else:
+        assert result == expected, result
+    # G2's one-job path scans no record: the list fronts scan once, the detail
+    # and unknown-job fronts not at all; the presentation/lookup worker runs
+    # once for every front (filename enumeration is filesystem work too).
+    assert len(scans) == (0 if front in {"detail", "missing-detail"} else 1)
+    assert len(workers) == 1
     if front.startswith("widget"):
         assert server._carto_list_jobs_in_flight is False and sent == [expected]

@@ -166,6 +166,32 @@ DELETION_CALLSITE_REGISTRY = {
         "attribute.unlink",
         "path",
     ): ("expired_f12_auxiliary", 1),
+    # JR2 R-c (WaveSpec §7.2): a terminal job folder's per-file debug artifacts
+    # (`file_refresh/`) go under the same age rule; the record, `files.jsonl`
+    # and the folder itself keep their own rows and rule above.
+    (
+        "workflowy_mcp.server:_gc_carto_jobs",
+        "shutil.rmtree",
+        "debug_dir",
+    ): ("terminal_job_debug_artifacts", 1),
+    # JR2 R-b (WaveSpec §7.2): the debug logs' rotation drops the oldest
+    # generation, the generation it is about to overwrite, and the stale `.1`
+    # before the current file becomes `.1`. Renames only; no replace site.
+    (
+        "workflowy_mcp.debug_log_rotation:_rotate",
+        "os.remove",
+        "oldest",
+    ): ("rotated_log_generation", 1),
+    (
+        "workflowy_mcp.debug_log_rotation:_rotate",
+        "os.remove",
+        "target",
+    ): ("rotated_log_generation", 1),
+    (
+        "workflowy_mcp.debug_log_rotation:_rotate",
+        "os.remove",
+        "first",
+    ): ("rotated_log_generation", 1),
     (
         "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic",
         "os.remove",

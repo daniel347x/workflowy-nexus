@@ -11,10 +11,9 @@ try:
         startup_log_dir = os.path.join(startup_base, "workflowy-mcp", "logs")
         os.makedirs(startup_log_dir, exist_ok=True)
         startup_log_path = os.path.join(startup_log_dir, "reconcile_debug.log")
-        with open(startup_log_path, "a", encoding="utf-8") as f:
-            f.write(
-                f"[{datetime.now().isoformat()}] DEBUG: Workflowy MCP Server loaded from {__file__}\n"
-            )
+        from .debug_log_rotation import append_debug_line
+        append_debug_line(startup_log_path,
+            f"[{datetime.now().isoformat()}] DEBUG: Workflowy MCP Server loaded from {__file__}")
 except Exception:
     pass
 print("DEBUG: Workflowy MCP Server loaded from " + __file__, file=sys.stderr)
@@ -1278,19 +1277,14 @@ def _get_carto_file_refresh_dir() -> str:
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=History workers consume immutable loop projections, including pending admissions, without ownership/PID/heartbeat reads. Current controls and final proof outrank disk presentation; job GC preserves actual active/pending responsibility by id and path. widget_view reads record heads through the widget's mtime/size cache (no per-file evidence) instead of whole records.,
+#   comment=Every history inventory uses the one signature-cached record-head reader with no evidence opens; immutable live projections preserve current task truth and final proofs without thawing non-scalar result-summary data. widget_view is a compatibility spelling only.,
 # ]
 def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None,
                           widget_view: bool = False):
-    """Read one conservative data-only inventory; no locks or publication writes."""
+    """Read one head-only inventory for every caller; widget_view is compatibility."""
     base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
     kwargs = {"live_projection": live_projection} if live_projection else {}
-    if widget_view:
-        from .carto_job_widget import prune_carto_widget_record_cache, read_carto_widget_record
-        kwargs["read_record"] = read_carto_widget_record
     inventory = _scan_carto_job_inventory_locked(base_dir, **kwargs)
-    if widget_view:
-        prune_carto_widget_record_cache()
     return inventory if include_inventory else inventory["rows"]
 
 
@@ -1298,18 +1292,17 @@ def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory:
 #   id=carto-runtime@scan-job-inventory,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Selects finished overlays without visiting result-summary evidence before thawing; merges summary heads into disk history while preserving complete frozen proofs for targeted detail outside the scan. No PID or ownership authority.,
+#   comment=Reads all layouts through the shared head cache; merges only scalar live summary values so no inventory thaws finished nested evidence, while complete proofs remain available to one-job detail. No sidecar PID or ownership read.,
 # ]
 def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_record=None):
     """Data-only history merge; loop-owned tasks arrive as immutable values.
 
-    ``read_record`` replaces the whole-record decode (the widget passes its
-    head reader); it returns a fresh dict or raises like ``json.load``.
-    Terminal overlays contribute summary keys only; detail restores its one
-    full proof later, so no inventory scan thaws finished per-file evidence.
+    ``read_record`` is a test injection of the shared head reader. There is no
+    whole-record branch. Every overlay contributes scalar summary values only
+    (CF-164); requested detail restores its own complete proof separately.
     """
     from pathlib import Path
-    import json as json_module  # type: ignore[redefined-builtin]
+    from .carto_job_record import read_carto_job_record_cached, prune_carto_job_record_cache, carto_job_outcome
 
     base_dir = Path(base_dir)
     results: list[dict[str, Any]] = []
@@ -1323,21 +1316,17 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
         job_paths = []
 
     from .carto_job_runtime import _thaw_job_data
-    from .config import CARTO_RESULT_SUMMARY_TAIL_KEYS
     projected = {str(value["path"]): value for value in (live_projection or {}).values()
                  if Path(value["path"]).parent == base_dir}
     known_paths = {str(path) for path in job_paths}
+    prune_carto_job_record_cache(job_paths, directory=base_dir)
     job_paths.extend(Path(path) for path, value in projected.items() if path not in known_paths and (
         not is_carto_job_terminal(value.get("status")) or value.get("status_write_error")
         or value.get("terminal_projection_error")))
     for job_path in job_paths:
         overlay = projected.get(str(job_path))
         try:
-            if read_record is not None:
-                job = read_record(job_path)
-            else:
-                with job_path.open("r", encoding="utf-8") as jf:
-                    job = json_module.load(jf)
+            job = (read_record or read_carto_job_record_cached)(job_path)
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
         except Exception as exc:
@@ -1348,10 +1337,10 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
         if overlay is not None:
             values = overlay
             summary = overlay.get("result_summary")
-            if is_carto_job_terminal(overlay.get("status")) and isinstance(summary, Mapping):
+            if isinstance(summary, Mapping):
                 values = {key: item for key, item in overlay.items() if key != "result_summary"}
                 values["result_summary"] = {key: summary[key] for key in summary
-                                            if key not in CARTO_RESULT_SUMMARY_TAIL_KEYS}
+                                            if summary[key] is None or isinstance(summary[key], (str, int, float, bool))}
             values = _thaw_job_data(values)
             if "progress" in values:
                 values["progress"] = {**(job.get("progress") if isinstance(job.get("progress"), Mapping) else {}),
@@ -1384,6 +1373,7 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
         # presentation; terminal history keeps its persisted diagnostics.
         if overlay is None and not is_carto_job_terminal(job.get("status")):
             job.update(_carto_abandoned_status(job))
+        job.update(carto_job_outcome(job))
         status = job.get("status")
         error = job.get("error")
         pid = job.get("pid")
@@ -1454,6 +1444,7 @@ def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None, read_rec
             "warning_count": warning_count,
             "heartbeat": None,
         }
+        row.update(carto_job_outcome(job, include_counts=True))
         if job.get("execution_model") == "daemon_task":
             row["execution_model"] = "daemon_task"
         # S04 Remediation Chain 5 (work-order item 1): forward the typed
@@ -1493,21 +1484,26 @@ def _carto_abandoned_status(job):
 
 
 def _read_and_mark_abandoned_carto_tasks(base):
-    """Joined disk-only W12 pass; every read/write failure is warning data."""
+    """Select cached heads, then preserve each mark's complete rewrite input.
+
+    Old layouts need their own whole decode for the rewrite; /2 is all head.
+    Q1's funnel branch preserves an existing /2 layout and its evidence files.
+    """
     from .carto_job_runtime import _freeze_job_data
+    from .carto_job_record import read_carto_job_record_cached, prune_carto_job_record_cache
     records, warnings = {}, []
     directory = Path(base)
     try:
         paths = tuple(directory.iterdir())
     except Exception as exc:
         return MappingProxyType({}), [(None, str(directory), str(exc))]
+    prune_carto_job_record_cache([path for path in paths if path.name.endswith(".json")], directory=directory)
     for path in paths:
         if not path.name.endswith(".json"):
             continue
         job_id = None
         try:
-            with path.open("r", encoding="utf-8") as handle:
-                job = json.load(handle)
+            job = read_carto_job_record_cached(path)
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
             job_id = job.get("id")
@@ -1517,6 +1513,9 @@ def _read_and_mark_abandoned_carto_tasks(base):
                 continue
             if not isinstance(job_id, str) or not job_id:
                 raise ValueError("daemon task has no job identity")
+            if job.get("record_layout") != "summary-head/2":
+                with path.open("r", encoding="utf-8") as handle:
+                    job = json.load(handle)
             job.update(_carto_abandoned_status(job))
             job["path"] = str(path)
             # Keep the view even when the existing terminal-safe writer cannot
@@ -1602,6 +1601,7 @@ def _carto_live_job_projection():
 
 
 async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=False, widget_view=False):
+    """Join the same shared-head inventory for widget and MCP callers."""
     projection = _carto_live_job_projection()
     kwargs = {"include_inventory": True} if include_inventory else {}
     if projection:
@@ -1616,35 +1616,36 @@ async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=Fa
 #   id=carto-runtime@project-job-status,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Projects scanner rows and generic scalar snapshots off-loop through the bounded list view; targeted detail restores only its requested job's complete proof summary over disk evidence, including failed terminal writes. No task handle control table client or publisher enters the worker.,
+#   comment=Formats inventories including warning metadata inside their byte budget, or one filename-first job's bounded summary/detail/file pages. Live and failed-write proofs survive without resurrecting normally cleared terminal history.,
 # ]
 def _project_carto_job_status(in_memory_jobs, carto_jobs, *, job_id=None, status="active", kind=None, limit=50,
-                              detail_overlay=None):
-    """Format lists, or thaw only the requested detail's full proof summary."""
+                              detail_overlay=None, base_dir=None, options=None):
+    """Keep inventory annotations inside its budget, and hydrate only the requested job."""
     if job_id is None:
         from .job_status_view import summarize_job_inventory
-        return summarize_job_inventory(in_memory_jobs, carto_jobs, status=status, kind=kind, limit=limit)
-    carto_map = {job["job_id"]: job for job in carto_jobs}
-    if job_id in carto_map:
-        merged = dict(carto_map[job_id])
-        if (detail_overlay is not None and merged.get("carto_job_file") == str(detail_overlay.get("path"))
-                and "result_summary" in detail_overlay):
-            from .carto_job_runtime import _thaw_job_data
-            # Baseline replaced this whole summary with the frozen proof's;
-            # merging would leak stale disk-only fields or lose unwritten rows.
-            merged["result_summary"] = _thaw_job_data(detail_overlay["result_summary"])
-        merged["success"] = True
-        return merged
-    return {"success": False, "error": f"Unknown job_id: {job_id}"}
+        return summarize_job_inventory(in_memory_jobs, carto_jobs, status=status, kind=kind, limit=limit,
+                                       parameter_warnings=(options or {}).get("parameter_warnings", ()))
+    from .carto_job_record import find_carto_job_record_path, read_carto_job_view, present_memory_job
+    if in_memory_jobs:
+        return present_memory_job(dict(in_memory_jobs[0]), options or {})
+    path = find_carto_job_record_path(base_dir, job_id)
+    if path is None and detail_overlay is not None and (
+            not is_carto_job_terminal(detail_overlay.get("status"))
+            or detail_overlay.get("status_write_error") or detail_overlay.get("terminal_projection_error")):
+        path = Path(detail_overlay["path"])
+    return read_carto_job_view(path, job_id=job_id, overlay=detail_overlay, options=options or {})
 
 
-def _project_carto_widget_reply(jobs, hidden_statuses, *, error=None):
-    """Widget filtering and order on owned data; compact rows under a byte budget."""
+def _project_carto_widget_reply(jobs, hidden_statuses, *, error=None, protocol2=False):
+    """Legacy wire bytes or protocol-2 content/generation, filtered off-loop."""
     if error is not None:
+        if protocol2:
+            from .carto_job_widget import CARTO_LIST_PROTOCOL_2_ACTION
+            return json.dumps({"action": CARTO_LIST_PROTOCOL_2_ACTION, "success": False, "error": error}), None
         return json.dumps({"action": "carto_list_jobs_result", "success": False, "error": error})
-    from .carto_job_widget import encode_carto_widget_reply
+    from .carto_job_widget import encode_carto_widget_reply, encode_carto_widget_reply_v2
     visible = [job for job in jobs if str(job.get("status") or "unknown").lower() not in hidden_statuses]
-    return encode_carto_widget_reply(visible)
+    return encode_carto_widget_reply_v2(visible) if protocol2 else encode_carto_widget_reply(visible)
 
 
 def _carto_job_incarnation(job, job_path):
@@ -1688,8 +1689,8 @@ def _delete_carto_job_json_if_unclaimed_locked(
     # earlier terminal row cannot authorize deletion after a new status
     # transition; no claim, sweep or auxiliary artifact is consulted.
     try:
-        from . import carto_job_governance as gov
-        current_job = gov._read_json(job_path)
+        from .carto_job_record import read_carto_job_record_cached
+        current_job = read_carto_job_record_cached(job_path)
         if not is_carto_job_terminal(current_job.get("status")):
             return False
     except Exception:
@@ -1823,11 +1824,14 @@ def _carto_gc_protection():
 
 
 def _read_carto_history_candidates(base):
+    """Shared cached heads only; cleanup never hydrates evidence."""
+    from .carto_job_record import read_carto_job_record_cached, prune_carto_job_record_cache
     rows, errors = [], []
-    for path in Path(base).glob("*.json"):
+    paths = list(Path(base).glob("*.json"))
+    prune_carto_job_record_cache(paths, directory=base)
+    for path in paths:
         try:
-            with path.open("r", encoding="utf-8") as handle:
-                job = json.load(handle)
+            job = read_carto_job_record_cached(path)
             rows.append((path, job))
         except Exception as exc:
             errors.append(f"{path}: unreadable/corrupt ({exc})")
@@ -2224,8 +2228,9 @@ async def _run_carto_job_gc_pass() -> None:
         base = _get_carto_jobs_base_dir()
         candidates = await run_carto_cpu("gc-history-inventory", _read_carto_history_candidates, base)
         protected = _carto_gc_protection()
+        max_age = get_server_config().retention.carto_job_max_age_seconds
         await run_carto_cpu("job-history-gc", _gc_carto_jobs, base, protected_ids=protected,
-                            protected_paths=_carto_gc_paths(protected), candidates=candidates)
+                            protected_paths=_carto_gc_paths(protected), candidates=candidates, max_age_seconds=max_age)
     except Exception as e:  # noqa: BLE001
         log_event(f"CARTO job GC pass failed: {e}", "CARTO")
 
@@ -8831,18 +8836,31 @@ _CARTO_LIST_JOBS_MIN_SPACING_S = 0.5
 _CARTO_LIST_JOBS_HIDDEN_STATUSES = frozenset({"completed", "cancelled"})
 _carto_list_jobs_in_flight = False
 _carto_list_jobs_last_started = float("-inf")
+_carto_list_jobs_generation = None
+_carto_list_jobs_full_wanted = False
+_carto_list_jobs_v2_wanted = False
+_carto_list_jobs_legacy_wanted = False
 
 
-def _carto_list_jobs_poll(websocket) -> bool:
+def _carto_list_jobs_poll(websocket, data=None) -> bool:
     """Pump-side admission for one carto_list_jobs poll (never blocks).
 
     Spawns ``_handle_carto_list_jobs`` unless a scan is already running or
     one started less than ``_CARTO_LIST_JOBS_MIN_SPACING_S`` ago; returns
-    whether it spawned.  All state changes happen synchronously on the event
+    whether it spawned. Protocol-2 polls record full_wanted even when coalesced;
+    a legacy poll still receives its original frame. All state is event-loop
     loop thread, so no lock is needed. An active lifecycle reserves the real
     child through its send/finally; without one the original spawn is unchanged.
     """
     global _carto_list_jobs_in_flight, _carto_list_jobs_last_started
+    global _carto_list_jobs_full_wanted, _carto_list_jobs_v2_wanted, _carto_list_jobs_legacy_wanted
+
+    if data is not None and "since" in data:
+        _carto_list_jobs_v2_wanted = True
+        if data.get("since") != _carto_list_jobs_generation:
+            _carto_list_jobs_full_wanted = True
+    else:
+        _carto_list_jobs_legacy_wanted = True
 
     now = time.monotonic()
     if _carto_list_jobs_in_flight:
@@ -8866,32 +8884,75 @@ def _carto_list_jobs_poll(websocket) -> bool:
 #   role=⚡ _handle_carto_list_jobs(websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Answers the coalesced widget poll by capturing loop task truth then joining a head-only history scan (record heads cached by mtime/size, never per-file evidence) visible filtering and compact byte-budgeted serialization off-loop on owned data; the actual send and single-flight reset remain loop-side with unchanged reply shapes and legacy diagnostics, never PID liveness authority for daemon tasks.,
+#   comment=Answers coalesced legacy and protocol-2 polls with one shared-head scan off-loop; legacy bytes stay unchanged, while protocol 2 sends a full content generation when wanted or a tiny unchanged frame. No evidence read; loop-owned flags include coalesced stale pollers.,
 # ]
 async def _handle_carto_list_jobs(websocket) -> None:
-    """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
-    global _carto_list_jobs_in_flight
+    """One scan per admitted interval, independent of how many tabs poll."""
+    global _carto_list_jobs_in_flight, _carto_list_jobs_generation
+    global _carto_list_jobs_full_wanted, _carto_list_jobs_v2_wanted, _carto_list_jobs_legacy_wanted
 
+    protocol2 = _carto_list_jobs_v2_wanted
     try:
         try:
             jobs = await _scan_carto_job_files_async(widget_view=True)
-            reply = await run_carto_cpu("job-widget-reply", _project_carto_widget_reply,
-                                        jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES)
-            await websocket.send(reply)
+            legacy = _carto_list_jobs_legacy_wanted or not _carto_list_jobs_v2_wanted
+            protocol2, full_wanted = _carto_list_jobs_v2_wanted, _carto_list_jobs_full_wanted
+            _carto_list_jobs_legacy_wanted = _carto_list_jobs_v2_wanted = _carto_list_jobs_full_wanted = False
+            if legacy:
+                reply = await run_carto_cpu("job-widget-reply", _project_carto_widget_reply,
+                                            jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES)
+                await websocket.send(reply)
+            if protocol2:
+                from .carto_job_widget import encode_carto_widget_unchanged
+                reply, generation = await run_carto_cpu("job-widget-v2", _project_carto_widget_reply,
+                    jobs, _CARTO_LIST_JOBS_HIDDEN_STATUSES, protocol2=True)
+                if generation == _carto_list_jobs_generation and not full_wanted:
+                    reply = encode_carto_widget_unchanged(generation)
+                await websocket.send(reply)
+                _carto_list_jobs_generation = generation
         except Exception as e:
             log_event(
                 f"carto_list_jobs handler error: {e}",
                 "WS_HANDLER",
             )
             try:
+                protocol2 = protocol2 or _carto_list_jobs_v2_wanted
                 reply = await run_carto_cpu("job-widget-error", _project_carto_widget_reply,
-                                            (), _CARTO_LIST_JOBS_HIDDEN_STATUSES, error=str(e))
+                    (), _CARTO_LIST_JOBS_HIDDEN_STATUSES, error=str(e), protocol2=protocol2)
+                if protocol2:
+                    reply = reply[0]
                 await websocket.send(reply)
             except Exception:
                 # Best-effort only; do not crash the task on error reporting
                 pass
     finally:
         _carto_list_jobs_in_flight = False
+
+
+# @beacon[
+#   id=ws@handle-carto-job-detail,
+#   role=_handle_carto_job_detail(data, websocket),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Answers one explicit Details click with a signature-cached off-loop problem page; echoes request_id and targets the originating endpoint, preserving every problem item across budgeted pages without polling retry or confirmation.,
+# ]
+async def _handle_carto_job_detail(data, websocket):
+    """One requested page, one targeted send; existing broker routing suffices."""
+    from .carto_job_record import read_carto_problem_page
+    request_id, endpoint = data.get("request_id"), data.get("endpoint_id")
+    if not endpoint:
+        log_event("WARNING: carto_job_detail request has no endpoint_id", "WS_HANDLER")
+    envelope = {"action": "carto_job_detail_result", "request_id": request_id, "job_id": data.get("job_id")}
+    if endpoint:
+        envelope["target_endpoint_id"] = endpoint
+    try:
+        overlay = _carto_live_job_projection().get(data.get("job_id"))
+        reply = await run_carto_cpu("job-problem-detail", read_carto_problem_page,
+                                   _get_carto_jobs_base_dir(), dict(data), overlay=overlay)
+        envelope.update(reply)
+    except Exception as exc:
+        envelope.update(success=False, error=str(exc)[:2000])
+    await websocket.send(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")))
 
 
 # @beacon[
@@ -9006,7 +9067,7 @@ _WS_WORK_ACTIONS = frozenset({
     "render_markdown_modal", "compile_slice_search", "f8_expansion_plan",
     "render_slice_modal", "render_slice_row", "render_lightning_dom_capture",
     "mutate_node_tags", "merge_slice_groups", "anchor_dock_update",
-    "carto_list_jobs", "carto_clear_job_history", "carto_cancel_job",
+    "carto_list_jobs", "carto_clear_job_history", "carto_cancel_job", "carto_job_detail",
     "resolve_node_titles",
 })
 
@@ -9016,7 +9077,7 @@ _WS_WORK_ACTIONS = frozenset({
 #   role=_dispatch_ws_work: the one admitted WebSocket work-dispatch body,
 #   slice_labels=nexus-loading-flow,nexus--daemon,live-dom,nexus--broker,
 #   kind=ast,
-#   comment=Reserves before dispatch and shields inline work; independently spawned handlers use the existing isolated-context helper through the controller handoff; drain refusals preserve correlation and reply-action exceptions without blocking Direction-A traffic.,
+#   comment=Reserves before dispatch and shields inline work; Details joins the independently spawned read handlers through the existing isolated-context controller handoff. Drain refusals preserve correlation and replies without blocking Direction-A traffic.,
 # ]
 async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
     """Dispatch known work once; retain inline bodies and independent child publication."""
@@ -9545,8 +9606,16 @@ async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
         # and spawns ONE off-pump scan whose untargeted reply the broker
         # broadcasts to every tab, so the pump goes straight back to
         # reading frames (APPLY's nested config reply included).
+        if action == 'carto_list_jobs' and 'since' in data:
+            _carto_list_jobs_poll(websocket, data)
+            return
+
         if action == 'carto_list_jobs':
             _carto_list_jobs_poll(websocket)
+            return
+
+        if action == 'carto_job_detail':
+            create_isolated_context_task(_handle_carto_job_detail(data, websocket))
             return
 
         # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
@@ -10482,14 +10551,14 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 #   role=_start_background_job: existing in-memory job front and admitted task handoff,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
 #   kind=ast,
-#   comment=Keeps the existing job registry and cache/admission recheck; a live full-server controller reserves an independent child before launch returns and retains its result and finalization through drain.,
+#   comment=Keeps the existing generic job registry and cache/admission recheck; an independent admitted child retains result/finalization through drain, and user CancelledError is recorded cancelled rather than failed.,
 # ]
 async def _start_background_job(
     kind: str,
     payload: dict[str, Any],
     coro_factory: Callable[[str], Awaitable[dict]],
 ) -> dict:
-    """Launch one existing job; retain its actual task through result/finally for drain."""
+    """Launch an existing generic job, retaining task/finally and honest cancellation."""
     global _job_counter, _jobs
 
     async with _job_lock:
@@ -10499,7 +10568,7 @@ async def _start_background_job(
     _jobs[job_id] = {
         "job_id": job_id,
         "kind": kind,
-        "status": "pending",  # pending | running | completed | failed | cancelling
+        "status": "pending",  # pending | running | completed | failed | cancelling | cancelled
         "payload": payload,
         "result": None,
         "error": None,
@@ -10535,7 +10604,7 @@ async def _start_background_job(
         except asyncio.CancelledError:
             # Explicit cancellation via mcp_cancel_job
             _jobs[job_id]["error"] = "CancelledError: Job was cancelled by user request"
-            _jobs[job_id]["status"] = "failed"
+            _jobs[job_id]["status"] = "cancelled"
         except CoherenceBarrierActiveError as e:
             # S04 Remediation Chain 3 (work-order item 2): the universal typed
             # refusal contract for independently dispatched in-memory jobs —
@@ -10596,7 +10665,7 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Off-loop best-effort history GC retains clean-exit age rules with immutable loop-captured active, pending-admission and reserved protection; no terminal-refresh marker reaper or claim sweep remains.,
+#   comment=Off-loop shared-head GC ages every terminal folder's debug artifacts, but decides completed/cancelled record deletion from the current head under the one status lock. Failed/warning evidence and immutable live protection survive; configured age applies without a sidecar read or new sweeper.,
 # ]
 def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
@@ -10606,6 +10675,11 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
         {"completed", "cancelled"} and ``updated_at`` (or ``created_at``)
         older than ``max_age_seconds`` is removed along with its job-level
         log file.
+
+    All terminal kinds also age out their same-stem folder's ``file_refresh``
+    diagnostics (R-c). Failed/warning records and their evidence remain until
+    manual clearing; age and terminal class are reread under the existing
+    status lock before deletion. No evidence sidecar is opened here.
 
     Per-file F12 GC:
         Additionally removes per-file Cartographer F12 artifacts under the
@@ -10660,7 +10734,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                 # in-flight OR unrecognized/blank/future status is not in the
                 # eligible set, so a >1h first-map run is never age-deleted
                 # even if it briefly presents a novel status.
-                if status not in CARTO_GC_ELIGIBLE_STATUSES:
+                if not is_carto_job_terminal(status):
                     continue
 
                 ts_str = job.get("updated_at") or job.get("created_at")
@@ -10674,10 +10748,29 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                 if ts > cutoff:
                     continue
 
-                # Terminal re-read and deletion are serialized by the status
-                # writer; protected ids/paths pin live, pending and reserved jobs.
-                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job, protected_ids=protected_ids, protected_paths=protected_paths):
+                # R-c: diagnostics age out for every terminal status, without
+                # deleting failed/warning records or their complete evidence.
+                protected_key = os.path.normcase(os.path.abspath(str(job_path)))
+                if str(job.get("id") or job_path.stem) in protected_ids or protected_key in protected_paths:
                     continue
+                with _CARTO_JOB_STATUS_WRITE_LOCK:
+                    from .carto_job_record import read_carto_job_record_cached
+                    current = read_carto_job_record_cached(job_path)
+                    current_time = _parse_carto_job_timestamp_utc_naive(current.get("updated_at") or current.get("created_at"))
+                    if not is_carto_job_terminal(current.get("status")) or current_time is None or current_time > cutoff:
+                        continue
+                    debug_dir = job_path.with_suffix("") / "file_refresh"
+                    if debug_dir.is_dir():
+                        import shutil
+                        shutil.rmtree(debug_dir, ignore_errors=True)
+                    # Candidate snapshots choose work, never deletion policy:
+                    # a warning/failure that landed since enumeration keeps
+                    # its evidence. The reentrant existing lock spans both
+                    # this current classification and the record deletion.
+                    if str(current.get("status") or "").lower() not in CARTO_GC_ELIGIBLE_STATUSES:
+                        continue
+                    if not _delete_carto_job_json_if_unclaimed(base_path, job_path, current, protected_ids=protected_ids, protected_paths=protected_paths):
+                        continue
 
                 # Determine associated log path, defaulting to <job_id>.log in the same dir.
                 logs_path = job.get("logs_path")
@@ -13434,25 +13527,24 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=Joins summary-only history scans and bounded list formatting off-loop; a targeted CARTO detail captures just its full loop projection for the worker to restore complete proof evidence over disk, even after a failed terminal write. Generic detail redaction and all existing status shapes stay unchanged.,
+#   comment=Lists cached heads with bounded annotations or reads only one job off-loop; summary is the default and explicit evidence views page under 512 KiB. Only its own proof is captured, including failed terminal writes.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
     kind: str | None = None, limit: int | None = None,
+    view=None, files=None, file=None, files_offset=None, files_limit=None, offset=None, slice_offset=None,
 ) -> dict:
-    """Read a compact job inventory, or one existing full-detail job record.
+    """Read a bounded annotated inventory, or one summary / complete paged detail.
 
-    No-args means active rows only plus counts of inactive jobs. List filters
-    are status (active/inactive/all/exact), kind (exact, case-insensitive),
-    and limit (default 50, maximum 200). The pure view also bounds UTF-8 size.
-    These are MCP presentation choices, NOT scanner/widget/lifecycle changes.
-    Unknown statuses remain active via the shared classification authority.
-    Inventory scans omit terminal proof evidence; only a per-job request
-    hands that job's full projection to the joined detail formatter.
+    One-job lookup never scans record contents. Explicit detail, files and file
+    hydrate only that job off-loop; live proof evidence still outranks disk.
+    Unknown view values warn and serve summary rather than refusing a read.
     """
-    from .job_status_view import normalize_job_status_options
-
-    status, kind, limit = normalize_job_status_options(job_id, status=status, kind=kind, limit=limit)
+    from .job_status_view import normalize_job_status_options, normalize_job_detail_options
+    options = dict(view=view, files=files, file=file, files_offset=files_offset,
+                   files_limit=files_limit, offset=offset, slice_offset=slice_offset)
+    status, kind, limit = normalize_job_status_options(job_id, status=status, kind=kind, limit=limit, **options)
+    options = normalize_job_detail_options(job_id, **options)
     # Validation precedes directory acquisition/scanning.
     carto_jobs_base = _get_carto_jobs_base_dir()
 
@@ -13467,22 +13559,23 @@ async def _system_job_status_impl(
         ]
         return await run_carto_cpu("job-status-list", _project_carto_job_status,
             in_memory_jobs, await _scan_carto_job_files_async(carto_jobs_base),
-            status=status, kind=kind, limit=limit,
+            status=status, kind=kind, limit=limit, options=options,
         )
 
     # Check in-memory first
     job = _jobs.get(job_id)
     if job:
         # Do not expose internal task handle
-        view = {k: v for k, v in job.items() if k not in ("payload", "_task")}
-        return {"success": True, **view}
+        snapshot = MappingProxyType({k: v for k, v in job.items() if k not in ("payload", "_task")})
+        return await run_carto_cpu("job-status-memory", _project_carto_job_status,
+                                  (snapshot,), (), job_id=job_id, options=options)
 
     # Check CARTO_REFRESH jobs (JSON-based)
     # Capture before the scan's first await: its own loop projection observes
     # the same turn. Full proofs stay available to detail/cancel, not list work.
     detail_overlay = _carto_live_job_projection().get(job_id)
     return await run_carto_cpu("job-status-detail", _project_carto_job_status,
-        (), await _scan_carto_job_files_async(carto_jobs_base), job_id=job_id, detail_overlay=detail_overlay)
+        (), (), job_id=job_id, detail_overlay=detail_overlay, base_dir=carto_jobs_base, options=options)
 
 
 # @beacon[
@@ -13542,17 +13635,16 @@ async def _system_job_cancel_impl(
 
 
 def _find_carto_job_on_disk(base_dir, job_id):
-    """History lookup for cancel acknowledgement; no task/control in this worker."""
-    if Path(base_dir).exists():
-        for path in Path(base_dir).glob("*.json"):
-            try:
-                with path.open("r", encoding="utf-8") as handle:
-                    job = json.load(handle)
-                if (str(job.get("type") or "").startswith("CARTO_")
-                        and str(job.get("id") or path.stem) == job_id):
-                    return path, job
-            except Exception:
-                continue
+    """Filename-first history lookup, then the shared cache's id index; no scan."""
+    from .carto_job_record import find_carto_job_record_path, read_carto_job_record_cached
+    path = find_carto_job_record_path(base_dir, job_id)
+    if path is not None:
+        try:
+            job = read_carto_job_record_cached(path)
+            if (str(job.get("type") or "").startswith("CARTO_") and str(job.get("id") or path.stem) == job_id):
+                return path, job
+        except Exception:
+            pass
     return None
 
 
@@ -17502,7 +17594,7 @@ def build_system_registry() -> OperationRegistry:
         try:
             return await _system_job_status_impl(
                 params.get("job_id"),
-                **{key: params[key] for key in ("status", "kind", "limit") if key in params},
+                **{key: params[key] for key in ("status", "kind", "limit", "view", "files", "file", "files_offset", "files_limit", "offset", "slice_offset") if key in params},
             )
         except OperationValidationError as exc:
             return make_error(
@@ -17595,16 +17687,23 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="job.status",
             cache_backed=False,
-            summary="List compact ACTIVE jobs by default, plus counts of inactive jobs (no history dump). Filter by status/kind/limit; pass job_id for the existing full detail. Lists are capped at 50 rows by default (max 200) and 32 KiB.",
+            summary="List compact ACTIVE jobs by default, plus inactive counts. Filter by status/kind/limit (50 rows default, max 200; 32 KiB). job_id returns its summary; view='detail' reads complete evidence in pages, each at most 512 KiB.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
-                    "job_id": {"type": "string", "description": "One full-detail job record, including errors/refusal metadata. Cannot combine with list filters."},
+                    "job_id": {"type": "string", "description": "One job's summary, including errors/refusal metadata; view='detail' returns complete paged evidence. Cannot combine with list filters."},
                     "status": {"type": "string", "default": "active", "description": "active (default), inactive, all, or an exact status such as failed/completed_with_warnings/running. Case-insensitive. Unknown/blank recorded statuses remain active."},
                     "kind": {"type": "string", "description": "Exact case-insensitive kind, e.g. CARTO_REFRESH or etch. Filters returned rows, not whole-inventory counts."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum rows across both lists; the 32-KiB UTF-8 output budget may return fewer. truncated/omitted disclose incomplete lists."},
+                    "view": {"type": "string", "description": "summary (default, head only) or detail (complete evidence, paged). Unknown values warn and use summary."},
+                    "files": {"type": "string", "description": "all or problems: summary plus complete file-row pages. Unknown values warn and use summary."},
+                    "file": {"type": "string", "description": "One physical path's complete rows and receipts; takes precedence over files and view."},
+                    "files_offset": {"type": "integer", "description": "Row cursor for files view; default 0."},
+                    "files_limit": {"type": "integer", "description": "Rows requested per page; default 100. Byte budget may return fewer, never discard evidence."},
+                    "offset": {"type": "integer", "description": "Unit cursor for detail/file view; default 0, continue with returned next_offset."},
+                    "slice_offset": {"type": "integer", "description": "Character cursor inside a unit larger than one page; default 0."},
                 },
                 "additionalProperties": False,
             },
@@ -17615,7 +17714,10 @@ def build_system_registry() -> OperationRegistry:
                     "total, active_count, inactive_count and inactive_by_status describe ALL known records, "
                     "independent of filters/limit. matched counts filter matches; returned/omitted/truncated "
                     "describe list delivery. Newest-created/started first. Scalar rows only: no nested "
-                    "progress, result, warning or log payloads. job_id returns the original detailed record. "
+                    "progress, result, warning or log payloads. job_id returns a head-only summary by default; "
+                    "view='detail' returns the original detailed record, losslessly paged. files/file select complete rows. "
+                    "Every one-job reply stays within 512 KiB; truncated/message name the next cursor, previewed names "
+                    "summary values whose complete content is in detail. Each evidence page carries its version. "
                     "No archival/deletion or cache mutation. Terminal status does NOT prove actual task completion "
                     "or region release. CARTO status vocabulary: "
                     "preparing/running (+ waiting for in-process bulk work), "
@@ -17629,7 +17731,8 @@ def build_system_registry() -> OperationRegistry:
                 {"call": {"verb": "job.status", "params": {}}, "note": "Compact active jobs and counts of inactive jobs; never the full history."},
                 {"call": {"verb": "job.status", "params": {"status": "failed", "limit": 10}}, "note": "Ten newest failed jobs, compact."},
                 {"call": {"verb": "job.status", "params": {"kind": "CARTO_REFRESH"}}, "note": "Active Cartographer refreshes only."},
-                {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job."},
+                {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job's cheap summary."},
+                {"call": {"verb": "job.status", "params": {"job_id": "JOB", "view": "detail"}}, "note": "Read complete detail, following detail_page cursors and evidence version."},
             ),
             related=("system.job.cancel",),
             handler=_job_status,
@@ -17793,13 +17896,18 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
 
 @_legacy_tool(
     name="mcp_job_status",
-    description="Compact active jobs plus inactive counts by default; filter by status/kind/limit (50 rows default, max 200; 32-KiB list ceiling). Pass job_id alone for full status/result detail.",
+    description="Compact active jobs plus inactive counts by default; filter by status/kind/limit (50 rows default, max 200; 32-KiB list ceiling). job_id alone reads summary; view='detail' reads complete evidence in pages at most 512 KiB.",
 )
 async def mcp_job_status(
     job_id: str | None = None, *, status: str | None = None,
     kind: str | None = None, limit: int | None = None,
+    view: str | None = None, files: str | None = None, file: str | None = None,
+    files_offset: int | None = None, files_limit: int | None = None,
+    offset: int | None = None, slice_offset: int | None = None,
 ) -> dict:
-    return await _system_job_status_impl(job_id, status=status, kind=kind, limit=limit)
+    return await _system_job_status_impl(job_id, status=status, kind=kind, limit=limit,
+        view=view, files=files, file=file, files_offset=files_offset, files_limit=files_limit,
+        offset=offset, slice_offset=slice_offset)
 
 
 @_legacy_tool(

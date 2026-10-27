@@ -1334,7 +1334,9 @@ async def test_status_and_cancel_use_live_task_overlay_even_when_json_cannot_pro
         # The landed terminal row keeps precedence over a later cancelling
         # presentation write; a missing/malformed row accepts the merge.
         assert persisted["status"] == ("completed" if disk in {"terminal", "forged-id", "malformed-progress"} else "cancelling")
-        assert len(scans) == 2
+        # G2's one-job status is filename-first and never scans the inventory;
+        # only the widget poll consumes the immutable live projection here.
+        assert len(scans) == 1
     finally:
         release.set()
         await task

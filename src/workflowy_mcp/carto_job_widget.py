@@ -7,22 +7,27 @@ per-file evidence a folder refresh keeps in ``result_summary`` (tens of MB for
 it whole: a 522-file refresh's reply passed the 16 MiB WebSocket limit, and the
 decoding starved the refresh itself ([ap:3VXWG7]).
 
-Here records are read through ``read_carto_job_record_head`` (records are
-written head-first, see ``carto_job_record_layout``) and remembered per path
+Here records are read through the shared ``read_carto_job_record_cached`` and remembered per path
 by (mtime_ns, size): an unchanged record is never read again, a changing one
 costs only its head. Rows carry only the fields the widget renders, and the
-reply has a hard byte budget. ``system.job.status`` keeps its own full reads.
+reply has a hard byte budget. ``system.job.status(job_id, view="detail")``
+reads one job's complete evidence; its default is the cheap summary view.
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import threading
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .config import is_carto_job_terminal, read_carto_job_record_head
+from .config import is_carto_job_terminal
+from .carto_job_record import (
+    read_carto_job_record_cached, prune_carto_job_record_cache,
+    _record_cache, _record_cache_lock,
+)
 
 # Hard budget for one carto_list_jobs_result frame: far below the broker's
 # 16 MiB WebSocket limit, and cheap to broadcast to every tab each second.
@@ -42,52 +47,21 @@ _WIDGET_ROW_FIELDS = frozenset({
 _WIDGET_WARNING_FIELDS = ("type", "message", "error", "file", "source_path")
 _TRUNCATION_NOTE_RESERVE = 512
 
-_record_cache: dict[str, tuple[tuple[int, int], dict[str, Any] | None, str | None]] = {}
-_record_cache_lock = threading.Lock()
-
-
 # @beacon[
 #   id=carto-widget@read-record,
 #   role=read_carto_widget_record(job_path),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=The widget scan's record reader: the record head (no per-file evidence), remembered per path by (mtime_ns, size) so an unchanged record costs one stat per poll. A malformed record is remembered too; an OSError (a writer mid-replace) is not.,
+#   comment=Compatibility entry point into the shared signature-validated job head cache; the widget and every other inventory reader now share one decode per signature and never open evidence.,
 # ]
 def read_carto_widget_record(job_path: str | os.PathLike[str]) -> dict[str, Any]:
-    """One job record for the widget's scan; re-read only when its file changed."""
-    path = Path(job_path)
-    stat = path.stat()
-    identity = (stat.st_mtime_ns, stat.st_size)
-    name = str(path)
-    with _record_cache_lock:
-        cached = _record_cache.get(name)
-    if cached is None or cached[0] != identity:
-        try:
-            record = read_carto_job_record_head(path)
-            if not isinstance(record, dict):
-                raise ValueError("job record is not an object")
-            cached = (identity, record, None)
-        except OSError:
-            raise
-        except Exception as exc:
-            cached = (identity, None, str(exc))
-        with _record_cache_lock:
-            _record_cache[name] = cached
-    if cached[1] is None:
-        raise ValueError(cached[2])
-    # The scanner overlays live values onto its copy; the cached head stays.
-    return dict(cached[1])
+    """One shared cached head; retained as the widget's compatibility entry."""
+    return read_carto_job_record_cached(job_path)
 
 
 def prune_carto_widget_record_cache() -> None:
-    """Forget records whose files are gone (cleared history or GC)."""
-    with _record_cache_lock:
-        names = list(_record_cache)
-    gone = [name for name in names if not os.path.exists(name)]
-    if gone:
-        with _record_cache_lock:
-            for name in gone:
-                _record_cache.pop(name, None)
+    """Compatibility entry into shared vanished-path pruning."""
+    prune_carto_job_record_cache()
 
 
 def _is_scalar(value: Any) -> bool:
@@ -196,3 +170,57 @@ def encode_carto_widget_reply(
         if len(text) <= budget or not kept:
             return text
         total = len(text) + 1  # the estimate was short: keep omitting oldest first
+
+
+CARTO_LIST_PROTOCOL_2_ACTION = "carto_list_jobs_result_v2"
+_PROTOCOL_2_FIELDS = (
+    "job_id", "kind", "status", "outcome", "mode", "root_uuid", "has_errors", "has_warnings",
+    "has_findings", "errors_total", "findings_total", "warning_count",
+)
+_PROTOCOL_2_PROGRESS = (
+    "total_files", "completed_files", "current_phase", "nodes_created", "nodes_updated",
+    "nodes_moved", "nodes_deleted", "current_file", "current_file_relpath",
+)
+_PROTOCOL_2_HEARTBEAT = ("applicable", "state", "age_seconds", "identity_mismatch")
+
+
+# @beacon[
+#   id=carto-widget@encode-protocol-2,
+#   role=encode_carto_widget_reply_v2(jobs),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Encodes only the protocol-2 list allowlist with capped tooltip warnings and a content-derived generation under the existing byte budget; its distinct action is ignored by pre-G6 pages and unchanged replies cost under 120 bytes.,
+# ]
+def encode_carto_widget_reply_v2(jobs: Iterable[Mapping[str, Any]], *,
+                                budget: int = CARTO_WIDGET_REPLY_BUDGET_BYTES) -> tuple[str, str]:
+    """Return (full reply text, generation); equal wire content has equal generation."""
+    jobs = list(jobs)
+    rows = []
+    for job in jobs:
+        row = {key: _clip(job.get(key), _WIDGET_TEXT_CAP) for key in _PROTOCOL_2_FIELDS}
+        for field, allowed in (("progress", _PROTOCOL_2_PROGRESS), ("heartbeat", _PROTOCOL_2_HEARTBEAT)):
+            values = job.get(field)
+            row[field] = ({key: _clip(values[key], _WIDGET_TEXT_CAP) for key in allowed
+                           if key in values and _is_scalar(values[key])} if isinstance(values, Mapping) else None)
+        row["warnings"] = [_widget_warning(entry) for entry in (job.get("warnings") or [])[:40]]
+        rows.append(row)
+    order = sorted(range(len(rows)), key=lambda i: (
+        not is_carto_job_terminal(jobs[i].get("status")), str(jobs[i].get("created_at") or ""), i))
+    omitted: set[int] = set()
+    while True:
+        content = {"jobs": [row for i, row in enumerate(rows) if i not in omitted]}
+        if omitted:
+            content["truncated"] = {"jobs_omitted": len(omitted), "budget_bytes": budget}
+        encoded = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+        generation = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+        reply = {"action": CARTO_LIST_PROTOCOL_2_ACTION, "success": True, **content, "generation": generation}
+        text = json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
+        if len(text.encode("utf-8")) <= budget or len(omitted) == len(rows):
+            return text, generation
+        omitted.add(next(index for index in order if index not in omitted))
+
+
+def encode_carto_widget_unchanged(generation: str) -> str:
+    """The broadcast no-redraw reply, with its own pre-G6-safe action."""
+    return json.dumps({"action": CARTO_LIST_PROTOCOL_2_ACTION, "success": True,
+                       "unchanged": True, "generation": generation}, separators=(",", ":"))

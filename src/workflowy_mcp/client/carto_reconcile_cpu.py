@@ -89,7 +89,12 @@ class ReconcileStep:
 
 @dataclass(frozen=True)
 class CartoDiagnosticSink:
-    """Explicit paths only; no callback or live job/cache object crosses threads."""
+    """Explicit paths only; no callback or live job/cache object crosses threads.
+
+    A daemon-wide debug_path (``logs/reconcile_debug.log``) is written through
+    the shared 10 MiB/five-generation rotation gate; job/file paths retain the
+    original bytes, including each event's unconditional trailing newline.
+    """
 
     debug_path: Path | None = None
     journal_path: Path | None = None
@@ -104,11 +109,11 @@ class CartoDiagnosticSink:
         return None
 
     def _append_batch(self, events):
+        from ..debug_log_rotation import append_debug_line
         import json
         for kind, value, timestamp in events:
             if kind == "log" and self.debug_path is not None:
-                with open(self.debug_path, "a", encoding="utf-8") as stream:
-                    stream.write(f"[{timestamp}] {value}\n")
+                append_debug_line(self.debug_path, f"[{timestamp}] {value}\n")
             elif kind == "journal" and self.journal_path is not None:
                 with open(self.journal_path, encoding="utf-8") as stream:
                     journal = json.load(stream)
@@ -118,9 +123,10 @@ class CartoDiagnosticSink:
 
 
 def _reset_reconcile_debug(path):
-    # Preserve legacy truncate-before-first-log semantics, but off-loop.
-    with open(path, "w", encoding="utf-8"):
-        pass
+    from ..debug_log_rotation import reset_debug_log
+    # Preserve legacy truncate-before-first-log semantics, but off-loop; the
+    # shared gate truncates a daemon-wide log under the rotation lock.
+    reset_debug_log(path)
 
 
 # @beacon[

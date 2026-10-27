@@ -111,7 +111,7 @@
     "src/workflowy_mcp/server.py::_carto_list_jobs_poll(carto_list_jobs poll spawn)": "new_operation_fresh_context (APPLY-Timeout fix: the widget's coalesced job-list poll, spawned off the WS pump; job-file scan in a worker thread; cache_free, no boundary -- exactly as the inline clause it replaced)",
     "src/workflowy_mcp/server.py::_start_background_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (job:<kind>)",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
-    "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch(21 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary); the generic-failure long handlers (the two F12 refresh actions + U4's open_node_in_windsurf / materialize_markdown_file / bulk_materialize_markdown / bulk_generate_markdown) spawn through the module-level _spawn_ws_result_handler helper, which carries the former inline clauses' failure-frame semantics; U4 also task-dispatched the bare-spawn envelope owners (bulk_apply_visible_nodes / generate_markdown_file / render_markdown_modal) and the two lifted cache-free carto handlers (carto_clear_job_history / carto_cancel_job)",
+    "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch(23 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary); the generic-failure long handlers (the two F12 refresh actions + U4's open_node_in_windsurf / materialize_markdown_file / bulk_materialize_markdown / bulk_generate_markdown) spawn through the module-level _spawn_ws_result_handler helper, which carries the former inline clauses' failure-frame semantics; U4 also task-dispatched the bare-spawn envelope owners (bulk_apply_visible_nodes / generate_markdown_file / render_markdown_modal) and the lifted cache-free carto handlers (carto_clear_job_history / carto_cancel_job), and JR2 adds the cache-free carto_job_detail one-job detail read as a sibling of those two",
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
@@ -153,6 +153,7 @@
       "carto_list_jobs": "job-file scan only (APPLY-Timeout fix: task-dispatched via server._carto_list_jobs_poll -> server._handle_carto_list_jobs, coalesced, scan in a worker thread; still cache-free -- no boundary, exactly as the inline clause)",
       "carto_clear_job_history": "job-file GC only (task-dispatched U4 via the VERBATIM-lifted server._handle_carto_clear_job_history; still cache-free -- no boundary, exactly as the inline clause)",
       "carto_cancel_job": "cancellation sentinel only (task-dispatched U4 via the VERBATIM-lifted server._handle_carto_cancel_job; still cache-free -- no boundary, exactly as the inline clause)",
+      "carto_job_detail": "one job record + its evidence sidecar only (JR2 G2, task-dispatched via server._handle_carto_job_detail as a sibling of clear/cancel; never a list scan, no nodes cache -- cache-free, no boundary)",
       "extract_dom and other Direction-A replies": "queued for the GLIMPSE request/response rail (the MCP-side caller holds its own boundary)"
     }
   },
@@ -211,6 +212,7 @@
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.run_admitted [create_task]",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.spawn_admitted_child [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_carto_list_jobs_poll [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_dispatch_ws_work.dispatch [create_isolated_context_task]",

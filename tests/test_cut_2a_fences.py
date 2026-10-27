@@ -442,6 +442,22 @@ RAIL_SERVER_EVOLUTION = {"_handle_resolve_node_titles", "_dispatch_ws_work"}
 # current source text pinned separately below; derive the remaining aggregate
 # from historical 481c27e, never by blessing the changed tree.
 PROJECT_MAPS_EVOLUTION = {"_system_config_get_impl"}
+# JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
+# shared record cache behind every list/startup/cancel reader, the coalesced
+# list poll (protocol 2 adds its request payload), the configured GC age with
+# R-c's terminal-folder debug cleanup, the generic cancel status, and the legacy
+# `mcp_job_status` front that forwards to the new parameters. Exactly these
+# existing or new definitions are admitted **by exact name**; the aggregate
+# remainder is re-derived from merged pre-J 481c27e with them excluded (never
+# from the changed tree), and each carries its own current docstring-free AST
+# pin (`server:algorithm:*`) so an admission is a re-pin, never an exemption.
+JR2_SERVER_EVOLUTION = {
+    "_scan_carto_job_files", "_scan_carto_job_inventory_locked",
+    "_scan_carto_job_files_async", "_read_and_mark_abandoned_carto_tasks",
+    "_read_carto_history_candidates", "_delete_carto_job_json_if_unclaimed_locked",
+    "_find_carto_job_on_disk", "_carto_list_jobs_poll", "_gc_carto_jobs",
+    "_start_background_job", "_handle_carto_job_detail", "mcp_job_status",
+}
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
@@ -498,6 +514,16 @@ CPU_BASE_DEFINITION_PINS = {
 # retired nested priority helpers, and the run/result data plus the one
 # order-adoption helper. Nothing else may appear or disappear in the module.
 CPU_EVOLVED = {"_reconcile_steps", "_reconcile_steps.ensure_created"}
+# JR2 R-b (WaveSpec §7.2): the two writers of the daemon-wide debug logs are
+# routed through the shared rotation gate. Their b1c6f35b text stays below as
+# the historical record only; each carries its own current `cpu:algorithm:` pin
+# and stays covered by the module import/declaration surface plus every
+# untouched definition and phase region. The class pin covers the rewritten
+# nested writers; `_reset_reconcile_debug` keeps its own exact pin.
+CPU_EVOLVED_RB = {
+    "CartoDiagnosticSink", "CartoDiagnosticSink._append_batch", "_reset_reconcile_debug",
+}
+CPU_EVOLVED = CPU_EVOLVED | CPU_EVOLVED_RB
 CPU_RETIRED = {
     "_reconcile_steps.ensure_created._existing_sibling_priority",
     "_reconcile_steps.ensure_created._existing_sibling_priority_dry",
@@ -840,11 +866,13 @@ def _preservation_parts(sources):
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
-        | PROJECT_MAPS_EVOLUTION
+        | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(JR1_DETAIL_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(JR2_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(PROJECT_MAPS_EVOLUTION):
         parts["server:definition:" + name] = server[name][1]
@@ -963,14 +991,15 @@ BASE_PINS = {
     # N04 G1 CPU: BASE (b1c6f35b) definitions, regions, total remainder and the
     # data-only module surface; the disposed CREATE surface uses its own
     # current-algorithm pins, emitted by the N04 gate's regeneration script.
+    "cpu:algorithm:CartoDiagnosticSink": "2acaae04890f9744c8b7544837505670e765f271cc45b71cf98a0d892749d64c",
+    "cpu:algorithm:CartoDiagnosticSink._append_batch": "274e0a7ab670cadc4dec658856cdd801729b232c535b5d9fb92152c661169883",
     "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
     "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",
     "cpu:algorithm:_reconcile_steps.ensure_created": "71c64ab539c03f3cf5adf7146300dc95ed242626c27309aec64611b1f27985e9",
     "cpu:algorithm:ReconcileCreateRun": "0b20db94070a71b862dbb4ef5f37ed1ec9091d1a982210aa80c88b48d73d7ffb",
     "cpu:algorithm:ReconcileCreateResult": "17521150fe971085333f907cd3bcd2d640167a3e3d53b031c22ce4123051ff8b",
+    "cpu:algorithm:_reset_reconcile_debug": "646d817329432a68e40c8abc1568559a625780f15e814c5fc9120cd8886c3285",
     "cpu:algorithm-region:phase1-create": "8440c7b25c94ce1dc85e2feef47cdcd27c12e94f3930f1a2e4055fc17e5499bc",
-    "cpu:definition:CartoDiagnosticSink": "4b392e089dfd1ef107135f558f39a982d72d09b2012007219fb2b489727b7d58",
-    "cpu:definition:CartoDiagnosticSink._append_batch": "8f262e75591456f56139bb436c0b03b36270fa753bf7d9ba0feef6dd9f28043c",
     "cpu:definition:CartoDiagnosticSink.append_batch": "c1a63aef42b3da876d66a861e7e06aa15a573868d41f0ad0c309164e88728e8e",
     "cpu:definition:ReconcileRequest": "01aa623bd7df35f629edee68c73962db6a234346aa237c3cfeb410bd87560e81",
     "cpu:definition:ReconcileStep": "0544dd36c83a7ba9d7a9ee8091c4e85c35de578e12535f526993b969d58a9459",
@@ -996,7 +1025,6 @@ BASE_PINS = {
     "cpu:definition:_reconcile_steps.snapshot_target": "46b33a642a7abcacf2e0c3f57fb2ebad1b953b8451d0989d27a8e539f42cb0b9",
     "cpu:definition:_reconcile_steps.snapshot_target._priority_of": "8e9cf3271cea9b40a9e18fa0acca325a57dd2fecf9c893924d3f0ab7979b9b8f",
     "cpu:definition:_reconcile_steps.strip_ids": "c92daa70c726cddfb76fab0268ba6406d29e5f825d05b694c39a8b48c8b40452",
-    "cpu:definition:_reset_reconcile_debug": "efd0dd3c734a88e938e1c8a7a506c45107c7a345783d862c1780d64bee339a96",
     "cpu:generator remainder": "d95c1a217498b23ca6abd4cb3f631233ed3005b3d070c5e09def999b4edc3490",
     "cpu:module declarations": "15ac885392019c9edaf6396558612cf6b05f5f7910bbe33579a247ca2b650494",
     "cpu:module imports": "d66e94c61fd750cc46154fccc07fb83d70b295b866ca5c8a3cc3b5db32e4cd7b",
@@ -1025,9 +1053,10 @@ BASE_PINS = {
     "governance:algorithm:_replace_with_retry": "7daa69c3502a3da435f5b04c22512584d183997989b23bfb081d08a792b4f68d",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
-    # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION and PROJECT_MAPS_EVOLUTION excluded;
-    # the changed tree independently yields the identical remainder.
-    "server:other definitions": "08f3cc36a0fb510f80adf8296ef60785019ad0379bd7731e2a0db17826d71a7c",
+    # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION, PROJECT_MAPS_EVOLUTION and
+    # JR2_SERVER_EVOLUTION excluded; the changed tree independently yields the
+    # identical remainder.
+    "server:other definitions": "8f19b63fea84904b71d86843f22ef9146cf357dd977294c88c3420ae66b29259",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
@@ -1036,8 +1065,23 @@ BASE_PINS = {
     "server:algorithm:_run_carto_job": "93be62de1a59ae86d49a0c32be75fc91ecbc8b6def136d9420ce84cf956971aa",
     "server:algorithm:_execute_carto_job": "7a0bf477f780fe6d7019f1bb342c2f4060eb076fbd04581d8a9cddcb32efb10a",
     # JR1 current algorithms: exact detail assembly admissions, not exemptions.
-    "server:algorithm:_project_carto_job_status": "5d1ed21fffe2f3b474f8a5e87f4fa28d70dd3a33a0a2ac465f635c6b46d1710a",
-    "server:algorithm:_system_job_status_impl": "eafbb5b9ff3a718e5f47dd270eea3f9823d944ac183fed7841665c6266884460",
+    "server:algorithm:_project_carto_job_status": "875682deda705919a7e8af04914deb0385f145788e1419fa5eaf09bf03f96d0e",
+    "server:algorithm:_system_job_status_impl": "70febb1b9845b6c1c3a40f1cd03a15c901449a6bf248a86df8a9c35b781b98d5",
+    # JR2 current algorithms: the readers, the poll, the GC, the one-job
+    # detail handler and the legacy front. Measured once at the JR2 G2
+    # tree; each keeps an independent mutation cell.
+    "server:algorithm:_carto_list_jobs_poll": "09101eed54481a6bb88661f330613da9edde85437f4ebca456f5cbfc4129217f",
+    "server:algorithm:_delete_carto_job_json_if_unclaimed_locked": "bca6d56cd30187cc27a67987de567e4587f21167a8e5b042c9c259c6918800c4",
+    "server:algorithm:_find_carto_job_on_disk": "86bb6053fcd7b299a220b540bb6335d51e1a5e17809d4c658a100151584d623c",
+    "server:algorithm:_gc_carto_jobs": "a38de89852a2712771280674cde3ae1fc60f0bb61a578f835b3f7c22116e6ac5",
+    "server:algorithm:_handle_carto_job_detail": "8b4df1a059939f2829cd8b86fbd67900e1c56b191164e5b2c02dcb8d76d45610",
+    "server:algorithm:_read_and_mark_abandoned_carto_tasks": "aad32c28536ebc5ffc9268aec9d9bec5646e89ffe6b40ca76a507f2354efe6da",
+    "server:algorithm:_read_carto_history_candidates": "d02e69f1e9c19c3fb63275209c0f3c7d7393467991265f092f03bbc4d90156fa",
+    "server:algorithm:_scan_carto_job_files": "25f4fc2fbf4c008d8b6cd6e9f3ab65b539ca60fd9a26919e74bc044ded36465e",
+    "server:algorithm:_scan_carto_job_files_async": "b7d6f640052fa0371f339f4212693237a57096421e3c478f6e0e225ab8421f52",
+    "server:algorithm:_scan_carto_job_inventory_locked": "ce4fd2bc15b5e4a74989e333648f04bd6fe62c0f77f86325ed71ad9b47a431ca",
+    "server:algorithm:_start_background_job": "d52221d289417fe0f135cc38336137289266b43cb4491ee461b1a575f415ee91",
+    "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -1428,6 +1472,18 @@ def test_n04_server_remainder_still_binds_untouched_definitions():
 @pytest.mark.parametrize("name", sorted(JR1_DETAIL_EVOLUTION))
 def test_jr1_detail_algorithm_pins_reject_source_copy_damage(name):
     """Exact-name admission does not leave either detail algorithm unpinned."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(JR2_SERVER_EVOLUTION))
+def test_jr2_evolved_algorithm_pins_reject_source_copy_damage(name):
+    """Every JR2-admitted server definition carries its own current pin.
+
+    Admission by exact name is a re-pin, never an exemption: an independent
+    source-copy body edit inside any of them still fails this helper's own pin.
+    """
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
