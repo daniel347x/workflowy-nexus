@@ -1,8 +1,8 @@
 """CARTO history records and their complete, on-demand evidence.
 
 The shared head cache is for classification, inventories and summaries only.
-Whole old-layout records and evidence are read only for a requested job.  This
-module does not switch any production writer to ``summary-head/2``.
+Whole old-layout records and evidence are read only for a requested job. The
+job-owned writer registry routes switched refreshes without an alternate writer.
 """
 from __future__ import annotations
 
@@ -1583,6 +1583,29 @@ def _same_json_value(left, right):
         json.dumps(right, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
 
 
+def mark_carto_reconcile_children(row):
+    """D3-1: keep outline presence/count/digest, and every finding's anatomy.
+
+    Canonical digest bytes are sorted-key compact default-ASCII JSON. Transform
+    both sides before projection equality; unknown values and existing markers
+    are preserved, never refused. The input's live working plan is untouched.
+    """
+    def mark(value):
+        if value is None:
+            return {"$reconcile_children": None}
+        if isinstance(value, list):
+            encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            return {"$reconcile_children": {"count": len(value), "sha256": hashlib.sha256(encoded).hexdigest()}}
+        return value
+    result = dict(row)
+    if "reconcile_children" in result:
+        result["reconcile_children"] = mark(result["reconcile_children"])
+    projection = result.get("projection")
+    if isinstance(projection, Mapping) and "reconcile_children" in projection:
+        result["projection"] = {**projection, "reconcile_children": mark(projection["reconcile_children"])}
+    return result
+
+
 def _store_carto_row(row, *, null_keys=()):
     stored = {key: value for key, value in row.items() if key not in {"snapshot", "analysis_inputs"}}
     projection = stored.get("projection")
@@ -1603,10 +1626,10 @@ def _store_carto_row(row, *, null_keys=()):
 #   role=CartoJobRecord(job_file),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=One job-owned append-only evidence writer and incremental summary: appends before the single status funnel, retries pending lines only at the next append and finalize without blocking later rows, retains only bounded head values and the current placeholder, and never reads earlier evidence. B1 pending terminal lines remain in memory for complete detail.,
+#   comment=One job-owned append-only evidence writer and incremental summary: marks planned outlines before lossless projection compaction, appends before the single status funnel, retries pending lines without blocking later rows, and never reads earlier evidence. B1 pending terminal lines remain in memory for complete detail.,
 # ]
 class CartoJobRecord:
-    """The /2 writer core; G3 has no production constructor.
+    """The /2 writer core, owned once per job through record_for.
 
     One writer owns a new job for its lifetime, never resumes old evidence.
     Each disk transaction uses the existing status RLock and funnel. A base
@@ -1812,7 +1835,7 @@ class CartoJobRecord:
             return self._write_record()
 
     def append_file_row(self, row, *, section="files", delta=None, nodes_reflected=None):
-        """Append one final row, account once, then publish its small summary."""
+        """Mark its outline, append one final row, then publish its small summary."""
         from .config import _CARTO_JOB_STATUS_WRITE_LOCK
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             if self._cleared():
@@ -1821,7 +1844,8 @@ class CartoJobRecord:
             if receipt_count is None and "node_outcomes" in row:
                 receipts = row["node_outcomes"]
                 receipt_count = len(receipts or ()) if isinstance(receipts, (list, tuple)) else self.accumulator.reflected_nodes(row.get("file"))
-            stored, proj = _store_carto_row(row, null_keys=("node_outcomes",) if receipt_count is not None else ())
+            evidence_row = mark_carto_reconcile_children(row)
+            stored, proj = _store_carto_row(evidence_row, null_keys=("node_outcomes",) if receipt_count is not None else ())
             line = {"k": "row", "sec": section, "row": stored}
             if receipt_count is not None:
                 line["nodes"] = receipt_count
@@ -1837,7 +1861,7 @@ class CartoJobRecord:
             self._warning_display(row.get("warnings"))
             self._warning_display(((delta or {}).get("extend") or {}).get("warnings"))
             if self._is_file and section == "files":
-                self._take_file_row_summary(row)
+                self._take_file_row_summary(evidence_row)
             if self._in_flight is not None and canonical_carto_file(self._in_flight.get("file")) == canonical_carto_file(row.get("file")):
                 self._in_flight = None
             saved = self._write_record()
@@ -1985,3 +2009,36 @@ class CartoJobRecord:
                         _LOG.warning("Cartographer terminal evidence for %s remains pending in memory until restart", identity)
                         self._pending_warned.add(identity)
             return result
+
+
+_job_records = {}
+
+
+# @beacon[
+#   id=carto-record@registry,
+#   role=record_for(job_file, create=True),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=One process-local writer per normalized job path under the existing status lock; lookup-only callers never construct or resume a writer and the common exit releases it after terminal persistence.,
+# ]
+def record_for(job_file, *, create=True):
+    """Return this job's sole writer, or lookup only with create=False.
+
+    Registration never reads or resumes saved evidence. Admission owns creation;
+    shared seams only look up. Use the status RLock, not a second lock order.
+    """
+    from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+    key = os.path.normcase(os.path.abspath(os.fspath(job_file)))
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
+        writer = _job_records.get(key)
+        if writer is None and create:
+            writer = _job_records[key] = CartoJobRecord(job_file)
+        return writer
+
+
+def release_carto_job_record(job_file):
+    """Release the registered writer after its joined terminal write attempt."""
+    from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+    key = os.path.normcase(os.path.abspath(os.fspath(job_file)))
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
+        return _job_records.pop(key, None)

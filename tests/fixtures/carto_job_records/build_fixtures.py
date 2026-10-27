@@ -53,8 +53,9 @@ Contract points this file implements
   line naming its physical file; a later finalization of the same file is a
   ``delta`` line (``{"unset": [...], "extend": {...}}``) derived from the
   captured write sequence, never invented.
-* D3-1 is **not** applied (G4): ``reconcile_children`` stays whole inside the
-  evidence rows; only its projection copy is single-stored.
+* Original G2/G3 fixtures keep the whole outline. G4's separate ``marker.*``
+  counterparts apply D3-1 independently: null or count/digest, before projection
+  equality; every finding's anatomy and every original fixture byte stay fixed.
 
 Determinism
 -----------
@@ -74,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -1348,6 +1350,45 @@ def writer_counterpart_text(name):
         in_flight=inputs["in_flight"]))
 
 
+def marker_row(row):
+    """G4 D3-1 oracle, independent of the production marker/writer.
+
+    Digest canonical JSON as compact sorted keys with default ASCII escaping.
+    Only the two named outline positions change; finding anatomy stays whole.
+    """
+    result = copy.deepcopy(row)
+    for target in (result, result.get("projection")):
+        if not isinstance(target, dict) or "reconcile_children" not in target:
+            continue
+        value = target["reconcile_children"]
+        if value is None:
+            target["reconcile_children"] = {"$reconcile_children": None}
+        elif isinstance(value, list):
+            text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            target["reconcile_children"] = {"$reconcile_children": {
+                "count": len(value), "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
+    return result
+
+
+def marker_counterpart(source, sidecar, *, bulk=False, in_flight=None):
+    """New marker variants; never rewrite the original G2/G3 reader oracles."""
+    marked = copy.deepcopy(sidecar)
+    lines = []
+    for text in sidecar["files_lines"]:
+        entry = json.loads(text)
+        if entry.get("k") == "row":
+            row = marker_row(expand_row(entry["row"], entry.get("proj")))
+            stored, keys = store_row(row, null_keys=("node_outcomes",) if "nodes" in entry else ())
+            entry["row"] = stored
+            entry.pop("proj", None)
+            if keys is not None:
+                entry["proj"] = keys
+        lines.append(_line(entry))
+    marked["files_lines"] = lines
+    record = writer_counterpart(source, marked, bulk=bulk, in_flight=in_flight)
+    return record, "".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Writing, layout, verification
 # ---------------------------------------------------------------------------
@@ -1529,6 +1570,9 @@ def build_one(name, source_path: Path, bulk: bool, *, check=False, only=None):
     out_dir = FIXTURE_ROOT / name
     outputs = {out_dir / "record.json": record_text, out_dir / EVIDENCE_FILE: files_text,
                out_dir / WRITER_RECORD_FILE: counterpart_text}
+    marker_record, marker_text = marker_counterpart(source, sidecar, bulk=bulk, in_flight=in_flight)
+    outputs[out_dir / "marker.writer.record.json"] = dump_record(marker_record)
+    outputs[out_dir / "marker.files.jsonl"] = marker_text
     if bulk:
         outputs[out_dir / NODES_FILE] = "".join(sidecar["nodes_lines"])
     stale = []

@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import shutil
+import runpy
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -138,6 +139,11 @@ def _entries(job_file):
 def _expand(entry):
     """§2.6 re-expansion of one stored line, before any delta overlay."""
     return record.expand_carto_projection(entry)
+
+
+def _marked(row):
+    """The independent builder's D3-1 transformation, not the writer's code."""
+    return runpy.run_path(str(FIXTURES / "build_fixtures.py"))["marker_row"](row)
 
 
 def _detail_options():
@@ -291,8 +297,8 @@ def _fresh_state():
 # (1) The committed trimmed copy: every projection row, key order, mismatches
 # ---------------------------------------------------------------------------
 
-def _committed_projection_lines(fixture=TRIM_FIXTURE):
-    raw = [line for line in _bytes(Path(fixture) / "files.jsonl").splitlines(keepends=True)]
+def _committed_projection_lines(fixture=TRIM_FIXTURE, *, marker=False):
+    raw = [line for line in _bytes(Path(fixture) / ("marker.files.jsonl" if marker else "files.jsonl")).splitlines(keepends=True)]
     selected = []
     for line in raw:
         entry = json.loads(line)
@@ -315,7 +321,9 @@ def test_every_trimmed_copy_projection_row_replays_byte_for_byte_with_row_key_or
     committed builder bytes.
     """
     committed = _committed_projection_lines()
+    marker_committed = _committed_projection_lines(marker=True)
     assert len(committed) == 26                       # the trimmed copy's projection rows
+    assert len(marker_committed) == len(committed)
     assert all(json.loads(line)["proj"] for line in committed)
 
     writer, job_file, _ = _new_writer(tmp_path)
@@ -327,8 +335,8 @@ def test_every_trimmed_copy_projection_row_replays_byte_for_byte_with_row_key_or
             nodes_reflected=entry.get("nodes")) is True
 
     produced = _files_bytes(job_file).splitlines(keepends=True)
-    assert produced == committed                     # byte for byte, in order
-    for line, expected_line in zip(produced, committed):
+    assert produced == marker_committed              # original inputs, independent D3-1 byte oracle
+    for line, expected_line in zip(produced, marker_committed):
         entry, committed_entry = json.loads(line), json.loads(expected_line)
         assert list(entry["row"]) == list(committed_entry["row"])   # row-key order
         assert entry["row"]["projection"] is None
@@ -485,7 +493,8 @@ def test_all_projection_rows_of_the_frozen_folder_record_round_trip(tmp_path):
     expected_lines, expected_rows, expected_proj = [], [], []
     duplicated_total = 0
     for row in rows:
-        stored = {key: value for key, value in row.items()
+        marked_row = _marked(row)
+        stored = {key: value for key, value in marked_row.items()
                   if key not in {"snapshot", "analysis_inputs"}}
         # §2.6, re-derived here: single store only when every projected key is
         # deep-JSON equal to the row's own.
@@ -500,7 +509,7 @@ def test_all_projection_rows_of_the_frozen_folder_record_round_trip(tmp_path):
         if proj is not None:
             line["proj"] = proj
         expected_lines.append(_compact(line).encode("utf-8"))
-        expected_rows.append(_compact(row).encode("utf-8"))
+        expected_rows.append(_compact(marked_row).encode("utf-8"))
         expected_proj.append(proj)
         duplicated_total += len(
             _compact({"k": "row", "sec": "files", "row": row}).encode("utf-8")) + 1
@@ -534,7 +543,7 @@ def test_all_projection_rows_of_the_frozen_folder_record_round_trip(tmp_path):
 
     single_store_total = len(raw)
     assert single_store_total == sum(len(line) + 1 for line in expected_lines)
-    assert duplicated_total - single_store_total > 10_000_000      # the recorded ~46% shrink
+    assert duplicated_total - single_store_total > 10_000_000      # single store plus D3-1, original bytes kept as denominator
 
     stored_record = _load(job_file)
     assert stored_record["evidence"]["files"]["rows"] == FULL_RECORD_ROWS

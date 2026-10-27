@@ -11371,44 +11371,59 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
 #   id=carto-runtime@task-terminal-payload,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Recovers saved work and attributes mapper failures on primary or same-file inline phase8 rows by exact catch-site file phase type and message without clearing the CPU latch; committed publication accounting stays separate while unattributed and named run-wide failures remain fatal.,
+#   comment=Recovers switched jobs from their sole writer summary without reading rows, attributes exact mapper failures through its accumulator, and keeps legacy bulk/Markdown recovery and same-file phase8 attribution. Missing legacy saved work and typed lane/breaker failures remain honest failures.,
 # ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain complete saved work and exact local CPU attribution at one exit.
+    """Retain saved work and exact local CPU attribution at one exit.
 
     A caught mapper exception, including a coded file error, is local only when
     file/phase/type/message provenance survives in that file's failed row.
     Nested bulk job JSON uses its same result_summary.files provenance. Inline
     phase8 failures may carry it in phase8.files for a primary canonical file;
     that failed refresh never changes a committed publication into a failed row.
-    Unattributed and named run-wide failures stay fatal; no exception/control crosses
-    into the data worker.
+    Switched jobs recover only their registered writer's summary and attribute
+    CPU failures through its contribution summaries, never a rows list. Only a
+    job without a writer reads its saved record; a read error is failure data.
+    Unattributed and named run-wide failures stay fatal; no exception/control
+    crosses into the data worker.
     """
     original_phase = control.phase
+    from .carto_job_record import record_for
+    writer = record_for(spec.job_file, create=False)
     result = outcome.get("result")
+    saved_read_error = None
     if not isinstance(result, Mapping):
-        saved = await run_carto_cpu("terminal-saved-result", _read_carto_job_payload, str(spec.job_file))
-        result = saved.get("result_summary") if isinstance(saved, Mapping) else None
-    exception = outcome.get("exception")
+        if writer is not None:
+            result = writer.summary()
+        else:
+            try:
+                saved = await run_carto_cpu("terminal-saved-result", _read_carto_job_payload, str(spec.job_file), strict=True)
+                result = saved.get("result_summary") if isinstance(saved, Mapping) else None
+            except Exception as read_error:
+                saved_read_error = read_error
+    exception = outcome.get("exception") or saved_read_error
     if control.cpu_failure is not None:
         phase, cpu_exception = control.cpu_failure
         from .carto_job_governance import GovernanceError
         identity = {"phase": phase, "exception_type": type(cpu_exception).__name__, "message": str(cpu_exception)}
         summary = (result.get("result_summary") or result) if isinstance(result, Mapping) else {}
-        primary_rows = summary.get("files") or []
-        primary_files = {row["file"] for row in primary_rows if row.get("file")}
-        phase8_rows = [row for row in (summary.get("phase8") or {}).get("files") or []
-                       if row.get("file") in primary_files]
+        if writer is not None:
+            attributed = writer.accumulator.local_cpu_failure(identity)
+        else:
+            primary_rows = summary.get("files") or []
+            primary_files = {row["file"] for row in primary_rows if row.get("file")}
+            phase8_rows = [row for row in (summary.get("phase8") or {}).get("files") or []
+                           if row.get("file") in primary_files]
+            attributed = any(row.get("status") == "failed" and row.get("error")
+                and row.get("local_cpu_failure") == {**identity, "file": row.get("file")}
+                for row in [*primary_rows, *phase8_rows])
         local = (isinstance(cpu_exception, Exception) and not isinstance(cpu_exception, (
                      GovernanceError, MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError))
                  and not hasattr(cpu_exception, "refusal_extra") and getattr(cpu_exception, "code", None) not in {
                      "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
                      "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR"}
                  and phase in {"file:source", "file:plan", "folder:new-source", "folder:new-retention"}
-                 and isinstance(result, Mapping) and any(
-                     row.get("status") == "failed" and row.get("error")
-                     and row.get("local_cpu_failure") == {**identity, "file": row.get("file")}
-                      for row in [*primary_rows, *phase8_rows]))
+                 and isinstance(result, Mapping) and attributed)
         if not local:
             exception = exception or cpu_exception
     else:
@@ -11424,6 +11439,8 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
             kind, typed_extra = exception.code, _mutation_refusal_extra(exception)
         elif isinstance(exception, AdmissionRefusal):
             kind, typed_extra = exception.kind, exception.details
+        elif getattr(exception, "code", None) in {"ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_DEFERRED"}:
+            kind, typed_extra = exception.code, dict(exception.details)
         exception_data = {"type": type(exception).__name__, "text": str(exception), "kind": kind,
                           "extra": typed_extra, "coherence_prefix": coherence_prefix}
     metadata = {"job_id": spec.job_id, "job_type": spec.job_type, "mode": spec.mode,
@@ -11432,6 +11449,8 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
                 "stopped": control.user_observed or control.restart_state["observed"],
                 "restart_observed": control.restart_state["observed"], "exception": exception_data,
                 "scheduling_failed": bool(outcome.get("scheduling_failed")), "updated_at": datetime.utcnow().isoformat()}
+    if writer is not None:
+        metadata["writer_job_file"] = str(spec.job_file)
     outcome_data = {key: outcome.get(key) for key in ("status", "error", "result_summary")}
     return await run_carto_cpu("terminal-normalize", _carto_terminal_payload_data, metadata, result, outcome_data)
 
@@ -11440,17 +11459,26 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
 #   id=carto-runtime@terminal-payload-data,
 #   slice_labels=ra-carto-jobs,ra-logging,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Projects complete structured file outcomes and saved partial work through the existing terminal vocabulary with full warning counts; local historical errors do not become run-wide exceptions while typed failures and observed stops keep precedence. Legacy unjoined results retain their fallback.,
+#   comment=Recognizes the explicit writer-summary marker and projects stops or exceptions through that same writer, never a batch aggregate; legacy bulk/Markdown keep their rows-based projection and unjoined fallback. Typed failures and observed stops keep precedence.,
 # ]
 def _carto_terminal_payload_data(metadata, result, outcome):
-    """Carry the whole structured outcome; retain legacy fallback and typed errors."""
+    """Project marked writer summaries, retaining the no-writer legacy branch.
+
+    The path in metadata is plain data: no live task, registry or callback is
+    passed across the CPU seam. Complete evidence remains in the job artifact.
+    """
+    from .carto_job_record import _WRITER_SUMMARY_MARKER, record_for
     exception = metadata["exception"]
     stopped = metadata["stopped"]
     result = dict(result) if isinstance(result, Mapping) else {}
     errors = result.get("refresh_errors") or result.get("errors") or (result.get("result_summary") or {}).get("errors")
     summary = dict(outcome.get("result_summary") or result.get("result_summary") or result)
-    structured = isinstance(summary.get("files"), list) and "successful" in summary
-    if structured and (exception is not None or stopped):
+    writer_summary = summary.get(_WRITER_SUMMARY_MARKER) is True
+    structured = writer_summary or ("writer_job_file" not in metadata and isinstance(summary.get("files"), list) and "successful" in summary)
+    if writer_summary and (exception is not None or stopped):
+        writer = record_for(metadata["writer_job_file"], create=False)
+        summary = writer.summary(infrastructure_error=exception, cancelled=stopped)
+    elif structured and (exception is not None or stopped):
         from .beacon_refresh_support import beacon_job_outcome
         summary = beacon_job_outcome(summary, infrastructure_error=exception, cancelled=stopped)
     returned_failure = exception is None and ((summary.get("success") is False or summary.get("status") == "failed")
@@ -11495,10 +11523,16 @@ def _carto_terminal_payload_data(metadata, result, outcome):
 #   id=carto-runtime@finalize-task,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=One exit door: joined normalization and status projection, one memory finalization with max-merged cooldown, immutable terminal proof and final delivery before the outer grant releases. A status-write failure stays the failed loop projection; no artifact cleanup, blocking-claim sentence or cleanup supervisor remains.,
+#   comment=One exit door: registered writers finalize to summary-only proof and are released after the joined terminal attempt; no-writer jobs retain the old merge. Status and memory claim-finalizer failures are guarded so immutable proof and delivery are still attempted before the outer grant releases.,
 # ]
 async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
-    """The one exit adapter; scheduling/acquisition failure needs no grant."""
+    """The one exit adapter; guard persistence and claim finalization independently.
+
+    Registered jobs never re-read saved evidence here, and their terminal result
+    and frozen proof contain only the writer's bounded summary (B1 excepted).
+    """
+    from .carto_job_record import record_for, release_carto_job_record
+    writer = record_for(spec.job_file, create=False)
     control.finalizing = True
     stopped = control.user_observed or control.restart_state["observed"]
     try:
@@ -11517,27 +11551,39 @@ async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, out
     extra = payload.get("error_extra") or {"job_id": spec.job_id, "phase": control.phase,
                                            "may_have_workflowy_effects": control.may_have_workflowy_effects}
     try:
-        previous = await run_carto_cpu("final-status-read", _read_carto_job_payload, str(spec.job_file)) or {}
-        summary = dict(previous.get("result_summary") or {})
-        summary.update(payload.get("result_summary") or {})
-        payload["result_summary"] = summary
-        previous.update(payload)
-        if not await run_carto_cpu("final-status-write", merge_write_carto_job_status, spec.job_file, previous):
-            raise OSError("Could not persist Cartographer terminal status")
-        payload = previous
+        if writer is not None:
+            payload = await run_carto_cpu("final-status-write", writer.finalize, payload)
+            if payload.get("status_write_error"):
+                raise OSError(payload["status_write_error"])
+        else:
+            previous = await run_carto_cpu("final-status-read", _read_carto_job_payload, str(spec.job_file)) or {}
+            summary = dict(previous.get("result_summary") or {})
+            summary.update(payload.get("result_summary") or {})
+            payload["result_summary"] = summary
+            previous.update(payload)
+            if not await run_carto_cpu("final-status-write", merge_write_carto_job_status, spec.job_file, previous):
+                raise OSError("Could not persist Cartographer terminal status")
+            payload = previous
     except BaseException as status_error:
         payload.update(status="failed", status_write_error=str(status_error))
         payload.setdefault("error_kind", "carto_job_exception")
         payload.setdefault("error_extra", extra)
         payload["error"] = payload.get("error") or str(status_error)
-    if stopped:
-        await finalize_cancelled_job_claim_async(
-            spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
-            diagnostic=lambda message: log_event(message, "CARTO"),
-            **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
-        )
-    else:
-        await finalize_claim_async(spec.claim_id, spec.job_file.parent)
+    finally:
+        if writer is not None:
+            release_carto_job_record(spec.job_file)
+    try:
+        if stopped:
+            await finalize_cancelled_job_claim_async(
+                spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
+                diagnostic=lambda message: log_event(message, "CARTO"),
+                **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
+            )
+        else:
+            await finalize_claim_async(spec.claim_id, spec.job_file.parent)
+    except BaseException as claim_error:
+        payload["claim_finalization_error"] = str(claim_error)
+        log_event(f"Cartographer job {spec.job_id} claim finalization failed: {type(claim_error).__name__}: {claim_error}", "CARTO")
     control.terminal_result = payload
     from .carto_job_runtime import _freeze_job_data
     try:
@@ -11833,11 +11879,14 @@ async def _start_carto_markdown_generate_job(
         return {"success": False, "error": f"Failed to launch MARKDOWN_GENERATE: {exc}"}
 
 
-def _read_carto_job_payload(job_file: str) -> dict[str, Any] | None:
+def _read_carto_job_payload(job_file: str, *, strict=False) -> dict[str, Any] | None:
+    """Read one legacy saved record; terminal recovery asks for its actual error."""
     try:
         with open(job_file, "r", encoding="utf-8") as jf:
             return json.load(jf)
     except Exception:
+        if strict:
+            raise
         return None
 
 

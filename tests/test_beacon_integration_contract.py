@@ -677,6 +677,11 @@ async def test_r6_runwide_and_unattributed_failures_keep_committed_disk(real_job
     elif failure in {"admission", "mutation"}:
         assert terminal["error_kind"] == ("overlap_conflict" if failure == "admission" else "mutation_serialization_conflict")
         assert terminal["error_extra"]["retry_after"] == 3
+    elif failure == "breaker":
+        assert terminal["error_kind"] == "ACCOUNT_WRITE_BLOCKED"
+        assert terminal["error_extra"]["retry_after"] == 3
+        assert terminal["error_extra"]["blocked_until"] == 17
+        assert terminal["error_extra"]["reason"] == "j4 breaker"
     else:
         assert terminal["error_kind"] == "carto_job_exception"
 
@@ -1452,10 +1457,14 @@ async def test_r3_runwide_mapper_escape_retains_prior_work_and_typed_failure(rea
     assert row["status"] == "failed" and "local_cpu_failure" not in row
     assert control.cpu_failure[1] is error
     assert summary["infrastructure_error"]["type"] == type(error).__name__
-    expected_kind = (getattr(error, "code", "coherence_barrier_active") if failure == "typed" else
-                     "overlap_conflict" if failure == "admission" else "carto_job_exception")
+    expected_kind = (getattr(error, "code", "coherence_barrier_active") if failure in {"typed", "breaker"} else
+                      "overlap_conflict" if failure == "admission" else "carto_job_exception")
     assert terminal["error_kind"] == expected_kind
     assert terminal["error_extra"]["phase"] == "folder:new-source"
+    if failure == "breaker":
+        assert terminal["error_extra"]["retry_after"] == 12
+        assert terminal["error_extra"]["blocked_until"] == 24
+        assert terminal["error_extra"]["reason"] == "J-2 fixture breaker"
 
 
 @pytest.mark.asyncio

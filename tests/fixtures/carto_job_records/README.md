@@ -5,11 +5,14 @@ a `summary-head/2` record plus the append-only evidence sidecars the layout
 puts next to it (`files.jsonl`, and `nodes.jsonl` for a bulk job), produced from
 a frozen *source* record in today's layout by [`build_fixtures.py`](build_fixtures.py).
 
-Each directory has two record oracles: the original `record.json` stays a G2
-reader fixture, while `writer.record.json` is the independently built G3 writer
-counterpart (Q4, [ap:P0YV8T]). The writer reproduces the original sidecar bytes
-and its counterpart's record values exactly, timestamps excepted. The builder
-never imports or calls the writer. `--check` verifies both record oracles.
+The original `record.json`/`files.jsonl` stay G2 reader fixtures, and
+`writer.record.json` keeps the independently built G3 counterpart (Q4,
+[ap:P0YV8T]). G4 adds `marker.files.jsonl` and `marker.writer.record.json`:
+the current writer reproduces those evidence bytes and record values exactly,
+timestamps excepted. D3-1 replaces only the top-level/projected planned outline
+with its null or count/digest marker; finding anatomy remains complete. Digests
+use compact sorted-key default-ASCII JSON. The builder never imports or calls
+the writer. `--check` verifies every oracle; original fixture bytes stay fixed.
 
 The counterparts add B5's exact warning total/display, count every landed row
 section (Markdown's hint is 2), and keep count-bounded previews inline. The

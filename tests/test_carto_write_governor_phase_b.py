@@ -766,6 +766,20 @@ def _mutating_http_calls(source: str, filename: str = "<source>") -> list[tuple[
     def expression(text: str) -> str:
         return shape(ast.parse(text, mode="eval").body)
 
+    # JR2 G3's two accumulator updates are data-only, not HTTP PUTs. Register
+    # exact module + qualified owner + entire call AST, never an attribute or
+    # receiver-name exemption. A real transport call planted in either owner
+    # still fails, as do a changed receiver, URL argument, alias or getattr.
+    data_puts = {
+        ("/src/workflowy_mcp/beacon_refresh_support.py", ("CartoOutcomeAccumulator", "set_phase8")):
+            expression('self.put(row, section="phase8")'),
+        ("/src/workflowy_mcp/carto_job_record.py", ("CartoJobRecord", "append_file_row")):
+            expression('self.accumulator.put(row, section=section, delta=delta, nodes_reflected=receipt_count)'),
+    }
+    data_calls = {node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                  and any(filename.replace("\\", "/").endswith(path) and owner(node) == scope
+                          and shape(node) == expected for (path, scope), expected in data_puts.items())}
+
     getter_names, builtin_modules = {"getattr"}, {"builtins"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -919,6 +933,8 @@ def _mutating_http_calls(source: str, filename: str = "<source>") -> list[tuple[
                 continue
             if owner(node)[-1:] != (function.name,):
                 continue
+            if node in data_calls:
+                continue
             attr = node.func.attr
             receiver_name = ""
             if isinstance(node.func.value, ast.Name):
@@ -1041,6 +1057,22 @@ async def _send_workflowy_write(client, method):
     return await client.request(method, '/nodes')
 """
     assert _mutating_http_calls(source) == []
+
+
+@pytest.mark.parametrize("relative, call", [
+    ("beacon_refresh_support.py", 'self.put(row, section="phase8")'),
+    ("carto_job_record.py", 'self.accumulator.put(row, section=section, delta=delta, nodes_reflected=receipt_count)'),
+])
+def test_accumulator_data_put_registration_is_exact_and_catches_real_http(relative, call):
+    """Full-tier 157041c red: classify only the two exact non-HTTP calls."""
+    path = REPO_ROOT / "src/workflowy_mcp" / relative
+    source = path.read_text(encoding="utf-8")
+    assert source.count(call) == 1
+    assert _mutating_http_calls(source, str(path)) == []
+    for replacement in ('self.client.put("/nodes/x")', 'self.put("/nodes/x")',
+                        'self.accumulator.put("/nodes/x")'):
+        assert _mutating_http_calls(source.replace(call, replacement), str(path)), replacement
+    assert _mutating_http_calls(source, str(path).replace(relative, "other.py"))
 
 
 def test_static_fence_local_restart_exception_is_exact_and_sensitive():

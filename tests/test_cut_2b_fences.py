@@ -75,14 +75,16 @@ ALIASES = {
 # acn refresh bodies and mgp's inline phase 8 — are re-measured by the N04
 # gate's regeneration script after the production edit; the fifth changed body
 # (mgp.run_markdown_generate_pipeline) is manifest-only and has no entry here.
-# The remaining thirteen pins, the 17-key count and J_LAUNCHER_FULL stay exactly
-# as the historical 7afe1f4 measurement.
+# JR2 G4 C1 re-measures one more after the production edit: J's terminal
+# ingress recovers a registered writer's summary itself, so its joined-live-tree
+# body is pinned here. The remaining twelve pins and J_LAUNCHER_FULL stay
+# exactly as the historical 7afe1f4 measurement.
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
     "srv._run_carto_bulk_visible_apply_job": "22a8328f9f1a74feb2fbdb87b52768aac8a0cd76d05c00a813996a0db7931ce4",
-    "srv._carto_task_terminal_payload": "e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6",
+    "srv._carto_task_terminal_payload": "d2c988a04936a373aede85db34cb61143bc5e6d9ae449fae654d48fb88e5d302",
     "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7d9e23432d71a37ce3e1a3fabf425030df35769fee7706cebac0d404a83ccc8d",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",

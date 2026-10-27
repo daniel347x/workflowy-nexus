@@ -32,6 +32,7 @@ import logging
 import ntpath
 import os
 import weakref
+import runpy
 from collections import Counter
 from pathlib import Path
 
@@ -68,7 +69,7 @@ RECORD_FIXTURES = (
 #: The independent builder's corrected record oracle (Q4), beside every frozen
 #: ``record.json``.  Record parity compares against this; the original record
 #: stays the replay input and the reader golden.
-WRITER_RECORD = "writer.record.json"
+WRITER_RECORD = "marker.writer.record.json"
 #: Everything a structured record derives from its own evidence (the batch
 #: composition §2.7 pins): never supplied to the writer, so the fixture's record
 #: proves the writer computes it rather than copying it.  `findings_preview`,
@@ -177,6 +178,11 @@ def _lines(path):
 def _expand(entry):
     """The row a frozen/replayed line carries, projection re-expanded (§2.6)."""
     return record.expand_carto_projection(entry)
+
+
+def _marked(row):
+    """Independent builder oracle; never import the production marker here."""
+    return runpy.run_path(str(FIXTURES / "build_fixtures.py"))["marker_row"](row)
 
 
 def _detail_options():
@@ -401,7 +407,7 @@ def test_evidence_line_is_one_compact_newline_terminated_object_keeping_every_va
     assert list(entry) == ["k", "sec", "row"]
     assert entry["k"] == "row" and entry["sec"] == "files"
     assert list(entry["row"]) == list(row)          # key order preserved
-    assert _expand(entry) == row                    # every value, order included
+    assert _expand(entry) == _marked(row)           # only D3-1's documented outline marker differs
     assert isinstance(entry["row"]["warnings"], type(None))
     assert entry["row"]["findings"] == [] and entry["row"]["empty_mapping"] == {}
     # The one encoder: compact separators, no ``ensure_ascii=False`` divergence.
@@ -425,11 +431,11 @@ def test_lone_surrogate_is_ascii_escaped_not_written_raw(tmp_path):
     assert entry["row"]["message"] == "broken \ud800 half"
 
 
-def test_writer_leaves_the_planned_outline_unmarked_until_g4(tmp_path):
-    """G3 stores ``reconcile_children`` as given; D3-1's marker is G4's.
+def test_writer_marks_the_planned_outline_without_losing_null_versus_empty(tmp_path):
+    """Planned G4 flip: D3-1 keeps None vs [] and list length/digest.
 
-    Would fail before: no writer; applying D3-1 early would silently change G2's
-    frozen fixtures and every served detail row.
+    Would fail at 157041c: all three values were still stored as whole outlines.
+    The original no-marker reader fixtures remain unchanged.
     """
     writer, job_file, _ = _new_writer(tmp_path)
     assert writer.append_file_row(_row("a.py", reconcile_children=None)) is True
@@ -439,8 +445,11 @@ def test_writer_leaves_the_planned_outline_unmarked_until_g4(tmp_path):
     stored = [_expand(json.loads(line)) for line in _lines(
         Path(job_file).with_suffix("") / "files.jsonl")]
     assert [row["reconcile_children"] for row in stored] == [
-        None, [], [{"name": "x", "children": []}]]
-    assert all("$reconcile_children" not in json.dumps(row) for row in stored)
+        _marked({"reconcile_children": value})["reconcile_children"]
+        for value in (None, [], [{"name": "x", "children": []}])]
+    assert stored[0]["reconcile_children"] == {"$reconcile_children": None}
+    assert stored[1]["reconcile_children"]["$reconcile_children"]["count"] == 0
+    assert stored[2]["reconcile_children"]["$reconcile_children"]["count"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -776,7 +785,7 @@ def test_writer_lines_are_byte_identical_to_every_frozen_fixture(tmp_path, fixtu
     """
     folder = FIXTURES / fixture
     _, job_file = _replayed(tmp_path, fixture)
-    assert _files_bytes(job_file) == _bytes(folder / "files.jsonl")
+    assert _files_bytes(job_file) == _bytes(folder / "marker.files.jsonl")
     assert _nodes_bytes(job_file) == (
         _bytes(folder / "nodes.jsonl") if (folder / "nodes.jsonl").exists() else b"")
 
@@ -826,14 +835,14 @@ def test_every_fixture_carries_its_builder_counterpart_b5_and_counts(fixture):
     """
     folder = FIXTURES / fixture
     counterpart = _load(folder / WRITER_RECORD)
-    lines = [json.loads(line) for line in _lines(folder / "files.jsonl")]
+    lines = [json.loads(line) for line in _lines(folder / "marker.files.jsonl")]
     rows = [line for line in lines if line["k"] == "row"]
     assert counterpart["record_layout"] == "summary-head/2"
     assert counterpart["warning_count"] == counterpart["result_summary"]["warnings_total"]
     assert len(counterpart["warnings"]) <= 200
     assert counterpart["evidence"]["files"]["rows"] == len(rows)
     assert counterpart["evidence"]["files"]["lines"] == len(lines)
-    assert counterpart["evidence"]["files"]["bytes"] == (folder / "files.jsonl").stat().st_size
+    assert counterpart["evidence"]["files"]["bytes"] == (folder / "marker.files.jsonl").stat().st_size
     # The original G2 record stays a readable /2 reader fixture.
     assert _load(folder / "record.json")["record_layout"] == "summary-head/2"
 
@@ -869,8 +878,9 @@ def test_oversized_preview_stays_inline_with_no_preview_set_line(tmp_path):
     sidecar = [json.loads(line) for line in _lines(
         Path(job_file).with_suffix("") / "files.jsonl")]
     assert [line for line in sidecar if line["k"] == "set"] == []
-    assert written["evidence"] == fixture["evidence"]        # 30 lines, 930,786 bytes
-    assert _files_bytes(job_file) == _bytes(folder / "files.jsonl")
+    assert written["evidence"] == _load(folder / WRITER_RECORD)["evidence"]
+    assert written["evidence"]["files"]["lines"] == 30  # marker changes bytes, not line count
+    assert _files_bytes(job_file) == _bytes(folder / "marker.files.jsonl")
     detail = _joined_detail(job_file, fixture["id"])
     assert "findings_preview" not in detail["result_summary"]
 
@@ -919,7 +929,7 @@ def test_interrupted_bulk_stop_record_matches_its_counterpart_whole(tmp_path):
             _bytes(folder / "files.jsonl"), in_flight=original.get("in_flight"),
             status=original.get("status"), nodes=_bytes(folder / "nodes.jsonl"),
             job_type=original.get("type")))
-    assert detail["result_summary"]["files"] == fixture_detail["result_summary"]["files"]
+    assert detail["result_summary"]["files"] == [_marked(row) for row in fixture_detail["result_summary"]["files"]]
 
 
 @pytest.mark.parametrize("fixture", RECORD_FIXTURES)

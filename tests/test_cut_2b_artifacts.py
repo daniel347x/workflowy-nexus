@@ -55,6 +55,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "workflowy_mcp"
 WAIT = TEST_WAIT_SECONDS
 
+
+@pytest.fixture(autouse=True)
+def isolated_daemon_cleared_history(monkeypatch):
+    """Each isolated state-home witness has its own daemon lifetime.
+
+    The valid old-home case clears legacy-running; its daemon-lifetime id must
+    not suppress the independent malformed/restart fixture with the same id.
+    Production keeps the G3 late-write protection unchanged.
+    """
+    from workflowy_mcp import config
+    for name in ("_CARTO_CLEARED_JOB_IDS", "_CARTO_CLEARED_JOB_PATHS", "_CARTO_CLEARED_WRITE_LOGGED"):
+        monkeypatch.setattr(config, name, set())
+
 #: §6.6's eleven retired artifacts, keyed by the retired path-builder literal.
 RETIRED_ARTIFACTS = (
     "mutation_leases",
