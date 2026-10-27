@@ -20,9 +20,9 @@ Jobs telemetry is invented for `pantry-app`; its Reader document is still real.
 | Image | What it shows |
 |---|---|
 | `readme-hero.png` | Three separate branches and Docks, beside one Offline mode document. Start here. |
-| `readme-docks.png` | The three-Dock picker, beside the Customer feedback render. |
+| `readme-docks.png` | The three-Dock picker with Descend on, beside a real Customer feedback render with `descend_policy: all`. |
 | `readme-slices.png` | Pinned picker with two topic definitions, beside Offline mode. |
-| `readme-help.png` | A real More… click into Help, with Back to Slice groups. |
+| `readme-help.png` | A real More… click from Anchor Docks into its Help section, with Back to Anchor Docks. |
 | `readme-hero-dark.png` | The hero in the current dark theme. |
 | `readme-tip.png` | First-run tip 3 of 3, including its closing line. |
 | `readme-rod.png` | A real Go click for `basement OR signal`, with the actual search render. |
