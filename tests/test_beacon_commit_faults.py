@@ -252,11 +252,13 @@ OWNED_PATH_WRITE_INVENTORY = {
     ("src/workflowy_mcp/server.py", "_maybe_create_ast_beacon_from_tags"): (1, "unwired helper retained, not an owned reachable writer"),
 }
 
-# Inventory 2: exact, unchanged OUT-OF-SCOPE server writers. Decision 435XPX,
+# Inventory 2: exact OUT-OF-SCOPE server/diagnostic writers. Decision 435XPX,
 # Ledger BR-07: keep these separate from the owned-path allowlist. The two
 # materializers really write source, now through the dispatcher in Inventory 1.
 OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
-    ("src/workflowy_mcp/server.py", "<module>"): (1, "startup log append"),
+    ("src/workflowy_mcp/debug_log_rotation.py", "_append_unlocked"): (1, "shared debug log append, including server startup (R-b)"),
+    ("src/workflowy_mcp/debug_log_rotation.py", "_rotate"): (2, "debug log generation rename publications (R-b)"),
+    ("src/workflowy_mcp/debug_log_rotation.py", "reset_debug_log"): (2, "debug log reset, ordinary and rotation-locked branches (R-b)"),
     ("src/workflowy_mcp/server.py", "_set_cache_refresh_skip"): (1, "cache deadline file"),
     ("src/workflowy_mcp/server.py", "log_event"): (1, "server log append"),
     ("src/workflowy_mcp/server.py", "_ensure_broker_running"): (1, "broker log append"),
@@ -308,6 +310,7 @@ def test_owned_source_writes_have_one_authority_and_pinned_exceptions():
     root = Path(__file__).resolve().parents[1]
     files = ("nexus_map_codebase.py", "beacon_edits.py", "markdown_roundtrip.py",
              "src/workflowy_mcp/markdown_generate_pipeline.py", "src/workflowy_mcp/server.py",
+             "src/workflowy_mcp/debug_log_rotation.py",
              "agent-kit/.claude/skills/code-map/scripts/code_map.py")
     # Generated _engine.py is intentionally excluded: test_agent_kit_build B1
     # pins it byte-for-byte to the source closure (including beacon_edits.py).

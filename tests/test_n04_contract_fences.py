@@ -174,6 +174,12 @@ def data_only_offenders(sources):
                           if alias.name.split(".")[0] in FORBIDDEN_CPU_MODULES]
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            # JR2 R-b: this exact stdlib-only (os/threading) diagnostic gate
+            # shares every debug writer's one rotation lock. No callback or
+            # live client/cache object crosses the data worker boundary.
+            if (node.level == 2 and module == "debug_log_rotation"
+                    and {alias.name for alias in node.names} <= {"append_debug_line", "reset_debug_log"}):
+                continue
             if node.level or (
                     module.split(".")[0] not in {
                         "collections", "dataclasses", "datetime", "functools", "itertools",
@@ -399,6 +405,22 @@ def test_n04_cpu_stays_data_only_and_writes_no_cache():
     sources = _sources()
     assert data_only_offenders(sources) == []
     assert order_adoption_offenders(sources) == []
+
+
+def test_n04_debug_rotation_admission_is_exact_and_stdlib_only():
+    """The R-b diagnostic admission is not a relative-import exemption."""
+    text = (ROOT / "src/workflowy_mcp/debug_log_rotation.py").read_text()
+    imports = [node for node in ast.walk(ast.parse(text))
+               if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert all(isinstance(node, ast.Import) for node in imports)
+    assert {alias.name for node in imports for alias in node.names} == {"os", "threading"}
+    for hook in ("append_debug_line", "reset_debug_log"):
+        assert data_only_offenders({"cpu": f"from ..debug_log_rotation import {hook}\n"}) == []
+    for source in ("from ..debug_log_rotation import *\n",
+                   "from ..debug_log_rotation import live_client\n",
+                   "from .debug_log_rotation import append_debug_line\n",
+                   "from ..server import log_event\n", "import httpx\n"):
+        assert data_only_offenders({"cpu": source}), source
 
 
 def test_n04_parent_conclusion_precedes_move():
