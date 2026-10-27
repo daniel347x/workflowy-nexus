@@ -101,6 +101,7 @@ class _SeedTemplate:
     base: Path
     journal: Path
     count: int
+    payload_identity: tuple[str, int]
 
 
 def _seed(client, root, snapshots, payload, count, *, template=None):
@@ -109,10 +110,13 @@ def _seed(client, root, snapshots, payload, count, *, template=None):
     The caller still constructs a fresh, unpopulated client FIRST. Only setup
     is reused: each measured route reads/replays its own base and journal, and
     checkpoint catch-up still appends through the real writer inside measure().
+    Return journal transactions in both branches, not unused per-append manifest
+    objects. Different payload bytes always use the original fresh setup path.
     """
     paths = make_coherence_root(root, client._safe_account_scope_id())
     if template is not None and template.account_scope_id == paths.account_root.name \
-            and 0 <= count <= template.count:
+            and 0 <= count <= template.count \
+            and fixture_identity(payload) == template.payload_identity:
         from workflowy_mcp.coherence.paths import journal_record_filename
         base = new_snapshot_candidate_path(snapshots)
         # Independent files, not shared inodes: even an in-place-write regression
@@ -132,8 +136,9 @@ def _seed(client, root, snapshots, payload, count, *, template=None):
     s04_install_base_manifest(paths, base_snapshot_path=base, epoch_id="b" * 32)
     records = []
     for effects in effect_tail(count):
-        records.append(append_journal_transaction(paths, operation_kind="n01-test",
-            effects=effects, producer=s04_producer()))
+        record, _ = append_journal_transaction(paths, operation_kind="n01-test",
+            effects=effects, producer=s04_producer())
+        records.append(record)
     return paths, records
 
 
@@ -141,7 +146,7 @@ def _seed(client, root, snapshots, payload, count, *, template=None):
 #   id=nexus-tests@seeded_journal_template,
 #   slice_labels=mci-harness,
 #   kind=ast,
-#   comment=Builds the unchanged full-size base and 500-record journal once through real writers; route repetitions copy private files before their measured windows.,
+#   comment=Builds a content-keyed full-size base and 500-record journal once through real writers; matching route repetitions copy private files before their measured windows.,
 # ]
 @pytest.fixture(scope="module")
 def seeded_journal_template(tmp_path_factory, full_fixture):
@@ -153,7 +158,8 @@ def seeded_journal_template(tmp_path_factory, full_fixture):
             paths, _ = _seed(client, root, snapshots, full_fixture, 500)
             manifest = read_manifest(paths, required=True)
             return _SeedTemplate(manifest.account_scope_id,
-                                 Path(manifest.base_snapshot_path), paths.journal_dir, 500)
+                                 Path(manifest.base_snapshot_path), paths.journal_dir, 500,
+                                 fixture_identity(full_fixture))
         finally:
             asyncio.run(client.close())
 

@@ -1,9 +1,10 @@
 """Setup reuse must keep real route inputs and independent files, not cache results."""
 
 import asyncio
+import copy
 from pathlib import Path
 
-from n01_copy_fixture import nid
+from n01_copy_fixture import fixture_identity, nid
 from test_coherence_s03_transition_cow import _make_client
 from test_ws_reader_nonblocking_coherence_replay import _SeedTemplate, _seed
 from workflowy_mcp.coherence import read_manifest
@@ -21,18 +22,18 @@ def test_copied_seed_matches_fresh_inputs_and_cannot_poison_the_template(tmp_pat
     ]}
     clients = []
 
-    def fresh(root, count, template=None):
+    def fresh(root, count, template=None, seed_payload=payload):
         client, _, snapshots = _make_client(root, monkeypatch)
         clients.append(client)
         assert client._cache_view_publisher.capture().nodes_export == {"nodes": []}
-        paths, records = _seed(client, root, snapshots, payload, count, template=template)
+        paths, records = _seed(client, root, snapshots, seed_payload, count, template=template)
         assert client._cache_view_publisher.capture().nodes_export == {"nodes": []}
         return paths, records, read_manifest(paths, required=True)
 
     try:
         paths, _, manifest = fresh(tmp_path / "template", 10)
         template = _SeedTemplate(manifest.account_scope_id, Path(manifest.base_snapshot_path),
-                                 paths.journal_dir, 10)
+                                 paths.journal_dir, 10, fixture_identity(payload))
         base_bytes = template.base.read_bytes()
         record_bytes = {path.name: path.read_bytes() for path in template.journal.iterdir()}
         for count in (3, 10, 11):
@@ -62,6 +63,11 @@ def test_copied_seed_matches_fresh_inputs_and_cannot_poison_the_template(tmp_pat
             Path(copied_manifest.base_snapshot_path).write_bytes(b"damaged private base")
             assert template.base.read_bytes() == base_bytes
             assert {path.name: path.read_bytes() for path in template.journal.iterdir()} == record_bytes
+        different = copy.deepcopy(payload)
+        different["nodes"][0]["name"] = "a different base payload"
+        changed, _, changed_manifest = fresh(tmp_path / "different-payload", 3, template, different)
+        changed_nodes = materialize_current_payload(changed, changed_manifest).payload["nodes"]
+        assert next(row for row in changed_nodes if row["id"] == nid(0))["name"] == "a different base payload"
     finally:
         async def close():
             for client in clients:
