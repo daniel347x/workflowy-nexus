@@ -768,6 +768,12 @@
     b.classList.add('is-on');
     b.querySelector('span').textContent = 'Skipping refreshes · ' + rem + ' s';
   }
+  // @beacon[
+  //   id=carto-jobs@drawer,
+  //   slice_labels=nexus--explorer,
+  //   kind=span,
+  //   comment=The Rail Jobs drawer keeps the list, omitted-history notice and on-demand Details in separate hosts; opening paints the latest cached list without fetching details. Copy, cancel, clear history and cache controls keep their existing owners.,
+  // ]
   UI.registerDrawer('jobs', {
     title: 'Jobs', icon: 'activity', order: 50, opensAlone: true, hint: 'what the daemon is doing',
     build(container) {
@@ -775,10 +781,15 @@
       container.appendChild(el('div', 'nx-drawer-section', 'Cartographer jobs'));
       const host = el('div', 'nx-jobs'); host.id = 'glimpse-carto-jobs'; host.textContent = 'No active CARTO jobs.';
       container.appendChild(host);
+      const truncated = el('div', 'nx-note'); truncated.id = 'glimpse-carto-jobs-truncated'; truncated.style.display = 'none';
+      container.appendChild(truncated);
       const r1 = el('div', 'nx-drawer-tools');
       r1.appendChild(btn('Copy status', 'Copy the job status lines shown above', () => api().copyJobStatus((ok) => toast(ok ? 'Copied job status.' : 'Copy failed.', 1800)), '', 'copy'));
       r1.appendChild(btn('Clear history', 'Delete finished job history (running jobs are kept)', () => api().clearJobHistory(), '', 'trash'));
       container.appendChild(r1);
+      const details = el('div', 'nx-jobs'); details.id = 'glimpse-carto-job-details';
+      details.setAttribute('aria-live', 'polite');
+      container.appendChild(details);
       container.appendChild(el('div', 'nx-drawer-section', 'Nodes cache'));
       const r2 = el('div', 'nx-drawer-tools');
       r2.appendChild(btn('Refresh cache', 'Refresh the daemon’s /nodes-export cache now', () => { api().refreshCache(); UI.openDrawer('jobs'); }, '', 'refresh'));
@@ -800,14 +811,18 @@
       container.appendChild(sec);
       const act = el('div', 'nx-activity'); container.appendChild(act);
       UI.bindActivityHost(act);
-      jobs.els = { host, skip };
+      jobs.els = { host, skip, truncated, details };
       UI.els().jobs = host;
-      try { api().bindJobsHost(host); } catch (e) { /* ignore */ }
+      try { api().bindJobsHost(host, truncated, details); } catch (e) { /* ignore */ }
       jobsPaintSkip();
     },
     headActions(host) { host.appendChild(helpBtn('nx-help-jobs', 'jobs')); },
+    onOpen() { api().renderLatestCartoJobs(); },
     commands() { return [{ label: 'Refresh the nodes cache', run: () => api().refreshCache() }, { label: 'Clear finished Cartographer jobs', run: () => api().clearJobHistory() }]; },
   });
+  // @beacon-close[
+  //   id=carto-jobs@drawer,
+  // ]
 
   // ═════════════════════════ SETTINGS ═════════════════════════
   let settingsPaint = null;

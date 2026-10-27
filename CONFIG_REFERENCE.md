@@ -27,7 +27,7 @@ Resolution order (first match wins):
 | `paths` | object | no | Runtime filesystem paths. All sub-fields optional; sensible per-OS defaults if omitted. |
 | `websocket` | object | no | GLIMPSE WebSocket server settings (currently hardcoded to localhost:8765 on the server side; this section is reserved for future configurability). |
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
-| `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
+| `retention` | object | no | Age threshold for the CARTO job GC; see `cartoJobMaxAgeSeconds` for records, logs and same-stem folders. |
 | `write_governor` | object | no | One in-process write scheduler and persisted breaker/Retry-After settings; subkeys use the snake_case names below. |
 | `v1_only` | bool | no | Default `false`. On first insert selection, `true` latches public-v1-only placement for this client/daemon's life. No capability probe, wait or setup is required; unavailable acceleration otherwise falls back to v1. The N03 transport is not connected to Cartographer until N04. |
 | `admission` | object | no | Configurable post-terminal CARTO memory cooldown. |
@@ -71,14 +71,14 @@ These fields are only consumed by `glimpse_deploy_trampoline.py`. **Most users s
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `websocketReconnectDelayMs` | int | `3000` | How long the Chrome extension waits before reconnecting after a dropped WebSocket connection. |
-| `cartoJobsPollIntervalMs` | int | `1000` | How often the Chrome extension polls the MCP server for CARTO job status updates. |
+| `cartoJobsPollIntervalMs` | int | `1000` | Accepted and validated but not consulted by the extension: Jobs polls at a fixed 1 s while the tab is visible; hidden tabs do not poll. |
 | `refreshSettleSeconds` | float | `2.0` | Mutation-coherence (S02): the best-effort settle delay between a refresh's lineage-cut capture and its `/nodes-export` request, giving Workflowy's server a moment to persist just-committed GUI edits so the export actually contains the edits the refresh will clear. The cut is captured FIRST, so anything arriving during the delay is never lost — it simply survives to the next refresh. When manually clicking Refresh right after making GUI edits, wait a few seconds for the edits to reach Workflowy's servers first; this built-in delay is belt-and-suspenders, not a proof. |
 
 ### `retention`
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `cartoJobMaxAgeSeconds` | int | `3600` | How long completed CARTO_REFRESH job artifacts are kept on disk before the server's GC pass removes them. Default 1 hour. |
+| `cartoJobMaxAgeSeconds` | int | `3600` | Age threshold for all `CARTO_*` job kinds, measured from `updated_at` (else `created_at`). GC runs at daemon start, then at most every 600 s: `completed`/`cancelled` jobs older than the threshold lose their record JSON, associated log and same-stem folder; `failed`/`completed_with_warnings` jobs lose only the folder's `file_refresh/` debug artifacts, keeping their record and evidence until Clear history. Active/protected jobs and unknown statuses are never removed. Legacy standalone F12 artifacts age out by file mtime at the same threshold. `0` permits immediate cleanup at the next pass, not disablement. Nonblank `WORKFLOWY_CARTO_JOB_MAX_AGE_SECONDS` overrides JSON/default. |
 
 ### `admission`
 
@@ -133,6 +133,7 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_WS_PORT` | `websocket.port` |
 | `WORKFLOWY_WS_RECONNECT_DELAY_MS` | `timing.websocketReconnectDelayMs` |
 | `WORKFLOWY_CARTO_JOBS_POLL_INTERVAL_MS` | `timing.cartoJobsPollIntervalMs` |
+| `WORKFLOWY_CARTO_JOB_MAX_AGE_SECONDS` | `retention.cartoJobMaxAgeSeconds` (nonblank environment wins; blank is unset) |
 | `WORKFLOWY_MCP_TRANSPORT` | Package/console entry selector; unset or blank defaults to `shim`. `shim` uses the stdio proxy, `stdio` the maintained guarded full stdio server, `http` (also `streamable-http` / `streamable_http`) the guarded HTTP daemon. Values are stripped/lowercased; `--transport` wins, including an explicit blank. Unknown values warn on stderr and use the shim. Does not change `workflowy-mcp-shim`. |
 | `WORKFLOWY_MCP_HTTP_DIAL_HOST` | Existing concrete client destination override; takes precedence over the bind-host fallback, including with `--host`. Only a native shim dialing loopback (numeric loopback or `localhost`) may spawn a local daemon; WSL and non-loopback destinations are attach-only and use `daemon_unavailable` with the native-host remedy when absent. No DNS/interface discovery. |
 | `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S` | Seconds; default/floor 3600, lengthenable without an upper cap. Effective max with finite positive `WORKFLOWY_MCP_SHIM_CALL_TIMEOUT_S` and the requesting shim's call/drain bound. Invalid/short values warn and use the safe floor. Expiry cancels the restart attempt, never admitted work; the daemon resumes admitting. |

@@ -617,11 +617,20 @@ results; total/active/inactive counts always describe the whole inventory,
 not just the filtered rows. Rows contain only compact scalar identifiers and
 status/timestamps—no nested progress, results, warning bodies or log paths.
 
-Pass `job_id` alone for the existing full-detail response, including paths,
-progress, warnings and typed failure/recovery metadata. List filters cannot
-be combined with `job_id`. The legacy `mcp_job_status` front shares this
-behavior. No scanner/widget changes, archival/deletion, cache refreshes,
-claim edits or lifecycle changes. **Terminal status does not prove actual task
+Pass `job_id` for one job's **summary**, including paths, progress, counts,
+top-level warnings and typed failure/recovery metadata, but no per-file rows.
+Cartographer summaries also carry `outcome`, `has_errors`, `has_warnings` and
+`has_findings`. Use `view: "detail"` for the complete record, in pages joined
+using `detail_page`'s `next_offset` and `next_slice_offset` (send them as
+`offset` and `slice_offset`). `files: "all"` or `files: "problems"` selects
+file-row pages via `files_offset` and `files_limit`; `file: "<path>"` selects
+one path's rows and receipts. Every one-job reply stays within **512 KiB**:
+`truncated` and `message` explain continuation, and `previewed` names summary
+values available whole in the detail view. Unknown view values are served with
+`parameter_warnings`, not refused. List filters cannot be combined with
+`job_id`. The legacy `mcp_job_status` front shares this behavior. Neither view
+archives/deletes history, refreshes caches, edits claims or changes the
+lifecycle. **Terminal status does not prove actual task
 completion or region release**; the daemon's live hold/task state remains authoritative.
 
 ## Export archives: read what you archived

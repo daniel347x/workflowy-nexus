@@ -2290,7 +2290,7 @@
   //   id=glimpse-ext@page-connect-websocket,
   //   slice_labels=nexus--broker,live-dom,
   //   kind=ast,
-  //   comment=THE PAGE-WORLD (main-world content script) connectWebSocket -- distinct from the SW-side background.js connectWebSocket (nexus--broker). It constructs the BridgeSocket polyfill (page proxy to the SW's real socket), wires ws.onopen (endpoint register + ping + CARTO poll), the giant ws.onmessage Direction-A dispatch (extract_dom / get_extension_settings / get_slice_group_config / render_slice_modal_result / render_slice_row_result / the apply_slice_in_dock push receiver IIFE / etc.), ws.onerror, and ws.onclose (reconnect loop). ⭐ G3 EDIT SITE for the async dock-render-task refactor: ws.onclose here is where pending pendingSliceModalRenders promises must be REJECTED (liveness cleanup) so a socket drop mid-render routes through the ONE G2 error sink instead of hanging until a wall-clock timeout. Beaconed to DISAMBIGUATE from the SW-side twin (an agent told 'edit connectWebSocket's onclose for G3' must land HERE, in the page world, NOT background.js).,
+  //   comment=Page-world BridgeSocket lifecycle and existing Direction-A dispatch; CARTO list frames enter the raw visibility gate before JSON parsing, Details replies use their pending request ids, and close clears the visible-only job poll while settling render waiters. Distinct from background.js transport and routing, which remain unchanged.,
   // ]
   function connectWebSocket() {
     if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) {
@@ -2333,21 +2333,9 @@
         //   role=Start polling for CARTO_REFRESH job status via carto_list_jobs,
         //   slice_labels=ra-carto-jobs,nexus--config,
         //   kind=span,
-        //   comment=Start polling for CARTO_REFRESH job status via carto_list_jobs,
+        //   comment=Start the one visibility-driven protocol-2 job poll; a hidden tab sends nothing and socket close clears the interval.,
         // ]
-        // Start polling for CARTO_REFRESH job status once per second (best-effort)
-        if (!cartoJobsInterval) {
-          cartoJobsInterval = setInterval(() => {
-            try {
-              if (!ws || ws.readyState !== WebSocket.OPEN) {
-                return;
-              }
-              ws.send(JSON.stringify({ action: 'carto_list_jobs' }));
-            } catch (err) {
-              console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_list_jobs poll failed:`, err);
-            }
-          }, 1000);
-        }
+        updateCartoJobsPolling();
         // @beacon-close[
         //   id=carto-jobs@ws-open-polling,
         // ]
@@ -2358,9 +2346,10 @@
       //   role=WebSocket message handler - dispatches MCP server requests to client handlers,
       //   slice_labels=nexus--broker,
       //   kind=span,
-      //   comment=WebSocket message handler - dispatches MCP server requests to client handlers,
+      //   comment=Raw CARTO list gate first (hidden tabs do not parse); other frames retain the existing dispatch, including targeted on-demand Details even after the clicking tab becomes hidden.,
       // ]
       ws.onmessage = (event) => {
+        if (handleCartoJobsFrame(event.data)) return;
         try {
           const request = JSON.parse(event.data);
           if (request.action !== 'carto_list_jobs_result' && request.action !== 'carto_cancel_job_result') {
@@ -3092,18 +3081,20 @@
             // @beacon-close[
             //   id=f8@ws-action-handler,
             // ]
-          } else if (request.action === 'carto_list_jobs_result') {
+          } else if (request.action === 'carto_list_jobs_result' || request.action === 'carto_list_jobs_result_v2') {
             // @beacon[
             //   id=carto-jobs@ws-carto-result-branch,
             //   slice_labels=ra-carto-jobs,
             //   kind=span,
             //   role=Dispatch CARTO_REFRESH job list updates to handleCartoJobsResult,
-            //   comment=Dispatch CARTO_REFRESH job list updates to handleCartoJobsResult,
+            //   comment=Compatibility dispatch into the same generation-aware list receiver; ordinary daemon frames were already consumed by the raw gate.,
             // ]
-            handleCartoJobsResult(request);
+            dispatchCartoJobsResult(request);
             // @beacon-close[
             //   id=carto-jobs@ws-carto-result-branch,
             // ]
+          } else if (request.action === 'carto_job_detail_result') {
+            handleCartoJobDetailResult(request);
           } else if (request.action === 'carto_cancel_job_result') {
             if (!request.success) {
               console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_cancel_job_result error:`, request.error);
@@ -3121,6 +3112,13 @@
               cartoJobsEl.textContent = `Cleared ${request.deleted_jobs || 0} job(s), ${request.deleted_artifacts || 0} artifact(s).`;
             }
             // Next carto_list_jobs poll will refresh the visible list.
+            _cartoJobsRenderedMessage = null;
+            _cartoJobsGeneration = null;
+            _cartoJobsLegacyFrame = null;
+            _ensureCartoLaunchFeedbackLine();
+            pollCartoJobs(true);
+          } else {
+            warnCartoJobsOnce(`action:${request.action}`, 'Unknown server action (ignored):', request.action);
           }
           
         } catch (error) {
@@ -3145,6 +3143,10 @@
       ws.onclose = () => {
         console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ⚠️ Disconnected from Python MCP server`);
         try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setConnected(false); } catch (e) { /* ignore */ }
+        stopCartoJobsPolling();
+        // A reconnect may be to an older daemon; discover v2 anew, without a timer.
+        _cartoJobsProtocol2 = false;
+        _cartoJobsLegacyFrame = null;
         ws = null;
         try {
           // eslint-disable-next-line no-undef
@@ -3268,10 +3270,24 @@
   let _cartoLaunchFeedbackText = '';
   // Polling interval handle for CARTO job status
   let cartoJobsInterval = null;
+  let _cartoJobsVisibilityBound = false;
+  let _cartoJobsRawFrame = null;
+  let _cartoJobsLegacyFrame = null;
+  let _cartoJobsProtocol2 = false;
+  let _cartoJobsGeneration = null;
+  let _cartoJobsLatestMessage = null;
+  let _cartoJobsRenderedMessage = null;
+  let _cartoJobsActiveCount = null;
+  const cartoJobsWarnedValues = new Set();
+  let cartoJobsTruncatedEl = null;
+  let cartoJobDetailsEl = null;
+  let cartoJobDetailsState = null;
+  let cartoJobDetailsReqCounter = 0;
+  const pendingCartoJobDetails = new Map();
   // Snapshot of the CARTO status line(s) currently displayed in the Jobs drawer,
   // assembled from the STRUCTURED job data by handleCartoJobsResult (NOT
   // scraped from the DOM, so it's always clean multi-line text). The drawer's
-  // 'Copy status' action copies exactly this. Updated on every poll render so
+  // 'Copy status' action copies exactly this. Updated on each changed render so
   // a click always copies what is on screen at that instant.
   let lastRenderedCartoStatusLines = [];
   // Watchdog for /nodes-export cache refresh status. If the terminal
@@ -4798,7 +4814,7 @@
   //   id=carto-launch-feedback@handleCartoLaunchResult,
   //   slice_labels=ra-carto-jobs,
   //   kind=ast,
-  //   comment=Shared transient refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5) and the carto_cancel_job result. Surfaces launch refusals that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, launch preflight failures and success acks; for a cancel it distinguishes a failed request from a pending cooperative stop (modern cancellation_pending marker or the legacy kill_refused_in_process_job outcome), an already-stopped job (cooperative/already_terminal) and any other acknowledgement, and never claims a stop it has not seen. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates or edits a persistent job row, disables polling, or adds a second timer.,
+  //   comment=Existing transient launch/cancel feedback and 8s fade on the dedicated line preserved across changed list rebuilds; governance_state_unclassifiable includes the server reason beside the artifact, and cancellation still distinguishes pending from an observed stop. No invented row or new timer.,
   // ]
   function handleCartoLaunchResult(message) {
     if (!message) return;
@@ -4847,7 +4863,7 @@
     } else if (kind === 'governance_state_unclassifiable') {
       const artifact = message.blocking_artifacts && message.blocking_artifacts.length
         ? ` at ${message.blocking_artifacts[0]}` : '';
-      text = `Refused: governance state unclassifiable${artifact}.`;
+      text = `Refused: governance state unclassifiable${artifact}${err ? ` — ${err}` : ''}.`;
     } else if (kind === 'governance_cleanup_required') {
       text = `Refused: governance cleanup required${err ? ` — ${err}` : ''}.`;
     } else if (kind) {
@@ -5992,6 +6008,258 @@
     uuidNavigatorOutputEl.textContent = message.message || 'Bulk apply request accepted.';
   }
 
+  function warnCartoJobsOnce(key, text, value) {
+    if (cartoJobsWarnedValues.has(key)) return;
+    cartoJobsWarnedValues.add(key);
+    console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${text}`, value);
+  }
+
+  function isCartoJobsDrawerOpen() {
+    return typeof GlimpseUI !== 'undefined' && GlimpseUI.currentDrawer() === 'jobs';
+  }
+
+  function stopCartoJobsPolling() {
+    if (cartoJobsInterval !== null) clearInterval(cartoJobsInterval);
+    cartoJobsInterval = null;
+  }
+
+  function pollCartoJobs(forceFull) {
+    if (document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ action: 'carto_list_jobs', since: forceFull === true ? null : _cartoJobsGeneration }));
+    } catch (err) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_list_jobs poll failed:`, err);
+    }
+  }
+
+  // @beacon[
+  //   id=carto-jobs@visible-poll,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=Owns the single one-second job poll: stop while hidden or disconnected, consume only the newest deferred raw frame on visibility, then poll immediately with the last accepted generation. No Details polling.,
+  // ]
+  function updateCartoJobsPolling() {
+    if (!_cartoJobsVisibilityBound) {
+      document.addEventListener('visibilitychange', updateCartoJobsPolling);
+      _cartoJobsVisibilityBound = true;
+    }
+    stopCartoJobsPolling();
+    if (document.hidden) return;
+    const raw = _cartoJobsRawFrame;
+    _cartoJobsRawFrame = null;
+    if (raw !== null) handleCartoJobsFrame(raw, true);
+    renderLatestCartoJobs();
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    pollCartoJobs();
+    cartoJobsInterval = setInterval(pollCartoJobs, 1000);
+  }
+
+  function reportCartoJobsDisplayError(error) {
+    console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Job list display failed:`, error);
+    _cartoLaunchFeedbackText = `Job list display failed: ${error.message || String(error)}; requesting the list again.`;
+    _ensureCartoLaunchFeedbackLine();
+    if (cartoLaunchFeedbackEl) {
+      cartoLaunchFeedbackEl.textContent = _cartoLaunchFeedbackText;
+      cartoLaunchFeedbackEl.style.display = 'block';
+    }
+    _cartoJobsGeneration = null;
+    _cartoJobsLegacyFrame = null;
+    _cartoJobsRenderedMessage = null;
+    pollCartoJobs(true);
+  }
+
+  function displayCartoJobsResult(message) {
+    try {
+      handleCartoJobsResult(message);
+      if (!document.hidden && cartoJobsEl && isCartoJobsDrawerOpen()) _cartoJobsRenderedMessage = message;
+      return true;
+    } catch (error) {
+      reportCartoJobsDisplayError(error);
+      return false;
+    }
+  }
+
+  // @beacon[
+  //   id=carto-jobs@drawer-open-render,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=Jobs drawer open hook: paint the latest accepted list only when its DOM is stale; a closed drawer never rebuilds and unchanged frames never touch the DOM.,
+  // ]
+  function renderLatestCartoJobs() {
+    if (document.hidden || !cartoJobsEl || !isCartoJobsDrawerOpen()) return;
+    if (_cartoJobsLatestMessage && _cartoJobsRenderedMessage !== _cartoJobsLatestMessage) {
+      displayCartoJobsResult(_cartoJobsLatestMessage);
+    }
+  }
+
+  function dispatchCartoJobsResult(message, deferred) {
+    if (document.hidden) return;
+    const v2 = message.action === 'carto_list_jobs_result_v2';
+    // Prefer v2 for this connection once it answers successfully. This avoids
+    // double work when another profile still polls legacy; reconnect resets it.
+    if (!v2 && _cartoJobsProtocol2) return;
+    // Deferred text can predate a reconnect/rollback. Only a fresh visible
+    // reply discovers the current daemon's protocol support.
+    if (v2 && message.success && !deferred) _cartoJobsProtocol2 = true;
+    if (message.unchanged === true) return; // no jobs: never feed it to the renderer
+    if (message.generation && message.generation === _cartoJobsGeneration) return;
+    _cartoJobsLatestMessage = message;
+    const displayed = displayCartoJobsResult(message);
+    if (displayed) _cartoJobsGeneration = message.generation || null;
+    return displayed;
+  }
+
+  // @beacon[
+  //   id=carto-jobs@raw-list-frame,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=The shipped raw list-frame entry before the shared JSON parser: recognize both action spellings and colon spacing, keep only the newest text while hidden, and dispatch visible v2 generations or the legacy-only fallback without duplicate legacy work.,
+  // ]
+  function handleCartoJobsFrame(raw, deferred) {
+    if (typeof raw !== 'string') return false;
+    const match = /^\s*\{\s*"action"\s*:\s*"(carto_list_jobs_result(?:_v2)?)"\s*[,}]/.exec(raw);
+    if (!match) return false;
+    if (document.hidden) {
+      _cartoJobsRawFrame = raw;
+      return true;
+    }
+    const legacy = match[1] === 'carto_list_jobs_result';
+    if (legacy && (_cartoJobsProtocol2 || raw === _cartoJobsLegacyFrame)) return true;
+    try {
+      const displayed = dispatchCartoJobsResult(JSON.parse(raw), deferred);
+      if (legacy && displayed !== false) _cartoJobsLegacyFrame = raw;
+    } catch (error) {
+      reportCartoJobsDisplayError(error);
+    }
+    return true;
+  }
+
+  // @beacon[
+  //   id=carto-jobs@request-details,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=One explicit Details, Load more or Retry click sends one targeted problem-page request with a page-unique id; the panel waits with a manual Retry and no timer, confirmation, automatic retry or rate limit.,
+  // ]
+  function requestCartoJobDetails(jobId, cursor) {
+    const append = !!cursor;
+    if (!append || !cartoJobDetailsState || cartoJobDetailsState.jobId !== jobId) {
+      cartoJobDetailsState = { jobId, job: null, rows: [], next: null, version: null, evidenceChanged: false };
+    }
+    const state = cartoJobDetailsState;
+    const position = cursor || { offset: 0, item_offset: 0 };
+    const endpointId = getEndpointId();
+    const rid = `carto-details-${endpointId}-${Date.now()}-${++cartoJobDetailsReqCounter}`;
+    state.requestId = rid;
+    state.position = position;
+    state.waiting = true;
+    state.error = null;
+    pendingCartoJobDetails.set(rid, { state, append });
+    renderCartoJobDetails();
+    try {
+      ws.send(JSON.stringify({ action: 'carto_job_detail', request_id: rid, endpoint_id: endpointId,
+        job_id: jobId, filter: 'problems', offset: position.offset, item_offset: position.item_offset, limit: 50 }));
+    } catch (error) {
+      pendingCartoJobDetails.delete(rid);
+      state.waiting = false;
+      state.error = `Details request could not be sent: ${error.message || String(error)}`;
+      renderCartoJobDetails();
+    }
+  }
+
+  // @beacon[
+  //   id=carto-jobs@details-result,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=Consume only a pending Details id for this endpoint, even while hidden; append every returned problem item, preserve the server cursor and visibly note changing evidence instead of refusing a page.,
+  // ]
+  function handleCartoJobDetailResult(message) {
+    if (!message || (message.target_endpoint_id && message.target_endpoint_id !== getEndpointId())) return;
+    const pending = pendingCartoJobDetails.get(message.request_id);
+    if (!pending) return;
+    pendingCartoJobDetails.delete(message.request_id);
+    const state = pending.state;
+    // A later deliberate click supersedes the panel, not the request on wire.
+    if (state !== cartoJobDetailsState || state.requestId !== message.request_id) return;
+    state.waiting = false;
+    if (message.success === false) {
+      state.error = message.error || 'Details request failed.';
+    } else {
+      state.error = null;
+      state.job = message.job || {};
+      const page = message.page || {};
+      if (state.version && page.evidence_version && state.version !== page.evidence_version) state.evidenceChanged = true;
+      if (!state.version) state.version = page.evidence_version || null;
+      const rows = Array.isArray(message.rows) ? message.rows : [];
+      state.rows = pending.append ? state.rows.concat(rows) : rows;
+      state.next = page.next || null;
+      state.totalRows = page.total_rows;
+      if (message.parameter_warnings) {
+        state.parameterWarnings = message.parameter_warnings;
+        warnCartoJobsOnce('details-parameters', 'Details parameter warnings (served):', message.parameter_warnings);
+      }
+    }
+    renderCartoJobDetails();
+  }
+
+  function cartoDetailItemText(item) {
+    if (item == null) return '';
+    if (typeof item !== 'object') return String(item);
+    return Object.entries(item).map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value) : value}`).join(' · ');
+  }
+
+  // @beacon[
+  //   id=carto-jobs@details-panel,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
+  //   kind=ast,
+  //   comment=On-demand Jobs Details panel outside the list rebuild: header with outcome/counts/error, Run first then all slim rows and every item, Load more from the daemon cursor, and manual Retry while waiting; changed evidence is a visible note, never a refusal.,
+  // ]
+  function renderCartoJobDetails() {
+    const state = cartoJobDetailsState;
+    if (!cartoJobDetailsEl || !state) return;
+    cartoJobDetailsEl.textContent = '';
+    const add = (text) => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      line.style.whiteSpace = 'pre-wrap';
+      line.style.overflowWrap = 'anywhere';
+      cartoJobDetailsEl.appendChild(line);
+      return line;
+    };
+    const button = (text, click) => {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.textContent = text;
+      control.addEventListener('click', (event) => { event.stopPropagation(); click(); });
+      cartoJobDetailsEl.appendChild(control);
+    };
+    const job = state.job || {};
+    add(`Details · ${state.jobId}`);
+    if (state.job) {
+      add(`${String(job.outcome || job.status || '').replace(/_/g, ' ')} · errors ${job.errors_total || 0} · warnings ${job.warnings_total || 0} · findings ${job.findings_total || 0}`);
+      if (job.summary_line) add(job.summary_line);
+      if (job.error) add(`Error${job.error_kind ? ` (${job.error_kind})` : ''}: ${cartoDetailItemText(job.error)}`);
+    }
+    if (state.evidenceChanged) add('The job changed since the first page; these pages show different evidence versions.');
+    if (state.parameterWarnings) state.parameterWarnings.forEach((warning) => add(`Note: ${warning}`));
+    const rows = state.rows.filter((row) => row && row.sec === 'run').concat(state.rows.filter((row) => !row || row.sec !== 'run'));
+    rows.forEach((row) => {
+      if (!row) return;
+      const label = row.sec === 'run' ? 'Run' : `${row.sec === 'phase8' ? 'Phase 8 · ' : ''}${row.file || '(no file)'}`;
+      add(`${label}${row.status ? ` · ${row.status}` : ''}${row.changed == null ? '' : ` · changed: ${row.changed}`}`).style.fontWeight = '600';
+      if (row.error) add(`Error${row.error_kind ? ` (${row.error_kind})` : ''}: ${cartoDetailItemText(row.error)}`);
+      ['errors', 'warnings', 'findings', 'events', 'node_errors'].forEach((key) => {
+        const items = row[key];
+        if (Array.isArray(items)) items.forEach((item) => add(`${key}: ${cartoDetailItemText(item)}`));
+        else if (items) add(`${key}: ${cartoDetailItemText(items)}`);
+      });
+    });
+    if (state.waiting) add('Waiting for details…');
+    if (state.error) add(cartoDetailItemText(state.error));
+    if (state.waiting || state.error) button('Retry', () => requestCartoJobDetails(state.jobId, state.position));
+    else if (state.next) button('Load more', () => requestCartoJobDetails(state.jobId, state.next));
+    else if (!state.rows.length) add('No problem rows.');
+  }
+
   // @beacon[
   //   id=carto-widget@heartbeat-triage,
   //   slice_labels=ra-carto-jobs,nexus--explorer,
@@ -6028,20 +6296,22 @@
     }
   }
 
-  // Render CARTO_REFRESH jobs into the UUID widget (best-effort)
+  // Render changed CARTO jobs only in the open Jobs drawer.
   // @beacon[
   //   id=auto-beacon@handleCartoJobsResult-cjr1,
   //   role=function handleCartoJobsResult(message),
   //   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
-  //   comment=CARTO jobs polling RESULT handler. Renders active CARTO_REFRESH + CARTO_BULK_APPLY jobs with authoritative status/progress plus compact additive heartbeat triage for detached workers. Heartbeat text is neutral diagnostics only and never replaces status, failure, cancellation, or lifecycle authority.,
+  //   comment=Changed-list presentation: badge writes only on a changed count, rows only in the visible open Jobs drawer, outcome labels and exact warning totals beside the existing row-copy/CANCEL behavior. Problem rows offer one-click Details; heartbeat remains neutral diagnostics and launch feedback survives rebuilding.,
   // ]
   function handleCartoJobsResult(message) {
-    if (!cartoJobsEl) return;
+    if (!message || message.unchanged === true || document.hidden) return;
 
     if (!message.success) {
+      if (!cartoJobsEl || !isCartoJobsDrawerOpen()) return;
       const failMsg = `Job listing failed: ${message.error || 'Unknown error'}`;
       cartoJobsEl.textContent = failMsg;
+      _ensureCartoLaunchFeedbackLine();
       lastRenderedCartoStatusLines = [failMsg];
       return;
     }
@@ -6057,9 +6327,21 @@
     const active = jobs.filter((j) => {
       if (!j || typeof j !== 'object') return false;
       const status = String(j.status || 'unknown').toLowerCase();
-      return status !== 'completed' && status !== 'cancelled';
+      if (!['completed', 'cancelled', 'failed', 'completed_with_warnings', 'preparing', 'queued', 'running', 'waiting', 'pending', 'cancelling'].includes(status)) {
+        warnCartoJobsOnce(`status:${status}`, 'Unknown job status (shown):', status);
+      }
+      return status !== 'cancelled' && (status !== 'completed' || j.has_errors || j.has_warnings || j.has_findings);
     });
-    try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setJobsCount(active.length); } catch (e) { /* ignore */ }
+    if (_cartoJobsActiveCount !== active.length) {
+      try { if (typeof GlimpseUI !== 'undefined') GlimpseUI.setJobsCount(active.length); } catch (e) { /* ignore */ }
+      _cartoJobsActiveCount = active.length;
+    }
+    if (!cartoJobsEl || !isCartoJobsDrawerOpen()) return;
+    if (cartoJobsTruncatedEl) {
+      const omitted = message.truncated && Number(message.truncated.jobs_omitted || 0);
+      cartoJobsTruncatedEl.textContent = omitted ? `${omitted} older jobs not shown` : '';
+      cartoJobsTruncatedEl.style.display = omitted ? 'block' : 'none';
+    }
 
     if (active.length === 0) {
       cartoJobsEl.textContent = 'No active CARTO jobs.';
@@ -6244,12 +6526,19 @@
           ? `⚠️ [completed_with_warnings: ${warnCount}]`
           : '⚠️ [completed_with_warnings]';
       }
+      const outcome = String(job.outcome || '');
+      if (outcome && !['running', 'completed', 'completed_with_errors', 'completed_with_warnings', 'failed', 'cancelled'].includes(outcome)) {
+        warnCartoJobsOnce(`outcome:${outcome}`, 'Unknown job outcome (shown):', outcome);
+      }
+      if (outcome && (outcome !== status || outcome.startsWith('completed'))) {
+        statusBadge += ` · ${outcome.replace(/_/g, ' ')}`;
+      }
       labelSpan.textContent = `${statusBadge} ${label}${progressText}`;
       // Record the exact composed status text for the 'Copy status' button so a
       // click copies precisely what the widget shows (clean, from structured
       // data — no DOM scraping, no run-on text).
       lastRenderedCartoStatusLines.push(labelSpan.textContent);
-      if (statusLower === 'failed') {
+      if (statusLower === 'failed' || job.has_errors) {
         labelSpan.style.color = '#f88';
       } else if (statusLower === 'completed_with_warnings') {
         labelSpan.style.color = '#fc6'; // yellow/orange for warnings
@@ -6270,7 +6559,7 @@
       // failed/other status too).
       try {
         const warns = Array.isArray(job.warnings) ? job.warnings : [];
-        if (warns.length) {
+        if (warns.length || Number(job.warning_count || 0) > 0) {
           const TOOLTIP_CAP = 40; // don't build a monstrous title string
           const lines = [];
           for (let wi = 0; wi < warns.length && wi < TOOLTIP_CAP; wi++) {
@@ -6297,11 +6586,11 @@
             if (!msg) msg = '(warning with no message)';
             lines.push(`${wi + 1}. ${msg}`);
           }
-          const hiddenCount = warns.length - Math.min(warns.length, TOOLTIP_CAP);
-          if (hiddenCount > 0) {
-            lines.push(`… and ${hiddenCount} more (see the job log for the full list).`);
-          }
           const warnCountForTitle = Number(job.warning_count || warns.length) || warns.length;
+          const hiddenCount = Math.max(0, warnCountForTitle - Math.min(warns.length, TOOLTIP_CAP));
+          if (hiddenCount > 0) {
+            lines.push(`… and ${hiddenCount} more (click Details for the full list).`);
+          }
           const header = warnCountForTitle === 1
             ? '⚠️ 1 warning:'
             : `⚠️ ${warnCountForTitle} warnings:`;
@@ -6392,6 +6681,19 @@
         line.addEventListener('click', doCopy);
       } catch (e) {
         // Never let click-to-copy wiring break the status render.
+      }
+
+      if (job.has_errors || job.has_warnings || job.has_findings || statusLower === 'failed'
+          || Number(job.warning_count || 0) > 0 || (Array.isArray(job.warnings) && job.warnings.length)) {
+        const details = document.createElement('button');
+        details.type = 'button';
+        details.textContent = 'Details';
+        details.style.marginLeft = '8px';
+        details.addEventListener('click', (event) => {
+          event.stopPropagation();
+          requestCartoJobDetails(job.job_id);
+        });
+        line.appendChild(details);
       }
 
       if (cancellable && window.ws && window.ws.readyState === WebSocket.OPEN) {
@@ -11672,7 +11974,7 @@
   //   id=glimpse-ui@build-api,
   //   slice_labels=nexus--md-preview,nexus--explorer,
   //   kind=ast,
-  //   comment=The ONE object the presentation layer (glimpse-ui.js / glimpse-ui-drawers.js) may call: request helpers, state accessors and persistence of the client, each delegating to the existing plumbing (applySliceGroupIntoDock, toggleDockFreeze, requestAnchorListForWidget, persistExpandGroups, ...). Add a method here rather than letting the UI reach into module state.,
+  //   comment=The ONE presentation-layer API delegates to existing client plumbing; Jobs binds separate list/truncation/Details hosts and renders cached changed state on drawer open, while Copy status and Clear history retain their existing actions.,
   // ]
   function buildGlimpseUiApi() {
     const wsOpen = () => !!(ws && ws.readyState === WebSocket.OPEN);
@@ -11773,7 +12075,14 @@
       setCacheSkipState: (active, deadlineMs) => { cacheRefreshSkipActiveForStatus = !!active; cacheRefreshSkipDeadlineMsForStatus = deadlineMs || 0; },
       clearJobHistory: () => {
         if (!wsOpen()) { if (cartoJobsEl) cartoJobsEl.textContent = 'WebSocket not connected (cannot clear job history).'; return; }
-        try { ws.send(JSON.stringify({ action: 'carto_clear_job_history' })); if (cartoJobsEl) cartoJobsEl.textContent = 'Clearing terminal CARTO job history...'; }
+        try {
+          ws.send(JSON.stringify({ action: 'carto_clear_job_history' }));
+          if (cartoJobsEl) cartoJobsEl.textContent = 'Clearing terminal CARTO job history...';
+          _cartoJobsRenderedMessage = null;
+          _cartoJobsGeneration = null;
+          _cartoJobsLegacyFrame = null;
+          _ensureCartoLaunchFeedbackLine();
+        }
         catch (err) { console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history send failed:`, err); }
       },
       copyJobStatus: (done) => {
@@ -11782,7 +12091,15 @@
         if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
         else fallbackCopy(text, done);
       },
-      bindJobsHost: (hostEl) => { cartoJobsEl = hostEl; },
+      bindJobsHost: (hostEl, truncatedEl, detailsEl) => {
+        cartoJobsEl = hostEl;
+        cartoJobsTruncatedEl = truncatedEl;
+        cartoJobDetailsEl = detailsEl;
+        _cartoJobsRenderedMessage = null;
+        _ensureCartoLaunchFeedbackLine();
+        renderCartoJobDetails();
+      },
+      renderLatestCartoJobs,
       resolveUuidPath: (uuid) => { uuidNavigatorFullMode = true; requestUuidPath(uuid); },
       extractUuid: extractUuidFromText,
       // root titles for the Slice groups drawer's definition line (null when the daemon does not answer)
@@ -13830,7 +14147,7 @@
   //   id=slice-groups@fail-pending-slice-renders,
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=G3 liveness cleanup: settle EVERY in-flight render_slice_modal / render_slice_row promise on transport death (page-world BridgeSocket ws.onclose). Resolves each pending waiter with null -- the SAME 'render failed' signal the 180s leak-cap timeout and a cold-socket send use -- so the failure flows through the ONE existing G2 sink (the caller's `!res` branch: the push receiver's dock toast, the APPLY button's flash('ERR')) instead of hanging until a wall-clock timeout. GENERATION-AGNOSTIC by design: the transport is gone, so ALL pending renders are moot regardless of dockedRenderGeneration -- settle them all to avoid a promise/timer leak. NEVER-REJECT: resolve(null) (not reject) keeps the contract every caller already handles (a rejection would need new try/catch at each await site); the timers are cleared here so no stale resolve(null) fires later.,
+  //   comment=Transport-close cleanup settles render waiters with their existing null signal and clears their timers. A sent tag mutation instead reports outcome unknown and keeps its late-reply hook; losing the socket cannot prove a failed mutation. No retry or new deadline.,
   // ]
   function failAllPendingSliceRenders(reason) {
     let n = 0;
@@ -13866,21 +14183,19 @@
         pendingScopedLightning.clear();
       }
     } catch (e) { /* ignore */ }
-    // Q4 mutate_node_tags liveness: the batch tag-mutation round-trip has its
-    // OWN small pending map (pendingMutateNodeTags), so a socket drop mid-batch
-    // must settle it here too -- otherwise it hangs the full 180s cap.
-    // resolve(null) is the SAME 'request did not complete' signal its caller
-    // already handles. (pendingMutateNodeTags is a module-level map in this
-    // same IIFE closure; it is defined later in source but exists by the time
-    // any socket close fires.)
+    // A sent mutation may have landed. Settle the waiter as unknown, retaining
+    // its hook if a queued late reply arrives on the restored transport.
     try {
       if (typeof pendingMutateNodeTags !== 'undefined' && pendingMutateNodeTags) {
-        pendingMutateNodeTags.forEach((pending) => {
+        pendingMutateNodeTags.forEach((pending, rid) => {
+          if (pending.timedOut) return;
           n += 1;
           try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
-          try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+          pending.timer = null;
+          pending.timedOut = true;
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Tag mutation outcome unknown; refresh to confirm.`, rid, reason);
+          try { pending.resolve({ outcome_unknown: true, request_id: rid }); } catch (e) { /* ignore */ }
         });
-        pendingMutateNodeTags.clear();
       }
     } catch (e) { /* ignore */ }
     // MergeSliceGroups liveness: the merge round-trip has its OWN small pending
@@ -16065,7 +16380,22 @@
     });
   }
 
-  // Resolve the pending mutate_node_tags promise keyed on request_id.
+  // @beacon[
+  //   id=carto-jobs@late-tag-mutation,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,nexus--tags,
+  //   kind=ast,
+  //   comment=Retained tag-mutation late reply hook: display the actual ledger after the existing timer reported outcome unknown, without retrying the mutation or inferring failure from silence.,
+  // ]
+  function handleLateMutateNodeTagsResult(message) {
+    const summary = message.summary || {};
+    const text = message.success === false
+      ? `Late tag mutation reply: ${cartoDetailItemText(message.error || 'Batch aborted.')} Refresh to confirm.`
+      : `Late tag mutation reply: committed ${summary.committed || 0} · noop ${summary.noop || 0} · failed ${summary.commit_failures || 0}; refresh to confirm.`;
+    console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${text}`, message);
+    showDockToast(text, 8000);
+  }
+
+  // Resolve the pending mutate_node_tags promise, or its retained late hook.
   function handleMutateNodeTagsResult(message) {
     const rid = message && message.request_id;
     if (rid == null) return;
@@ -16073,6 +16403,10 @@
     if (!pending) return;
     pendingMutateNodeTags.delete(rid);
     try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    if (pending.timedOut) {
+      try { pending.lateReply(message); } catch (e) { console.warn('Late tag mutation display failed:', e); }
+      return;
+    }
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
@@ -16097,7 +16431,7 @@
   //   id=lightning-rod@request-mutate-node-tags,
   //   slice_labels=nexus--tags,
   //   kind=ast,
-  //   comment=Q4 Lightning Rod batch tag-mutation wire helper (the section-9 wire contract). CALLED BY _submitTagMutation (the dock 🏷️ Tags… popup submit) -- the older "NO UI affordance calls this yet" note is stale. Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).,
+  //   comment=Q4 tag-mutation wire helper for _submitTagMutation: one existing request and unchanged 180s timer. A timer or transport close after send resolves outcome_unknown while retaining a late-reply display hook, never reports failure or retries; a cold socket or failed send still returns null.,
   // ]
   async function requestMutateNodeTags(operations) {
     // Same hardened cold-SW readiness model as the modal render / compile search.
@@ -16112,11 +16446,15 @@
     }
     return new Promise((resolve) => {
       const rid = `mutatetags-${Date.now()}-${++mutateNodeTagsReqCounter}`;
+      const pending = { resolve, timer: null, timedOut: false, lateReply: handleLateMutateNodeTagsResult };
       const timer = setTimeout(() => {
-        pendingMutateNodeTags.delete(rid);
-        resolve(null);
+        pending.timer = null;
+        pending.timedOut = true;
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Tag mutation outcome unknown; refresh to confirm.`, rid);
+        resolve({ outcome_unknown: true, request_id: rid });
       }, MUTATE_NODE_TAGS_TIMEOUT_MS);
-      pendingMutateNodeTags.set(rid, { resolve, timer });
+      pending.timer = timer;
+      pendingMutateNodeTags.set(rid, pending);
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
       const frame = {
@@ -16583,7 +16921,7 @@
   //   id=lightning-rod@submit-tag-mutation,
   //   slice_labels=nexus--tags,nexus--md-preview,
   //   kind=ast,
-  //   comment=The async submit handler for the dock-UI batch tag mutation popup. Fires the shipped requestMutateNodeTags wire helper (the section-9 frame, 180s timeout class), surfaces the result as a toast (committed/noop/failed or batch-abort error) + console ledger, and runs a provenance-aware post-mutation refresh: SLICE provenance auto-Refresh via refreshDockedMarkdownPanel (the server eagerly patches the /nodes-export cache, so the re-projection reflects tag changes including membership/policy effects); frozen-DOM provenance toasts a pinned-view note (does NOT fake freshness). This is the ONE place the mutate_node_tags wire round-trip meets the dock UI.,
+  //   comment=Dock tag submit keeps the existing mutation result and provenance-aware refresh; a sent request without a reply reports outcome unknown; refresh to confirm, not failure or a retry invitation. The unchanged 180s timer keeps a late hook for the eventual ledger.,
   // ]
   async function _submitTagMutation(verb, fields, harvestResult) {
     // Close the popup.
@@ -16634,6 +16972,10 @@
       try { if (typeof dockedTagMutationBtnRefresh === 'function') dockedTagMutationBtnRefresh(); } catch (e2) { /* ignore */ }
     }
     // Surface the result.
+    if (res && res.outcome_unknown) {
+      showDockToast('Tag mutation outcome unknown; refresh to confirm.', 8000);
+      return;
+    }
     if (res == null) {
       // Transport failure.
       surfaceRenderFailure(res, { fallbackMessage: 'Tag mutation unavailable \u2014 retry.' });
