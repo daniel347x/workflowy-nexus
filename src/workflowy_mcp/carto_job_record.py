@@ -360,6 +360,10 @@ def _restore_carto_value(record, key, value):
         path = (key,)
     else:
         path = ("result_summary", key)
+    if len(path) == 2 and path[0] == "result_summary" and path[1] in _SUMMARY_ONLY_KEYS:
+        # CF-168: moving a record-only aggregate/preview does not turn that
+        # presentation value into a new key of the old complete detail.
+        return
     target = record
     for part in path[:-1]:
         if not isinstance(target.get(part), dict):
@@ -388,6 +392,7 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     at most count-bounded previews, never their complete growing lists.
     """
     result = copy.deepcopy(dict(record))
+    result.pop("_pending_evidence", None)
     if result.get("record_layout") != CARTO_JOB_RECORD_LAYOUT_V2:
         result.update(carto_job_outcome(result))
         return result
@@ -674,12 +679,13 @@ def _json_member_spans(raw, start=0, *, array=False):
 #   role=_CartoEvidenceIndex(path),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=The four-job detail cache retains byte-span row plans, stitched aggregate-list parts and slim problems, not full rows; growing streams extend from their last committed newline and later pages seek only their own bytes.,
+#   comment=The four-job detail cache retains byte-span row plans, stitched list parts and slim problems; growing streams extend from the committed newline and pages seek their own bytes. Only B1 terminal pending lines may carry memory-backed complete evidence until restart.,
 # ]
 class _CartoEvidenceIndex:
     """Four-job read cache: line positions, stitched lists and slim problems.
 
-    No complete file row or receipt is retained.  Row parts below are only
+    No ordinary complete file row or receipt is retained. B1 terminal lines
+    that could not append are the explicit memory-backed exception. Row parts are only
     the sources of stitched aggregate lists; full row reads follow offsets.
     Growing evidence is consumed from the last newline, including a prior
     torn tail, never from byte zero merely because progress changed.
@@ -751,6 +757,11 @@ class _CartoEvidenceIndex:
         geometry = _json_member_spans(raw)
         def reference(span):
             first, last = span
+            if position is None:
+                # B1: an unappendable terminal line lives only in the proof.
+                # Its encoded pieces are the named pending-evidence exception,
+                # not a cache of ordinary completed rows.
+                return _json_literal(json.loads(raw[first:last]))
             return _JsonSpan(self.sidepath(stream), position + first, raw[first:last])
         if stream == "nodes" and kind == "node" and isinstance(line.get("row"), Mapping):
             file = canonical_carto_file(line.get("file"))
@@ -922,7 +933,7 @@ _detail_cache_lock = threading.RLock()
 
 
 def read_carto_job_evidence_index(path, record):
-    """Extend one job's offset/problem index; keep only the four latest jobs."""
+    """Extend one job's index, including B1's terminal-only pending-line overlay."""
     path = Path(path)
     name = str(path)
     with _detail_cache_lock:
@@ -931,6 +942,11 @@ def read_carto_job_evidence_index(path, record):
             index = None
         probe = index or _CartoEvidenceIndex(path)
         signatures = {section: probe.signature(probe.sidepath(section)) for section in ("files", "nodes")}
+        pending = record.get("_pending_evidence") or {}
+        pending_signature = _version(pending)
+        if index is not None and (getattr(index, "pending_signature", _version({})) != pending_signature or
+                (pending and index.signatures != signatures)):
+            index = None
         if index is not None and any(
             old is not None and (signatures[section] is None or signatures[section][1] < old[1] or
                                  (signatures[section][1] == old[1] and signatures[section] != old))
@@ -938,10 +954,19 @@ def read_carto_job_evidence_index(path, record):
             index = None
         index = index or _CartoEvidenceIndex(path)
         record_signature = _CartoEvidenceIndex.signature(path)
-        version = hashlib.sha256(json.dumps([record_signature, signatures, path.with_suffix("").is_dir()],
+        version = hashlib.sha256(json.dumps([record_signature, signatures, path.with_suffix("").is_dir(), pending_signature],
                                             sort_keys=True).encode()).hexdigest()[:16]
         if index.version != version:
             index.extend(signatures)
+            if pending and not getattr(index, "pending_applied", False):
+                durable_rows = index.rows_on_disk
+                for stream in ("files", "nodes"):
+                    for ordinal, text in enumerate(pending.get(stream) or ()):
+                        raw = text.encode("utf-8")
+                        index._accept(stream, index.line_counts[stream] + ordinal, None, len(raw), json.loads(text), raw)
+                index.rows_on_disk = durable_rows
+                index.pending_applied = True
+            index.pending_signature = pending_signature
             index.version = version
             index.pager = None
             index.problem_rows = None
@@ -992,6 +1017,7 @@ class _IndexedValues:
 def _public_job_record(record, path, job_id):
     """Preserve the head's unknown keys beside the existing per-job aliases."""
     result = dict(record)
+    result.pop("_pending_evidence", None)
     result.update(job_id=record.get("id") or job_id, kind=record.get("type") or record.get("kind"),
                   detached=bool(record.get("detached", False)), carto_job_file=str(path),
                   log_file=record.get("logs_path"), heartbeat=None, pid=record.get("pid"),
@@ -1519,3 +1545,443 @@ def read_carto_problem_page(base, data, *, overlay=None):
 # The public read-side API is owned here; the pure presentation module has no
 # record/cache dependency and therefore cannot accidentally hydrate evidence.
 from .carto_job_paging import page_carto_job_detail, join_carto_job_detail_pages  # noqa: E402,F401
+
+
+_WRITER_SUMMARY_MARKER = "_carto_writer_summary"
+_RECORD_PREVIEW_CAPS = {"files_changed": 50, "errors": 20, "refresh_errors": 20,
+                        "nexusignore_sources": 50, "missing_paths": 50}
+_STRUCTURED_TAIL_KEYS = frozenset({"files", "findings", "warnings", "events", "present_paths",
+                                  "phase8", "node_outcomes"})
+_MOVE_VALUE_BYTES = 4096
+_INLINE_SUMMARY_KEYS = (_SUMMARY_ONLY_KEYS | set(_RECORD_PREVIEW_CAPS) | {
+    "status", "success", "cancelled", "successful", "failed", "skipped", "partial_success", "changed",
+    "findings_total", "findings_by_code", "findings_truncated", "warnings_total", "warnings_by_type",
+    "warnings_truncated", "summary_line",
+})
+
+
+def _contains_carto_tail(value):
+    """Recognize nested full evidence lists, not bounded root summary previews."""
+    if isinstance(value, Mapping):
+        return any((key in _STRUCTURED_TAIL_KEYS | set(_RECORD_PREVIEW_CAPS) and isinstance(item, (list, tuple)))
+                   or _contains_carto_tail(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_carto_tail(item) for item in value)
+    return False
+
+
+def _compact_evidence(value):
+    # B1 deliberately uses JSON's default ASCII escaping, including lone
+    # surrogates; no new encoding restriction on evidence.
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+
+
+def _same_json_value(left, right):
+    # Python considers True == 1; the projection rule is deep JSON equality.
+    return _compact_evidence(left) == _compact_evidence(right) or (
+        json.dumps(left, sort_keys=True, separators=(",", ":"), ensure_ascii=True) ==
+        json.dumps(right, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+
+
+def _store_carto_row(row, *, null_keys=()):
+    stored = {key: value for key, value in row.items() if key not in {"snapshot", "analysis_inputs"}}
+    projection = stored.get("projection")
+    keys = None
+    if isinstance(projection, Mapping) and all(
+            key in stored and key not in null_keys and _same_json_value(value, stored[key])
+            for key, value in projection.items()):
+        keys = list(projection)
+        stored["projection"] = None
+    for key in null_keys:
+        if key in stored:
+            stored[key] = None
+    return stored, keys
+
+
+# @beacon[
+#   id=carto-record@writer,
+#   role=CartoJobRecord(job_file),
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=One job-owned append-only evidence writer and incremental summary: appends before the single status funnel, retries pending lines only at the next append and finalize without blocking later rows, retains only bounded head values and the current placeholder, and never reads earlier evidence. B1 pending terminal lines remain in memory for complete detail.,
+# ]
+class CartoJobRecord:
+    """The /2 writer core; G3 has no production constructor.
+
+    One writer owns a new job for its lifetime, never resumes old evidence.
+    Each disk transaction uses the existing status RLock and funnel. A base
+    read of the small current record plus the funnel's precedence read are the
+    only record reads; evidence is opened for append/truncate only.
+
+    Complete rows are released after serialization. The only exception is B1:
+    serialized lines still pending after finalize travel in _pending_evidence
+    on the in-memory terminal proof, not on disk; detail indexes their pieces
+    until restart. A failed pending retry never blocks a later line.
+
+    New aggregates/previews are summary-view presentation, not extra complete
+    detail keys (CF-168). FOLDER nexusignore_sources/missing_paths live fully in
+    item/set evidence and have only count-bounded head previews (CF-159).
+    """
+
+    def __init__(self, job_file):
+        from .beacon_refresh_support import CartoOutcomeAccumulator
+        self.path = Path(job_file)
+        self.accumulator = CartoOutcomeAccumulator()
+        self._head = {}
+        self._summary_values = {}
+        self._has_summary = False
+        self._moved_values = {}
+        self._last_payload = None
+        self._previews = {}
+        self._preview_totals = {}
+        self._pending = []
+        self._pending_warned = set()
+        self._bytes = {"files": 0, "nodes": 0}
+        self._lines = {"files": 0, "nodes": 0}
+        self._rows = {"files": 0, "nodes": 0}
+        self._prefix_newline = {"files": False, "nodes": False}
+        self._in_flight = None
+        self._structured = False
+        self._is_file = False
+        self._file_row_keys = set()
+
+    def _cleared(self):
+        from .config import is_carto_job_cleared
+        return is_carto_job_cleared(self.path, self._head.get("id"))
+
+    def create(self, payload):
+        """Write initial /2 state; merely constructing a writer writes nothing."""
+        self._is_file = payload.get("type") == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() == "file"
+        return self.update_head(**payload)
+
+    def _append_bytes(self, name, data):
+        """Append atomically as a line, repairing an injected partial failure.
+
+        No read-open: append's tell supplies the current physical size, even
+        after a failed truncate. A fresh newline isolates torn bytes then.
+        """
+        path = self.path.with_suffix("") / (name + ".jsonl")
+        start = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("ab") as stream:
+                start = stream.tell()
+                payload = (b"\n" if self._prefix_newline[name] else b"") + data
+                written = stream.write(payload)
+                if written != len(payload):
+                    raise OSError("short evidence append")
+                stream.flush()
+                self._bytes[name] = stream.tell()
+            self._lines[name] += 1 + int(self._prefix_newline[name])
+            self._prefix_newline[name] = False
+            return True
+        except Exception as exc:
+            _LOG.warning("Could not append Cartographer evidence %s: %s", path, exc)
+            if start is not None:
+                try:
+                    with path.open("ab") as stream:
+                        stream.truncate(start)
+                    self._bytes[name] = start
+                except Exception as truncate_error:
+                    self._prefix_newline[name] = True
+                    _LOG.warning("Could not truncate failed Cartographer append %s: %s", path, truncate_error)
+            return False
+
+    def _land(self, entry):
+        name, text, kind, _file = entry
+        if self._append_bytes(name, text.encode("utf-8")):
+            if kind in {"row", "node"}:
+                self._rows[name] += 1
+            return True
+        return False
+
+    def _retry_pending(self):
+        previous, self._pending = self._pending, []
+        for entry in previous:
+            if not self._land(entry):
+                self._pending.append(entry)
+
+    def _append(self, name, line):
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            self._retry_pending()
+            row = line.get("row") or {}
+            entry = (name, _compact_evidence(line) + "\n", line.get("k"), row.get("file", line.get("file")))
+            landed = self._land(entry)
+            if not landed:
+                self._pending.append(entry)
+            return landed
+
+    def _bounded_value(self, path, value):
+        # Q4: count-bounded previews AND aggregate counters stay inline. The
+        # byte move is for unbounded values, not preview growth at boundaries.
+        if len(path) == 2 and path[0] == "result_summary" and path[1] in _INLINE_SUMMARY_KEYS:
+            return copy.deepcopy(value)
+        text = _compact_evidence(value)
+        if (len(text.encode("utf-8")) > _MOVE_VALUE_BYTES or
+                (self._structured and _contains_carto_tail(value))):
+            signature = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if self._moved_values.get(tuple(path)) != signature:
+                self.set_value(tuple(path), value)
+            return {"$evidence": "files.jsonl", "bytes": len(text.encode("utf-8"))}
+        return copy.deepcopy(value)
+
+    def _take_summary(self, values):
+        self._has_summary = True
+        for key, value in values.items():
+            if self._is_file and self._structured and key in self._file_row_keys:
+                # The FILE row is authoritative for its own keys, including
+                # original refreshed/partial_section scalars. Its non-list
+                # evidence is already stored by that row, not in another set.
+                continue
+            if key == _WRITER_SUMMARY_MARKER:
+                continue
+            if isinstance(value, list) and self._structured:
+                if key in _RECORD_PREVIEW_CAPS:
+                    self._previews[key] = copy.deepcopy(value[:_RECORD_PREVIEW_CAPS[key]])
+                    self._preview_totals[key] = len(value)
+                # Lists supplied here already live in row/item evidence. Empty
+                # present_paths has no item to carry its presence.
+                if not value and key == "present_paths":
+                    self.set_value(("result_summary", key), [])
+                elif key not in _STRUCTURED_TAIL_KEYS and key not in _RECORD_PREVIEW_CAPS:
+                    self.set_value(("result_summary", key), value)
+                continue
+            if self._structured and key in _STRUCTURED_TAIL_KEYS:
+                continue
+            self._summary_values[key] = self._bounded_value(("result_summary", key), value)
+
+    def _take_file_row_summary(self, row):
+        """Point large/nested FILE evidence at its existing row, never duplicate it."""
+        self._has_summary = True
+        self._file_row_keys = set(row) - {"snapshot", "analysis_inputs"}
+        for key, value in row.items():
+            if key in {"snapshot", "analysis_inputs"} or isinstance(value, (list, tuple)):
+                continue
+            encoded = _compact_evidence(value).encode("utf-8")
+            if key not in _INLINE_SUMMARY_KEYS and (len(encoded) > _MOVE_VALUE_BYTES or _contains_carto_tail(value)):
+                self._summary_values[key] = {"$evidence": "files.jsonl", "bytes": len(encoded)}
+            else:
+                self._summary_values[key] = copy.deepcopy(value)
+
+    def _warning_display(self, values):
+        display = list(self._head.get("warnings") or [])
+        seen = {_compact_evidence(value) for value in display}
+        for value in values or ():
+            key = _compact_evidence(value)
+            if key not in seen and len(display) < 200:
+                display.append(copy.deepcopy(value))
+                seen.add(key)
+        self._head["warnings"] = display
+
+    def update_head(self, **changes):
+        """Merge small head changes; preserve current on-disk foreign keys."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            values = changes.pop("result_summary", None)
+            for key, value in changes.items():
+                if key in {"record_layout", "evidence", "in_flight", "_pending_evidence"}:
+                    continue
+                if key == "progress" and isinstance(value, Mapping):
+                    value = {**(self._head.get("progress") or {}), **value}
+                if key == "warnings" and isinstance(value, list):
+                    # Display only; the accumulator/evidence carries all entries.
+                    self._head["warning_count"] = changes.get("warning_count", len(value))
+                    value = value[:200]
+                self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} else
+                                   self._bounded_value((key,), value))
+            if isinstance(values, Mapping):
+                self._take_summary(values)
+            return self._write_record()
+
+    def set_in_flight(self, row):
+        """Persist only the interrupted placeholder, never its working evidence."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            self._in_flight = None if row is None else {
+                key: copy.deepcopy(row[key]) for key in ("file", "file_node_id") if key in row}
+            if self._in_flight is not None:
+                self._in_flight.update(status="failed", changed=False, findings=[], warnings=[], events=[],
+                    error="File attempt interrupted before completion", base_lines=self._lines["files"])
+            self._head["progress"] = {**(self._head.get("progress") or {}),
+                                      "current_file": row.get("file") if row is not None else None}
+            return self._write_record()
+
+    def append_file_row(self, row, *, section="files", delta=None, nodes_reflected=None):
+        """Append one final row, account once, then publish its small summary."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            receipt_count = nodes_reflected
+            if receipt_count is None and "node_outcomes" in row:
+                receipts = row["node_outcomes"]
+                receipt_count = len(receipts or ()) if isinstance(receipts, (list, tuple)) else self.accumulator.reflected_nodes(row.get("file"))
+            stored, proj = _store_carto_row(row, null_keys=("node_outcomes",) if receipt_count is not None else ())
+            line = {"k": "row", "sec": section, "row": stored}
+            if receipt_count is not None:
+                line["nodes"] = receipt_count
+            if delta is not None:
+                line["delta"] = delta
+            if proj is not None:
+                line["proj"] = proj
+            landed = self._append("files", line)
+            self._structured = True
+            self._summary_values = {key: value for key, value in self._summary_values.items()
+                                    if key not in _STRUCTURED_TAIL_KEYS and not isinstance(value, list)}
+            self.accumulator.put(row, section=section, delta=delta, nodes_reflected=receipt_count)
+            self._warning_display(row.get("warnings"))
+            self._warning_display(((delta or {}).get("extend") or {}).get("warnings"))
+            if self._is_file and section == "files":
+                self._take_file_row_summary(row)
+            if self._in_flight is not None and canonical_carto_file(self._in_flight.get("file")) == canonical_carto_file(row.get("file")):
+                self._in_flight = None
+            saved = self._write_record()
+            return landed and saved
+
+    def append_node_rows(self, rows):
+        """Append returned receipt lines before one record write; keep no list."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            landed = True
+            for entry in rows:
+                line = {"k": "node", "file": entry["file"], "row": entry["row"]}
+                landed = self._append("nodes", line) and landed
+                self.accumulator.put_nodes([line])
+                self._structured = True
+            saved = self._write_record()
+            return landed and saved
+
+    def append_item(self, key, value):
+        """Append a complete run item; the next boundary publishes its counts."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            landed = self._append("files", {"k": "item", "key": key, "v": value})
+            if key == "run_warnings":
+                self.accumulator.add_run_warning(value)
+                self._warning_display([value])
+            elif key == "run_events":
+                self.accumulator.add_run_event(value)
+            elif key in _RECORD_PREVIEW_CAPS:
+                self._preview_totals[key] = self._preview_totals.get(key, 0) + 1
+                preview = self._previews.setdefault(key, [])
+                if len(preview) < _RECORD_PREVIEW_CAPS[key]:
+                    preview.append(copy.deepcopy(value))
+            return landed
+
+    def set_value(self, key, value):
+        """Append one last-wins complete value, without a record rewrite."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            if key == "phase8_envelope":
+                self.accumulator.set_phase8(value)
+                self._warning_display(value.get("warnings"))
+            path = key if isinstance(key, tuple) else ("result_summary", key)
+            encoded = _compact_evidence(value).encode("utf-8")
+            self._moved_values[path] = hashlib.sha256(encoded).hexdigest()
+            if key != "phase8_envelope":
+                target = self._head if len(path) == 1 else self._summary_values
+                self._has_summary = self._has_summary or len(path) > 1
+                target[path[-1]] = {"$evidence": "files.jsonl", "bytes": len(encoded)} if len(encoded) > _MOVE_VALUE_BYTES else copy.deepcopy(value)
+            return self._append("files", {"k": "set", "key": list(key) if isinstance(key, tuple) else key, "v": value})
+
+    def summary(self, *, infrastructure_error=None, cancelled=False):
+        """Transient marked writer outcome; no tail rows or full run lists."""
+        result = {key: value for key, value in self._summary_values.items()
+                  if not self._structured or key not in _STRUCTURED_TAIL_KEYS}
+        if self._structured:
+            if infrastructure_error is None:
+                infrastructure_error = self._summary_values.get("infrastructure_error")
+            cancelled = bool(cancelled or self._summary_values.get("cancelled"))
+            aggregates = self.accumulator.outcome(infrastructure_error=infrastructure_error, cancelled=cancelled)
+            result.update(aggregates)
+            result.update(copy.deepcopy(self._previews))
+            totals = {**result.get("preview_totals", {}), **self._preview_totals}
+            if totals:
+                result["preview_totals"] = totals
+            result[_WRITER_SUMMARY_MARKER] = True
+        return result
+
+    def _record_payload(self):
+        result = dict(self._head)
+        result["record_layout"] = CARTO_JOB_RECORD_LAYOUT_V2
+        result["in_flight"] = copy.deepcopy(self._in_flight)
+        summary = self.summary()
+        summary.pop(_WRITER_SUMMARY_MARKER, None)
+        if self._is_file and self._structured:
+            # Only the saved FILE summary preserves its original scalar keys;
+            # the transient marked summary carries component classification.
+            summary.update(self._summary_values)
+        if self._structured:
+            summary = {key: value for key, value in summary.items() if key not in _STRUCTURED_TAIL_KEYS}
+            for key, value in list(summary.items()):
+                if not (isinstance(value, dict) and "$evidence" in value):
+                    summary[key] = self._bounded_value(("result_summary", key), value)
+        if summary or self._has_summary or self._structured:
+            result["result_summary"] = summary
+        # Large values may just have appended set lines. Snapshot counters
+        # afterwards so this same boundary reports every landed line.
+        result["evidence"] = {"files": {"path": "files.jsonl", "rows": self._rows["files"],
+            "lines": self._lines["files"], "bytes": self._bytes["files"],
+            "pending": sum(entry[0] == "files" for entry in self._pending)},
+            "nodes": ({"path": "nodes.jsonl", "rows": self._rows["nodes"], "bytes": self._bytes["nodes"]}
+                      if self._rows["nodes"] or any(entry[0] == "nodes" for entry in self._pending) else None)}
+        result.update(carto_job_outcome(result))
+        return result
+
+    def _write_record(self):
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK, merge_write_carto_job_status
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if self._cleared():
+                return False
+            try:
+                current = read_carto_job_record_head(self.path)
+            except (OSError, ValueError):
+                current = {}
+            payload = {**current, **self._record_payload()}
+            if isinstance(current.get("progress"), Mapping):
+                payload["progress"] = {**current["progress"], **(payload.get("progress") or {})}
+            payload.update(carto_job_outcome(payload))
+            selected = {}
+            saved = merge_write_carto_job_status(self.path, payload, _record_out=selected)
+            self._last_payload = selected or payload
+            if selected:
+                self._head["status"] = selected.get("status")
+                self._head["warnings"] = selected.get("warnings", [])
+            return saved
+
+    def pending_evidence_lines(self):
+        """Decoded complete pending data for tests/explicit detail, never a run read."""
+        return {name: [json.loads(entry[1]) for entry in self._pending if entry[0] == name]
+                for name in ("files", "nodes")}
+
+    def finalize(self, payload):
+        """Retry pending lines once, publish terminal summary, return its proof."""
+        from .config import _CARTO_JOB_STATUS_WRITE_LOCK
+        with _CARTO_JOB_STATUS_WRITE_LOCK:
+            if not self._cleared():
+                self._retry_pending()
+            saved = self.update_head(**payload)
+            result = dict(self._last_payload) if self._last_payload is not None else self._record_payload()
+            result["path"] = str(self.path)
+            if not saved:
+                result["status_write_error"] = "Could not persist terminal Cartographer record"
+            if self._pending:
+                result["_pending_evidence"] = {name: [entry[1] for entry in self._pending if entry[0] == name]
+                                               for name in ("files", "nodes")}
+                for entry in self._pending:
+                    identity = entry[3] or "run evidence"
+                    if identity not in self._pending_warned:
+                        _LOG.warning("Cartographer terminal evidence for %s remains pending in memory until restart", identity)
+                        self._pending_warned.add(identity)
+            return result

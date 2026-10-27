@@ -431,6 +431,76 @@ def test_frozen_markdown_source_stitches_to_its_source():
 
 
 # ---------------------------------------------------------------------------
+# The writer counterpart: ``--check``'s second half, proven without writing
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("fixture", [
+    "folder_refresh_trim", "mixed_folder", "bulk_receipts_synthetic",
+    "bulk_apply", "markdown_generate",
+])
+def test_committed_writer_counterpart_matches_the_independent_builder(fixture):
+    """Q4: every fixture's committed ``writer.record.json`` is reproducible.
+
+    ``build_fixtures.py --check`` verifies the counterpart bytes as well as the
+    frozen G2 pair, without rewriting any original: this proves that half in
+    memory.  The counterpart carries B5's exact ``warning_count`` and Q4(4)'s
+    row-line hint, and the builder never imports the writer it predicts.
+    """
+    builder = _builder()
+    text = builder.writer_counterpart_text(fixture)
+    if text is None:
+        pytest.skip(f"fixture source missing: {fixture}")
+    path = FIXTURE_ROOT / fixture / "writer.record.json"
+    assert path.exists(), f"no writer counterpart for {fixture}"
+    assert path.read_text(encoding="utf-8") == text
+    counterpart = json.loads(text)
+    assert counterpart["warning_count"] == counterpart["result_summary"]["warnings_total"]
+    assert counterpart["evidence"]["files"]["rows"] == builder._row_line_count(
+        builder.fixture_inputs(fixture)["sidecar"])
+    source = (FIXTURE_ROOT / "build_fixtures.py").read_text(encoding="utf-8")
+    assert "import carto_job_record" not in source
+    assert "from workflowy_mcp.carto_job_record" not in source
+    assert "CartoJobRecord(" not in source
+
+
+def test_committed_writer_counterpart_differs_only_by_q4_rules():
+    """Q4: the counterpart corrects exactly the ruled values, nothing else.
+
+    Every fixture's counterpart differs from the frozen reader record only by
+    B5's ``warning_count``/``warnings`` head fields (a folder record carries
+    neither), the Markdown row-line hint and the interrupted bulk summary that
+    Q4(3) re-derives from the landed rows and receipts.  No other value, sidecar
+    byte or original record may move -- the reader fixtures stay the frozen G2
+    ones.
+    """
+    def flat(value, prefix=""):
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, dict):
+                out.update(flat(item, f"{prefix}{key}."))
+            else:
+                out[f"{prefix}{key}"] = item
+        return out
+
+    expected_diffs = {
+        "folder_refresh_trim": {"warning_count", "warnings"},
+        "mixed_folder": {"warning_count", "warnings"},
+        "bulk_receipts_synthetic": {
+            "warning_count", "warnings", "result_summary.files_changed",
+            "result_summary.files_changed_total", "result_summary.preview_totals.files_changed",
+            "result_summary.successful", "result_summary.summary_line"},
+        "markdown_generate": {"evidence.files.rows"},
+        "bulk_apply": set(),
+    }
+    for fixture, allowed in expected_diffs.items():
+        folder = FIXTURE_ROOT / fixture
+        frozen = flat(json.loads((folder / "record.json").read_text(encoding="utf-8")))
+        counterpart = flat(json.loads((folder / "writer.record.json").read_text(encoding="utf-8")))
+        changed = {key for key in set(frozen) | set(counterpart)
+                   if frozen.get(key, "<absent>") != counterpart.get(key, "<absent>")}
+        assert changed <= allowed, (fixture, sorted(changed - allowed))
+
+
+# ---------------------------------------------------------------------------
 # The committed builder's own grammar (pure, no daemon): the /2 evidence
 # contract's edge cases §3.1 pins for the golden fixtures.
 # ---------------------------------------------------------------------------

@@ -16,6 +16,19 @@ the source is the record today's `save_summary` / `save_bulk_batch` /
 adds (§2.2's aggregates and previews, §2.3's outcome, §2.6's single store, the
 line grammar) is implemented here from the contract text, never imported.
 
+Two records per fixture
+-----------------------
+``record.json`` is the frozen G2 oracle the reader tests use; it is never
+rewritten to a newer rule.  ``writer.record.json`` beside it is the corrected
+oracle for the current G3 writer, built here and compared only against the
+writer's own output: B5's exact ``warning_count`` and its bounded display on
+every write, count-bounded previews inline (Q4(1)), the row-line hint counted
+across every evidence section (Q4(4)) and, for the interrupted synthetic bulk
+case, the up-to-date writer state over the landed rows and receipts (Q4(3)) --
+the frozen G2 crash record stays a reader-only fixture.  Per-fixture reasons are
+in ``WRITER_COUNTERPART_REASONS`` and ``writer_counterpart``'s docstring; the
+sidecars are shared by both records and are never rebuilt by the counterpart.
+
 Contract points this file implements
 ------------------------------------
 * §2.4 line grammar: one compact JSON object per line, ``\\n``-terminated.
@@ -77,6 +90,12 @@ PROJ_KEYS_KEY = "proj"
 EVIDENCE_FILE = "files.jsonl"
 NODES_FILE = "nodes.jsonl"
 EVIDENCE_PLACEHOLDER = "$evidence"
+# Q4: the writer's own oracle, built here beside the frozen G2 record.  The
+# original ``record.json``/sidecars stay untouched and keep serving the reader
+# tests; ``writer.record.json`` is the record the current G3 writer produces
+# (B5's exact ``warning_count``, Q4(4)'s row-line hint, count-bounded previews
+# inline, and the up-to-date bulk stop state).  See ``writer_counterpart``.
+WRITER_RECORD_FILE = "writer.record.json"
 
 # WaveSpec §2.2 head order for summary-head/2.
 HEAD_ORDER_2 = (
@@ -107,6 +126,25 @@ PREVIEW_LIMITS = {"files_changed": 50, "errors": 20, "refresh_errors": 20,
 # the structured head, and an empty one keeps its presence with a `set` line.
 CF159_PREVIEW_LIMIT = 20
 B8_PREVIEW_KEYS = ("nexusignore_sources", "missing_paths")
+# The current writer's own preview caps (§2.2): a counterpart must use the caps
+# of the record it predicts.  They differ from the G2 builder's only for the B8
+# folder lists (50, not 20), and no frozen fixture reaches either bound.
+WRITER_PREVIEW_LIMITS = {"files_changed": 50, "errors": 20, "refresh_errors": 20,
+                         "findings_preview": 20,
+                         "nexusignore_sources": 50, "missing_paths": 50}
+# B5/CF-161: the head warning display is deduplicated and capped at 200.
+WRITER_WARNING_DISPLAY_LIMIT = 200
+# §2.7's accumulator owns these summary values; a counterpart recomputes them
+# from the landed evidence and never copies a component or G2 record value.
+WRITER_DERIVED_SUMMARY_KEYS = frozenset({
+    "status", "success", "cancelled", "successful", "failed", "skipped",
+    "partial_success", "changed", "findings_total", "findings_by_code",
+    "findings_truncated", "warnings_total", "warnings_by_type", "warnings_truncated",
+    "summary_line", "errors_total", "node_errors_total", "phase8_failed",
+    "files_changed_total", "events_total", "findings_by_severity", "phase8_summary",
+    "findings_preview", "files_changed", "preview_totals", "infrastructure_error",
+    "phase8",
+})
 SLIM_FINDING_KEYS = ("code", "severity", "message", "file", "line", "finding_id")
 # §2.2 large-value rule.
 MOVE_LIMIT = 4096
@@ -387,7 +425,7 @@ def new_aggregates(summary, rows, *, node_receipts=(), phase8=None):
     return aggregates
 
 
-def previews(summary, rows):
+def previews(summary, rows, *, limits=None):
     """§2.2's count-bounded previews and their exact totals.
 
     Honest key presence: a preview is emitted only for a list the producing
@@ -397,7 +435,11 @@ def previews(summary, rows):
     new and always present.  `present_paths` is NOT previewed: §2.2 keeps it
     out of the structured head entirely, and an empty one keeps its presence
     through a `set` line (see ``presence_sets``).
+
+    ``limits`` lets the writer counterpart use the writer's own caps
+    (:data:`WRITER_PREVIEW_LIMITS`); the G2 fixtures keep this builder's.
     """
+    limits = dict(limits or PREVIEW_LIMITS)
     values = {"findings_preview": [_slim_finding(finding)
                                    for finding in _composed_findings(rows, summary.get("phase8"))]}
     for key in ("files_changed", "errors", "refresh_errors") + B8_PREVIEW_KEYS:
@@ -405,7 +447,7 @@ def previews(summary, rows):
             values[key] = list(summary.get(key) or [])
     bounded, totals = {}, {}
     for key, value in values.items():
-        limit = PREVIEW_LIMITS.get(key, CF159_PREVIEW_LIMIT)
+        limit = limits.get(key, CF159_PREVIEW_LIMIT)
         bounded[key] = value[:limit]
         totals[key] = len(value)
     bounded["preview_totals"] = totals
@@ -841,6 +883,7 @@ def build_sidecar_from_sequence(records, *, kind="bulk", aggregate_inputs=()):
             "run": _run_level(final, bulk=(kind == "bulk")),
             "moved": moved, "presence_sets": presence, "sequence": sequence,
             "in_flight": in_flight,
+            "landed_rows": [copy.deepcopy(row) for row in seen_rows.values()],
             "derived_job_rows": JOB_ROW_PROVENANCE_NOTES[provenance_start:],
             "reinserted_keys": ROW_ORDER_NOTES[order_start:]}
 
@@ -991,7 +1034,7 @@ def build_sidecar(source, *, bulk=False, moved=None):
 
 
 def build_record(source, sidecar, *, files_name=EVIDENCE_FILE, nodes_name=NODES_FILE,
-                 moved=None, in_flight=None):
+                 moved=None, in_flight=None, preview_limits=None):
     """Build the `/2` record for one source record (§2.2 key order)."""
     summary = source.get("result_summary") or {}
     rows = _canonical_rows(source)
@@ -1003,7 +1046,7 @@ def build_record(source, sidecar, *, files_name=EVIDENCE_FILE, nodes_name=NODES_
         node_receipts=[receipt for _, receipt in sidecar.get("attributed") or []],
         phase8=phase8,
     )
-    preview_values = previews(summary, rows)
+    preview_values = previews(summary, rows, limits=preview_limits)
 
     record = {"record_layout": LAYOUT_2}
     outcome = derive_outcome(_with_aggregates(source, aggregate))
@@ -1060,6 +1103,249 @@ def _with_aggregates(source, aggregate):
     summary.update(aggregate)
     probe["result_summary"] = summary
     return probe
+
+
+# ---------------------------------------------------------------------------
+# The writer counterpart (`writer.record.json`): Q4's corrected oracle
+# ---------------------------------------------------------------------------
+def _row_line_count(sidecar) -> int:
+    """Q4(4): ``evidence.files.rows`` counts landed ``row`` lines, every section."""
+    return sum(1 for line in sidecar.get("files_lines") or ()
+               if json.loads(line).get("k") == "row")
+
+
+def writer_warning_display(source, sidecar):
+    """B5/CF-161: the writer's top-level ``warnings`` display for one replay.
+
+    The current writer keeps the component's own head warnings, appends each row
+    line's ``warnings`` and each ``run_warnings`` item in replay order,
+    deduplicates on the compact encoding and caps the display at 200.  A folder
+    run's G2 record carries no display at all, so this value is the
+    counterpart's own construction -- never a copy of writer output.
+    """
+    display, seen = [], set()
+
+    def add(values):
+        items = values if isinstance(values, list) else ([] if values is None else [values])
+        for value in items:
+            key = compact(value)
+            if key in seen:
+                continue
+            if len(display) >= WRITER_WARNING_DISPLAY_LIMIT:
+                return
+            seen.add(key)
+            display.append(copy.deepcopy(value))
+
+    add(source.get("warnings"))
+    for line in sidecar.get("files_lines") or ():
+        entry = json.loads(line)
+        if entry.get("k") == "row":
+            add((entry.get("row") or {}).get("warnings"))
+            add(((entry.get("delta") or {}).get("extend") or {}).get("warnings"))
+        elif entry.get("k") == "item" and entry.get("key") == "run_warnings":
+            add(entry.get("v"))
+        elif entry.get("k") == "set" and entry.get("key") == "phase8_envelope":
+            add((entry.get("v") or {}).get("warnings"))
+    return display
+
+
+def writer_warning_total(summary, source) -> int:
+    """B5/CF-161: the exact ``warning_count`` a ``/2`` write stores.
+
+    The status funnel takes the summary's exact ``warnings_total``, never the
+    capped or deduplicated display length.  A component that carries no total
+    falls back to the head count it arrived with (the funnel's own fallback).
+    """
+    total = summary.get("warnings_total")
+    if total is None:
+        total = source.get("warning_count")
+    return int(total or 0)
+
+
+def _receipt_base_rows(sidecar, landed_rows):
+    """§2.5: a file known only from receipts is the base row the batch composes.
+
+    The fold registers such a file as today's base row (``status: completed``,
+    ``changed`` from its receipt tally) with its receipts attached, and the
+    writer's accumulator holds the same key -- so an up-to-date stop record's
+    summary counts it.  A file that already has a row line is never repeated.
+    """
+    landed_files = {row.get("file") for row in landed_rows}
+    by_file = {}
+    for file_key, receipt in sidecar.get("attributed") or ():
+        by_file.setdefault(file_key, []).append(receipt)
+    bases = []
+    for file_key, receipts in by_file.items():
+        if file_key in landed_files:
+            continue
+        base = {
+            "file": file_key,
+            "status": "completed",
+            "changed": any(receipt.get("changed") and not receipt.get("error")
+                           for receipt in receipts),
+            "findings": [], "warnings": [], "events": [],
+            "node_outcomes": list(receipts),
+            "nodes_satisfied": sum(bool(receipt.get("satisfied")) for receipt in receipts),
+            "final_observation": False,
+        }
+        rejected = [receipt.get("error") or receipt.get("noop_reason") or "Node write not satisfied"
+                    for receipt in receipts if receipt.get("success") is False or receipt.get("error")]
+        if rejected:
+            base.update(status="failed", success=False, error=rejected[-1])
+        bases.append(base)
+    return bases
+
+
+def _up_to_date_stop_source(source, sidecar):
+    """Q4(3): the up-to-date writer state of a crash fixture, never its G2 copy.
+
+    The G2 bulk fixture is a READER-ONLY crash fixture: its summary was the
+    terminal-only composition of the rows that record held, while the writer's
+    accumulator publishes the landed rows and every returned receipt.  So the
+    counterpart composes its summary from the rows that landed in
+    ``files.jsonl`` plus each receipt-only base row (``_receipt_base_rows``),
+    keeps the component's non-derived scalars (its own counters, and the empty
+    run lists that carry presence), and leaves the crash head and the
+    ``in_flight`` placeholder alone.
+    """
+    landed = list(sidecar.get("landed_rows") or ())
+    rows = landed + _receipt_base_rows(sidecar, landed)
+    run = sidecar.get("run") or {}
+    summary = compose_source_summary(
+        rows, run_warnings=run.get("run_warnings") or (),
+        run_events=run.get("run_events") or ())
+    for key, value in (source.get("result_summary") or {}).items():
+        if key in WRITER_DERIVED_SUMMARY_KEYS or key in TAIL_KEYS_1 or key == "files":
+            continue
+        if isinstance(value, list) and value:
+            continue                     # complete in `item` lines, never re-supplied
+        summary[key] = copy.deepcopy(value)
+    derived = dict(source)
+    derived["result_summary"] = summary
+    return derived
+
+
+#: One line per corrected counterpart; the same reasons are in
+#: :func:`writer_counterpart`'s docstring and are printed by every build.
+WRITER_COUNTERPART_REASONS = {
+    "folder_refresh_trim": (
+        "B5: exact warning_count 6 and the 6-entry warning display the frozen G2 "
+        "record does not carry; the 7,543-byte findings_preview stays inline "
+        "(Q4(1)), so the 30 evidence lines / 930,786 bytes are unchanged"),
+    "mixed_folder": (
+        "B5: exact warning_count 2 and its 2-entry warning display; every other "
+        "value and the 25 evidence lines are unchanged"),
+    "bulk_receipts_synthetic": (
+        "Q4(3): the original is a reader-only crash fixture, so the counterpart is "
+        "the up-to-date writer state over its 7 landed rows and 7 receipts (the "
+        "interrupted file becomes the receipt-only base row), keeping the crash "
+        "head and placeholder; B5 adds warning_count 0"),
+    "bulk_apply": (
+        "B5: exact warning_count 1 and the display its head already carried; every "
+        "other value and the 5 evidence lines are unchanged"),
+    "markdown_generate": (
+        "Q4(4): the rows hint is 2 (primary and phase-8 row lines, not 1); B5 keeps "
+        "warning_count 2 and its display, and the 4 evidence lines are unchanged"),
+}
+
+
+def writer_counterpart(source, sidecar, *, bulk=False, in_flight=None):
+    """The ``/2`` record the CURRENT writer produces for one fixture's replay.
+
+    The frozen ``record.json`` is the G2 oracle and is never rewritten; this is
+    its corrected counterpart, built here (never from writer output) and used by
+    the G3 tests and by ``--check``.  Four Q4 rules ([ap:P0YV8T]):
+
+    * **B5/CF-161** applies to every ``/2`` write: ``warning_count`` is the exact
+      total (``result_summary.warnings_total``) and ``warnings`` is the deduped,
+      200-capped display -- the component's head warnings first, then row-line
+      and ``run_warnings`` entries in replay order.
+    * **Q4(1)**: count-bounded previews and aggregates stay inline whatever
+      their encoded size, so no preview ``set`` lines exist.
+    * **Q4(4)**: ``evidence.files.rows`` counts the ``row`` lines landed in every
+      section, a phase-8 row line included.
+    * **Q4(3)**: a crash fixture's counterpart is the up-to-date writer state
+      (``_up_to_date_stop_source``), with its crash head and placeholder kept.
+
+    Per-fixture reasons (also in ``WRITER_COUNTERPART_REASONS``):
+
+    * ``folder_refresh_trim`` -- B5: exact warning_count 6 and the 6-entry
+      display; the 7,543-byte ``findings_preview`` stays inline (Q4(1)), and the
+      30 evidence lines / 930,786 bytes are unchanged.
+    * ``mixed_folder`` -- B5: exact warning_count 2 and its 2-entry display.
+    * ``bulk_receipts_synthetic`` -- Q4(3): the original is reader-only; the
+      counterpart is the up-to-date writer state over the 7 landed rows and 7
+      receipts (the interrupted file is the receipt-only base row), keeping the
+      crash head and placeholder; B5 adds warning_count 0.
+    * ``bulk_apply`` -- B5: exact warning_count 1 and the display its head
+      already carried.
+    * ``markdown_generate`` -- Q4(4): the rows hint is 2 (primary and phase-8
+      row lines, not 1); B5 keeps warning_count 2 and its display.
+
+    ``bulk`` is accepted for symmetry with :func:`build_record`; the evidence
+    sidecar already decides which sections exist, so it does not change a value.
+    """
+    document = source
+    if in_flight is not None:
+        # A stop record is the state over what landed, never the terminal-only
+        # composition the G2 crash fixture froze.
+        source = _up_to_date_stop_source(source, sidecar)
+    moved = sidecar.get("moved") or moved_values(source)
+    summary = source.get("result_summary") or {}
+    head = dict(source)
+    head["warnings"] = writer_warning_display(document, sidecar)
+    head["warning_count"] = writer_warning_total(summary, document)
+    record = build_record(head, sidecar, moved=moved, in_flight=in_flight,
+                          preview_limits=WRITER_PREVIEW_LIMITS)
+    record["evidence"]["files"]["rows"] = _row_line_count(sidecar)
+    return record
+
+
+def fixture_inputs(name):
+    """The frozen input state one fixture build and ``--check`` need.
+
+    ``{"bulk", "document", "source", "sidecar", "moved", "in_flight"}``, or
+    ``None`` when the fixture's source is not captured yet.  ``source`` is the
+    final record of a capture, never a derived counterpart.
+    """
+    targets = fixture_targets()
+    if name not in targets:
+        return None
+    source_path, bulk = targets[name]
+    if not source_path.exists():
+        return None
+    document = load_source(source_path)
+    records = _capture_records(document)
+    if records is not None:
+        sidecar = build_sidecar_from_sequence(
+            records, kind=str(document.get("kind") or ("bulk" if records else "")),
+            aggregate_inputs=document.get("aggregate_inputs") or (),
+        )
+        source = records[-1]
+        moved = sidecar.get("moved") or moved_values(source)
+    else:
+        source = document
+        moved = moved_values(source)
+        sidecar = build_sidecar(source, bulk=bulk, moved=moved)
+    in_flight = document.get("in_flight") if isinstance(document, dict) else None
+    if in_flight is None and sidecar.get("in_flight"):
+        in_flight = sidecar["in_flight"]
+    if in_flight is not None:
+        in_flight = dict(in_flight)
+        if in_flight.get("base_lines") is None:
+            in_flight["base_lines"] = len(sidecar["files_lines"])
+    return {"bulk": bulk, "document": document, "source": source,
+            "sidecar": sidecar, "moved": moved, "in_flight": in_flight}
+
+
+def writer_counterpart_text(name):
+    """The exact committed ``writer.record.json`` text for one fixture, or None."""
+    inputs = fixture_inputs(name)
+    if inputs is None:
+        return None
+    return dump_record(writer_counterpart(
+        inputs["source"], inputs["sidecar"], bulk=inputs["bulk"],
+        in_flight=inputs["in_flight"]))
 
 
 # ---------------------------------------------------------------------------
@@ -1205,34 +1491,24 @@ def build_one(name, source_path: Path, bulk: bool, *, check=False, only=None):
     if not source_path.exists():
         print(f"MISSING {name}: no source at {source_path.relative_to(REPO_ROOT)}")
         return {"name": name, "missing": str(source_path.relative_to(REPO_ROOT))}
-    document = load_source(source_path)
-    records = _capture_records(document)
-    if records is not None:
-        source = records[-1]
-        sidecar = build_sidecar_from_sequence(
-            records, kind=str(document.get("kind") or ("bulk" if records else "")),
-            aggregate_inputs=document.get("aggregate_inputs") or (),
-        )
-        moved = sidecar.get("moved") or moved_values(source)
-    else:
-        source = document
-        moved = moved_values(source)
-        sidecar = build_sidecar(source, bulk=bulk, moved=moved)
-    in_flight = document.get("in_flight") if isinstance(document, dict) else None
-    if in_flight is None and sidecar.get("in_flight"):
-        in_flight = sidecar["in_flight"]
-    if in_flight is not None:
-        in_flight = dict(in_flight)
-        if in_flight.get("base_lines") is None:
-            in_flight["base_lines"] = len(sidecar["files_lines"])
+    inputs = fixture_inputs(name)
+    if inputs is None:
+        print(f"MISSING {name}: no source at {source_path.relative_to(REPO_ROOT)}")
+        return {"name": name, "missing": str(source_path.relative_to(REPO_ROOT))}
+    bulk = inputs["bulk"]
+    source, sidecar = inputs["source"], inputs["sidecar"]
+    moved, in_flight = inputs["moved"], inputs["in_flight"]
     record = build_record(source, sidecar, moved=moved, in_flight=in_flight)
-    if records is None and not any(json.loads(line).get("delta") for line in sidecar["files_lines"]):
+    counterpart = writer_counterpart(source, sidecar, bulk=bulk, in_flight=in_flight)
+    if _capture_records(inputs["document"]) is None and not any(
+            json.loads(line).get("delta") for line in sidecar["files_lines"]):
         # §2.6 round-trip pin on a single-row-per-file sidecar.  A captured
         # sequence proves the same property through the fold (a delta-aware
         # round trip); its stored rows are the JOB's rows, not the record's copy.
         roundtrip_row_check(source, sidecar, bulk=bulk)
     files_text = "".join(sidecar["files_lines"])
     record_text = dump_record(record)
+    counterpart_text = dump_record(counterpart)
 
     if name == LEGACY_TWIN:
         # No duplicated `/2` pair: the legacy source's counterpart IS the
@@ -1240,7 +1516,8 @@ def build_one(name, source_path: Path, bulk: bool, *, check=False, only=None):
         twin = FIXTURE_ROOT / "folder_refresh_trim"
         stale = []
         for path, text in ((twin / "record.json", record_text),
-                           (twin / EVIDENCE_FILE, files_text)):
+                           (twin / EVIDENCE_FILE, files_text),
+                           (twin / WRITER_RECORD_FILE, counterpart_text)):
             committed = path.read_text(encoding="utf-8") if path.exists() else None
             if committed != text:
                 stale.append(str(path.relative_to(REPO_ROOT)))
@@ -1250,7 +1527,8 @@ def build_one(name, source_path: Path, bulk: bool, *, check=False, only=None):
         return {"name": name, "stale": stale, "bytes": 0}
 
     out_dir = FIXTURE_ROOT / name
-    outputs = {out_dir / "record.json": record_text, out_dir / EVIDENCE_FILE: files_text}
+    outputs = {out_dir / "record.json": record_text, out_dir / EVIDENCE_FILE: files_text,
+               out_dir / WRITER_RECORD_FILE: counterpart_text}
     if bulk:
         outputs[out_dir / NODES_FILE] = "".join(sidecar["nodes_lines"])
     stale = []
@@ -1265,6 +1543,9 @@ def build_one(name, source_path: Path, bulk: bool, *, check=False, only=None):
     print(f"{'CHECK' if check else 'BUILT'} {name}: rows={sidecar['counts']['rows']} "
           f"nodes={sidecar['counts']['nodes']} lines={len(sidecar['files_lines'])} "
           f"bytes={size}{suffix}")
+    reason = WRITER_COUNTERPART_REASONS.get(name)
+    if reason:
+        print(f"   WRITER COUNTERPART ({WRITER_RECORD_FILE}): {reason}")
     for note in sidecar.get("derived_job_rows") or []:
         print(f"   JOB ROW PROVENANCE: derived, no captured aggregate input ({note})")
     for note in sidecar.get("reinserted_keys") or []:

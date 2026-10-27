@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from workflowy_mcp import carto_job_record as rec, carto_job_widget as widget, server as srv
+from workflowy_mcp import carto_job_record as rec, carto_job_widget as widget, server as srv, config as cfg
 
 
 class Socket:
@@ -22,6 +22,11 @@ class Socket:
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch, tmp_path):
+    # G3 cleared identities last for a daemon lifetime. These independent GC
+    # fixtures reuse ids under different tmp directories, so give each test
+    # its own lifetime state instead of suppressing a later fixture's create.
+    for name in ("_CARTO_CLEARED_JOB_IDS", "_CARTO_CLEARED_JOB_PATHS", "_CARTO_CLEARED_WRITE_LOGGED"):
+        monkeypatch.setattr(cfg, name, set(), raising=False)
     for name in ("_carto_startup_failed_jobs", "_carto_final_obligations", "_carto_inprocess_tasks", "_carto_job_controls", "_jobs"):
         monkeypatch.setattr(srv, name, {})
     monkeypatch.setattr(srv, "_governance_holds", lambda: ())

@@ -5,10 +5,18 @@ a `summary-head/2` record plus the append-only evidence sidecars the layout
 puts next to it (`files.jsonl`, and `nodes.jsonl` for a bulk job), produced from
 a frozen *source* record in today's layout by [`build_fixtures.py`](build_fixtures.py).
 
-The fixtures are **byte oracles**: the production writer (G3's `CartoJobRecord`)
-must reproduce the rows, the line bytes and the record's values exactly (record
-timestamps excepted).  For that reason `build_fixtures.py` contains its own
-implementation of §2.2-§2.6 and never imports the writer.
+Each directory has two record oracles: the original `record.json` stays a G2
+reader fixture, while `writer.record.json` is the independently built G3 writer
+counterpart (Q4, [ap:P0YV8T]). The writer reproduces the original sidecar bytes
+and its counterpart's record values exactly, timestamps excepted. The builder
+never imports or calls the writer. `--check` verifies both record oracles.
+
+The counterparts add B5's exact warning total/display, count every landed row
+section (Markdown's hint is 2), and keep count-bounded previews inline. The
+synthetic interrupted-bulk original remains reader-only: append → record order
+publishes receipts before a normal boundary, so its stale crash head is not a
+finalized writer oracle; its counterpart counts the landed rows/receipts while
+keeping the placeholder. No original source, record or evidence bytes change.
 
 ## Layout
 

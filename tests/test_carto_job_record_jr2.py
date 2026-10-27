@@ -646,7 +646,7 @@ def _is_problem(row):
 # ---------------------------------------------------------------------------
 
 def test_startup_mark_preserves_an_existing_v2_record_and_its_evidence(tmp_path, monkeypatch):
-    """Q1: an already-/2 record is marked in place, never re-laid as /1.
+    """Q1 + Q4/B5: preserve /2 and evidence; materialize exact warning fields.
 
     Would fail before: the funnel lays every rewrite out as summary-head/1, so
     a /2 record loses its layout and its evidence reassembly after a restart.
@@ -667,13 +667,17 @@ def test_startup_mark_preserves_an_existing_v2_record_and_its_evidence(tmp_path,
     assert after_file["evidence"] == before_file["evidence"]
     assert after_file["in_flight"] == before_file["in_flight"]
     assert after_file["result_summary"] == before_file["result_summary"]
+    # Q4(2): B5 postdates the frozen G2 fixtures and applies even to the
+    # startup mark. Exactly these two presentation fields may be added/capped.
+    assert after_file["warning_count"] == before_file["result_summary"]["warnings_total"]
+    assert after_file["warnings"] == (before_file.get("warnings") or [])[:200]
     assert (side / "files.jsonl").read_bytes() == before_bytes, "the mark rewrote evidence"
     assert after_file["status"] == "failed" and after_file["error_kind"] == "daemon_restarted"
     assert after_file["error"] == mark["error"] and after_file["error_extra"] == mark["error_extra"]
     assert after_file["path"] == str(path)
 
     after_detail = _pure_detail(path)
-    allowed = set(mark) | {"path", *FACETS}
+    allowed = set(mark) | {"path", *FACETS, "warning_count", "warnings"}
     changed = {key for key in set(before_detail) | set(after_detail)
                if before_detail.get(key) != after_detail.get(key)}
     assert changed <= allowed, f"the mark changed more than its own keys: {sorted(changed - allowed)}"

@@ -244,6 +244,27 @@ def _select_carto_status(disk_status: str, incoming_status: str) -> str:
 
 
 _CARTO_JOB_STATUS_WRITE_LOCK = threading.RLock()
+_CARTO_CLEARED_JOB_IDS: set[str] = set()
+_CARTO_CLEARED_JOB_PATHS: set[str] = set()
+_CARTO_CLEARED_WRITE_LOGGED: set[str] = set()
+
+
+def mark_carto_job_cleared(job_file, job_id) -> None:
+    """Remember a deleted history identity under the status lock; no tombstone."""
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
+        _CARTO_CLEARED_JOB_IDS.add(str(job_id))
+        _CARTO_CLEARED_JOB_PATHS.add(os.path.normcase(os.path.abspath(os.fspath(job_file))))
+
+
+def is_carto_job_cleared(job_file, job_id=None) -> bool:
+    """Late presentation writes must not recreate a cleared record or folder."""
+    with _CARTO_JOB_STATUS_WRITE_LOCK:
+        path = os.path.normcase(os.path.abspath(os.fspath(job_file)))
+        cleared = path in _CARTO_CLEARED_JOB_PATHS or str(job_id) in _CARTO_CLEARED_JOB_IDS
+        if cleared and path not in _CARTO_CLEARED_WRITE_LOGGED:
+            _CARTO_CLEARED_WRITE_LOGGED.add(path)
+            logging.getLogger(__name__).info("Skipping late write for cleared Cartographer job %s (%s)", job_id, job_file)
+        return cleared
 
 # HEAD-FIRST JOB RECORDS (2026-10-26, job-list fix [ap:FK5O8K]). A folder
 # refresh keeps per-file evidence in result_summary (tens of MB for ~500
@@ -276,15 +297,15 @@ _CARTO_JOB_HEAD_FIRST_WINDOW = 64 * 1024
 #   role=carto_job_record_layout(payload),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Orders /1 records summary-first with their compact evidence tail; the funnel may preserve an already-/2 record on startup rewrite with evidence and in_flight before result_summary. Values and unknown keys stay untouched; new records remain /1 at G2.,
+#   comment=Orders old records summary-first with their compact evidence tail and explicitly marked /2 records as all-head summaries with evidence and in_flight before result_summary; unknown keys and values stay untouched.,
 # ]
 def carto_job_record_layout(payload: dict[str, Any], *, preserve_v2: bool = False) -> dict[str, Any]:
-    """Order a record; only an already-/2 rewrite may preserve /2 at G2.
+    """Order an explicit /2 record, preserving /2 on a startup rewrite too.
 
-    Q1 ([ap:0SNJXU]): the startup mark must not turn an existing sidecar-backed
-    record into /1. Admission and every new record still use the /1 layout.
-    ``preserve_v2`` is supplied only by the funnel after its on-disk read.
+    An unmarked/legacy record still becomes /1; G3 adds the writer capability,
+    not a production caller. ``preserve_v2`` retains Q1's existing-/2 rewrite.
     """
+    preserve_v2 = preserve_v2 or payload.get("record_layout") == "summary-head/2"
     layout = "summary-head/2" if preserve_v2 else CARTO_JOB_RECORD_LAYOUT
     record: dict[str, Any] = {"record_layout": layout}
     head_keys = (_CARTO_JOB_RECORD_HEAD_KEYS if not preserve_v2 else (
@@ -426,21 +447,28 @@ def read_carto_job_record_head(job_file: str | os.PathLike[str]) -> Any:
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Under the existing status RLock keeps sticky precedence and legacy warning accumulation; writes /1 for new and old records but preserves an already-/2 startup rewrite without opening evidence. Reuses governance's one replace retry loop; no new record creates /2 at G2.,
+#   comment=The one status funnel keeps sticky precedence under its existing RLock, suppresses cleared identities and caps every /2 warning display at 200 with its exact total. Explicit /2 records stay all-head, old records keep /1 compact tails, and replacement uses governance's one retry loop; never reads evidence.,
 # ]
-def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
+def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any], *, _record_out=None) -> bool:
     """Best-effort atomic CARTO status merge under the existing data-writer lock.
 
     Persisted precedence is exact: failed/cancelled are sticky; warnings beat
     completed/non-terminal writes; completed beats non-terminal writes; and
     cancelling beats every non-terminal write. Loop-owned control supplies
     current task truth independently of this presentation transaction.
-    Reads only head keys for precedence/warnings. Evidence stays complete in a
-    compact tail; only a replace collision enters governance's shared retry.
+    Reads only head keys for precedence/warnings. Old evidence stays in its
+    compact tail; /2 evidence belongs to the job's append-only streams. Every
+    /2 write caps the display, including the first; warning_count is the exact
+    warnings_total, never the capped or deduplicated display length (B5).
+    Only a replace collision enters governance's shared retry.
     Returns False instead of raising, logging a failed write.
+    The job-owned writer may receive the selected small record in _record_out,
+    avoiding a third confirming read or a second status/warning implementation.
     """
     with _CARTO_JOB_STATUS_WRITE_LOCK:
         job_path = Path(job_file)
+        if is_carto_job_cleared(job_path, payload.get("id")):
+            return False
 
         # Re-read current on-disk state (best-effort; absent/corrupt => no sticky).
         on_disk: dict[str, Any] | None = None
@@ -493,6 +521,31 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
                 payload["warnings"] = merged
                 payload["warning_count"] = len(merged)
 
+        preserve_v2 = bool(payload.get("record_layout") == "summary-head/2" or
+                           (on_disk is not None and on_disk.get("record_layout") == "summary-head/2"))
+        if preserve_v2:
+            payload = dict(payload)
+            incoming = payload.get("warnings")
+            incoming = incoming if isinstance(incoming, list) else []
+            previous = (on_disk or {}).get("warnings")
+            previous = previous if isinstance(previous, list) else []
+            display, seen = [], set()
+            for warning in previous + incoming:
+                key = json.dumps(warning, sort_keys=True, default=str)
+                if key not in seen:
+                    seen.add(key)
+                    if len(display) < 200:
+                        display.append(warning)
+            summary = payload.get("result_summary")
+            summary = summary if isinstance(summary, dict) else {}
+            total = summary.get("warnings_total")
+            if total is None:
+                total = max(int(payload.get("warning_count") or 0),
+                            int((on_disk or {}).get("warning_count") or 0), len(seen))
+            payload.update(warnings=display, warning_count=total)
+            from .carto_job_record import carto_job_outcome
+            payload.update(carto_job_outcome(payload))
+
         # Atomic write: temp file in the same dir + os.replace so readers never
         # observe a partially-written file. Head-first, so the widget's job
         # list reads the summary without decoding the per-file evidence.
@@ -500,8 +553,9 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
             job_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.{__import__('uuid').uuid4().hex}.tmp")
             with tmp_path.open("w", encoding="utf-8") as jf:
-                preserve_v2 = bool(on_disk is not None and on_disk.get("record_layout") == "summary-head/2")
                 record = carto_job_record_layout(payload, preserve_v2=preserve_v2)
+                if _record_out is not None:
+                    _record_out.update(record)
                 summary = record.get("result_summary")
                 tail = ({key: value for key, value in summary.items() if key in CARTO_RESULT_SUMMARY_TAIL_KEYS}
                         if isinstance(summary, dict) and not preserve_v2 else {})

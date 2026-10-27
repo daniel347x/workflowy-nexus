@@ -1071,7 +1071,7 @@ BASE_PINS = {
     # detail handler and the legacy front. Measured once at the JR2 G2
     # tree; each keeps an independent mutation cell.
     "server:algorithm:_carto_list_jobs_poll": "09101eed54481a6bb88661f330613da9edde85437f4ebca456f5cbfc4129217f",
-    "server:algorithm:_delete_carto_job_json_if_unclaimed_locked": "bca6d56cd30187cc27a67987de567e4587f21167a8e5b042c9c259c6918800c4",
+    "server:algorithm:_delete_carto_job_json_if_unclaimed_locked": "48f2f0a2cb57abff448b5da979bd6812f134543e9bcb6026daa60a43e5766836",
     "server:algorithm:_find_carto_job_on_disk": "86bb6053fcd7b299a220b540bb6335d51e1a5e17809d4c658a100151584d623c",
     "server:algorithm:_gc_carto_jobs": "a38de89852a2712771280674cde3ae1fc60f0bb61a578f835b3f7c22116e6ac5",
     "server:algorithm:_handle_carto_job_detail": "8b4df1a059939f2829cd8b86fbd67900e1c56b191164e5b2c02dcb8d76d45610",

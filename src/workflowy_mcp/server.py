@@ -1680,7 +1680,7 @@ def _delete_carto_job_json_if_unclaimed_locked(
     protected_ids=frozenset(),
     protected_paths=frozenset(),
 ) -> bool:
-    """Delete one terminal job JSON while the status-writer RLock is held."""
+    """Delete terminal history and remember its id under the status-writer RLock."""
 
     protected_key = os.path.normcase(os.path.abspath(str(job_path)))
     if str(job.get("id") or job_path.stem) in protected_ids or protected_key in protected_paths:
@@ -1700,6 +1700,8 @@ def _delete_carto_job_json_if_unclaimed_locked(
     except Exception as exc:
         diagnostic(f"Failed to delete terminal job JSON '{job_path}': {exc}")
         return False
+    from .config import mark_carto_job_cleared
+    mark_carto_job_cleared(job_path, current_job.get("id") or job.get("id") or job_path.stem)
     return True
 
 
