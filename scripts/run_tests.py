@@ -47,7 +47,7 @@ Every pytest pass also records all rounded setup/call/teardown durations in the
 log and in `test_durations_s` / `file_durations_s`, grouped by pass. File totals
 are inclusive worker-seconds, NOT the parallel pass's elapsed wall time; the
 existing `duration_parallel_s` / `duration_tail_s` fields measure that. The five
-slowest files in each pass are printed after the receipt.
+slowest files in each pass are printed before the unchanged final receipt line.
 
 The ext4 clone mirrors the repo by construction: its file list comes from
 `git ls-files -co --exclude-standard` — the same set the receipt's `tree_hash`
@@ -1084,18 +1084,18 @@ def main(argv: list[str] | None = None) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(log_text, encoding="utf-8")
     receipt_path = archive_run(repo, receipt, log_text, keep=args.keep)
-    print(
-        f"==> receipt {repo / RECEIPT_REL} | window {receipt_path.name} | "
-        f"{counts['passed']} passed, "
-        f"{counts['failed']} failed, {counts['errors']} errors, "
-        f"{counts['skipped']} skipped | exit {pytest_exit} | {duration_s}s"
-    )
     for label, durations in file_durations_s.items():
         if durations:
             slowest = sorted(durations.items(), key=lambda item: (-item[1], item[0]))[:5]
             print(f"==> slowest files ({label}, summed phase seconds): " + "; ".join(
                 f"{path} {seconds:.2f}s" for path, seconds in slowest
             ))
+    print(
+        f"==> receipt {repo / RECEIPT_REL} | window {receipt_path.name} | "
+        f"{counts['passed']} passed, "
+        f"{counts['failed']} failed, {counts['errors']} errors, "
+        f"{counts['skipped']} skipped | exit {pytest_exit} | {duration_s}s"
+    )
     if lock_fd is not None:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
     return 0 if pytest_exit == 0 else 1

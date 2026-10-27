@@ -740,7 +740,9 @@ def test_main_files_mixed_py_and_js_partitions_targets(
     assert receipt["test_durations_s"]["parallel"] == {
         "tests/test_a.py::test_one": 0.03, "tests/test_a.py::test_two": 0.0,
     }
-    assert "slowest files (parallel, summed phase seconds)" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "slowest files (parallel, summed phase seconds)" in output
+    assert output.strip().splitlines()[-1].startswith("==> receipt ")
 
 
 def test_main_files_js_without_node_fails_closed(
