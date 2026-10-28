@@ -198,7 +198,7 @@ async def test_finalization_failures_preserve_primary_and_cleanup_authority(real
     import json
     import threading
     from pathlib import Path
-    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline, config
     from workflowy_mcp import carto_job_runtime as job_runtime
     from workflowy_mcp import mutation_locks as locks
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
@@ -251,9 +251,9 @@ async def test_finalization_failures_preserve_primary_and_cleanup_authority(real
             kwargs["write_tombstone"] = False
         return await finalize(*args, **kwargs)
     monkeypatch.setattr(env.server, "finalize_claim_async", observed_finalize)
-    original_writer = env.server.merge_write_carto_job_status
+    original_writer = config.merge_write_carto_job_status
     job_file = None
-    def terminal_writer(path, payload):
+    def terminal_writer(path, payload, **kwargs):
         if job_file is not None and str(path) == job_file and payload.get("status") == "failed":
             if failure == "status-false":
                 terminal_status_failed.append(True)
@@ -261,7 +261,10 @@ async def test_finalization_failures_preserve_primary_and_cleanup_authority(real
             if failure == "status-raise":
                 terminal_status_failed.append(True)
                 raise OSError("D06 terminal row is read-only")
-        return original_writer(path, payload)
+        return original_writer(path, payload, **kwargs)
+    # G4's registered writer imports the same funnel from config; legacy kinds
+    # retain the server alias. Inject at both references, never bypass the test.
+    monkeypatch.setattr(config, "merge_write_carto_job_status", terminal_writer)
     monkeypatch.setattr(env.server, "merge_write_carto_job_status", terminal_writer)
     if _probe("CUT2B_NEUTRALIZE_PRIMARY_ERROR_MASK") and failure == "normalization":
         # A secondary normalization failure replaces the primary error text.
@@ -667,7 +670,7 @@ async def test_repeated_cancel_does_not_race_terminal_artifact_replace(real_job_
     loop = asyncio.get_running_loop()
     local = threading.local()
     original_replace = config.os.replace
-    original_writer = env.server.merge_write_carto_job_status
+    original_writer = config.merge_write_carto_job_status
     original_request = gov._write_task_cancellation_request
     requests, replacements = [], []
 
@@ -676,10 +679,10 @@ async def test_repeated_cancel_does_not_race_terminal_artifact_replace(real_job_
             send_entered.set()
             await send_release.wait()
     env.send_gate = held_send
-    def terminal_writer(path, payload):
+    def terminal_writer(path, payload, **kwargs):
         local.terminal = payload.get("status") == "cancelled"
         try:
-            return original_writer(path, payload)
+            return original_writer(path, payload, **kwargs)
         finally:
             local.terminal = False
     def replace(source, destination):
@@ -702,6 +705,7 @@ async def test_repeated_cancel_does_not_race_terminal_artifact_replace(real_job_
         if len(requests) == 2:
             loop.call_soon_threadsafe(repeat_written.set)
         return value
+    monkeypatch.setattr(config, "merge_write_carto_job_status", terminal_writer)
     monkeypatch.setattr(env.server, "merge_write_carto_job_status", terminal_writer)
     monkeypatch.setattr(config.os, "replace", replace)
     monkeypatch.setattr(gov, "_write_task_cancellation_request", cancellation_request)

@@ -31,15 +31,28 @@ not a new refusal.
 One final observation supplies mapping and findings; unreadable or unidentifiable
 outlines retain existing symbols, and identifiable failed Vue sections stay
 intact while healthy sections proceed. Optional alias/group cleanup exceptions
-are warning/repair data, not a reason to stop a usable refresh. U09's original
-component-ready delivery is history. **J-2 joins folder/terminal aggregation and
-R7:** every attempted file keeps its result, useful mixed work completes with
-warnings, and cancellation retains saved work. A caught mapper exception keeps
-its exact CPU-latch provenance as local data, including ordinary coded file errors;
-unattributed/typed run-wide errors
-remain failures. Only explicit satisfied/safe-absence noops allow single-F12
-follow-up refresh. J-3 joins bulk R4 and keeps real in-flight commit receipts
-on cancellation without changing successful-call counters or stop timing.
+are warning/repair data, not a reason to stop a usable refresh. A registered FILE
+refresh keeps its source JSON, journal and buffered trace only when the file
+changed, failed or was interrupted; an unchanged file leaves its evidence row,
+and the probe's `source_json_file` still names the artifact that was written.
+U09's original component-ready delivery is history. **J-2 joins folder/terminal
+aggregation and R7:** every attempted file keeps its result, useful mixed work
+completes with warnings, and cancellation retains saved work. FILE and FOLDER
+jobs use one registered writer for the `summary-head/2` record and complete
+`files.jsonl` rows; the accumulator updates summaries, and batch aggregation runs
+only when detail is requested. Full evidence is read through
+`system.job.status(job_id, view='detail')` pages. A run-list-derived terminal
+error is stored as a readable bounded preview plus `error_derivation`; complete
+detail rebuilds the original string from the complete error items, without a
+writer-side evidence read (Q6). Bulk and Markdown keep their previous writers
+until G5. Stored rows keep a
+planned outline as a null-or-count/digest `reconcile_children` marker, with
+finding anatomy and the existing public projection complete. A caught mapper
+exception keeps its exact CPU-latch provenance as local data, including ordinary
+coded file errors; unattributed/typed run-wide errors remain failures. Only
+explicit satisfied/safe-absence noops allow single-F12 follow-up refresh.
+J-3 joins bulk R4 and keeps real in-flight commit receipts on cancellation
+without changing successful-call counters or stop timing.
 J-4 joins Markdown R5/R6: observe the prior target, prepare the complete document
 in memory, publish once, then report the inline refresh separately. A local
 refresh failure retains committed disk and completes with warnings; exactly
@@ -70,7 +83,7 @@ TTL, heartbeat or cooldown pretends to close that race.
 
 | Operation | Observation/check cadence | Activation note |
 |---|---|---|
-| Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 preparation/retention and J-2 folder/terminal aggregation joined |
+| Refresh preparation | Full findings once per final file version, reusing the map/attachment snapshot; optional claimed C0→alias→groups, then one current read | J-1 preparation/retention and J-2 folder/terminal aggregation joined; FILE/FOLDER evidence lands in the one registered `summary-head/2` writer, read back whole through joined detail pages |
 | Writers (`tags.*`, sync, legacy, fix) | Target-local planning/after-state proof at each commit plus one final touched-file observation (fix: written files); no per-item full analysis in tags plans or repository-wide integrity gate | Tags aggregate all resolved files' final findings with per-beacon row subsets; fix aggregates written files' final findings with per-affected-id committed-row subsets and retains the acted-on finding; legacy/sync observation remains current disk after the writer |
 | F12+2 | Per-file final analysis, not per candidate; retain ordered node outcomes, actual commit receipts and follow-up refresh findings | J-3 joins protected bulk outcomes; satisfied noops may refresh but do not count as changed disk files; rejected nodes remain visible beside useful work |
 | F12+3 | Observe before mutation; prepare all heading/beacon/EOF bytes in memory; one atomic publication, then full phase8 findings | J-4 joins U08 and R6: publication, refusals, omissions/relocations and refresh outcomes stay separate; no retry or intermediate beacon-free write |

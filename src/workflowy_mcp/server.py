@@ -11371,7 +11371,7 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
 #   id=carto-runtime@task-terminal-payload,
 #   slice_labels=ra-carto-jobs,ra-logging,
 #   kind=ast,
-#   comment=Recovers switched jobs from their sole writer summary without reading rows, attributes exact mapper failures through its accumulator, and keeps legacy bulk/Markdown recovery and same-file phase8 attribution. Missing legacy saved work and typed lane/breaker failures remain honest failures.,
+#   comment=Appends the returned single-FILE row once and releases it at the exit, then recovers switched jobs from their sole writer summary without reading rows. Accumulator attribution and legacy bulk/Markdown recovery stay separate; missing legacy saved work and typed failures remain honest failures.,
 # ]
 async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
     """Retain saved work and exact local CPU attribution at one exit.
@@ -11384,6 +11384,9 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
     Switched jobs recover only their registered writer's summary and attribute
     CPU failures through its contribution summaries, never a rows list. Only a
     job without a writer reads its saved record; a read error is failure data.
+    A single-FILE return is appended here, before normalization, so internal
+    FILE callers still receive their complete working result. The runner's
+    owned outcome relinquishes that row after its append, not into the proof.
     Unattributed and named run-wide failures stay fatal; no exception/control
     crosses into the data worker.
     """
@@ -11391,6 +11394,17 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
     from .carto_job_record import record_for
     writer = record_for(spec.job_file, create=False)
     result = outcome.get("result")
+    if (writer is not None and writer._is_file and isinstance(result, Mapping)
+            and "file" in result and not result.get("_carto_writer_summary")):
+        from .client.api_client_nexus import _write_carto_file_artifact
+        row = outcome.pop("result") if isinstance(outcome, dict) else result
+        result = None
+        try:
+            result = await run_carto_cpu("terminal-file-row", _write_carto_file_artifact, "file-row", {
+                "path": str(spec.job_file), "row": row,
+            })
+        finally:
+            row = None
     saved_read_error = None
     if not isinstance(result, Mapping):
         if writer is not None:
@@ -11459,15 +11473,18 @@ async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobCont
 #   id=carto-runtime@terminal-payload-data,
 #   slice_labels=ra-carto-jobs,ra-logging,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Recognizes the explicit writer-summary marker and projects stops or exceptions through that same writer, never a batch aggregate; legacy bulk/Markdown keep their rows-based projection and unjoined fallback. Typed failures and observed stops keep precedence.,
+#   comment=Recognizes writer summaries and projects stops or exceptions through the same writer, never a batch aggregate. Q6 stores preview-derived terminal errors beside a bounded formatter/source recipe for exact detail reconstruction; legacy writers typed failures and observed-stop precedence stay unchanged.,
 # ]
 def _carto_terminal_payload_data(metadata, result, outcome):
     """Project marked writer summaries, retaining the no-writer legacy branch.
 
     The path in metadata is plain data: no live task, registry or callback is
     passed across the CPU seam. Complete evidence remains in the job artifact.
+    Q6 keeps returned-failure text built from run-list previews readable and
+    bounded, with its exact formatter/source/prefix/suffix derivation. Only
+    requested detail applies that recipe to the complete folded error items.
     """
-    from .carto_job_record import _WRITER_SUMMARY_MARKER, record_for
+    from .carto_job_record import _WRITER_SUMMARY_MARKER, _TERMINAL_TEXT_FORMATTER, record_for
     exception = metadata["exception"]
     stopped = metadata["stopped"]
     result = dict(result) if isinstance(result, Mapping) else {}
@@ -11512,6 +11529,18 @@ def _carto_terminal_payload_data(metadata, result, outcome):
             "The daemon is still serving; inspect the job result before retrying."
         ) if kind in {"carto_job_exception", "scheduling_failed"} else
             f"coherence_barrier_active: {exception['text']}" if exception["coherence_prefix"] else exception["text"])
+        if writer_summary and returned_failure and not result.get("error") and isinstance(errors, list) and errors:
+            # These are the writer's authorized <=20-entry previews, never the
+            # complete run list. The recipe has no term in the number of files.
+            prefix, suffix = "", ""
+            if kind in {"carto_job_exception", "scheduling_failed"}:
+                prefix = f"Cartographer job {metadata['job_id']} failed during {metadata['phase']}: {exception['type']}: "
+                suffix = ". The daemon is still serving; inspect the job result before retrying."
+            elif exception["coherence_prefix"]:
+                prefix = "coherence_barrier_active: "
+            source = "refresh_errors" if result.get("refresh_errors") else "errors"
+            payload["error_derivation"] = {"$carto_terminal_text": {
+                "formatter": _TERMINAL_TEXT_FORMATTER, "source": source, "prefix": prefix, "suffix": suffix}}
     if metadata["restart_observed"]:
         payload["result_summary"]["message"] = (
             "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."

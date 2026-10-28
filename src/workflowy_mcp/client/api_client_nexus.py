@@ -6654,7 +6654,7 @@ def _log_carto_source_messages(messages):
 #   id=carto-runtime@file-artifact,
 #   slice_labels=ra-carto-jobs,ra-reconcile,ra-logging,
 #   kind=ast,
-#   comment=Serializes ordered FILE artifacts off-loop; registered refresh writers publish small progress and folder summaries without a record pre-read, append final full or repeated-key delta rows before checkpoints, and keep complete run lists in evidence. Unswitched callers retain their existing artifact path.,
+#   comment=Serializes FILE artifacts off-loop through the registered writer: one FILE return or ordered FOLDER full/delta rows, small progress and complete run-list evidence. Owned receipts survive stop checkpoints; R-a keeps source journal and buffered trace only for changed failed or interrupted files. Bulk/Markdown retain their writer path.,
 # ]
 def _write_carto_file_artifact(kind, values):
     """Joined job-local disk phase, routed by the one registered job writer.
@@ -6663,6 +6663,8 @@ def _write_carto_file_artifact(kind, values):
     and stitched detail; only count-bounded previews live in the small record.
     No registered-writer progress or boundary reads earlier evidence or uses
     the old whole-record path. Bulk/Markdown and nonjob callers stay unchanged.
+    The single-FILE exit appends its complete return once; R-a diagnostic
+    retention uses only explicit paths and one file's owned trace buffer.
     """
     import datetime
     import json
@@ -6681,7 +6683,11 @@ def _write_carto_file_artifact(kind, values):
             )
             with open(source_json_path, "w", encoding="utf-8") as stream:
                 json.dump(values["source_json"], stream, indent=2, ensure_ascii=False)
-            _log_to_file_helper(f"refresh_file_node_beacons incremental source_json written: {source_json_path}", "reconcile")
+            message = f"refresh_file_node_beacons incremental source_json written: {source_json_path}"
+            if values.get("trace_buffer") is None:
+                _log_to_file_helper(message, "reconcile")
+            else:
+                values["trace_buffer"].append(f"[{datetime.datetime.now().isoformat()}] {message}\n")
         except Exception as exc:  # noqa: BLE001
             source_json_path = None
             _log_to_file_helper(f"refresh_file_node_beacons incremental: failed to write source_json file: {exc}", "reconcile")
@@ -6692,7 +6698,10 @@ def _write_carto_file_artifact(kind, values):
         else:
             from ..config import get_runtime_subdir
             debug_path = str(get_runtime_subdir("logs") / "reconcile_debug.log")
-        return {"source_json_path": source_json_path, "debug_path": debug_path}
+        result = {"source_json_path": source_json_path, "debug_path": debug_path}
+        if values.get("result_holder") is not None:
+            values["result_holder"].update(result)
+        return result
     if kind == "progress":
         pending, retry_counts = values["pending"], values["retry_counts"]
         acknowledged = {}
@@ -6733,20 +6742,49 @@ def _write_carto_file_artifact(kind, values):
                 counts[key] = progress.get(key, 0)
         except Exception:
             acknowledged = {}
-        return {"acknowledged": acknowledged, "retry_counts": retry_counts, "counts": counts}
+        result = {"acknowledged": acknowledged, "retry_counts": retry_counts, "counts": counts}
+        if values.get("result_holder") is not None:
+            values["result_holder"].update(result)
+        return result
     if kind == "in-flight":
         from ..carto_job_record import record_for
         writer = record_for(values["path"], create=False)
         return writer.set_in_flight(values["row"], progress=dict(writer._head.get("progress") or {})) if writer is not None else None
+    if kind == "file-row":
+        from ..carto_job_record import record_for
+        writer = record_for(values["path"], create=False)
+        writer.append_file_row(values["row"])
+        return writer.summary()
     if kind == "log":
         from .carto_reconcile_cpu import CartoDiagnosticSink
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        return CartoDiagnosticSink(debug_path=Path(values["path"])).append_batch((("log", values["message"], timestamp),))
+        return CartoDiagnosticSink(debug_path=Path(values["path"]), trace_buffer=values.get("trace_buffer")).append_batch((("log", values["message"], timestamp),))
+    if kind == "retention":
+        from .carto_reconcile_cpu import CartoDiagnosticSink
+        failure = CartoDiagnosticSink(debug_path=Path(values["debug_path"]), trace_buffer=values["trace_buffer"]).finish_trace(values["keep"])
+        if failure is not None:
+            _log_to_file_helper(f"Could not finish FILE trace: {failure}", "reconcile")
+        if not values["keep"]:
+            try:
+                if values.get("source_json_path"):
+                    Path(values["source_json_path"]).unlink(missing_ok=True)
+            except OSError as exc:
+                _log_to_file_helper(f"Could not remove unchanged FILE source artifact: {exc}", "reconcile")
+            try:
+                if values.get("journal_path"):
+                    Path(values["journal_path"]).unlink(missing_ok=True)
+            except OSError as exc:
+                _log_to_file_helper(f"Could not remove unchanged FILE journal: {exc}", "reconcile")
+        return None
     if kind == "folder-summary":
         try:
             from ..carto_job_record import record_for
             writer = record_for(values["path"], create=False)
             if writer is not None:
+                # A FILE gesture may resolve to a directory. It still runs
+                # the folder loop and keeps its aggregate result shape, even
+                # for a one-child folder; no extra record/schema mode is added.
+                writer._is_file = False
                 if not writer._has_summary:
                     writer.update_head(result_summary={"errors": [], "refresh_errors": []})
                 for row, delta in values.get("rows", ()):
@@ -6786,11 +6824,13 @@ def _write_carto_file_artifact(kind, values):
             return path
         except Exception:
             return None
-    if kind in {"journal-entry", "journal-finish"}:
+    if kind in {"journal-entry", "journal-prefix", "journal-finish"}:
         try:
             with open(values["path"], encoding="utf-8") as stream:
                 journal = json.load(stream)
-            if kind == "journal-entry":
+            if kind == "journal-prefix":
+                journal.setdefault("entries", []).extend(values["entries"])
+            elif kind == "journal-entry":
                 entry = dict(values["entry"])
                 entry.setdefault("timestamp", datetime.datetime.now().isoformat())
                 journal.setdefault("entries", []).append(entry)
@@ -16776,7 +16816,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Retains failed source scopes and prepared evidence across joined stop/error boundaries under the caller's grant; registered folder jobs flush each operation through their small writer. Identifiable k-runs select before Layer C so unavailable acceleration stays bare v1 and failures retain verified prefixes.,
+    #   comment=Retains failed scopes and prepared evidence under the caller's grant, counts diagnostic writes, and flushes each operation through the registered small writer. Verified prefixes keep witnessed placements progress and cancel journals; one file's trace is buffered and unchanged debug artifacts are removed without thinning job evidence.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16805,8 +16845,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           Eligible sibling runs use one verified insert vector per identifiable
           subrun, selected separately so degradation between repeats stays bare
           v1; fresh-parent descendants remain sequential v1.
-        - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
-          for inspection and debugging.
+        - Persists per-file source/journal artifacts for debugging; registered
+          refreshes keep them and the buffered trace only for changed, failed
+          or interrupted files. An unchanged file leaves its evidence row only;
+          its probe's source_json_file remains the path that was written (R-a).
         - Joins data-only facts, hierarchy, source hygiene/parse and sequential
           planning phases. Diagnostic sends remain in this task before any
           later identity-seeding failure; no client or cancel callback enters
@@ -16837,6 +16879,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         incremental_probe: dict[str, Any] | None = None
         prepared_outcome = prepared_outcome if prepared_outcome is not None else {}
+        file_context = current_carto_job_context()
+        from ..carto_job_record import record_for
+        file_writer = record_for(file_context.job_file, create=False) if file_context is not None else None
+        trace_buffer = [] if file_writer is not None else None
+        source_json_path = f12_journal_path = artifact_paths = None
+        artifact_holder = {}
+        diagnostic_stats = {"nodes_created": 0, "nodes_updated": 0,
+                            "nodes_deleted": 0, "nodes_moved": 0, "api_calls": 0}
+
+        async def diagnostic_effect(kind):
+            diagnostic_stats["api_calls"] += 1
+            diagnostic_stats[kind] += 1
+            if file_context is not None:
+                receipt = {}
+                try:
+                    await run_carto_cpu("file:diagnostic-progress", _write_carto_file_artifact, "progress", {
+                        "path": str(file_context.job_file), "pending": {kind: 1}, "retry_counts": {},
+                        "phase": "source_diagnostic", "result_holder": receipt,
+                    })
+                finally:
+                    file_context.progress.update(receipt.get("counts") or {})
         resolved_from_descendant = False
         # Structured, non-fatal WARNINGS accumulated during this per-file
         # refresh (surfaced up through the folder result + CARTO job JSON so
@@ -16963,11 +17026,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             await self.update_node(item["existing_id"], NodeUpdateRequest(
                                 name=item["diag_name"], note=item["diag_note"], layoutMode=None,
                             ))
+                            await diagnostic_effect("nodes_updated")
                         else:
                             await self.create_node(NodeCreateRequest(
                                 name=item["diag_name"], parent_id=str(diagnostic_parent_id),
                                 note=item["diag_note"], layoutMode=None, position="top",
                             ), _internal_call=True)
+                            await diagnostic_effect("nodes_created")
                     except Exception as e:  # noqa: BLE001
                         log_event(
                             "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
@@ -16987,17 +17052,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "file_node_id": str(file_node_id), "source_path": source_path,
                         "error": prepared_data.get("error") or "Source outline unavailable; existing symbols retained",
                         "header_freshness": item["header_freshness"],
-                        "nodes_created": 0, "nodes_updated": 0, "nodes_deleted": 0,
-                        "nodes_moved": 0, "api_calls": 0,
+                        **diagnostic_stats,
                         "warning_count": len(refresh_warnings)}
 
             # Task paths are explicit; a nonjob caller uses the ordinary default,
             # never another task's process environment. The owned source is not
             # consumed by reconcile until this exact serialization has joined.
-            file_context = current_carto_job_context()
             artifact_paths = await run_carto_cpu("file:source-artifact", _write_carto_file_artifact, "source", {
                 "job_dir": str(file_context.job_dir) if file_context is not None else None,
                 "file_node_id": str(file_node_id), "source_path": source_path, "source_json": source_json,
+                "trace_buffer": trace_buffer, "result_holder": artifact_holder,
             })
             source_json_path = artifact_paths["source_json_path"]
 
@@ -17014,13 +17078,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             from ..models import RateLimitError
             from uuid import UUID
 
-            stats: dict[str, Any] = {
-                "api_calls": 0,
-                "nodes_created": 0,
-                "nodes_updated": 0,
-                "nodes_deleted": 0,
-                "nodes_moved": 0,
-            }
+            stats: dict[str, Any] = {"api_calls": diagnostic_stats["api_calls"],
+                **{key: value for key, value in diagnostic_stats.items() if key != "api_calls"}}
 
             # Progress belongs to this task. No process-global job-file reader.
             carto_job_file = str(file_context.job_file) if file_context is not None else None
@@ -17038,7 +17097,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   role=refresh_file_node_beacons _carto_flush_progress,
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=ast,
-            #   comment=Snapshots per-task apply counters on-loop and joins the registered small writer or unswitched status merge off-loop on every operation; retains increments and retry targets until acknowledged and never lets a writer outlive this task.,
+            #   comment=Joins each operation's small writer or unswitched merge with an owned receipt holder; acknowledgement and in-memory progress survive the CPU return checkpoint on error/cancel, while unacknowledged increments retain exact retry targets.,
             # ]
             async def _carto_flush_progress(*, force: bool = False, phase: str | None = None) -> None:
                 nonlocal _carto_ops
@@ -17060,23 +17119,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if (not force) and (not phase) and all(int(v or 0) == 0 for v in _carto_pending.values()):
                     return
 
-                result = await run_carto_cpu("file:progress", _write_carto_file_artifact, "progress", {
-                    "path": carto_job_file, "pending": dict(_carto_pending),
-                    "retry_counts": dict(_carto_retry_counts), "phase": phase,
-                })
-                _carto_retry_counts.update(result["retry_counts"])
-                for k, v in result["acknowledged"].items():
-                    _carto_pending[k] -= v
-                    _carto_retry_counts.pop(k, None)
-                context = current_carto_job_context()
-                if context is not None:
-                    context.progress.update(result["counts"])
-                    if phase:
-                        context.progress["current_phase"] = phase
+                receipt = {}
+                try:
+                    await run_carto_cpu("file:progress", _write_carto_file_artifact, "progress", {
+                        "path": carto_job_file, "pending": dict(_carto_pending),
+                        "retry_counts": dict(_carto_retry_counts), "phase": phase, "result_holder": receipt,
+                    })
+                finally:
+                    if receipt:
+                        _carto_retry_counts.update(receipt["retry_counts"])
+                        for k, v in receipt["acknowledged"].items():
+                            _carto_pending[k] -= v
+                            _carto_retry_counts.pop(k, None)
+                        context = current_carto_job_context()
+                        if context is not None:
+                            context.progress.update(receipt["counts"])
+                            if phase:
+                                context.progress["current_phase"] = phase
 
             async def file_log(message):
                 await run_carto_cpu("file:log", _write_carto_file_artifact, "log", {
-                    "path": artifact_paths["debug_path"], "message": message,
+                    "path": artifact_paths["debug_path"], "message": message, "trace_buffer": trace_buffer,
                 })
 
             async def list_wrapper(parent_uuid: str) -> list[dict[str, Any]]:
@@ -17120,6 +17183,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 identifiers, physical = [], []
                 witness = None
                 outcome, debt = "v1_boundary", False
+                journaled_prefix = set()
 
                 def result_data():
                     return ReconcileCreateResult(tuple(identifiers), tuple(physical),
@@ -17138,16 +17202,41 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             await _carto_flush_progress(phase="apply_reconcile")
                         except BaseException as error:
                             error.reconcile_create_result = result_data()
+                            await retain_cancel_journal(error)
                             raise
 
-                def retain_prefix(error):
-                    nonlocal witness
-                    prefix = active_create.verified_prefix
+                async def retain_cancel_journal(error):
+                    if not isinstance(error, asyncio.CancelledError) or not f12_journal_path:
+                        return
+                    entries = []
+                    for data, identifier in zip(run.items, identifiers):
+                        if identifier not in journaled_prefix:
+                            journaled_prefix.add(identifier)
+                            entries.append({"op": "create", "status": "completed", "source_path": list(data["source_path"]),
+                                "node_name": data.get("name", "unnamed"), "node_id": identifier,
+                                "resumability_safe": True,
+                                "message": f"node operation CREATE completed for node {identifier} at path {list(data['source_path'])} - RESUMABILITY SAFE"})
+                    if entries:
+                        try:
+                            await run_carto_cpu("file:verified-prefix-journal", _write_carto_file_artifact,
+                                                "journal-prefix", {"path": f12_journal_path, "entries": entries})
+                        except BaseException:
+                            # The original stop remains the one that leaves.
+                            pass
+
+                async def retain_prefix(error):
+                    nonlocal witness, debt
+                    prefix = [node for node in active_create.verified_prefix if node.id not in identifiers]
                     witness = active_create._latest
-                    physical.extend("after" for _ in prefix)
-                    # No await here: preserve the original failure even when
-                    # progress reporting would observe cancellation again.
+                    order = list(witness.ordered_child_ids) if witness is not None else []
+                    prefix_ids = {node.id for node in prefix}
+                    old_positions = [i for i, identifier in enumerate(order) if identifier not in prefix_ids]
                     for node in prefix:
+                        position = order.index(node.id) if node.id in order else None
+                        placement = ("bottom" if position is None or not old_positions or position > max(old_positions)
+                                     else "top" if position < min(old_positions) else "after")
+                        physical.append(placement)
+                        debt = debt or (run.placement == "after" and placement != "after")
                         identifiers.append(node.id)
                         stats["nodes_created"] += 1
                         stats["api_calls"] += 1
@@ -17155,6 +17244,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             _carto_pending["nodes_created"] += 1
                     if identifiers:
                         error.reconcile_create_result = result_data()
+                    if prefix and not dry_run:
+                        try:
+                            await _carto_flush_progress(phase="apply_reconcile")
+                        except BaseException:
+                            pass
+                    await retain_cancel_journal(error)
 
                 requests = []
                 for data in run.items:
@@ -17194,7 +17289,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             except RateLimitError as error:
                                 if not (getattr(error, "llm_endpoint_429", False)
                                         and getattr(error, "llm_dispatch_started", False)):
-                                    retain_prefix(error)
+                                    await retain_prefix(error)
                                     raise
                                 # A repeated-fingerprint subrun may already be
                                 # verified. Never resend that current-call prefix.
@@ -17213,7 +17308,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 await conclude_create_parent(parent_uuid)
                                 break
                             except BaseException as error:
-                                retain_prefix(error)
+                                await retain_prefix(error)
                                 raise
                             else:
                                 witness = verified.order_witness
@@ -17349,6 +17444,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_context.diagnostic_sink = CartoDiagnosticSink(
                     debug_path=Path(artifact_paths["debug_path"]),
                     journal_path=Path(f12_journal_path) if f12_journal_path else None,
+                    trace_buffer=trace_buffer,
                 )
             weave_scope.__enter__()
             try:
@@ -17473,6 +17569,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "Incremental Cartographer reconciliation failed; no legacy fallback exists",
                 details=incremental_probe,
             ) from e
+        finally:
+            retained_paths = artifact_paths or artifact_holder
+            if trace_buffer is not None and retained_paths:
+                keep = not (incremental_probe is not None and incremental_probe.get("success")
+                    and not prepared_outcome.get("changed")
+                    and not any(stats.get(key) for key in ("nodes_created", "nodes_updated", "nodes_deleted", "nodes_moved")))
+                # Join the cleanup without introducing a new work checkpoint:
+                # an already finished unchanged file is not interrupted by its
+                # debug retention. The next existing caller checkpoint owns it.
+                import contextvars
+                await _await_thread_to_completion(contextvars.Context().run, _write_carto_file_artifact, "retention", {
+                    "source_json_path": source_json_path or retained_paths["source_json_path"], "journal_path": f12_journal_path,
+                    "debug_path": retained_paths["debug_path"], "trace_buffer": trace_buffer, "keep": keep,
+                })
 
         # 8) The only successful terminal path returns the incremental result.
         if incremental_probe is not None and incremental_probe.get("success"):
@@ -18572,7 +18682,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # CF-159: these lists live fully in evidence and stitched detail,
             # with at most count-bounded record previews. Errors were streamed
             # at their own boundaries and must not be appended a second time.
-            return await run_carto_cpu("folder:result", _write_carto_file_artifact, "folder-summary", {
+            return await run_carto_cpu("folder:ignore-summary", _write_carto_file_artifact, "folder-summary", {
                 "path": str(folder_context.job_file), "summary": details, "progress": {},
                 "items": {key: details[key] for key in ("nexusignore_sources", "present_paths", "missing_paths")},
             })

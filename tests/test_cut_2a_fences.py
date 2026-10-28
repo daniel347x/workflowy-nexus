@@ -531,6 +531,11 @@ CPU_EVOLVED = {"_reconcile_steps", "_reconcile_steps.ensure_created"}
 # and stays covered by the module import/declaration surface plus every
 # untouched definition and phase region. The class pin covers the rewritten
 # nested writers; `_reset_reconcile_debug` keeps its own exact pin.
+# JR2 R-a (WaveSpec §7.2 retention) adds exactly one method, `finish_trace`,
+# which joins one file's owned trace buffer at the retention decision. The new
+# definition is admitted by exact name in the closed addition set below and
+# carries its own current `cpu:algorithm:` pin; every appended-batch/reset,
+# generator and phase region stays at its historical bytes.
 CPU_EVOLVED_RB = {
     "CartoDiagnosticSink", "CartoDiagnosticSink._append_batch", "_reset_reconcile_debug",
 }
@@ -539,7 +544,10 @@ CPU_RETIRED = {
     "_reconcile_steps.ensure_created._existing_sibling_priority",
     "_reconcile_steps.ensure_created._existing_sibling_priority_dry",
 }
-CPU_ADDED = {"ReconcileCreateRun", "ReconcileCreateResult", "_adopt_create_order"}
+CPU_ADDED = {
+    "ReconcileCreateRun", "ReconcileCreateResult", "_adopt_create_order",
+    "CartoDiagnosticSink.finish_trace",
+}
 # The disposed surface, by name: these carry an exact current algorithm pin
 # (`cpu:algorithm:*` in BASE_PINS), docstring-free AST, measured once after the
 # production edit by the N04 gate's regeneration script — never from an
@@ -1015,8 +1023,9 @@ BASE_PINS = {
     # N04 G1 CPU: BASE (b1c6f35b) definitions, regions, total remainder and the
     # data-only module surface; the disposed CREATE surface uses its own
     # current-algorithm pins, emitted by the N04 gate's regeneration script.
-    "cpu:algorithm:CartoDiagnosticSink": "2acaae04890f9744c8b7544837505670e765f271cc45b71cf98a0d892749d64c",
-    "cpu:algorithm:CartoDiagnosticSink._append_batch": "274e0a7ab670cadc4dec658856cdd801729b232c535b5d9fb92152c661169883",
+    "cpu:algorithm:CartoDiagnosticSink": "ed6bd9a3cf134659e9caddf7a28db18f695b182db1152cebbb5398b054767abc",
+    "cpu:algorithm:CartoDiagnosticSink._append_batch": "cc8117411a9fa792b75ddd3fceb4724581e41e79c1270d1ab41cb76e8da17708",
+    "cpu:algorithm:CartoDiagnosticSink.finish_trace": "78f60967ab0be466524ae2614ca3adb27efd941e4c09de5c132e2195376f81d7",
     "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
     "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",
     "cpu:algorithm:_reconcile_steps.ensure_created": "71c64ab539c03f3cf5adf7146300dc95ed242626c27309aec64611b1f27985e9",
@@ -1079,7 +1088,7 @@ BASE_PINS = {
     # its own current docstring-free AST (the /2 preparation before the one
     # initial job JSON write). The historical remainder above still binds every
     # definition it does not exclude.
-    "governance:algorithm:admit_carto_job_locked": "f0f59adf0b9b551761acf782d513fab336d4cb7ff328cbb694de21f96ec8cef6",
+    "governance:algorithm:admit_carto_job_locked": "752366bcc98a950803e3069c1e9213a1da181bbb598a7a00a3053b6b905bb901",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
     # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION, PROJECT_MAPS_EVOLUTION and
@@ -1116,7 +1125,7 @@ BASE_PINS = {
     "server:algorithm:_start_background_job": "d52221d289417fe0f135cc38336137289266b43cb4491ee461b1a575f415ee91",
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
-    "server:algorithm:_carto_terminal_payload_data": "4da1a06fd215eab67b3c6c5dbf1e251529d89585a34dd728208e67bc739d670c",
+    "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",

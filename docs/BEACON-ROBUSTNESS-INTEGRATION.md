@@ -9,6 +9,10 @@ while healthy sections reconcile. Discovered files use the existing live claim,
 and unreadable new files return failed-file data instead of sentinel FILE trees.
 Optional alias/group hygiene exceptions remain nonfatal diagnostic/repair data
 (contract amendment NE35OC); C0, cancellation and CAS semantics are unchanged.
+A registered FILE refresh keeps its source JSON, journal and buffered diagnostic
+trace only for a file that changed, failed or was interrupted; an unchanged file
+(changed false, no error, no node operation) drops those artifacts while its
+probe's `source_json_file` path still names the artifact that was written (R-a).
 
 **J-2 joins complete folder outcomes, terminal propagation and R7.** Each attempted
 file is represented, including new-file failures; useful mixed work completes
@@ -16,6 +20,16 @@ with warnings and exact counts. Caught mapper exceptions keep their CPU latch
 and explicit file/phase/type/message provenance without failing useful neighbours.
 Unattributed and typed run-wide failures remain fatal. Saved complete rows survive
 cancellation; a generic exception code alone does not make a file error run-wide.
+FILE and FOLDER jobs write their evidence through one registered append-only
+writer over a `summary-head/2` record: the writer appends complete rows to
+`files.jsonl`, the accumulator updates summaries, and batch aggregation runs only
+when detail is requested. Full evidence is joined from
+`system.job.status(job_id, view='detail')` pages. A failed run's headline error
+stays readable and preview-bounded in the record/proof beside an O(1)
+`error_derivation` marker; complete detail rebuilds the exact original text
+from the complete error items (Q6). Legacy and markerless history is not rewritten.
+Bulk and Markdown
+keep their previous writers until G5.
 Single-F12 accepts only real successful writes or explicitly
 satisfied noops, retaining refusal evidence otherwise. **J-3 joins bulk R4:**
 ordered node evidence, actual disk-change accounting, final-file findings and
@@ -36,11 +50,12 @@ controls do not establish a joined gesture. Targeted evidence is the worker's;
 the full tier and verify belong to the Conductor at the committed tree.
 
 Before edits: re-measure `git rev-parse main`, the named qualified symbols and
-body hashes below; compare branch/main AND `a345dc7`/main. **Stale line numbers
-are not edit instructions.** Retain main's task/CPU/artifact/governor shape, not
-the branch's older orchestrator bodies. Use existing operation-cache boundaries,
-claims and Q3 leases. No new runner, lease nesting, Workflowy executor, retry,
-age/TTL or findings store belongs in these joins.
+current body hashes in the measurement table; compare branch/main AND `a345dc7`/main.
+**Stale line numbers are not edit instructions.** Retain main's
+task/CPU/artifact/governor shape, not the branch's older orchestrator bodies.
+Use existing operation-cache boundaries, claims and Q3 leases. No new runner,
+lease nesting, Workflowy executor, retry, age/TTL or findings store belongs in
+these joins.
 
 Aliases: acn=`src/workflowy_mcp/client/api_client_nexus.py` (methods are on
 `WorkFlowyClientNexus` unless underscore-prefixed); srv=`src/workflowy_mcp/server.py`;
@@ -98,7 +113,7 @@ Witness: `test_r2_duplicate_evidence_includes_unmapped_physical_copy`.
 
 | Protected symbol / input | Component call and fields to copy | Branch behavior still outstanding / joined witness |
 |---|---|---|
-| acn `refresh_folder_cartographer_sync`; srv `_carto_task_terminal_payload`/`_start_carto_refresh_job`; one final structured outcome for **every** attempted file, new-file map/read failure included | `aggregate = support.aggregate_beacon_outcomes(files)` then `support.beacon_job_outcome(aggregate, infrastructure_error=run_wide_error, cancelled=cancelled)`. Copy entire returned data: `files` with full findings/history/check targets, `findings` (200 preview), `findings_total`, `findings_by_code`, `findings_truncated`, full `warnings` + exact `warnings_total`/`warnings_by_type`/`warnings_truncated`, full `events`, `files_changed`, `changed`, `summary_line`, `status`, `successful`, `failed`, `skipped`, `partial_success`, `success`. Strip only in-process `snapshot`/`analysis_inputs`, as aggregator does. | Branch terminal can say completed after local failures; main can fail whole job for one file. Do not use old ww cap/status as the rebase solution. `test_r2_r3_folder_clean_corrupt_unreadable_and_new_files`, `test_aggregation_complete_cap_status_and_committed_phase8_failure`. |
+| acn `refresh_folder_cartographer_sync`; srv `_carto_task_terminal_payload`/`_start_carto_refresh_job`; one final structured outcome for **every** attempted file, new-file map/read failure included | `aggregate = support.aggregate_beacon_outcomes(files)` then `support.beacon_job_outcome(aggregate, infrastructure_error=run_wide_error, cancelled=cancelled)`. Copy entire returned data: `files` with full findings/history/check targets, `findings` (200 preview), `findings_total`, `findings_by_code`, `findings_truncated`, full `warnings` + exact `warnings_total`/`warnings_by_type`/`warnings_truncated`, full `events`, `files_changed`, `changed`, `summary_line`, `status`, `successful`, `failed`, `skipped`, `partial_success`, `success`. Strip only in-process `snapshot`/`analysis_inputs`, as aggregator does. | Branch terminal can say completed after local failures; main can fail whole job for one file. Do not use old ww cap/status as the rebase solution. Stored rows keep the planned outline only as a null-or-count/digest `reconcile_children` marker while finding anatomy and the public projection stay complete (D3-1). `test_r2_r3_folder_clean_corrupt_unreadable_and_new_files`, `test_aggregation_complete_cap_status_and_committed_phase8_failure`. |
 
 > R4 srv _run_carto_bulk_visible_apply_job → accumulate node and follow-up refresh findings; satisfied noops can refresh; failed unresolved writes retain fail-closed behavior, mixed outcomes honest.
 
@@ -133,40 +148,45 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 |---|---|---|
 | acn `update_beacon_from_node` / main `_apply_beacon_from_node_data`, srv `_handle_refresh_file_node` single-F12 prepare gate (its local `gate`, wired as `preparation_gate=gate` into `_start_carto_refresh_job`; the identical-looking wirings in `_handle_materialize_markdown_file` and `_handle_bulk_materialize_markdown` gate materialization results and are not R7's); actual legacy writer result, same source/node context | `classified = support.beacon_legacy_outcome(writer_result)` at the existing classification point. It delegates evidence projection to U06, normalizes the existing safe-absence wire synonyms to `already_absent`, and recognizes ONLY `already_satisfied`/`already_absent` without an error. Copy original fields plus `noop_reason`, `satisfied`, `writer_success`, `success`, `findings`/candidates/diagnostics. The gate uses classified success; never overwrite it again with blanket noop-failure, and never map all noops to success. | Protected dispatcher/gate remain fail-closed on every noop here. The allowed bulk seam keeps original success while exposing this classification as additive data. `test_r7_only_explicit_satisfied_noops_allow_followup_refresh`, `test_r7_interrupted_delete_rerun_is_satisfied_but_unknown_labels_are_not`. |
 
-## J-1/J-2/J-3/J-4 delivery measurements (base 481c27e)
+## Current protected-definition measurements
 
-These hashes are J delivery history, not current HEAD measurements. Current
-protected merged records and moved live program-symbol rows are remeasured
-together in the manifest when later work, including N04, evolves these bodies.
+Re-measured statically from this working tree (`e1e9d06b` plus the G4/C3,
+R-a/R-b and C3/Q6 working bytes) with `tests/test_cut_2b_fences.definition_record`: source text is
+parsed directly, with no product import. Ranges are coordinates, never identity;
+the body hash is SHA-256 of the exact UTF-8 source lines from the first body
+statement through `end_lineno`, including indentation and newlines, excluding
+signature and decorators. Re-measure here with the same edit that moves a body
+this table names, and re-measure before concluding that a byte differs.
 
-| Symbol at J delivery | def–end | body SHA-256 |
+| Protected qualified symbol | def–end | body SHA-256 |
 |---|---|---|
-| acn._prepare_carto_source_file | 6358–6375 | `702402919bdabf5bb42e3069c95c197fc9d5bc82df931502a78336f24d57097e` |
-| acn._plan_carto_file_refresh | 6464–6633 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16738–17338 | `75f50b0f3f6680f289a5ae877956d5dd27362ba27a25de0e6c340e24413b090f` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17490–18276 | `80bd0c8f9143b66af250ff5a1787593305e4797291e6eaed76d11c19b95171ff` |
+| acn._prepare_carto_source_file | 6358–6379 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
+| acn._plan_carto_file_refresh | 6468–6637 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16821–17635 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17787–18689 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
 | acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data | 7484–7563 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 17347–17390 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
-| srv._carto_task_terminal_payload | 11112–11172 | `e32dc83a2012206a06d80fe850aea9cfa1eaebca931aa11c745a2c9ff12447f6` |
-| srv._handle_refresh_file_node | 3017–3194 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
-| srv._carto_terminal_payload_data | 11181–11227 | `8ce9f69e88787395b7e1eb209a8e22dcc9f15b88143ac2310df5ffa3fda1cdd8` |
-| srv._start_carto_refresh_job (unchanged) | 11348–11430 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job | 12671–13092 | `b3cbd7d9e242c5346bcbf3e49308d41b5ff15b8be4257a26fc68f574872bf281` |
-| srv._start_carto_bulk_visible_apply_job | 13102–13257 | `6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66` |
-| srv._bulk_apply_per_file_inner_loop | 12266–12449 | `3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4` |
-| mgp._run_phase8_refresh_inline | 422–480 | `a80b6e7b83c15a7acb80bc311935fb98a1d4c65d3b83a7da5ea5e5099c390503` |
+| acn._apply_beacon_from_node_data | 7567–7646 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17644–17687 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
+| srv._carto_task_terminal_payload | 11376–11469 | `05434ae12fde843128098a3f0565a63afa8341135cdc75098030a1b1892c4bfd` |
+| srv._handle_refresh_file_node | 3067–3244 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
+| srv._carto_terminal_payload_data | 11478–11548 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
+| srv._start_carto_refresh_job | 11687–11769 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job | 13013–13437 | `22a8328f9f1a74feb2fbdb87b52768aac8a0cd76d05c00a813996a0db7931ce4` |
+| srv._start_carto_bulk_visible_apply_job | 13447–13602 | `6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66` |
+| srv._bulk_apply_per_file_inner_loop | 12608–12791 | `3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4` |
+| mgp._run_phase8_refresh_inline | 422–481 | `4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499` |
 | mgp._write_generated_markdown | 372–406 | `324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b` |
-| mgp.run_markdown_generate_pipeline | 490–774 | `de706ae535c17db55d594e3c4ebd84869d716ce549151b114726648611002478` |
-| support.prepare_beacon_source (NE35OC companion) | 72–192 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
+| mgp.run_markdown_generate_pipeline | 491–777 | `8f1d359a7b8dfac60403af9886d816e5f3244768d8fd50aebdfbd86e9b9dd0e0` |
+| support.prepare_beacon_source (NE35OC companion) | 75–195 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
 
-`u09_symbols.current` remains original cf77d0d-time evidence, including the two
-server rows (bulk inner loop and legacy tool), not current-disk measurements.
-`seam_transfer.base/current` equality is likewise transfer-time history. Current
-truth is `protected.versions.merged`, `program_symbols.current`, independent
-J pins and the implementation Result; the changed detector is pinned there,
-not by rewriting the transfer record. The component's amended current record
-is `program_symbols.current`; its U09 row remains historical.
+The J-delivery values this table replaced are history, as are the
+`u09_symbols.current` rows (original cf77d0d-time evidence, including the two
+server rows — bulk inner loop and legacy tool) and `seam_transfer.base/current`
+equality (transfer time). Current truth is this table with
+`protected.versions.merged`, `program_symbols.current`, the independent pins and
+the implementation Result; the changed detector is pinned there, not by
+rewriting the transfer record. The component's amended current record is
+`program_symbols.current`; its U09 row remains historical.
 
 ## Historical rebase coordinates and byte hashes
 
@@ -202,8 +222,8 @@ definition and AST hashes. `absent` is explicit, not an unmeasured body.
 | ww.main | 279–1300 `ed4bd7fbe0b8e233daa8c450fa33f7e397b2afbff82e85e3df754090a857a9d4` | 280–1302 `4908ac04bd70cbd41e235ff5c9a9fa85df9b58ba577ad0e83adc3740da98c2da`; CUT-2B: absent; worker/adoption retirement |
 
 CUT-2B historically re-anchored only the two retired worker/adoption bodies and
-the CF-44 pipeline exception path. Current J-1 through J-4 changes are above;
-historical table hashes are not current source measurements.
+the CF-44 pipeline exception path. Every hash in this section is frozen history
+from the commit it names; current bodies are measured only in the table above.
 
 ### Allowed seams and transfer measurement
 

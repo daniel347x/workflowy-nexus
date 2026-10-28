@@ -27,6 +27,7 @@ _SUMMARY_ONLY_KEYS = frozenset({
     "errors_total", "node_errors_total", "phase8_failed", "files_changed_total",
     "events_total", "findings_by_severity", "phase8_summary", "findings_preview", "preview_totals",
 })
+_TERMINAL_TEXT_FORMATTER = "_carto_terminal_payload_data:str/1"
 _LOG = logging.getLogger(__name__)
 _record_cache: dict[str, tuple[tuple[int, int], dict | None, str | None]] = {}
 _record_cache_lock = threading.RLock()
@@ -39,6 +40,17 @@ def _count(value: Any) -> int:
         return int(value or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def _carto_terminal_text_recipe(record):
+    """Recognize Q6's bounded stand-in, never interpret an unknown formatter."""
+    marker = record.get("error_derivation")
+    recipe = marker.get("$carto_terminal_text") if isinstance(marker, Mapping) else None
+    if (isinstance(recipe, Mapping) and recipe.get("formatter") == _TERMINAL_TEXT_FORMATTER
+            and recipe.get("source") in ("errors", "refresh_errors")
+            and isinstance(recipe.get("prefix"), str) and isinstance(recipe.get("suffix"), str)):
+        return recipe
+    return None
 
 
 def carto_job_outcome(record: Mapping[str, Any], *, include_counts=False) -> dict[str, Any]:
@@ -86,7 +98,7 @@ def carto_job_outcome(record: Mapping[str, Any], *, include_counts=False) -> dic
 #   role=read_carto_job_record_cached(path),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=The one signature-validated history head reader for lists classification cleanup and summaries; derives outcome once per signature and remembers malformed JSON but not IO failures. Never opens evidence.,
+#   comment=The one signature-validated history head reader for lists classification cleanup and summaries; derives outcome and warns on unknown status or terminal-text markers once per signature. Remembers malformed JSON but not IO failures and never opens evidence.,
 # ]
 def read_carto_job_record_cached(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read all three layouts, with at most one head decode per file signature.
@@ -110,6 +122,9 @@ def read_carto_job_record_cached(path: str | os.PathLike[str]) -> dict[str, Any]
                 status = str(record.get("status") or "").strip().lower()
                 if status not in CARTO_TERMINAL_STATUSES | _KNOWN_ACTIVE_STATUSES:
                     _LOG.warning("Unknown Cartographer job status %r in %s; presented as running", status, path)
+                if (record.get("record_layout") == CARTO_JOB_RECORD_LAYOUT_V2 and
+                        "error_derivation" in record and _carto_terminal_text_recipe(record) is None):
+                    _LOG.warning("Unknown Cartographer terminal-text derivation in %s; bounded error and marker retained", path)
                 cached = (signature, record, None)
                 jid = str(record.get("id") or path.stem)
                 key = (str(path.parent), jid)
@@ -377,7 +392,7 @@ def _restore_carto_value(record, key, value):
 #   role=stitch_carto_job_detail(record, folded),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Rebuilds the complete old FILE or aggregate result, including an empty FOLDER selection, from folded evidence with projections receipts run-level lists and moved values restored; summary-only aggregates stay out of complete detail and no evidence is previewed away.,
+#   comment=Rebuilds the original FILE row or FOLDER aggregate including empty and directory-routed selections, restoring projections receipts run lists moved values and Q6 terminal text from complete error items; record-only previews and recognized derivation markers stay out of complete detail.,
 # ]
 def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]) -> dict[str, Any]:
     """Restore complete evidence without changing any old result's values.
@@ -392,6 +407,12 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     at most count-bounded previews, never their complete growing lists.
     An empty FOLDER selection still has the batch's empty lists in detail,
     without storing those tail lists in its small record.
+    A FILE gesture routed to a directory remains an aggregate; an actual FILE
+    keeps its original row fields, not the accumulator's classification keys.
+    Q6: a recognized error_derivation rebuilds the base terminal string with
+    Python str on its complete run list, then disappears from complete detail.
+    Unknown recipes or missing source evidence keep the readable bounded error
+    and marker, with a warning; legacy and /1 values are never reinterpreted.
     """
     result = copy.deepcopy(dict(record))
     result.pop("_pending_evidence", None)
@@ -403,7 +424,7 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     summary = result.get("result_summary")
     summary = summary if isinstance(summary, dict) else {}
     if (files or rows.get("phase8") or (result.get("type") == "CARTO_REFRESH"
-            and str(result.get("mode") or "").lower() == "folder" and "successful" in summary)):
+            and "successful" in summary and (str(result.get("mode") or "").lower() == "folder" or "file" not in summary))):
         from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
         items, values = folded.get("items") or {}, folded.get("values") or {}
         phase8 = copy.deepcopy(values.get("phase8_envelope"))
@@ -411,7 +432,9 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
             phase8 = dict(phase8 or {})
             phase8["files"] = copy.deepcopy(rows["phase8"])
         mode = str(result.get("mode") or "").lower()
-        if result.get("type") == "CARTO_REFRESH" and mode == "file" and len(files) == 1:
+        single_file = (result.get("type") == "CARTO_REFRESH" and mode == "file" and len(files) == 1
+                       and "file" in summary)
+        if single_file:
             rebuilt = copy.deepcopy(files[0])
         else:
             rebuilt = beacon_job_outcome(aggregate_beacon_outcomes(files,
@@ -419,11 +442,12 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
                 infrastructure_error=summary.get("infrastructure_error"),
                 cancelled=bool(summary.get("cancelled")), phase8=phase8, owns_aggregate=True)
         complete = {key: value for key, value in summary.items()
-                    if key not in _SUMMARY_ONLY_KEYS | {"files_changed", "errors", "refresh_errors"}}
+                    if key not in ((_INLINE_SUMMARY_KEYS | {"infrastructure_error"}) if single_file else
+                                   _SUMMARY_ONLY_KEYS | {"files_changed", "errors", "refresh_errors"})}
         # Lists are rebuilt from complete evidence, never a head preview. Old
         # non-list values remain exactly what the producing component saved.
         for key, value in rebuilt.items():
-            if key not in complete or isinstance(value, list) or key == "phase8" or mode == "file":
+            if key not in complete or isinstance(value, list) or key == "phase8" or single_file:
                 complete[key] = value
         # A present-but-empty source list emits no item lines. Presence is
         # carried by its bounded head preview; absence must stay absence.
@@ -439,6 +463,13 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     for key, value in (folded.get("values") or {}).items():
         if key != "phase8_envelope":
             _restore_carto_value(result, key, value)
+    if "error_derivation" in result:
+        recipe = _carto_terminal_text_recipe(result)
+        if recipe is not None and recipe["source"] in (folded.get("items") or {}):
+            result["error"] = recipe["prefix"] + str(result["result_summary"][recipe["source"]]) + recipe["suffix"]
+            result.pop("error_derivation")
+        else:
+            _LOG.warning("Cartographer terminal-text derivation unavailable or unknown; bounded error and marker retained")
     expected = ((record.get("evidence") or {}).get("files") or {}).get("rows")
     if expected is not None and expected != folded.get("rows_on_disk"):
         result["rows_on_disk"] = folded.get("rows_on_disk", 0)
@@ -1081,7 +1112,8 @@ def _prepare_indexed_detail(index, record, path, job_id):
     keys = index.row_keys(record)
     primary = [key for key in keys if key[0] == "files"]
     phase8 = [key for key in keys if key[0] == "phase8"]
-    is_file = record.get("type") == "CARTO_REFRESH" and str(record.get("mode") or "").lower() == "file" and len(primary) == 1
+    is_file = (record.get("type") == "CARTO_REFRESH" and str(record.get("mode") or "").lower() == "file"
+               and len(primary) == 1 and "file" in (record.get("result_summary") or {}))
     overrides = {}
     sources = {}
     if is_file:
@@ -1211,7 +1243,8 @@ def _row_view(summary, index, record, options, *, complete_detail=None):
     lists = OrderedDict()
     if index is not None:
         keys = index.row_keys(record)
-        file_result = record.get("type") == "CARTO_REFRESH" and str(record.get("mode") or "").lower() == "file"
+        file_result = (record.get("type") == "CARTO_REFRESH" and str(record.get("mode") or "").lower() == "file"
+                       and "file" in (record.get("result_summary") or {}))
         if selection == "file":
             wanted = canonical_carto_file(options["file"])
             for section, field in (("files", ("result_summary", "files")), ("phase8", ("result_summary", "phase8", "files"))):
@@ -1629,7 +1662,7 @@ def _store_carto_row(row, *, null_keys=()):
 #   role=CartoJobRecord(job_file),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=One job-owned append-only evidence writer and incremental summary: marks planned outlines before lossless projection compaction, appends before the single status funnel, retries pending lines without blocking later rows, and never reads earlier evidence. B1 pending terminal lines remain in memory for complete detail.,
+#   comment=One job-owned append-only evidence writer and incremental summary: marks outlines before lossless projection compaction, appends before the single funnel, and never reads earlier evidence. Q6 keeps preview-derived terminal text readable inline beside its bounded recipe; B1 pending terminal lines remain memory-backed for detail.,
 # ]
 class CartoJobRecord:
     """The /2 writer core, owned once per job through record_for.
@@ -1647,6 +1680,9 @@ class CartoJobRecord:
     New aggregates/previews are summary-view presentation, not extra complete
     detail keys (CF-168). FOLDER nexusignore_sources/missing_paths live fully in
     item/set evidence and have only count-bounded head previews (CF-159).
+    Q6's preview-derived terminal error stays inline even over 4 KiB: it is
+    count-bounded like its source preview, with an O(1) derivation marker, not
+    another copy of the complete list or a sidecar read by this writer.
     """
 
     def __init__(self, job_file):
@@ -1823,6 +1859,7 @@ class CartoJobRecord:
 
     def _take_head(self, changes):
         values = changes.pop("result_summary", None)
+        derived_error = _carto_terminal_text_recipe(changes) is not None
         for key, value in changes.items():
             if key in {"record_layout", "evidence", "in_flight", "_pending_evidence"}:
                 continue
@@ -1832,8 +1869,8 @@ class CartoJobRecord:
                 # Display only; the accumulator/evidence carries all entries.
                 self._head["warning_count"] = changes.get("warning_count", len(value))
                 value = value[:200]
-            self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} else
-                               self._bounded_value((key,), value))
+            self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} or (key == "error" and derived_error) else
+                                self._bounded_value((key,), value))
         if isinstance(values, Mapping):
             self._take_summary(values)
 

@@ -81,14 +81,15 @@ class StopControl(CartoJobControl):
 
 
 async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, cases=("clean",),
-                        stop=None, restart=False, sizes=(), observer=None, missing=False, new=False):
+                         stop=None, restart=False, sizes=(), observer=None, missing=False, new=False,
+                         source_directory=None, mode="folder"):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "20261027-000000_g4-folder.json"
     path.with_suffix("").mkdir(exist_ok=True)
     control = StopControl(task=asyncio.current_task())
     control.stop, control.restart, control.seen, control.boundary_observer = stop, restart, {}, observer
     context = CartoJobContext(path, path.with_suffix(""), None, control, claim_id="fixture-claim")
-    spec = CartoJobSpec(job_id="g4-folder", job_file=path, log_file=None, job_type="CARTO_REFRESH", mode="folder",
+    spec = CartoJobSpec(job_id="g4-folder", job_file=path, log_file=None, job_type="CARTO_REFRESH", mode=mode,
                         root_uuid="root", claim_id="fixture-claim", account_scope_id="scope")
     initial = {"id": spec.job_id, "type": spec.job_type, "mode": spec.mode, "status": "running"}
     writer = records.record_for(path) if switched else None
@@ -96,10 +97,11 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
         writer.create(initial)
     else:
         path.write_text(json.dumps(initial), encoding="utf-8")
-    attempted, refs = [], []
+    attempted, refs, proofs = [], [], []
     # 'again-*' is a second mapped FILE, not a second physical source. It must
     # run, in order, and retain/replace the old row exactly as setdefault did.
-    entries = [(str(i), str(directory / ("0.py" if case.startswith("again-") else f"{i}.py")), True)
+    source_directory = Path(source_directory) if source_directory is not None else directory
+    entries = [(str(i), str(source_directory / ("0.py" if case.startswith("again-") else f"{i}.py")), True)
                for i, case in enumerate(cases)]
     plan = {"node_by_id": {}, "parent_of": {}, "children_by_parent": {}, "root_path": str(directory),
             "repo_root_abs": str(directory), "present_files": {p for _, p, _ in entries},
@@ -182,7 +184,7 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
         patch.setattr(srv, "_carto_live_job_projection", lambda: {})
         patch.setattr(srv, "finalize_claim_async", noop)
         patch.setattr(srv, "finalize_cancelled_job_claim_async", noop)
-        patch.setattr(srv, "_record_carto_task_terminal", lambda *args: None)
+        patch.setattr(srv, "_record_carto_task_terminal", lambda *args: proofs.append(args[-1]))
         patch.setattr(srv, "_ensure_carto_final_delivery", lambda: None)
         if new:
             patch.setattr(acn, "_plan_carto_folder_creation", lambda *args: {
@@ -206,7 +208,8 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
             control.finalizing = True
             await srv._finalize_carto_task(spec, control, outcome)
         detail = await joined_detail(spec.job_id)
-    return SimpleNamespace(path=path, detail=detail, control=control, attempted=attempted, refs=refs, context=context)
+    return SimpleNamespace(path=path, detail=detail, control=control, attempted=attempted, refs=refs, context=context,
+                           proof=proofs[-1])
 
 
 def comparable_summary(detail, directory):
@@ -332,7 +335,7 @@ async def test_2000_folder_files_have_flat_bytes_no_evidence_reads_or_batch_aggr
         if phase == "folder:file-complete":
             samples.append({key: totals[key] - last[key] for key in last})
             last.update({key: totals[key] for key in last})
-        elif phase == "folder:result":
+        elif phase == "folder:ignore-summary":
             # Requested detail is allowed to read evidence, not part of run IO.
             running[0] = False
 
@@ -368,9 +371,9 @@ def test_admission_writes_folder_v2_once_with_its_registered_writer_but_other_ki
             atomic_writer=lambda file, payload: (calls.append(copy.deepcopy(payload)), file.write_text(json.dumps(payload))))
         assert result["success"] and len(calls) == 1
         record = json.loads(path.read_text())
-        assert (record.get("record_layout") == "summary-head/2") is (index == 0)
-        assert (records.record_for(path, create=False) is not None) is (index == 0)
-        if index == 0:
+        assert (record.get("record_layout") == "summary-head/2") is (index < 2)
+        assert (records.record_for(path, create=False) is not None) is (index < 2)
+        if index < 2:
             assert record["outcome"] == "running" and not any(record[key] for key in ("has_errors", "has_warnings", "has_findings"))
             assert record["in_flight"] is None and record["evidence"]["files"]["rows"] == 0
 

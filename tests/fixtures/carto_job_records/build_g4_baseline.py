@@ -24,6 +24,12 @@ def build():
         node = next(node for node in owner.body if getattr(node, "name", None) == name)
         text = textwrap.dedent("".join(source.splitlines(keepends=True)[node.lineno - 1:node.end_lineno]))
         result["definitions"][name] = {"source": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+    server = subprocess.check_output(["git", "show", f"{BASE}:src/workflowy_mcp/server.py"], cwd=ROOT, text=True)
+    result["server_definitions"] = {}
+    for name in ("_carto_task_terminal_payload", "_carto_terminal_payload_data"):
+        node = next(node for node in ast.parse(server).body if getattr(node, "name", None) == name)
+        text = "".join(server.splitlines(keepends=True)[node.lineno - 1:node.end_lineno])
+        result["server_definitions"][name] = {"source": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
     return json.dumps(result, indent=2, ensure_ascii=True) + "\n"
 
 

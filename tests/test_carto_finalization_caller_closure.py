@@ -129,6 +129,21 @@ DELETION_CALLSITE_REGISTRY = {
         "attribute.unlink",
         "path",
     ): ("auxiliary_state", 1),
+    # JR2 R-a (WaveSpec §7.2 retention): an unchanged FILE attempt drops
+    # the F12 per-file diagnostics it wrote itself — the source JSON snapshot
+    # and the `weave_journal.json` opened beside it — at the retention
+    # decision. Same artifact family as the age-based F12 GC below; deletion is
+    # by the explicit stored path only, for this file's own artifacts.
+    (
+        "workflowy_mcp.client.api_client_nexus:_write_carto_file_artifact",
+        "attribute.unlink",
+        "Path(values['source_json_path'])",
+    ): ("expired_f12_auxiliary", 1),
+    (
+        "workflowy_mcp.client.api_client_nexus:_write_carto_file_artifact",
+        "attribute.unlink",
+        "Path(values['journal_path'])",
+    ): ("expired_f12_auxiliary", 1),
     # Retained terminal job JSON deletion under the existing status-writer RLock
     # (§6.2.6): exact re-read then physical delete; no claim/sweep transaction.
     (

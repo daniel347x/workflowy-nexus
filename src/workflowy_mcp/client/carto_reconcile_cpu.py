@@ -89,15 +89,18 @@ class ReconcileStep:
 
 @dataclass(frozen=True)
 class CartoDiagnosticSink:
-    """Explicit paths only; no callback or live job/cache object crosses threads.
+    """Explicit paths and an owned trace buffer; no callback or live job/cache.
 
     A daemon-wide debug_path (``logs/reconcile_debug.log``) is written through
     the shared 10 MiB/five-generation rotation gate; job/file paths retain the
     original bytes, including each event's unconditional trailing newline.
+    R-a buffers only this file's trace, while journal entries remain immediate;
+    the joined owner keeps that trace only for changed/failed/interrupted work.
     """
 
     debug_path: Path | None = None
     journal_path: Path | None = None
+    trace_buffer: list[str] | None = None
 
     def append_batch(self, events):
         # Return diagnostic failure as data so the original generator handler
@@ -113,13 +116,30 @@ class CartoDiagnosticSink:
         import json
         for kind, value, timestamp in events:
             if kind == "log" and self.debug_path is not None:
-                append_debug_line(self.debug_path, f"[{timestamp}] {value}\n")
+                line = f"[{timestamp}] {value}\n"
+                if self.trace_buffer is None:
+                    append_debug_line(self.debug_path, line)
+                else:
+                    self.trace_buffer.append(line)
             elif kind == "journal" and self.journal_path is not None:
                 with open(self.journal_path, encoding="utf-8") as stream:
                     journal = json.load(stream)
                 journal.setdefault("entries", []).append(value)
                 with open(self.journal_path, "w", encoding="utf-8") as stream:
                     json.dump(journal, stream, indent=2, ensure_ascii=False)
+
+    def finish_trace(self, keep):
+        """Join one file's buffered trace once, or drop it; failures stay data."""
+        from ..debug_log_rotation import append_debug_line
+        try:
+            if keep and self.trace_buffer and self.debug_path is not None:
+                append_debug_line(self.debug_path, "".join(self.trace_buffer))
+        except Exception as exc:
+            return exc
+        finally:
+            if self.trace_buffer is not None:
+                self.trace_buffer.clear()
+        return None
 
 
 def _reset_reconcile_debug(path):
