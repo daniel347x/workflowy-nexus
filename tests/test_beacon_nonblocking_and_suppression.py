@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -571,21 +572,31 @@ def _short(uuid):
 
 
 def _pin_cache(nodes):
-    """Pin the nodes as the task's operation-cache snapshot (plain mapping).
+    """Pin the same typed immutable snapshot the real operation boundary owns.
 
     ``_resolve_beacon_scope_roots`` resolves roots through the family's ONE
     graph-handle resolver, which reads the pinned operation cache; in
     production every dispatch runs inside the cache_operation_boundary that
-    pins it. These direct-dispatch tests pin the same nodes by hand.
+    pins it. A raw mapping in the ContextVar is not an OperationCacheSnapshot:
+    identity-based cache consumers need its view as well as its node map.
+    These direct-dispatch tests construct both together, without network I/O.
     """
     from workflowy_mcp.coherence import operation_cache as oc
+    from workflowy_mcp.coherence.cache_view import CacheView
+
+    view = CacheView.build(
+        epoch_number=1, epoch_id="beacon-root-scope-test", adopted_sequence=0,
+        nodes_export={"nodes": nodes},
+    )
+    snapshot = oc.OperationCacheSnapshot(
+        operation_id="beacon-root-scope-test", label="beacon.root-scope",
+        view=view, nodes_export=view.nodes_export, nodes_by_id=view.nodes_by_id,
+    )
 
     class _Pin:
         def __enter__(self):
-            self.token = oc._OPERATION_CACHE_SNAPSHOT.set(
-                {str(n["id"]): n for n in nodes}
-            )
-            return self
+            self.token = oc._OPERATION_CACHE_SNAPSHOT.set(snapshot)
+            return snapshot
 
         def __exit__(self, *exc):
             oc._OPERATION_CACHE_SNAPSHOT.reset(self.token)
@@ -700,24 +711,52 @@ def test_beacon_snippet_root_scopes_the_symbol_leg(tmp_path, monkeypatch):
     assert amb["error"]["extra"]["candidates"]
 
 
-def test_beacon_snippet_root_scope_needs_only_the_cache(tmp_path, monkeypatch):
-    """Root resolution rides the pinned operation cache: a UUID-shaped handle
-    with a root still never needs a tab (the UUID leg ignores the scope, as
-    it ignores suppression)."""
+@pytest.mark.parametrize("verb", ["resolve", "snippet"])
+@pytest.mark.parametrize("cache_operand", ["copied-list", "canonical-view"])
+def test_beacon_snippet_root_scope_needs_only_the_cache(tmp_path, monkeypatch, verb, cache_operand):
+    """Resolve AND actual snippet ignore symbol scope/suppression for UUIDs.
+
+    Exercise both an ordinary accessor double and the exact-view fast path;
+    any attempted tab/API read is a failure, not a successful fake response.
+    """
     _a, _b, ids, nodes = _scope_fixture(tmp_path)
-    _install(monkeypatch, nodes)
+    # Put the UUID target under a suppressed repository AND outside the
+    # supplied root: neither rule is allowed to filter an explicit UUID.
+    nodes[1]["name"] += " #wfy-suppress"
+    client = _install(monkeypatch, nodes)
+    live_read = AsyncMock(side_effect=AssertionError("UUID root-scope path must stay cache-only/tab-free"))
+    monkeypatch.setattr(srv, "_beacon_symbol_suppress_tags", live_read)
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", live_read)
+    monkeypatch.setattr(srv, "_resolve_note_session_config", live_read)
+    monkeypatch.setattr(client, "get_node", live_read)
+    monkeypatch.setattr(client, "refresh_nodes_export_cache", live_read)
     registry = srv.build_beacon_registry()
-    with _pin_cache(nodes):
+    with _pin_cache(nodes) as snapshot:
+        from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+        assert current_operation_cache() is snapshot
+        assert snapshot.nodes_by_id is snapshot.view.nodes_by_id
+        if cache_operand == "canonical-view":
+            monkeypatch.setattr(client, "_get_nodes_export_cache_nodes", lambda: snapshot.nodes_export["nodes"])
+        cache_map = acn.load_nodes_by_id_from_cache(client)
+        assert cache_map == snapshot.nodes_by_id
+        assert (cache_map is snapshot.nodes_by_id) == (cache_operand == "canonical-view")
         out = asyncio.run(
             dispatch_operation(
                 registry,
-                "resolve",
+                verb,
                 {"source_handle": ids["a.only_a"], "root_handles": _REPO_B},
             )
         )
-    # UUID leg ignores the scope (as it ignores suppression): unique, 1.
-    assert out["match_count"] == 1
-    assert out["candidates"][0]["uuid"] == ids["a.only_a"]
+    live_read.assert_not_called()
+    if verb == "resolve":
+        # Keep the original unique, 1 expectation; add the actual route.
+        assert out["match_count"] == 1
+        assert out["resolved_via"] == "uuid"
+        assert out["candidates"][0]["uuid"] == ids["a.only_a"]
+    else:
+        assert isinstance(out, str), out
+        assert "return 1" in out and "return 2" not in out
 
 
 # ---------------------------------------------------------------------------
