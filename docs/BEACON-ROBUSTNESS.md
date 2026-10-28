@@ -25,7 +25,7 @@ mapper now maps `.markdown` as Markdown, `.bash` as shell, and YAML consistently
 with its existing beacon-language table. Folder `.nexusignore` selection is
 unchanged; an explicitly targeted ignored file remains targetable. Unsupported
 files retain the mapper's generic-leaf behavior and an explicit analysis skip,
-not a new refusal.
+not a new refusal and never a warning.
 
 **J-1 joins FILE/new-file preparation and failed-scope retention (R1/R2/BR-09).**
 One final observation supplies mapping and findings; unreadable or unidentifiable

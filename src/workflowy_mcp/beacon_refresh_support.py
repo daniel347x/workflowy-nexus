@@ -86,7 +86,9 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
     copies absent from the outline; no mapped-note count or extra read decides it.
     Optional alias/group exceptions are diagnostic data, not failed preparation;
     later passes and the single final observation still run. C0 and cancellation
-    retain their existing exception semantics.
+    retain their existing exception semantics. A file type with no beacon
+    language keeps the mapper's plain leaf and an explicit analysis skip
+    (``skip_reason``): that is how the system works, never a warning.
     """
     source = _import_cartographer_module()
     path = os.path.realpath(os.fspath(file_path))
@@ -156,7 +158,6 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
             # Generic binary leaves are not failed semantic outlines. Keep
             # the mapper's existing leaf behavior and an explicit analysis skip.
             result.update(status="skipped", skip_reason="unsupported_extension", findings=[])
-            result["warnings"].append({"file": path, "reason": "unsupported_extension", "read_error": str(error)})
         return result
     result["snapshot"] = snapshot
     result["file_sha256"] = snapshot.sha256
@@ -167,7 +168,6 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
         result["status"] = "failed" if any(not e["section"] for e in errors) else "partial_section"
     if language is None:
         result.update(status="skipped", skip_reason="unsupported_extension")
-        result["warnings"].append({"file": path, "reason": "unsupported_extension"})
         return result
     try:
         inputs = beacon_snapshot_analysis_inputs(

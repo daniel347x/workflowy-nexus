@@ -998,7 +998,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
                          if row["file"] == "src/workflowy_mcp/beacon_refresh_support.py"
                          and row["symbol"] == "prepare_beacon_source")
     component_actual = definition_record(Path(support.__file__).read_text(), "prepare_beacon_source")
-    assert component_actual["body_sha256"] == "4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec"
+    assert component_actual["body_sha256"] == "248fcc81adedc58cbb7b123abf079d35db4fae791b20217dcec76b0028687cfc"
     for field in ("sha256", "body_sha256", "ast_sha256"):
         assert component_row["current"][field] == component_actual[field]
     for row in manifest["program_symbols"]:
@@ -1455,6 +1455,35 @@ async def test_r2_r3_folder_clean_corrupt_unreadable_and_new_files(real_job_envi
     shown = next(r for r in widget["jobs"] if r["job_id"] == ack["job_id"])
     assert shown["status"] == "completed_with_warnings"
     assert shown["warning_count"] == summary["warnings_total"] and shown["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_unsupported_file_types_are_plain_leaves_never_warnings(real_job_environment):
+    """Dan's ruling (2026-10-28): a file type with no beacon language is how the
+    system works. Through the real folder job it keeps its plain leaf and an
+    explicit skip_reason, adds no warning, and alone never turns the outcome
+    completed_with_warnings, on the record or in the widget."""
+    env = real_job_environment
+    (env.repo / "broken.py").write_text("def now_ok():\n    pass\n", encoding="utf-8")
+    (env.repo / "style.css").write_text("body { color: red; }\n", encoding="utf-8")
+    (env.repo / "blob.dat").write_bytes(b"\xff\x00binary")
+    ack = await launch_real_job(env, "folder")
+    await asyncio.wait_for(env.tasks[ack["job_id"]], 60)
+    terminal = await _joined_complete_detail(ack["job_id"])
+    summary = terminal["result_summary"]
+    by_file = {Path(r["file"]).name: r for r in summary["files"]}
+    for name in ("style.css", "blob.dat"):
+        row = by_file[name]
+        assert row["status"] == "refreshed" and row["skip_reason"] == "unsupported_extension", row
+        assert not row.get("warnings") and not row["findings"], row
+    assert summary["warnings"] == [] and summary["warnings_total"] == 0, summary["warnings"]
+    assert summary["skipped"] == 0 and summary["failed"] == 0 and summary["findings_total"] == 0
+    assert terminal["status"] == summary["status"] == "completed"
+    live = srv._carto_live_job_projection()
+    jobs = await asyncio.to_thread(srv._scan_carto_job_files, str(env.jobs), live_projection=live)
+    widget = json.loads(srv._project_carto_widget_reply(jobs, set()))
+    shown = next(r for r in widget["jobs"] if r["job_id"] == ack["job_id"])
+    assert shown["status"] == "completed" and not shown.get("warning_count"), shown
 
 
 @pytest.mark.asyncio

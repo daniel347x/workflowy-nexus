@@ -186,7 +186,7 @@ this table names, and re-measure before concluding that a byte differs.
 | mgp._run_phase8_refresh_inline | 437–506 | `cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61` |
 | mgp._write_generated_markdown | 384–421 | `927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455` |
 | mgp.run_markdown_generate_pipeline | 516–882 | `df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b` |
-| support.prepare_beacon_source (NE35OC companion) | 75–195 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
+| support.prepare_beacon_source (NE35OC companion) | 75–195 | `248fcc81adedc58cbb7b123abf079d35db4fae791b20217dcec76b0028687cfc` |
 
 The J-delivery values this table replaced are history, as are the
 `u09_symbols.current` rows (original cf77d0d-time evidence, including the two

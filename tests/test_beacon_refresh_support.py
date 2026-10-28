@@ -326,7 +326,8 @@ def test_unsupported_remains_generic_map_with_visible_skip(tmp_path, raw):
     assert result["status"] == "skipped" and result["skip_reason"] == "unsupported_extension"
     assert result["map"]["children"] == [] and result["repair_outcomes"] == []
     assert support.beacon_refresh_projection(result)["state"] == "valid"
-    assert result["warnings"] and _state(path) == before
+    # An unsupported type is how the system works, never a warning (Dan, 2026-10-28).
+    assert result["warnings"] == [] and _state(path) == before
 
 
 def test_aggregation_complete_cap_status_and_committed_phase8_failure():

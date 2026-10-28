@@ -15115,12 +15115,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          72,
-          192
+          75,
+          195
         ],
-        "sha256": "ba8273060de5a807c753ee1135ef1a8c9bd57c0a07610459da9eaba7c7ed9c23",
-        "body_sha256": "4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec",
-        "ast_sha256": "ea467d599a7e485d0720036a840d1d083899d2e7c4401612c0f177fc72321aab"
+        "sha256": "4149a8de50fd9fd5769c48bc51cd0585f2616b991845e783b2c7dbab02088af3",
+        "body_sha256": "248fcc81adedc58cbb7b123abf079d35db4fae791b20217dcec76b0028687cfc",
+        "ast_sha256": "4cf9e4a6b75a0b3c038f4de535fc733418f230f3fb03f6e1c5f2f904f6e2cdb4"
       },
       "disposition": "added"
     },
