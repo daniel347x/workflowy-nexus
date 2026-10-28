@@ -1146,7 +1146,8 @@ class ArchiveStore:
         ``state="A"`` when no folder is configured; ``"C"`` when the folder
         could not be resolved/listed or at least one file is ``unreadable``;
         else ``"B"`` with ``n`` = the number of files in state ``active`` or
-        ``orphaned`` for this live generation.  Never raises.
+        ``orphaned`` for this live generation, reusing the one overlay accessor.
+        Never raises.
         """
         try:
             self.ensure_loaded()
@@ -1159,15 +1160,15 @@ class ArchiveStore:
                     for parsed in self._parsed.values()
                 ):
                     return {"state": "C", "folder": folder, "n": 0}
-                overlay = (
-                    self._build_overlay(live_view) if live_view is not None else None
-                )
-                n = sum(
-                    1
-                    for entry in (overlay.files if overlay is not None else ())
-                    if entry.state in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
-                )
-                return {"state": "B", "folder": folder, "n": n}
+            # The accessor owns the same non-reentrant mutex. Keep A/C's
+            # early returns above; ask it outside the folder-state lock.
+            overlay = self.overlay_for(live_view) if live_view is not None else None
+            n = sum(
+                1
+                for entry in (overlay.files if overlay is not None else ())
+                if entry.state in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
+            )
+            return {"state": "B", "folder": folder, "n": n}
         except Exception:  # noqa: BLE001 - the hint never raises
             return {"state": "A", "folder": "", "n": 0}
 

@@ -17,7 +17,7 @@ from .node_child_counts import build_direct_child_counts
 #   id=dock-peek@source-index,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-peek source index: exact-view immutable topology counts and bottom-up UTF-8 totals are reused across operations; other maps recompute. Only the requested subtree is byte-counted and returned as owned ID/scalar copies. Includes completed/suppressed nodes and content behind Docks; stable priority order and loud reachable-cycle failure remain unchanged. No source aliases publication or live reads.,
+#   comment=Dock-peek source index: exact-view immutable topology counts and bottom-up UTF-8 totals are reused across operations; topology-only consumers share the same ordered-children owner without sizing. Only the requested subtree is byte-counted and returned as owned ID/scalar copies. Completed suppressed and behind-Dock content stable priorities and loud reachable cycles stay unchanged; no publication or live reads.,
 # ]
 def build_dock_peek_index(
     nodes_by_id: Mapping[str, Mapping[str, Any]], root_id: str,
@@ -27,7 +27,8 @@ def build_dock_peek_index(
     Source sizes include complete semantic name and note fields, including
     tags and mapped metadata. No separator, JSON framing or generated markup
     is added. A malformed reachable cycle fails loudly, never hangs or emits
-    plausible but false counts. Unrelated roots are not byte-counted.
+    plausible but false counts. Unrelated roots are not byte-counted. The
+    topology owner also serves callers that consume no size metrics.
     """
     if root_id not in nodes_by_id:
         raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
@@ -37,8 +38,6 @@ def build_dock_peek_index(
         ordered = memo.indexes["ordered_children"]
     else:
         ordered = _build_ordered_children(nodes_by_id)
-        if memo is not None:
-            ordered = memo.indexes.setdefault("ordered_children", MappingProxyType(ordered))
     known = memo.source_metrics if memo is not None else {}
     metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known)
     if memo is not None:
@@ -51,7 +50,10 @@ def build_dock_peek_index(
 
 
 def _build_ordered_children(nodes_by_id):
-    """Whole-source topology; priority ties retain source insertion order."""
+    """Reuse exact-view topology alone; priority ties retain source insertion order."""
+    memo = view_metrics_for(nodes_by_id)
+    if memo is not None and "ordered_children" in memo.indexes:
+        return memo.indexes["ordered_children"]
     children: dict[str, list[str]] = {}
     for node_id, node in nodes_by_id.items():
         parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
@@ -62,7 +64,10 @@ def _build_ordered_children(nodes_by_id):
         value = nodes_by_id[node_id].get("priority")
         return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
 
-    return {parent: tuple(sorted(ids, key=priority)) for parent, ids in children.items()}
+    ordered = {parent: tuple(sorted(ids, key=priority)) for parent, ids in children.items()}
+    if memo is not None:
+        return memo.indexes.setdefault("ordered_children", MappingProxyType(ordered))
+    return ordered
 
 
 def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):

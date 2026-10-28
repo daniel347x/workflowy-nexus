@@ -35371,7 +35371,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_get_description_impl(dock_handle, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.dock.get_description: the Dock-description getter (TODO [ap:YLHDIN] part 1, Dan's "get description") as a thin Dock-checked PRESET over the ONE metadata header -- it resolves against the pinned cache, checks Dock-hood with the same classify_anchor_tags matcher the dock mutation verbs use (a non-Dock is a loud not_an_anchor_dock teaching error pointing at anchor.point.read), counts DIRECT child Docks through build_dock_peek_index's priority-ordered child lists classified by the ONE boundary predicate (build_anchor_boundary_predicate), then delegates to _anchor_point_read_impl with extra_header_lines=("child docks: N",) -- the ONE header composer serves both verbs; no second metadata header exists. The description (the note) rides the getter UNGUARDED and untruncated: fetching the description is the point (dock.peek's compact excerpt budgets it at 256 and detail='full' carries it whole -- the same norm). The vocabulary read fails loudly with no Workflowy tab (dock.peek's rule): the Dock check itself needs it. Pure read.
+#   comment=anchor.dock.get_description: Dock-checked preset over the ONE point metadata header. Counts direct child Docks with the same parent-key precedence and boundary predicate without a discarded size aggregate; forwards its fresh vocabulary to _anchor_point_read_impl and reads the full unguarded note. Non-Docks and no-tab reads keep their existing loud errors.
 #   Forwards its one fresh vocabulary read into the shared point header; exact-view metrics are reused.,
 # ]
 async def _anchor_dock_get_description_impl(
@@ -35384,7 +35384,8 @@ async def _anchor_dock_get_description_impl(
     bootstrap read -- name + metadata (the ``anchor.point.read`` header,
     plus one ``child docks: N`` line) + the FULL description (the note).
     A thin Dock-checked preset over ``_anchor_point_read_impl``: the header
-    is composed there and nowhere else.
+    is composed there and nowhere else. Direct child-Dock counting needs no
+    subtree metrics; the point header computes its own displayed totals.
     """
     resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
         dock_handle, label="anchor.dock.get_description (dock_handle)"
@@ -35412,15 +35413,14 @@ async def _anchor_dock_get_description_impl(
             "anchor.dock.get_description reads Docks -- use anchor.point.read "
             "for any node.",
         )
-    from .dock_peek_metrics import build_dock_peek_index
     from .f8_slice_policy import build_anchor_boundary_predicate
 
-    ordered, _metrics = build_dock_peek_index(nodes_by_id, resolved)
     boundary = build_anchor_boundary_predicate(base_tags, **postfix_kwargs)
     child_dock_count = sum(
         1
-        for cid in ordered.get(resolved, ())
-        if cid in nodes_by_id and boundary(nodes_by_id[cid])
+        for child in nodes_by_id.values()
+        if str(child.get("parent_id") if "parent_id" in child else child.get("parentId")) == resolved
+        and boundary(child)
     )
     # THE one metadata header (anchor.point.read's), with the ONE Dock-only
     # line spliced under the name/metrics line; the note rides unguarded.
@@ -36469,7 +36469,7 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab, extra_header_lines),
 #   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
 #   kind=ast,
-#   comment=anchor.point.read: node.read with Anchor usability defaults — metadata header over the LIVE note through _read_live_node_note (ONE rate-limited fetch/decode) and snippet_view.render_note_body (ONE guard/window/number/exact body), with validate_note_read_lines before I/O and normalize_note_view_params at the public front. Numbered by default; guard 400, size_only = header plus size line; no output_file/as_raw_node. Header metadata still uses the resolver's echoed pinned map, walk_ancestor_chain/build_ancestor_path_document/node_timestamp, peek markers and source metrics, dates, 8-hex handle and path. Dock vocabulary still degrades VISIBLY with no tab; ✓/🗺️/📄 need no tab. Only the framing and defaults differ from node.read. extra_header_lines (internal channel, anchor.dock.get_description only) splices Dock-only lines directly under the name/metrics line -- the ONE header composer serves both verbs.,
+#   comment=anchor.point.read: the shared live note decoder and guard with numbered rows and one metadata header. Walks the ancestor chain for the path but composes metrics only at the target whose totals are displayed. Peek markers dates handle windows defaults and visible no-tab degradation stay unchanged; extra_header_lines and injected fresh Dock vocabulary serve get_description through this same composer.,
 #   The Dock getter injects its fresh vocabulary; standalone reads still acquire settings on every call.,
 # ]
 async def _anchor_point_read_impl(
@@ -36495,6 +36495,7 @@ async def _anchor_point_read_impl(
     (name + metrics) line — the ONE header composer serves both verbs.
     The Dock getter supplies its already-read vocabulary; standalone reads
     still probe the tab and acquire fresh vocabulary on every invocation.
+    The full chain supplies path names; only the target row needs source sizes.
     """
     offset = validate_note_read_lines(offset, limit, with_line_numbers)
     windowed = offset > 0 or limit is not None
@@ -36540,7 +36541,7 @@ async def _anchor_point_read_impl(
 
     chain = walk_ancestor_chain(resolved, nodes_by_id)
     document = build_ancestor_path_document(
-        chain,
+        chain[-1:],
         nodes_by_id,
         target_uuid=resolved,
         uuids="none",
@@ -37385,33 +37386,38 @@ def _promote_enumerate_subtree(
 ) -> list[dict[str, Any]]:
     """Pure: the derivative copy's source node list in document order.
 
-    Uses :func:`build_dock_peek_index` (the ONE priority-ordered child
-    topology; raises on a cycle). ``children=False`` yields the root alone.
+    Uses the metrics owner's priority-ordered topology without byte sizing;
+    reachable cycles keep the same loud error, even behind completed nodes.
+    ``children=False`` yields the root alone.
     Completed descendants are skipped (with their subtrees) unless
     ``include_completed``; the root is always included. Each entry is
     ``{"uuid", "parent", "depth", "completed"}``.
     """
-    from .dock_peek_metrics import build_dock_peek_index
+    from .dock_peek_metrics import _build_ordered_children
     from .f8_slice_policy import _node_is_completed
 
-    ordered, _metrics = build_dock_peek_index(nodes_by_id, root_id)
+    if root_id not in nodes_by_id:
+        raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
+    ordered = _build_ordered_children(nodes_by_id)
     out: list[dict[str, Any]] = [{
         "uuid": root_id, "parent": None, "depth": 0,
         "completed": _node_is_completed(nodes_by_id.get(root_id) or {}),
     }]
-    if not children:
-        return out
-    stack = [(child, root_id, 1) for child in reversed(ordered.get(root_id, ()))]
+    seen = {root_id}
+    stack = [(child, root_id, 1, not children) for child in reversed(ordered.get(root_id, ()))]
     while stack:
-        node_id, parent, depth = stack.pop()
+        node_id, parent, depth, excluded = stack.pop()
+        if node_id in seen:
+            raise ValueError(f"Cycle in Dock peek source topology at {node_id!r}")
+        seen.add(node_id)
         node = nodes_by_id.get(node_id)
         if node is None:
             continue
         completed = _node_is_completed(node)
-        if completed and not include_completed:
-            continue
-        out.append({"uuid": node_id, "parent": parent, "depth": depth, "completed": completed})
-        stack.extend((child, node_id, depth + 1) for child in reversed(ordered.get(node_id, ())))
+        excluded = excluded or (completed and not include_completed)
+        if not excluded:
+            out.append({"uuid": node_id, "parent": parent, "depth": depth, "completed": completed})
+        stack.extend((child, node_id, depth + 1, excluded) for child in reversed(ordered.get(node_id, ())))
     return out
 
 
@@ -37426,7 +37432,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Per-item move keeps source and parent-list ownership; its post-move live basis checks the trail/tags stage only. A collision retains moved=true and unverified trail/tags: known no-send continues, sent-content uncertainty stops with the typed ledger. Derivative C(destination), fresh-root ETCH, re-completion, provenance and managed-metadata policy stay unchanged.,
+#   comment=Per-item move keeps source and parent-list ownership; its post-move live basis checks the trail/tags stage only. Known no-send collisions continue and sent-content uncertainty stops with the typed ledger. Derivative uses topology-only enumeration and frontier counting without discarded metrics; destination ownership ETCH re-completion provenance and managed-metadata policy stay unchanged.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -37443,6 +37449,7 @@ async def _anchor_point_promote_impl(
 
     MOVE owns exact(source) and both proof-current parent child lists.
     Derivative owns C(destination); generated cores stay allocator-owned.
+    Its source enumeration and completed frontier count use topology, not sizes.
     ETCH protects fresh-root recursion (VA5ZZO), and only a requested
     re-completion phase additionally owns S(acknowledged copy root) (HG2R5B).
 
@@ -38083,12 +38090,11 @@ async def _anchor_point_promote_impl(
                         else 0
                     )
                 else:
-                    from .dock_peek_metrics import build_dock_peek_index
-
-                    ordered, _m = build_dock_peek_index(nodes_by_id, src)
                     copied = {entry["uuid"] for entry in plan}
                     row["copy"]["completed_skipped"] = sum(
-                        1 for parent in copied for child in ordered.get(parent, ()) if child not in copied
+                        1 for child_id, child in nodes_by_id.items()
+                        if str(child.get("parent_id") if "parent_id" in child else child.get("parentId")) in copied
+                        and str(child_id) not in copied
                     ) if item["children"] else 0
             try:
                 row["writes"] = int(row.get("writes") or 0) + len(plan)

@@ -5,8 +5,8 @@ Locks the Dock-description getter as a thin Dock-checked PRESET over the ONE
 
 * a Dock returns the header (name + markers + metrics), a ``child docks: N``
   line counting DIRECT children that are themselves Docks (through
-  ``build_dock_peek_index``'s priority-ordered child lists classified by the
-  ONE boundary predicate), and the FULL unguarded note;
+  the source topology's parent-key precedence and the ONE boundary predicate,
+  without a discarded size aggregate), and the FULL unguarded note;
 * a non-Dock is a loud ``not_an_anchor_dock`` teaching error pointing at
   ``anchor.point.read``;
 * a handle absent from the pinned cache is a loud RuntimeError.

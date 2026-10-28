@@ -14505,11 +14505,11 @@
         "kind": "AsyncFunctionDef",
         "range": [
           558,
-          687
+          689
         ],
-        "sha256": "274787cf3bb675c77722d0046b7e11e22c537e8e9beb981bb74551f6b9b49651",
-        "body_sha256": "437e2a06624147300e7641a9686a90d41d1b61183884970c6fe752bb5b4bbfee",
-        "ast_sha256": "c646ff9d41374f190f548243182fcca67053269952db6c40bed6e2d4cc23bf53"
+        "sha256": "8c4b9ee7cdd7c699da24c81fa59063ed841494599927d7f533d4ac23708420ae",
+        "body_sha256": "6cabf83b673ea9ca7d166ce067038aa6333206b2f9b75b759909c49fc4688048",
+        "ast_sha256": "40dbfa41932bb2d0d2f98473d9577a8d67fdda2b4cf8a4076d06f5d98e742d4b"
       },
       "disposition": "added"
     },
@@ -15335,12 +15335,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          7669,
-          18711
+          7673,
+          18718
         ],
-        "sha256": "f36df676b80becf91e5a91c9e1a97bde36666cc5f7b3ed7b0d201e6221a6cb2f",
-        "body_sha256": "90b5645b5cd8bcf96bf8d1c7eca26fafdcce03d11f15c4a510708c131d2dcd1a",
-        "ast_sha256": "224b1e6306b9fe8403e4486e1dc596aba9a1fca8bc5106edea6c85f2f8793fda"
+        "sha256": "c87d7f79d44894005523763d9d5604a6a0359f2ab627b241ed22c1c7c893679b",
+        "body_sha256": "10d5b92ba96d0115cdec2dda0732274dd3ada5685c2114de52c65ea08467d527",
+        "ast_sha256": "f2ad0ba9e78d907a884f32cfc799e62476561f31d3738714a6ce3006ac52be78"
       },
       "disposition": "changed"
     },
@@ -15391,12 +15391,12 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          15416,
-          16089
+          15525,
+          16201
         ],
-        "sha256": "87c92b2aa29064939959f1293888fdfc4eeca12a7989b2364bfd1fce972140a1",
-        "body_sha256": "9e086c1261b5d7f9b54e828581f8b8e94926dc7a3e1fa041d7cdba523b0064b8",
-        "ast_sha256": "aea337e3433b7d7a2033a62b7467e15eaf2e49d61b9d10c0daaa3bad8728a7b0"
+        "sha256": "244c9ff7b8fd68d4f98a7ed18b42c833277e887afc203ef79129b57377cb36f8",
+        "body_sha256": "3c22c53e5ecd19a59f950204493be23034c747ab1e2d622ceb544349606054bd",
+        "ast_sha256": "25ebb27fd93ed1de48528de562e5c9ad3fe3182dea1bf9aae4bf9c5d761fad8b"
       },
       "disposition": "changed"
     },

@@ -2457,7 +2457,7 @@ def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
 #   role=_resolve_uuid_with_prefix_fallback(supplied_uuid: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=SHARED UUID-prefix fallback resolver (tool-neutral). The single implementation of UUID-hallucination tolerance for the whole MCP surface: anchor tools (add_to_anchor / update_note_session), the snippet resolver (beacon_get_code_snippet), and SCRY (workflowy_scry) all call this on an exact /nodes-export cache MISS. Hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid, matched_prefix_len} on a UNIQUE match (the caller adopts the UUID; 23db916f adds matched_prefix_len so the Layer-1 wrapper can tell a SHAVED handle from a clean prefix and record the one-line correction echo via handle_corrections), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate UUIDs (correct first segment, fabricated tail) far more than expected, and a bare cache-miss reads like a staleness problem without this guard. (Formerly _resolve_anchor_uuid_with_prefix_fallback -- renamed July 2026 when it was generalized beyond the anchor tools.),
+#   comment=SHARED UUID-prefix fallback resolver (tool-neutral). Hyphen-normalize and reject only candidates whose minimum prefix cannot be hex; a valid 8-hex prefix with an invented nonhex tail still gets the established character-backtracking grace. The first yielding prefix returns the same unique match or ordered capped ambiguity with matched_prefix_len; no match returns {}. Shared by UUID and grp- handles with the same archive key filter and correction-echo contract.,
 # ]
 def _resolve_uuid_with_prefix_fallback(
     supplied_uuid: str,
@@ -2511,6 +2511,8 @@ def _resolve_uuid_with_prefix_fallback(
 
     Pure / read-only: no API call, no disk, no mutation. Best-effort on a
     malformed cache (empty ``nodes_by_id`` simply yields ``{}``).
+    Only the minimum prefix must be hex: a nonhex invented tail is still
+    shaved exactly as before. AP-shaped inputs cannot enter that UUID scan.
     """
     if not supplied_uuid or not nodes_by_id:
         return {}
@@ -2524,6 +2526,8 @@ def _resolve_uuid_with_prefix_fallback(
 
     candidate_id = _norm(supplied_uuid)
     if len(candidate_id) < min_prefix_len:
+        return {}
+    if any(char not in "0123456789abcdefABCDEF" for char in candidate_id[:min_prefix_len]):
         return {}
     for prefix_len in range(len(candidate_id), min_prefix_len - 1, -1):
         prefix = candidate_id[:prefix_len]
@@ -15515,7 +15519,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 resolved-node extraction only: scoped BEACON headers and current U03 anchor/witness feed the single source reader; own windows, strategy, findings and typed extraction failures retain resolved identity. Ancestor/path ownership and non-beacon uniqueness/file-top policies remain here, with no cache reload or handle retry.,
+    #   comment=LAYER-4 resolved-node extraction only: scoped BEACON headers and current U03 anchor/witness feed the single source reader; the same-name ordinal is computed only for Markdown while AST twin evidence stays intact. Own windows strategy findings and typed failures retain resolved identity; no cache reload or handle retry.,
     # ]
     @resolved_snippet_errors
     async def get_code_snippet_for_resolved_node(
@@ -15535,6 +15539,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         Header/result/error adapters delegate to beacon_snippet; a failure here
         is after identity resolution, never permission to retry the UUID text.
+        Only Markdown consumes a same-name ordinal; AST twin evidence is unchanged.
 
         Args:
             beacon_node_id: the ORIGINAL caller-supplied handle, used only for
@@ -15711,7 +15716,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 snippet_result = bos.get_snippet_data(  # type: ignore[attr-defined]
                     file_path, beacon_id or "", context,
                     target=snippet_target(note, nodes_by_id, beacon_node,
-                                          _compute_same_name_sibling_ordinal(nodes_by_id, beacon_node)))
+                                          _compute_same_name_sibling_ordinal(nodes_by_id, beacon_node)
+                                          if _BEACON_LANGUAGE_BY_EXT.get(Path(file_path).suffix.lower()) == "markdown"
+                                          else None))
             except Exception as e:  # noqa: BLE001
                 raise mark_snippet_error(NetworkError(
                     f"Failed to obtain snippet for beacon id {beacon_id!r} in file {file_path!r}: {e}"

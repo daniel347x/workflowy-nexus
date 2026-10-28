@@ -470,6 +470,11 @@ METRICS_SERVER_EVOLUTION = {
     "_anchor_dock_get_description_impl", "_anchor_dock_peek_impl",
     "_anchor_point_read_impl", "_build_lens_stage0_snapshot_from_config",
 }
+# I0 [ap:V93M2G]: topology-only derivative enumeration and frontier counting.
+# The two existing point/description pins also evolve. Admit no publication
+# definition; derive the remainder from 481c27e excluding only these names,
+# and give both derivative owners their own current algorithm pins.
+I0_SERVER_EVOLUTION = {"_promote_enumerate_subtree", "_anchor_point_promote_impl"}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -916,7 +921,7 @@ def _preservation_parts(sources):
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
-        | JR3_SERVER_EVOLUTION
+        | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -925,6 +930,8 @@ def _preservation_parts(sources):
     for name in sorted(JR2_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(METRICS_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(I0_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1125,11 +1132,15 @@ BASE_PINS = {
     # STTL8I: historical 481c27e remainder with METRICS_SERVER_EVOLUTION
     # excluded, independently verified equal to the candidate remainder.
     # JR3: re-derived from 481c27e with the exact JR3 admissions excluded.
-    "server:other definitions": "ba8b25e2d783e5c7aec8ba086ca6dd142e70ee74d0890ba5eb55bc84d16c716a",
+    # I0: same independent historical remainder, additionally excluding its
+    # named enumerator. Current algorithms below are content pins, not waivers.
+    "server:other definitions": "da099df93fa92ee2813a746e97ee4e7f4928c477e20ab72da7855ba41ade97f8",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
-    "server:algorithm:_anchor_dock_get_description_impl": "c8c7d3a081af3cda222516812404a492ef9f3d144770855e8176c2e476525a10",
+    "server:algorithm:_anchor_dock_get_description_impl": "57a2e1fd06b6cf867e47c4adf6aed720620340c494eb312d0efde95b317b7b4c",
     "server:algorithm:_anchor_dock_peek_impl": "b0f97cdbd410d898805d648d0e67335d0de50beac039a291fa1db2827f75dab6",
-    "server:algorithm:_anchor_point_read_impl": "2752c99a28c93a5a6b2f1d1b9cf34dcf7d152e467469ce42154325f9deab2fa6",
+    "server:algorithm:_anchor_point_read_impl": "4f275689b7cbc6c2b7b31b44559a4eb604b136989c489c59ca04edfc4542bc1b",
+    "server:algorithm:_promote_enumerate_subtree": "7e5345f0864aa89b5b5848789296091801f6ca3da7b7079fa4cc1e9ba17862aa",
+    "server:algorithm:_anchor_point_promote_impl": "507c903b2e1761328568b321a0fda2ede5c37345401f0a42cc2732f382f47de3",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "4be4be6715b2dc17becf01241e6154d20270b08aea3ddc9ca97ee8f221668a07",
@@ -1602,6 +1613,14 @@ def test_j_data_algorithm_pins_reject_source_copy_damage(name):
 @pytest.mark.parametrize("name", sorted(METRICS_SERVER_EVOLUTION))
 def test_metrics_algorithm_pins_reject_source_copy_damage(name):
     """Metrics read-path re-pins still reject independent body damage."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(I0_SERVER_EVOLUTION))
+def test_i0_algorithm_pins_reject_source_copy_damage(name):
+    """The topology-only derivative owners remain independently pinned."""
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)

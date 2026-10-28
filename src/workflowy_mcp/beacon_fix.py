@@ -553,7 +553,7 @@ def _finish(rows, dry_run, atomic, final_findings=None):
 #   id=beacon-fix@run-beacon-fix,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Groups explicit finding choices under existing Q3 with fresh per-item planning and request-owned offsets; after writes observes each committed file once for final full findings and affected-id subsets while preserving acted-on findings; previews remain independent/read-only and atomic never rolls back.,
+#   comment=Groups explicit finding choices under existing Q3 with fresh per-item planning and request-owned offsets; builds the all-path index only for path inputs. After writes observes each committed file once for final full findings and affected-id subsets; previews remain read-only and atomic never rolls back.,
 # ]
 async def run_beacon_fix(payload, *, admission, resolve_handle):
     """Apply explicit choices, containing each item/file failure in its own row.
@@ -566,10 +566,12 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
     Written files are observed once more at call end; their final rows replace
     planning findings in the aggregate and each committed row's affected ids,
     while the acted-on finding remains historical evidence under ``finding``.
+    Handle-only requests resolve their mapped chain without an all-path index.
     """
     items, rows = normalize_fix_request(payload)
     dry_run, atomic = payload.get("dry_run", False), payload.get("atomic", False)
-    entries = mapped_path_index(admission.cache_by_id)
+    entries = (mapped_path_index(admission.cache_by_id)
+               if any(item is not None and "file_path" in item for item in items) else [])
     files = {}
     for index, item in enumerate(items):
         if item is None:
