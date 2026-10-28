@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -106,14 +107,68 @@ def test_fixture_rows_exact(tmp_path, name):
     assert _pairs(rows) == EXPECTED_ROWS[name]
     for row in rows:
         spec = bi.BEACON_CHECK_CODES[row["code"]]
+        severity = ("info" if row["code"] == "writer_target_ambiguous" and not row["members"]
+                    else spec["severity"])
         assert (row["severity"], row["view"], row["authority"]) == (
-            spec["severity"], spec["view"], spec["authority"],
+            severity, spec["view"], spec["authority"],
         )
         assert set(row) == {"file", "line", "code", "severity", "view", "authority", "beacon_id", "message", "detail",
                             "finding_id", "kind", "producer", "observed", "members", "fix"}
         assert row["observed"]["file_sha256"]
         assert row["finding_id"].startswith("bf1:")
         assert row["file"] == fx.all_text_fixtures()[name][0] and row["message"].endswith((".", ")"))
+
+
+@pytest.mark.parametrize("metadata", ["none", "complete", "idless", "incomplete"])
+def test_twin_severity_uses_physical_attachment_not_display_id(tmp_path, metadata):
+    rows = ["if flag:"]
+    if metadata != "none":
+        rows += ["    # @beacon[", "    # slice_labels=kept,", "    # kind=ast,"]
+        if metadata != "idless":
+            rows.append("    # id=fixture@repeated,")
+        if metadata != "incomplete":
+            rows.append("    # ]")
+    rows += ["    def repeated(): pass", "else:", "    def repeated(): pass",
+             "# @beacon[", "# id=fixture@safe,", "# kind=ast,", "# slice_labels=kept,",
+             "# comment=Independent mapped neighbour.,", "# ]", "def safe(): pass"]
+    path = _write(tmp_path, "twins.py", "\n".join(rows) + "\n")
+    findings = bi.check_beacon_file(path)
+    twins = sorted((f for f in findings if f["code"] == "writer_target_ambiguous"), key=lambda f: f["line"])
+    assert len(twins) == 2
+    assert [f["severity"] for f in twins] == ["info" if metadata == "none" else "error", "info"]
+    assert all(f["beacon_id"] is None for f in twins)
+    assert bool(twins[0]["members"]) is (metadata != "none")
+    if twins[0]["members"]:
+        assert twins[0]["members"][0]["block_hash"]
+        assert twins[0]["members"][0]["anchor"]["ast_qualname"] == "repeated"
+    again = {f["finding_id"]: f for f in bi.check_beacon_file(path)}
+    for finding in twins:
+        assert len(finding["detail"]["candidates"]) == 2
+        assert finding["observed"]["file_sha256"]
+        assert finding == again[finding["finding_id"]]
+        assert finding["fix"]
+
+
+def test_nexus_module_headers_are_hidden_spans_and_tag_reader_is_attached():
+    root = Path(__file__).resolve().parents[1]
+    cases = {
+        "src/workflowy_mcp/transforms.py": "transforms@module",
+        "src/workflowy_mcp/f8_slice_policy.py": "f8policy@module",
+        "workflowy-glimpse-cache/glimpse-md-render.js": "md-render@module",
+        "workflowy-glimpse-cache/glimpse-lightbox.js": "md-lightbox@module",
+    }
+    for relative, bid in cases.items():
+        path = root / relative
+        findings = bi.check_beacon_file(str(path))
+        assert not any(f["code"] == "block_not_mapped" and f["beacon_id"] in {
+            bid, "f8policy@core-trailing-name-tags"} for f in findings), relative
+        tree = nmc.map_codebase(str(path))
+        nodes = list(bi._walk(tree))
+        header = next(n for n in nodes if f"id: {bid}\n" in n.get("note", "") + "\n")
+        assert "kind: span" in header["note"] and "show_span: false" in header["note"]
+        if relative.endswith("f8_slice_policy.py"):
+            target = next(n for n in nodes if n.get("ast_qualname") == "_core_trailing_name_tags")
+            assert "id: f8policy@core-trailing-name-tags" in target["note"]
 
 
 def test_file_unreadable(tmp_path):

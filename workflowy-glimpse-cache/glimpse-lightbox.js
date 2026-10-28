@@ -15,7 +15,8 @@
 // @beacon[
 //   id=md-lightbox@module,
 //   slice_labels=nexus--md-preview,
-//   kind=ast,
+//   kind=span,
+//   show_span=false,
 //   comment=Publishes the frozen GlimpseLightbox API (path mapping, live folder/glob expansion from a host's listing, contact sheets, heading groups, the gallery test, tap wiring, the PhotoSwipe lightbox and the side-by-side viewer) for View today and the Markdown modal later; pure helpers are exported for Node tests.,
 // ]
 (function installGlimpseLightbox() {

@@ -1,14 +1,14 @@
 # @beacon[
 #   id=f8policy@module,
 #   slice_labels=slices,
-#   kind=ast,
+#   kind=span,
+#   show_span=false,
 #   comment=Pure server-side F8 slice-policy core: Phase 1 (simplified search
 #     evaluator + minimal-subtree builder), Phase 0 (UUID-MEMBERSHIP-ONLY DOM-vs-cache
 #     validator -- every visible UUID must exist in cache; NO parent_id edge or
 #     name/note comparison, matching the proven docked-modal staleness contract;
 #     fail-closed only on a genuinely-missing UUID), and Phase 2 (suppression/
-#     deprecated/expand plan builder). No WebSocket / no DOM / no broker; plain
-#     functions over plain dicts.
+#     deprecated/expand plan builder). No WebSocket / no DOM / no broker; plain functions over plain dicts.
 # ]
 """F8 slice-policy core algorithms (pure, server-side, transport-free).
 
@@ -761,15 +761,15 @@ def _strip_hash(token: Any) -> str:
     return t
 
 
+_core_split_name_and_tags: "Callable[[str], tuple[str, list[str]]] | None" = None
+
+
 # @beacon[
 #   id=f8policy@core-trailing-name-tags,
 #   slice_labels=nexus--tags,
 #   kind=ast,
 #   comment=THE name-only tag reader: return the '#'-stripped tags in a node NAME's TRAILING tag region, via the ONE canonical authority nexus_map_codebase.split_name_and_tags (reached BY IMPORT, never copied -- Pin 1). This is what match_scope='name' means on every semantic tag-search surface (is_slice_member / node_is_curated_for_prefixes / build_tag_predicate / node_is_live_self / build_anchor_boundary_predicate / gather / classify_node_tags / name_has_global_never_tag): a tag is a tag only when it sits at the end of the name, exactly as the add/remove/rename_tag mutation core reads them. Contrast extract_name_tags (whitespace-token, ANYWHERE in the title) -- the pre-flip behaviour, kept only for the free-form search-string parser (parse_search_string_to_base_prefixes); suppression and the postfix classification read THIS reader (084). Lazy function-local import mirrors _resolve_split_name_and_tags (api_client_core): nexus_map_codebase imports nothing from workflowy_mcp, so there is no cycle; the import is cached after first success.
 # ]
-_core_split_name_and_tags: "Callable[[str], tuple[str, list[str]]] | None" = None
-
-
 def _core_trailing_name_tags(name: Any) -> list[str]:
     """Return the '#'-stripped tags in ``name``'s TRAILING tag region.
 

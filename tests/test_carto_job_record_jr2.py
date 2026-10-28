@@ -252,6 +252,32 @@ def test_outcome_covers_every_status_class(status, summary, outcome, has_errors,
     assert any(facets[key] for key in ("has_errors", "has_warnings", "has_findings")) is has_problem
 
 
+@pytest.mark.parametrize("layout", ["legacy", "v1", "v2"])
+def test_info_only_summary_heads_keep_findings_without_yellow(tmp_path, layout):
+    _jobs, path, payload = _install(tmp_path, "mixed_folder", layout)
+    payload["status"] = "completed"
+    payload["warning_count"] = 0
+    payload["result_summary"] = {"findings_total": 251, "findings_by_severity": {"info": 251},
+                                 "warnings_total": 0, "failed": 0}
+    path.write_text(json.dumps(payload))
+    facets = record.read_carto_job_record_cached(path)
+    assert facets["outcome"] == "completed" and facets["has_findings"]
+    assert not facets["has_errors"] and not facets["has_warnings"]
+    for status, summary, expected in [
+        ("completed", {"findings_total": 1}, "completed_with_warnings"),
+        ("completed", {"findings_total": 1, "findings_by_severity": {}}, "completed"),
+        ("completed", {"findings_total": 1, "findings_by_severity": {"warning": 1}}, "completed_with_warnings"),
+        ("completed", {"findings_total": 1, "findings_by_severity": {"error": 1}}, "completed_with_warnings"),
+        ("completed_with_warnings", payload["result_summary"], "completed_with_warnings"),
+        ("running", payload["result_summary"], "running"),
+        ("failed", payload["result_summary"], "failed"),
+        ("cancelled", payload["result_summary"], "cancelled"),
+        ("completed", {**payload["result_summary"], "failed": 1}, "completed_with_errors"),
+        ("completed", {**payload["result_summary"], "warnings_by_type": {"phase8_refresh_failed": 1}}, "completed_with_errors"),
+    ]:
+        assert record.carto_job_outcome({"status": status, "result_summary": summary})["outcome"] == expected
+
+
 def test_unknown_status_warns_once_per_signature(tmp_path, monkeypatch, caplog):
     """§2.3/§2.9: an unknown status is logged once for a signature, never refused.
 

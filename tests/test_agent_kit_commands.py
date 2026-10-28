@@ -95,6 +95,19 @@ def f1_repo(tmp_path: Path) -> Path:
 KIT_COPY_IGNORES = shutil.ignore_patterns("*.pyc", "__pycache__")
 
 
+def test_kit_twin_severity_follows_attachment_not_null_display_id(tmp_path):
+    text = ("if flag:\n" + "\n".join("    " + line for line in block(
+        "Attached duplicate.", bid="fixture@repeat", labels="kept").splitlines()) +
+        "\n    def repeat(): pass\nelse:\n    def repeat(): pass\n")
+    (tmp_path / "twins.py").write_text(text)
+    repo = cm.Repository(str(tmp_path), ["twins.py"])
+    twins = sorted((f for f in repo.findings("twins.py") if f["code"] == "writer_target_ambiguous"),
+                   key=lambda f: f["line"])
+    assert [f["severity"] for f in twins] == ["error", "info"]
+    assert all(f["beacon_id"] is None for f in twins)
+    assert twins[0]["members"] and not twins[1]["members"]
+
+
 # ---------------------------------------------------------------------------
 # Discovery (spec 12.1 F1 additions)
 # ---------------------------------------------------------------------------

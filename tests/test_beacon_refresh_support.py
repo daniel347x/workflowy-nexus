@@ -330,6 +330,46 @@ def test_unsupported_remains_generic_map_with_visible_skip(tmp_path, raw):
     assert result["warnings"] == [] and _state(path) == before
 
 
+@pytest.mark.parametrize("severity", ["info", "warning", "error", None])
+def test_complete_severity_counts_not_preview_decide_refresh_status(severity):
+    findings = [{"code": "advice", "severity": "info", "finding_id": str(i)} for i in range(250)]
+    findings.append({"code": "tail", "severity": severity, "finding_id": "tail"})
+    aggregate = support.aggregate_beacon_outcomes([
+        {"file": "one.py", "status": "completed", "findings": findings}])
+    result = support.beacon_job_outcome(aggregate)
+    assert result["status"] == ("completed" if severity in {"info", None} else "completed_with_warnings")
+    assert result["success"] and not result["partial_success"]
+    expected = {"info": 250, severity: 1} if severity in {"warning", "error"} else {"info": 251}
+    assert result["findings_by_severity"] == expected
+    assert result["findings_total"] == 251 and result["findings_truncated"] == 51
+    assert len(result["findings"]) == 200 and result["files"][0]["findings"] == findings
+    assert aggregate["findings_by_severity"] == expected
+
+
+def test_phase8_replacement_can_clear_yellow_without_hiding_failures():
+    aggregate = support.aggregate_beacon_outcomes([{"file": "published.md", "status": "committed", "changed": True,
+        "findings": [{"code": "old", "severity": "error"}]}])
+    info = [{"code": "advice", "severity": "info"} for _ in range(250)]
+    phase8 = {"success": True, "files": [{"file": "published.md", "findings": info}]}
+    result = support.beacon_job_outcome(aggregate, phase8=phase8)
+    assert result["status"] == "completed" and result["findings_by_severity"] == {"info": 250}
+    assert result["files"][0]["findings"] == info and result["files_changed"] == ["published.md"]
+    phase8["files"].append({"file": "discovered.py", "findings": [{"code": "late", "severity": "warning"}]})
+    yellow = support.beacon_job_outcome(aggregate, phase8=phase8)
+    assert yellow["status"] == "completed_with_warnings"
+    assert yellow["findings_by_severity"] == {"info": 250, "warning": 1}
+    for kwargs in ({"cancelled": True}, {"infrastructure_error": "lost"}):
+        failed = support.beacon_job_outcome(aggregate, phase8=phase8, **kwargs)
+        assert failed["status"] == "failed" and failed["partial_success"]
+    phase8 = {"success": False, "error": "refresh unavailable", "files": [{"file": "published.md", "findings": info}]}
+    failed_refresh = support.beacon_job_outcome(aggregate, phase8=phase8)
+    assert failed_refresh["status"] == "completed_with_warnings" and failed_refresh["partial_success"]
+    assert failed_refresh["files_changed"] == ["published.md"]
+    for extra in ({"warnings": [{"type": "real"}]}, {"events": [{"type": "repair"}]}, {"status": "skipped"}):
+        row = {"file": "one.py", "status": "completed", "changed": True, "findings": info, **extra}
+        assert support.beacon_job_outcome(support.aggregate_beacon_outcomes([row]))["status"] == "completed_with_warnings"
+
+
 def test_aggregation_complete_cap_status_and_committed_phase8_failure():
     """Preview cannot erase current rows, historic events, or successful work."""
     findings = [{"code": "duplicate_id", "finding_id": str(i)} for i in range(250)]

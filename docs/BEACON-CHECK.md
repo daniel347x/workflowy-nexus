@@ -241,7 +241,9 @@ refresh separately when wanted.
 
 The one code table is in repository-root `beacon_findings.py`, re-exported by
 `beacon_integrity`; describe projects it rather than maintaining a second list.
-The original 22 names, severities, views and authority strings are retained.
+The original 22 names, default severities, views and authority strings are retained.
+`writer_target_ambiguous` is info for a target with no physically attached beacon,
+and retains its error default when metadata is attached, even with no display id.
 
 | code | severity | view | authority | what the row means | how to fix it |
 |---|---|---|---|---|---|
@@ -264,7 +266,7 @@ The original 22 names, severities, views and authority strings are retained.
 | `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language vs parse_*_beacon_blocks` | no complete whole-line extent; bounded field/subrange ownership remains distinct | inspect the shown metadata boundaries; field-local edits may still proceed without rewriting ordinary source |
 | `writer_anchor_mismatch` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons vs map_codebase` | a mapped block has no complete whole-line tuple at this target; field/subrange work can remain valid | inspect extent and current target; tuple absence is not permission to create another block |
 | `writer_anchor_ambiguous` | error | writer | `beacon_attachment_index via _find_anchor_matched_beacons` | several complete AST blocks physically attach to this target | inspect all physical members and the shared planner verdict; independently identifiable members remain writable |
-| `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions); a name alone cannot select a target | select an independent physical witness where available, or choose a uniquely named target; inspect candidates rather than assuming a blanket refusal |
+| `writer_target_ambiguous` | error if beacon-bearing; otherwise info | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions); a name alone cannot select a target, but an untagged repeat is advisory | select an independent physical witness where available, or choose a uniquely named target; inspect candidates rather than assuming a blanket refusal |
 | `comment_rejected` | info | comment | `validate_beacon_comment_text` | the comment would be refused if sent as a new comment; on disk it maps and is kept as is; the validator's message says why | reword it before re-sending it through `tags.ensure`; otherwise optional |
 | `empty_comment` | info | comment | `beacon grammar (comment recommended)` | the block has no comment; label work remains valid | explicitly replace/append a description, or keep |
 | `check_failed` | error | file | `check_beacon_file` | an analyzer failed for this file | inspect the exception, recover the reader/source and retry; no structural repair without evidence |
@@ -329,8 +331,13 @@ Remaining limits are separate from that structural contract:
 - A second Markdown block on a heading can show as `block_not_mapped`, not
   `two_blocks_one_symbol`. Markdown writer targets remain heading lines.
 - The check's attachment/writer view includes every current outline target,
-  untagged twins included. A structural record's field/subrange ownership is not a
-  claim that every legacy writer already uses byte-local splices.
+   untagged twins included. A structural record's field/subrange ownership is not a
+   claim that every legacy writer already uses byte-local splices.
+- JS/TS (including Vue scripts) maps functions inside named `const`/`let`/`var`
+  immediate arrow/function calls as `X.fn`, allowing arguments and extra
+  parentheses. These children use the existing non-lambda scope: plain local
+  tables/state do not become nodes. Bare-IIFE naming is unchanged; arbitrary
+  `wrap(fn)` calls and object containers are not expanded by this rule.
 - Planned and no-plan legacy tag mutations splice snapshot-owned bytes and use
   the shared binary atomic commit, preserving the BOM, physical endings,
    literal controls and EOF outside the edit. Duplicate-id refresh reconciliation

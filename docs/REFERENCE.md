@@ -622,7 +622,12 @@ status/timestamps—no nested progress, results, warning bodies or log paths.
 Pass `job_id` for one job's **summary**, including paths, progress, counts,
 top-level warnings and typed failure/recovery metadata, but no per-file rows.
 Cartographer summaries also carry `outcome`, `has_errors`, `has_warnings` and
-`has_findings`. Use `view: "detail"` for the complete record, in pages joined
+`has_findings`. Use `view: "detail"` for the complete record. Info-only findings keep `has_findings: true`
+but do not alone make new refresh outcomes `completed_with_warnings`; full
+warning/error severity counts, not the finding preview, decide that promotion.
+Failures, skips, events and other warnings retain their effect. Historical
+explicit warning statuses, and legacy heads without severity counts, retain
+their previous presentation without reading evidence history. Pages are joined
 using `detail_page`'s `next_offset` and `next_slice_offset` (send them as
 `offset` and `slice_offset`). `files: "all"` or `files: "problems"` selects
 file-row pages via `files_offset` and `files_limit`; `file: "<path>"` selects

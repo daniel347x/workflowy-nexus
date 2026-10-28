@@ -61,8 +61,10 @@ def _section_key(node):
 
 
 def _finding_totals(result, rows):
+    """Count the complete evidence before capping its inspectable preview."""
     result.update(findings=rows[:200], findings_total=len(rows),
                   findings_by_code=dict(sorted(Counter(f["code"] for f in rows).items())),
+                  findings_by_severity=dict(sorted(Counter(str(f.get("severity") or "info") for f in rows).items())),
                   findings_truncated=max(0, len(rows) - 200))
 
 
@@ -324,14 +326,15 @@ def aggregate_beacon_outcomes(outcomes, *, warnings=(), events=()):
 #   id=beacon-refresh@beacon_job_outcome,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Presents complete file outcomes with exact success failure skip counts; an owned aggregate avoids a run-wide deep copy and copies only phase8-mutated containers and rows; cancellation and infrastructure stay failures while committed disk work survives refresh failure.,
+#   comment=Presents complete file outcomes with exact success failure skip and severity counts; info alone stays completed while real warnings errors skips and events remain visible; phase8 replaces findings without rolling back committed disk work.,
 # ]
 def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False, phase8=None,
                        owns_aggregate=False):
     """Format terminal data independently of work already completed.
 
     Failed/skipped files never erase successful neighbours. Error-severity
-    findings alone are advisory. ``phase8`` is a separate follow-up outcome,
+    findings alone are advisory to execution success but keep warning status;
+    info alone does not change completion status. ``phase8`` is a separate follow-up outcome,
     not a rollback of ``files_changed`` or of a committed file's disk outcome.
     Its ``files`` carry complete final findings (even [] for a clean file), not
     a capped top-level preview. They replace that file's pre-refresh finding
@@ -370,7 +373,9 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
         if phase8_failed:
             result["warnings"].append({"type": "phase8_refresh_failed", "error": phase8.get("error"),
                                        "disk_committed": bool(result["files_changed"])})
-    problematic = bool(failed or skipped or result["findings_total"] or result["warnings"] or result["events"])
+    severities = result["findings_by_severity"]
+    problematic = bool(failed or skipped or severities.get("warning") or severities.get("error")
+                       or result["warnings"] or result["events"])
     status = ("failed" if infrastructure_error is not None or cancelled or not useful else
               "completed_with_warnings" if problematic else "completed")
     result.update(status=status, successful=successful, failed=failed, skipped=skipped,
@@ -649,10 +654,10 @@ class _KeySummary:
 #   role=CartoOutcomeAccumulator(warnings, events).put(row, section, delta, nodes_reflected),
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=The batch composition in incremental form: one contribution summary per key and counters updated only for the parts a put, a delta, a receipt or a phase-8 envelope touches; first-appearance order is repaired along one leaf-to-root path per bounded-prefix segment, so outcome reads counters and materialized previews only and never a row, a key summary or an index node.,
+#   comment=Incremental batch composition with exact severity counters: info alone stays completed; puts deltas receipts and phase8 update only touched contributions and outcome reads counters and materialized previews without scanning rows keys or history.,
 # ]
 class CartoOutcomeAccumulator:
-    """The batch composition for every prefix, without holding a single row.
+    """The severity-aware batch composition for every prefix, holding no rows.
 
     ``put`` keeps one summary per ``(section, canonical file)`` -- status
     presence and raw class, error presence, ``changed``, the findings
@@ -1126,7 +1131,7 @@ class CartoOutcomeAccumulator:
             segment.node_visits = 0
 
     def outcome(self, *, infrastructure_error=None, cancelled=False):
-        """``beacon_job_outcome(aggregate_beacon_outcomes(rows, …))``, minus its lists."""
+        """Batch-equivalent status from complete counters; info alone is not yellow."""
         findings_total = self._findings["count"] + self._phase8_findings["count"]
         warnings_total = (self._run_warnings["count"] + self._key_warnings["count"]
                           + self._phase8_warnings["count"])
@@ -1135,7 +1140,9 @@ class CartoOutcomeAccumulator:
         files_changed_total = len(self._label_changed)
         changed = bool(files_changed_total)
         phase8_failed = self._phase8_failed
-        problematic = bool(self._failed_rows or self._skipped_rows or findings_total
+        severities = _combined(self._findings["severities"], self._phase8_findings["severities"])
+        problematic = bool(self._failed_rows or self._skipped_rows
+                           or severities.get("warning") or severities.get("error")
                            or warnings_total or events_total)
         useful = successful > 0 or changed
         status = ("failed" if infrastructure_error is not None or cancelled or not useful
@@ -1168,8 +1175,7 @@ class CartoOutcomeAccumulator:
             "phase8_failed": phase8_failed,
             "files_changed_total": files_changed_total,
             "events_total": events_total,
-            "findings_by_severity": _combined(self._findings["severities"],
-                                              self._phase8_findings["severities"]),
+            "findings_by_severity": severities,
             "files_changed": list(self._files_changed_preview),
             "findings_preview": [dict(finding) for finding in self._findings_preview],
             "preview_totals": {"files_changed": files_changed_total,

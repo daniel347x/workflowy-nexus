@@ -3,7 +3,8 @@
 // @beacon[
 //   id=md-render@module,
 //   slice_labels=nexus--md-preview,
-//   kind=ast,
+//   kind=span,
+//   show_span=false,
 //   comment=Publishes the frozen GlimpseMd API; moved dock Markdown/source/search/escape and row-list bodies with host state passed at paint time.,
 // ]
 (function installGlimpseMd() {

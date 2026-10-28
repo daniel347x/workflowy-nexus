@@ -2275,7 +2275,7 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
     groups = list((hygiene or {}).get("applied_groups", [])) + list((hygiene or {}).get("skipped_groups", []))
     alias_rows = list((aliases or {}).get("applied_aliases", [])) + list((aliases or {}).get("skipped_aliases", []))
 
-    def emit(code, record=None, detail=None, message=None, operands=None, anchor=None, line=None, bid=None, kind=None):
+    def emit(code, record=None, detail=None, message=None, operands=None, anchor=None, line=None, bid=None, kind=None, severity=None):
         detail = detail or {}
         if operands is None:
             operands = [members[record["opener_range"][0]]] if record is not None else []
@@ -2285,6 +2285,8 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
                                   snapshot=snapshot, members=operands, anchor=anchor, producer=producer, kind=kind)
         if writer_authority and row["view"] == "writer":
             row["authority"] = writer_authority + ": " + row["authority"]
+        if severity is not None:
+            row["severity"] = severity
         rows.append(row)
 
     for error in mapper_errors:
@@ -2443,7 +2445,7 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
         twins = [a for a in attachment_index["anchors"] if a.get("ast_qualname") and a["ast_qualname"] == anchor.get("ast_qualname")]
         if len(twins) > 1:
             emit("writer_target_ambiguous", detail={"symbol": symbol, "candidates": [a.get("descriptor") for a in twins]}, operands=operands,
-                 anchor=witness, line=anchor["line"],
+                 anchor=witness, line=anchor["line"], severity="error" if attached else "info",
                  message="This qualified name has several current targets; an independent physical witness can still select a member.")
         recs = next((n["records"] for n in mapped_nodes if n["line"] == anchor["outline_line"] and n.get("symbol") == anchor.get("ast_qualname")), [])
         if len(recs) > 1:

@@ -1,10 +1,10 @@
 # @beacon[
 #   id=transforms@module,
 #   slice_labels=nexus-loading-flow,
-#   kind=ast,
+#   kind=span,
+#   show_span=false,
 #   comment=Server-level FastMCP transforms applied at startup; hosts the
-#     Claude-Desktop-Windows outputSchema workaround and the mode-selected
-#     published-params-schema override (ParamsSchemaTransform) for the six family tools,
+#     Claude-Desktop-Windows outputSchema workaround and the mode-selected published-params-schema override (ParamsSchemaTransform) for the six family tools,
 # ]
 """FastMCP server-level transforms for the WorkFlowy MCP server.
 

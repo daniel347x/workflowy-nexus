@@ -53,12 +53,21 @@ def _carto_terminal_text_recipe(record):
     return None
 
 
+# @beacon[
+#   id=carto-record@job-outcome,
+#   slice_labels=ra-carto-jobs,
+#   kind=ast,
+#   comment=Derives bounded job presentation facets from summary counts; info stays inspectable without yellow while explicit lifecycle failures and legacy records without severity counts retain their established precedence.,
+# ]
 def carto_job_outcome(record: Mapping[str, Any], *, include_counts=False) -> dict[str, Any]:
     """Derive presentation facets without changing the record's status authority.
 
     The legacy Markdown failure count survives a head read in
     ``warnings_by_type.phase8_refresh_failed`` (CF-174); ``phase8`` itself is
     an old-layout tail and is not needed by an inventory.
+    Known info-only findings do not color completion. Without severity counts,
+    old heads retain their previous findings-based presentation; no evidence
+    history is opened to infer missing severities or reinterpret stored status.
     """
     summary = record.get("result_summary")
     summary = summary if isinstance(summary, Mapping) else {}
@@ -71,6 +80,9 @@ def carto_job_outcome(record: Mapping[str, Any], *, include_counts=False) -> dic
     errors = (_count(summary["errors_total"]) if "errors_total" in summary else
               _count(summary.get("failed")) + _count(summary.get("node_errors_total")) + int(phase8_failed))
     findings = _count(summary.get("findings_total"))
+    severities = summary.get("findings_by_severity")
+    problematic_findings = (bool(_count(severities.get("warning")) or _count(severities.get("error")))
+                            if isinstance(severities, Mapping) else findings > 0)
     events = summary.get("events")
     has_warnings = bool(_count(summary.get("warnings_total")) or _count(record.get("warning_count")) or
                         _count(summary.get("events_total", len(events) if isinstance(events, (list, tuple)) else 0)) or
@@ -82,7 +94,7 @@ def carto_job_outcome(record: Mapping[str, Any], *, include_counts=False) -> dic
         outcome = status
     elif errors > 0:
         outcome = "completed_with_errors"
-    elif status == "completed_with_warnings" or has_warnings or findings > 0:
+    elif status == "completed_with_warnings" or has_warnings or problematic_findings:
         outcome = "completed_with_warnings"
     else:
         outcome = "completed"
@@ -392,7 +404,7 @@ def _restore_carto_value(record, key, value):
 #   role=stitch_carto_job_detail(record, folded),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Rebuilds FILE rows and FOLDER or bulk aggregates including empty selections and receipt-free files, restoring projections receipts run lists moved values and Q6 terminal text from complete error items; record-only previews and recognized derivation markers stay out of complete detail.,
+#   comment=Rebuilds FILE rows and FOLDER or bulk detail from evidence while keeping summary-only severity counts and previews in their bounded head; restores run lists moved values and Q6 terminal text without treating finding placeholders as full counts.,
 # ]
 def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]) -> dict[str, Any]:
     """Restore complete evidence without changing any old result's values.
@@ -400,6 +412,8 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     Rule for every kind (CF-168): new record-only aggregates and bounded
     previews are summary-view presentation, not additions to complete detail;
     original FILE-row/batch keys and unknown keys keep their original values.
+    A batch's severity counts stay in the summary head, not a detail re-fold
+    that may use bounded finding placeholders before paging complete evidence.
     Single-FILE result_summary is its one folded row, overlaid additively.
 
     CF-159: FOLDER nexusignore_sources and missing_paths live completely in
@@ -449,6 +463,8 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
         # Lists are rebuilt from complete evidence, never a head preview. Old
         # non-list values remain exactly what the producing component saved.
         for key, value in rebuilt.items():
+            if key in _SUMMARY_ONLY_KEYS:
+                continue
             if key not in complete or isinstance(value, list) or key == "phase8" or single_file:
                 complete[key] = value
         # A present-but-empty source list emits no item lines. Presence is

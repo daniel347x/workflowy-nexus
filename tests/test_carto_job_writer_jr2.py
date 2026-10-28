@@ -964,7 +964,7 @@ def test_writer_summary_equals_the_batch_composition_for_the_frozen_fixtures(tmp
                             cancelled=bool(summary.get("cancelled")))
     for key in ("status", "successful", "failed", "skipped", "partial_success", "success",
                 "cancelled", "warnings_total", "warnings_by_type", "warnings_truncated",
-                "findings_total", "findings_by_code", "findings_truncated", "changed",
+                "findings_total", "findings_by_code", "findings_by_severity", "findings_truncated", "changed",
                 "summary_line"):
         assert actual.get(key) == batch.get(key), key
     # summary() classifies the rows/receipts actually put, not a terminal-only
@@ -989,6 +989,22 @@ def test_writer_summary_equals_the_batch_composition_for_the_frozen_fixtures(tmp
 # ---------------------------------------------------------------------------
 # §2.2 size invariant, §2.12 memory, §2.8 no evidence read
 # ---------------------------------------------------------------------------
+
+def test_info_only_writer_finalization_and_detail_keep_complete_evidence(tmp_path):
+    writer, path, job_id = _new_writer(tmp_path)
+    findings = [{"code": "advice", "severity": "info", "finding_id": str(i)} for i in range(251)]
+    assert writer.append_file_row(_row("E:\\work\\one.py", findings=findings))
+    summary = writer.summary()
+    assert summary["status"] == "completed" and summary["findings_total"] == 251
+    terminal = writer.finalize({"status": summary["status"], "result_summary": summary})
+    assert terminal["outcome"] == "completed" and terminal["has_findings"]
+    cached = record.read_carto_job_record_cached(path)
+    assert cached["outcome"] == "completed" and cached["has_findings"]
+    assert cached["result_summary"]["findings_by_severity"] == {"info": 251}
+    detail = _joined_detail(path, job_id)
+    assert detail["result_summary"]["files"][0]["findings"] == findings
+    assert "findings_by_severity" not in detail["result_summary"]  # Summary-only facet, never a preview recount.
+
 
 def test_record_size_is_flat_over_two_thousand_appends_without_touching_evidence(tmp_path, monkeypatch):
     """2,000 appends: flat record bytes, no sidecar read-open, no retained row.

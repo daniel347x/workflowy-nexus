@@ -479,7 +479,7 @@ def beacon_snapshot_analysis_inputs(snapshot, language, source, *, outline, pars
 #   id=beacon-findings@analyze_beacon_snapshot,
 #   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Shared daemon and kit findings from one scanner attachment and planner view; wrapper-close candidates follow their existing bracket and duplicate groups retain actual close choices without changing identity or pairing policy.,
+#   comment=Shared daemon and kit findings from one scanner attachment and planner view; untagged target-name repeats are info while physical beacon-bearing ambiguities remain errors with unchanged witnesses and choices.,
 # ]
 def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
                             members, duplicate_ids, mapped_nodes=(), mapper_errors=(),
@@ -495,6 +495,8 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
     explicit for callers; every actual target comes from the supplied index.
     Wrapper-close offers never precede the existing structural bracket. Duplicate
     id rows expose scanner close operands for explicit pair/open-only assignments.
+    Target-name repeats without attached metadata are informational; a physical
+    attachment keeps the error severity even when its display id is absent.
     """
     rows = []
     file = display_path or snapshot.canonical_path
@@ -504,7 +506,7 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
     groups = list((hygiene or {}).get("applied_groups", [])) + list((hygiene or {}).get("skipped_groups", []))
     alias_rows = list((aliases or {}).get("applied_aliases", [])) + list((aliases or {}).get("skipped_aliases", []))
 
-    def emit(code, record=None, detail=None, message=None, operands=None, anchor=None, line=None, bid=None, kind=None):
+    def emit(code, record=None, detail=None, message=None, operands=None, anchor=None, line=None, bid=None, kind=None, severity=None):
         detail = detail or {}
         if operands is None:
             operands = [members[record["opener_range"][0]]] if record is not None else []
@@ -514,6 +516,8 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
                                   snapshot=snapshot, members=operands, anchor=anchor, producer=producer, kind=kind)
         if writer_authority and row["view"] == "writer":
             row["authority"] = writer_authority + ": " + row["authority"]
+        if severity is not None:
+            row["severity"] = severity
         rows.append(row)
 
     for error in mapper_errors:
@@ -675,7 +679,7 @@ def analyze_beacon_snapshot(snapshot, structures, outline, attachment_index, *,
         twins = [a for a in attachment_index["anchors"] if a.get("ast_qualname") and a["ast_qualname"] == anchor.get("ast_qualname")]
         if len(twins) > 1:
             emit("writer_target_ambiguous", detail={"symbol": symbol, "candidates": [a.get("descriptor") for a in twins]}, operands=operands,
-                 anchor=witness, line=anchor["line"],
+                 anchor=witness, line=anchor["line"], severity="error" if attached else "info",
                  message="This qualified name has several current targets; an independent physical witness can still select a member.")
         recs = next((n["records"] for n in mapped_nodes if n["line"] == anchor["outline_line"] and n.get("symbol") == anchor.get("ast_qualname")), [])
         if len(recs) > 1:

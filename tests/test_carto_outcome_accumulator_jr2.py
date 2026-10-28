@@ -342,6 +342,36 @@ def test_an_empty_selection_is_the_batchs_empty_selection():
 # Frozen fixture rows: the real bulk evidence, replayed put by put
 # ---------------------------------------------------------------------------
 
+def test_info_only_prefixes_deltas_and_phase8_replacement_match_batch():
+    file = "E:\\work\\job\\info.py"
+    info = [{"code": "advice", "severity": "info", "finding_id": str(i)} for i in range(250)]
+    acc = support.CartoOutcomeAccumulator()
+    lines = []
+    row = {"file": file, "status": "refreshed", "findings": info}
+    acc.put(row)
+    lines.append(_row_line(row))
+    assert acc.outcome()["status"] == "completed"
+    _assert_every_variant(acc, lines, [])
+    for severity in ("warning", "error"):
+        delta = {"extend": {"findings": [{"code": "late", "severity": severity}]}}
+        acc.put({"file": file}, delta=delta)
+        lines.append(_row_line({"file": file}, delta=delta))
+        assert acc.outcome()["status"] == "completed_with_warnings"
+        _assert_every_variant(acc, lines, [])
+    phase8 = {"success": True, "files": [{"file": file, "findings": info},
+        {"file": "E:\\work\\job\\new.py", "findings": [{"code": "late", "severity": "warning"}]}]}
+    acc.set_phase8(phase8)
+    phase_lines = _envelope_lines(phase8)
+    assert acc.outcome()["status"] == "completed_with_warnings"
+    _assert_every_variant(acc, lines + phase_lines, [])
+    new = {"file": "E:\\work\\job\\new.py", "findings": []}
+    acc.put(new, section="phase8")
+    phase_lines.append(_row_line(new, section="phase8"))
+    assert acc.outcome()["status"] == "completed"
+    assert acc.outcome()["findings_by_severity"] == {"info": 250}
+    _assert_every_variant(acc, lines + phase_lines, [])
+
+
 def test_rows_sampled_from_a_captured_folder_refresh_compose_like_the_fold():
     """Real captured rows (with their own findings, events and warnings) compose.
 
