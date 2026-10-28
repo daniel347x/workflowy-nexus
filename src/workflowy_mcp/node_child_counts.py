@@ -23,7 +23,7 @@ def build_direct_child_counts(nodes_by_id: Mapping[str, Mapping[str, Any]]) -> d
     """Return owned counts, reusing only the exact immutable operation view."""
     memo = view_metrics_for(nodes_by_id)
     if memo is not None and "direct_counts" in memo.indexes:
-        return dict(memo.indexes["direct_counts"])
+        return memo.indexes["direct_counts"].copy()
     counts = {str(node_id): 0 for node_id in nodes_by_id}
     for node in nodes_by_id.values():
         parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")

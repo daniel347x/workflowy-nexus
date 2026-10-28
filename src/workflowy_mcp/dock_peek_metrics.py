@@ -47,7 +47,7 @@ def build_dock_peek_index(
             # Build privately, publish once. A racing duplicate build may lose
             # reuse, never correctness; readers retain their complete old map.
             memo.source_metrics = MappingProxyType({**known, **added})
-    return dict(ordered), metrics
+    return ordered.copy(), metrics
 
 
 def _build_ordered_children(nodes_by_id):
@@ -74,7 +74,7 @@ def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
         node_id, finishing = stack.pop()
         if finishing:
             if node_id in known:
-                metrics[node_id] = dict(known[node_id])
+                metrics[node_id] = known[node_id].copy()
                 active.remove(node_id)
                 continue
             node = nodes_by_id[node_id]

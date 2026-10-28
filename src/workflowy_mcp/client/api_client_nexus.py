@@ -2555,6 +2555,7 @@ def _resolve_uuid_with_prefix_fallback(
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,mci-cache-seams,handle-resolution,
 #   kind=ast,
 #   comment=SHARED /nodes-export cache-map builder. The ONE place that turns the in-memory /nodes-export snapshot into a {uuid: node} dict, replacing the three hand-rolled idioms scattered across callers (export_nodes_impl(use_cache,no-refresh) / self.export_nodes(use_cache=True) / _get_nodes_export_cache_nodes() each followed by its own dict-comprehension). Built on the strict synchronous cache-only accessor client._get_nodes_export_cache_nodes() -- NO API call, NO refresh, cache-only (matches Dan's explicit-refresh-only discipline). For the whole-vault load these three idioms are equivalent (the cache is already dewhitened when populated and export_nodes_impl returns _nodes_export_cache verbatim on a use_cache hit; the only surface difference was RuntimeError vs NetworkError on a missing cache). Raises on a missing/malformed cache -- callers keep their own try/except framing (tag path swallows to {}, root_uuid returns a structured error, anchors let it raise). Pure/read-only.,
+#   Reuses the view's existing map only for its exact export-list identity; other lists keep the original rebuild.,
 # ]
 def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
     """Build/return the ``{uuid: node}`` map for one pinned cache generation.
@@ -2567,7 +2568,8 @@ def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
       ``nodes_by_id`` (zero reacquisition, one generation);
     * :class:`coherence.cache_view.CacheView` — its exact ``nodes_by_id``;
     * a plain ``{uuid: node}`` mapping — returned as-is (caller-owned);
-    * otherwise a client — builds the map via the strict synchronous
+    * otherwise a client — borrows the exact view map when the strict accessor
+      returns that view's list; other lists rebuild as before through
       accessor ``client._get_nodes_export_cache_nodes()``, which reads the
       task-local operation snapshot or fails LOUDLY outside an operation
       boundary (S03-B loud-boundary tightening): no API call, no refresh,
@@ -2580,6 +2582,7 @@ def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
     """
     from ..coherence.cache_view import CacheView
     from ..coherence.operation_cache import OperationCacheSnapshot
+    from ..cache_metrics import map_for_pinned_nodes
 
     if isinstance(source, OperationCacheSnapshot):
         return source.nodes_by_id  # type: ignore[return-value]
@@ -2587,9 +2590,13 @@ def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
         return source.nodes_by_id
     if isinstance(source, Mapping):
         return source  # type: ignore[return-value]
+    all_nodes = source._get_nodes_export_cache_nodes() or []
+    pinned_map = map_for_pinned_nodes(all_nodes)
+    if pinned_map is not None:
+        return pinned_map
     return {
         str(n.get("id")): n
-        for n in (source._get_nodes_export_cache_nodes() or [])
+        for n in all_nodes
         if isinstance(n, dict) and n.get("id")
     }
 
@@ -11354,14 +11361,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} only for genuinely unavailable cache reads. S03-CR-03: a missing operation boundary (CacheViewError) is a migration bug and now fails CLOSED — never silently render the modal without cache context.,
+    #   Reuses the exact pinned map with no rebuild; other lists retain their original normalization.,
     # ]
     def _modal_cache_nodes_by_id(self) -> dict[str, dict[str, Any]]:
-        """Build a uuid->node map from the /nodes-export cache (best-effort).
+        """Borrow the exact pinned ID map, otherwise rebuild (best-effort).
 
         Mirrors the pattern in _classify_bulk_f12p3_eligibility. Returns an
         empty dict when the cache read itself is unavailable so callers can
         fail soft (no map-state correctness, but the modal still renders
-        from the DOM).  S03-CR-03: a missing operation boundary
+        from the DOM). The returned view map and its nodes are read-only.
+        S03-CR-03: a missing operation boundary
         (``CacheViewError``) is a migration bug, not an unavailable cache —
         it propagates loudly instead of rendering without cache context.
         """
@@ -11373,6 +11382,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise
         except Exception:
             return {}
+        from ..cache_metrics import map_for_pinned_nodes
+
+        pinned_map = map_for_pinned_nodes(all_nodes)
+        if pinned_map is not None:
+            return pinned_map
         return {str(n.get("id")): n for n in all_nodes if n.get("id")}
 
     @staticmethod
@@ -12646,6 +12660,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
     #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
+    #   comment=Live-DOM GLIMPSE retains the existing extraction and composer paths; its headings facts share one pinned map and exact-view indexes while output-file fallback maps remain independently scoped.,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
@@ -12886,14 +12901,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # Computed ONCE (Unit C): the full/UUID branch below
                             # keeps consuming _ho_policy unchanged; the markdown
                             # branch feeds the SAME index to the materializer.
-                            _ho_counts = build_direct_child_counts(
-                                self._modal_cache_nodes_by_id()
-                            )
+                            _ho_cache = self._modal_cache_nodes_by_id()
+                            _ho_counts = build_direct_child_counts(_ho_cache)
                             # [ap:UH0UOU]: the four-field headings vocabulary,
                             # over the same cache map rooted at this render's
                             # top-level preview nodes.
                             _ho_source_metrics = build_render_source_metrics(
-                                self._modal_cache_nodes_by_id(),
+                                _ho_cache,
                                 [
                                     str(n.get("id") or n.get("uuid") or "")
                                     for n in preview_nodes
@@ -12909,9 +12923,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 uuid_prefix_collisions=(
                                     None
                                     if full_uuids
-                                    else build_uuid_prefix_collisions(
-                                        self._modal_cache_nodes_by_id()
-                                    )
+                                    else build_uuid_prefix_collisions(_ho_cache)
                                 ),
                                 full_uuid_headings=bool(full_uuids),
                                 source_metrics=_ho_source_metrics,

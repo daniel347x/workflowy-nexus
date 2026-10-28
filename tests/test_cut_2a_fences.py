@@ -448,6 +448,18 @@ RAIL_SERVER_EVOLUTION = {"_handle_resolve_node_titles", "_dispatch_ws_work"}
 # current source text pinned separately below; derive the remaining aggregate
 # from historical 481c27e, never by blessing the changed tree.
 PROJECT_MAPS_EVOLUTION = {"_system_config_get_impl"}
+# STTL8I metrics performance changes only these read/projection definitions.
+# Re-derive the aggregate from historical 481c27e excluding these exact names,
+# and pin each current docstring-free AST below. This is a content re-pin,
+# not an exemption; cache/coherence/write-governance bodies stay historical.
+METRICS_SERVER_EVOLUTION = {
+    "_resolve_uuid_path_and_respond", "_handle_render_slice_modal",
+    "_glimpse_root_uuid_from_cache", "_lightning_rod_render_symbols",
+    "_lightning_rod_from_cache", "_glimpse_slice_group_from_cache",
+    "_current_cache_by_id", "_anchor_cache_by_id",
+    "_anchor_dock_get_description_impl", "_anchor_dock_peek_impl",
+    "_anchor_point_read_impl", "_build_lens_stage0_snapshot_from_config",
+}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -893,13 +905,15 @@ def _preservation_parts(sources):
         | BEACON_PROGRAM_EVOLUTION | SERVER_ADDED_DEFINITIONS | J_SERVER_EVOLUTION
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
-        | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION
+        | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(JR1_DETAIL_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(JR2_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(METRICS_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1095,7 +1109,21 @@ BASE_PINS = {
     # JR2_SERVER_EVOLUTION (now including JR2 G4 C1's `_finalize_carto_task`
     # and `_read_carto_job_payload`) excluded; the changed tree independently
     # yields the identical remainder.
-    "server:other definitions": "56d507dffec671dcdac139c61a6e5a7ee7ceeee2609af60deec77aa4693e744f",
+    # STTL8I: historical 481c27e remainder with METRICS_SERVER_EVOLUTION
+    # excluded, independently verified equal to the candidate remainder.
+    "server:other definitions": "d6a6dafdf8845512814a0412ac036a26fe7edd775c654ba260ac5a29ca5a8bb8",
+    "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
+    "server:algorithm:_anchor_dock_get_description_impl": "c8c7d3a081af3cda222516812404a492ef9f3d144770855e8176c2e476525a10",
+    "server:algorithm:_anchor_dock_peek_impl": "b0f97cdbd410d898805d648d0e67335d0de50beac039a291fa1db2827f75dab6",
+    "server:algorithm:_anchor_point_read_impl": "2752c99a28c93a5a6b2f1d1b9cf34dcf7d152e467469ce42154325f9deab2fa6",
+    "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
+    "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
+    "server:algorithm:_glimpse_root_uuid_from_cache": "4be4be6715b2dc17becf01241e6154d20270b08aea3ddc9ca97ee8f221668a07",
+    "server:algorithm:_glimpse_slice_group_from_cache": "1631e8eb57e0075cfc7b3f56721b4fddf6130bb8a695a40cae54538b96c9cc7c",
+    "server:algorithm:_handle_render_slice_modal": "a690516ef17292f940dfa6d9a93c6bb90fa650146d2798d96745bd1bb833143e",
+    "server:algorithm:_lightning_rod_from_cache": "8cafe96318304f81fdd778ee064cd43f0a6799c81d9ac717109c6b41eb507a4f",
+    "server:algorithm:_lightning_rod_render_symbols": "224c3b490119e5c98b6e43aedf8176e60ba04ed43eade7c63b4398a4c9a12245",
+    "server:algorithm:_resolve_uuid_path_and_respond": "a9f6b3692319dee93eb190ae7d6929679119e569d09cf844fc81c37ed314ce6a",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
@@ -1536,6 +1564,14 @@ def test_jr2_evolved_algorithm_pins_reject_source_copy_damage(name):
 @pytest.mark.parametrize("name", sorted(J_SERVER_ALGORITHM_EVOLUTION))
 def test_j_data_algorithm_pins_reject_source_copy_damage(name):
     """The J data projection's own current pin is a re-pin, never an exemption."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(METRICS_SERVER_EVOLUTION))
+def test_metrics_algorithm_pins_reject_source_copy_damage(name):
+    """Metrics read-path re-pins still reject independent body damage."""
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
