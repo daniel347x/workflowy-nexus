@@ -455,12 +455,12 @@
           "present": true,
           "qualname": "_start_carto_bulk_visible_apply_job",
           "range": [
-            13274,
-            13429
+            13567,
+            13719
           ],
-          "body_sha256": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
-          "sha256": "289d3d1f8ffcba1063d762e94df02e37a10693430f73ba4ba7d8e2d78f0a3e62",
-          "ast_sha256": "236fb30046c2f6c0a1b121a2ba564e45a5549c7c7736ad208979e955ee8c61b1"
+          "body_sha256": "69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1",
+          "sha256": "101d5a627c37eb0c8a2444807c068ecace25b55ab1fe4814ba714c2c443299c9",
+          "ast_sha256": "5cfd3529b09939026d4bba127db8cb97cab4a6d3436b80a77280a65ee061a408"
         }
       },
       "disposition": "byte-identical"
@@ -517,12 +517,12 @@
           "present": true,
           "qualname": "_run_carto_bulk_visible_apply_job",
           "range": [
-            12840,
-            13264
+            13057,
+            13557
           ],
-          "body_sha256": "22a8328f9f1a74feb2fbdb87b52768aac8a0cd76d05c00a813996a0db7931ce4",
-          "sha256": "c5585477b9f871a31258feea4830062acdd33956033933303b58b68d4256e2c9",
-          "ast_sha256": "c12a492ffce7cd78da4a7d055b65efb8c482645f8a66d91c1c83ce7cf72f6874"
+          "body_sha256": "b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed",
+          "sha256": "ae9a251bcbba19e988668af8af6c87844e5d902d2eabcd2dc59692aae1b5e831",
+          "ast_sha256": "b8fa20cbc1f96d0cf738f8e04b3ba7467270e9908c883ce1bfe31393ad3b60ea"
         }
       },
       "disposition": "byte-identical"
@@ -558,12 +558,12 @@
           "present": true,
           "qualname": "_carto_task_terminal_payload",
           "range": [
-            11376,
-            11469
+            11383,
+            11482
           ],
-          "body_sha256": "05434ae12fde843128098a3f0565a63afa8341135cdc75098030a1b1892c4bfd",
-          "sha256": "88d87f4462a74a42dde58ea125cdd0621127946b5374f417f7d2af8ca77e5d84",
-          "ast_sha256": "b42c672c2d2ffd01f95b161bf53dc348c96437c1231aae14492ad98541b5d1dc"
+          "body_sha256": "b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd",
+          "sha256": "b3382d5677e8c055e3b2886d4134aa70ecc9e79f8621122b605da5c5e5937ecf",
+          "ast_sha256": "10686e9a33876564992a1b1d05f204ed7183328a39930f9f022a2e8770e59160"
         }
       },
       "disposition": "absent-on-branch"
@@ -16181,12 +16181,12 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          12435,
-          12618
+          12624,
+          12812
         ],
-        "sha256": "b23d47032d7d50a982f1fc464c6bf7d45d805d0616e5bc7b57c0f14cf0d5247b",
-        "body_sha256": "3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4",
-        "ast_sha256": "1689c67d7d36a70e091a4eb53ba9e8c8e7776ba9c35c214aba3c56af28b110b4"
+        "sha256": "0f868d1df14b2b26040a6f451e3bfd53cf819c35b2f658d72124744796a6aa42",
+        "body_sha256": "ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779",
+        "ast_sha256": "144645ad8b02eeed973ac0c61881577ff7549d025bad9b80566f825c6172087d"
       },
       "disposition": "changed"
     },

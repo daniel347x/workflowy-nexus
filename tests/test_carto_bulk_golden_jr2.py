@@ -1,36 +1,53 @@
-"""A1 (iii)-(v) joined bulk witnesses and the frozen golden-fixture oracle (JR2 §3.1).
+"""A1 (iii)-(v) joined bulk witnesses and the frozen fc79975 runner oracle (JR2 §3.1).
 
 Two jobs, and only two:
 
-* **Provenance witnesses** (the `async` tests) run the *real* daemon bulk path
-  through `real_job_environment` and record what today's runner writes.  They are
-  differential: today's record rows are the oracle, and the `summary-head/2`
-  counterpart produced by the committed fixture builder
-  (`tests/fixtures/carto_job_records/build_fixtures.py`) must fold back to
-  exactly those rows -- so a reader bug cannot hide behind a hand-written
-  expectation.  Run them with the capture plugin (see that module's docstring) to
-  freeze the source records.
+* **Differential witnesses** (the `async` tests) run ONE scenario TWICE, each
+  arm in its own `real_job_environment` (its own client, graph, jobs directory
+  and state) at ONE environment path: the frozen arm runs first, its tree is
+  removed, and the live arm builds pristine bytes at the same path.  Once on
+  today's bulk runner, once on the runner frozen at `fc79975` in
+  `tests/fixtures/carto_job_records/g5_baseline.json`.  Only the frozen server
+  bulk runner/start/writer helpers and the governance admission are rebound for
+  the oracle arm; the client writer, the record funnel and the reader stay
+  today's on both sides.  The arms therefore differ in the runner that PRODUCES
+  the evidence and in nothing else, and each arm's rows are read through the
+  real `system.job.status` `view="detail"` view joined across its pages -- never
+  the record folded against itself.  The rows must be equal exactly, once each
+  arm's own job id and artifact-name clock stamps are canonicalised; D3-1's
+  documented outline marker is applied to both sides, so the transform itself is
+  never a differential.
 * **Frozen-source checks** (`test_frozen_*`) need no daemon: they rebuild each
   frozen source's `/2` counterpart and prove the fold/stitch against the source
   the harness captured.  A source not captured yet is a SKIP naming the missing
   file, never a silent pass.
 
-No test writes into the repository; the builder is imported by path and builds
-into `tmp_path`.
+No test writes into the repository; the builder and the frozen baseline are read
+by path, and every arm builds into `tmp_path`.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import importlib.util
 import json
+import re
+import shutil
 from pathlib import Path
 
 import pytest
-from n07_job_harness import real_job_environment, scrubbed_runtime  # noqa: F401
-# `scrubbed_runtime` is imported so pytest registers it in this module: the
-# shared `real_job_environment` fixture depends on it by name.
+from n07_job_harness import real_job_environment, scrubbed_runtime
+# `real_job_environment` is the one real daemon environment; the differential
+# builds two independent instances from the fixture's own body (see
+# `_isolated_environment`), so both names stay imported.
+from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import server as srv
-from workflowy_mcp.carto_job_record import fold_carto_job_evidence, stitch_carto_job_detail
+from workflowy_mcp.carto_job_record import (
+    fold_carto_job_evidence,
+    join_carto_job_detail_pages,
+    stitch_carto_job_detail,
+)
 from workflowy_mcp.client import api_client_nexus as acn
 
 import nexus_map_codebase as nmc
@@ -114,32 +131,87 @@ def _assert_rows_equal(want_rows, got_rows, *, label=""):
             f"{label}: row differs for {want.get('file')}")
 
 
-def _folded_from_record_file(tmp_path, record):
-    """Build + fold a `/1` record (as the runner wrote it) into `/2` rows.
+async def _joined_complete_detail(job_id, **params):
+    """The detail view's complete evidence, joined across its pages (G2).
 
-    This is the differential step: the record the runner wrote is the source,
-    the builder makes its `/2` counterpart, and the production reader folds it.
+    ``system.job.status(job_id)`` is the summary view from JR2 G2; today's
+    complete detail is ``view="detail"``, delivered a page at a time
+    (WaveSpec rev 3 §2.10.1) and rebuilt by the view's own pure join.
+    """
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = await srv._system_job_status_impl(
+            job_id=job_id, view="detail", offset=offset, slice_offset=slice_offset, **params)
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            return join_carto_job_detail_pages(pages)
+
+
+# ---------------------------------------------------------------------------
+# Rentals: the few values two INDEPENDENT runs cannot share
+# ---------------------------------------------------------------------------
+# Both arms run at ONE environment path (see `_a1_arms`), so every path, hash and
+# finding id in a row is the same bytes on both sides.  What remains is the
+# naming of the arm's own job: the random job id and the clock stamps / pid in
+# its artifact directory names.  Those are rentals -- real values that
+# necessarily differ and that no production rule can make equal.  Everything
+# else -- every key, every key order, every list order, ``None`` vs ``[]`` -- is
+# compared exactly.
+_ISO_CLOCK = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2})?")
+_ARTIFACT_STAMP = re.compile(r"(?<!\d)\d{8}-\d{6}(?:-\d{6})?(?!\d)")
+_ARTIFACT_PID = re.compile(r"_pid\d+")
+
+
+def _row_rentals(arm):
+    """One arm's known volatile values: its own random job id."""
+    job_id = str(arm["record"].get("id") or "")
+    return [(job_id, "<JOB>")] if job_id else []
+
+
+def _canonical(value, rentals):
+    """Substitute one arm's rentals in place of the values, never in place of keys.
+
+    Recursive so the substitution reaches evidence nested inside findings,
+    projections and receipts; a value that is not a string is returned as is, so
+    a diff outside the rentals is still a diff.
+    """
+    if isinstance(value, dict):
+        return {key: _canonical(item, rentals) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_canonical(item, rentals) for item in value]
+    if isinstance(value, str):
+        for old, new in rentals:
+            value = value.replace(old, new)
+        value = _ISO_CLOCK.sub("<TIMESTAMP>", value)
+        value = _ARTIFACT_PID.sub("_pid<PID>", value)
+        return _ARTIFACT_STAMP.sub("<STAMP>", value)
+    return value
+
+
+def _comparable_rows(arm):
+    """One arm's detail rows with that arm's rentals canonicalised."""
+    return _canonical(arm["record"]["result_summary"]["files"], _row_rentals(arm))
+
+
+def _compare_arms(oracle, live, *, label=""):
+    """The independent row differential: the fc79975 arm against today's arm.
+
+    D3-1's documented outline marker is applied to BOTH arms through the
+    committed builder's own independent ``marker_row`` (never the production
+    marker): the transform itself is never a differential, and its count/digest
+    keeps the planned outline's evidence, so a real outline difference still
+    fails.  Every other value must be equal -- ``node_outcomes`` list order and
+    ``None``/``[]`` included.  A1 (iii)-(v) reject no node, so nothing here is
+    weakened for the CF94 rejection witnesses.
     """
     builder = _builder()
-    built = _builder().build_sidecar(record, bulk=record.get("type") == "CARTO_BULK_APPLY")
-    files_text = "".join(built["files_lines"])
-    nodes_text = "".join(built["nodes_lines"]) or None
-    (tmp_path / "files.jsonl").write_text(files_text, encoding="utf-8")
-    if nodes_text is not None:
-        (tmp_path / "nodes.jsonl").write_text(nodes_text, encoding="utf-8")
-    built_record = builder.build_record(record, built, moved=built.get("moved"))
-    folded = _fold(built_record, files_text, nodes_text)
-    return built_record, folded, stitch_carto_job_detail(built_record, folded)
-
-
-def _job_record_path(env, job_id):
-    matches = sorted(env.jobs.glob(f"*{job_id}.json"))
-    assert matches, f"no job record for {job_id} under {env.jobs}"
-    return matches[-1]
-
-
-def _load_job_record(env, job_id):
-    return json.loads(_job_record_path(env, job_id).read_text(encoding="utf-8"))
+    want = [builder.marker_row(row) for row in _comparable_rows(oracle)]
+    got = [builder.marker_row(row) for row in _comparable_rows(live)]
+    assert want, f"{label}: the oracle arm produced no rows"
+    _assert_rows_equal(want, got, label=label)
+    return want, got
 
 
 async def _run_bulk(env, root, children):
@@ -161,23 +233,173 @@ def _file_node(node_id, name, path_name):
 
 
 # ---------------------------------------------------------------------------
-# A1 (iii): own group refreshes, then another group finalizes the same file
+# The oracle arm: the frozen fc79975 bulk runner, installed for one arm only
 # ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_a1_iii_own_group_then_other_group_keeps_refresh_keys(real_job_environment, tmp_path):
-    """A1(iii): B's refresh keys survive the later group's receipts.
+G5_BASELINE = FIXTURE_ROOT / "g5_baseline.json"
+_G5: dict[str, object] = {}
 
-    B (source.py) is refreshed by its OWN group first.  The second group's
-    candidate is the SAME stable node (``symbol``/``existing``) carrying a
-    different #tag: the visible tree's frozen grouping places it under
-    other.py while its bytes belong to source.py, which is the case
-    ``sync_active_file`` attributes by the receipt's own path (§4 item 1
-    "frozen GUI grouping").  A node that no longer exists on disk (``obsolete``)
-    cannot serve here: B's own refresh deletes it from Workflowy, so the later
-    group would target a stale id -- the earlier failure this witness replaces.
+# The bulk family's own definitions: start, run, per-file loop, the two record
+# writers and the two terminal-payload helpers.  The markdown family's frozen
+# definitions are in the same baseline but A1 runs no markdown job, so they are
+# deliberately NOT installed (and nothing else of today's code is replaced).
+ORACLE_SERVER_DEFINITIONS = (
+    "_start_carto_bulk_visible_apply_job",
+    "_run_carto_bulk_visible_apply_job",
+    "_bulk_apply_per_file_inner_loop",
+    "_write_bulk_job_artifacts",
+    "_write_carto_job_payload",
+    "_carto_task_terminal_payload",
+    "_carto_terminal_payload_data",
+)
+ORACLE_GOVERNANCE_DEFINITIONS = ("admit_carto_job_locked",)
+
+
+def _g5_baseline():
+    """The frozen oracle definitions, read once from the committed baseline."""
+    if "document" not in _G5:
+        document = json.loads(G5_BASELINE.read_text(encoding="utf-8"))
+        assert len(document["commit"]) == 40, document["commit"]
+        assert document["modules"], "the G5 baseline carries no modules"
+        _G5["document"] = document
+    return _G5["document"]
+
+
+def _frozen_definition(owner, module, name):
+    """One exact frozen `def`, compiled from the baseline's own text.
+
+    The source is the fixture's copy, never a read of today's file, so editing
+    the working tree cannot move the oracle.  ``globals`` is the live module, so
+    the frozen body still reaches the collaborators the module binds at call
+    time -- and, because the whole bulk set is installed, the other frozen
+    members.  The definition's own digest is verified before it is compiled.
     """
-    env = real_job_environment
-    source_row = str((env.repo / "source.py").resolve())
+    document = _g5_baseline()
+    definition = document["modules"][module]["definitions"][name]
+    source = definition["source"]
+    assert hashlib.sha256(source.encode("utf-8")).hexdigest() == definition["sha256"], (
+        f"{module}.{name}: frozen source drifted from its baseline digest")
+    namespace: dict[str, object] = {}
+    exec(compile(source, f"{document['commit']}:{module}.{name}", "exec"), vars(owner), namespace)
+    function = namespace[name]
+    assert callable(function), f"{module}.{name}: the frozen source bound no function"
+    return function
+
+
+def install_frozen_bulk_runner(patch):
+    """Bind ONLY the frozen bulk runner/writers and the governance admission.
+
+    ``patch`` is the arm's own ``pytest.MonkeyPatch`` context, so the install is
+    undone with that arm and today's definitions are live again for the next
+    arm.  Returns ``{module.name: co_filename}``: the compiled origin of every
+    installed definition, which is how the test proves the oracle arm ran the
+    frozen source rather than the working tree's.
+    """
+    installed = {}
+    for name in ORACLE_SERVER_DEFINITIONS:
+        function = _frozen_definition(srv, "workflowy_mcp.server", name)
+        patch.setattr(srv, name, function)
+        installed[f"workflowy_mcp.server.{name}"] = function.__code__.co_filename
+    for name in ORACLE_GOVERNANCE_DEFINITIONS:
+        function = _frozen_definition(gov, "workflowy_mcp.carto_job_governance", name)
+        patch.setattr(gov, name, function)
+        installed[f"workflowy_mcp.carto_job_governance.{name}"] = function.__code__.co_filename
+    return installed
+
+
+# The auto-beacon suffix is drawn at random by `allocate_beacon_id`, and it lands
+# in the beacon block itself -- so it reaches the file's sha256, the block hashes
+# and every finding fingerprint.  The draw is scenario INPUT, not runner
+# behaviour, so both arms draw from this one fixed sequence and a random suffix
+# can never masquerade as a runner difference.  `allocate_beacon_id`'s own
+# deterministic collision fallback still applies if the sequence is exhausted.
+AUTO_BEACON_SUFFIXES = ("a1b2", "c3d4", "e5f6", "g7h8", "i9j0", "k1l2", "m3n4", "o5p6",
+                        "q7r8", "s9t0", "u1v2", "w3x4", "y5z6", "a7b8", "c9d0", "e1f2")
+
+
+def _deterministic_auto_beacon_ids(patch):
+    """Give both arms the same auto-beacon suffixes."""
+    draws = iter(AUTO_BEACON_SUFFIXES)
+    patch.setattr(nmc, "_generate_auto_beacon_hash", lambda: next(draws, "z0z0"))
+
+
+@contextlib.asynccontextmanager
+async def _isolated_environment(root):
+    """One `real_job_environment`, built from the harness fixture's own body.
+
+    Two arms run in one test, so the fixture cannot supply them: each arm gets a
+    separate instance -- its own client, graph, jobs directory and registry at
+    the path it is given -- and the first arm's patches are fully undone before
+    the second instance is built.  Nothing is reimplemented: both the runtime
+    scrub and the environment are the harness's own generated fixtures.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    with pytest.MonkeyPatch.context() as patch:
+        runtime = scrubbed_runtime.__wrapped__(patch, root)
+        environment = real_job_environment.__wrapped__(runtime, patch)
+        env = await environment.__anext__()
+        try:
+            yield env
+        finally:
+            await environment.aclose()
+
+
+async def _arm(root, scenario, *, oracle=False):
+    """Run one scenario as one arm; returns the arm's captured evidence."""
+    async with _isolated_environment(root) as env:
+        with pytest.MonkeyPatch.context() as patch:
+            installed = install_frozen_bulk_runner(patch) if oracle else {}
+            _deterministic_auto_beacon_ids(patch)
+            record, terminal, extras = await scenario(env, patch)
+        return {
+            "arm": "fc79975" if oracle else "live",
+            "installed": installed,
+            "ids": dict(env.ids),
+            "root": str(env.path),
+            "repo": str(env.repo),
+            "source_row": str((env.repo / "source.py").resolve()),
+            "record": record,
+            "terminal": terminal,
+            **extras,
+        }
+
+
+async def _a1_arms(tmp_path, scenario):
+    """Run one scenario as the frozen arm first, then as the live arm.
+
+    Both arms run at ONE environment path, one after the other, with the first
+    arm's tree removed before the second builds its own -- the same reuse the G4
+    file differential makes of one directory.  A row carries its file path as
+    evidence (``finding_id`` hashes the canonical file, ``file_sha256`` hashes
+    the bytes, ``canonical_file`` names it), so two different roots could only be
+    compared by erasing evidence.  The same path over pristine bytes leaves the
+    arms differing in the runner that produced the row and in nothing else.
+    """
+    root = tmp_path / "environment"
+    oracle = await _arm(root, scenario, oracle=True)
+    shutil.rmtree(root)
+    live = await _arm(root, scenario)
+    return oracle, live
+
+
+def _assert_oracle_arm(oracle, live):
+    """The oracle arm really was the frozen runner, and only that arm was."""
+    assert oracle["arm"] == "fc79975" and live["arm"] == "live"
+    assert live["installed"] == {}, "the live arm must run today's definitions"
+    assert oracle["record"]["record_layout"] == "summary-head/1"
+    assert live["record"]["record_layout"] == "summary-head/2", "live bulk admission/writer was not switched"
+    commit = _g5_baseline()["commit"]
+    expected = {f"workflowy_mcp.server.{name}" for name in ORACLE_SERVER_DEFINITIONS} | {
+        f"workflowy_mcp.carto_job_governance.{name}" for name in ORACLE_GOVERNANCE_DEFINITIONS}
+    assert set(oracle["installed"]) == expected, sorted(oracle["installed"])
+    for name, filename in oracle["installed"].items():
+        assert filename == f"{commit}:{name}", (name, filename)
+
+
+# ---------------------------------------------------------------------------
+# The three A1 scenarios, each runnable as either arm
+# ---------------------------------------------------------------------------
+async def _scenario_a1_iii(env, patch):
+    """A1(iii): B refreshed by its own group, then finalized by another group."""
     root = _file_node(env.ids["file"], "A source.py", "source.py")
     other = _file_node(env.ids["other-file"], "B other.py", "other.py")
     job_id, terminal = await _run_bulk(env, root, [
@@ -187,33 +409,11 @@ async def test_a1_iii_own_group_then_other_group_keeps_refresh_keys(real_job_env
             {"id": env.ids["symbol"], "name": "existing #j4", "note": "AST_QUALNAME: existing"},
         ]),
     ])
-    record = _load_job_record(env, job_id)
-    row = next(r for r in record["result_summary"]["files"] if r["file"] == source_row)
-    assert row["file_node_id"] == env.ids["file"], row.get("file_node_id")
-    assert row["status"] in {"refreshed", "partial_section"}, row["status"]
-    assert "refresh_outcome" in row, sorted(row)
-    for counter in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted"):
-        assert counter in row, (counter, sorted(row))
-    assert len(row["node_outcomes"]) == 2, row["node_outcomes"]
-    assert row["nodes_satisfied"] == sum(bool(receipt.get("satisfied"))
-                                         for receipt in row["node_outcomes"])
-    assert row["changed"] is True
-    assert len(record["result_summary"]["files"]) >= 2, "two frozen groups ran"
-    _built, folded, detail = _folded_from_record_file(tmp_path, record)
-    _assert_rows_equal(record["result_summary"]["files"], detail["result_summary"]["files"],
-                       label="A1(iii)")
-    assert terminal["status"] == record["status"]
+    return await _joined_complete_detail(job_id), terminal, {}
 
 
-# ---------------------------------------------------------------------------
-# A1 (iv): another group writes into B, then B's own group is cancelled inside
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_a1_iv_other_group_then_own_group_cancelled_keeps_earlier_evidence(
-        real_job_environment, tmp_path, monkeypatch):
-    """A1(iv): no interrupted row unless today's runner writes one."""
-    env = real_job_environment
-    source_row = str((env.repo / "source.py").resolve())
+async def _scenario_a1_iv(env, patch):
+    """A1(iv): another group writes into B, then B's own group is cancelled inside."""
     root = _file_node(env.ids["other-file"], "A other.py", "other.py")
     own = _file_node(env.ids["file"], "B source.py", "source.py")
     cancelled: list[str] = []
@@ -229,7 +429,7 @@ async def test_a1_iv_other_group_then_own_group_cancelled_keeps_earlier_evidence
             context.job_control.request_user_cancel()
         return await writer(*args, **kwargs)
 
-    monkeypatch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", cancelling)
+    patch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", cancelling)
     job_id, terminal = await _run_bulk(env, root, [
         # other.py's group runs first and writes a node that lives in source.py
         {"id": env.ids["symbol"], "name": "existing #j3", "note": "AST_QUALNAME: existing"},
@@ -239,34 +439,11 @@ async def test_a1_iv_other_group_then_own_group_cancelled_keeps_earlier_evidence
              "note": "AST_QUALNAME: added"},
         ]),
     ])
-    assert cancelled == [env.ids["obsolete"]]
-    assert terminal["status"] == "cancelled", terminal.get("status")
-    record = _load_job_record(env, job_id)
-    row = next((r for r in record["result_summary"]["files"] if r["file"] == source_row), None)
-    assert row is not None and row["node_outcomes"], row
-    assert row.get("error") != "File attempt interrupted before completion", row
-    assert "findings" in row, sorted(row)
-    _built, folded, detail = _folded_from_record_file(tmp_path, record)
-    _assert_rows_equal(record["result_summary"]["files"], detail["result_summary"]["files"],
-                       label="A1(iv)")
+    return await _joined_complete_detail(job_id), terminal, {"cancelled": cancelled}
 
 
-# ---------------------------------------------------------------------------
-# A1 (v): every candidate passed the server's in-sync filter (before the writer)
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_a1_v_in_sync_file_hits_the_filter(real_job_environment, tmp_path, monkeypatch):
-    """A1(v): the in-sync FILTER skips before the writer: ``[]`` and 0, no receipt.
-
-    The filter is ``_prepare_bulk_candidate("filter")`` ->
-    ``_node_name_tags_match_beacon_block_in_note``: it compares the candidate's
-    NAME #tags with the ``slice_labels:`` of a real BEACON block in that same
-    candidate's NOTE (role deliberately ignored).  It is not a disk/cache
-    comparison, so the payload must carry the canonical mapped name+note for the
-    disk state -- ``nexus_map_codebase.parse_file_outline`` after the disk beacon
-    write, which is exactly what the refresh projects into Workflowy.
-    """
-    env = real_job_environment
+async def _scenario_a1_v(env, patch):
+    """A1(v): every candidate passed the server's in-sync filter (before the writer)."""
     path = env.repo / "source.py"
     nmc.update_beacon_from_node_python(str(path), "existing #j3", "AST_QUALNAME: existing")
     mapped = [node for node in nmc.parse_file_outline(str(path))
@@ -282,22 +459,124 @@ async def test_a1_v_in_sync_file_hits_the_filter(real_job_environment, tmp_path,
         writer_calls.append(str(kwargs.get("node_id") or (args[0] if args else "")))
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", observed)
+    patch.setattr(acn.WorkFlowyClientNexus, "update_beacon_from_node", observed)
     job_id, _terminal = await _run_bulk(
         env, _file_node(env.ids["file"], "A source.py", "source.py"), [candidate])
-    assert writer_calls == [], writer_calls
-    record = _load_job_record(env, job_id)
-    summary = record["result_summary"]
-    row = next(r for r in summary["files"] if r["file"] == str(path.resolve()))
+    return await _joined_complete_detail(job_id), _terminal, {"writer_calls": writer_calls}
+
+
+
+# ---------------------------------------------------------------------------
+# The A1 (iii)-(v) witnesses: one scenario, an fc79975 arm and a live arm
+# ---------------------------------------------------------------------------
+def _assert_a1_iii(arm):
+    """A1(iii)'s witness assertions, evaluated on one arm's own detail rows."""
+    record, ids = arm["record"], arm["ids"]
+    row = next(r for r in record["result_summary"]["files"] if r["file"] == arm["source_row"])
+    assert row["file_node_id"] == ids["file"], row.get("file_node_id")
+    assert row["status"] in {"refreshed", "partial_section"}, row["status"]
+    assert "refresh_outcome" in row, sorted(row)
+    for counter in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted"):
+        assert counter in row, (counter, sorted(row))
+    assert len(row["node_outcomes"]) == 2, row["node_outcomes"]
+    assert row["nodes_satisfied"] == sum(bool(receipt.get("satisfied"))
+                                         for receipt in row["node_outcomes"])
+    assert row["changed"] is True
+    assert len(record["result_summary"]["files"]) >= 2, "two frozen groups ran"
+    assert arm["terminal"]["status"] == record["status"]
+
+
+def _assert_a1_iv(arm):
+    """A1(iv)'s witness assertions, evaluated on one arm's own detail rows."""
+    record, ids = arm["record"], arm["ids"]
+    assert arm["cancelled"] == [ids["obsolete"]]
+    assert arm["terminal"]["status"] == "cancelled", arm["terminal"].get("status")
+    row = next((r for r in record["result_summary"]["files"]
+                if r["file"] == arm["source_row"]), None)
+    assert row is not None and row["node_outcomes"], row
+    assert row.get("error") != "File attempt interrupted before completion", row
+    assert "findings" in row, sorted(row)
+
+
+def _assert_a1_v(arm):
+    """A1(v)'s witness assertions, evaluated on one arm's own detail rows."""
+    summary = arm["record"]["result_summary"]
+    assert arm["writer_calls"] == [], arm["writer_calls"]
+    row = next(r for r in summary["files"] if r["file"] == arm["source_row"])
     assert row["node_outcomes"] == [], row.get("node_outcomes")
     assert row["nodes_satisfied"] == 0
     assert row["changed"] is False
     assert int(summary.get("nodes_skipped_in_sync") or 0) >= 1, summary.get("nodes_skipped_in_sync")
     assert int(summary.get("files_skipped") or 0) >= 1
     assert not (summary.get("node_outcomes") or [])
-    _built, folded, detail = _folded_from_record_file(tmp_path, record)
-    _assert_rows_equal(record["result_summary"]["files"], detail["result_summary"]["files"],
-                       label="A1(v)")
+
+
+# ---------------------------------------------------------------------------
+# A1 (iii): own group refreshes, then another group finalizes the same file
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a1_iii_own_group_then_other_group_keeps_refresh_keys(tmp_path):
+    """A1(iii): B's refresh keys survive the later group's receipts.
+
+    B (source.py) is refreshed by its OWN group first.  The second group's
+    candidate is the SAME stable node (``symbol``/``existing``) carrying a
+    different #tag: the visible tree's frozen grouping places it under
+    other.py while its bytes belong to source.py, which is the case
+    ``sync_active_file`` attributes by the receipt's own path (§4 item 1
+    "frozen GUI grouping").  A node that no longer exists on disk (``obsolete``)
+    cannot serve here: B's own refresh deletes it from Workflowy, so the later
+    group would target a stale id -- the earlier failure this witness replaces.
+
+    Both arms run this same scenario in their own environment and are read
+    through the joined detail view; the frozen arm is the row oracle.
+    """
+    oracle, live = await _a1_arms(tmp_path, _scenario_a1_iii)
+    _assert_oracle_arm(oracle, live)
+    for arm in (oracle, live):
+        _assert_a1_iii(arm)
+    _compare_arms(oracle, live, label="A1(iii)")
+
+
+# ---------------------------------------------------------------------------
+# A1 (iv): another group writes into B, then B's own group is cancelled inside
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a1_iv_other_group_then_own_group_cancelled_keeps_earlier_evidence(tmp_path):
+    """A1(iv): no interrupted row unless today's runner writes one.
+
+    Both arms cancel at the same writer call and are read through the joined
+    detail view; the frozen arm is the row oracle.
+    """
+    oracle, live = await _a1_arms(tmp_path, _scenario_a1_iv)
+    _assert_oracle_arm(oracle, live)
+    for arm in (oracle, live):
+        _assert_a1_iv(arm)
+    _compare_arms(oracle, live, label="A1(iv)")
+
+
+# ---------------------------------------------------------------------------
+# A1 (v): every candidate passed the server's in-sync filter (before the writer)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a1_v_in_sync_file_hits_the_filter(tmp_path):
+    """A1(v): the in-sync FILTER skips before the writer: ``[]`` and 0, no receipt.
+
+    The filter is ``_prepare_bulk_candidate("filter")`` ->
+    ``_node_name_tags_match_beacon_block_in_note``: it compares the candidate's
+    NAME #tags with the ``slice_labels:`` of a real BEACON block in that same
+    candidate's NOTE (role deliberately ignored).  It is not a disk/cache
+    comparison, so the payload must carry the canonical mapped name+note for the
+    disk state -- ``nexus_map_codebase.parse_file_outline`` after the disk beacon
+    write, which is exactly what the refresh projects into Workflowy.
+
+    Both arms build that payload from their own disk write and are read through
+    the joined detail view; the frozen arm is the row oracle.
+    """
+    oracle, live = await _a1_arms(tmp_path, _scenario_a1_v)
+    _assert_oracle_arm(oracle, live)
+    for arm in (oracle, live):
+        _assert_a1_v(arm)
+    _compare_arms(oracle, live, label="A1(v)")
 
 
 

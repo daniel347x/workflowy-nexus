@@ -100,7 +100,7 @@ def install_j_counterfactual(monkeypatch):
             "drop_terminal_warning_status": ('summary.get("status") if structured', '"completed" if structured'),
             "drop_saved_result": ('if not isinstance(result, Mapping):', 'if False:  # test-only lost saved writer/record result'),
             "drop_bulk_receipt": ('receipt_holder["result"] = result', 'receipt_holder["lost_result"] = result'),
-            "bulk_nested_provenance": ('summary = (result.get("result_summary") or result) if isinstance(result, Mapping) else {}', 'summary = result if isinstance(result, Mapping) else {}'),
+            "bulk_nested_provenance": ('attributed = writer.accumulator.local_cpu_failure(identity)', 'attributed = False if spec.job_type == "CARTO_BULK_APPLY" else writer.accumulator.local_cpu_failure(identity)'),
             "drop_phase8_attribution": ('for row in [*primary_rows, *phase8_rows]', 'for row in primary_rows'),
             "phase8_any_file": ('if row.get("file") in primary_files', 'if True'),
             "early_generation_publication": (
@@ -124,7 +124,7 @@ def install_j_counterfactual(monkeypatch):
             "drop_publication_evidence": ('summary.update(file_path=row["file"], publication=publication,', 'summary.update(file_path=row["file"], publication={},'),
             "drop_generation_saved_work": ('        _write_job_payload(job_file, job_snapshot)', '        if not stopping:\n            _write_job_payload(job_file, job_snapshot)'),
             "drop_phase8_receipt": ('outcome_holder["phase8"] = envelope', 'outcome_holder["lost_phase8"] = envelope'),
-            "drop_bulk_rows": ('aggregate_beacon_outcomes(rows, warnings=group_warnings,', 'aggregate_beacon_outcomes([], warnings=group_warnings,'),
+            "drop_bulk_rows": ('if path not in finalized or len(file_outcomes[path]) > 1:', 'if False:  # test-only lost bulk finalization'),
             "drop_bulk_warnings": ('refresh_data = dict(refresh_result or {})', 'refresh_data = dict(refresh_result or {})\n                    refresh_data["warnings"] = []'),
             "overwrite_bulk_writer_success": ('"writer_success": node_result.get("writer_success", node_result.get("success"))', '"writer_success": node_result.get("success")'),
             "legacy_noop_completion": ('"status": "failed",\n            "error": value.get("error")', '"status": "completed" if operation == "noop" else "failed",\n            "error": value.get("error")'),

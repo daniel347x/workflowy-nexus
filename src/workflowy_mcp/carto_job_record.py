@@ -392,7 +392,7 @@ def _restore_carto_value(record, key, value):
 #   role=stitch_carto_job_detail(record, folded),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Rebuilds the original FILE row or FOLDER aggregate including empty and directory-routed selections, restoring projections receipts run lists moved values and Q6 terminal text from complete error items; record-only previews and recognized derivation markers stay out of complete detail.,
+#   comment=Rebuilds FILE rows and FOLDER or bulk aggregates including empty selections and receipt-free files, restoring projections receipts run lists moved values and Q6 terminal text from complete error items; record-only previews and recognized derivation markers stay out of complete detail.,
 # ]
 def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]) -> dict[str, Any]:
     """Restore complete evidence without changing any old result's values.
@@ -407,6 +407,8 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     at most count-bounded previews, never their complete growing lists.
     An empty FOLDER selection still has the batch's empty lists in detail,
     without storing those tail lists in its small record.
+    Bulk detail likewise keeps an empty global node_outcomes without requiring
+    an artificial node stream for a file whose candidates were all in sync.
     A FILE gesture routed to a directory remains an aggregate; an actual FILE
     keeps its original row fields, not the accumulator's classification keys.
     Q6: a recognized error_derivation rebuilds the base terminal string with
@@ -423,7 +425,7 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
     files = rows.get("files") or []
     summary = result.get("result_summary")
     summary = summary if isinstance(summary, dict) else {}
-    if (files or rows.get("phase8") or (result.get("type") == "CARTO_REFRESH"
+    if (files or rows.get("phase8") or (result.get("type") == "CARTO_BULK_APPLY" and "successful" in summary) or (result.get("type") == "CARTO_REFRESH"
             and "successful" in summary and (str(result.get("mode") or "").lower() == "folder" or "file" not in summary))):
         from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
         items, values = folded.get("items") or {}, folded.get("values") or {}
@@ -454,7 +456,7 @@ def stitch_carto_job_detail(record: Mapping[str, Any], folded: Mapping[str, Any]
         for key in ("errors", "refresh_errors", "present_paths", "nexusignore_sources", "missing_paths"):
             if isinstance(summary.get(key), list):
                 complete[key] = copy.deepcopy(items.get(key, []))
-        if "nodes" in (result.get("evidence") or {}) and (result.get("evidence") or {}).get("nodes") is not None:
+        if result.get("type") == "CARTO_BULK_APPLY" or (result.get("evidence") or {}).get("nodes") is not None:
             complete["node_outcomes"] = copy.deepcopy(folded.get("node_outcomes") or [])
         result["result_summary"] = complete
     for key, values in (folded.get("items") or {}).items():
@@ -1662,7 +1664,7 @@ def _store_carto_row(row, *, null_keys=()):
 #   role=CartoJobRecord(job_file),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=One job-owned append-only evidence writer and incremental summary: preserves same-key append order through pending failures and merges only its own head changes over current disk values. Marks outlines before lossless projection compaction; Q6 keeps bounded terminal text readable and B1 pending terminal lines remain memory-backed for detail.,
+#   comment=One job-owned append-only evidence writer: preserves same-key pending order and per-call head ownership, including a node-first structured transition and exact unstructured terminal replacement. Marks outlines before lossless projection compaction; Q6 text stays readable and B1 pending terminal lines remain memory-backed.,
 # ]
 class CartoJobRecord:
     """The /2 writer core, owned once per job through record_for.
@@ -1679,6 +1681,8 @@ class CartoJobRecord:
     logical key, never another key. No ordering field is stored in evidence.
     Head writes overlay only keys this call sets, so external running/freshness
     writes survive; the existing funnel alone selects status precedence.
+    Node-first structured jobs keep the seed's empty-list presence; a terminal
+    acknowledgement with no row replaces that seed exactly, not additively.
 
     New aggregates/previews are summary-view presentation, not extra complete
     detail keys (CF-168). FOLDER nexusignore_sources/missing_paths live fully in
@@ -1983,13 +1987,18 @@ class CartoJobRecord:
             return landed and saved
 
     def append_node_rows(self, rows):
-        """Append returned receipt lines before one record write; keep no list."""
+        """Append returned receipts before one record write, preserving empty-list presence."""
         from .config import _CARTO_JOB_STATUS_WRITE_LOCK
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             if self._cleared():
                 return False
             landed = True
             for entry in rows:
+                if not self._structured:
+                    for key, value in self._summary_values.items():
+                        if key in _RECORD_PREVIEW_CAPS and isinstance(value, list):
+                            self._previews.setdefault(key, copy.deepcopy(value[:_RECORD_PREVIEW_CAPS[key]]))
+                            self._preview_totals.setdefault(key, len(value))
                 line = {"k": "node", "file": entry["file"], "row": entry["row"]}
                 landed = self._append("nodes", line) and landed
                 self.accumulator.put_nodes([line])
@@ -2121,6 +2130,10 @@ class CartoJobRecord:
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             if not self._cleared():
                 self._retry_pending()
+            if not self._structured and isinstance(payload.get("result_summary"), Mapping):
+                # An unstructured terminal result replaces admission's seed as
+                # the old funnel did (notably bulk's no-target fast path).
+                self._summary_values.clear()
             saved = self.update_head(**payload)
             result = dict(self._last_payload) if self._last_payload is not None else self._record_payload()
             result["path"] = str(self.path)

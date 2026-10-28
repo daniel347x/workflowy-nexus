@@ -37,15 +37,16 @@ changed, failed or was interrupted; an unchanged file leaves its evidence row,
 and the probe's `source_json_file` still names the artifact that was written.
 U09's original component-ready delivery is history. **J-2 joins folder/terminal
 aggregation and R7:** every attempted file keeps its result, useful mixed work
-completes with warnings, and cancellation retains saved work. FILE and FOLDER
+completes with warnings, and cancellation retains saved work. FILE, FOLDER and bulk
 jobs use one registered writer for the `summary-head/2` record and complete
 `files.jsonl` rows; the accumulator updates summaries, and batch aggregation runs
 only when detail is requested. Full evidence is read through
 `system.job.status(job_id, view='detail')` pages. A run-list-derived terminal
 error is stored as a readable bounded preview plus `error_derivation`; complete
 detail rebuilds the original string from the complete error items, without a
-writer-side evidence read (Q6). Bulk and Markdown keep their previous writers
-until G5. Stored rows keep a
+writer-side evidence read (Q6). Bulk receipts stream to `nodes.jsonl` at each
+returned batch; later file finalizations append deltas without retaining earlier
+rows. Markdown keeps its previous writer until its G5 switch. Stored rows keep a
 planned outline as a null-or-count/digest `reconcile_children` marker, with
 finding anatomy and the existing public projection complete. A caught mapper
 exception keeps its exact CPU-latch provenance as local data, including ordinary

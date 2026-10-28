@@ -403,6 +403,15 @@ J_SERVER_EVOLUTION = {
 # its J ingress stays excluded by J_SERVER_EVOLUTION and the aggregate
 # remainder keeps the historical 481c27e bytes.
 J_SERVER_ALGORITHM_EVOLUTION = {"_carto_terminal_payload_data"}
+
+# JR3 G5 C2: exact-name admissions, each with its own current algorithm pin.
+# The unchanged dispatcher's small bulk return is normalized by the J ingress.
+# The historical remainder still comes from 481c27e, never the changed tree.
+JR3_SERVER_EVOLUTION = {
+    "_bulk_apply_per_file_inner_loop", "_carto_task_terminal_payload",
+    "_run_carto_bulk_visible_apply_job", "_start_carto_bulk_visible_apply_job",
+    "_write_bulk_job_artifacts", "_write_carto_job_payload",
+}
 # N02 G1 evolves exactly these existing methods. Their algorithm pins below
 # protect the new N02 AST; only the remainder uses historical b1c6f35b bytes.
 N02_CLIENT_EVOLUTION = {"_send_workflowy_write", "update_node", "workflowy_add_tag", "workflowy_remove_tag", "workflowy_rename_tag", "_apply_update_to_nodes_export_cache"}
@@ -906,6 +915,7 @@ def _preservation_parts(sources):
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
+        | JR3_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -916,6 +926,8 @@ def _preservation_parts(sources):
     for name in sorted(METRICS_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(JR3_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(PROJECT_MAPS_EVOLUTION):
         parts["server:definition:" + name] = server[name][1]
@@ -1102,7 +1114,7 @@ BASE_PINS = {
     # its own current docstring-free AST (the /2 preparation before the one
     # initial job JSON write). The historical remainder above still binds every
     # definition it does not exclude.
-    "governance:algorithm:admit_carto_job_locked": "752366bcc98a950803e3069c1e9213a1da181bbb598a7a00a3053b6b905bb901",
+    "governance:algorithm:admit_carto_job_locked": "f26926160894e5bb9a42398414966c27d6051deb62c09a90a308830080659482",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
     # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION, PROJECT_MAPS_EVOLUTION and
@@ -1111,7 +1123,8 @@ BASE_PINS = {
     # yields the identical remainder.
     # STTL8I: historical 481c27e remainder with METRICS_SERVER_EVOLUTION
     # excluded, independently verified equal to the candidate remainder.
-    "server:other definitions": "d6a6dafdf8845512814a0412ac036a26fe7edd775c654ba260ac5a29ca5a8bb8",
+    # JR3: re-derived from 481c27e with the exact JR3 admissions excluded.
+    "server:other definitions": "d9932118e1a92da70424871a69762c2d2e3b593a7b502cba38ec580c6fe27032",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "c8c7d3a081af3cda222516812404a492ef9f3d144770855e8176c2e476525a10",
     "server:algorithm:_anchor_dock_peek_impl": "b0f97cdbd410d898805d648d0e67335d0de50beac039a291fa1db2827f75dab6",
@@ -1154,6 +1167,12 @@ BASE_PINS = {
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
     "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",
+    "server:algorithm:_run_carto_bulk_visible_apply_job": "840f8606cf08739e6a81b1f25f1fd3dcd38cfd1e08cdcb3cf75163282e5ae2d8",
+    "server:algorithm:_start_carto_bulk_visible_apply_job": "0e50686091ee304ac8938f8eb00fe0826118014c334668b9fc1d738fb4b265bc",
+    "server:algorithm:_bulk_apply_per_file_inner_loop": "381c4bd6199c155a633dcfc39a57f9620caf5bbae683b95851f6afa1557d6578",
+    "server:algorithm:_write_bulk_job_artifacts": "a6473f6ebd7e48d2ef5fa498cd58f0978789c919c15771c18131be7120493a0a",
+    "server:algorithm:_write_carto_job_payload": "47c49daf205b42ca53ba7ea2f5487a95b3aab491ce5210190035f3775573edcf",
+    "server:algorithm:_carto_task_terminal_payload": "1fce528f7521d7ac41bf32c2b3ddd9bea26fc54ed9143336d2d09c296b3bdf6c",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
@@ -1556,6 +1575,14 @@ def test_jr2_evolved_algorithm_pins_reject_source_copy_damage(name):
     Admission by exact name is a re-pin, never an exemption: an independent
     source-copy body edit inside any of them still fails this helper's own pin.
     """
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(JR3_SERVER_EVOLUTION))
+def test_jr3_bulk_evidence_algorithm_pins_reject_source_copy_damage(name):
+    """Each JR3-admitted bulk definition carries its own current pin."""
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)

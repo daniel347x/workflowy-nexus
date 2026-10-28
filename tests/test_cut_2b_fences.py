@@ -86,9 +86,9 @@ ALIASES = {
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
-    "srv._start_carto_bulk_visible_apply_job": "6ef847ac444afd25f0bfb47139f1e820cf1c8cf4ab0bc8390df842de2abc9f66",
-    "srv._run_carto_bulk_visible_apply_job": "22a8328f9f1a74feb2fbdb87b52768aac8a0cd76d05c00a813996a0db7931ce4",
-    "srv._carto_task_terminal_payload": "05434ae12fde843128098a3f0565a63afa8341135cdc75098030a1b1892c4bfd",
+    "srv._start_carto_bulk_visible_apply_job": "69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1",
+    "srv._run_carto_bulk_visible_apply_job": "b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed",
+    "srv._carto_task_terminal_payload": "b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd",
     "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934",
     "acn._apply_beacon_from_node_data": "81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901",
@@ -98,7 +98,7 @@ J_PINS = {
     "mgp._write_generated_markdown": "324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b",
     "mgp._run_phase8_refresh_inline": "4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
-    "srv._bulk_apply_per_file_inner_loop": "3f909ab9b796cac71dfc5f3b1cda47cd5acc95cb5539b4e527be7d3497bbd7f4",
+    "srv._bulk_apply_per_file_inner_loop": "ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779",
     "srv.update_beacon_from_node": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
     "acn._detect_duplicate_source_beacon_ids": "0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f",
 }
@@ -113,6 +113,7 @@ J_CHANGED = {
     "acn.update_beacon_from_node", "acn._apply_beacon_from_node_data",
     "srv._handle_refresh_file_node", "srv._carto_task_terminal_payload",
     "srv._run_carto_bulk_visible_apply_job", "srv._start_carto_bulk_visible_apply_job",
+    "srv._bulk_apply_per_file_inner_loop",
 }
 J_LAUNCHER_FULL = "e1eae5325392596d22991c9fd088365ee07e4ace5b27d7cb888f40551cb083f3"
 

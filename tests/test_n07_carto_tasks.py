@@ -2270,8 +2270,10 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
     from n05_region_harness import node_uuid
     env, loop_thread = task_core_environment, threading.get_ident()
     path, log = env.path / "bulk-artifact.json", env.path / "bulk-artifact.log"
-    path.write_text(json.dumps({"id": "bulk-artifact", "claim_id": "fixture", "root_uuid": node_uuid("file"),
-                                "status": "preparing", "logs_path": str(log)}))
+    from workflowy_mcp.carto_job_record import record_for
+    record_for(path).create({"id": "bulk-artifact", "type": "CARTO_BULK_APPLY", "mode": "all",
+                            "claim_id": "fixture", "root_uuid": node_uuid("file"),
+                            "status": "preparing", "logs_path": str(log)})
     events, batches, disk_events, live_jobs = [], [], [], []
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     original = server._write_bulk_job_artifacts
@@ -2310,18 +2312,23 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         assert threading.get_ident() != loop_thread, "bulk artifact serialized on loop"
         assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
         assert MUTATION_LOCK_STATE.get() is None
-        batches.append(batch)
-        if len(batch) > 1:
-            assert batch[0][0] == "result-log" and batch[0][1][0] == node_uuid("symbol")
+        # The writer consumes the owned batch before its return checkpoint.
+        # Keep the original callback projection, not completed evidence rows.
+        callbacks = [(op, value) for op, value in batch if op in {"result-log", "status", "log"}]
+        batches.append(callbacks)
+        has_result = any(op == "result-log" for op, _value in callbacks)
+        if has_result:
+            assert callbacks[0][0] == "result-log" and callbacks[0][1][0] == node_uuid("symbol")
             if outcome != "result-error":
-                assert batch[1][0] == "status" and batch[1][1]["progress"]["nodes_updated"] == 1
+                assert callbacks[1][0] == "status" and callbacks[1][1]["progress"]["nodes_updated"] == 1
+            assert batch[0][0] == "nodes", "receipt append must precede this batch's head write"
             if outcome == "cancel-during-progress":
                 entered.set()
                 assert release.wait(10), "fixture did not release bulk progress write"
         before = len(disk_events)
         result = original(job_file, log_file, batch)
         expected = []
-        for operation, value in batch:
+        for operation, value in callbacks:
             if operation == "result-log":
                 message = (
                     f"HELPER RESULT node_id={node_uuid('symbol')} success={outcome != 'result-error'} "
@@ -2333,7 +2340,7 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
             else:
                 expected.append((operation, value))
         assert disk_events[before:] == expected, "bulk artifact batch order or result text changed"
-        if len(batch) > 1:
+        if has_result:
             finished.set()
         return result
     monkeypatch.setattr(server, "_write_bulk_job_artifacts", artifacts)
@@ -2399,7 +2406,10 @@ async def test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(t
         release.set()
         await asyncio.gather(task, return_exceptions=True)
     stored = json.loads(path.read_text())
-    summary, progress = stored["result_summary"], stored["progress"]
+    from test_beacon_integration_contract import _joined_complete_detail
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(env.path))
+    detail = await _joined_complete_detail("bulk-artifact")
+    summary, progress = detail["result_summary"], stored["progress"]
     assert summary["warnings"][:2] == ["fixture grouping one", "fixture grouping two"]
     assert len(summary["warnings"]) == (3 if outcome == "refresh-error" else 2)
     if outcome == "refresh-error":

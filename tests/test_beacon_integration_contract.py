@@ -381,7 +381,7 @@ async def test_r4_inflight_commit_receipt_survives_cpu_checkpoint(real_job_envir
         assert summary["failed"] == 0 and summary["findings_by_code"] == {"empty_comment": 1}
     if stop:
         assert control.user_observed and summary["node_outcomes"][-1]["returned_to_caller"] is False
-    stored = json.loads(Path(ack["carto_job_file"]).read_text())
+    stored = await _joined_complete_detail(ack["job_id"])
     assert stored["result_summary"]["files_changed"] == summary["files_changed"]
 
 
@@ -947,7 +947,8 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
                           "acn.refresh_folder_cartographer_sync", "acn.update_beacon_from_node",
                           "acn._apply_beacon_from_node_data", "srv._handle_refresh_file_node",
                           "srv._carto_task_terminal_payload", "srv._run_carto_bulk_visible_apply_job",
-                          "srv._start_carto_bulk_visible_apply_job"}
+                          "srv._start_carto_bulk_visible_apply_job",
+                          "srv._bulk_apply_per_file_inner_loop"}
     verify_j_register(j_sources(), manifest)
     for row in manifest["protected"]:
         versions = row["versions"]
@@ -1393,7 +1394,28 @@ async def _joined_complete_detail(job_id, **params):
         cursor = page.get("detail_page") or {}
         offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
         if offset is None:
-            return join_carto_job_detail_pages(pages)
+            result = join_carto_job_detail_pages(pages)
+            if result.get("type") in {"CARTO_BULK_APPLY", "CARTO_MARKDOWN_GENERATE"}:
+                _assert_job_evidence_has_no_working_values(Path(result["carto_job_file"]))
+            return result
+
+
+def _assert_job_evidence_has_no_working_values(path):
+    """G5 leak scan on every joined J-3/J-4 witness, not a source-text grep."""
+    def clean(value):
+        if isinstance(value, dict):
+            assert not {"snapshot", "analysis_inputs", "final_bytes", "publication_plan"}.intersection(value)
+            for item in value.values():
+                clean(item)
+        elif isinstance(value, list):
+            for item in value:
+                clean(item)
+    clean(json.loads(path.read_text(encoding="utf-8")))
+    for name in ("files.jsonl", "nodes.jsonl"):
+        evidence = path.with_suffix("") / name
+        if evidence.exists():
+            for line in evidence.read_text(encoding="utf-8").splitlines():
+                clean(json.loads(line))
 
 
 @pytest.mark.asyncio
