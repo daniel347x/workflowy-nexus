@@ -327,7 +327,7 @@ async def test_r4_final_observation_and_precise_refresh_trigger(real_job_environ
     assert len(summary["node_outcomes"]) == count
     assert summary["nodes_satisfied"] == (0 if unknown else count)
     assert summary["node_updates"] == (0 if unknown else count)
-    assert terminal["status"] == ("failed" if unknown else "completed_with_warnings")
+    assert terminal["status"] == ("failed" if unknown else "completed")
     if not unknown:
         assert summary["failed"] == 0 and summary["findings_by_code"] == {"empty_comment": 1}
 
@@ -376,7 +376,7 @@ async def test_r4_inflight_commit_receipt_survives_cpu_checkpoint(real_job_envir
     assert len(summary["node_outcomes"]) == len(summary["files"][0]["node_outcomes"]) == 2
     assert summary["node_updates"] == (1 if stop else 2)
     assert [r["after_sha256"] for r in summary["node_outcomes"]] == [r["after_sha256"] for r in commits]
-    assert terminal["status"] == ("cancelled" if stop else "completed_with_warnings")
+    assert terminal["status"] == ("cancelled" if stop else "completed")
     if not stop:
         assert summary["failed"] == 0 and summary["findings_by_code"] == {"empty_comment": 1}
     if stop:

@@ -134,11 +134,36 @@ def test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes(scope
     # virtual path; no git, external scratch tree or live service is read here.
     changes = json.loads((Path(__file__).parent / "beacon_robustness_expected_changes.json").read_text())
     exceptions = {row["case"]: row for row in changes["changes"]
-                  if row["test"] == "test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes"}
+                  if row["test"] == "test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes"
+                  and row.get("operation") != "add_mapper_note"}
+    additions = {row["case"]: row for row in changes["changes"]
+                 if row["test"] == "test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes"
+                 and row.get("operation") == "add_mapper_note"}
     seen, mismatches = set(), []
     for fixture in frozen["fixtures"]:
         raw = (Path(__file__).parent / "beacon_robustness_corpus" / fixture["fixture"]).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == fixture["raw_sha256"]
+        expected = [{"indices": json.loads(note[0]), "name": note[1], "note_sha256": note[2],
+                     "records": fixture["records_by_note"].get(str(i), [])}
+                    for i, note in enumerate(fixture["notes"])]
+        named_additions = {row["new_result"]["qualname"]: row for row in additions.values()
+                           if row["fixture"] == fixture["fixture"]}
+        for change in named_additions.values():
+            assert change["old_result"] is None
+            addition = change["new_result"]
+            parent, position = addition["indices"][:-1], addition["indices"][-1]
+            assert any(row["indices"] == parent for row in expected)
+            # Insert only the named child: retain every old hash/record and
+            # adjust its positional address exactly as a tree insertion does.
+            for row in expected:
+                indices = row["indices"]
+                if len(indices) > len(parent) and indices[:len(parent)] == parent and indices[len(parent)] >= position:
+                    row["indices"] = indices[:len(parent)] + [indices[len(parent)] + 1] + indices[len(parent) + 1:]
+            expected.append(addition)
+        expected.sort(key=lambda row: row["indices"])
+        expected_notes = [[json.dumps(row["indices"], separators=(",", ":")), row["name"], row["note_sha256"]]
+                          for row in expected]
+        expected_records = {str(i): row["records"] for i, row in enumerate(expected) if row["records"]}
         tree = nmc.map_source_snapshot(source_snapshot_from_bytes(raw, fixture["vpath"]))
         actual_notes, actual_records = [], {}
         def visit(node, indices):
@@ -147,10 +172,17 @@ def test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes(scope
             actual_notes.append([json.dumps(indices, separators=(",", ":")), node.get("name"),
                                  hashlib.sha256(note.encode()).hexdigest()])
             records = bmc.parse_beacon_note_metadata(note)
+            qualname = note.split("\n", 1)[0].removeprefix("AST_QUALNAME: ")
+            if qualname in named_additions:
+                change = named_additions[qualname]
+                addition = change["new_result"]
+                assert [indices, node.get("name"), hashlib.sha256(note.encode()).hexdigest(), records] == [
+                    addition["indices"], addition["name"], addition["note_sha256"], addition["records"]]
+                seen.add(change["case"])
             key = fixture["fixture"] + ":" + json.dumps(indices, separators=(",", ":"))
             if key in exceptions:
                 change = exceptions[key]
-                assert fixture["records_by_note"].get(index, []) == change["old_result"]
+                assert expected_records.get(index, []) == change["old_result"]
                 if scope == "lookalikes" and records != change["new_result"]:
                     mismatches.append(key)
                 seen.add(key)
@@ -160,7 +192,7 @@ def test_corpus_notes_match_frozen_08cb610_records_except_named_lookalikes(scope
             for i, child in enumerate(node.get("children", [])):
                 visit(child, indices + [i])
         visit(tree, [])
-        assert actual_notes == fixture["notes"], fixture["fixture"]
-        assert actual_records == fixture["records_by_note"], fixture["fixture"]
-    assert seen == set(exceptions)
+        assert actual_notes == expected_notes, fixture["fixture"]
+        assert actual_records == expected_records, fixture["fixture"]
+    assert seen == set(exceptions) | set(additions)
     assert not mismatches, mismatches

@@ -106,8 +106,8 @@ async def test_single_file_complete_detail_equals_jr2_base_row_and_releases_the_
             assert "files" not in control.terminal_result["result_summary"]
         path.unlink()
     before, after = results
-    assert before["status"] == "completed" and after["status"] == "completed_with_warnings"
-    before["status"] = after["status"]
+    assert before["status"] == after["status"] == "completed"
+    assert after["result_summary"]["findings"] == expected_row["findings"]
     before["result_summary"] = records.mark_carto_reconcile_children(before["result_summary"])
     assert comparable_detail(after, tmp_path) == comparable_detail(before, tmp_path)
     assert after["result_summary"] == records.mark_carto_reconcile_children(expected_row)

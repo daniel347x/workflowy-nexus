@@ -215,7 +215,10 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
 def comparable_summary(detail, directory):
     summary = copy.deepcopy(detail["result_summary"])
     # The same physical synthetic paths are used by both runs. Only the
-    # documented D3-1 transform is applied to the JR2-base side.
+    # documented D3-1 transform is applied to the JR2-base side. Severity
+    # counts live in the summary head, not /2 complete detail; the old arm
+    # calls today's composer and must keep that one new head-only key out too.
+    summary.pop("findings_by_severity", None)
     if isinstance(summary.get("files"), list):
         summary["files"] = [records.mark_carto_reconcile_children(row) for row in summary["files"]]
     return summary

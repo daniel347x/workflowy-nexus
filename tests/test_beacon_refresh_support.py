@@ -330,6 +330,57 @@ def test_unsupported_remains_generic_map_with_visible_skip(tmp_path, raw):
     assert result["warnings"] == [] and _state(path) == before
 
 
+@pytest.mark.parametrize("shape", ["legacy", "stitched-v2", "null-map", "non-mapping"])
+def test_legacy_and_stitched_outcomes_keep_failure_accounting_and_finding_fallback(shape):
+    """Legacy aggregates and actual /2 detail keep accounting, not a map requirement."""
+    from workflowy_mcp.carto_job_record import (
+        CARTO_JOB_RECORD_LAYOUT_V2, stitch_carto_job_detail,
+    )
+
+    def shaped(rows):
+        aggregate = support.aggregate_beacon_outcomes(rows)
+        if shape == "stitched-v2":
+            record = {"record_layout": CARTO_JOB_RECORD_LAYOUT_V2,
+                      "type": "CARTO_REFRESH", "mode": "folder", "status": "completed",
+                      "result_summary": support.beacon_job_outcome(aggregate)}
+            detail = stitch_carto_job_detail(record, {"rows": {"files": aggregate["files"]}})
+            assert detail["record_layout"] == CARTO_JOB_RECORD_LAYOUT_V2
+            aggregate = detail["result_summary"]
+            assert "findings_by_severity" not in aggregate
+        elif shape == "legacy":
+            aggregate.pop("findings_by_severity")
+        else:
+            aggregate["findings_by_severity"] = None if shape == "null-map" else ["info"]
+        return aggregate
+
+    info = [{"code": "empty_comment", "severity": "info"}]
+    rows = [{"file": "published.py", "status": "committed", "changed": True, "findings": info},
+            {"file": "unchanged.py", "status": "completed"},
+            {"file": "failed.py", "status": "failed", "error": "file unavailable"},
+            {"file": "skipped.py", "status": "skipped"}]
+    aggregate = shaped(rows)
+    before = copy.deepcopy(aggregate)
+    for kwargs in ({"infrastructure_error": {"error": "transport unavailable"}}, {"cancelled": True}):
+        result = support.beacon_job_outcome(aggregate, **kwargs)
+        assert result["status"] == "failed" and result["success"] is False
+        assert result["cancelled"] is kwargs.get("cancelled", False)
+        assert result.get("infrastructure_error") == kwargs.get("infrastructure_error")
+        # These are the 69d4fb4 baseline's accounting for the same four rows.
+        assert result["partial_success"] is True
+        assert result["files_changed"] == ["published.py"]
+        assert (result["successful"], result["failed"], result["skipped"]) == (2, 1, 1)
+        assert result["files"] == before["files"]
+    assert aggregate == before
+
+    legacy = support.beacon_job_outcome(shaped(rows[:1]))
+    assert legacy["status"] == "completed_with_warnings" and legacy["success"]
+    assert legacy["files"][0]["findings"] == info and legacy["findings_by_code"] == {"empty_comment": 1}
+    current = support.beacon_job_outcome(support.aggregate_beacon_outcomes(rows[:1]))
+    assert current["findings_by_severity"] == {"info": 1}
+    assert current["status"] == "completed" and current["success"]
+    assert current["files"][0]["findings"] == info and not current["partial_success"]
+
+
 @pytest.mark.parametrize("severity", ["info", "warning", "error", None])
 def test_complete_severity_counts_not_preview_decide_refresh_status(severity):
     findings = [{"code": "advice", "severity": "info", "finding_id": str(i)} for i in range(250)]

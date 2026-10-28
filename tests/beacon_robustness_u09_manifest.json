@@ -15059,11 +15059,11 @@
         "kind": "FunctionDef",
         "range": [
           331,
-          392
+          398
         ],
-        "sha256": "013d60b75cab61e394deda5d0fa30b9982237552311d4e413629ab58a857cb78",
-        "body_sha256": "2059a5d81028cec2e45efdb74b7ed47b8b7a0d1807c06513698cd191d08dd4c9",
-        "ast_sha256": "a56cdde696641067fc7a000ade850fc42b8da0c0e699a5889a9d15f4b24f703d"
+        "sha256": "18ecd7e0fe932b8f443549cfbabc39b77ad736a19778d6f99ca5516e9d6c6b7e",
+        "body_sha256": "96a47896ebf6bd14ac250ff94f6871b1044f30e67ed4d5fda8227dccf7c75092",
+        "ast_sha256": "8e8552e4a9efec331eb28c6fee5e65752799038baddee4a0a0d72b56becfef53"
       },
       "disposition": "added"
     },

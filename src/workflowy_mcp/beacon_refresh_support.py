@@ -326,7 +326,7 @@ def aggregate_beacon_outcomes(outcomes, *, warnings=(), events=()):
 #   id=beacon-refresh@beacon_job_outcome,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Presents complete file outcomes with exact success failure skip and severity counts; info alone stays completed while real warnings errors skips and events remain visible; phase8 replaces findings without rolling back committed disk work.,
+#   comment=Presents complete file outcomes with exact accounting; known info alone stays completed while absent or non-mapping severity counts retain legacy any-finding warnings; phase8 replaces findings without rolling back committed disk work.,
 # ]
 def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False, phase8=None,
                        owns_aggregate=False):
@@ -334,7 +334,9 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
 
     Failed/skipped files never erase successful neighbours. Error-severity
     findings alone are advisory to execution success but keep warning status;
-    info alone does not change completion status. ``phase8`` is a separate follow-up outcome,
+    info alone does not change completion status when severity counts are known.
+    An absent or non-mapping severity map retains legacy any-finding warnings.
+    ``phase8`` is a separate follow-up outcome,
     not a rollback of ``files_changed`` or of a committed file's disk outcome.
     Its ``files`` carry complete final findings (even [] for a clean file), not
     a capped top-level preview. They replace that file's pre-refresh finding
@@ -342,6 +344,8 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
     ``owns_aggregate`` consumes a just-built aggregate the caller discards;
     phase8 still copies the containers and rows it changes, never caller rows.
     """
+    from collections.abc import Mapping
+
     result = aggregate if owns_aggregate else copy.deepcopy(aggregate)
     files = result["files"]
     failed = sum(r["status"] in {"failed", "error", "unavailable", "parse_failed"} for r in files)
@@ -373,8 +377,10 @@ def beacon_job_outcome(aggregate, *, infrastructure_error=None, cancelled=False,
         if phase8_failed:
             result["warnings"].append({"type": "phase8_refresh_failed", "error": phase8.get("error"),
                                        "disk_committed": bool(result["files_changed"])})
-    severities = result["findings_by_severity"]
-    problematic = bool(failed or skipped or severities.get("warning") or severities.get("error")
+    severities = result.get("findings_by_severity")
+    problematic_findings = (bool(severities.get("warning") or severities.get("error"))
+                            if isinstance(severities, Mapping) else bool(result["findings_total"]))
+    problematic = bool(failed or skipped or problematic_findings
                        or result["warnings"] or result["events"])
     status = ("failed" if infrastructure_error is not None or cancelled or not useful else
               "completed_with_warnings" if problematic else "completed")
