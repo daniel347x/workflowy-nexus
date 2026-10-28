@@ -805,7 +805,7 @@ def test_t11_rate_prefix_source_copy_red_then_green(tmp_path):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(acn.WorkFlowyClientNexus, "refresh_file_node_beacons",
             h._source_copy(acn, acn.WorkFlowyClientNexus, "refresh_file_node_beacons", [(
-                "                                retain_prefix(error)\n",
+                "                                await retain_prefix(error)\n",
                 "                                pass\n")]))
         with pytest.raises(AssertionError, match="untagged rate failure discarded"):
             _rate_prefix_witness(tmp_path / "damaged", mp)

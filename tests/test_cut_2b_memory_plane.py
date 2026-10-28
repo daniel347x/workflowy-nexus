@@ -722,13 +722,14 @@ async def test_cooldown_max_merge_config_and_history_independence(
 async def test_cancel_and_status_failure_finalize_before_exact_release(
     real_job_environment, monkeypatch
 ):
-    from workflowy_mcp import mutation_locks as locks
+    from workflowy_mcp import config, mutation_locks as locks
 
     env = real_job_environment
     server, jobs = env.server, env.jobs
 
     real_body = env.client.refresh_file_node_beacons
     base_cancel_finalizer = server.finalize_cancelled_job_claim_async
+    refused_terminal_statuses = []
 
     async def run_parked_job(*, fail_terminal_write: bool) -> tuple:
         entered, release = asyncio.Event(), asyncio.Event()
@@ -742,15 +743,19 @@ async def test_cancel_and_status_failure_finalize_before_exact_release(
         monkeypatch.setattr(env.client, "refresh_file_node_beacons", parked_body)
         locks._LOCKS.cooldowns.clear()
         if fail_terminal_write:
-            real_merge = server.merge_write_carto_job_status
+            real_merge = config.merge_write_carto_job_status
 
-            def failing_merge(job_file, payload):
+            def failing_merge(job_file, payload, **kwargs):
                 if str(payload.get("status") or "").lower() in {
                     "completed", "completed_with_warnings", "failed", "cancelled",
                 }:
+                    refused_terminal_statuses.append(payload["status"])
                     return False
-                return real_merge(job_file, payload)
+                return real_merge(job_file, payload, **kwargs)
 
+            # G4's registered writer imports this same funnel from config;
+            # retain the server alias injection for the no-writer path too.
+            monkeypatch.setattr(config, "merge_write_carto_job_status", failing_merge)
             monkeypatch.setattr(server, "merge_write_carto_job_status", failing_merge)
 
         with ExitStack() as traps:
@@ -828,6 +833,7 @@ async def test_cancel_and_status_failure_finalize_before_exact_release(
     # retained, memory finalization still runs, and no registry entry leaks.
     result, terminal, job_id, seen, entry = await run_parked_job(fail_terminal_write=True)
     assert result["outcome"] == "cooperative"
+    assert refused_terminal_statuses == ["cancelled"], "terminal-write failure injection missed the real writer"
     assert terminal["status"] == "failed"
     assert "status_write_error" in terminal
     assert [event[0] for event in seen] == ["enter", "exit"], seen
