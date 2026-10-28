@@ -812,7 +812,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
-    #   comment=Append-only validated forest creation; optional server-supplied fresh_root_hold surrounds recursion below each acknowledged top-level root with children; default None preserves existing client behavior and no CRUD funnel acquires a region.,
+    #   comment=Append-only validated forest creation; optional server-supplied fresh_root_hold surrounds recursion below each acknowledged top-level root with children; default None preserves existing client behavior and no CRUD funnel acquires a region; the receipt carries root_node_ids on the success path AND the outer catch, so a late failure still names the roots that landed.,
     # ]
     async def workflowy_etch(
         self,
@@ -838,6 +838,12 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 freshly created top-level root UUID. Enter it before its first
                 child create and exit after that root's recursion on every path.
                 Leaf roots need none; None preserves the existing client path.
+
+        Returns:
+            The receipt dict. ``root_node_ids`` (the top-level roots actually
+            created) is present on BOTH paths -- the success path and the outer
+            catch -- so a failure raised after the forest was created still
+            tells the caller which roots landed.
         """
         import asyncio
 
@@ -1106,6 +1112,13 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             
             return created_ids
         
+        # Bound BEFORE the outer try: that catch also handles a failure raised
+        # AFTER create_tree returned (the completion log, typically), when the
+        # roots below have already landed on the server. Initialising here is
+        # what lets the catch report them instead of omitting root_node_ids (or
+        # masking the original error with an UnboundLocalError).
+        root_ids: list[str] = []
+
         try:
             self._log_to_file(f"ETCH start (append-only) parent={parent_id}", "etch")
             root_ids = await create_tree(parent_id, nodes_to_create)
@@ -1138,9 +1151,14 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             log_event(error_msg, "ETCH")
             stats["errors"].append(error_msg)
             
+            # Same receipt vocabulary as the success path: a raise after
+            # create_tree returned leaves real roots on the server, so the
+            # failure receipt names them ([] when the raise preceded any
+            # create) instead of dropping the field.
             return {
                 "success": False,
                 "nodes_created": stats["nodes_created"],
+                "root_node_ids": root_ids,
                 "errors": stats["errors"]
             }
 

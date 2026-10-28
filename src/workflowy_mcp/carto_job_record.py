@@ -1662,7 +1662,7 @@ def _store_carto_row(row, *, null_keys=()):
 #   role=CartoJobRecord(job_file),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=One job-owned append-only evidence writer and incremental summary: marks outlines before lossless projection compaction, appends before the single funnel, and never reads earlier evidence. Q6 keeps preview-derived terminal text readable inline beside its bounded recipe; B1 pending terminal lines remain memory-backed for detail.,
+#   comment=One job-owned append-only evidence writer and incremental summary: preserves same-key append order through pending failures and merges only its own head changes over current disk values. Marks outlines before lossless projection compaction; Q6 keeps bounded terminal text readable and B1 pending terminal lines remain memory-backed for detail.,
 # ]
 class CartoJobRecord:
     """The /2 writer core, owned once per job through record_for.
@@ -1675,7 +1675,10 @@ class CartoJobRecord:
     Complete rows are released after serialization. The only exception is B1:
     serialized lines still pending after finalize travel in _pending_evidence
     on the in-memory terminal proof, not on disk; detail indexes their pieces
-    until restart. A failed pending retry never blocks a later line.
+    until restart. A failed pending retry blocks only later lines of its own
+    logical key, never another key. No ordering field is stored in evidence.
+    Head writes overlay only keys this call sets, so external running/freshness
+    writes survive; the existing funnel alone selects status precedence.
 
     New aggregates/previews are summary-view presentation, not extra complete
     detail keys (CF-168). FOLDER nexusignore_sources/missing_paths live fully in
@@ -1690,6 +1693,8 @@ class CartoJobRecord:
         self.path = Path(job_file)
         self.accumulator = CartoOutcomeAccumulator()
         self._head = {}
+        self._dirty_head = set()
+        self._dirty_progress = set()
         self._summary_values = {}
         self._has_summary = False
         self._moved_values = {}
@@ -1727,7 +1732,12 @@ class CartoJobRecord:
         with _CARTO_JOB_STATUS_WRITE_LOCK:
             self._is_file = payload.get("type") == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() == "file"
             self._take_head(dict(payload))
-            return carto_job_record_layout(self._record_payload())
+            result = carto_job_record_layout(self._record_payload())
+            # Admission makes the sole initial write from this payload. Its
+            # seed is not a new change at the first later progress flush.
+            self._dirty_head.clear()
+            self._dirty_progress.clear()
+            return result
 
     def _append_bytes(self, name, data):
         """Append atomically as a line, repairing an injected partial failure.
@@ -1763,18 +1773,35 @@ class CartoJobRecord:
             return False
 
     def _land(self, entry):
-        name, text, kind, _file = entry
+        name, text, kind, _file, _key = entry
         if self._append_bytes(name, text.encode("utf-8")):
             if kind in {"row", "node"}:
                 self._rows[name] += 1
             return True
         return False
 
+    def _evidence_key(self, name, line):
+        """Only pending-line dependency metadata, never an on-disk index/order."""
+        kind = line.get("k")
+        if kind == "row":
+            return (name, kind, str(line.get("sec") or "files"),
+                    canonical_carto_file((line.get("row") or {}).get("file")))
+        if kind == "node":
+            return (name, kind, canonical_carto_file(line.get("file")))
+        key = line.get("key")
+        if kind == "set":
+            key = (tuple(key) if isinstance(key, list) else
+                   ("result_summary", key[len("result_summary."):]) if isinstance(key, str) and key.startswith("result_summary.") else
+                   ("result_summary", key))
+        return (name, kind, key)
+
     def _retry_pending(self):
         previous, self._pending = self._pending, []
+        blocked = set()
         for entry in previous:
-            if not self._land(entry):
+            if entry[4] in blocked or not self._land(entry):
                 self._pending.append(entry)
+                blocked.add(entry[4])
 
     def _append(self, name, line):
         from .config import _CARTO_JOB_STATUS_WRITE_LOCK
@@ -1783,8 +1810,11 @@ class CartoJobRecord:
                 return False
             self._retry_pending()
             row = line.get("row") or {}
-            entry = (name, _compact_evidence(line) + "\n", line.get("k"), row.get("file", line.get("file")))
-            landed = self._land(entry)
+            key = self._evidence_key(name, line)
+            entry = (name, _compact_evidence(line) + "\n", line.get("k"), row.get("file", line.get("file")), key)
+            # A later delta/set/receipt must never overtake a still-pending
+            # line of its key. Other keys keep appending independently (B1).
+            landed = not any(old[4] == key for old in self._pending) and self._land(entry)
             if not landed:
                 self._pending.append(entry)
             return landed
@@ -1801,6 +1831,13 @@ class CartoJobRecord:
             if self._moved_values.get(tuple(path)) != signature:
                 self.set_value(tuple(path), value)
             return {"$evidence": "files.jsonl", "bytes": len(text.encode("utf-8"))}
+        if tuple(path) in self._moved_values:
+            # Supersede the old moved value even when this version is inline.
+            # Both detail paths may then keep their ordinary last-set rule;
+            # FILE-row pointers (which have no set line) are not reinterpreted.
+            signature = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if self._moved_values[tuple(path)] != signature:
+                self.set_value(tuple(path), value)
         return copy.deepcopy(value)
 
     def _take_summary(self, values):
@@ -1864,6 +1901,7 @@ class CartoJobRecord:
             if key in {"record_layout", "evidence", "in_flight", "_pending_evidence"}:
                 continue
             if key == "progress" and isinstance(value, Mapping):
+                self._dirty_progress.update(value)
                 value = {**(self._head.get("progress") or {}), **value}
             if key == "warnings" and isinstance(value, list):
                 # Display only; the accumulator/evidence carries all entries.
@@ -1871,6 +1909,7 @@ class CartoJobRecord:
                 value = value[:200]
             self._head[key] = (copy.deepcopy(value) if key in {"warnings", "progress"} or (key == "error" and derived_error) else
                                 self._bounded_value((key,), value))
+            self._dirty_head.add(key)
         if isinstance(values, Mapping):
             self._take_summary(values)
 
@@ -1897,9 +1936,9 @@ class CartoJobRecord:
             if self._in_flight is not None:
                 self._in_flight.update(status="failed", changed=False, findings=[], warnings=[], events=[],
                     error="File attempt interrupted before completion", base_lines=self._lines["files"])
-            self._head["progress"] = ({**(self._head.get("progress") or {}),
-                "current_file": row.get("file") if row is not None else None} if progress is None
-                else {**(self._head.get("progress") or {}), **progress})
+            progress = ({"current_file": row.get("file") if row is not None else None} if progress is None else progress)
+            self._dirty_progress.update(progress)
+            self._head["progress"] = {**(self._head.get("progress") or {}), **progress}
             return self._write_record()
 
     def append_file_row(self, row, *, section="files", delta=None, nodes_reflected=None):
@@ -1993,6 +2032,8 @@ class CartoJobRecord:
                 target = self._head if len(path) == 1 else self._summary_values
                 self._has_summary = self._has_summary or len(path) > 1
                 target[path[-1]] = {"$evidence": "files.jsonl", "bytes": len(encoded)} if len(encoded) > _MOVE_VALUE_BYTES else copy.deepcopy(value)
+                if len(path) == 1:
+                    self._dirty_head.add(path[0])
             return self._append("files", {"k": "set", "key": list(key) if isinstance(key, tuple) else key, "v": value})
 
     def summary(self, *, infrastructure_error=None, cancelled=False):
@@ -2048,9 +2089,14 @@ class CartoJobRecord:
                 current = read_carto_job_record_head(self.path)
             except (OSError, ValueError):
                 current = {}
-            payload = {**current, **self._record_payload()}
-            if isinstance(current.get("progress"), Mapping):
-                payload["progress"] = {**current["progress"], **(payload.get("progress") or {})}
+            own = self._record_payload()
+            owned = {"record_layout", "evidence", "in_flight", "result_summary", "warnings", "warning_count"}
+            payload = {**own, **current, **{key: value for key, value in own.items()
+                                         if key in self._dirty_head | owned and key != "progress"}}
+            progress = own.get("progress")
+            if isinstance(progress, Mapping):
+                payload["progress"] = {**progress, **(current.get("progress") or {}),
+                    **{key: value for key, value in progress.items() if key in self._dirty_progress}}
             payload.update(carto_job_outcome(payload))
             selected = {}
             saved = merge_write_carto_job_status(self.path, payload, _record_out=selected)
@@ -2058,6 +2104,10 @@ class CartoJobRecord:
             if selected:
                 self._head["status"] = selected.get("status")
                 self._head["warnings"] = selected.get("warnings", [])
+            # Ownership belongs to this call, not to a failed earlier write:
+            # a subsequent foreign value must survive a later progress call.
+            self._dirty_head.clear()
+            self._dirty_progress.clear()
             return saved
 
     def pending_evidence_lines(self):
