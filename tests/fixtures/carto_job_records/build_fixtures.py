@@ -287,16 +287,20 @@ def _composer():
 
 def compose_source_summary(rows, *, run_warnings=(), run_events=(), phase8=None,
                            cancelled=False, counters=None):
-    """The summary today's writer produces for ``rows`` (same call shape).
+    """Compose the legacy source-summary shape pinned by the frozen fixtures.
 
     Mirrors ``save_summary`` (folder), ``save_bulk_batch`` (bulk) and
     ``save_result`` (Markdown): aggregate the final rows with the run-level
     ``warnings=`` / ``events=`` arguments, then ``beacon_job_outcome``, then
-    the caller's counters.
+    the caller's counters. The original sources predate summary-only severity
+    counts and retain their any-finding warning status. Current /2 counterparts
+    derive that head-only count independently in ``new_aggregates``.
     """
     aggregate, outcome = _composer()
+    legacy = aggregate(rows, warnings=list(run_warnings), events=list(run_events))
+    legacy.pop("findings_by_severity", None)
     summary = outcome(
-        aggregate(rows, warnings=list(run_warnings), events=list(run_events)),
+        legacy,
         phase8=phase8,
         cancelled=cancelled,
         owns_aggregate=True,

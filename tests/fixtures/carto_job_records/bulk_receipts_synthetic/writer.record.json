@@ -59,9 +59,6 @@
     "findings_by_code": {
       "empty_comment": 1
     },
-    "findings_by_severity": {
-      "info": 1
-    },
     "findings_truncated": 0,
     "summary_line": "3 successful \u00b7 2 failed \u00b7 0 skipped \u00b7 1 findings \u00b7 0 events",
     "status": "completed_with_warnings",
@@ -79,6 +76,9 @@
     "phase8_failed": false,
     "files_changed_total": 4,
     "events_total": 0,
+    "findings_by_severity": {
+      "info": 1
+    },
     "findings_preview": [
       {
         "code": "empty_comment",
