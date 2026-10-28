@@ -3849,6 +3849,19 @@ def _js_find_function_wrapper_body(v: Any, source_bytes: bytes) -> Any:
     return None
 
 
+def _js_find_iife_body(value: Any) -> Any:
+    while value is not None and value.type == "parenthesized_expression":
+        value = next((child for child in value.named_children if child.type != "comment"), None)
+    if value is None or value.type != "call_expression":
+        return None
+    callee = value.child_by_field_name("function")
+    while callee is not None and callee.type == "parenthesized_expression":
+        callee = next((child for child in callee.named_children if child.type != "comment"), None)
+    if callee is not None and callee.type in {"arrow_function", "function", "function_expression"}:
+        return callee.child_by_field_name("body")
+    return None
+
+
 def _js_find_define_store_setup_body(v: Any, source_bytes: bytes) -> Any:
     if not v or getattr(v, "type", None) != "call_expression":
         return None
@@ -4030,6 +4043,9 @@ class JsTsOutlineContext:
 
     def find_define_store_setup_body(self, v: Any) -> Any:
         return _js_find_define_store_setup_body(v, self.source_bytes)
+
+    def find_iife_body(self, v: Any) -> Any:
+        return _js_find_iife_body(v)
 
     def find_define_store_options_object(self, v: Any) -> Any:
         return _js_find_define_store_options_object(v, self.source_bytes)
@@ -4335,7 +4351,9 @@ def _js_walk(
                         if setup_body is None:
                             setup_body = ctx.find_define_store_setup_body(value_node)
                             if setup_body is None:
-                                options_obj = ctx.find_define_store_options_object(value_node)
+                                setup_body = ctx.find_iife_body(value_node)
+                                if setup_body is None:
+                                    options_obj = ctx.find_define_store_options_object(value_node)
 
                 in_lambda_scope = bool(isinstance(scope_state, dict) and scope_state.get("is_lambda"))
                 emit_here = (not qual_prefix) or in_lambda_scope or (setup_body is not None) or (options_obj is not None)

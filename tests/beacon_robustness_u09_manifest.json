@@ -1416,12 +1416,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          3916,
-          4044
+          3929,
+          4060
         ],
-        "sha256": "42f32de9fec407a257232856f053bb4d49b61ffdd4cab63c3f8ba06ae108a53b",
-        "body_sha256": "31dff3d8e01b635c8b45e596d62c2b7e23c36795dc55aa4b7a7c478534fe9d5c",
-        "ast_sha256": "d927a4ff47d93a51c3f1ad3e93e02c956c6ac1dcdc39cc43a9e2962a7e1fde05"
+        "sha256": "71027b504dbc36bfaab0a13dfec13b9a8c7ac22c3400a8992d6dbdf74d01c807",
+        "body_sha256": "b0a5438720ffd18d7f27cb922a32558956c44f81eaefe8348bd25dc503dc9294",
+        "ast_sha256": "93d72dbcbe264a4631db2e40a6f008db06005d5e18f3ff349d76d4adda87d0a4"
       },
       "disposition": "changed"
     },
@@ -1646,8 +1646,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          4530,
-          4534
+          4548,
+          4552
         ],
         "sha256": "e9e7fc099b7681b065e369939c8a5352498eed190ed7663b7f55995d70dc6c19"
       },
@@ -9619,12 +9619,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          5457,
-          5711
+          5481,
+          5739
         ],
-        "sha256": "4a1ffcb3b808b55613055762f5d4177bc7bc3fd78e9481b153cbc4d403d260bc",
-        "body_sha256": "43a142ae15ac14f5c8c10fe0535372566093d819dbd096feca98636d06350e1d",
-        "ast_sha256": "c945a19a6db12f8f744a560f4d94c13da75d5a28ae6ae64ae0416e7b3fffd049"
+        "sha256": "e016be1ca6fa4e9b24dba6dfa8336da7def8af814ce62a0d4b0f4ee3751d3707",
+        "body_sha256": "cf88fcac9602d8b093052ec9d1cb97f897b0a290af068872c75b3de039ac89cf",
+        "ast_sha256": "bdb685f5dcbbbe1d64f9ac357a413c746033dad79b14fa27e7f70e596552ef25"
       },
       "disposition": "changed"
     },
@@ -9787,8 +9787,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6866,
-          6876
+          6896,
+          6906
         ],
         "sha256": "a6a494ee6566df2bc8314a03272ac5b18919318736adcb3349f3363cd6b76406"
       },
@@ -9804,8 +9804,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6520,
-          6524
+          6550,
+          6554
         ],
         "sha256": "e9e7fc099b7681b065e369939c8a5352498eed190ed7663b7f55995d70dc6c19"
       },

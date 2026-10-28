@@ -161,6 +161,31 @@ def test_js_url_star_sequence_does_not_supply_context(tmp_path):
     assert before == (path.read_bytes(), path.stat().st_mtime_ns)
 
 
+@pytest.mark.parametrize("suffix", [".js", ".ts", ".vue"])
+def test_named_iife_child_snippet_by_qualified_name_and_beacon(tmp_path, suffix):
+    path = tmp_path / ("module" + suffix)
+    lines = ["const phoneManager = ((function boot() {", *_block("js_ts", "own@fitDraft"),
+             "function fitDraft() {", "  return 42;", "}",
+             "function neighbour() {}", "}))();"]
+    if suffix == ".vue":
+        lines = ['<script setup lang="ts">', *lines, '</script>']
+    path.write_text("\n".join(lines) + "\n")
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    if suffix == ".vue":
+        reader = bocs.get_snippet_for_ast_qualname_vue
+        qualname = "vue:script0:phoneManager.fitDraft"
+    else:
+        reader = bocs.get_snippet_for_ast_qualname_js_ts
+        qualname = "phoneManager.fitDraft"
+    result = reader(str(path), qualname, 0)
+    assert result[2][result[3] - 1:result[4]] == ["function fitDraft() {", "  return 42;", "}"]
+    own = bocs.get_snippet_data(str(path), "own@fitDraft", 0)
+    text = "\n".join(own[2][own[3] - 1:own[4]])
+    assert "id=own@fitDraft," in text and "return 42;" in text
+    assert "neighbour" not in text and "const phoneManager" not in text
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+
+
 def test_one_snapshot_supplies_beacon_and_outline(tmp_path, monkeypatch):
     path = tmp_path / "one.py"
     lines = ["# before\fnot a source line", *_block("python", "own@0"),

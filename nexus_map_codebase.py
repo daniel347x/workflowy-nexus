@@ -5236,6 +5236,30 @@ def _js_find_function_wrapper_body(v: Any, source_bytes: bytes) -> Any:
 
 
 # @beacon[
+#   id=carto-js-ts@_js_find_iife_body,
+#   slice_labels=carto-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Recognizes an immediately called arrow or function initializer through parentheses; returns its body for named non-lambda child mapping without expanding arbitrary calls or objects.,
+# ]
+def _js_find_iife_body(value: Any) -> Any:
+    """Return a direct function invocation's body, allowing extra parentheses.
+
+    Arguments do not affect recognition. Only the callee itself is inspected:
+    a function passed to ``wrap`` is not an immediately invoked initializer.
+    """
+    while value is not None and value.type == "parenthesized_expression":
+        value = next((child for child in value.named_children if child.type != "comment"), None)
+    if value is None or value.type != "call_expression":
+        return None
+    callee = value.child_by_field_name("function")
+    while callee is not None and callee.type == "parenthesized_expression":
+        callee = next((child for child in callee.named_children if child.type != "comment"), None)
+    if callee is not None and callee.type in {"arrow_function", "function", "function_expression"}:
+        return callee.child_by_field_name("body")
+    return None
+
+
+# @beacon[
 #   id=carto-js-ts@_js_find_define_store_setup_body-phaseB1,
 #   role=ƒ _js_find_define_store_setup_body(v, source_bytes),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
@@ -5451,11 +5475,11 @@ def _js_body_node(fn_node: Any) -> Any:
 #   role=JsTsOutlineContext,
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Per-parse JS/TS context from one physical-line source view: one recorded metadata projection supplies every AST comment slurp, text construction normalizes only CRLF/CR, and the walker shares Vue offsets and priorities.,
+#   comment=Per-parse JS/TS context from one physical-line source view: one recorded metadata projection supplies every AST comment slurp; shared body recognizers include named IIFEs while Vue offsets and priorities remain centralized.,
 # ]
 @dataclass
 class JsTsOutlineContext:
-    """Per-parse JS/TS outline context shared by both outline builders.
+    """Per-parse JS/TS outline context and body recognizers, including named IIFEs.
 
     Constructed once per outline-builder invocation from the snapshot parse
     view (or an extracted section), including one recorded metadata/comment
@@ -5681,6 +5705,10 @@ class JsTsOutlineContext:
         """
         return _js_find_define_store_setup_body(v, self.source_bytes)
 
+    def find_iife_body(self, v: Any) -> Any:
+        """Return a directly invoked arrow/function body for named child mapping."""
+        return _js_find_iife_body(v)
+
     def find_define_store_options_object(self, v: Any) -> Any:
         """Return the options object passed to ``defineStore``.
 
@@ -5842,7 +5870,7 @@ def _js_walk_extract_define_store_options_children(
 #   role=ƒ _js_walk(node, ctx, qual_prefix, scope_state),
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=The crown-jewel Phase D consolidation. Single shared recursive walker for both whole-file JS/TS (parse_js_ts_outline) and Vue script blocks (_parse_js_ts_outline_from_source). All Vue-vs-non-Vue divergence is encapsulated in the JsTsOutlineContext's abs_line/qualify methods so the walker body is identical.,
+#   comment=Shared JS/TS and Vue recursive outline walker; named immediate arrow/function initializers map children as X.fn in non-lambda scope while existing constructs and bare anonymous naming retain their own paths.,
 # ]
 def _js_walk(
     node: Any,
@@ -5854,7 +5882,7 @@ def _js_walk(
 
     Emits one outline node per recognized JS/TS construct (class,
     function, method, type/interface/enum, variable declaration with
-    function-like RHS or defineStore container, etc.) and recurses into
+    function-like RHS, named IIFE or defineStore container, etc.) and recurses into
     nested scopes with an updated ``qual_prefix`` and fresh
     ``scope_state``.
 
@@ -6102,7 +6130,9 @@ def _js_walk(
                         if setup_body is None:
                             setup_body = ctx.find_define_store_setup_body(value_node)
                             if setup_body is None:
-                                options_obj = ctx.find_define_store_options_object(value_node)
+                                setup_body = ctx.find_iife_body(value_node)
+                                if setup_body is None:
+                                    options_obj = ctx.find_define_store_options_object(value_node)
 
                 in_lambda_scope = bool(isinstance(scope_state, dict) and scope_state.get("is_lambda"))
                 emit_here = (not qual_prefix) or in_lambda_scope or (setup_body is not None) or (options_obj is not None)

@@ -73,6 +73,60 @@ def identity(anchor):
     return anchor["ast_qualname"] or anchor["header"]
 
 
+@pytest.mark.parametrize("suffix", [".js", ".ts", ".vue"])
+@pytest.mark.parametrize("declaration,expression", [
+    ("const", "(() => {\nBODY\n})()"),
+    ("let", "(function boot(arg) {\nBODY\n})(1)"),
+    ("var", "((function(arg) {\nBODY\n}))(1, 2)"),
+    ("const", "(((() => {\nBODY\n})))()"),
+    ("let", "((() => {\nBODY\n})())"),
+    ("var", "(function() {\nBODY\n}())"),
+])
+def test_named_iife_maps_attached_children_without_changing_existing_shapes(tmp_path, suffix, declaration, expression):
+    """Named immediate calls share the setup-body path, not anonymous/local noise."""
+    body = "\n".join(block("//", "b@fitDraft") + [
+        "function fitDraft() {", "  function nested() {}", "}",
+        "const send = () => {};", "const TABLE = { ignored() {} };",
+        "let state = 1;", "return { fitDraft, send };",
+    ])
+    source = f"{declaration} phoneManager = {expression.replace('BODY', body)};\n" + "\n".join([
+        "function existing() { function inner() {} }",
+        "const direct = () => { function child() {} };",
+        "const value = computed(() => { function child() {} });",
+        "const store = defineStore('s', () => { function child() {} });",
+        "const options = defineStore('o', { actions: { save() {} } });",
+        "const wrapped = wrap(() => { function excluded() {} });",
+        "const object = { excluded() {} };",
+        "(() => { function bare() {} const state = 1; })();",
+    ]) + "\n"
+    if suffix == ".vue":
+        source = '<template><div/></template>\n<script setup lang="ts">\n' + source + '</script>\n'
+    path = tmp_path / ("module" + suffix)
+    path.write_text(source)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    snapshot = nmc.read_source_snapshot(path)
+    language = "vue" if suffix == ".vue" else "js_ts"
+    tree = outline(snapshot, language)
+    index = nmc.beacon_attachment_index(snapshot, tree, {
+        "language": language, "records": nmc._beacon_edit_records(snapshot, language)})
+    anchors = {a["ast_qualname"]: a for a in index["anchors"]}
+    parent = "vue:script0:phoneManager" if suffix == ".vue" else "phoneManager"
+    assert parent in anchors
+    prefix = parent.removesuffix("phoneManager")
+    assert parent + ".fitDraft" in anchors
+    assert {q.removeprefix(parent + ".") for q in anchors if q.startswith(parent + ".")} == {
+        "fitDraft", "fitDraft.nested", "send"}
+    attached = next(b for b in index["blocks"] if b["record"]["fields"].get("id") == "b@fitDraft")
+    assert attached["anchor"]["ast_qualname"] == parent + ".fitDraft"
+    assert "id: b@fitDraft" in anchors[parent + ".fitDraft"]["node"]["note"]
+    for old in ("existing", "existing.inner", "direct", "direct.child", "value", "value.child",
+                "store", "store.child", "options", "options.action.save", "wrapped", "object",
+                "__lambdao_1.bare", "__lambdao_1.state@1"):
+        assert prefix + old in anchors, old
+    assert not any("excluded" in q for q in anchors)
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+
+
 @pytest.mark.parametrize("case,language,rows,expected", CASES, ids=[c[0] for c in CASES])
 def test_attachment_index_and_mapper_writer_agree(tmp_path, case, language, rows, expected):
     suffix = {"python": ".py", "js_ts": ".ts", "markdown": ".md"}[language]
