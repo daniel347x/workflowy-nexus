@@ -20,7 +20,7 @@ with warnings and exact counts. Caught mapper exceptions keep their CPU latch
 and explicit file/phase/type/message provenance without failing useful neighbours.
 Unattributed and typed run-wide failures remain fatal. Saved complete rows survive
 cancellation; a generic exception code alone does not make a file error run-wide.
-FILE and FOLDER jobs write their evidence through one registered append-only
+FILE, FOLDER, bulk and Markdown jobs write their evidence through one registered append-only
 writer over a `summary-head/2` record: the writer appends complete rows to
 `files.jsonl`, the accumulator updates summaries, and batch aggregation runs only
 when detail is requested. Full evidence is joined from
@@ -28,8 +28,11 @@ when detail is requested. Full evidence is joined from
 stays readable and preview-bounded in the record/proof beside an O(1)
 `error_derivation` marker; complete detail rebuilds the exact original text
 from the complete error items (Q6). Legacy and markerless history is not rewritten.
-Bulk and Markdown
-keep their previous writers until G5.
+Bulk receipts append to `nodes.jsonl` per returned batch; repeated file
+finalizations append deltas. Markdown appends its publication receipt and primary
+row before phase 8, then the phase-8 rows and envelope. Every Markdown status
+path, including a failed-import or write fallback, uses the same writer and
+reports a record warning rather than falling back to a plain file write.
 Single-F12 accepts only real successful writes or explicitly
 satisfied noops, retaining refusal evidence otherwise. **J-3 joins bulk R4:**
 ordered node evidence, actual disk-change accounting, final-file findings and
@@ -40,7 +43,12 @@ heading beacons and EOF bytes prepare in memory and publish once through U08.
 Publication and inline refresh retain separate outcomes, including committed
 disk beside a local failed refresh. Exact phase-8 mapper provenance is consumed
 by the same terminal adapter without clearing its CPU latch or changing primary
-publication counts. No setup or warning gate is added; deployment is separate.
+publication counts. Only the one primary file's complete generation findings stay
+in flight through its phase-8 handoff: exceptions keep that set, clean success
+replaces it with `[]`, and every exit releases it. An exception without a complete
+effect receipt reports unknown changed state. Failed heading preparations surface
+as warnings, and a refused publication never claims generation succeeded.
+No setup or warning gate is added; deployment is separate.
 
 U09's **component-ready** delivery and the historical branch/main tables below
 are preserved as history, not current activation evidence. Real J-1 witnesses
@@ -150,8 +158,9 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 
 ## Current protected-definition measurements
 
-Re-measured statically from this working tree (`e1e9d06b` plus the G4/C3,
-R-a/R-b and C3/Q6 working bytes) with `tests/test_cut_2b_fences.definition_record`: source text is
+Re-measured statically from NEXUS `e377a4a` plus the G5/C3 working bytes,
+including all seven previously drifted acn coordinates, with
+`tests/test_cut_2b_fences.definition_record`: source text is
 parsed directly, with no product import. Ranges are coordinates, never identity;
 the body hash is SHA-256 of the exact UTF-8 source lines from the first body
 statement through `end_lineno`, including indentation and newlines, excluding
@@ -160,23 +169,23 @@ this table names, and re-measure before concluding that a byte differs.
 
 | Protected qualified symbol | def–end | body SHA-256 |
 |---|---|---|
-| acn._prepare_carto_source_file | 6358–6379 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
-| acn._plan_carto_file_refresh | 6468–6637 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16821–17635 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17787–18689 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
-| acn._detect_duplicate_source_beacon_ids | 5384–5388 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data | 7567–7646 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 17644–17687 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
+| acn._prepare_carto_source_file | 6375–6396 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
+| acn._plan_carto_file_refresh | 6485–6654 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16843–17657 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17809–18711 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
+| acn._detect_duplicate_source_beacon_ids | 5391–5395 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
+| acn._apply_beacon_from_node_data | 7584–7663 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17666–17709 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
 | srv._carto_task_terminal_payload | 11383–11482 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
 | srv._handle_refresh_file_node | 3071–3248 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
 | srv._carto_terminal_payload_data | 11491–11561 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
 | srv._start_carto_refresh_job | 11700–11782 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job | 13057–13557 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
-| srv._start_carto_bulk_visible_apply_job | 13567–13719 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
-| srv._bulk_apply_per_file_inner_loop | 12624–12812 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
-| mgp._run_phase8_refresh_inline | 422–481 | `4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499` |
-| mgp._write_generated_markdown | 372–406 | `324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b` |
-| mgp.run_markdown_generate_pipeline | 491–777 | `8f1d359a7b8dfac60403af9886d816e5f3244768d8fd50aebdfbd86e9b9dd0e0` |
+| srv._run_carto_bulk_visible_apply_job | 13059–13559 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
+| srv._start_carto_bulk_visible_apply_job | 13569–13721 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
+| srv._bulk_apply_per_file_inner_loop | 12626–12814 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
+| mgp._run_phase8_refresh_inline | 437–506 | `cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61` |
+| mgp._write_generated_markdown | 384–421 | `927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455` |
+| mgp.run_markdown_generate_pipeline | 516–882 | `df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b` |
 | support.prepare_beacon_source (NE35OC companion) | 75–195 | `4692e48304449e36d7be7aad5b64cbd5fd4da94f10d81e63706ee107aa7f34ec` |
 
 The J-delivery values this table replaced are history, as are the

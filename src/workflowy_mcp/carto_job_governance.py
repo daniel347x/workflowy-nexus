@@ -1339,7 +1339,7 @@ async def negative_exact_intent_gate(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
-#   comment=One synchronous current-view typed consult plus symmetric active file-footprint exclusion and configured cooldown. Admission reserves before its one injectable atomic initial write; FILE FOLDER and bulk jobs seed their sole summary-head/2 writer while Markdown retains its layout until its whole switch.,
+#   comment=One synchronous current-view typed consult plus symmetric active file-footprint exclusion and configured cooldown. Admission reserves before its one injectable atomic initial write; FILE FOLDER bulk and Markdown jobs seed their sole summary-head/2 writer without changing rollback or reservation release.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -1368,7 +1368,7 @@ def admit_carto_job_locked(
     held-region consult.  In-memory cooldown is checked only for candidates
     still alive, after which the same registry entry is reserved and the
     initial job JSON is written. FILE/FOLDER and bulk seed their one /2 writer
-    without an extra write; Markdown keeps its existing creation.
+    without an extra write, including the one-file Markdown pipeline.
     This remains an admission decision, with no job lifetime hold.
     """
 
@@ -1573,7 +1573,7 @@ def admit_carto_job_locked(
         }
     )
     try:
-        if (job_type == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() in {"file", "folder"}) or job_type == "CARTO_BULK_APPLY":
+        if (job_type == "CARTO_REFRESH" and str(payload.get("mode") or "").lower() in {"file", "folder"}) or job_type in {"CARTO_BULK_APPLY", "CARTO_MARKDOWN_GENERATE"}:
             from .carto_job_record import record_for
             payload = record_for(job_file).initial_payload(payload)
         atomic_writer(job_file, payload)

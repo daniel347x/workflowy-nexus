@@ -929,12 +929,12 @@
           "present": true,
           "qualname": "run_markdown_generate_pipeline",
           "range": [
-            491,
-            777
+            516,
+            882
           ],
-          "body_sha256": "8f1d359a7b8dfac60403af9886d816e5f3244768d8fd50aebdfbd86e9b9dd0e0",
-          "sha256": "ccd950165d2335477a160bc46bf80d1f3b4c405822908f7978a1459a4b3462ec",
-          "ast_sha256": "3b8c10aa8e18263d98645ff121ab5b271b9c3cf56952af9d260175c773fa0882"
+          "body_sha256": "df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b",
+          "sha256": "2f22316a7547236f22f4c42a3655e3ce554f995f9215a9c3af093f5a541b56dd",
+          "ast_sha256": "3738e267456b88ef316c20879bde4fb3b4938cf36e9ea5fb31c633c3921a1bf7"
         }
       },
       "disposition": "byte-identical"
@@ -1024,12 +1024,12 @@
           "present": true,
           "qualname": "_write_generated_markdown",
           "range": [
-            372,
-            406
+            384,
+            421
           ],
-          "body_sha256": "324d523d2a40755363df9aa96af4dd7fe29da189df712023e9f3dd342706077b",
-          "sha256": "c980973eee4aae5bdb3602e1a8f2761b91005e73a843f17cfc5dfcbc1add4925",
-          "ast_sha256": "a4e25801aabea02cecf17522368ef262270fd3d4b6876d4b6b8b74471715119f"
+          "body_sha256": "927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455",
+          "sha256": "3e58bdf65f7c93a140bc23d944d860a8f32e7c5c00d2f68fa7d9139a91bdf08d",
+          "ast_sha256": "a800a15ed8702ae395a50190caba883c076cbde8f30f97b064974f63c3a82930"
         }
       },
       "disposition": "absent-on-branch"
@@ -1065,12 +1065,12 @@
           "present": true,
           "qualname": "_run_phase8_refresh_inline",
           "range": [
-            422,
-            481
+            437,
+            506
           ],
-          "body_sha256": "4d8ca2d948fe01074cc75ecffdcb3ee99298910496872e20f9ea4b149cecc499",
-          "sha256": "08e103721978a88e13e0a834416e0f8c31997dc96ccff902740f3051835be0ea",
-          "ast_sha256": "8154bddbd25fa24918083f53a9fd600e10721e4d838a4ee5d7e5f1f7ea56e966"
+          "body_sha256": "cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61",
+          "sha256": "2d500b7425e32e75b31bdafc8dda2b23334036188510b0b9e0bb027847feecad",
+          "ast_sha256": "6217f3d38cfcf236bd739a9c952e46a0d50bb907abc13f0b6cee82ea64d5bf5f"
         }
       },
       "disposition": "absent-on-branch"

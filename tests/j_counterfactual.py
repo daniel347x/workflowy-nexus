@@ -30,9 +30,13 @@ def install_j_counterfactual(monkeypatch):
     elif name in {"promote_local_errors", "drop_terminal_warning_status"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_terminal_payload_data"
-    elif name in {"drop_saved_result", "bulk_nested_provenance", "drop_phase8_attribution", "phase8_any_file"}:
+    elif name in {"drop_saved_result", "bulk_nested_provenance"}:
         from workflowy_mcp import server
         owner, symbol = server, "_carto_task_terminal_payload"
+    elif name in {"drop_phase8_attribution", "phase8_any_file"}:
+        # G5 writer-era attribution is decided when a phase8 contribution is
+        # registered, not by the retained no-writer compatibility branch.
+        owner, symbol = support.CartoOutcomeAccumulator, "_register_phase8"
     elif name == "drop_bulk_receipt":
         owner, symbol = acn, "_apply_beacon_from_node_data"
     elif name in {"drop_bulk_warnings", "drop_bulk_rows"}:
@@ -74,9 +78,9 @@ def install_j_counterfactual(monkeypatch):
         assert source.count(old) == 1
         source = source.replace(old, '            if False:  # test-only pre-join CAS regression', 1)
     elif name == "drop_phase8_envelope":
-        start = source.index('    envelope = {"execution": "inline"')
-        end = source.index('    if outcome_holder is not None:', start)
-        source = source[:start] + '    envelope = {"execution": "inline", "status": "failed" if failed else "completed", "result": row}\n' + source[end:]
+        start = source.index('        envelope = {"execution": "inline"')
+        end = source.index('        if outcome_holder is not None:', start)
+        source = source[:start] + '        envelope = {"execution": "inline", "status": "failed" if failed else "completed", "result": row}\n' + source[end:]
     else:
         old, new = {
             "bypass_retention": (
@@ -101,8 +105,8 @@ def install_j_counterfactual(monkeypatch):
             "drop_saved_result": ('if not isinstance(result, Mapping):', 'if False:  # test-only lost saved writer/record result'),
             "drop_bulk_receipt": ('receipt_holder["result"] = result', 'receipt_holder["lost_result"] = result'),
             "bulk_nested_provenance": ('attributed = writer.accumulator.local_cpu_failure(identity)', 'attributed = False if spec.job_type == "CARTO_BULK_APPLY" else writer.accumulator.local_cpu_failure(identity)'),
-            "drop_phase8_attribution": ('for row in [*primary_rows, *phase8_rows]', 'for row in primary_rows'),
-            "phase8_any_file": ('if row.get("file") in primary_files', 'if True'),
+            "drop_phase8_attribution": ('enabled=primary is not None)', 'enabled=False)'),
+            "phase8_any_file": ('enabled=primary is not None)', 'enabled=True)'),
             "early_generation_publication": (
                 '        prepared = await run_carto_cpu("markdown-prepare",',
                 '        await run_carto_cpu("markdown-write", _write_generated_markdown, file_path, final_markdown)\n'
@@ -118,11 +122,11 @@ def install_j_counterfactual(monkeypatch):
             "phase8_keep_old_findings": (
                 '        progress["current_phase"] = "done"',
                 '        for row in phase8.get("files") or []:\n'
-                '            row["findings"] = publication_row["findings"]\n'
+                '            row["findings"] = findings_hold.get("findings")\n'
                 '        progress["current_phase"] = "done"'),
             "drop_generation_receipt": ('receipt_holder["publication"] = result', 'receipt_holder["lost_publication"] = result'),
-            "drop_publication_evidence": ('summary.update(file_path=row["file"], publication=publication,', 'summary.update(file_path=row["file"], publication={},'),
-            "drop_generation_saved_work": ('        _write_job_payload(job_file, job_snapshot)', '        if not stopping:\n            _write_job_payload(job_file, job_snapshot)'),
+            "drop_publication_evidence": ('writer.set_value("publication", publication)', 'writer.set_value("publication", {})'),
+            "drop_generation_saved_work": ('        writer = record_for(job_file)', '        if stopping:\n            batch.clear()\n            return {}\n        writer = record_for(job_file)'),
             "drop_phase8_receipt": ('outcome_holder["phase8"] = envelope', 'outcome_holder["lost_phase8"] = envelope'),
             "drop_bulk_rows": ('if path not in finalized or len(file_outcomes[path]) > 1:', 'if False:  # test-only lost bulk finalization'),
             "drop_bulk_warnings": ('refresh_data = dict(refresh_result or {})', 'refresh_data = dict(refresh_result or {})\n                    refresh_data["warnings"] = []'),

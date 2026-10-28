@@ -11787,14 +11787,14 @@ async def _start_carto_refresh_job(
 #   role=⚡ _start_carto_markdown_generate_job(root_uuid: str),
 #   slice_labels=ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,ra-bulk-visible-apply,nexus-md-header-path,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Admits one daemon Markdown task with borrowed PRE or GESTURE basis; the common scheduler owns its complete FILE grant through awaited inline phase8 and finalization without worker bootstrap or child row.,
+#   comment=Admits one Markdown task and its sole summary-head/2 writer with borrowed PRE or GESTURE basis; the common scheduler owns its one primary FILE grant through inline phase8 and summary-only finalization, without worker bootstrap or child row.,
 # ]
 async def _start_carto_markdown_generate_job(
     root_uuid: str,
     *,
     selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict:
-    """Admit one whole-life Markdown task; inline phase8 stays in its grant."""
+    """Seed one /2 Markdown writer; its single FILE stays in flight through phase8."""
     from uuid import uuid4
 
     # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
@@ -11865,6 +11865,8 @@ async def _start_carto_markdown_generate_job(
                 "nodes_moved": 0,
                 "nodes_deleted": 0,
             },
+            # The empty errors preview also keeps the legacy unstructured
+            # scheduling-failure shape; admission creates this as /2.
             "result_summary": {"errors": []},
             "error": None,
             "logs_path": str(log_file),

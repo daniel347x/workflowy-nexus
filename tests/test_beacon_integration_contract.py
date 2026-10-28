@@ -542,8 +542,9 @@ async def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(real_j
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
     control = env.controls[ack["job_id"]]
     terminal = await _joined_complete_detail(ack["job_id"])
-    persisted = json.loads(Path(ack["job_file"]).read_text())
+    persisted = await _joined_complete_detail(ack["job_id"])
     assert persisted["status"] == terminal["status"]
+    assert persisted["record_layout"] == "summary-head/2"
     assert len(env.tasks) == 1 and not env.probe.violations
     if case == "unreadable":
         assert not observations and not commits and not operations and _state(path) == before
@@ -560,6 +561,8 @@ async def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(real_j
     assert json.loads(json.dumps(summary["files"][0]["publication_policy"])) == json.loads(json.dumps(prepared_rows[0]["publication_policy"]))
     if case in {"cas", "proof"}:
         assert not publication["success"] and not summary.get("phase8")
+        assert not summary["message"].startswith("Generated Markdown at ")  # CF-137 b4
+        assert "no generated publication was committed" in summary["message"]
         assert terminal["status"] == "failed" and summary["files_changed"] == [] and not env.probe.sends
         if case == "cas":
             assert path.read_bytes() == b"# External\nSaved by Dan.\n" and publication["error_kind"] == "source_changed_since_plan"
@@ -598,6 +601,13 @@ async def test_r5_r6_one_publication_and_phase8_failure_do_not_erase_disk(real_j
         assert summary["phase8"]["success"] is True
     assert summary["ast_beacons_reapplied"] == (0 if case == "heading-failure" else 1)
     assert summary["ast_beacons_skipped"] == (1 if case == "heading-failure" else 0)
+    if case == "heading-failure":
+        failed_headings = [row for row in prepared_rows[0]["outcomes"] if not row.get("success")]
+        warnings = [warning for warning in summary["warnings"] if warning.get("type") == "heading_preparation_failed"]
+        assert len(warnings) == len(failed_headings) == 1  # CF-91, not diagnostics counted as headings
+        assert warnings[0]["error"] == failed_headings[0]["error"]
+        assert summary["warnings_by_type"]["heading_preparation_failed"] == 1
+        assert terminal["status"] == "completed_with_warnings" and terminal["warning_count"] >= 1
     if case != "heading-failure":
         assert b"id=j4-live," in commits[0][1] and commits[0][1].endswith(b"\n")
 
@@ -718,7 +728,7 @@ async def test_r5_r6_cancellation_keeps_real_publication_receipt(real_job_enviro
             assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 15), 16)
         else:
             await wait_job_gate(env, refresh_entered, job_id=ack["job_id"])
-            saved = json.loads(Path(ack["job_file"]).read_text())
+            saved = await _joined_complete_detail(ack["job_id"])
             assert saved["result_summary"]["publication"]["success"]
         control.request_user_cancel()
         assert not control.user_observed and not task.done()
@@ -728,11 +738,12 @@ async def test_r5_r6_cancellation_keeps_real_publication_receipt(real_job_enviro
     await asyncio.wait_for(task, 30)
     terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "cancelled" and control.user_observed
+    assert terminal["record_layout"] == "summary-head/2"
     assert len(receipts) == 1 and receipts[0]["success"] and receipts[0]["changed"]
     assert path.read_bytes() != before and not env.probe.violations
     assert terminal["result_summary"]["publication"] == receipts[0]
     assert terminal["result_summary"]["files_changed"] == [str(path.resolve())]
-    assert json.loads(Path(ack["job_file"]).read_text())["result_summary"]["publication"] == receipts[0]
+    assert (await _joined_complete_detail(ack["job_id"]))["result_summary"]["publication"] == receipts[0]
 
 
 @pytest.mark.asyncio
@@ -753,11 +764,12 @@ async def test_phase8_completed_result_survives_return_checkpoint(real_job_envir
     await asyncio.wait_for(env.tasks[ack["job_id"]], 30)
     terminal = await _joined_complete_detail(ack["job_id"])
     assert terminal["status"] == "cancelled" and len(completed) == 1 and completed[0]["success"]
+    assert terminal["record_layout"] == "summary-head/2"
     summary = terminal["result_summary"]
     assert summary["publication"]["success"] and summary["phase8"]["success"]
     assert summary["phase8"]["files"][0]["findings"] == completed[0]["findings"]
     assert summary["files"][0]["refresh_outcome"]["status"] == "refreshed"
-    assert json.loads(Path(ack["job_file"]).read_text())["result_summary"]["phase8"] == summary["phase8"]
+    assert (await _joined_complete_detail(ack["job_id"]))["result_summary"]["phase8"] == summary["phase8"]
 
 
 @pytest.mark.parametrize("shape,number", [("opening", 14), ("closing", 7), ("unterminated", 1), ("stray_bracket", 4)])

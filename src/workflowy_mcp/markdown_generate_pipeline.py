@@ -7,6 +7,8 @@ disk-to-Workflowy refresh in the SAME parent task/grant. CPU/disk helpers take
 only owned data or immutable view references, never a client in a worker.
 Restart stops at phase boundaries; user cancellation never cuts a send.
 Threads are not native-parser crash isolation (see carto_job_runtime).
+The admission-owned /2 writer streams publication before phase8 and retains
+only the primary file's findings until that same file's phase8 handoff.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 import os
 import re
 import sys
@@ -26,6 +29,7 @@ from beacon_source import read_source_snapshot
 from beacon_edits import commit_beacon_edit_plan
 
 from .carto_job_runtime import run_carto_cpu
+from .carto_job_record import mark_carto_reconcile_children, record_for
 from .coherence.errors import CoherenceBarrierActiveError
 
 
@@ -57,31 +61,34 @@ def _read_job_payload(job_file: str) -> dict[str, Any]:
 #   role=_write_job_payload,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Retains the guarded atomic best-effort status merge; daemon callers pass an owned value snapshot through a joined artifact phase rather than a live task context.,
+#   comment=Publishes owned Markdown head changes through the job's sole registered writer and status funnel; any write or import failure becomes a record warning and the fallback uses that same writer, never a plain job-file write.,
 # ]
 def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
-    """Write the CARTO job JSON to disk (best-effort).
+    """Use the one /2 writer on both best-effort paths, including import faults.
 
-    Routes through the shared guarded merge-write so a status='cancelled'
-    written concurrently by the MCP server (carto_cancel_job / mcp_cancel_job)
-    is kept sticky and never clobbered by this pipeline's progress/finalize
-    writes. The helper writes atomically (temp + os.replace) and never raises.
-    Falls back to a plain best-effort write only if the import is unavailable.
+    Admission registers production jobs; explicit non-job callers get that same
+    writer, never an old-layout bypass. A failed funnel leaves its warning in
+    complete run evidence and the bounded display for this or the next write.
     """
-    try:
-        from workflowy_mcp.config import merge_write_carto_job_status
-
-        merge_write_carto_job_status(job_file, payload)
+    writer = record_for(job_file)
+    if writer._cleared():
         return
-    except Exception:
-        # Fall back to the original best-effort plain write so a missing import
-        # never breaks the pipeline.
-        try:
-            with open(job_file, "w", encoding="utf-8") as jf:
-                json.dump(payload, jf, indent=2)
-        except Exception:
-            # Don't let job-file write errors crash the pipeline.
-            pass
+    try:
+        if writer.update_head(**payload):
+            return
+        error = "Could not persist Markdown job record"
+    except Exception as failure:
+        error = f"{type(failure).__name__}: {failure}"
+    warning = {"type": "markdown_job_record_write_failed", "error": error}
+    logging.getLogger(__name__).warning("Markdown job record %s: %s", job_file, error)
+    try:
+        writer.append_item("run_warnings", warning)
+        writer.update_head(**{**payload, "warnings": writer._head.get("warnings", []),
+                              "warning_count": int(writer._head.get("warning_count") or 0) + 1})
+    except Exception as failure:
+        # The same writer still owns the staged head and warning. A later
+        # ordinary flush/finalize uses the same funnel; no new retry cadence.
+        logging.getLogger(__name__).warning("Markdown job record warning pending for %s: %s", job_file, failure)
 
 
 # @beacon[
@@ -89,13 +96,16 @@ def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
 #   role=_append_log,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Appends one explicit-path best-effort timestamped log line; daemon pipeline calls join the data writer and never send a loop callback into a worker.,
+#   comment=Appends one explicit-path best-effort timestamped log line unless its job was cleared; daemon pipeline calls join the data writer and never send a loop callback into a worker.,
 # ]
 def _append_log(log_file: str | None, message: str) -> None:
-    """Append a timestamped line to the job log file (best-effort)."""
+    """Append a best-effort timestamped line; never recreate a cleared job's log."""
     if not log_file:
         return
     try:
+        from .config import is_carto_job_cleared
+        if is_carto_job_cleared(Path(log_file).with_suffix(".json")):
+            return
         with open(log_file, "a", encoding="utf-8") as lf:
             lf.write(f"[{_now_iso()}] {message}\n")
     except Exception:
@@ -146,10 +156,10 @@ def _markdown_job_snapshot(job):
 #   id=carto-runtime@markdown-job-artifact,
 #   slice_labels=ra-carto-jobs,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Reads or serializes explicit Markdown job artifacts and best-effort logs from owned value snapshots off-loop; phase counters and arbitrary callbacks stay in the owning task and every disk future is joined in order.,
+#   comment=Reads the small Markdown record or publishes owned head changes through its registered writer, and appends best-effort logs off-loop; every disk future is joined and cleared jobs stay cleared.,
 # ]
 def _markdown_job_artifact(operation, path, value=None):
-    """Data-only artifact work; never receives a task, client or callback."""
+    """Data-only record-writer/log work; never a task, client or callback."""
     if operation == "read":
         return _read_job_payload(path)
     if operation == "status":
@@ -160,8 +170,10 @@ def _markdown_job_artifact(operation, path, value=None):
 
 
 async def _persist_markdown_job(job_file, job):
+    """Join only an owned small-head snapshot; complete rows use the handoff."""
+    snapshot = _markdown_job_snapshot(job)
     await run_carto_cpu("markdown-artifact:status", _markdown_job_artifact,
-                        "status", job_file, _markdown_job_snapshot(job))
+                        "status", job_file, snapshot)
 
 
 async def _log_markdown_job(log_file, message):
@@ -367,13 +379,15 @@ def _render_markdown_from_tree(root_node):
 #   id=carto-runtime@write-generated-markdown,
 #   slice_labels=ra-carto-jobs,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Publishes one fully prepared generation plan through U08 and retains its real receipt before the CPU checkpoint; the materialization write branch and legacy explicit operations stay intact with no client or task state in the worker.,
+#   comment=Publishes one prepared generation plan through U08 and transfers its real receipt into an owned holder before the CPU checkpoint; the future returns no completed evidence when a holder is supplied. Materialization and explicit no-holder operations retain their returns with no client or task state in the worker.,
 # ]
 def _write_generated_markdown(path, text=None, *, operation="write", ensure_newline=False, root=None, log_file=None, publication_plan=None, receipt_holder=None):
     """One ordered disk phase on owned data; no client, task or HTTP callback.
 
     Generation uses only publish, after complete in-memory preparation. Its
     caller-owned plain receipt survives cancellation at the joined CPU return.
+    With that holder the future returns no receipt, so a retained cancellation
+    traceback cannot keep a second completed evidence owner past its append.
     Materialization and legacy explicit operations retain their old semantics.
     """
     if operation == "write":
@@ -387,6 +401,7 @@ def _write_generated_markdown(path, text=None, *, operation="write", ensure_newl
         result = publish_generated_markdown_beacons(publication_plan)
         if receipt_holder is not None:
             receipt_holder["publication"] = result
+            return None
         return result
     if operation == "reapply":
         markdown_roundtrip = importlib.import_module("markdown_roundtrip")
@@ -417,68 +432,78 @@ def _pipeline_checkpoint(phase: str) -> None:
 #   id=carto-runtime@phase8-inline,
 #   slice_labels=ra-carto-jobs,ra-reconcile,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Forwards the exact parent-held grant to one awaited FILE refresh and retains its complete outcome before the existing checkpoint; local provenance and typed run-wide propagation keep their existing exit semantics.,
+#   comment=Forwards the parent-held grant to one awaited FILE refresh; a local exception keeps the one in-flight publication's complete findings and unknown changed state. The owned outcome survives the checkpoint and all local evidence aliases are released on every exit.,
 # ]
-async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, file_path=None, outcome_holder=None, held_grant=None) -> dict[str, Any]:
-    """Keep completed inline findings even when its return checkpoint stops the parent."""
+async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, file_path=None, outcome_holder=None, held_grant=None, generation_findings=None) -> dict[str, Any]:
+    """Return the actual inline outcome; only an exception reuses old findings.
+
+    The parent holds this one file's findings through its phase-8 handoff
+    ([ap:65DTIL]); normal returned findings, including [], remain authoritative.
+    A failed refresh may already have written: absent a receipt, changed is
+    unknown, never a fabricated False. Tracebacks must retain no evidence alias.
+    """
     from .coherence.admission import require_coherence_mutation_admission
     control = job_context.job_control if job_context is not None else None
-    if control is not None:
-        control.checkpoint("phase8-refresh", restart_boundary=True)
-    await require_coherence_mutation_admission(client._coherence_paths, operation="carto.phase8_refresh")
-    if control is not None:
-        control.may_have_workflowy_effects = True
+    result = row = envelope = current = failure = None
+    chain = []
     try:
-        result = await client.refresh_file_node_beacons(
-            file_node_id=str(root_uuid), dry_run=False,
-            cancel_callback=control.user_cancel_requested if control is not None else None,
-            carto_claim_id=job_context.claim_id if job_context is not None else None,
-            held_grant=held_grant,
-        )
-    except Exception as error:
-        from .carto_job_governance import GovernanceError
-        chain, current = [], error
-        while current is not None and all(current is not item for item in chain):
-            chain.append(current)
-            if getattr(current, "code", None) == "OPERATION_CANCELLED" and control is not None:
-                # A reconcile cancellation returns at this same existing safe
-                # boundary; observe the real request before any status write.
-                control.checkpoint("phase8-complete", restart_boundary=True)
-            if (isinstance(current, GovernanceError) or hasattr(current, "refusal_extra")
-                    or getattr(current, "code", None) in {
-                        "mutation_region_error", "mutation_serialization_conflict", "mutation_serialization_timeout",
-                        "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
-                        "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR", "OPERATION_CANCELLED"}):
-                raise current
-            current = current.__cause__
-        if file_path is None:
-            raise
-        row = {"file": os.path.realpath(file_path), "status": "failed", "success": False,
-               "changed": False, "findings": [], "error": str(error),
-               "warnings": [{"type": "file_refresh_failed", "error": str(error)}]}
-        latch = control.cpu_failure if control is not None else None
-        if latch is not None:
-            phase, failure = latch
-            if (isinstance(failure, Exception) and any(failure is item for item in chain)
-                    and phase in {"file:source", "file:plan"}):
-                row["local_cpu_failure"] = {"file": row["file"], "phase": phase,
-                    "exception_type": type(failure).__name__, "message": str(failure)}
-        result = row
-    failed = isinstance(result, Mapping) and (result.get("success") is False or result.get("refresh_errors") or result.get("errors"))
-    row = dict(result or {})
-    row.setdefault("file", row.get("source_path") or (os.path.realpath(file_path) if file_path else None))
-    row.setdefault("status", "failed" if failed else "refreshed")
-    row.setdefault("findings", [])
-    row = {key: value for key, value in row.items() if key not in {"snapshot", "analysis_inputs", "map"}}
-    envelope = {"execution": "inline", "status": "failed" if failed else "completed",
-            "success": not failed, "error": result.get("error") if failed else None,
-            # FILE warnings belong to its full row, not a second global copy.
-            "warnings": [], "files": [row], "result": row}
-    if outcome_holder is not None:
-        outcome_holder["phase8"] = envelope
-    if control is not None:
-        control.checkpoint("phase8-complete", restart_boundary=True)
-    return envelope
+        if control is not None:
+            control.checkpoint("phase8-refresh", restart_boundary=True)
+        await require_coherence_mutation_admission(client._coherence_paths, operation="carto.phase8_refresh")
+        if control is not None:
+            control.may_have_workflowy_effects = True
+        try:
+            result = await client.refresh_file_node_beacons(
+                file_node_id=str(root_uuid), dry_run=False,
+                cancel_callback=control.user_cancel_requested if control is not None else None,
+                carto_claim_id=job_context.claim_id if job_context is not None else None,
+                held_grant=held_grant,
+            )
+        except Exception as error:
+            from .carto_job_governance import GovernanceError
+            current = error
+            while current is not None and all(current is not item for item in chain):
+                chain.append(current)
+                if getattr(current, "code", None) == "OPERATION_CANCELLED" and control is not None:
+                    control.checkpoint("phase8-complete", restart_boundary=True)
+                if (isinstance(current, GovernanceError) or hasattr(current, "refusal_extra")
+                        or getattr(current, "code", None) in {
+                            "mutation_region_error", "mutation_serialization_conflict", "mutation_serialization_timeout",
+                            "ACCOUNT_WRITE_BLOCKED", "WRITE_GOVERNOR_UNAVAILABLE", "WRITE_GOVERNOR_DEFERRED",
+                            "WRITE_SLOT_BUSY_TIMEOUT", "AUTH_ERROR", "RATE_LIMIT_ERROR", "OPERATION_CANCELLED"}):
+                    raise current
+                current = current.__cause__
+            if file_path is None:
+                raise
+            row = {"file": os.path.realpath(file_path), "status": "failed", "success": False,
+                   "changed": None, "findings": generation_findings if generation_findings is not None else [],
+                   "error": str(error), "warnings": [{"type": "file_refresh_failed", "error": str(error)}]}
+            latch = control.cpu_failure if control is not None else None
+            if latch is not None:
+                phase, failure = latch
+                if (isinstance(failure, Exception) and any(failure is item for item in chain)
+                        and phase in {"file:source", "file:plan"}):
+                    row["local_cpu_failure"] = {"file": row["file"], "phase": phase,
+                        "exception_type": type(failure).__name__, "message": str(failure)}
+            result = row
+        failed = isinstance(result, Mapping) and (result.get("success") is False or result.get("refresh_errors") or result.get("errors"))
+        row = dict(result or {})
+        row.setdefault("file", row.get("source_path") or (os.path.realpath(file_path) if file_path else None))
+        row.setdefault("status", "failed" if failed else "refreshed")
+        row.setdefault("findings", [])
+        row = {key: value for key, value in row.items() if key not in {"snapshot", "analysis_inputs", "map"}}
+        envelope = {"execution": "inline", "status": "failed" if failed else "completed",
+                "success": not failed, "error": result.get("error") if failed else None,
+                # FILE warnings belong to its full row, not a second global copy.
+                "warnings": [], "files": [row], "result": row}
+        if outcome_holder is not None:
+            outcome_holder["phase8"] = envelope
+        if control is not None:
+            control.checkpoint("phase8-complete", restart_boundary=True)
+        return envelope
+    finally:
+        generation_findings = result = row = envelope = current = failure = None
+        chain.clear()
 
 
 # @beacon[
@@ -486,7 +511,7 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, fil
 #   role=run_markdown_generate_pipeline,
 #   slice_labels=carto-rev-markdown-full,ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=Prepares one atomic U08 publication and forwards the same caller-held grant to inline phase8; disk receipts survive refresh failure and cancellation while typed coherence refusals retain the existing finalizer.,
+#   comment=Prepares one U08 publication then streams its receipt and primary row before inline phase8 through the admission-owned writer. Only that file's findings stay in flight until the phase8 rows/envelope handoff; every exit releases owned evidence and terminal summaries never re-aggregate rows.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
@@ -495,7 +520,7 @@ async def run_markdown_generate_pipeline(
     job_file: str,
     held_grant=None,
 ) -> dict[str, Any]:
-    """Prepare and publish F12+3 once, then report its separate inline refresh.
+    """Publish one primary file, then stream its separate inline refresh.
 
     Args:
         client: The daemon's existing WorkFlowyClient and current task snapshot.
@@ -503,9 +528,13 @@ async def run_markdown_generate_pipeline(
         job_file: Path to the CARTO job JSON file for status/progress updates.
 
     Returns:
-        Result dict with success/error/file_path/counts. The job JSON is
-        also updated to reflect the final state.
+        A marked summary-only result; complete publication and refresh evidence
+        is in this job's append-only files.jsonl, joined by the detail view.
         Typed coherence-barrier refusals propagate to the existing task finalizer with their phase and extras intact.
+
+    The one primary file stays in flight through phase 8 ([ap:65DTIL]). Its
+    findings list alone is held after the publication append, then released at
+    the phase-8 handoff or every earlier stop/error, including traceback paths.
     """
     from .carto_job_governance import GovernanceError
     from .mutation_locks import MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError
@@ -531,10 +560,12 @@ async def run_markdown_generate_pipeline(
         f"Starting F12+3 markdown generate pipeline for root_uuid={root_uuid}",
     )
 
-    publication_row = None
+    pending = {}
+    findings_hold = {}
     publication_receipt = {}
     phase8_receipt = {}
     phase8 = None
+    prepared = observation = publication = None
 
     def observe_target(path):
         from beacon_source import source_snapshot_from_bytes
@@ -545,36 +576,86 @@ async def run_markdown_generate_pipeline(
         except (OSError, UnicodeError) as error:
             return {"error": f"{type(error).__name__}: {error}", "error_kind": "source_observation_failed"}
 
-    def save_result(job_snapshot, row, refresh, *, stopping=False, infrastructure_error=None):
-        # Own aggregation AND status persistence in one joined data phase. A
-        # cancellation at its return still leaves the real publication saved.
-        from .beacon_refresh_support import aggregate_beacon_outcomes, beacon_job_outcome
-        publication = row.get("publication") or {}
-        if publication.get("success") is False:
-            row = {**row, **{key: publication[key] for key in ("error", "error_kind", "evidence") if key in publication}}
-        summary = beacon_job_outcome(aggregate_beacon_outcomes([row]), phase8=refresh,
-                                     cancelled=stopping, infrastructure_error=infrastructure_error)
-        summary.update(file_path=row["file"], publication=publication,
-                       publication_policy=row.get("publication_policy"),
-                       ast_beacons_reapplied=sum(bool(o.get("success")) for o in row.get("outcomes") or [])
-                           if publication.get("success") else 0,
-                       ast_beacons_skipped=sum(not o.get("success") for o in row.get("outcomes") or []),
-                       completed_with_warnings=summary["status"] == "completed_with_warnings",
-                       message=f"Generated Markdown at {row['file']}; publication and inline refresh are separate outcomes",
-                       errors=[infrastructure_error["error"]] if infrastructure_error else [])
-        for key in ("error", "error_kind"):
-            if key in row:
-                summary[key] = row[key]
-        if infrastructure_error:
-            summary["error"] = infrastructure_error["error"]
-        job_snapshot["result_summary"] = summary
-        job_snapshot["status"] = "cancelling" if stopping else (summary["status"] if refresh is not None or not publication.get("success") or infrastructure_error else "running")
-        job_snapshot["warnings"] = summary["warnings"]
-        job_snapshot["warning_count"] = summary["warnings_total"]
-        if summary.get("error"):
-            job_snapshot["error"] = summary["error"]
-        _write_job_payload(job_file, job_snapshot)
-        return summary
+    def save_result(job_snapshot, batch, *, stopping=False, infrastructure_error=None):
+        """Consume only this handoff's evidence, then publish incremental counts.
+
+        Pop the owned containers so a CPU-return stop or retained traceback
+        cannot keep completed rows/receipts alive. The writer never reads an
+        earlier line. Publication precedes every phase-8 row and its envelope.
+        """
+        writer = record_for(job_file)
+        row = batch.pop("row", None)
+        refresh = batch.pop("phase8", None)
+        hold = batch.pop("findings_hold", None)
+        terminal = bool(stopping or infrastructure_error is not None or refresh is not None)
+        publication = envelope = rows = metadata = None
+        try:
+            if row is not None:
+                publication = row.get("publication") or {}
+                terminal = terminal or not publication.get("success")
+                if publication.get("success") is False:
+                    row.update({key: publication[key] for key in ("error", "error_kind", "evidence") if key in publication})
+                for outcome in row.get("outcomes") or []:
+                    if not outcome.get("success"):
+                        row.setdefault("warnings", []).append({"type": "heading_preparation_failed", "error": outcome.get("error"),
+                            **{key: outcome[key] for key in ("name", "md_path", "node_id", "beacon_id") if key in outcome}})
+                outcome = None
+                metadata = {"file_path": row["file"], "publication_policy": row.get("publication_policy"),
+                    "ast_beacons_reapplied": sum(bool(o.get("success")) for o in row.get("outcomes") or []) if publication.get("success") else 0,
+                    "ast_beacons_skipped": sum(not o.get("success") for o in row.get("outcomes") or []),
+                    "message": (f"Generated Markdown at {row['file']}; publication and inline refresh are separate outcomes"
+                                if publication.get("success") else f"Markdown publication failed at {row['file']}; no generated publication was committed"),
+                    "errors": []}
+                for key in ("error", "error_kind"):
+                    if key in row:
+                        metadata[key] = row[key]
+                writer.set_value("publication", publication)
+                writer.append_file_row(row)
+                row = publication = None
+                # Metadata is bounded/moved by the existing writer, never a
+                # retained primary row or a second copy of its findings.
+                writer.update_head(result_summary=metadata)
+                metadata = None
+            if refresh is not None:
+                rows = refresh.pop("files", [])
+                for row in rows:
+                    writer.append_file_row(row, section="phase8")
+                row = None
+                rows.clear()
+                envelope = dict(refresh)
+                if isinstance(envelope.get("result"), Mapping):
+                    envelope["result"] = mark_carto_reconcile_children(envelope["result"])
+                writer.set_value("phase8_envelope", envelope)
+                if envelope.get("success") is False or envelope.get("error"):
+                    # The accumulator already counts this component warning;
+                    # retain its original top-level display too, not another
+                    # run item (which would count it twice).
+                    writer._warning_display([{"type": "phase8_refresh_failed", "error": envelope.get("error"),
+                                             "disk_committed": bool(writer.summary().get("files_changed_total"))}])
+                refresh.clear()
+                envelope.clear()
+                refresh = envelope = rows = None
+            if terminal and hold is not None:
+                hold.clear()
+            if infrastructure_error is not None:
+                writer.append_item("errors", infrastructure_error["error"])
+                writer.update_head(result_summary={"error": infrastructure_error["error"],
+                                                  "infrastructure_error": infrastructure_error})
+            summary = writer.summary(cancelled=stopping, infrastructure_error=infrastructure_error)
+            summary["completed_with_warnings"] = summary["status"] == "completed_with_warnings"
+            job_snapshot["result_summary"] = summary
+            job_snapshot["status"] = "cancelling" if stopping else summary["status"] if terminal else "running"
+            job_snapshot["warnings"] = writer._head.get("warnings", [])
+            job_snapshot["warning_count"] = summary["warnings_total"]
+            if summary.get("error"):
+                job_snapshot["error"] = summary["error"]
+            _write_job_payload(job_file, job_snapshot)
+            return writer.summary(cancelled=stopping, infrastructure_error=infrastructure_error)
+        finally:
+            if terminal and hold is not None:
+                hold.clear()
+            batch.clear()
+            row = refresh = publication = envelope = rows = metadata = None
 
     try:
         if _job_cancelled(job_file):
@@ -690,9 +771,10 @@ async def run_markdown_generate_pipeline(
 
         observation = await run_carto_cpu("markdown-observe", observe_target, file_path)
         if observation.get("error"):
-            publication_row = {"file": os.path.realpath(file_path), "status": "failed", "changed": False,
-                               "findings": [], **observation}
-            return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), publication_row, None)
+            pending["row"] = {"file": os.path.realpath(file_path), "status": "failed", "changed": False,
+                              "findings": [], **observation}
+            observation = None
+            return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), pending)
         final_markdown, root_for_render = await run_carto_cpu("markdown-render", _render_markdown_from_tree, root_node)
 
         _pipeline_checkpoint("phase-7-reapply-beacons")
@@ -708,15 +790,22 @@ async def run_markdown_generate_pipeline(
         prepared = await run_carto_cpu("markdown-prepare", prepare_generated_markdown_beacons,
             final_markdown.encode("utf-8"), root_for_render, observation["snapshot"],
             source_exists=observation["source_exists"])
-        publication_row = {"file": observation["snapshot"].canonical_path, "status": "failed", "changed": False,
-                           **{key: value for key, value in prepared.items() if key not in {"final_bytes", "publication_plan"}}}
+        pending["row"] = {"file": observation["snapshot"].canonical_path, "status": "failed", "changed": False,
+                          **{key: value for key, value in prepared.items() if key not in {"final_bytes", "publication_plan"}}}
         publication = await run_carto_cpu("markdown-write", _write_generated_markdown, file_path,
             operation="publish", publication_plan=prepared["publication_plan"], receipt_holder=publication_receipt)
-        publication_row.update(publication=publication, changed=bool(publication.get("success") and publication.get("changed")),
-                               status="committed" if publication.get("success") else "failed")
-        result_summary = await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), publication_row, None)
+        publication = publication_receipt.get("publication", publication) or {}
+        pending["row"].update(publication=publication, changed=bool(publication.get("success") and publication.get("changed")),
+                              status="committed" if publication.get("success") else "failed")
+        publication_succeeded = bool(publication.get("success"))
+        findings_hold["findings"] = pending["row"].get("findings")
+        pending["findings_hold"] = findings_hold
+        # No prepared envelope, primary row or receipt alias crosses its append.
+        prepared = observation = publication = root_for_render = final_markdown = None
+        publication_receipt.clear()
+        result_summary = await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), pending)
         job["result_summary"] = result_summary
-        if not publication.get("success"):
+        if not publication_succeeded:
             return result_summary
 
         # ====================================================================
@@ -737,24 +826,30 @@ async def run_markdown_generate_pipeline(
             client, job_context=current_carto_job_context(), root_uuid=root_uuid, file_path=file_path,
             outcome_holder=phase8_receipt,
             held_grant=held_grant,
+            generation_findings=findings_hold.get("findings"),
         )
         progress["current_phase"] = "done"
         job["cache_refresh_required"] = True  # Inline phase8 may have written.
         job["updated_at"] = _now_iso()
-        return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), publication_row, phase8)
+        pending.update(phase8=phase8_receipt.pop("phase8", phase8), findings_hold=findings_hold)
+        phase8 = None
+        return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), pending)
 
     except CoherenceBarrierActiveError:
         raise
     except (GovernanceError, MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError):
         raise
     except asyncio.CancelledError:
-        phase8 = phase8_receipt.get("phase8", phase8)
-        if publication_row is not None:
-            publication = publication_receipt.get("publication")
-            if publication is not None:
-                publication_row.update(publication=publication, changed=bool(publication.get("success") and publication.get("changed")),
-                                       status="committed" if publication.get("success") else "failed")
-            await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), publication_row, phase8, stopping=True)
+        publication = publication_receipt.pop("publication", None)
+        if "row" in pending and publication is not None:
+            pending["row"].update(publication=publication, changed=bool(publication.get("success") and publication.get("changed")),
+                                  status="committed" if publication.get("success") else "failed")
+        prepared = observation = publication = None
+        writer = record_for(job_file, create=False)
+        if pending or (writer is not None and writer._structured):
+            pending.update(phase8=phase8_receipt.pop("phase8", phase8), findings_hold=findings_hold)
+            phase8 = None
+            await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), pending, stopping=True)
         raise
     except Exception as e:
         if getattr(e, "code", None) in {
@@ -764,8 +859,12 @@ async def run_markdown_generate_pipeline(
         import traceback
 
         tb = traceback.format_exc()
-        if publication_row is not None:
-            return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), publication_row, phase8,
+        prepared = observation = publication = None
+        writer = record_for(job_file, create=False)
+        if pending or (writer is not None and writer._structured):
+            pending.update(phase8=phase8_receipt.pop("phase8", phase8), findings_hold=findings_hold)
+            phase8 = None
+            return await run_carto_cpu("markdown-result", save_result, _markdown_job_snapshot(job), pending,
                                        infrastructure_error={"type": type(e).__name__, "error": str(e)})
         await _log_markdown_job(log_file, f"ERROR: F12+3 pipeline failed: {e}\n{tb}")
         progress["current_phase"] = "failed"
@@ -775,6 +874,12 @@ async def run_markdown_generate_pipeline(
         job["updated_at"] = _now_iso()
         await _persist_markdown_job(job_file, job)
         return {"success": False, "error": str(e)}
+    finally:
+        findings_hold.clear()
+        pending.clear()
+        phase8_receipt.clear()
+        publication_receipt.clear()
+        phase8 = prepared = observation = publication = None
 
 
 # @beacon[

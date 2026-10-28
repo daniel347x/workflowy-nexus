@@ -357,7 +357,7 @@ async def test_2000_folder_files_have_flat_bytes_no_evidence_reads_or_batch_aggr
     assert len(result.detail["result_summary"]["files"]) == 2000
 
 
-def test_admission_writes_folder_v2_once_with_its_registered_writer_but_other_kinds_stay_old(monkeypatch, tmp_path):
+def test_admission_writes_every_registered_kind_v2_once_with_its_writer(monkeypatch, tmp_path):
     from workflowy_mcp import mutation_locks as locks
     monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
     for index, (kind, mode) in enumerate((("CARTO_REFRESH", "folder"), ("CARTO_REFRESH", "file"),
@@ -371,11 +371,11 @@ def test_admission_writes_folder_v2_once_with_its_registered_writer_but_other_ki
             atomic_writer=lambda file, payload: (calls.append(copy.deepcopy(payload)), file.write_text(json.dumps(payload))))
         assert result["success"] and len(calls) == 1
         record = json.loads(path.read_text())
-        assert (record.get("record_layout") == "summary-head/2") is (index < 2)
-        assert (records.record_for(path, create=False) is not None) is (index < 2)
-        if index < 2:
-            assert record["outcome"] == "running" and not any(record[key] for key in ("has_errors", "has_warnings", "has_findings"))
-            assert record["in_flight"] is None and record["evidence"]["files"]["rows"] == 0
+        assert record["record_layout"] == "summary-head/2"
+        assert records.record_for(path, create=False) is not None
+        assert record == calls[0]
+        assert record["outcome"] == "running" and not any(record[key] for key in ("has_errors", "has_warnings", "has_findings"))
+        assert record["in_flight"] is None and record["evidence"]["files"]["rows"] == 0
 
 
 def test_writer_finalization_keeps_exact_preview_totals_not_its_preview_lengths(tmp_path):

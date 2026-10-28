@@ -246,7 +246,8 @@ def test_process_death_leaves_old_or_whole_new_source(tmp_path, point):
 OWNED_PATH_WRITE_INVENTORY = {
     ("beacon_edits.py", "commit_beacon_edit_plan"): (3, "the sole binary publisher"),
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_generated_markdown"): (1, "protected phase-6 early publication (U08 component ready, J R5 outstanding) and both server Markdown materializers outside U02 §14 (BR-07), one dispatcher"),
-    ("src/workflowy_mcp/markdown_generate_pipeline.py", "_write_job_payload"): (1, "job JSON, not source"),
+    # G5: _write_job_payload has zero direct writes; both paths use the sole
+    # CartoJobRecord and guarded status funnel. No owned-write exception remains.
     ("src/workflowy_mcp/markdown_generate_pipeline.py", "_append_log"): (1, "job log, not source"),
     ("nexus_map_codebase.py", "<module>"): (1, "__main__ CLI JSON output, not daemon source publication"),
     ("src/workflowy_mcp/server.py", "_maybe_create_ast_beacon_from_tags"): (1, "unwired helper retained, not an owned reachable writer"),

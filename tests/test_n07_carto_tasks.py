@@ -2054,6 +2054,8 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
     originals = (pipeline._markdown_job_artifact, pipeline._write_generated_markdown,
                  pipeline._render_markdown_from_tree)
     original_prepare, original_aggregate = mdr.prepare_generated_markdown_beacons, support.aggregate_beacon_outcomes
+    from workflowy_mcp.carto_job_record import CartoJobRecord
+    original_append = CartoJobRecord.append_file_row
     def worker():
         assert threading.get_ident() != loop_thread, "Markdown data phase ran on loop"
         assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
@@ -2090,6 +2092,9 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
     def aggregate(rows, **kwargs):
         worker()
         return original_aggregate(rows, **kwargs)
+    def append_row(writer, row, **kwargs):
+        worker()  # G5's result handoff, replacing the old batch aggregate seam
+        return original_append(writer, row, **kwargs)
     def disk(target, text=None, **kwargs):
         worker()
         operation = kwargs.get("operation", "write")
@@ -2100,8 +2105,12 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
             if outcome == "publish-error":
                 return {"success": False, "error_kind": "plan_mismatch",
                         "error": "fixture publication refused", "evidence": {"injected": True}}
-            receipts.append(holder)
-        return originals[1](target, text, **kwargs)
+        result = originals[1](target, text, **kwargs)
+        if operation == "publish" and outcome != "publish-error":
+            # Capture the receipt before the producer consumes/releases its
+            # holder; an observer must not demand retained completed evidence.
+            receipts.append(dict(holder))
+        return result
     async def exported(**kwargs):
         assert asyncio.current_task() is owner and current_operation_cache().operation_id == operation_id
         return {"nodes": [{"id": node_uuid("file"), "name": "file", "parent_id": None},
@@ -2127,6 +2136,7 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
     monkeypatch.setattr(pipeline, "_write_generated_markdown", disk)
     monkeypatch.setattr(mdr, "prepare_generated_markdown_beacons", prepare)
     monkeypatch.setattr(support, "aggregate_beacon_outcomes", aggregate)
+    monkeypatch.setattr(CartoJobRecord, "append_file_row", append_row)
     monkeypatch.setattr(pipeline, "_run_phase8_refresh_inline", inline)
     monkeypatch.setattr(nexus, "resolve_cartographer_path_from_node", lambda **kwargs: {"abs_path": str(output)})
     env.client.export_nodes = exported
@@ -2138,7 +2148,21 @@ async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
                 region_factory=lambda view: (build_region_subtree(node_uuid("file"), cache_by_id=view.nodes_by_id),),
                 hold_mode="long_lived", expected_duration_seconds=None):
                 result = await pipeline.run_markdown_generate_pipeline(client=env.client, root_uuid=node_uuid("file"), job_file=str(path))
+    returned = result
+    from workflowy_mcp.carto_job_record import read_carto_job_view, join_carto_job_detail_pages
+    pages, offset, slice_offset = [], 0, 0
+    while True:
+        page = await runtime.run_carto_cpu("markdown-detail-read", read_carto_job_view, path, job_id="markdown",
+            options={"selection": "detail", "files_limit": 100, "offset": offset, "slice_offset": slice_offset})
+        pages.append(page)
+        cursor = page.get("detail_page") or {}
+        offset, slice_offset = cursor.get("next_offset"), cursor.get("next_slice_offset") or 0
+        if offset is None:
+            break
+    result = {**returned, **join_carto_job_detail_pages(pages)["result_summary"]}
+    assert result["success"] is returned["success"]
     stored = json.loads(path.read_text())
+    assert stored["record_layout"] == "summary-head/2"
     assert artifacts[0] == "read" and artifacts.count("status") == (5 if outcome in {"render-error", "publish-error"} else 6)
     assert writes[:2] == ["starting", "phase-2-resolve-path"]
     assert result["success"] is (outcome not in {"render-error", "publish-error", "phase8-error"})

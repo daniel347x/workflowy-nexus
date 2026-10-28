@@ -411,6 +411,7 @@ JR3_SERVER_EVOLUTION = {
     "_bulk_apply_per_file_inner_loop", "_carto_task_terminal_payload",
     "_run_carto_bulk_visible_apply_job", "_start_carto_bulk_visible_apply_job",
     "_write_bulk_job_artifacts", "_write_carto_job_payload",
+    "_start_carto_markdown_generate_job",
 }
 # N02 G1 evolves exactly these existing methods. Their algorithm pins below
 # protect the new N02 AST; only the remainder uses historical b1c6f35b bytes.
@@ -1114,7 +1115,7 @@ BASE_PINS = {
     # its own current docstring-free AST (the /2 preparation before the one
     # initial job JSON write). The historical remainder above still binds every
     # definition it does not exclude.
-    "governance:algorithm:admit_carto_job_locked": "f26926160894e5bb9a42398414966c27d6051deb62c09a90a308830080659482",
+    "governance:algorithm:admit_carto_job_locked": "ee760a133c0c5c8fa0717c7e30c10d610e1e7ff4498baf28e439b572c3798e2f",
     "operation boundary algorithm": "2fd9b2e22f405dbd448e80da1d5180e822c48d450dbc735a620130361442ee0c",
     # Re-derived from merged pre-J 481c27e with JOB_LIST_EVOLUTION,
     # RAIL_SERVER_EVOLUTION, JR1_DETAIL_EVOLUTION, PROJECT_MAPS_EVOLUTION and
@@ -1124,7 +1125,7 @@ BASE_PINS = {
     # STTL8I: historical 481c27e remainder with METRICS_SERVER_EVOLUTION
     # excluded, independently verified equal to the candidate remainder.
     # JR3: re-derived from 481c27e with the exact JR3 admissions excluded.
-    "server:other definitions": "d9932118e1a92da70424871a69762c2d2e3b593a7b502cba38ec580c6fe27032",
+    "server:other definitions": "ba8b25e2d783e5c7aec8ba086ca6dd142e70ee74d0890ba5eb55bc84d16c716a",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "c8c7d3a081af3cda222516812404a492ef9f3d144770855e8176c2e476525a10",
     "server:algorithm:_anchor_dock_peek_impl": "b0f97cdbd410d898805d648d0e67335d0de50beac039a291fa1db2827f75dab6",
@@ -1173,6 +1174,8 @@ BASE_PINS = {
     "server:algorithm:_write_bulk_job_artifacts": "a6473f6ebd7e48d2ef5fa498cd58f0978789c919c15771c18131be7120493a0a",
     "server:algorithm:_write_carto_job_payload": "47c49daf205b42ca53ba7ea2f5487a95b3aab491ce5210190035f3775573edcf",
     "server:algorithm:_carto_task_terminal_payload": "1fce528f7521d7ac41bf32c2b3ddd9bea26fc54ed9143336d2d09c296b3bdf6c",
+    # JR3 G5 C3: exact-name admission, each with its own current pin.
+    "server:algorithm:_start_carto_markdown_generate_job": "5ec6a9e107f7d3e435da353756c866a8907958dc4bc9b009f10c03c608b5b745",
     "src/workflowy_mcp/coherence/checkpoint.py:_scheduled_checkpoint": "5d638104bfeadbcff49cc6be81b6201143e7f4b14a597e681fbd32118f93e294",
     "src/workflowy_mcp/coherence/checkpoint.py:request_checkpoint_if_due": "1683d679d838e4947bf097c422f539709b4515111d0f525698dfdf81283637e2",
     "src/workflowy_mcp/coherence/operation_cache.py:_capture_current_admission_snapshot": "35732a89abcc455467683f8a5da9729c85180c0fdae3b6b268955e95dac4408c",
