@@ -1870,12 +1870,9 @@ def _observed_other_group(row, receipts):
 
 
 def _bulk_summary(rows, receipts, errors=(), run_warnings=()):
-    aggregate, outcome = _composer()
-    summary = outcome(
-        aggregate(rows, warnings=list(run_warnings),
-                  events=[{"type": "bulk_error", "error": message} for message in errors]),
-        owns_aggregate=True,
-    )
+    """Keep synthetic capture snapshots on the same legacy source composer."""
+    summary = compose_source_summary(rows, run_warnings=run_warnings,
+        run_events=[{"type": "bulk_error", "error": message} for message in errors])
     summary["node_outcomes"] = list(receipts)
     summary["errors"] = list(errors)
     summary["node_updates"] = 3
