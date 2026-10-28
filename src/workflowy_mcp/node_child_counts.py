@@ -7,22 +7,30 @@ mutation. Completed, suppressed and out-of-slice children all count.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
+
+from .cache_metrics import view_metrics_for
 
 
 # @beacon[
 #   id=node-children@count-index,
 #   slice_labels=nexus--mcp-api,nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=ONE pure direct-child count index over the caller's full pinned cache map. Includes completed/suppressed/out-of-slice children; known leaf is zero, absent node is unknown. Shared by headings-only presentation, Dock peek and complete/uncomplete acknowledgements. Never counts the filtered render forest or mutates cache data.,
+#   comment=ONE direct-child count authority over the full source map; immutable counts are reused for the exact pinned CacheView and returned as owned copies. Other maps recompute. Includes completed/suppressed/out-of-slice children; known leaf is zero absent node unknown. Shared by headings-only Dock peek and completion acknowledgements; never counts the filtered forest or mutates cache data.,
 # ]
 def build_direct_child_counts(nodes_by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, int]:
-    """Own the derived index; no node dictionaries are retained or changed."""
+    """Return owned counts, reusing only the exact immutable operation view."""
+    memo = view_metrics_for(nodes_by_id)
+    if memo is not None and "direct_counts" in memo.indexes:
+        return dict(memo.indexes["direct_counts"])
     counts = {str(node_id): 0 for node_id in nodes_by_id}
     for node in nodes_by_id.values():
         parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
         if parent is not None and str(parent) in counts:
             counts[str(parent)] += 1
+    if memo is not None:
+        memo.indexes.setdefault("direct_counts", MappingProxyType(dict(counts)))
     return counts
 
 

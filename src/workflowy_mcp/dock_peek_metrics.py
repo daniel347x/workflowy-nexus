@@ -1,4 +1,4 @@
-"""Read-only, operation-local metrics for Dock peek (not rendering policy).
+"""Read-only source metrics for Dock peek (not rendering policy).
 
 Input is the caller's already-pinned canonical map. Output contains only
 owned ID lists and scalar metrics, never mutable source-node references.
@@ -6,8 +6,10 @@ owned ID lists and scalar metrics, never mutable source-node references.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
+from .cache_metrics import view_metrics_for
 from .node_child_counts import build_direct_child_counts
 
 
@@ -15,12 +17,12 @@ from .node_child_counts import build_direct_child_counts
 #   id=dock-peek@source-index,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Pure Dock-peek source index: existing direct-child authority plus priority-ordered ID lists and iterative bottom-up descendant/title+note UTF-8 byte totals beneath one root. Totals include completed/suppressed nodes and content behind nested Dock signposts; display traversal owns Dock boundaries separately. No source aliases in output, cache publication, live reads, or renderer changes.,
+#   comment=Dock-peek source index: exact-view immutable topology counts and bottom-up UTF-8 totals are reused across operations; other maps recompute. Only the requested subtree is byte-counted and returned as owned ID/scalar copies. Includes completed/suppressed nodes and content behind Docks; stable priority order and loud reachable-cycle failure remain unchanged. No source aliases publication or live reads.,
 # ]
 def build_dock_peek_index(
     nodes_by_id: Mapping[str, Mapping[str, Any]], root_id: str,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, dict[str, int]]]:
-    """Build topology once; aggregate each scoped node once, without recursion.
+    """Reuse exact-view topology and sizes; return owned results without recursion.
 
     Source sizes include complete semantic name and note fields, including
     tags and mapped metadata. No separator, JSON framing or generated markup
@@ -29,7 +31,27 @@ def build_dock_peek_index(
     """
     if root_id not in nodes_by_id:
         raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
+    memo = view_metrics_for(nodes_by_id)
     direct = build_direct_child_counts(nodes_by_id)
+    if memo is not None and "ordered_children" in memo.indexes:
+        ordered = memo.indexes["ordered_children"]
+    else:
+        ordered = _build_ordered_children(nodes_by_id)
+        if memo is not None:
+            ordered = memo.indexes.setdefault("ordered_children", MappingProxyType(ordered))
+    known = memo.source_metrics if memo is not None else {}
+    metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known)
+    if memo is not None:
+        added = {key: MappingProxyType(dict(value)) for key, value in metrics.items() if key not in known}
+        if added:
+            # Build privately, publish once. A racing duplicate build may lose
+            # reuse, never correctness; readers retain their complete old map.
+            memo.source_metrics = MappingProxyType({**known, **added})
+    return dict(ordered), metrics
+
+
+def _build_ordered_children(nodes_by_id):
+    """Whole-source topology; priority ties retain source insertion order."""
     children: dict[str, list[str]] = {}
     for node_id, node in nodes_by_id.items():
         parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
@@ -40,13 +62,21 @@ def build_dock_peek_index(
         value = nodes_by_id[node_id].get("priority")
         return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
 
-    ordered = {parent: tuple(sorted(ids, key=priority)) for parent, ids in children.items()}
+    return {parent: tuple(sorted(ids, key=priority)) for parent, ids in children.items()}
+
+
+def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
+    """Postorder scoped output; reuse prior scalar facts, never source aliases."""
     metrics: dict[str, dict[str, int]] = {}
     active: set[str] = set()
     stack = [(root_id, False)]
     while stack:
         node_id, finishing = stack.pop()
         if finishing:
+            if node_id in known:
+                metrics[node_id] = dict(known[node_id])
+                active.remove(node_id)
+                continue
             node = nodes_by_id[node_id]
             name = str(node.get("name") or node.get("nm") or "")
             note = str(node.get("note") or node.get("no") or "")
@@ -67,7 +97,7 @@ def build_dock_peek_index(
         active.add(node_id)
         stack.append((node_id, True))
         stack.extend((child, False) for child in reversed(ordered.get(node_id, ())))
-    return ordered, metrics
+    return metrics
 
 
 # @beacon[
@@ -84,6 +114,8 @@ def build_dock_peek_index(
 #   forest, exactly dock.peek's semantics. Roots absent from the map are
 #   skipped (DOM-capture fail-soft); ids missing from the result stay
 #   unknown (the composer prints explicit '?' fields, never silent zeros).
+#   Exact-view topology and per-node scalar facts are reused across calls;
+#   other maps keep their uncached calculation.
 #   Consumed via RenderPolicy.source_metrics at the composer's ONE
 #   heading-metadata emitter. Pure; no I/O.,
 # ]
@@ -93,10 +125,9 @@ def build_render_source_metrics(
 ) -> dict[str, dict[str, int]]:
     """Merge :func:`build_dock_peek_index` metrics over a render's top roots.
 
-    One call per render, beside ``build_direct_child_counts`` over the same
-    pinned cache map. Top-level siblings own disjoint subtrees, so per-root
-    merges never double-count. A cycle in the source topology still fails
-    loudly (the index builder's own guard).
+    Exact-view indexes are shared with peek and ancestors, including across
+    top roots; other maps retain their original computation. Absent roots
+    are skipped and reachable cycles still fail loudly.
     """
     metrics: dict[str, dict[str, int]] = {}
     if not nodes_by_id:
