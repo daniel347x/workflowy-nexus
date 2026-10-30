@@ -16,8 +16,9 @@ import beacon_check_fixtures as fx
 from coherence_harness import make_boundary_capable
 from test_beacon_batch_local_admission import _block, modes, setup_batch, srv  # noqa: F401 (fixture)
 from test_beacon_check_verb import _NoNetworkClient
+from test_beacon_fix_verb import _block as _fix_block, _finding as _fix_finding, _item as _fix_item, _raw, env  # noqa: F401 (fixture)
 from workflowy_mcp import beacon_integrity as bi
-from workflowy_mcp.beacon_batch import compact_beacon_batch_result, compact_sync_result
+from workflowy_mcp.beacon_batch import compact_beacon_batch_result, compact_sync_result, project_sync_result
 from workflowy_mcp.beacon_fix import compact_beacon_fix_result
 from workflowy_mcp.mcp_api_registry import dispatch_operation
 
@@ -245,3 +246,32 @@ def test_every_growing_verb_declares_one_detail_flag():
         assert "DEFAULT (detail='compact')" in registry.describe_full(verb)["returns"]["description"]
     for verb in ("snippet", "resolve", "map.refresh"):
         assert "detail" not in registry.describe_full(verb)["params_schema"]["properties"]
+
+
+def test_fix_and_sync_on_a_file_with_many_findings_stay_brief(env, capsys):
+    """The full fix/sync replies carry the whole file's findings (on the real server.py:
+    6.48 MB and 6.44 MB); the defaults count them."""
+    source = _raw(*[_fix_block(f"fn_{i}") for i in range(300)])  # 300 empty comments
+    env.a.write_bytes(source)  # mapped as pkg/a.py
+    item = _fix_item(env.a, _fix_finding(env.a, code="empty_comment"))
+    preview = asyncio.run(srv.beacon(verb="fix", params={"items": [item], "dry_run": True}))
+    assert preview["detail"]["previews"][0]["unified_diff"].startswith("--- ")
+    assert preview["detail"]["attention"] == [] and "rows" not in preview["detail"]
+
+    compact = asyncio.run(srv.beacon(verb="fix", params={"items": [item]}))
+    env.a.write_bytes(source)  # the same bytes again, for the full form of the same call
+    full = asyncio.run(srv.beacon(verb="fix", params={"items": [item], "detail": "full"}))
+    assert full["detail"]["rows"][0]["status"] == "committed" and len(full["detail"]["findings"]) > 50
+    assert compact["detail"] == compact_beacon_fix_result(full["detail"])
+    assert compact["detail"]["summary_line"] == "1 items · 1 committed · 0 previews · 0 failed"
+    assert compact["detail"]["attention"] == [] and "rows" not in compact["detail"]
+    assert _size(compact) < 1500, _size(compact)
+    _receipt(capsys, "fix apply, one item, 300-block file", compact, full)
+
+    writer = {"success": True, "operation": "updated_beacon", "source_path": str(env.a), "candidates": []}
+    sync_full = {"success": True, "operation": "beacon.sync_node", "changed": True, "warnings": [],
+                 "detail": project_sync_result(writer, client=None, node_id="x")}
+    sync_compact = {**sync_full, "detail": compact_sync_result(sync_full["detail"])}
+    assert len(sync_full["detail"]["findings"]) > 50 and "findings" not in sync_compact["detail"]
+    assert _size(sync_compact) < 1500, _size(sync_compact)
+    _receipt(capsys, "sync_node findings, 300-block file", sync_compact, sync_full)
