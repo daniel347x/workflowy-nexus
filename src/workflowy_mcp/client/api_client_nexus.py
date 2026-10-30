@@ -5452,7 +5452,7 @@ def _is_uuid_shaped_id(raw_id: Any) -> bool:
 #   role=ƒ build_uuid_prefix_collisions(ids),
 #   slice_labels=handle-resolution,glimpse-render,ra-workflowy-cache,
 #   kind=ast,
-#   comment=ONE short-UUID collision authority: exact pinned CacheView maps reuse an immutable whole-universe index and return owned lists; arbitrary ID iterables retain their original scan. Only ambiguous 8-hex prefixes of UUID-shaped ids are retained in source order; unique_short_uuid_prefix still owns lengthening for headings and all resolve verbs. No I/O or source aliases.,
+#   comment=ONE short-UUID collision authority: pinned views read the carried identity family and return today's owned lists; arbitrary ID iterables use its single pure bucketing kernel. Only ambiguous 8-hex prefixes of UUID-shaped ids are retained in source order; unique_short_uuid_prefix still owns lengthening. No I/O or source aliases.,
 # ]
 def build_uuid_prefix_collisions(ids: Any) -> dict[str, list[str]]:
     """Index the 8-hex prefixes that more than one UUID-shaped id shares.
@@ -5464,25 +5464,15 @@ def build_uuid_prefix_collisions(ids: Any) -> dict[str, list[str]]:
     UUID-shaped ids are indexed (see :func:`_is_uuid_shaped_id`) and only
     ambiguous prefixes are kept, so the returned map is tiny even for a very
     large vault. Hyphen-normalized comparison, matching the shared prefix
-    kernel. Reused only for the exact immutable operation-view map; returned
+    kernel. Carried only for the exact immutable operation-view map; returned
     dicts and lists are owned by the caller. Pure; no I/O.
     """
-    from types import MappingProxyType
-    from ..cache_metrics import view_metrics_for
+    from ..cache_index import index_facts, pinned_view, uuid_groups_kernel
 
-    memo = view_metrics_for(ids)
-    if memo is not None and "uuid_collisions" in memo.indexes:
-        return {prefix: list(group) for prefix, group in memo.indexes["uuid_collisions"].items()}
-    groups: dict[str, list[str]] = {}
-    for raw in ids or ():
-        if not _is_uuid_shaped_id(raw):
-            continue
-        text = str(raw).strip().replace("-", "")
-        groups.setdefault(text[:8], []).append(str(raw))
-    collisions = {prefix: group for prefix, group in groups.items() if len(group) > 1}
-    if memo is not None:
-        memo.indexes.setdefault("uuid_collisions", MappingProxyType({prefix: tuple(group) for prefix, group in collisions.items()}))
-    return collisions
+    view = pinned_view(ids)
+    if view is not None:
+        return index_facts(view, "identity").owned_collisions()
+    return {prefix: list(group) for prefix, group in uuid_groups_kernel(ids).items() if len(group) > 1}
 
 
 # @beacon[

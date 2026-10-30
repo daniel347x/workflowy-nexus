@@ -135,7 +135,7 @@ def test_derivative_copy_frontier_count_uses_no_metrics(monkeypatch, tmp_path):
 
 
 def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
-    from workflowy_mcp.cache_metrics import view_metrics_for
+    from workflowy_mcp.cache_index import installed_facts
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
 
     client = point.setup(monkeypatch)
@@ -146,11 +146,11 @@ def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
             topology = dock_peek_metrics._build_ordered_children(nodes)
             server._promote_enumerate_subtree(nodes, point.DOCK, children=True, include_completed=False)
             assert dock_peek_metrics._build_ordered_children(nodes) is topology
-            assert not view_metrics_for(nodes).source_metrics
+            assert installed_facts(snapshot.view, "sizes") is None
             with pytest.raises(TypeError):
                 topology[point.DOCK] = ()
             ordered, metrics = dock_peek_metrics.build_dock_peek_index(nodes, point.DOCK)
-            assert ordered == topology and ordered is not topology
+            assert ordered == dict(topology) and ordered is not topology
             assert metrics[point.DOCK]["descendant_count"] == 1
             assert dock_peek_metrics._build_ordered_children(nodes) is topology
 

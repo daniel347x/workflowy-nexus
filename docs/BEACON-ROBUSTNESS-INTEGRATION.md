@@ -169,13 +169,13 @@ this table names, and re-measure before concluding that a byte differs.
 
 | Protected qualified symbol | def–end | body SHA-256 |
 |---|---|---|
-| acn._prepare_carto_source_file | 6375–6396 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
-| acn._plan_carto_file_refresh | 6485–6654 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16843–17657 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17809–18711 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
-| acn._detect_duplicate_source_beacon_ids | 5391–5395 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data | 7584–7663 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 17666–17709 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
+| acn._prepare_carto_source_file | 6369–6390 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
+| acn._plan_carto_file_refresh | 6479–6648 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16840–17654 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17806–18708 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
+| acn._detect_duplicate_source_beacon_ids | 5395–5399 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
+| acn._apply_beacon_from_node_data | 7578–7657 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17663–17706 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
 | srv._carto_task_terminal_payload | 11383–11482 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
 | srv._handle_refresh_file_node | 3071–3248 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
 | srv._carto_terminal_payload_data | 11491–11561 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |

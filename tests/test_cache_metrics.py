@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import FrozenInstanceError
 import gc
 import json
 import weakref
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from workflowy_mcp import cache_index
 from workflowy_mcp import cache_metrics as cache
 from workflowy_mcp import dock_peek_metrics as dock
 from workflowy_mcp.client.api_client_nexus import build_uuid_prefix_collisions
@@ -24,6 +26,8 @@ from workflowy_mcp.node_child_counts import build_direct_child_counts
 R = "11111111-1111-4111-8111-111111111111"
 A = "abcdef01-1111-4111-8111-111111111111"
 B = "abcdef01-2111-4111-8111-111111111111"
+TOPOLOGY = cache_index.TOPOLOGY
+FAMILIES = (TOPOLOGY, "counts", "sizes", "identity")
 
 
 def make_view(nodes=None, *, epoch=1, sequence=0):
@@ -33,6 +37,21 @@ def make_view(nodes=None, *, epoch=1, sequence=0):
             {"id": A, "name": "Alpha #wfy-suppress", "note": "📊", "parent_id": R, "priority": 1},
             {"id": B, "name": "Done #dock", "note": "BEACON (x)", "parent_id": R, "priority": 0, "completed": True},
         ]})
+
+
+def reset_carried_facts():
+    """Drop entries, bases and counters so no test inherits another's builds."""
+    cache_index._ENTRIES.clear()
+    for family in cache_index._FAMILIES.values():
+        family.base = None
+        family.counters = dict.fromkeys(family.counters, 0)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_carried_facts():
+    reset_carried_facts()
+    yield
+    reset_carried_facts()
 
 
 @contextmanager
@@ -83,43 +102,54 @@ def legacy_index(nodes, root):
 
 def test_reuse_within_and_between_operations_owns_all_results(monkeypatch):
     view = make_view()
-    builder = Mock(wraps=dock._build_ordered_children)
-    monkeypatch.setattr(dock, "_build_ordered_children", builder)
+    family = cache_index._FAMILIES[TOPOLOGY]
+    builder = Mock(wraps=family.build)
+    monkeypatch.setattr(family, "build", builder)
     with pinned(view) as nodes:
-        first_memo = cache.view_metrics_for(nodes)
+        topology = cache_index.index_facts(view, TOPOLOGY)
         ordered, metrics = dock.build_dock_peek_index(nodes, R)
         counts = build_direct_child_counts(nodes)
         collisions = build_uuid_prefix_collisions(nodes)
-        first_index = first_memo.source_metrics
+        sizes = cache_index.index_facts(view, "sizes")
         ordered[R] = ()
         metrics[A]["self_bytes"] = -1
         counts[R] = -1
         collisions["abcdef01"].clear()
+        assert sizes[A].self_bytes == len("Alpha #wfy-suppress".encode()) + len("📊".encode())
+        with pytest.raises(FrozenInstanceError):
+            sizes[A].self_bytes = 0
         with pytest.raises(TypeError):
-            first_index[A]["self_bytes"] = 0
+            topology.children[R] = ()
     with pinned(view) as nodes:
-        assert cache.view_metrics_for(nodes) is first_memo
+        assert cache_index.index_facts(view, TOPOLOGY) is topology
+        assert cache_index.index_facts(view, "sizes") is sizes
         assert dock.build_dock_peek_index(nodes, R) == legacy_index(nodes, R)
-        assert first_memo.source_metrics is first_index
         assert build_direct_child_counts(nodes)[R] == 2
         assert build_uuid_prefix_collisions(nodes) == {"abcdef01": [A, B]}
+        assert set(sizes) == {R, A, B}
     builder.assert_called_once()
 
 
 @pytest.mark.parametrize("epoch,sequence", [(2, 0), (1, 1), (1, 0)])
-def test_new_view_recomputes_even_equal_markers(epoch, sequence):
+def test_new_view_carries_even_equal_markers(epoch, sequence):
     before = make_view()
     with pinned(before) as nodes:
-        old = cache.view_metrics_for(nodes)
+        old = cache_index.index_facts(before, "sizes")
         dock.build_dock_peek_index(nodes, R)
         build_uuid_prefix_collisions(nodes)
+    carried = {name: row["carries"] for name, row in cache_index.counters_snapshot().items()}
+    built = {name: row["fresh_builds"] for name, row in cache_index.counters_snapshot().items()}
     after = make_view([{"id": R, "name": "changed 📊", "note": "longer", "parent_id": None},
                        {"id": A, "name": "only child", "parent_id": R}], epoch=epoch, sequence=sequence)
     with pinned(after) as nodes:
-        assert cache.view_metrics_for(nodes) is not old
+        assert cache_index.index_facts(after, "sizes") is not old
         assert dock.build_dock_peek_index(nodes, R) == legacy_index(nodes, R)
         assert build_direct_child_counts(nodes)[R] == 1
         assert build_uuid_prefix_collisions(nodes) == {}
+    now = cache_index.counters_snapshot()
+    for name in FAMILIES:
+        assert now[name]["carries"] == carried[name] + 1
+        assert now[name]["fresh_builds"] == built[name]
 
 
 @pytest.mark.parametrize("change", ["name", "note", "added", "moved", "completed"])
@@ -132,7 +162,7 @@ def test_cow_read_your_writes_equal_marker_successor(change):
     async def scenario():
         async with cache_operation_boundary(Client(), "metrics"):
             original = current_operation_cache().view
-            old = cache.view_metrics_for(original.nodes_by_id)
+            old = cache_index.index_facts(original, "sizes")
             dock.build_dock_peek_index(original.nodes_by_id, R)
             build_uuid_prefix_collisions(original.nodes_by_id)
             def transform(payload):
@@ -150,7 +180,11 @@ def test_cow_read_your_writes_equal_marker_successor(change):
             successor = current_operation_cache().view
             assert successor is not original
             assert (successor.epoch_id, successor.adopted_sequence) == (original.epoch_id, original.adopted_sequence)
-            assert cache.view_metrics_for(successor.nodes_by_id) is not old
+            successor_facts = cache_index.index_facts(successor, "sizes")
+            # A new view has a distinct registry entry; unchanged immutable
+            # facts may legitimately be shared after its endpoint carry.
+            assert cache_index._ENTRIES[id(successor)] is not cache_index._ENTRIES[id(original)]
+            assert successor_facts is cache_index.installed_facts(successor, "sizes")
             assert dock.build_dock_peek_index(successor.nodes_by_id, R) == legacy_index(successor.nodes_by_id, R)
             assert dock.build_dock_peek_index(original.nodes_by_id, R) == legacy_index(original.nodes_by_id, R)
     asyncio.run(scenario())
@@ -161,10 +195,10 @@ def test_archive_augmented_equal_marker_view_and_restore():
     augmented = make_view([*live.nodes_export["nodes"],
         {"id": "archive", "name": "📦 archived", "note": "é", "parent_id": R, "_nexus_archive": {"file": "test"}}])
     with pinned(live) as nodes:
-        old = cache.view_metrics_for(nodes)
+        old = cache_index.index_facts(live, "sizes")
         expected = dock.build_dock_peek_index(nodes, R)
         with archive_operation_scope(object(), view=augmented):
-            assert cache.view_metrics_for(augmented.nodes_by_id) is not old
+            assert cache_index.index_facts(augmented, "sizes") is not old
             actual = dock.build_dock_peek_index(augmented.nodes_by_id, R)
             assert actual == legacy_index(augmented.nodes_by_id, R)
             assert actual[1][R]["child_count"] == 3
@@ -177,11 +211,12 @@ def test_map_identity_only_and_plain_map_fallback():
         assert cache.map_for_pinned_nodes(view.nodes_export["nodes"]) is nodes
         assert cache.map_for_pinned_nodes(list(view.nodes_export["nodes"])) is None
         private = {key: dict(value) for key, value in nodes.items()}
-        assert cache.view_metrics_for(private) is None
+        assert cache_index.pinned_view(private) is None
         old = dock.build_dock_peek_index(private, R)
         private[A]["note"] = "changed"
         assert dock.build_dock_peek_index(private, R) != old
-    assert cache.view_metrics_for(view.nodes_by_id) is None
+        assert cache_index.installed_facts(view, "sizes") is None
+    assert cache_index.pinned_view(view.nodes_by_id) is None
     assert cache.map_for_pinned_nodes(view.nodes_export["nodes"]) is None
 
 
@@ -190,29 +225,36 @@ def test_dead_view_cleanup_and_recycled_identity_cannot_alias():
     key = id(view)
     reference = weakref.ref(view)
     with pinned(view) as nodes:
-        memo = cache.view_metrics_for(nodes)
+        sizes = cache_index.index_facts(view, "sizes")
         dock.build_dock_peek_index(nodes, R)
+    # Every family base must advance to another view before the old one may die.
+    later = make_view([{"id": R, "name": "later"}])
+    with pinned(later) as nodes:
+        for name in cache_index._FAMILIES:
+            cache_index.index_facts(later, name)
     del nodes, view
     gc.collect()
-    assert reference() is None  # memo holds neither view nor source rows
-    assert key not in cache._VIEW_METRICS
+    assert reference() is None  # no facts, entry or base still holds the view
+    assert key not in cache_index._ENTRIES
     newer = make_view([{"id": R, "name": "different"}])
-    # Deterministic recycled-id witness: stale/dead weak ref at the new key.
-    cache._VIEW_METRICS[id(newer)] = (reference, memo)
+    # Deterministic recycled-id witness: a corrupt row at the new key.
+    cache_index._ENTRIES[id(newer)] = cache_index._Entry(reference, facts={("sizes", None): sizes})
     with pinned(newer) as nodes:
-        assert cache.view_metrics_for(nodes) is not memo
+        assert cache_index.index_facts(newer, "sizes") is not sizes
         assert dock.build_dock_peek_index(nodes, R) == legacy_index(nodes, R)
+    assert cache_index._ENTRIES[id(newer)].reference() is newer
 
 
-def test_overlapping_roots_extend_without_mutating_published_indexes():
+def test_overlapping_roots_read_complete_sizes_never_extended():
     view = make_view()
     with pinned(view) as nodes:
         dock.build_dock_peek_index(nodes, A)
-        memo = cache.view_metrics_for(nodes)
-        earlier = memo.source_metrics
+        sizes = cache_index.index_facts(view, "sizes")
+        assert set(sizes) == {R, A, B}
+        with pytest.raises(FrozenInstanceError):
+            sizes[A].child_count = -1
         merged = dock.build_render_source_metrics(nodes, [A, "absent", R, B])
-        assert set(earlier) == {A}
-        assert memo.source_metrics is not earlier
+        assert cache_index.index_facts(view, "sizes") is sizes
         assert merged == legacy_index(nodes, R)[1]
 
 

@@ -609,12 +609,13 @@ CPU_DISPOSED_REGIONS = {
 }
 # The module stays data-only: no client, publisher, registry or task import.
 CPU_IMPORT_ROOTS = {"__future__", "collections", "dataclasses", "datetime", "pathlib", "typing"}
-CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"} | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION
+I1_CLIENT_EVOLUTION = {"_publish_lineage_view", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
+CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic"} | I1_CLIENT_EVOLUTION | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
 # every other method retains its existing byte pin.
 CLIENT_PROSE_ONLY = frozenset({
-    "_publish_lineage_view", "set_operation_cancel_callback", "update_cached_node_note",
+    "set_operation_cancel_callback", "update_cached_node_note",
     "create_node", "complete_node", "uncomplete_node",
 })
 CUT2B_GOVERNANCE_DELETIONS = {
@@ -1036,8 +1037,9 @@ def _preservation_parts(sources):
 BASE_PINS = {
     "candidate lineage validation site": "46fa724fe041b94a013687a493b2b114d0140e1fd70929952845810cd9233d6b",
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
-    "client:algorithm:patch_nodes_export_snapshot_on_disk": "f958e0b001fb22827f7a9d4b9d4d8cafecd3b60e826d8ee3b5d639dd0918f526",
-    "client:algorithm:refresh_nodes_export_cache": "5b31bd9e5d64e7bef43eb6010b36af48608902cda646ebc63e9b009e3445859c",
+    "client:algorithm:_publish_lineage_view": "ac352b8db11ed188974325f7504a076ea2d35216b244b4f7ed86eadbc1c0c811",
+    "client:algorithm:patch_nodes_export_snapshot_on_disk": "f153475fd92e95001102b449d7890544c75a027b9246bbd523ceeca814ebd872",
+    "client:algorithm:refresh_nodes_export_cache": "97f8a3b0b36dccb5dcf553bdb8a8982982931b234203e1eb3116442a1f04e846",
     # Fresh N03 G3 sender: G1 redirect behavior plus XVBN0E's one dispatch fact.
     "client:algorithm:_send_workflowy_write": "1eeff49917000642d8f14b41a43e75195f96fcd550464762550376edf9f6c12e",
     # G2 preserves incomplete-observation field presence, including aliases.
@@ -1050,7 +1052,7 @@ BASE_PINS = {
     # Historical b1c6f35b remainder with six N02 and two N03 exclusions. The sixth is the
     # existing patcher: N02-only presence filtering must preserve absent aliases
     # without changing legacy/Cartographer defaults or adding a publish site.
-    "client:other methods": "15e4aef9f6d40011c3aaa6d9c30cfc89821db8e75ccf414c94cf73d8e3fd0412",
+    "client:other methods": "a2f3556c0710c34acaa1fc970bb5be0e532d4f888076f7c2b0aec7f2bcacf66a",
     # Fresh N03 algorithms, each independently mutation-sensitive.
     "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
     "client:algorithm:list_nodes": "9f26b2a8413248fd7b805837cae467541108c4d16dc1e911a87c436ac51a1b4e",
@@ -1417,6 +1419,9 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         # unrelated definition edited in the same file must fail it.
         (PACKAGE + "carto_job_governance.py", "def _busy_errnos(", "def omitted_busy_errnos(", "governance:other definitions"),
         (PACKAGE + "models/config.py", "interval_seconds: float = Field(1.0, gt=0)", "interval_seconds: float = Field(0.5, gt=0)", "models/config.py:WriteGovernorConfiguration"),
+        # CF-86: outside the excised retired-lease validator, the complete
+        # GovernanceConfiguration BASE text must remain damage-sensitive.
+        (PACKAGE + "models/config.py", "mutex_wait_seconds: float = Field(10.0, gt=0)", "mutex_wait_seconds: float = Field(11.0, gt=0)", "models/config.py:GovernanceConfiguration"),
         (CLIENT, "interval_seconds=write_config.interval_seconds", "interval_seconds=0.25", "client:algorithm:__init__"),
         (PACKAGE + "models/config.py", 'schema_version: int = Field(1, alias="schemaVersion")', 'schema_version: int = Field(2, alias="schemaVersion")', "models/config.py:ServerConfig"),
         (PACKAGE + "models/config.py", 'v1_only: bool = Field(False,', 'v1_only: bool = Field(True,', "models/config.py:ServerConfig.v1_only"),
@@ -1426,6 +1431,7 @@ def test_cut_2a_keeps_required_planes_and_lock_sites():
         assert old in damaged[path], path
         damaged[path] = damaged[path].replace(old, new, 1)
         assert witness in _preservation_offenders(damaged), (path, witness)
+    assert _preservation_offenders(sources) == []  # restored source stays green
     damaged = dict(sources)
     damaged[PACKAGE + "mutation_locks.py"] += (
         "\n\ndef unregistered_new_helper():\n    pass\n"
@@ -1473,9 +1479,9 @@ def test_cut2a_prose_normalization_keeps_executable_bodies_pinned(method):
     assert "client:other methods" in found, (method, found)
 
 
-@pytest.mark.parametrize("method", sorted(N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION))
+@pytest.mark.parametrize("method", sorted(N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION | I1_CLIENT_EVOLUTION))
 def test_n02_algorithm_pins_reject_source_copy_body_damage(method):
-    """Each deliberately evolved N02/N03 body retains an independent AST fence."""
+    """Every evolved N02/N03/I1 body retains an independent source-copy AST fence."""
     sources = _sources()
     sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
     assert "client:algorithm:" + method in _preservation_offenders(sources)

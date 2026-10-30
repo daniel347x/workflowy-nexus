@@ -1743,6 +1743,11 @@ KEPT_COMPUTATION_PINS = {
 # statement exactly as at BASE, so the historical pin above is unchanged; with
 # all three statements removed the docstring-free AST still hashes to it.
 KEPT_COMPUTATION_ADDED_STATEMENTS = {
+    # I1: only the pre-swap seed-install statement is admitted; the historical
+    # lineage computation pin and all seventeen sensitivity cells stay intact.
+    "client/api_client_core.py::WorkFlowyClientCore._publish_lineage_view": (
+        "2a9f2bde562244414ba7baca4b9af126248e0d59118fe072a4cdf02b852a149d",
+    ),
     "server.py::_dispatch_ws_work": (
         "20c8d3ff82fc743498ef327e50d6c32a0f4b09198df2d8bbccb09d5cb735baf9",
         "6615927caf177ae3db82c7e56e69cd2a56bfa70c0e5e537329a873fe4582999c",

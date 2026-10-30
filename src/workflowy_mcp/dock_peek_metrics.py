@@ -9,7 +9,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
-from .cache_metrics import view_metrics_for
+from .cache_index import (TOPOLOGY, Unresolved, index_facts, pinned_view,
+                          ordered_children_kernel, _sort_children, source_metrics_kernel, _postorder)
 from .node_child_counts import build_direct_child_counts
 
 
@@ -17,92 +18,67 @@ from .node_child_counts import build_direct_child_counts
 #   id=dock-peek@source-index,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-peek source index: exact-view immutable topology counts and bottom-up UTF-8 totals are reused across operations; topology-only consumers share the same ordered-children owner without sizing. Only the requested subtree is byte-counted and returned as owned ID/scalar copies. Completed suppressed and behind-Dock content stable priorities and loud reachable cycles stay unchanged; no publication or live reads.,
+#   comment=Dock-peek source index: pinned views read carried immutable topology counts and whole-view size facts; private maps use the same pure kernels. Returns today's owned whole topology and scoped postorder metrics with completed suppressed and behind-Dock content unchanged. Unresolved cells reproduce the requested root's original failure.,
 # ]
 def build_dock_peek_index(
     nodes_by_id: Mapping[str, Mapping[str, Any]], root_id: str,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, dict[str, int]]]:
-    """Reuse exact-view topology and sizes; return owned results without recursion.
+    """Read carried topology and sizes; return today's owned scoped results.
 
     Source sizes include complete semantic name and note fields, including
     tags and mapped metadata. No separator, JSON framing or generated markup
     is added. A malformed reachable cycle fails loudly, never hangs or emits
-    plausible but false counts. Unrelated roots are not byte-counted. The
+    plausible but false counts. Unrelated bad cells are not consumed. The
     topology owner also serves callers that consume no size metrics.
     """
     if root_id not in nodes_by_id:
         raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
-    memo = view_metrics_for(nodes_by_id)
+    view = pinned_view(nodes_by_id)
     direct = build_direct_child_counts(nodes_by_id)
-    if memo is not None and "ordered_children" in memo.indexes:
-        ordered = memo.indexes["ordered_children"]
+    if view is not None:
+        ordered = index_facts(view, TOPOLOGY).owned_children()
     else:
         ordered = _build_ordered_children(nodes_by_id)
-    known = memo.source_metrics if memo is not None else {}
-    metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known)
-    if memo is not None:
-        added = {key: MappingProxyType(dict(value)) for key, value in metrics.items() if key not in known}
-        if added:
-            # Build privately, publish once. A racing duplicate build may lose
-            # reuse, never correctness; readers retain their complete old map.
-            memo.source_metrics = MappingProxyType({**known, **added})
+    metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, {})
     return ordered.copy(), metrics
 
 
 def _build_ordered_children(nodes_by_id):
-    """Reuse exact-view topology alone; priority ties retain source insertion order."""
-    memo = view_metrics_for(nodes_by_id)
-    if memo is not None and "ordered_children" in memo.indexes:
-        return memo.indexes["ordered_children"]
-    children: dict[str, list[str]] = {}
-    for node_id, node in nodes_by_id.items():
-        parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
-        if parent is not None and str(parent) in nodes_by_id:
-            children.setdefault(str(parent), []).append(str(node_id))
-
-    def priority(node_id: str) -> tuple[int, float]:
-        value = nodes_by_id[node_id].get("priority")
-        return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
-
-    ordered = {parent: tuple(sorted(ids, key=priority)) for parent, ids in children.items()}
-    if memo is not None:
-        return memo.indexes.setdefault("ordered_children", MappingProxyType(ordered))
-    return ordered
+    """Read carried topology alone; private maps share its pure kernel."""
+    view = pinned_view(nodes_by_id)
+    if view is not None:
+        topology = index_facts(view, TOPOLOGY)
+        if not topology.unresolved_parents:
+            return topology.ordered
+    return {parent: _sort_children(ids, nodes_by_id)
+            for parent, ids in ordered_children_kernel(nodes_by_id).items() if parent in nodes_by_id}
 
 
 def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
-    """Postorder scoped output; reuse prior scalar facts, never source aliases."""
-    metrics: dict[str, dict[str, int]] = {}
-    active: set[str] = set()
-    stack = [(root_id, False)]
-    while stack:
-        node_id, finishing = stack.pop()
-        if finishing:
-            if node_id in known:
-                metrics[node_id] = known[node_id].copy()
-                active.remove(node_id)
-                continue
-            node = nodes_by_id[node_id]
-            name = str(node.get("name") or node.get("nm") or "")
-            note = str(node.get("note") or node.get("no") or "")
-            self_bytes = len(name.encode("utf-8")) + len(note.encode("utf-8"))
-            child_ids = ordered.get(node_id, ())
-            metrics[node_id] = {
-                "child_count": direct[node_id],
-                "descendant_count": sum(1 + metrics[child]["descendant_count"] for child in child_ids),
-                "self_bytes": self_bytes,
-                "subtree_bytes": self_bytes + sum(metrics[child]["subtree_bytes"] for child in child_ids),
-            }
-            active.remove(node_id)
-            continue
-        if node_id in active:
-            raise ValueError(f"Cycle in Dock peek source topology at {node_id!r}")
-        if node_id in metrics:
-            continue
-        active.add(node_id)
-        stack.append((node_id, True))
-        stack.extend((child, False) for child in reversed(ordered.get(node_id, ())))
-    return metrics
+    """Read scoped cells; unresolved roots rerun the one pure legacy kernel."""
+    view = pinned_view(nodes_by_id)
+    if view is not None:
+        facts = index_facts(view, "sizes")
+        topology = index_facts(view, TOPOLOGY)
+        metrics = {}
+        for uid in _postorder((root_id,), lambda key: ordered.get(key, ())):
+            cell = facts[uid]
+            if not cell.resolved() or isinstance(topology.children_for(uid), Unresolved):
+                # Sorting only this requested subtree preserves the accepted
+                # narrowed error scope for an unrelated bad comparator.
+                scoped = {}
+                stack, seen = [root_id], set()
+                while stack:
+                    key = stack.pop()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    scoped[key] = _sort_children(topology.raw_children.get(key, ()), nodes_by_id)
+                    stack.extend(reversed(scoped[key]))
+                return source_metrics_kernel(nodes_by_id, root_id, direct, scoped, {})
+            metrics[uid] = cell.metrics()
+        return metrics
+    return source_metrics_kernel(nodes_by_id, root_id, direct, ordered, known)
 
 
 # @beacon[

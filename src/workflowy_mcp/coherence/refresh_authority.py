@@ -34,6 +34,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..cache_index import drop_lineage_seed, _seed_failure
 from .canonical_node import IngestionProfile, _dewhiten_text, canonicalize_nodes_export
 from .durable_io import DurableFileOps
 from .effects import ApplicationMode, SemanticEffect, apply_semantic_effects
@@ -547,7 +548,7 @@ async def _acquire_or_join(
 #   id=coherence@refresh-authority,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
-#   comment=One in-process full-refresh authority: covered joins share one fetch; require_new_fetch waits for its own successor; initiation cuts and exact-token publication retain INV-6.,
+#   comment=One in-process full-refresh authority: covered joins share one fetch and successor owners inherit the optional local read-index preparer inside the claim. require_new_fetch initiation cuts and exact-token publication retain INV-6; a joined caller never prepares.,
 # ]
 async def run_full_refresh(
     *,
@@ -562,8 +563,9 @@ async def run_full_refresh(
     cancel_check: Callable[[], Any] | None = None,
     fs_ops: DurableFileOps | None = None,
     require_new_fetch: bool = False,
+    prepare_local_publication: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None,
 ) -> RefreshOutcome:
-    """Run (or join) the in-process authoritative full refresh."""
+    """Run or join refresh; only its owner prepares local facts before completion."""
 
     if refresh_kind == COMPAT_PATCH_KIND:
         raise RefreshClaimError("run_full_refresh does not accept compat_patch")
@@ -591,6 +593,7 @@ async def run_full_refresh(
             max_wait_seconds=max_wait_seconds,
             cancel_check=cancel_check,
             fs_ops=fs_ops,
+            prepare_local_publication=prepare_local_publication,
         )
     return await _own_full_refresh(
         paths,
@@ -601,6 +604,7 @@ async def run_full_refresh(
         sleep=sleep,
         fs_ops=fs_ops,
         successor=acquisition.successor,
+        prepare_local_publication=prepare_local_publication,
     )
 
 
@@ -617,6 +621,7 @@ async def _join_refresh(
     max_wait_seconds: float,
     cancel_check: Callable[[], Any] | None,
     fs_ops: DurableFileOps | None,
+    prepare_local_publication: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None,
 ) -> RefreshOutcome:
     """Join the active covering refresh: poll to terminal, re-evaluate,
     adopt the winner's lineage locally, or become the successor owner."""
@@ -685,6 +690,7 @@ async def _join_refresh(
         max_wait_seconds=max(1.0, deadline - time.monotonic()),
         cancel_check=cancel_check,
         fs_ops=fs_ops,
+        prepare_local_publication=prepare_local_publication,
     )
 
 
@@ -698,9 +704,11 @@ async def _own_full_refresh(
     sleep: Callable[[float], Awaitable[Any]],
     fs_ops: DurableFileOps | None,
     successor: bool,
+    prepare_local_publication: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None,
 ) -> RefreshOutcome:
-    """The owning full refresh: settle → fetch → materialize → publish."""
+    """Own refresh, preparing local facts after materialization inside its claim."""
 
+    prepared_payload = None
     try:
         # 1. Cut is ALREADY captured in the memory record. Mark
         # settling, wait the configurable delay, and only then fetch — any
@@ -800,6 +808,13 @@ async def _own_full_refresh(
         final_manifest = read_manifest(paths, required=True)
         assert final_manifest is not None
         view = materialize_current_payload(paths, final_manifest)
+        prepared_payload = view.payload
+        if prepare_local_publication is not None:
+            try:
+                await prepare_local_publication(prepared_payload)
+            except Exception:
+                drop_lineage_seed(prepared_payload)
+                _seed_failure("Local full-refresh preparer failed; publication proceeds unseeded")
 
         outcome = RefreshOutcome(
             status="published",
@@ -833,6 +848,7 @@ async def _own_full_refresh(
         )
         return outcome
     except BaseException as exc:
+        drop_lineage_seed(prepared_payload)
         await _terminalize_failed(paths, claim, exc, fs_ops=fs_ops)
         raise
 
@@ -872,7 +888,7 @@ async def _terminalize_failed(
 #   id=coherence@compat-patch,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
-#   comment=S02 transitional mini epoch publication: same in-memory publication authority as full refresh (never deduped), materialize active base + journal through the captured head, all-or-none narrow name/note patches via the S01 effect reducer, publish E+1 clearing NO barrier/dirt generations, fail closed with refresh_required.,
+#   comment=S02 transitional mini epoch publication: same full-refresh claim never deduped; all-or-none narrow name/note reduction and E+1 publication clear no barrier/dirt. Optional local read-index preparation is awaited after final materialization inside the claim and every non-return exit drops its stage.,
 # ]
 async def run_compat_patch(
     *,
@@ -884,10 +900,11 @@ async def run_compat_patch(
     max_wait_seconds: float = DEFAULT_MAX_WAIT_SECONDS,
     cancel_check: Callable[[], Any] | None = None,
     fs_ops: DurableFileOps | None = None,
+    prepare_local_publication: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None,
 ) -> RefreshOutcome:
     """The transitional narrow-patch bridge: a fail-closed mini epoch
     publication (S02 §12), retired by S16 when these updates become ordinary
-    journaled effects."""
+    journaled effects. Local facts are prepared before the terminal claim write."""
 
     acquisition = await _acquire_or_join(
         paths,
@@ -902,6 +919,7 @@ async def run_compat_patch(
     # compat_patch never joins; acquisition always returns the owner path.
     assert acquisition.decision == "owner"
     claim = acquisition.claim
+    prepared_payload = None
     try:
         # 1. Capture lineage under the mutex: manifest, orphan recovery,
         #    head, and the active record range.
@@ -1024,6 +1042,13 @@ async def run_compat_patch(
         final_manifest = read_manifest(paths, required=True)
         assert final_manifest is not None
         view = materialize_current_payload(paths, final_manifest)
+        prepared_payload = view.payload
+        if prepare_local_publication is not None:
+            try:
+                await prepare_local_publication(prepared_payload)
+            except Exception:
+                drop_lineage_seed(prepared_payload)
+                _seed_failure("Local compat preparer failed; publication proceeds unseeded")
 
         outcome_details: dict[str, Any] = {
             "patched": len(targets),
@@ -1067,5 +1092,6 @@ async def run_compat_patch(
         )
         return outcome
     except BaseException as exc:
+        drop_lineage_seed(prepared_payload)
         await _terminalize_failed(paths, claim, exc, fs_ops=fs_ops)
         raise

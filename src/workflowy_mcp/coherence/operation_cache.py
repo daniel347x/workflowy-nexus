@@ -36,6 +36,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
+from ..cache_index import note_derived_view
 from .cache_view import is_unpopulated_view
 from .cache_view import CacheView, CacheViewPublisher, prepare_cow_payload
 from .errors import CacheViewError, CoherenceStateMissingError
@@ -667,6 +668,7 @@ def _advance_task_snapshot(
             account_scope_id=snapshot.view.account_scope_id,
             ownership="transferred",
         )
+        note_derived_view(overlaid, base=snapshot.view)
     else:
         overlaid = snapshot.view
     _OPERATION_CACHE_SNAPSHOT.set(

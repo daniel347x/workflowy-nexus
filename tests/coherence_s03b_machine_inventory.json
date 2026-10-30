@@ -33,6 +33,14 @@
     "src/workflowy_mcp/server.py::_manifest_base_usable"
   ],
   "consumer_dispositions": {
+    "cache_index.pinned_view": "I1: the one identity-only proof of the operation's pinned containers; no capture adoption or content matching",
+    "cache_index.index_facts": "I1: receives an explicit immutable view; the sole carried-family accessor, safe in an empty-context data worker",
+    "cache_index.index_facts_async": "I1: explicit view and awaited heavy-family data carry, no recapture or publication",
+    "dock_peek_metrics.build_dock_peek_index": "I1: existing memo branch now consumes carried topology/counts/sizes for the proven pinned view; owned legacy return unchanged",
+    "dock_peek_metrics._build_ordered_children": "I1: reads carried topology only after pinned identity proof; private maps call the same pure kernel",
+    "dock_peek_metrics._aggregate_source_metrics": "I1: reads scoped carried size cells; deferred reads rerun the one pure scoped kernel",
+    "node_child_counts.build_direct_child_counts": "I1: carried counts for the proven pinned view; private maps retain pure computation",
+    "client.api_client_nexus.build_uuid_prefix_collisions": "I1: carried identity facts for the proven pinned view; private ID iterables retain the one pure bucketing kernel",
     "coherence.transition_create.TransitionCreateTransaction._baseline": "same-operation read (N03 WO-1: the existing welded view-and-dirty accessor and boundary-status hook check current parent cleanliness before reusing its adopted baseline; no newer view is adopted, no cache mutation or new boundary; transition retirement owner N08)",
     "beacon_refresh_support.prepare_beacon_source": "cache-free (caller owns claim; delegates disk hygiene/map/check, no cache access or Workflowy execution)",
     "beacon_refresh_support.beacon_refresh_projection": "cache-free (supplied map and existing children only; data-only retention policy)",
