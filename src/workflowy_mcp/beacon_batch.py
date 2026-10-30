@@ -161,6 +161,101 @@ def _finish(spec, rows, report, files_changed, preflight_failures, commit_failur
     return result
 
 
+BATCH_FULL_DETAIL_HINT = ("detail='full' returns every row's ledger evidence (candidates, witnesses, hashes, "
+                          "field outcomes, resolution report) and the final files' complete findings: very large.")
+
+
+def _clip(text, limit=240):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _batch_row_line(row):
+    """One line for a row that did not simply commit; None for a plain commit."""
+    status = row.get("status")
+    field_errors = [f for f in row.get("field_outcomes") or [] if f.get("status") == "error"]
+    if (status == "committed" and row.get("satisfied", True) and not field_errors
+            and not row.get("warning")):
+        return None
+    index = row.get("index")
+    line = ("" if index is None else f"#{index} ") + f"{row.get('symbol')}: {status}"
+    if status == "noop":
+        line += f" ({row.get('noop_reason') or 'already_satisfied'})"
+    if row.get("error_kind"):
+        line += f" · {row['error_kind']}"
+    if row.get("error"):
+        line += f" — {_clip(row['error'])}"
+    if row.get("candidates") and status not in {"committed", "noop", "error"}:
+        line += f" · {len(row['candidates'])} candidates"
+    for field in field_errors:
+        line += (f" · {field.get('field') or 'field'} {field.get('error_kind') or 'error'}"
+                 f" ({field.get('outcome') or 'not applied'}): {_clip(field.get('error') or field.get('message'), 160)}")
+    if row.get("comment_outcome") == "kept_existing_conflict":
+        line += " · existing comment kept (it differs from the requested one; see warnings)"
+    elif row.get("warning"):
+        line += f" · warning: {_clip(row['warning'], 160)}"
+    return line
+
+
+def _batch_attention(rows):
+    """Failures one line each; plain noops and not-run rows grouped by reason."""
+    lines, groups = [], {}
+    for row in rows:
+        status = row.get("status")
+        plain_noop = (status == "noop" and row.get("satisfied", True) and not row.get("warning")
+                      and not any(f.get("status") == "error" for f in row.get("field_outcomes") or []))
+        if plain_noop or str(status or "").startswith("not_run"):
+            key = f"noop ({row.get('noop_reason') or 'already_satisfied'})" if plain_noop else str(status)
+            groups.setdefault(key, []).append(str(row.get("symbol")))
+            continue
+        line = _batch_row_line(row)
+        if line:
+            lines.append(line)
+    for key, symbols in groups.items():
+        shown = ", ".join(symbols[:20]) + (f", +{len(symbols) - 20} more" if len(symbols) > 20 else "")
+        lines.append(f"{key} ×{len(symbols)}: {shown}")
+    return lines
+
+
+# @beacon[
+#   id=beacon-batch@compact-beacon-batch-result,
+#   slice_labels=nexus--mcp-api,beacon-writeback,
+#   kind=ast,
+#   comment=Default detail=compact tags ensure/remove ledger: summary line counts files changed and one line per row that did not simply commit (noops and not-run rows grouped) plus a severity count and error/warning lines of the final files; detail=full keeps the complete ledger.,
+# ]
+def compact_beacon_batch_result(result):
+    """Project the full tags ledger onto its default concise form (read-only)."""
+    from .beacon_integrity import beacon_findings_brief
+
+    out = {key: result[key] for key in ("success", "changed", "partial_success", "summary_line",
+                                         "summary", "files_changed", "error") if key in result}
+    out["attention"] = _batch_attention(list(result.get("results") or []))
+    out.update(beacon_findings_brief(list(result.get("findings") or [])))
+    if out["attention"] or out.get("finding_lines"):
+        out["full_detail"] = BATCH_FULL_DETAIL_HINT
+    return out
+
+
+_SYNC_KEPT_STRUCTURES = ("error", "analysis_error", "field_errors", "warnings")
+
+
+def compact_sync_result(result):
+    """Default sync_node detail: the writer's scalar outcome plus a findings brief.
+
+    Candidates, diagnostics, witnesses and the whole file's findings are left
+    to detail='full'; errors, analysis errors, field errors and warnings stay.
+    """
+    from .beacon_integrity import beacon_findings_brief
+
+    out = {key: value for key, value in result.items()
+           if not isinstance(value, (list, dict)) or (key in _SYNC_KEPT_STRUCTURES and value)}
+    out.update(beacon_findings_brief(list(result.get("findings") or [])))
+    if out.get("finding_lines"):
+        out["full_detail"] = ("detail='full' returns the writer's candidates and diagnostics and the "
+                              "file's complete findings.")
+    return out
+
+
 # @beacon[
 #   id=beacon-batch@run-beacon-batch,
 #   slice_labels=beacon-writeback,

@@ -549,6 +549,42 @@ def _finish(rows, dry_run, atomic, final_findings=None):
             "batch_aborted": any(row.get("error_kind") == "atomic_aborted" for row in rows)}
 
 
+_PREVIEW_KEYS = ("index", "finding_id", "resolution", "file", "would_change", "affected_ids",
+                 "affected_symbols", "consequences", "unified_diff")
+
+
+def compact_beacon_fix_result(result):
+    """Default detail='compact' fix ledger: counts, one line per item that did not
+    commit, each dry-run preview's diff, and a brief of the final findings."""
+    from .beacon_integrity import beacon_findings_brief
+
+    out = {key: result[key] for key in ("success", "changed", "partial_success", "dry_run", "atomic",
+                                         "batch_aborted", "summary_line", "summary", "files_changed")
+           if key in result}
+    attention, previews = [], []
+    for row in result.get("rows") or []:
+        status = row.get("status")
+        if status == "committed" and row.get("success"):
+            continue
+        if status == "preview":
+            previews.append({key: row[key] for key in _PREVIEW_KEYS if row.get(key) not in (None, [], "")})
+            continue
+        line = f"#{row.get('index')} {row.get('resolution') or '?'} {row.get('finding_id')}: {status}"
+        if row.get("error_kind"):
+            line += f" · {row['error_kind']}"
+        if row.get("error"):
+            line += " — " + " ".join(str(row["error"]).split())[:240]
+        attention.append(line)
+    out["attention"] = attention
+    if previews:
+        out["previews"] = previews
+    out.update(beacon_findings_brief(list(result.get("findings") or [])))
+    if attention or out.get("finding_lines"):
+        out["full_detail"] = ("detail='full' returns every row's evidence and the files' complete findings "
+                              "(observed witnesses and fix resolutions): very large.")
+    return out
+
+
 # @beacon[
 #   id=beacon-fix@run-beacon-fix,
 #   slice_labels=beacon-writeback,

@@ -428,6 +428,7 @@ def test_beacon_tags_reuses_one_normalizer_and_preserves_full_q3_ledger(monkeypa
                     {"symbol": "b", "tags": ["x"], "comment": "safe"},
                 ],
                 "root_handles": ["ROOT"],
+                "detail": "full",
             },
         )
     )
@@ -464,7 +465,12 @@ def test_beacon_tags_reuses_one_normalizer_and_preserves_full_q3_ledger(monkeypa
         )
     )
     assert "comment" in captured[-1].operations[0].item_error
-    assert remove_comment["detail"] is legacy
+    # The default reply is the concise projection of that same full ledger.
+    from workflowy_mcp.beacon_batch import compact_beacon_batch_result
+
+    assert remove_comment["detail"] == compact_beacon_batch_result(legacy)
+    assert remove_comment["detail"]["attention"] == ["b: error"]
+    assert "results" not in remove_comment["detail"]
 
 
 def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(monkeypatch):

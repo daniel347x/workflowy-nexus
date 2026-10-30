@@ -42,6 +42,8 @@ Optional filters and paging parameters:
 - `finding_ids` (array of strings): list only these findings. Omitted selects
   all identities; `[]` selects none. Requested identities absent from **all**
   current findings are returned in `missing_finding_ids`, never assumed fixed.
+- `detail` (`compact` | `full`, default `compact`): how much each reply says
+  (see "The result"). It changes no listing, filter or page.
 
 Findings are globally ordered by severity (`error`, `warning`, `info`), file,
 line, code and finding_id, then filtered by all supplied filters, then paged.
@@ -78,6 +80,28 @@ Only a whole-engine infrastructure failure is `operation_failed`.
 
 ## The result
 
+By default (`detail: "compact"`) the reply is a few lines: a clean folder
+answers with its summary line and counts, and each listed finding adds one line.
+
+```
+{"success": true,
+ "operation": "beacon.check",
+ "summary_line": "268 files · 0 errors · 2 warnings · 142 info (file_missing ×2)",
+ "target": {"kind": "folder", "resolved_uuid": ..., "root_abs": ...},   (file_path call: {"kind": "file", "path": ...})
+ "counts": {"files_checked", "files_skipped", "files_missing", "files_unreadable",
+             "files_with_problems", "by_severity": {"error", "warning", "info"}, "by_code"},
+ "rows": ["pkg/zz_probe.py:0: warning file_missing: The map lists this file but ... · bf1:8806..."],
+ "rows_truncated": 0, "min_severity": "warning",
+ "eligible_total": 2, "has_more": false, "next_offset": null,
+ "scope_fingerprint": "...", "missing_finding_ids": [],
+ "full_detail": "detail='full' adds every row's evidence ..."}      (only when rows are listed)
+```
+
+Each row is one line, `file:line: severity code: message · finding_id` (the
+agent kit's `check` form plus the identity). `detail: "full"` returns the
+engine's complete report, which can be very large (a whole repository with a
+few warnings is tens of kilobytes, most of it `counts.by_file`):
+
 ```
 {"success": true,
  "operation": "beacon.check",
@@ -92,12 +116,18 @@ Only a whole-engine infrastructure failure is `operation_failed`.
  "scope_fingerprint": "...", "missing_finding_ids": []}
 ```
 
-A report with problems is still `success: true`: the check succeeded. A
-`node_handle` call fills `resolved_uuid`, `header` (the node's `Path:` or `Root:`
-line) and `root_abs` (the source-map root); a `file_path` call fills
-`path_record` and leaves the others null. `counts` and `summary_line` always
-cover every finding, regardless of filtering or paging. `counts.by_file` gives
-each file's total and severity counts, including zeros for clean files.
+Both forms list the same rows, page the same way and carry the same counts,
+summary line and fingerprint. To repair a finding, read its full row:
+`detail: "full"` with `finding_ids: [its finding_id]`, because `beacon.fix`
+needs that row's `observed` witness.
+
+A report with problems is still `success: true`: the check succeeded. In the
+full form a `node_handle` call fills `resolved_uuid`, `header` (the node's
+`Path:` or `Root:` line) and `root_abs` (the source-map root); a `file_path`
+call fills `path_record` and leaves the others null. `counts` and
+`summary_line` always cover every finding, regardless of filtering or paging.
+`counts.by_file` (full form) gives each file's total and severity counts,
+including zeros for clean files.
 `files_missing` includes both missing map entries and files that vanish before
 read; `files_checked` retains the selected readable-at-collection inventory size.
 
@@ -110,7 +140,7 @@ with counts, at most four, then `, ...`. With no error or warning, the base
 alone. Example:
 `412 files · 3 errors · 0 warnings · 189 info (writer_anchor_mismatch ×2, duplicate_id ×1)`.
 
-**Each row** carries `file` (relative to the source-map root on a node call;
+**Each full row** (`detail: "full"`) carries `file` (relative to the source-map root on a node call;
 the resolved path on a `file_path` call), `line` (1-based; 0 means the whole
 file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 `message` naming the block and the consequence, and `detail`.
@@ -222,7 +252,13 @@ write; a knowable preflight/admission failure leaves zero writes. It is **not**
 multi-file rollback: external JIT changes or a later commit failure can still
 follow earlier successful writes. Non-atomic safe neighbours continue.
 
-The standard mutation acknowledgement keeps the full result in `detail`:
+By default (`detail: "compact"`) the standard mutation acknowledgement's
+`detail` is short: `success`, `changed`, `partial_success`, `dry_run`, `atomic`,
+`batch_aborted`, `summary_line`, `summary`, `files_changed`, `attention` (one
+line per item that did not commit), `previews` (each dry-run preview's diff,
+`would_change`, affected ids/symbols and consequences), and `findings_summary`
+with `finding_lines` (the error/warning findings of the final files).
+`detail: "full"` keeps the full result in `detail`:
 `rows` (one per input), `files_changed`, `success`, `changed`, `partial_success`,
 `summary`, `summary_line`, `findings`, `dry_run`, `atomic` and `batch_aborted`.
 Rows retain identity, target, resolution, lease and actual outcomes. Statuses
@@ -461,8 +497,9 @@ and original prose-relative positions are observable only at that R5 join.
   Default `format="text"` is unchanged when there are no findings; otherwise
   the readable window stays, followed by a compact report: the notice line,
   one line per warning-or-higher finding (with its `finding_id`), short lines
-  for any degradation, and a pointer to `beacon.check` / `format="json"` for
-  the full payload. Info-only findings add just the notice and the pointer.
+  for any degradation, and a pointer to `beacon.check` with `detail: "full"` /
+  `format="json"` for the full payload. Info-only findings add just the notice
+  and the pointer.
   JSON returns `text`, `location`, `resolution_strategy`, `findings` and the
   same-snapshot `observed` identity, with `finding`/`analysis_error` when present.
   Snippet findings include member-linked closes and file-level failures, with
@@ -489,12 +526,15 @@ and original prose-relative positions are observable only at that R5 join.
   and file-local admission failures now skip only their own rows by default.
   Invalid comments preserve disk text while valid labels apply, with explicit
   failed field outcomes. `atomic` is the opt-in all-row/all-target veto, not
-  rollback. Failure/noop/JIT rows carry the check's same-snapshot findings and
-  candidate/field evidence; `already_absent` is safe absence, while an unknown
+  rollback. By default the reply lists one line per row that did not simply
+  commit; with `detail: "full"` failure/noop/JIT rows carry the check's
+  same-snapshot findings and candidate/field evidence. `already_absent` is safe absence, while an unknown
   span id with labels on current candidates is `note_beacon_id_missing_on_disk`,
   not a claimed removal. See `BEACON-BATCH-PARTIAL-SUCCESS.md` for the ledger.
 - **`beacon.sync_node`** keeps the protected writer's fail-closed noop success
-  mapping, adds the reason and retains candidate/diagnostic fields. Its additive
+  mapping and adds the reason; by default it briefs its findings (counts plus
+  error/warning lines), and `detail: "full"` retains candidate/diagnostic fields
+  and every finding. Its additive
   findings are explicitly current disk **after** the legacy writer, not that
   writer's precommit snapshot. The legacy direct tool now keeps that same
   post-writer projection. F12+2's permitted inner loop retains per-node returned

@@ -71,7 +71,7 @@ def _item(path, row=None, resolution="replace_comment", params=None, **target):
 
 
 def _call(items, **kwargs):
-    ack = asyncio.run(srv.beacon(verb="fix", params={"items": items, **kwargs}))
+    ack = asyncio.run(srv.beacon(verb="fix", params={"items": items, "detail": "full", **kwargs}))
     assert "detail" in ack, ack
     assert ack["changed"] == ack["detail"]["changed"]
     return ack["detail"]

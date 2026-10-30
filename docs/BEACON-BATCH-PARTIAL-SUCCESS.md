@@ -181,7 +181,14 @@ refresh is not a required step and does not itself resolve a swapped identity.
 
 ## Reading the existing result
 
-The public acknowledgement keeps the full ledger under `detail`:
+By default (`detail: "compact"`) the public acknowledgement's `detail` is a
+few lines: `success`, `changed`, `partial_success`, `summary_line`, `summary`,
+`files_changed`, `attention` (one line per row that did not simply commit,
+with its input index, symbol, status, `error_kind` and reason; plain noops and
+not-run rows grouped by reason), `findings_summary` and `finding_lines` (the
+final files' error/warning findings), and `error` when the batch aborted. A
+plain commit gets no line. `detail: "full"` keeps the full ledger under
+`detail`, and can be very large:
 
 - `success=true` only when every row is committed or noop with no failed field.
 - `changed=true` when at least one operation committed, even if `success=false`.

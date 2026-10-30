@@ -1173,7 +1173,7 @@ def test_partial_batch_public_ack_preserves_changed_and_failure_ledger(tmp_path,
     _partial_batch_fixture(path, monkeypatch, names=("foo",))
     leases = _observe_batch_lease_boundary(monkeypatch)
     ack = asyncio.run(dispatch_operation(srv.build_beacon_registry(), verb, {
-        "symbols": ["foo", "ghost"], "tags": tags, "root_handles": [_ROOT],
+        "symbols": ["foo", "ghost"], "tags": tags, "root_handles": [_ROOT], "detail": "full",
     }))
     assert ack["success"] is False and ack["changed"] is True
     assert ack["detail"]["partial_success"] is True
@@ -1288,6 +1288,7 @@ def test_partial_batch_public_ack_surfaces_comment_warnings(tmp_path, monkeypatc
             {"symbol": "bar", "tags": ["new"]},
         ],
         "root_handles": [_ROOT],
+        "detail": "full",
     }))
     assert ack["success"] is True
     assert ack["changed"] is True

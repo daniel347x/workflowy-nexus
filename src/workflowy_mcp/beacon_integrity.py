@@ -377,3 +377,62 @@ def beacon_check_summary_line(rows: list[dict], files_checked: int) -> str:
         groups.extend(f"{c} ×{n}" for c, n in sorted(codes.items(), key=lambda kv: (-kv[1], kv[0])))
     shown = ", ".join(groups[:4]) + (", ..." if len(groups) > 4 else "")
     return f"{base} ({shown})"
+
+
+# One spelling for the opt-in on every beacon verb that grows one.
+BEACON_DETAIL_FULL_HINT = (
+    "detail='full' adds every row's evidence (view, authority, detail, observed, members, "
+    "fix resolutions; beacon.fix needs finding_id plus observed) and counts.by_file; "
+    "finding_ids narrows it to chosen rows."
+)
+
+
+def beacon_finding_line(row: Mapping[str, Any]) -> str:
+    """One finding as one line, in the kit's ``path:line: severity code: message`` form."""
+    message = " ".join(str(row.get("message") or "").split())
+    return (f"{row.get('file')}:{row.get('line')}: {row.get('severity')} {row.get('code')}: "
+            f"{message} · {row.get('finding_id')}")
+
+
+def beacon_findings_brief(findings: Sequence[Mapping[str, Any]]) -> dict:
+    """Severity counts plus one line per error/warning finding; info is only counted."""
+    sev = {s: sum(1 for f in findings if f.get("severity") == s) for s in SEVERITY_ORDER}
+    brief: dict[str, Any] = {"findings_summary": (
+        f"{_count(sev['error'], 'error')} · {_count(sev['warning'], 'warning')} · {sev['info']} info")}
+    lines = [beacon_finding_line(f) for f in findings if f.get("severity") in ("error", "warning")]
+    if lines:
+        brief["finding_lines"] = lines
+    return brief
+
+
+# @beacon[
+#   id=beacon-check@compact-beacon-check-report,
+#   slice_labels=nexus--mcp-api,beacon-writeback,
+#   kind=ast,
+#   comment=The default detail=compact beacon.check reply: summary line, aggregate counts without the per-file table, one line per listed row and unchanged paging fields and fingerprint; detail=full keeps the engine report verbatim.,
+# ]
+def compact_beacon_check_report(report: Mapping[str, Any]) -> dict:
+    """Project a full check reply onto its default concise form.
+
+    Listing, filters and paging are unchanged: ``rows`` holds the same page,
+    each row as one ``beacon_finding_line``. ``counts`` drops only ``by_file``;
+    the target keeps its kind, node and root, or the resolved path of a
+    ``file_path`` call. Everything else passes through.
+    """
+    out: dict[str, Any] = {}
+    for key, value in report.items():
+        if key == "counts" and isinstance(value, Mapping):
+            out[key] = {k: v for k, v in value.items() if k != "by_file"}
+        elif key == "rows" and isinstance(value, list):
+            out[key] = [beacon_finding_line(row) for row in value]
+        elif key == "target" and isinstance(value, Mapping):
+            target = {k: value[k] for k in ("kind", "resolved_uuid", "root_abs") if value.get(k) is not None}
+            resolved = (value.get("path_record") or {}).get("resolved")
+            if resolved:
+                target["path"] = resolved
+            out[key] = target
+        else:
+            out[key] = value
+    if report.get("rows"):
+        out["full_detail"] = BEACON_DETAIL_FULL_HINT
+    return out

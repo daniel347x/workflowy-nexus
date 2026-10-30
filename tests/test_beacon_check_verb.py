@@ -159,6 +159,11 @@ def env(tmp_path, monkeypatch):
 
 
 def _check(params):
+    """The full report (detail='full'): the engine oracle comparisons below pin it."""
+    return asyncio.run(server.beacon(verb="check", params={"detail": "full", **params}))
+
+
+def _check_default(params):
     return asyncio.run(server.beacon(verb="check", params=params))
 
 
@@ -257,6 +262,28 @@ def test_node_handle_root_folder_and_file(env):
     }
     assert _triples(single) == [("pkg/duplicate.py", 11, "duplicate_id")]
     assert (single["counts"]["files_checked"], single["counts"]["files_missing"], single["counts"]["files_skipped"]) == (1, 0, 0)
+    assert env["calls"] == []
+
+
+def test_default_reply_is_the_compact_projection_of_the_full_report(env):
+    """[ap:N0YNG6]: by default one line per listed row and no per-file table;
+    detail='full' returns the engine report above, and nothing is lost."""
+    path = str(env["repo"] / "pkg" / "duplicate.py")
+    for params in ({"node_handle": ROOT}, {"node_handle": PKG}, {"file_path": path},
+                   {"node_handle": ROOT, "min_severity": "info", "max_rows": 2}):
+        full = _check(params)
+        compact = _check_default(params)
+        assert compact == bi.compact_beacon_check_report(full)
+        assert len(compact["rows"]) == len(full["rows"]) and "by_file" not in compact["counts"]
+        assert all(isinstance(row, str) and row.endswith(" · " + f["finding_id"])
+                   for row, f in zip(compact["rows"], full["rows"]))
+        for key in ("summary_line", "rows_truncated", "eligible_total", "has_more", "next_offset",
+                    "scope_fingerprint", "missing_finding_ids", "min_severity"):
+            assert compact[key] == full[key], key
+    root = _check_default({"node_handle": ROOT})
+    assert root["rows"][0].startswith("pkg/duplicate.py:11: error duplicate_id: ")
+    assert root["target"] == {"kind": "folder", "resolved_uuid": ROOT, "root_abs": str(env["repo"])}
+    assert _check_default({"file_path": path})["target"] == {"kind": "file", "path": path}
     assert env["calls"] == []
 
 
@@ -541,7 +568,8 @@ def test_describe_teaches_every_code_and_names_the_doc():
     for field in ("resolved_uuid", "eligible_total", "has_more", "next_offset", "by_file", "scope_fingerprint", "missing_finding_ids"):
         assert field in description
     props = full["params_schema"]["properties"]
-    assert set(props) == {"node_handle", "file_path", "min_severity", "max_rows", "offset", "codes", "finding_ids"}
+    assert set(props) == {"node_handle", "file_path", "min_severity", "max_rows", "offset", "codes", "finding_ids", "detail"}
+    assert props["detail"]["enum"] == ["compact", "full"] and props["detail"]["default"] == "compact"
     assert props["codes"]["items"] == {"type": "string", "enum": list(bi.BEACON_CHECK_CODES)}
     assert props["finding_ids"]["items"] == {"type": "string"}
     assert props["offset"]["minimum"] == 0 and "maximum" not in props["offset"]

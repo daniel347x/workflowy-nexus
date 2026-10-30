@@ -34,7 +34,7 @@ def test_info_only_is_notice_and_one_pointer_without_finding_rows_or_payload():
     lines = text.removeprefix("source\n\n").splitlines()
     assert lines == [
         "⚠ Snippet beacon: 2 finding(s) (empty_comment, legacy_field). Source was not changed.",
-        'Full findings and fix resolutions: beacon(verb=\'check\', params={"file_path": "C:/repo/π.py", "min_severity": "info"}) or format=json.',
+        'Full findings and fix resolutions: beacon(verb=\'check\', params={"file_path": "C:/repo/π.py", "min_severity": "info", "detail": "full"}) or format=json.',
     ]
     assert "bf1:" not in text and "params_schema" not in text and "BEACON_FINDINGS_JSON" not in text
 

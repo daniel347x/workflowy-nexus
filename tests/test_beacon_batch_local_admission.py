@@ -340,7 +340,8 @@ def test_ambiguous_row_matches_check_finding_id_and_public_ack_keeps_it(setup_ba
     client.cache_by_id[ids["a"]]["note"] = "BEACON (SPAN)\nid: same\nkind: span\n---\n"
     expected = next(f for f in check_beacon_file(str(path)) if f["code"] == "duplicate_id")
     ack = asyncio.run(dispatch_operation(srv.build_beacon_registry(), "tags.ensure", {
-        "operations": [{"symbol": n, "tags": ["new"]} for n in ("a", "safe")], "root_handles": [modes._ROOT]}))
+        "operations": [{"symbol": n, "tags": ["new"]} for n in ("a", "safe")], "root_handles": [modes._ROOT],
+        "detail": "full"}))
     row = ack["detail"]["results"][0]
     assert row["status"] == "error" and row["error_kind"] == "ambiguous_beacon_id"
     assert row["finding"]["finding_id"] == expected["finding_id"]

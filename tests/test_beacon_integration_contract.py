@@ -826,12 +826,12 @@ def test_previous_front_acknowledgements_retain_findings(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_beacon_tags_mutate_impl", tags)
     registry = srv.build_beacon_registry()
     for verb in ("tags.ensure", "tags.remove"):
-        ack = asyncio.run(dispatch_operation(registry, verb, {"symbols": ["x"], "tags": ["y"], "root_handles": ["root"]}))
+        ack = asyncio.run(dispatch_operation(registry, verb, {"symbols": ["x"], "tags": ["y"], "root_handles": ["root"], "detail": "full"}))
         assert ack["detail"]["findings"] == [finding]
     async def check(*a, **kw):
         return {"success": True, "rows": [finding]}
     monkeypatch.setattr(srv, "_beacon_check_impl", check)
-    assert asyncio.run(dispatch_operation(registry, "check", {"file_path": str(tmp_path / "check.py")}))["rows"] == [finding]
+    assert asyncio.run(dispatch_operation(registry, "check", {"file_path": str(tmp_path / "check.py"), "detail": "full"}))["rows"] == [finding]
     async def snippet(*a, **kw):
         return {"text": "useful", "findings": [finding], "observed": {"file_sha256": "version"}}
     monkeypatch.setattr(srv, "_beacon_snippet_impl", snippet)
@@ -840,7 +840,7 @@ def test_previous_front_acknowledgements_retain_findings(monkeypatch, tmp_path):
     async def fix(*a, **kw):
         return copy.deepcopy(result)
     monkeypatch.setattr(beacon_fix, "run_beacon_fix", fix)
-    assert asyncio.run(dispatch_operation(registry, "fix", {"items": []}))["detail"]["findings"] == [finding]
+    assert asyncio.run(dispatch_operation(registry, "fix", {"items": [], "detail": "full"}))["detail"]["findings"] == [finding]
     class Client:
         async def update_beacon_from_node(self, **kw):
             return {"success": False, "operation": "noop", "noop_reason": "already_satisfied", "source_path": "x.py"}
@@ -854,7 +854,7 @@ def test_previous_front_acknowledgements_retain_findings(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_node_read_impl", read)
     monkeypatch.setattr(srv, "_acquire_single_beacon_q3_lease", acquire)
     monkeypatch.setattr(beacon_integrity, "_observe_beacon_file", lambda p: {"rows": [finding], "file_sha256": "current"})
-    ack = asyncio.run(dispatch_operation(registry, "sync_node", {"node_handle": "x"}))
+    ack = asyncio.run(dispatch_operation(registry, "sync_node", {"node_handle": "x", "detail": "full"}))
     assert ack["detail"]["findings"] == [finding] and ack["success"] is False
     direct = asyncio.run(srv.update_beacon_from_node("x", "x", ""))
     assert direct["findings"] == [finding] and direct["success"] is False

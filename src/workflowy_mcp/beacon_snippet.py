@@ -82,13 +82,14 @@ def snippet_error_extra(error, existing=None):
 #   id=beacon-snippet@append_snippet_findings,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Appends only a notice compact warning/error rows and short degradation diagnostics to source text; full repair evidence stays one check or JSON read away and clean text is byte-identical.,
+#   comment=Appends only a notice compact warning/error rows and short degradation diagnostics to source text; full repair evidence stays one check detail=full or JSON read away and clean text is byte-identical.,
 # ]
 def append_snippet_findings(text, read):
     """Compact text only; degradation cannot masquerade as clean.
 
     Info codes live in the notice, warning/error rows keep actionable identities,
-    and check/format=json retain the full findings and fix-resolution payload.
+    and check (detail='full') / format=json retain the full findings and
+    fix-resolution payload.
     """
     findings = read.get("findings") or []
     if (not findings and not any(read.get(key) for key in
@@ -123,6 +124,7 @@ def append_snippet_findings(text, read):
         params = {"file_path": read["file_path"], "min_severity": "info"}
     pointer = "Full findings and fix resolutions: "
     if params:
+        params = {**params, "detail": "full"}
         pointer += "beacon(verb='check', params=" + json.dumps(params, ensure_ascii=False) + ") or "
     lines.append(pointer + "format=json.")
     return text + "\n\n" + "\n".join(lines)

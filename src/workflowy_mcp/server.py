@@ -42046,14 +42046,15 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Eight-operation Beacon registry declares line-boundary fixes and final-file batch findings plus compact snippet notices warning identities and visible degradation with full same-snapshot evidence in JSON or check; resolved source_extraction_failed is unchanged.,
+#   comment=Eight-operation Beacon registry; check fix tags.ensure tags.remove and sync_node answer concisely by default and return their complete rows evidence and findings only with detail=full while snippet keeps compact text notices with full same-snapshot evidence in format=json; resolved source_extraction_failed is unchanged.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Declare Beacon operations, including compact text and full JSON snippets."""
+    """Declare Beacon operations: concise replies by default, detail='full' on request."""
     """Build eight operations with line-boundary fixes and final-file batch findings."""
 
-    from .beacon_integrity import BEACON_CHECK_CODES
-    from .beacon_fix import FIX_PARAMS_SCHEMA, ROW_ERROR_KINDS
+    from .beacon_integrity import BEACON_CHECK_CODES, compact_beacon_check_report
+    from .beacon_fix import FIX_PARAMS_SCHEMA, ROW_ERROR_KINDS, compact_beacon_fix_result
+    from .beacon_batch import compact_beacon_batch_result, compact_sync_result
 
     SUP = (
         "SUPPRESSION: symbol resolution ignores subtrees under a global-suppress tag "
@@ -42119,11 +42120,21 @@ def build_beacon_registry() -> OperationRegistry:
             # never a generic operation_failed.
             return _beacon_error_result(registry, "resolve", exc)
 
+    def _full(params: dict[str, Any]) -> bool:
+        return params.get("detail") == "full"
+
+    def _compact_ack(ack: Any, compact: Any) -> Any:
+        """Swap a mutation ack's ledger for its concise projection (detail='compact')."""
+        if isinstance(ack, dict) and isinstance(ack.get("detail"), dict):
+            return {**ack, "detail": compact(ack["detail"])}
+        return ack
+
     async def _fix(params: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await _beacon_fix_impl(params)
+            ack = await _beacon_fix_impl({k: v for k, v in params.items() if k != "detail"})
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "fix", exc)
+        return ack if _full(params) else _compact_ack(ack, compact_beacon_fix_result)
 
     async def _check(params: dict[str, Any]) -> dict[str, Any]:
         has_node = bool(str(params.get("node_handle") or "").strip())
@@ -42151,7 +42162,7 @@ def build_beacon_registry() -> OperationRegistry:
                 operation_spec=registry.resolve("check"),
             )
         try:
-            return await _beacon_check_impl(
+            report = await _beacon_check_impl(
                 params.get("node_handle"),
                 params.get("file_path"),
                 params.get("min_severity", "warning"),
@@ -42162,6 +42173,7 @@ def build_beacon_registry() -> OperationRegistry:
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "check", exc)
+        return report if _full(params) else compact_beacon_check_report(report)
 
     async def _tags(
         params: dict[str, Any], *, mode: str, verb: str
@@ -42183,7 +42195,7 @@ def build_beacon_registry() -> OperationRegistry:
         committed = int((result.get("summary") or {}).get("committed") or 0)
         return make_mutation_ack(
             operation=f"beacon.{verb}",
-            result=result,
+            result=result if _full(params) else compact_beacon_batch_result(result),
             changed=committed >= 1,
             warnings=_result_warnings(result),
         )
@@ -42196,9 +42208,10 @@ def build_beacon_registry() -> OperationRegistry:
 
     async def _sync_node(params: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await _beacon_sync_node_impl(params["node_handle"])
+            ack = await _beacon_sync_node_impl(params["node_handle"])
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "sync_node", exc)
+        return ack if _full(params) else _compact_ack(ack, compact_sync_result)
 
     async def _map_refresh(params: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -42226,6 +42239,30 @@ def build_beacon_registry() -> OperationRegistry:
         "description": "One or more roots scoping source-symbol resolution.",
     }
     tags = {"type": ["string", "array"], "items": {"type": "string"}}
+
+    def detail_param(compact: str, full: str) -> dict[str, Any]:
+        return {
+            "type": "string",
+            "enum": ["compact", "full"],
+            "default": "compact",
+            "description": f"compact (default): {compact} full: {full} The full result can be very large "
+                           "(tens of thousands of tokens on a folder or a large batch); ask for it only when you need that evidence.",
+        }
+
+    batch_detail = detail_param(
+        "the summary line, counts, files changed and one line per row that did not simply commit, "
+        "plus the final files' error/warning findings.",
+        "the complete ledger: every row's candidates, witnesses, hashes and field outcomes, the "
+        "resolution report and the final files' complete findings.",
+    )
+    BATCH_DETAIL_DESCRIPTION = (
+        "DEFAULT (detail='compact'), a few lines: detail = {success, changed, partial_success, summary_line, summary, files_changed, "
+        "attention (one line per row that did not simply commit -- failed, ambiguous, out of scope, comment kept, field error, warning -- "
+        "with its input index, symbol, status, error_kind and reason; plain noops and not-run rows are grouped by reason into one line each), "
+        "findings_summary (error/warning/info counts over the final observation of every touched file), finding_lines (one per error/warning finding), "
+        "error (when the batch aborted), full_detail (pointer)}; nothing per row for a plain commit. "
+        "FULL (detail='full'; can be very large): the complete Q3 ledger, detail = {success, changed, partial_success, mode, results, files_changed, warnings, summary, summary_line, resolution_report, findings}. "
+    )
     mutation_properties = {
         "operations": {"type": ["array", "null"], "items": {"type": "object"}},
         "symbols": {"type": ["array", "null"], "items": {"type": "string"}},
@@ -42251,6 +42288,7 @@ def build_beacon_registry() -> OperationRegistry:
                 "exists."
             ),
         },
+        "detail": batch_detail,
     }
     mutation_aliases = {
         "root_uuids": "root_handles",
@@ -42455,21 +42493,35 @@ def build_beacon_registry() -> OperationRegistry:
                         "items": {"type": "string"},
                         "description": "Only list these finding identities; omitted means all, [] selects none. Absent ids are missing_finding_ids, never assumed fixed.",
                     },
+                    "detail": detail_param(
+                        "the summary line, counts (without the per-file table), one line per listed row "
+                        "('file:line: severity code: message · finding_id') and the paging fields.",
+                        "the engine's complete report: counts.by_file and every row's view, authority, detail, "
+                        "observed witness, members and fix resolutions (beacon.fix needs finding_id plus observed; "
+                        "combine with finding_ids to fetch just those rows).",
+                    ),
                 },
                 "additionalProperties": False,
             },
             returns={
                 "description": (
-                    "A report dict: {success: true, operation: 'beacon.check', summary_line, "
+                    "DEFAULT (detail='compact'), a few lines: {success: true, operation: 'beacon.check', summary_line, "
+                    "target: {kind, resolved_uuid, root_abs} (a file_path call: {kind, path}), "
+                    "counts: {files_checked, files_skipped, files_missing, files_unreadable, files_with_problems, by_severity: {error, warning, info}, by_code}, "
+                    "rows: one string per listed row, 'file:line: severity code: message · finding_id', "
+                    "rows_truncated, min_severity, eligible_total, has_more, next_offset, scope_fingerprint, missing_finding_ids, "
+                    "full_detail (a one-line pointer, present when rows are listed)}. Listing, filters and paging are identical in both forms. "
+                    "FULL (detail='full'; can be very large): {success: true, operation: 'beacon.check', summary_line, "
                     "target: {kind: 'file'|'folder', resolved_uuid, header: [kind, value] (the node's Path:/Root: header), root_abs, path_record}, "
-                    "counts: {files_checked, files_skipped, files_missing, files_unreadable, files_with_problems, by_severity: {error, warning, info}, by_code, by_file: {file: {total, by_severity}}}, "
-                    "rows, rows_truncated, min_severity, eligible_total, has_more, next_offset, scope_fingerprint, missing_finding_ids}. A node_handle call fills resolved_uuid, header and root_abs (the source-map root); "
+                    "counts: {..., by_file: {file: {total, by_severity}}}, "
+                    "rows (the objects below), rows_truncated, min_severity, eligible_total, has_more, next_offset, scope_fingerprint, missing_finding_ids}. A node_handle call fills resolved_uuid, header and root_abs (the source-map root); "
                     "a file_path call fills path_record (requested/resolved/translated/host) and leaves the others null. "
+                    "To repair a row, fetch it with detail='full' and finding_ids=[its finding_id]: beacon.fix needs that row's observed witness. "
                     "A report with problems is still success: true (the check succeeded); success: false is only a verb error (a bad target, parameter or whole-engine infrastructure failure). "
                     "SUMMARY LINE: 'N files · E errors · W warnings · I info', then in parentheses either the one error/warning row as 'file:line code — message' "
                     "(message cut to 110 characters) or, with several, the distinct error codes then warning codes with counts ('code ×n', at most four, then ', ...'); "
-                    "with none, the base alone. counts and summary_line always cover every finding, regardless of any filter or page. by_file includes clean files with zero totals. "
-                    "ROWS: {file (relative to the source-map root on a node call; the resolved path on a file_path call), line (1-based; 0 = the whole file), code, severity, "
+                    "with none, the base alone. counts and summary_line always cover every finding, regardless of any filter or page. by_file (full only) includes clean files with zero totals. "
+                    "FULL ROWS: {file (relative to the source-map root on a node call; the resolved path on a file_path call), line (1-based; 0 = the whole file), code, severity, "
                     "view (file | parser | mapper | writer | comment | attachment), authority (the shared function whose rule the row reports), "
                     "beacon_id, message, detail, finding_id, kind, producer, observed, members, fix}. "
                     "FINDINGS: finding_id is bf1: plus full SHA-256 of canonical real file, code/kind, owned bytes and semantic anchors, not display roots or lines. "
@@ -42515,6 +42567,7 @@ def build_beacon_registry() -> OperationRegistry:
             examples=(
                 {"call": {"verb": "check", "params": {"node_handle": "[ap:K7M2QF]"}}},
                 {"call": {"verb": "check", "params": {"file_path": "/mnt/e/repo/src/app.py", "min_severity": "info"}}},
+                {"call": {"verb": "check", "params": {"file_path": "/mnt/e/repo/src/app.py", "detail": "full", "finding_ids": ["bf1:<from-check>"]}}},
             ),
             related=("beacon.map.refresh", "beacon.tags.ensure", "beacon.snippet"),
             handler=_check,
@@ -42543,12 +42596,20 @@ def build_beacon_registry() -> OperationRegistry:
             summary="Apply explicit current-disk finding resolutions by finding_id and observed witness; optional dry_run, per-file Q3 admission, no Workflowy refresh.",
             side_effects=("disk_mutation",),
             async_mode="never",
-            params_schema=FIX_PARAMS_SCHEMA,
+            params_schema={**FIX_PARAMS_SCHEMA, "properties": {**FIX_PARAMS_SCHEMA["properties"], "detail": detail_param(
+                "counts, files changed, one line per item that did not commit, each dry-run preview's "
+                "diff and affected ids, and the final files' error/warning findings.",
+                "every row's evidence (hashes, witnesses, findings) and the files' complete findings.",
+            )}},
             returns={"description": (
                 "Mutation ack {success, operation: 'beacon.fix', changed, warnings, detail}. "
-                "detail: {rows (input order), files_changed, success, changed, partial_success, summary, summary_line, findings, dry_run, atomic, batch_aborted}. "
+                "DEFAULT (detail='compact'): detail = {success, changed, partial_success, dry_run, atomic, batch_aborted, summary_line, summary, files_changed, "
+                "attention (one line per item that did not commit: index, resolution, finding_id, status, error_kind, reason), "
+                "previews (dry_run: index, finding_id, resolution, file, would_change, affected_ids/symbols, consequences, unified_diff), "
+                "findings_summary (error/warning/info counts of the final findings), finding_lines (one per error/warning finding), full_detail (pointer)}. "
+                "FULL (detail='full'; can be very large): detail = {rows (input order), files_changed, success, changed, partial_success, summary, summary_line, findings, dry_run, atomic, batch_aborted}. "
                 "Each item names finding_id, exactly one absolute file_path or mapped FILE node_handle, the check row's observed witness, resolution and optional params from its params_schema; add_close requires a physical line start within the span section after the opener, or EOF. "
-                "Malformed items and stale/unoffered/invalid choices fail only their own rows; noop/error/preview evidence is retained, while committed rows carry final findings for their affected ids and the acted-on finding under finding. "
+                "Malformed items and stale/unoffered/invalid choices fail only their own rows; in the full form noop/error/preview evidence is retained, while committed rows carry final findings for their affected ids and the acted-on finding under finding. "
                 "Apply's aggregate findings describe each written file's final version, observed once after its writes; files without commits keep their planning evidence. Missing means stale, never repaired. Unique unchanged content+semantic witnesses rebind after line drift; "
                 "identical members require the original file version or a newly listed choice, except that later items follow this request's own proved edits via U02 offset maps. "
                 "Overlapping edit domains are collision rows before any write; other items execute in input order within each canonical file, re-reading and re-planning after each commit. "
@@ -42600,11 +42661,12 @@ def build_beacon_registry() -> OperationRegistry:
             params_schema={"type": "object", "properties": ensure_properties, "additionalProperties": False},
             returns={
                 "description": (
-                    "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Standardized disk-only acknowledgement {success, operation, changed, warnings, detail}. "
+                    + BATCH_DETAIL_DESCRIPTION +
                     "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
                     "Only invalid envelope/root/cache or shared resolver/suppression failure refuses the batch globally. Unexpected item exceptions and duplicate physical targets fail only their rows by default. "
-                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. All failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Invalid comments preserve disk text while valid labels land. "
-                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
+                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. In the full ledger all failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Invalid comments preserve disk text while valid labels land. "
+                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.attention (or the full detail.results) and retry failed/not-run items only after addressing their errors. "
                     "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
                     "atomic=true (default false) vetoes all writes on any item preflight failure (before leases), or on failure of the one all-target admission. A mid-batch commit failure is still per item; no rollback exists. "
                     "Labels match EXACTLY, per named symbol: ensuring `mci` never satisfies or touches `mci-lease`; the family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only. "
@@ -42654,11 +42716,12 @@ def build_beacon_registry() -> OperationRegistry:
             params_schema={"type": "object", "properties": remove_properties, "additionalProperties": False},
             returns={
                 "description": (
-                    "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Standardized disk-only acknowledgement {success, operation, changed, warnings, detail}. "
+                    + BATCH_DETAIL_DESCRIPTION +
                     "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
                     "Only invalid envelope/root/cache or shared resolver/suppression failure refuses the batch globally. Unexpected item exceptions and duplicate physical targets fail only their rows by default. "
-                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. All failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Safe absence is already_absent; a missing span id with labels on current candidates is note_beacon_id_missing_on_disk, never proof of removal. "
-                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
+                    "Default Q3 admission is per canonical file; a busy or unresolvable file leaves other files eligible. Execution groups files by first appearance, keeps input order within each file and returns the ledger in global input order with JIT replanning. In the full ledger all failure/noop/commit rows retain findings, candidates, diagnostics and field outcomes. Safe absence is already_absent; a missing span id with labels on current candidates is note_beacon_id_missing_on_disk, never proof of removal. "
+                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.attention (or the full detail.results) and retry failed/not-run items only after addressing their errors. "
                     "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
                     "atomic=true (default false) vetoes all writes on any item preflight failure (before leases), or on failure of the one all-target admission. A mid-batch commit failure is still per item; no rollback exists. "
                     "REMOVAL IS EXACT, per named symbol ([ap:IUXIJ2]): a label equal to a requested tag is dropped from that one symbol's beacon block; removing `mci` never touches `mci-lease` or `mci-lease-seams` -- no prefix or family cascade, and no remove-everywhere mode. The family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only: build removal lists from the exact labels on disk (beacon.snippet's slice_labels), not from a family render. "
@@ -42689,14 +42752,25 @@ def build_beacon_registry() -> OperationRegistry:
             async_mode="never",
             params_schema={
                 "type": "object",
-                "properties": {"node_handle": node_handle},
+                "properties": {
+                    "node_handle": node_handle,
+                    "detail": detail_param(
+                        "the writer's outcome (its scalar fields, errors and warnings) plus the file's "
+                        "error/warning findings after the write.",
+                        "also the writer's candidates and diagnostics and the file's complete findings.",
+                    ),
+                },
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
-                    "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
-                    "Noops keep their reason and the protected writer's fail-closed success; candidate/diagnostic data is retained. Additive same-shape findings explicitly describe current disk after the legacy writer, not an invented precommit snapshot. "
+                    "Standardized disk-only acknowledgement {success, operation, changed, warnings, detail}. "
+                    "DEFAULT (detail='compact'): detail keeps the writer's scalar outcome fields (success, operation, noop_reason, reason, source_path, ...), "
+                    "error/analysis_error/field_errors/warnings when present, findings_summary (error/warning/info counts of the file after the write) and finding_lines (one per error/warning finding). "
+                    "FULL (detail='full'; can be very large): the writer's complete result, candidates, diagnostics and the file's complete findings included. "
+                    "The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
+                    "Noops keep their reason and the protected writer's fail-closed success; candidate/diagnostic data is retained in the full form. Additive same-shape findings explicitly describe current disk after the legacy writer, not an invented precommit snapshot. "
                     "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata. "
                     "Takes one transient Q3 file-region lease; an overlapping active CARTO job or another Q3 mutation refuses symmetrically (overlap_conflict), and no cooldown is left behind. "
                     "Targets by node handle (UUID / unique prefix / [ap:CORE]), never by symbol, so global #wfy-suppress does not filter it."
