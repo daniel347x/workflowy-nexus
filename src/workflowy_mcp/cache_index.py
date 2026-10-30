@@ -230,7 +230,7 @@ class _Entry:
 class Family:
     name: str
     build: Any
-    patch: Any
+    patch_facts: Any
     depends: tuple
     key_extra: Any
     heavy: bool
@@ -268,10 +268,10 @@ def _entry(view):
 #   role=family registration,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Registers a pure build and change-sized patch with same-view dependencies optional generation identity declared value fields and a measured heavy designation. One strong live base per family; no predecessor chain.,
+#   comment=Registers a pure build and change-sized patch_facts callback with same-view dependencies optional generation identity declared value fields and a measured heavy designation. The registration keyword stays patch; one strong live base per family and no predecessor chain.,
 # ]
 def register_family(name, *, build, patch, depends=(), key_extra=None, heavy=False, fields=()):
-    """Register at import time. fields extends the seed's compared-field union."""
+    """Register patch as patch_facts; fields extends the seed's compared-field union."""
     family = Family(name, build, patch, tuple(depends), key_extra, heavy, tuple(fields))
     with _LOCK:
         previous_family = _FAMILIES.get(name)
@@ -484,7 +484,7 @@ def _install(view, family, extra, facts, kind, *, seed=False):
 #   role=family carry,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Carries one demanded family by a shared endpoint diff and its change-sized patch; explicit-base overlays never advance the live base. Unseeded views are diffed even with equal markers; duplicate complete installs are benign.,
+#   comment=Carries one demanded family by a shared endpoint diff and its change-sized patch_facts callback; explicit-base overlays never advance the live base. Unseeded views are diffed even with equal markers; duplicate complete installs are benign.,
 # ]
 def _carry(view, family, extra, deps):
     entry = _entry(view)
@@ -500,7 +500,7 @@ def _carry(view, family, extra, deps):
     if base is not None:
         base_view, _old_extra, base_facts = base
         changes = identity_order_diff(base_view, view)
-        facts = family.patch(base_facts, changes, deps, view, base_view)
+        facts = family.patch_facts(base_facts, changes, deps, view, base_view)
         return _install(view, family, extra, facts, "carries")
     facts = family.build(view, deps)
     from .coherence.cache_view import is_unpopulated_view
@@ -592,7 +592,7 @@ class _SeedInput:
 class _SeedFamily:
     name: str
     build: Any
-    patch: Any
+    patch_facts: Any
     depends: tuple
     base: Any
 
@@ -617,14 +617,14 @@ def _seed_failure(message):
 def _capture_seed_families():
     # Families carrying a store generation (archives) are never live-seeded.
     with _LOCK:
-        families = tuple(_SeedFamily(spec.name, spec.build, spec.patch, spec.depends, spec.base)
+        families = tuple(_SeedFamily(spec.name, spec.build, spec.patch_facts, spec.depends, spec.base)
                          for spec in _FAMILIES.values() if spec.key_extra is None)
         fields = tuple(dict.fromkeys((*_VALUE_FIELDS, *(key for spec in _FAMILIES.values() for key in spec.fields))))
     return families, fields
 
 
 def _seed_data(payload, families, fields):
-    """Value diff + the SAME family patches, or fresh where no base exists."""
+    """Value diff + the SAME patch_facts callbacks, or fresh where no base exists."""
     nodes = {str(record["id"]): record for record in payload["nodes"]}
     target = _SeedInput(payload, MappingProxyType(nodes), tuple(nodes))
     specs, values, fresh, diffs = {spec.name: spec for spec in families}, {}, set(), {}
@@ -640,7 +640,7 @@ def _seed_data(payload, families, fields):
                 key = id(base_view)
                 if key not in diffs:
                     diffs[key] = value_diff(base_view, target, fields)
-                values[name] = spec.patch(base_facts, diffs[key], deps, target, base_view)
+                values[name] = spec.patch_facts(base_facts, diffs[key], deps, target, base_view)
         return values[name]
     for spec in families:
         build(spec.name)
@@ -686,10 +686,10 @@ async def prepare_lineage_seed(payload):
 #   role=pre-swap seed install,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Binds the exact staged payload's complete facts to the pre-merge offer before the publisher mutex and drops the stage. Warm startup alone joins a fresh empty-Context worker synchronously before serving; retries are idempotent and any failure logs without failing publication.,
+#   comment=Binds the exact staged payload's complete facts to the pre-merge offer before the publisher mutex and drops the stage. Warm startup snapshots build and patch_facts callbacks then joins a fresh empty-Context worker before serving; retries are idempotent and failure logs without failing publication.,
 # ]
 def install_lineage_seed(payload, new_view, publication_kind):
-    """The lineage seam's one added statement; no CPU work except warm join."""
+    """Install staged facts or join warm build/patch_facts inputs before serving."""
     global _PENDING_STAGE
     try:
         entry = _entry(new_view)
@@ -708,7 +708,7 @@ def install_lineage_seed(payload, new_view, publication_kind):
             families, fields = _capture_seed_families()
             # Warm start is synchronous before uvicorn binds. It always builds
             # live facts fresh, even if a test has another client in process.
-            families = tuple(_SeedFamily(spec.name, spec.build, spec.patch, spec.depends, None) for spec in families)
+            families = tuple(_SeedFamily(spec.name, spec.build, spec.patch_facts, spec.depends, None) for spec in families)
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cache-index-warm") as worker:
                 facts, fresh = worker.submit(contextvars.Context().run, _seed_data, payload, families, fields).result()
             stage = _SeedStage(payload, facts, fresh)
