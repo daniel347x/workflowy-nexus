@@ -17759,13 +17759,14 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public system family and its sole dispatch schema and describe metadata; job.cancel documents cooperative Cartographer tasks, the additive cancellation_pending marker and parent-owned inline phase8 with no PID signalling. Thin handlers retain their existing internal implementations.,
+#   comment=Assembly point for the consolidated public system family; job.clear_history awaits the widget's existing cleanup core and returns counts only. job.cancel retains cooperative task and inline phase8 semantics with no PID signalling.,
 # ]
 def build_system_registry() -> OperationRegistry:
-    """Build the six-operation public ``system`` family registry.
+    """Build the public ``system`` family registry.
 
     Cartographer cancellation documentation describes the actual cooperative
     task lifetime, the additive pending marker and parent-owned inline phase8.
+    History cleanup awaits the widget's shared core on the daemon loop.
     """
 
     registry = OperationRegistry(
@@ -17803,6 +17804,16 @@ def build_system_registry() -> OperationRegistry:
 
     async def _job_cancel(params: dict[str, Any]) -> dict:
         return await _system_job_cancel_impl(params["job_id"])
+
+    async def _job_clear_history(_params: dict[str, Any]) -> dict:
+        result = await _clear_carto_job_history()
+        return {
+            "success": result["success"],
+            "deleted_jobs": result["deleted_jobs"],
+            "deleted_artifacts": result["deleted_artifacts"],
+            "skipped_active_jobs": result["skipped_active_jobs"],
+            "error_count": len(result["errors"]),
+        }
 
     async def _archives_list(params: dict[str, Any]) -> Any:
         return await _system_archives_list_impl(params.get("detail") or "compact")
@@ -17887,6 +17898,7 @@ def build_system_registry() -> OperationRegistry:
             verb="job.status",
             cache_backed=False,
             summary="List compact ACTIVE jobs by default, plus inactive counts. Filter by status/kind/limit (50 rows default, max 200; 32 KiB). job_id returns its summary; view='detail' reads complete evidence in pages, each at most 512 KiB.",
+            describe_suffix=" Use job.clear_history to clear finished Cartographer history, including warnings and failures, while keeping running jobs and protected records.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -17933,7 +17945,7 @@ def build_system_registry() -> OperationRegistry:
                 {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job's cheap summary."},
                 {"call": {"verb": "job.status", "params": {"job_id": "JOB", "view": "detail"}}, "note": "Read complete detail, following detail_page cursors and evidence version."},
             ),
-            related=("system.job.cancel",),
+            related=("system.job.cancel", "system.job.clear_history"),
             handler=_job_status,
             domain_error_codes=("invalid_parameter_value",),
         )
@@ -17966,6 +17978,38 @@ def build_system_registry() -> OperationRegistry:
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
             related=("system.job.status",),
             handler=_job_cancel,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="job.clear_history",
+            cache_backed=False,
+            summary="Clear finished Cartographer history (completed, warnings, failed, cancelled; any age), keeping running jobs and protected records.",
+            describe_suffix=(
+                " Calls the same core as the widget's Clear job history button, "
+                "with no options. Clears completed, completed_with_warnings, failed "
+                "and cancelled records plus their associated logs and per-job folders. "
+                "Live tasks, admitted holds and unfinished final-cache obligations "
+                "remain protected. No browser connection or nodes-cache access is needed."
+            ),
+            side_effects=("local_state_mutation",),
+            async_mode="never",
+            params_schema=empty_schema,
+            returns={
+                "type": "object",
+                "description": (
+                    "Compact counts only: success, deleted_jobs, deleted_artifacts, "
+                    "skipped_active_jobs and error_count. skipped_active_jobs is a "
+                    "catch-all that also counts protected terminal jobs and rejected "
+                    "deletions. Cleanup is best-effort: success=true does not verify "
+                    "that every artifact was removed; inspect skips and error_count. "
+                    "No removed records or error inventory is returned."
+                ),
+            },
+            examples=({"call": {"verb": "job.clear_history", "params": {}}},),
+            related=("system.job.status", "system.job.cancel"),
+            handler=_job_clear_history,
         )
     )
     registry.register(

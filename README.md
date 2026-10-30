@@ -199,9 +199,9 @@ Every call is `family(verb='…', params={…})`. `describe` returns any verb's 
 | `slice_group` | Saved views and lenses | `list` · `get` · `create` · `update` · `delete` · `render` · `sift` · `merge.render` · `merge.persist` · `purge.preview` · `purge.apply` |
 | `lightning_rod` | One-off selections | `gather` · `render_tags` · `render_search` · `render_symbols` · `render_nodes` |
 | `beacon` | Mapped source code | `snippet` · `resolve` · `check` · `fix` · `tags.ensure` · `tags.remove` · `sync_node` · `map.refresh` |
-| `system` | Health, cache, jobs, archives | `ping` · `broker.status` · `config.get` · `cache.refresh` · `job.status` · `job.cancel` · `archives.list` · `archives.mount` |
+| `system` | Health, cache, jobs, archives | `ping` · `broker.status` · `config.get` · `cache.refresh` · `job.status` · `job.cancel` · `job.clear_history` · `archives.list` · `archives.mount` |
 
-Eight tools, 74 verbs, and a `describe` on each tool. Five calls cover a first session:
+Eight tools, 75 verbs, and a `describe` on each tool. Five calls cover a first session:
 
 | You want | The call |
 |---|---|
@@ -301,7 +301,7 @@ Details: [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) (every setting) and [`work
 
 **Limits, said plainly:** one person built it, and it serves one Workflowy account at a time. Chrome only, loaded unpacked for now. Editing the very node an agent is writing, at the same instant, is a race; give it a moment. After heavy editing by hand, refresh the cache once (Jobs, then Refresh cache).
 
-**By the numbers:** package 1.0.1 (Beta) · extension 3.54.0 · Python 3.10+ · MIT · 8 tools, 74 verbs · more than 1,360 commits since January 2026.
+**By the numbers:** package 1.0.1 (Beta) · extension 3.54.0 · Python 3.10+ · MIT · 8 tools, 75 verbs · more than 1,360 commits since January 2026.
 
 ## Who made this
 

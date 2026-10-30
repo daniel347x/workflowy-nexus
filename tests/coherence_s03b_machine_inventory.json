@@ -172,6 +172,7 @@
     "system.config.get",
     "system.job.status",
     "system.job.cancel",
+    "system.job.clear_history",
     "slice_group.list",
     "slice_group.get",
     "slice_group.create",

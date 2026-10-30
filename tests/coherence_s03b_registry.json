@@ -12,6 +12,7 @@
       "system.config.get",
       "system.job.status",
       "system.job.cancel",
+      "system.job.clear_history",
       "slice_group.list",
       "slice_group.get",
       "slice_group.create",
@@ -25,6 +26,7 @@
       "system.config.get": "extension-settings WS read only; no nodes cache",
       "system.job.status": "CARTO/MCP job-file scan; no nodes cache",
       "system.job.cancel": "durable cancellation sentinel; no nodes cache",
+      "system.job.clear_history": "local job-history artifacts and cleared-identity bookkeeping only; shared widget cleanup core, no nodes cache",
       "slice_group.list": "config read only (no cache resolution)",
       "slice_group.get": "config read only (no cache resolution)",
       "slice_group.create": "config mutation; root_handle stored verbatim, never resolved against the cache",
@@ -637,6 +639,13 @@
       "owner": "MCP family front 'system' (dispatch_operation)",
       "first_side_effect": "durable cancellation sentinel write (local job control; no Workflowy mutation)",
       "recheck": "none — synchronous operation"
+    },
+    "mcp:system.job.clear_history": {
+      "class": "proceed",
+      "gate": "no gate — cache-independent local job-history cleanup",
+      "owner": "MCP family front 'system' (dispatch_operation)",
+      "first_side_effect": "terminal job JSON deletion / cleared-identity bookkeeping in the shared _clear_carto_job_history core",
+      "recheck": "the existing core rechecks the locked terminal predicate plus captured active/hold/final-obligation protection; no independently dispatched job"
     },
     "ws:mutate_node_tags": {
       "class": "refuse_under_hard_dirt",

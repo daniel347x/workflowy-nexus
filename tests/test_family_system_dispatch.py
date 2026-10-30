@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+
+import pytest
 
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 from workflowy_mcp import server
@@ -33,12 +36,20 @@ def test_each_system_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("cancel", job_id))
         return {"route": "cancel", "job_id": job_id}
 
+    async def clear_history():
+        calls.append(("clear_history",))
+        return {
+            "success": True, "deleted_jobs": 12, "deleted_artifacts": 24,
+            "skipped_active_jobs": 3, "errors": [],
+        }
+
     monkeypatch.setattr(server, "_system_ping_impl", ping)
     monkeypatch.setattr(server, "_system_broker_status_impl", broker)
     monkeypatch.setattr(server, "_system_cache_refresh_impl", cache)
     monkeypatch.setattr(server, "_system_config_get_impl", config)
     monkeypatch.setattr(server, "_system_job_status_impl", status)
     monkeypatch.setattr(server, "_system_job_cancel_impl", cancel)
+    monkeypatch.setattr(server, "_clear_carto_job_history", clear_history)
     registry = server.build_system_registry()
 
     assert asyncio.run(dispatch_operation(registry, "ping", {})) == {"route": "ping"}
@@ -61,6 +72,10 @@ def test_each_system_verb_routes_with_exact_parameter_unpack(monkeypatch):
     assert asyncio.run(
         dispatch_operation(registry, "job.cancel", {"job_id": "J2"})
     ) == {"route": "cancel", "job_id": "J2"}
+    assert asyncio.run(dispatch_operation(registry, "job.clear_history", {})) == {
+        "success": True, "deleted_jobs": 12, "deleted_artifacts": 24,
+        "skipped_active_jobs": 3, "error_count": 0,
+    }
 
     assert calls == [
         ("ping",),
@@ -70,6 +85,7 @@ def test_each_system_verb_routes_with_exact_parameter_unpack(monkeypatch):
         ("status", None),
         ("status", "J1"),
         ("cancel", "J2"),
+        ("clear_history",),
     ]
 
 
@@ -159,8 +175,7 @@ def test_legacy_ping_delegate_matches_system_ping(monkeypatch):
 
 def test_real_system_registry_describe_and_examples_validate():
     registry = server.SYSTEM_REGISTRY
-    # Archive Reads U3: the two archive verbs join the system family
-    # (registered after job.cancel; describe stays last in the index).
+    # Job cleanup and archive verbs are public; describe stays last in the index.
     assert [spec.verb for spec in registry.operations()] == [
         "ping",
         "broker.status",
@@ -168,6 +183,7 @@ def test_real_system_registry_describe_and_examples_validate():
         "config.get",
         "job.status",
         "job.cancel",
+        "job.clear_history",
         "archives.list",
         "archives.mount",
     ]
@@ -180,6 +196,7 @@ def test_real_system_registry_describe_and_examples_validate():
         "config.get",
         "job.status",
         "job.cancel",
+        "job.clear_history",
         "archives.list",
         "archives.mount",
         "describe",
@@ -203,6 +220,92 @@ def test_real_system_registry_describe_and_examples_validate():
     assert "An acknowledgement is not proof of stop; poll job.status." in cancel_description
     assert "Cancelling a MARKDOWN_GENERATE job also stops its inline phase-8 refresh." in cancel_description
     assert "Poll job.status until actual task completion." in cancel_description
+    status_doc = registry.describe_full("job.status")
+    assert "job.clear_history" in status_doc["summary"]
+    assert "system.job.clear_history" in status_doc["related"]
+    cleanup = registry.describe_full("job.clear_history")
+    assert "completed_with_warnings" in cleanup["summary"]
+    assert "same core" in cleanup["summary"]
+    assert "best-effort" in cleanup["returns"]["description"]
+    assert "protected terminal jobs and rejected" in cleanup["returns"]["description"]
+    assert "job.clear_history —" in server._SYSTEM_TOOL_DESCRIPTION
+
+
+def test_clear_history_awaits_shared_core_once_on_callers_loop_and_returns_only_counts(monkeypatch):
+    calls = []
+
+    async def clear_history():
+        calls.append((asyncio.get_running_loop(), asyncio.current_task()))
+        await asyncio.sleep(0)
+        return {
+            "success": True, "deleted_jobs": 80, "deleted_artifacts": 160,
+            "skipped_active_jobs": 5,
+            "errors": ["unreadable job: " + "x" * 10000] * 500,
+            "removed_records": [{"private_evidence": "not for the reply"}],
+        }
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("cache-free cleanup must not enter the cache boundary or WS handler")
+
+    monkeypatch.setattr(server, "_clear_carto_job_history", clear_history)
+    monkeypatch.setattr(server, "_handle_carto_clear_job_history", forbidden)
+
+    async def exercise():
+        caller = (asyncio.get_running_loop(), asyncio.current_task())
+        result = await dispatch_operation(
+            server.SYSTEM_REGISTRY, "job.clear_history", {},
+            operation_boundary=forbidden,
+            mutation_admission=server._mcp_mutation_admission,
+            result_finalizer=server._mcp_operation_result_finalizer,
+        )
+        assert calls == [caller]
+        return result
+
+    result = asyncio.run(exercise())
+    assert result == {
+        "success": True, "deleted_jobs": 80, "deleted_artifacts": 160,
+        "skipped_active_jobs": 5, "error_count": 500,
+    }
+    assert len(json.dumps(result)) < 150
+
+
+@pytest.mark.parametrize("params", [
+    {"base_dir_str": "elsewhere"}, {"status": "failed"}, {"dry_run": True},
+])
+def test_clear_history_has_no_options_and_validation_never_invokes_core(monkeypatch, params):
+    async def forbidden():
+        raise AssertionError("invalid parameters must not clear history")
+
+    monkeypatch.setattr(server, "_clear_carto_job_history", forbidden)
+    spec = server.SYSTEM_REGISTRY.resolve("job.clear_history")
+    assert spec.params_schema == {
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }
+    assert spec.side_effects == ("local_state_mutation",)
+    assert spec.cache_backed is False
+    assert spec.async_mode == "never"
+    result = asyncio.run(dispatch_operation(server.SYSTEM_REGISTRY, "job.clear_history", params))
+    assert result["error"]["code"] == "forbidden_parameter"
+    assert result["operation"] == "system.job.clear_history"
+
+
+def test_clear_history_exception_keeps_normal_family_error_envelope(monkeypatch):
+    calls = []
+
+    async def clear_history():
+        calls.append(())
+        raise OSError("cleanup unavailable")
+
+    monkeypatch.setattr(server, "_clear_carto_job_history", clear_history)
+    result = asyncio.run(dispatch_operation(server.SYSTEM_REGISTRY, "job.clear_history", {}))
+    assert calls == [()]
+    assert result["success"] is False
+    assert result["operation"] == "system.job.clear_history"
+    assert result["error"]["code"] == "operation_failed"
+    assert result["error"]["message"] == "OSError: cleanup unavailable"
+    assert result["error"]["describe_hint"] == {
+        "tool": "system", "verb": "describe", "of": "job.clear_history",
+    }
 
 
 def test_system_dispatch_errors_are_registry_generated():

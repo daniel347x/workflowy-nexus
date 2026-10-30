@@ -643,6 +643,21 @@ archives/deletes history, refreshes caches, edits claims or changes the
 lifecycle. **Terminal status does not prove actual task
 completion or region release**; the daemon's live hold/task state remains authoritative.
 
+`system(verb="job.clear_history", params={})` runs the same cleanup core as
+the widget's **Clear job history** button, with no options or age window.
+It clears finished Cartographer records (`completed`,
+`completed_with_warnings`, `failed`, `cancelled`) plus their associated logs
+and per-job folders. Running jobs, live tasks, admitted holds and unfinished
+final-cache obligations stay protected. It needs no browser connection and
+does not read or refresh the nodes cache.
+
+The reply contains only `success`, `deleted_jobs`, `deleted_artifacts`,
+`skipped_active_jobs` and `error_count`. `skipped_active_jobs` also counts
+protected terminal records and rejected deletions. This is best-effort cleanup:
+`success: true` is not verification that every artifact was removed; check
+the skip and error counts. The separate automatic one-hour GC still keeps
+warning and failed records; this manual cleanup clears them at any age.
+
 ## Export archives: read what you archived
 
 NEXUS can now read back what `node.export` archived. The pitch: keep a

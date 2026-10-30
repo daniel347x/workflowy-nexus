@@ -130,6 +130,31 @@ def test_recovery_control_exceptions_registered_as_proceed_exception():
             )
 
 
+def test_job_clear_history_is_cache_independent_proceed_without_a_hard_dirt_read(monkeypatch):
+    import asyncio
+
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence import admission
+
+    spec = server.SYSTEM_REGISTRY.resolve("job.clear_history")
+    entry = _admission_classes()["mcp:system.job.clear_history"]
+    assert entry["class"] == "proceed"
+    for field in ("gate", "owner", "first_side_effect", "recheck"):
+        assert entry[field]
+    assert spec.side_effects == ("local_state_mutation",)
+    assert spec.cache_backed is False
+    assert admission.mutation_admission_class(
+        spec.canonical_name, spec.side_effects, spec.cache_backed,
+    ) == "proceed"
+    assert spec.canonical_name not in admission.HARD_DIRT_PROCEED_EXCEPTIONS
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("cache-independent cleanup must not read the hard barrier")
+
+    monkeypatch.setattr(admission, "require_coherence_mutation_admission", forbidden)
+    assert asyncio.run(server._mcp_mutation_admission(spec)) is None
+
+
 def test_missing_proceed_entry_fails_the_fence():
     """Required test (d): an injected missing ``proceed`` entry is reported
     loudly (slice-group CRUD cannot silently disappear from the map)."""
