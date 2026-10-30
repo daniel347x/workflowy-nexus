@@ -401,7 +401,8 @@ def test_i1_t6_async_heavy_first_patch_threads_and_recorded_heartbeat(
     assert len(peek_scopes) == steps
     for family in families():
         assert ci.counters_snapshot()[family]["unexpected_fresh_builds"] == 0, family
-    # The legacy peek wrapper's owned copy is recorded, not asserted scoped (I2).
-    assert peek["account_copies"] >= 1
+    # I2 removed the legacy full-map copies; the same ownership meter now
+    # rejects them rather than merely recording that interim cost.
+    assert peek["account_copies"] == 0
     # Heartbeat recorded, never a wall-clock assertion.
     assert beat.finished_at is not None

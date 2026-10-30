@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-from unittest.mock import Mock
 
 import pytest
 from workflowy_mcp import server
@@ -107,8 +106,18 @@ def test_policy_only_controls_existing_recursive_walk(monkeypatch, policy, recur
     view = client._cache_view_publisher.capture()
     before = copy.deepcopy(view.nodes_export)
     import workflowy_mcp.dock_peek_metrics as metrics
-    builder = Mock(wraps=metrics.build_dock_peek_index)
-    monkeypatch.setattr(metrics, "build_dock_peek_index", builder)
+    demanded = []
+    real_metrics = metrics.build_source_metrics_for_ids
+
+    def metrics_for_ids(nodes_by_id, ids):
+        wanted = tuple(ids)
+        demanded.append(wanted)
+        return real_metrics(nodes_by_id, wanted)
+
+    monkeypatch.setattr(metrics, "build_source_metrics_for_ids", metrics_for_ids)
+    # No account-sized index: the walk asks one scalar cell at a time.
+    monkeypatch.setattr(metrics, "build_dock_peek_index",
+                        lambda *a, **kw: pytest.fail("full dock-peek index"))
     # include_completed=True: the subject is descend_policy traversal, not
     # the completed policy (U6 hides the completed row by default).
     result = dispatch(detail="full", recursive=recursive, descend_policy=policy, include_completed=True)
@@ -126,7 +135,11 @@ def test_policy_only_controls_existing_recursive_walk(monkeypatch, policy, recur
     assert [row["depth"] for row in result["rows"]] == depths
     assert result["root_metrics"]["descendant_count"] == 8
     assert next(row for row in result["rows"] if row["uuid"] == B)["is_dock"]
-    builder.assert_called_once()
+    # ONE root-only metric demand, then one scalar cell per displayed row.
+    assert demanded[0] == (R,)
+    assert demanded.count((R,)) == 1
+    assert all(len(ids) == 1 for ids in demanded)
+    assert {uid for ids in demanded for uid in ids} == {R, *expected}
     config.assert_awaited_once()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()

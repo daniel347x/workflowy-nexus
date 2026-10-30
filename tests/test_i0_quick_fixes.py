@@ -21,21 +21,37 @@ from test_beacon_snippet_outcomes import _L4, _block, _nodes, _write, NODE
 def test_point_header_sizes_only_target_and_keeps_old_bytes(monkeypatch):
     point.setup(monkeypatch)
     composer = ancestor_path.build_ancestor_path_document
+    metrics_composer = ancestor_path.build_render_source_metrics
     chains = []
+    queries = []
+
+    def scoped_metrics(nodes, roots, *, node_ids=None):
+        wanted = tuple(node_ids)
+        queries.append((tuple(roots), wanted))
+        return metrics_composer(nodes, roots, node_ids=wanted)
 
     def counted(chain, *args, **kwargs):
         chains.append([entry["id"] for entry in chain])
         return composer(chain, *args, **kwargs)
 
+    monkeypatch.setattr(ancestor_path, "build_render_source_metrics", scoped_metrics)
     monkeypatch.setattr(ancestor_path, "build_ancestor_path_document", counted)
     actual = point.dispatch_verb()
     assert chains == [[point.T]]
+    # ONE root-only metric demand: the header's path, never the account.
+    assert queries == [((point.T,), (point.T,))]
 
     def old_composer(_chain, nodes, **kwargs):
         return composer(ancestor_path.walk_ancestor_chain(point.T, nodes), nodes, **kwargs)
 
     monkeypatch.setattr(ancestor_path, "build_ancestor_path_document", old_composer)
     assert actual.encode() == point.dispatch_verb().encode()
+    # The deliberately restored old composer requests its whole ancestor
+    # path; it must still produce exactly the same target header bytes.
+    assert queries == [
+        ((point.T,), (point.T,)),
+        ((point.ROOT,), (point.ROOT, point.DOCK, point.T)),
+    ]
 
 
 def test_description_counts_direct_docks_without_an_extra_aggregate(getter_env, monkeypatch):
@@ -43,12 +59,20 @@ def test_description_counts_direct_docks_without_an_extra_aggregate(getter_env, 
     cache["alias"] = {"id": "alias", "name": "Alias #wfy-ns--local", "parentId": "d1"}
     cache["masked"] = {"id": "masked", "name": "Masked #wfy-ns", "parent_id": None, "parentId": "d1"}
     cache["done"] = {"id": "done", "name": "Done #wfy-ns--fav", "parent_id": "d1", "completed": True}
-    counted = Mock(wraps=dock_peek_metrics.build_dock_peek_index)
-    monkeypatch.setattr(dock_peek_metrics, "build_dock_peek_index", counted)
-    monkeypatch.setattr(ancestor_path, "build_dock_peek_index", counted)
+    metrics_composer = ancestor_path.build_render_source_metrics
+    queries = []
+
+    def scoped_metrics(nodes, roots, *, node_ids=None):
+        wanted = tuple(node_ids)
+        queries.append((tuple(roots), wanted))
+        return metrics_composer(nodes, roots, node_ids=wanted)
+
+    # The header's ONE metric demand is the target path; the Dock-only count
+    # is a child scan, never a second subtree aggregate.
+    monkeypatch.setattr(ancestor_path, "build_render_source_metrics", scoped_metrics)
     text = asyncio.run(server._anchor_dock_get_description_impl("d1"))
     assert "child docks: 3" in text
-    assert [call.args[1] for call in counted.call_args_list] == ["d1"]
+    assert queries == [(("d1",), ("d1",))]
 
 
 @pytest.mark.parametrize("handle", ["[ap:APCHILD]", "ap:APRSLV3", "[APFAMILY2]", "not-a-uuid-prefix", "1234567z-tail"])
@@ -150,7 +174,10 @@ def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
             with pytest.raises(TypeError):
                 topology[point.DOCK] = ()
             ordered, metrics = dock_peek_metrics.build_dock_peek_index(nodes, point.DOCK)
-            assert ordered == dict(topology) and ordered is not topology
+            # Owned, scoped children: the old global map restricted to the ids
+            # the metrics answer covers, in its order.
+            expected = {uid: topology[uid] for uid in metrics if uid in topology}
+            assert ordered == expected and ordered is not topology
             assert metrics[point.DOCK]["descendant_count"] == 1
             assert dock_peek_metrics._build_ordered_children(nodes) is topology
 

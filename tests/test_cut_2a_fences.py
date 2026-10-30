@@ -475,6 +475,14 @@ METRICS_SERVER_EVOLUTION = {
 # definition; derive the remainder from 481c27e excluding only these names,
 # and give both derivative owners their own current algorithm pins.
 I0_SERVER_EVOLUTION = {"_promote_enumerate_subtree", "_anchor_point_promote_impl"}
+# I2 carried-index reader routing: the completion front and the node.ancestors
+# front await the carried heavy families and then query only the displayed
+# cells, so both definitions changed while neither had an own algorithm pin
+# (both sat inside the aggregate above). Admit exactly these two by name, pin
+# each current docstring-free AST below, and re-derive `server:other
+# definitions` from historical 481c27e with them excluded — never from the
+# working tree.
+CARRIED_INDEX_SERVER_EVOLUTION = {"_node_set_completion_impl", "_node_ancestors_impl"}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -922,7 +930,7 @@ def _preservation_parts(sources):
         | SERVER_RETAINED_SHAPE_CHANGED | N02_SERVER_EVOLUTION | N04_SERVER_EVOLUTION
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
-        | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION
+        | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -933,6 +941,8 @@ def _preservation_parts(sources):
     for name in sorted(METRICS_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(I0_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(CARRIED_INDEX_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1136,13 +1146,20 @@ BASE_PINS = {
     # JR3: re-derived from 481c27e with the exact JR3 admissions excluded.
     # I0: same independent historical remainder, additionally excluding its
     # named enumerator. Current algorithms below are content pins, not waivers.
-    "server:other definitions": "da099df93fa92ee2813a746e97ee4e7f4928c477e20ab72da7855ba41ade97f8",
+    # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
+    # excluded (the completion and ancestors fronts); the metrics readers named
+    # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
+    "server:other definitions": "f14eb18ef9946bca49e8a40e1e58c91efc5d572f179f5a4372adc64608637cc3",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
-    "server:algorithm:_anchor_dock_get_description_impl": "57a2e1fd06b6cf867e47c4adf6aed720620340c494eb312d0efde95b317b7b4c",
-    "server:algorithm:_anchor_dock_peek_impl": "b0f97cdbd410d898805d648d0e67335d0de50beac039a291fa1db2827f75dab6",
-    "server:algorithm:_anchor_point_read_impl": "4f275689b7cbc6c2b7b31b44559a4eb604b136989c489c59ca04edfc4542bc1b",
+    "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
+    "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
+    "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
     "server:algorithm:_promote_enumerate_subtree": "7e5345f0864aa89b5b5848789296091801f6ca3da7b7079fa4cc1e9ba17862aa",
     "server:algorithm:_anchor_point_promote_impl": "507c903b2e1761328568b321a0fda2ede5c37345401f0a42cc2732f382f47de3",
+    # I2 carried-index routing: current docstring-free AST of the two fronts
+    # that changed without an own pin; each keeps an independent mutation cell.
+    "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
+    "server:algorithm:_node_set_completion_impl": "207eba8e07a5ffef4b6c0f9d11aa73803e22b4da1ee1ab6420c32e31693a4dbf",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "4be4be6715b2dc17becf01241e6154d20270b08aea3ddc9ca97ee8f221668a07",
@@ -1150,7 +1167,7 @@ BASE_PINS = {
     "server:algorithm:_handle_render_slice_modal": "a690516ef17292f940dfa6d9a93c6bb90fa650146d2798d96745bd1bb833143e",
     "server:algorithm:_lightning_rod_from_cache": "8cafe96318304f81fdd778ee064cd43f0a6799c81d9ac717109c6b41eb507a4f",
     "server:algorithm:_lightning_rod_render_symbols": "224c3b490119e5c98b6e43aedf8176e60ba04ed43eade7c63b4398a4c9a12245",
-    "server:algorithm:_resolve_uuid_path_and_respond": "a9f6b3692319dee93eb190ae7d6929679119e569d09cf844fc81c37ed314ce6a",
+    "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the
@@ -1627,6 +1644,14 @@ def test_metrics_algorithm_pins_reject_source_copy_damage(name):
 @pytest.mark.parametrize("name", sorted(I0_SERVER_EVOLUTION))
 def test_i0_algorithm_pins_reject_source_copy_damage(name):
     """The topology-only derivative owners remain independently pinned."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(CARRIED_INDEX_SERVER_EVOLUTION))
+def test_carried_index_algorithm_pins_reject_source_copy_damage(name):
+    """Admission by exact name is a re-pin: each changed front keeps its own cell."""
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)

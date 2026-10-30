@@ -5452,9 +5452,9 @@ def _is_uuid_shaped_id(raw_id: Any) -> bool:
 #   role=ƒ build_uuid_prefix_collisions(ids),
 #   slice_labels=handle-resolution,glimpse-render,ra-workflowy-cache,
 #   kind=ast,
-#   comment=ONE short-UUID collision authority: pinned views read the carried identity family and return today's owned lists; arbitrary ID iterables use its single pure bucketing kernel. Only ambiguous 8-hex prefixes of UUID-shaped ids are retained in source order; unique_short_uuid_prefix still owns lengthening. No I/O or source aliases.,
+#   comment=ONE short-UUID collision authority: for_ids requests only those prefixes from carried identity facts while retaining global uniqueness and source-ordered owned lists. An omitted scope explicitly requests the full index; private ID iterables share the pure bucketing kernel. unique_short_uuid_prefix still owns lengthening.,
 # ]
-def build_uuid_prefix_collisions(ids: Any) -> dict[str, list[str]]:
+def build_uuid_prefix_collisions(ids: Any, *, for_ids: Any = None) -> dict[str, list[str]]:
     """Index the 8-hex prefixes that more than one UUID-shaped id shares.
 
     The display-side partner of the shared prefix kernel: rendered short
@@ -5465,14 +5465,23 @@ def build_uuid_prefix_collisions(ids: Any) -> dict[str, list[str]]:
     ambiguous prefixes are kept, so the returned map is tiny even for a very
     large vault. Hyphen-normalized comparison, matching the shared prefix
     kernel. Carried only for the exact immutable operation-view map; returned
-    dicts and lists are owned by the caller. Pure; no I/O.
+    dicts and lists are owned by the caller. ``for_ids`` requests only the
+    prefixes those ids consume, not a copy of the account's collisions.
     """
     from ..cache_index import index_facts, pinned_view, uuid_groups_kernel
 
     view = pinned_view(ids)
     if view is not None:
-        return index_facts(view, "identity").owned_collisions()
-    return {prefix: list(group) for prefix, group in uuid_groups_kernel(ids).items() if len(group) > 1}
+        facts = index_facts(view, "identity")
+        if for_ids is None:
+            return facts.owned_collisions()
+        prefixes = dict.fromkeys(str(uid).strip().replace("-", "")[:8] for uid in for_ids)
+        return {prefix: list(facts.collisions[prefix]) for prefix in prefixes if prefix in facts.collisions}
+    collisions = {prefix: list(group) for prefix, group in uuid_groups_kernel(ids).items() if len(group) > 1}
+    if for_ids is None:
+        return collisions
+    prefixes = dict.fromkeys(str(uid).strip().replace("-", "")[:8] for uid in for_ids)
+    return {prefix: collisions[prefix] for prefix in prefixes if prefix in collisions}
 
 
 # @beacon[

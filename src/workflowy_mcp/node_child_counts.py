@@ -26,6 +26,20 @@ def build_direct_child_counts(nodes_by_id: Mapping[str, Mapping[str, Any]]) -> d
 
 
 # @beacon[
+#   id=node-children@target-count,
+#   role=direct_child_count,
+#   slice_labels=mci-cache-index,node-ops,
+#   kind=ast,
+#   comment=Queries the carried direct-child count of one target only; absent stays unknown and a known leaf is zero. Private maps share the pure count kernel; no account-sized owned answer.,
+# ]
+def direct_child_count(nodes_by_id: Mapping[str, Mapping[str, Any]], node_id: str) -> int | None:
+    """Return one target's count, including every source child, or unknown."""
+    view = pinned_view(nodes_by_id)
+    counts = index_facts(view, "counts") if view is not None else counts_kernel(nodes_by_id)
+    return counts.get(node_id)
+
+
+# @beacon[
 #   id=auto-beacon@format_child_count_suffix-1m3v,
 #   role=format_child_count_suffix,
 #   slice_labels=glimpse-render,

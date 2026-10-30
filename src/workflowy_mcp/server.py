@@ -2376,7 +2376,7 @@ def _log(message: str, component: str = "SERVER") -> None:
 #   role=⚡ _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode: str),
 #   slice_labels=ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=F3/F2 ancestor-chain WS handler: virtual-UUID (mirror) parsing, /nodes-export cache fetch + dirty-ID advisory, shaped error frames — but the walk and the WHOLE Markdown grammar are delegated to ancestor_path.build_ancestor_path_document, the ONE shared core the node.ancestors MCP verb also calls, so the hotkey and the verb can never drift. The document carries dock.peek-vocabulary right-side markers (⚓ ⭐ Ⓛ ✓ + ▸N/desc/self/tree metrics) plus the 🗺️ mapped-folder / 📄 mapped-file markers with the key at the top, so this handler reads the configured Dock vocabulary via a nested get_extension_settings Direction-A read — which is why websocket_handler TASK-dispatches it (an inline await would deadlock the pump, the list_anchors_for_widget reason).,
+#   comment=F3/F2 ancestor-chain WS front: borrows the proven pinned map and awaits heavy source facts before the shared ancestor composer queries path cells only. Virtual UUIDs mirrors dirty advisories configured Dock markers and shaped frames are unchanged; TASK dispatch still permits the nested Direction-A settings reply.,
 #   Reuses exact-view source indexes; other export maps retain their rebuild path.,
 # ]
 @_ws_cache_boundary("ws:resolve_uuid_path")
@@ -2450,8 +2450,10 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
         export_data = await client.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
         
-        # Build node lookup by ID
-        nodes_by_id = map_for_pinned_nodes(all_nodes)
+        # Borrow only the accessor-proven view; a private export owns its map.
+        from .cache_index import pinned_view, index_facts_async
+        _index_view = pinned_view(all_nodes)
+        nodes_by_id = _index_view.nodes_by_id if _index_view is not None else None
         if nodes_by_id is None:
             nodes_by_id = {n.get("id"): n for n in all_nodes if n.get("id")}
         
@@ -2533,6 +2535,8 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
             }))
             return
 
+        if _index_view is not None:
+            await index_facts_async(_index_view, "sizes")
         document = build_ancestor_path_document(
             chain,
             nodes_by_id,
@@ -16804,7 +16808,7 @@ async def _node_delete_impl(node_id: str) -> dict:
 #   id=node-children@set-completion,
 #   slice_labels=nexus--mcp-api,nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Complete/uncomplete holds only exact_node(target); the informational pinned child count stays inside the hold and the existing governed mutation and compact acknowledgement remain unchanged.,
+#   comment=Complete/uncomplete holds only exact_node(target); awaits carried counts before querying only that target inside the hold. Existing governed mutation and compact acknowledgement remain unchanged; unknown is distinct from a known leaf.,
 # ]
 async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[str, Any]:
     """Change completion under exact-node ownership and report source children.
@@ -16814,7 +16818,8 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
     guard/transaction and does not change the existing completion semantics.
     """
     from .coherence.operation_cache import current_operation_cache
-    from .node_child_counts import build_direct_child_counts
+    from .node_child_counts import direct_child_count
+    from .cache_index import index_facts_async
 
     client = get_client()
     label = "workflowy_complete_node" if completed else "workflowy_uncomplete_node"
@@ -16823,7 +16828,9 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
         client=client, operation_label=label,
         region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
     ):
-        child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
+        _index_view = current_operation_cache().view
+        await index_facts_async(_index_view, "counts")
+        child_count = direct_child_count(_index_view.nodes_by_id, node_id)
         if _rate_limiter:
             await _rate_limiter.acquire()
         try:
@@ -29829,7 +29836,7 @@ async def _node_resolve_impl(node_handle: str) -> dict[str, Any]:
 #   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
 #   slice_labels=nexus--mcp-api,nexus-path-resolution-logic,node-ops,
 #   kind=ast,
-#   comment=node.ancestors: the extension's F3 ancestor chain as a real MCP verb — 'where does this node live in the full document, and is it inside a mapped file/folder?'. Pure cache read through the existing operation boundary (NO new transport): resolve handle against the pinned snapshot, walk + compose via ancestor_path.build_ancestor_path_document (the ONE core the F3/F2 WS handler delegates to, so the two homes can never drift; the WS frame-sending _resolve_uuid_path_and_respond is NEVER called from here), Dock-marker vocabulary via the ONE established Direction-A config read (skipped entirely when markers=false). detail='compact' returns the raw Markdown document (key line + chain + → uuid tail); detail='full' adds structured rows (title/tags/dock flags/completed/map_state/metrics + ap_id via the ONE shared leading-AP splitter) beside the same markdown.,
+#   comment=node.ancestors: resolves and walks the pinned parent chain then awaits heavy source facts before the shared F3/F2 composer queries only path ids. Compact Markdown full structured rows Dock vocabulary UUID modes and map markers retain their existing semantics; no WS frame-sending handler is called.,
 # ]
 async def _node_ancestors_impl(
     node_handle: str,
@@ -29846,7 +29853,8 @@ async def _node_ancestors_impl(
     INSIDE a container; this shows what a node is inside. Right-side markers
     reuse dock.peek's vocabulary (⚓ ⭐ Ⓛ ✓ plus the four source metrics) and
     add the mapped file/folder markers (🗺️ / 📄) that answer the mapping
-    question on the line itself.
+    question on the line itself. Heavy source facts are awaited before the
+    composer asks only for the ids on this path, not their whole subtrees.
 
     NEVER calls ``_resolve_uuid_path_and_respond`` (that handler sends WS
     frames); both homes delegate to the shared pure core in
@@ -29892,6 +29900,10 @@ async def _node_ancestors_impl(
         anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
 
     chain = walk_ancestor_chain(resolved, nodes_by_id)
+    from .cache_index import pinned_view, index_facts_async
+    _index_view = pinned_view(nodes_by_id)
+    if metrics and _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     document = build_ancestor_path_document(
         chain,
         nodes_by_id,
@@ -35415,8 +35427,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_get_description_impl(dock_handle, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.dock.get_description: Dock-checked preset over the ONE point metadata header. Counts direct child Docks with the same parent-key precedence and boundary predicate without a discarded size aggregate; forwards its fresh vocabulary to _anchor_point_read_impl and reads the full unguarded note. Non-Docks and no-tab reads keep their existing loud errors.
-#   Forwards its one fresh vocabulary read into the shared point header; exact-view metrics are reused.,
+#   comment=anchor.dock.get_description awaits its exact KEY-to-text RAW child bucket and classifies only those children with the existing boundary predicate. The one point header supplies target metrics and the full note using the same fresh vocabulary; non-Dock and no-tab errors are unchanged.,
 # ]
 async def _anchor_dock_get_description_impl(
     dock_handle: str,
@@ -35429,7 +35440,8 @@ async def _anchor_dock_get_description_impl(
     plus one ``child docks: N`` line) + the FULL description (the note).
     A thin Dock-checked preset over ``_anchor_point_read_impl``: the header
     is composed there and nowhere else. Direct child-Dock counting needs no
-    subtree metrics; the point header computes its own displayed totals.
+    subtree metrics; the point header queries its own displayed cell. The
+    description reader preserves even the literal str(None) parent key.
     """
     resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
         dock_handle, label="anchor.dock.get_description (dock_handle)"
@@ -35458,13 +35470,17 @@ async def _anchor_dock_get_description_impl(
             "for any node.",
         )
     from .f8_slice_policy import build_anchor_boundary_predicate
+    from .dock_peek_metrics import DOCK_CHILD_TOPOLOGY, description_child_ids
+    from .cache_index import pinned_view, index_facts_async
 
     boundary = build_anchor_boundary_predicate(base_tags, **postfix_kwargs)
+    _index_view = pinned_view(nodes_by_id)
+    if _index_view is not None:
+        await index_facts_async(_index_view, DOCK_CHILD_TOPOLOGY)
     child_dock_count = sum(
         1
-        for child in nodes_by_id.values()
-        if str(child.get("parent_id") if "parent_id" in child else child.get("parentId")) == resolved
-        and boundary(child)
+        for child_id in description_child_ids(nodes_by_id, resolved)
+        if boundary(nodes_by_id[child_id])
     )
     # THE one metadata header (anchor.point.read's), with the ONE Dock-only
     # line spliced under the name/metrics line; the note rides unguarded.
@@ -35481,7 +35497,7 @@ async def _anchor_dock_get_description_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside), the item's own created_at/modified_at, and parent_id (UTAERZ: the walked parent, so the flat recent/timestamp compact view shows a per-row ' ← in ‹parent handle›' hint for rows whose parent is not the peeked Dock; document order keeps indentation and no hints). Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row -- both through the ONE shortener unique_short_uuid_prefix over a build_uuid_prefix_collisions index built once per call from the same pinned cache map (CF-22/O3; parent hints use the same authority, the parent's [ap:CORE] when it carries one). recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.,
+#   comment=Dock-peek inventory queries one parent's carried children and only walked rows' scalar metrics after awaiting heavy source facts; collision answers cover displayed prefixes only but remain globally unique. Direct/recursive Dock boundaries completed filtering recency order parent hints full names descriptions and both output shapes are unchanged; totals include every hidden descendant.,
 #   Counts topology sizes and collisions now reuse immutable exact-view indexes rather than rebuilding per call.,
 # ]
 async def _anchor_dock_peek_impl(
@@ -35504,7 +35520,9 @@ async def _anchor_dock_peek_impl(
     """Peek real node depth; nested Docks stop recursion unless policy is all.
 
     Direct children remain the default. Source metrics cover the full
-    underlying subtree regardless of display policy. The existing one config
+    underlying subtree regardless of display policy. Only displayed row cells
+    and child buckets are materialized, after awaiting heavy carried facts.
+    The existing one config
     read, resolver and pinned map remain the sole acquisition path.
 
     ``recent=N`` keeps the N newest rows by ``recent_by`` (``created`` |
@@ -35604,16 +35622,21 @@ async def _anchor_dock_peek_impl(
     if not root_verdict.get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
 
-    from .dock_peek_metrics import build_dock_peek_index
+    from .dock_peek_metrics import build_source_metrics_for_ids, children_for_parent
+    from .cache_index import pinned_view, index_facts_async
     from .f8_slice_policy import _node_is_completed
 
-    # Owned ID lists/scalars only; never annotate or sort source nodes.
-    children_by_parent, metrics = build_dock_peek_index(nodes_by_id, resolved)
+    _index_view = pinned_view(nodes_by_id)
+    if _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
+    # The root total retains the old failure scope. Each displayed row then
+    # asks for one scalar cell; hidden descendants are never materialized.
+    root_metrics = build_source_metrics_for_ids(nodes_by_id, (resolved,))[resolved]
     rows: list[dict[str, Any]] = []
     # UTAERZ: each walked row carries its parent_id so the flat (recent /
     # timestamp) compact view can show a per-row parent hint; the JSON keeps
     # it as data on every view.
-    pending = [(child_id, 0, resolved) for child_id in reversed(children_by_parent.get(resolved, ()))]
+    pending = [(child_id, 0, resolved) for child_id in reversed(children_for_parent(nodes_by_id, resolved))]
     while pending:
         child_id, depth, parent_id = pending.pop()
         child = nodes_by_id[child_id]
@@ -35622,7 +35645,7 @@ async def _anchor_dock_peek_impl(
         child_verdict = classify_anchor_tags(
             child_tags, base_tags, **postfix_kwargs
         )
-        child_metrics = metrics[child_id]
+        child_metrics = build_source_metrics_for_ids(nodes_by_id, (child_id,))[child_id]
         rows.append(
             {
                 "uuid": child_id,
@@ -35651,7 +35674,7 @@ async def _anchor_dock_peek_impl(
         if recursive and (descend_policy == "all" or not child_verdict.get("is_anchor")):
             pending.extend(
                 (descendant, depth + 1, child_id)
-                for descendant in reversed(children_by_parent.get(child_id, ()))
+                for descendant in reversed(children_for_parent(nodes_by_id, child_id))
             )
     # SKWSXO: ONE recency policy between the walk and BOTH renderers, so the
     # compact text and the full JSON select exactly the same items.
@@ -35667,13 +35690,19 @@ async def _anchor_dock_peek_impl(
         sort_direction=sort_direction,
         include_completed=include_completed,
     )
-    # [ap:0M6VP8] peek half + UTAERZ parent hints: one collision index over
-    # the SAME pinned cache map the handles resolve against (4g's precedent:
-    # built once per call beside the child counts), so a displayed short
+    # [ap:0M6VP8] peek half + UTAERZ parent hints: only displayed prefixes from
+    # the SAME pinned cache map the handles resolve against, so a short
     # handle pastes back and resolves uniquely. Parent handles are computed
     # only for the parents actually displayed (the parent's [ap:CORE] when
     # it carries one, else its short UUID).
-    uuid_prefix_collisions = build_uuid_prefix_collisions(nodes_by_id)
+    if _index_view is not None:
+        await index_facts_async(_index_view, "identity")
+    uuid_prefix_collisions = build_uuid_prefix_collisions(
+        nodes_by_id, for_ids=(
+            uid for row in [{"uuid": resolved}, *rows]
+            for uid in (row.get("uuid"), row.get("parent_id")) if uid
+        ),
+    )
     parent_handles: dict[str, str] = {}
     for row in rows:
         hint_parent = row.get("parent_id")
@@ -35703,7 +35732,7 @@ async def _anchor_dock_peek_impl(
             "rows": rows,
             "recursive": recursive,
             "descend_policy": descend_policy,
-            "root_metrics": dict(metrics[resolved]),
+            "root_metrics": dict(root_metrics),
             "selection": selection,
             "sort": sort,
         }
@@ -35715,7 +35744,7 @@ async def _anchor_dock_peek_impl(
         show_counts=bool(show_counts),
         show_description=bool(show_description),
         max_chars=max_chars,
-        root_metrics=metrics[resolved],
+        root_metrics=root_metrics,
         recursive=recursive,
         descend_policy=descend_policy,
         selection=selection,
@@ -36513,7 +36542,7 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab, extra_header_lines),
 #   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
 #   kind=ast,
-#   comment=anchor.point.read: the shared live note decoder and guard with numbered rows and one metadata header. Walks the ancestor chain for the path but composes metrics only at the target whose totals are displayed. Peek markers dates handle windows defaults and visible no-tab degradation stay unchanged; extra_header_lines and injected fresh Dock vocabulary serve get_description through this same composer.,
+#   comment=anchor.point.read awaits carried source facts and queries the target cell only while walking the parent chain for path names. The shared live decoder guard numbered rows metadata dates UUID and visible no-tab degradation are unchanged; get_description injects its fresh Dock vocabulary and extra line into this one header.,
 #   The Dock getter injects its fresh vocabulary; standalone reads still acquire settings on every call.,
 # ]
 async def _anchor_point_read_impl(
@@ -36539,7 +36568,8 @@ async def _anchor_point_read_impl(
     (name + metrics) line — the ONE header composer serves both verbs.
     The Dock getter supplies its already-read vocabulary; standalone reads
     still probe the tab and acquire fresh vocabulary on every invocation.
-    The full chain supplies path names; only the target row needs source sizes.
+    The full chain supplies path names; only the target row's carried source
+    sizes are queried, after awaiting the heavy dependencies off the loop.
     """
     offset = validate_note_read_lines(offset, limit, with_line_numbers)
     windowed = offset > 0 or limit is not None
@@ -36584,6 +36614,10 @@ async def _anchor_point_read_impl(
     from .dock_peek_metrics import format_dock_peek_metrics, node_timestamp
 
     chain = walk_ancestor_chain(resolved, nodes_by_id)
+    from .cache_index import pinned_view, index_facts_async
+    _index_view = pinned_view(nodes_by_id)
+    if _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     document = build_ancestor_path_document(
         chain[-1:],
         nodes_by_id,

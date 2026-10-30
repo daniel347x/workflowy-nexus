@@ -65,7 +65,12 @@ def pinned(view):
 
 
 def legacy_index(nodes, root):
-    """Independent pre-change e1e9d06 algorithm, including insertion order."""
+    """Independent pre-change e1e9d06 algorithm, including insertion order.
+
+    The metric algorithm is the whole old one; only the owned children answer
+    is scoped at return to the parents the root's metrics cover (I2's scoped
+    contract), keeping the old global children map and its order as the source.
+    """
     direct = {str(key): 0 for key in nodes}
     children = {}
     for key, node in nodes.items():
@@ -97,7 +102,8 @@ def legacy_index(nodes, root):
             active.add(key)
             stack.append((key, True))
             stack.extend((c, False) for c in reversed(ordered.get(key, ())))
-    return ordered, metrics
+    # Scoped ownership: same order, filtered from the old global children map.
+    return ({parent: ids for parent, ids in ordered.items() if parent in metrics}, metrics)
 
 
 def test_reuse_within_and_between_operations_owns_all_results(monkeypatch):
@@ -258,6 +264,32 @@ def test_overlapping_roots_read_complete_sizes_never_extended():
         assert merged == legacy_index(nodes, R)[1]
 
 
+def test_scoped_queries_answer_and_own_only_the_requested_cells():
+    view = make_view()
+    with pinned(view) as nodes:
+        # One parent's children on demand; an unknown parent is never a failure.
+        assert dock.children_for_parent(nodes, R) == (B, A)
+        assert dock.children_for_parent(nodes, "absent") == ()
+        # Size exactly the requested ids; absent ids stay unknown, not zero.
+        scoped = dock.build_source_metrics_for_ids(nodes, [A, "absent"])
+        assert set(scoped) == {A}
+        assert scoped[A] == legacy_index(nodes, R)[1][A]
+        scoped[A]["self_bytes"] = -1
+        assert dock.build_source_metrics_for_ids(nodes, [A])[A] == legacy_index(nodes, R)[1][A]
+        # A render's node_ids selection is a scoped view of the same facts: a
+        # selected id outside the root's KEY subtree stays absent (unknown).
+        selected = dock.build_render_source_metrics(nodes, [R], node_ids=[A, B, "absent"])
+        assert selected == {A: legacy_index(nodes, R)[1][A], B: legacy_index(nodes, R)[1][B]}
+        selected[A]["child_count"] = -1
+        assert dock.build_render_source_metrics(nodes, [R], node_ids=[A])[A]["child_count"] == 0
+        assert dock.build_render_source_metrics(nodes, [A], node_ids=[R]) == {}
+        # Prefix-scoped collisions keep the shared groups owned, per call.
+        assert build_uuid_prefix_collisions(nodes, for_ids=[A]) == {"abcdef01": [A, B]}
+        assert build_uuid_prefix_collisions(nodes, for_ids=[R]) == {}
+        build_uuid_prefix_collisions(nodes, for_ids=[A])["abcdef01"].clear()
+        assert build_uuid_prefix_collisions(nodes) == {"abcdef01": [A, B]}
+
+
 @pytest.mark.parametrize("root", [R, A, B])
 def test_byte_identical_postorder_dicts_against_base_algorithm(root):
     view = make_view()
@@ -274,3 +306,7 @@ def test_cycle_and_unrelated_unencodable_content_keep_old_failure_scope():
         assert dock.build_dock_peek_index(nodes, R) == legacy_index(nodes, R)
         with pytest.raises(ValueError, match="Cycle"):
             dock.build_dock_peek_index(nodes, A)
+        # A scoped render selection still replays the requested root's exact
+        # failure, even when only the root itself is displayed.
+        with pytest.raises(ValueError, match="Cycle"):
+            dock.build_render_source_metrics(nodes, [A], node_ids=[A])

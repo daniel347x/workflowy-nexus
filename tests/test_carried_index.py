@@ -63,7 +63,9 @@ def canonical(family, facts):
 
 
 def equivalent(v):
-    for family in (ci.TOPOLOGY, "counts", "sizes", "identity"):
+    # I2's registered reader variants participate in the same endpoint and
+    # CI-PATHS oracle, not merely the original four I1 families.
+    for family in ci._FAMILIES:
         assert canonical(family, ci.index_facts(v, family)) == canonical(family, fresh(v, family)), family
 
 

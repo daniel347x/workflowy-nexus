@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from coherence_harness import make_boundary_capable, s04_boundary_status
 from workflowy_mcp import server
 from workflowy_mcp.coherence.cache_view import CacheView
 from workflowy_mcp.coherence.operation_cache import current_operation_cache
-from workflowy_mcp.dock_peek_metrics import build_dock_peek_index, format_dock_peek_metrics
+from workflowy_mcp.dock_peek_metrics import (
+    build_dock_peek_index, build_source_metrics_for_ids, children_for_parent,
+    format_dock_peek_metrics,
+)
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 
 R = "11111111-1111-4111-8111-111111111111"
@@ -84,6 +87,23 @@ def test_pure_index_counts_complete_unstripped_content_and_owns_results():
     assert nodes == before  # no source node references in the derived result
 
 
+def test_index_and_child_queries_answer_only_their_scope():
+    nodes = {node["id"]: node for node in rows()}
+    children, metrics = build_dock_peek_index(nodes, A)
+    # Only the requested subtree's parents are owned; R's other children are
+    # never part of this answer even though the source map holds them.
+    assert set(metrics) == {A, D, G, X}
+    assert children == {A: (D, G), D: (X,)}
+    children[A] = ()
+    assert build_dock_peek_index(nodes, A)[0][A] == (D, G)  # owned per call
+    # ONE parent's children on demand (still account-free); unknown is empty.
+    assert children_for_parent(nodes, R) == (A, B, C)
+    assert children_for_parent(nodes, "absent") == ()
+    # Exactly the requested cells are sized; absent ids stay unknown.
+    assert build_source_metrics_for_ids(nodes, [A, "absent"]) == {A: metrics[A]}
+    assert build_source_metrics_for_ids(nodes, [A])[A] == metrics[A]
+
+
 def test_title_only_empty_and_unrelated_roots():
     nodes = {
         "r": {"id": "r", "name": "Root", "note": ""},
@@ -91,11 +111,13 @@ def test_title_only_empty_and_unrelated_roots():
         "empty": {"id": "empty", "name": "", "note": "", "parent_id": "r"},
         # Unrelated content is not decoded/encoded merely to peek at r.
         "out": {"id": "out", "note": "\ud800"},
+        "outchild": {"id": "outchild", "name": "unrelated child", "parent_id": "out"},
     }
-    _, metrics = build_dock_peek_index(nodes, "r")
+    children, metrics = build_dock_peek_index(nodes, "r")
+    assert children == {"r": ("a", "empty")}  # unrelated parent absent; known empty leaf retained
     assert metrics["r"]["subtree_bytes"] == 9
     assert metrics["empty"] == {"child_count": 0, "descendant_count": 0, "self_bytes": 0, "subtree_bytes": 0}
-    assert "out" not in metrics
+    assert "out" not in metrics and "out" not in children
 
 
 def test_parent_field_presence_matches_existing_child_count_authority():
@@ -145,8 +167,28 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     view = client._cache_view_publisher.capture()
     before = copy.deepcopy(view.nodes_export)
     import workflowy_mcp.dock_peek_metrics as module
-    builder = Mock(wraps=module.build_dock_peek_index)
-    monkeypatch.setattr(module, "build_dock_peek_index", builder)
+    demanded = []
+    real_metrics = module.build_source_metrics_for_ids
+
+    def metrics_for_ids(nodes_by_id, ids):
+        wanted = tuple(ids)
+        demanded.append(wanted)
+        return real_metrics(nodes_by_id, wanted)
+
+    monkeypatch.setattr(module, "build_source_metrics_for_ids", metrics_for_ids)
+    # No account-sized index: the walk asks one scalar cell at a time.
+    monkeypatch.setattr(module, "build_dock_peek_index",
+                        lambda *a, **kw: pytest.fail("full dock-peek index"))
+    collision_queries = []
+    real_collisions = server.build_uuid_prefix_collisions
+
+    def collisions_for(nodes_by_id, *, for_ids=None):
+        wanted = None if for_ids is None else tuple(for_ids)
+        collision_queries.append(wanted)
+        return real_collisions(nodes_by_id, for_ids=wanted)
+
+    # Peek's handle shortener asks only for the displayed ids' prefixes.
+    monkeypatch.setattr(server, "build_uuid_prefix_collisions", collisions_for)
     # include_completed=True: this test's subject is the walk/index/boundary,
     # not the completed policy (U6 hides the completed row C by default).
     result = dispatch(dock_handle=handle, detail="full", recursive=recursive, include_completed=True)
@@ -163,7 +205,13 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
         assert by_id[D]["is_dock"] and by_id[D]["is_local_dock"]
         assert by_id[D]["descendant_count"] == 1 and by_id[D]["has_children"]
     assert X not in by_id and H not in by_id
-    builder.assert_called_once()
+    # ONE root-only metric demand, then one scalar cell per displayed row.
+    assert demanded[0] == (R,)
+    assert demanded.count((R,)) == 1
+    assert all(len(ids) == 1 for ids in demanded)
+    assert {uid for ids in demanded for uid in ids} == {R, *ids}
+    assert len(collision_queries) == 1 and collision_queries[0] is not None
+    assert set(collision_queries[0]) == {R, *ids}
     config.assert_awaited_once()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()

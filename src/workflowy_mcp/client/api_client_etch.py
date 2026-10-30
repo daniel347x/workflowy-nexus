@@ -1251,7 +1251,7 @@ async def fetch_nodes_export_uncached(
 #   id=auto-beacon@export_nodes_impl-bweo,
 #   slice_labels=ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=Keeps S03 pinned-view dirty checks and the explicit S02 refresh authority on-loop then joins the data-only cached export projection off-loop; row aliases shallow wrappers parent-key traversal and loud boundary/unpopulated errors remain unchanged with no worker cache or client transfer.,
+#   comment=Keeps S03 dirty checks and the explicit S02 refresh authority on-loop then hands the proven pinned view to the joined data worker for scoped OR RAW export facts. Row aliases shallow wrappers parent-key traversal and loud boundary/unpopulated errors are unchanged; no worker ContextVar proof or client transfer.,
 # ]
 async def export_nodes_impl(
     client: WorkFlowyClientCore,
@@ -1374,17 +1374,96 @@ async def export_nodes_impl(
             "cache_operation_boundary)"
         )
 
-    return await run_carto_cpu("export:project", _project_cached_export, data, node_id)
+    # CI-WORKER: this proof belongs to the loop. The empty-Context CPU
+    # worker receives the exact view, never an implicit operation lookup.
+    from ..cache_index import pinned_view
+    return await run_carto_cpu("export:project", _project_cached_export, data, node_id, pinned_view(data))
+
+
+EXPORT_TOPOLOGY = "topology:OR:RAW"
+
+
+# @beacon[
+#   id=cache-export@raw-children-kernel,
+#   role=_export_children_kernel,
+#   slice_labels=mci-cache-index,ra-workflowy-cache,
+#   kind=ast,
+#   comment=The single OR-parent RAW export-order adjacency kernel for scoped exports and private export payloads. Orphan buckets are retained; non-string parents never match a published string id.,
+# ]
+def _export_children_kernel(all_nodes):
+    """Preserve the export reader's OR rule and stable raw row order."""
+    children = {}
+    for node in all_nodes:
+        uid = node.get("id")
+        if uid:
+            parent = node.get("parent_id") or node.get("parentId")
+            children.setdefault(parent, []).append(uid)
+    return {parent: tuple(ids) for parent, ids in children.items()}
+
+
+def _build_export_topology(view, deps):
+    from ..cache_index import FactMap
+    return FactMap.from_items(
+        (parent, ids) for parent, ids in _export_children_kernel(view.nodes_export["nodes"]).items()
+        if isinstance(parent, str)
+    )
+
+
+# @beacon[
+#   id=cache-export@carry-or-raw,
+#   role=_carry_export_topology,
+#   slice_labels=mci-cache-index,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Carries OR RAW child tuples by add remove parent change and reordered source ranks. Only affected parent buckets are owned and sorted; unrelated priority or text changes share the old immutable facts.,
+# ]
+def _carry_export_topology(base, changes, deps, view, base_view):
+    """Patch only changed OR neighbourhoods, ordered by current source ranks."""
+    from ..cache_index import TOPOLOGY
+    ranks = deps[TOPOLOGY].source_ranks
+    removed, added, affected = {}, {}, set()
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old = base_view.nodes_by_id.get(uid)
+        new = view.nodes_by_id.get(uid)
+        old_parent = (old.get("parent_id") or old.get("parentId")) if old is not None else None
+        new_parent = (new.get("parent_id") or new.get("parentId")) if new is not None else None
+        if uid not in changes.adds and uid not in changes.removes and old_parent == new_parent:
+            continue
+        if isinstance(old_parent, str):
+            removed.setdefault(old_parent, set()).add(uid)
+            affected.add(old_parent)
+        if isinstance(new_parent, str):
+            added.setdefault(new_parent, []).append(uid)
+            affected.add(new_parent)
+    for uid in changes.reordered:
+        node = view.nodes_by_id[uid]
+        parent = node.get("parent_id") or node.get("parentId")
+        if isinstance(parent, str):
+            affected.add(parent)
+    result = base
+    for parent in affected:
+        ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
+        ids.extend(added.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+    return result
+
+
+from ..cache_index import TOPOLOGY as _KEY_TOPOLOGY, register_family as _register_index_family
+
+_register_index_family(
+    EXPORT_TOPOLOGY, build=_build_export_topology, patch=_carry_export_topology,
+    depends=(_KEY_TOPOLOGY,), heavy=True, fields=("parent_id", "parentId"),
+)
 
 
 # @beacon[
 #   id=carto-runtime@project-cached-export,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Cached export filtering and stack walk on a borrowed immutable payload without the retired diagnostic scan; returns the same row aliases and shallow count wrappers without a client implicit operation lookup or cache publication.,
+#   comment=Scoped export worker receives its view explicitly and walks carried OR RAW children then restores export order by source ranks for only those ids. Whole-vault export still aliases the published list; private payloads share the pure adjacency kernel. Row aliases count wrappers and dirty/error policy are unchanged.,
 # ]
-def _project_cached_export(data, node_id):
-    """Pure data projection without diagnostics; snapshot/dirty checks are caller-owned."""
+def _project_cached_export(data, node_id, view=None):
+    """Project only the requested subtree; the loop hands workers their view."""
     # Filter if needed
     all_nodes = data.get("nodes", []) or []
 
@@ -1401,23 +1480,14 @@ def _project_cached_export(data, node_id):
 
     # Filter to subtree
     included_ids = {node_id}
-    nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
-
-    # One-pass parent-to-children index + an explicit stack walk: the same
-    # id set and the same inclusion guard as the retired per-node rescan
-    # (one full scan of all_nodes per included node), in ONE scan total.
-    # IMPORTANT: /nodes-export historically used `parent_id` (snake_case) in
-    # its payload, but our in-memory cache may also contain nodes that were
-    # appended via single-node operations (create_node, etc.) whose parent
-    # linkage lives in `parentId` (camelCase). To avoid losing newly-created
-    # children in subtree exports, the index honors BOTH keys here.
-    children_by_parent: dict[Any, list[Any]] = {}
-    for node in all_nodes:
-        nid = node.get("id")
-        if not nid:
-            continue
-        pid = node.get("parent_id") or node.get("parentId")
-        children_by_parent.setdefault(pid, []).append(nid)
+    if view is not None:
+        from ..cache_index import TOPOLOGY, index_facts
+        nodes_by_id = view.nodes_by_id
+        children_by_parent = index_facts(view, EXPORT_TOPOLOGY)
+    else:
+        # A caller-owned payload is not matched to a view by content.
+        nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
+        children_by_parent = _export_children_kernel(all_nodes)
 
     if node_id in nodes_by_id:
         stack = [node_id]
@@ -1428,7 +1498,13 @@ def _project_cached_export(data, node_id):
                     included_ids.add(nid)
                     stack.append(str(nid))
 
-    filtered_nodes = [node for node in all_nodes if node["id"] in included_ids]
+    if view is not None:
+        ranks = index_facts(view, TOPOLOGY).source_ranks
+        filtered_nodes = [nodes_by_id[uid] for uid in sorted(
+            (uid for uid in included_ids if uid in nodes_by_id), key=ranks.__getitem__,
+        )]
+    else:
+        filtered_nodes = [node for node in all_nodes if node["id"] in included_ids]
 
     return {
         "nodes": filtered_nodes,

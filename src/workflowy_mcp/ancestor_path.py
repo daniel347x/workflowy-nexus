@@ -24,7 +24,7 @@ pinned ``nodes_by_id`` snapshot), no logging, and source node dicts are NEVER
 mutated — the decoded name rides on owned chain entries.  Classification and
 metric authorities are REUSED, never re-implemented: ``classify_anchor_tags``
 (Dock identity/attributes), ``_node_is_completed``, ``_classify_node_map_state``
-(mapped verdict) and ``build_dock_peek_index``/``format_dock_peek_metrics``
+(mapped verdict) and ``build_render_source_metrics``/``format_dock_peek_metrics``
 (the peek source metrics).
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ import html
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .dock_peek_metrics import build_dock_peek_index, format_dock_peek_metrics
+from .dock_peek_metrics import build_render_source_metrics, format_dock_peek_metrics
 from .f8_slice_policy import _node_is_completed, classify_anchor_tags
 
 # The walk cap shared with every other cache parent-chain walk in the tree
@@ -57,7 +57,7 @@ MARKER_KEY_LINE = (
     "🗺️ mapped folder · 📄 mapped file"
 )
 # The metrics legend is dock.peek's verbatim: same source metrics, same
-# build_dock_peek_index authority, same snapshot caveats.
+# scoped source-metrics authority, same snapshot caveats.
 METRICS_LEGEND_LINE = (
     "Metrics: ▸ direct children · desc all descendants · self title+note UTF-8 size "
     "· tree self+all descendants; includes completed/suppressed content and content "
@@ -110,7 +110,7 @@ def walk_ancestor_chain(
 #   id=ancestor-path@document,
 #   slice_labels=nexus-path-resolution-logic,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=The ONE ancestor-chain document composer shared by the F3/F2 WS handler and the node.ancestors verb (they can never drift): heading per ancestor with ⦿/• bullets, key line + dock.peek-verbatim metrics legend at the top of every standalone render, right-side markers in peek's compact order (⚓ ⭐ Ⓛ ✓) plus 🗺️ mapped folder / 📄 mapped file via the existing _classify_node_map_state authority, four source metrics via build_dock_peek_index rooted at the chain's topmost ancestor (ONE post-order pass). uuids: 'leaf' (F3 → `uuid` tail) | 'every-level' (F2 per-node UUID lines + Use Leaf UUID tail) | 'none'. standalone=False composes a fragment (no key/legend/tail — the WS handler's mirror-context block). Pure: callers pass the pinned map; source nodes never mutated; Dock classification runs only with the caller-supplied configured vocabulary (base_tags AND postfix kwargs — never defaulted per site).,
+#   comment=ONE ancestor-chain document composer for F3/F2 and node.ancestors: queries only the path ids' carried metrics while preserving the top ancestor's KEY membership and unresolved-root failure scope. Headings markers map classification UUID modes and standalone fragments are unchanged; caller-supplied Dock vocabulary and pinned records are never mutated.,
 # ]
 def build_ancestor_path_document(
     path_nodes: Sequence[Mapping[str, Any]],
@@ -162,13 +162,14 @@ def build_ancestor_path_document(
 
     classify_docks = bool(markers) and bool(anchor_base_tags)
 
-    # ONE post-order pass under the chain's topmost ancestor yields the four
-    # source metrics for every chain node (each is a descendant of that root
-    # by construction), with dock.peek's exact semantics and loud-failure
-    # policy on malformed topology.
+    # Request path cells only, preserving the old top-root membership (an OR
+    # parent-chain link need not be a KEY topology link) and failure scope.
     metrics_by_id: Mapping[str, Mapping[str, int]] = {}
     if metrics:
-        _, metrics_by_id = build_dock_peek_index(nodes_by_id, str(path_nodes[0]["id"]))
+        metrics_by_id = build_render_source_metrics(
+            nodes_by_id, [str(path_nodes[0]["id"])],
+            node_ids=(str(entry.get("id") or "") for entry in path_nodes),
+        )
 
     leaf_index = len(path_nodes) - 1
     rows: list[dict[str, Any]] = []
