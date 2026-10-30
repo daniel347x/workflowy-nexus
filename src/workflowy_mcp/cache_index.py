@@ -731,14 +731,22 @@ def _sort_children(ids, nodes):
     return tuple(sorted(ids, key=lambda uid: _priority(nodes[uid])))
 
 
-def ordered_children_kernel(nodes):
-    """The one grouping/sort kernel, also serving private maps verbatim."""
+def _group_source_children(nodes):
+    """Raw KEY adjacency, including orphans needed when a parent is added."""
     children = {}
     for uid, record in nodes.items():
         parent = _parent(record)
         if parent is not None:
             children.setdefault(parent, []).append(str(uid))
     return children
+
+
+def ordered_children_kernel(nodes, *, defer=False):
+    """The one whole-map grouping/sort kernel for fresh and private inputs."""
+    raw = _group_source_children(nodes)
+    sort = _ordered_or_unresolved if defer else _sort_children
+    ordered = {parent: sort(ids, nodes) for parent, ids in raw.items() if parent in nodes}
+    return raw, ordered
 
 
 def _ranks(view):
@@ -831,9 +839,8 @@ def _ordered_or_unresolved(ids, nodes):
 # ]
 def _build_topology(view, deps):
     nodes = view.nodes_by_id
-    raw = ordered_children_kernel(nodes)
+    raw, children = ordered_children_kernel(nodes, defer=True)
     ranks = _ranks(view)
-    children = {parent: _ordered_or_unresolved(ids, nodes) for parent, ids in raw.items() if parent in nodes}
     return TopologyFacts(FactMap.from_items(children.items()),
                          FactMap.from_items((parent, tuple(ids)) for parent, ids in raw.items()),
                          FactMap.from_items((uid, _parent(node)) for uid, node in nodes.items()), ranks,

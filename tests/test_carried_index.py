@@ -227,7 +227,7 @@ def test_deferred_cells_keep_scoped_failure_type_text_and_recover(bad):
         # the local pure kernel is its single moved definition in production.
         from workflowy_mcp.cache_index import source_metrics_kernel, counts_kernel, ordered_children_kernel, _sort_children
         try:
-            ordered = {parent: _sort_children(ids, nodes) for parent, ids in ordered_children_kernel(nodes).items() if parent in nodes}
+            _raw, ordered = ordered_children_kernel(nodes)
             source_metrics_kernel(nodes, target, counts_kernel(nodes), ordered, {})
         except Exception as expected:
             with pytest.raises(type(expected)) as actual:

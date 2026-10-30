@@ -50,8 +50,7 @@ def _build_ordered_children(nodes_by_id):
         topology = index_facts(view, TOPOLOGY)
         if not topology.unresolved_parents:
             return topology.ordered
-    return {parent: _sort_children(ids, nodes_by_id)
-            for parent, ids in ordered_children_kernel(nodes_by_id).items() if parent in nodes_by_id}
+    return ordered_children_kernel(nodes_by_id)[1]
 
 
 def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
