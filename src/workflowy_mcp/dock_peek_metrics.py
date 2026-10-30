@@ -60,21 +60,25 @@ def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
         facts = index_facts(view, "sizes")
         topology = index_facts(view, TOPOLOGY)
         metrics = {}
+        def replay():
+            # Sorting this requested subtree precedes its postorder, just as
+            # in the original kernel (including a bad priority on a cycle).
+            scoped = {}
+            stack, seen = [root_id], set()
+            while stack:
+                key = stack.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                scoped[key] = _sort_children(topology.raw_children.get(key, ()), nodes_by_id)
+                stack.extend(reversed(scoped[key]))
+            return source_metrics_kernel(nodes_by_id, root_id, direct, scoped, {})
+        if not facts[root_id].resolved():
+            return replay()
         for uid in _postorder((root_id,), lambda key: ordered.get(key, ())):
             cell = facts[uid]
             if not cell.resolved() or isinstance(topology.children_for(uid), Unresolved):
-                # Sorting only this requested subtree preserves the accepted
-                # narrowed error scope for an unrelated bad comparator.
-                scoped = {}
-                stack, seen = [root_id], set()
-                while stack:
-                    key = stack.pop()
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    scoped[key] = _sort_children(topology.raw_children.get(key, ()), nodes_by_id)
-                    stack.extend(reversed(scoped[key]))
-                return source_metrics_kernel(nodes_by_id, root_id, direct, scoped, {})
+                return replay()
             metrics[uid] = cell.metrics()
         return metrics
     return source_metrics_kernel(nodes_by_id, root_id, direct, ordered, known)

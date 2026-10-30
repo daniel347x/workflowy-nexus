@@ -212,17 +212,17 @@ def test_empty_sentinel_does_not_advance_base():
     assert all(spec.base is None for spec in ci._FAMILIES.values())
 
 
-@pytest.mark.parametrize("bad", ["cycle", "surrogate", "priority"])
+@pytest.mark.parametrize("bad", ["cycle", "surrogate", "priority", "cycle-priority"])
 def test_deferred_cells_keep_scoped_failure_type_text_and_recover(bad):
-    broken = {"id": "bad", "parent_id": "bad" if bad == "cycle" else "bad-root", "note": "\ud800" if bad == "surrogate" else "x"}
-    if bad == "priority":
+    broken = {"id": "bad", "parent_id": "bad" if bad.startswith("cycle") else "bad-root", "note": "\ud800" if bad == "surrogate" else "x"}
+    if bad in ("priority", "cycle-priority"):
         broken["priority"] = 10 ** 1000
     v = view([{"id": "good", "name": "good"}, {"id": "bad-root"}, broken])
     equivalent(v)  # fresh/indexing must never raise
     with pinned(v) as nodes:
         expected_good = {"good": {"child_count": 0, "descendant_count": 0, "self_bytes": 4, "subtree_bytes": 4}}
         assert build_dock_peek_index(nodes, "good")[1] == expected_good
-        target = "bad" if bad == "cycle" else "bad-root"
+        target = "bad" if bad.startswith("cycle") else "bad-root"
         # Load the frozen original scoped definition in the RED harness too;
         # the local pure kernel is its single moved definition in production.
         from workflowy_mcp.cache_index import source_metrics_kernel, counts_kernel, ordered_children_kernel, _sort_children
