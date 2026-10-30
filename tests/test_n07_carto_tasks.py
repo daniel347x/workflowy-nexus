@@ -973,13 +973,14 @@ async def test_cached_export_projection_is_off_loop_and_keeps_pinned_aliases(tas
     observations = []
     original = etch._project_cached_export
 
-    def project(data, node_id):
+    def project(data, node_id, view):
         assert threading.get_ident() != loop_thread, "cached projection ran on loop"
         assert current_operation_cache(required=False) is None
         assert runtime.current_carto_job_context() is None and arbitrary.get() == "empty"
         assert mutation_locks.MUTATION_LOCK_STATE.get() is None
-        observations.append((data, node_id))
-        return original(data, node_id)
+        assert data is view.nodes_export, "worker did not receive the proven view"
+        observations.append((data, node_id, view))
+        return original(data, node_id, view)
 
     monkeypatch.setattr(etch, "_project_cached_export", project)
     try:
@@ -987,7 +988,8 @@ async def test_cached_export_projection_is_off_loop_and_keeps_pinned_aliases(tas
             before = snapshot.view
             selected_id = node_uuid(selected) if selected else None
             result = await etch.export_nodes_impl(env.client, node_id=selected_id)
-            assert observations == [(before.nodes_export, selected_id)]
+            assert observations == [(before.nodes_export, selected_id, before)]
+            assert observations[0][2] is before
             assert current_operation_cache().view is before
             assert env.client._cache_view_publisher.capture() is before
             if selected is None:
