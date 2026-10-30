@@ -8577,7 +8577,7 @@ _RESOLVE_NODE_TITLES_MAX_UUIDS = 500
 #   role=async _handle_resolve_node_titles(data, websocket),
 #   slice_labels=nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Browser-initiated correlated title lookup (action=resolve_node_titles, full UUIDs only, capped at 500 with truncated:true) used by the Slice groups drawer to show each group's root title. Reads names from the nodes-export cache and replies resolve_node_titles_result echoing request_id with titles[uuid]={title (split_name_and_tags, html-unescaped), name, exists, is_dock}. TASK-DISPATCHED because is_dock needs the nested Direction-A Dock-vocabulary read (_resolve_note_session_config); if that read fails is_dock is null and the titles still succeed.,
+#   comment=Correlated drawer title lookup queries only requested ids from the proven pinned export view; private exports keep their own list computation. Existing 500-item truncation request-id validation title/tag/entity formatting and best-effort nested Dock-vocabulary read are unchanged; no account-wide name scan for a small request.,
 # ]
 @_ws_cache_boundary("ws:resolve_node_titles")
 async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
@@ -8589,6 +8589,9 @@ async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
     Unknown UUIDs get ``exists: false`` and null title/name. ``is_dock`` is
     best-effort: ``None`` for every entry when the Dock vocabulary cannot be
     read from the tab.
+
+    The pinned export aliases its view: only requested ids are looked up.
+    A private export retains the original list membership/last-record rule.
     """
     import html as _html
 
@@ -8627,10 +8630,17 @@ async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
         export_data = await client.export_nodes(node_id=None, use_cache=True)
         wanted = set(uuids)
         names_by_id: dict[str, str] = {}
-        for n in export_data.get("nodes", []) or []:
-            nid = n.get("id")
-            if nid in wanted:
-                names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
+        _title_view = pinned_view(export_data)
+        if _title_view is not None:
+            for nid in wanted:
+                n = _title_view.nodes_by_id.get(nid)
+                if n is not None:
+                    names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
+        else:
+            for n in export_data.get("nodes", []) or []:
+                nid = n.get("id")
+                if nid in wanted:
+                    names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
 
         # Best-effort Dock vocabulary: the titles are the point, so a failed
         # nested config read degrades is_dock to None instead of failing.
