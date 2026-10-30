@@ -482,7 +482,27 @@ I0_SERVER_EVOLUTION = {"_promote_enumerate_subtree", "_anchor_point_promote_impl
 # each current docstring-free AST below, and re-derive `server:other
 # definitions` from historical 481c27e with them excluded — never from the
 # working tree.
-CARRIED_INDEX_SERVER_EVOLUTION = {"_node_set_completion_impl", "_node_ancestors_impl"}
+#
+# I2 identity routing + scoped heading facts: these existing top-level
+# definitions gained a carried-identity await or a pinned-view proof. Several
+# sat only in BEACON_PROGRAM_EVOLUTION (excluded from the aggregate, no pin) or
+# inside the aggregate itself, so none had an own algorithm pin. Admit each by
+# exact name here, pin its current docstring-free AST below, and re-derive the
+# aggregate from historical 481c27e with them excluded — never from the
+# working tree.
+CARRIED_INDEX_SERVER_EVOLUTION = {
+    "_node_set_completion_impl", "_node_ancestors_impl",
+    "_anchor_reserve_ap_core", "_beacon_check_impl", "_beacon_fix_impl",
+    "_beacon_map_refresh_impl", "_beacon_resolve_impl", "_beacon_snippet_impl",
+    "_beacon_sync_node_impl", "_build_lens_stage0_snapshot", "_glimpse_estate_impl",
+    "_glimpse_run_impl", "_glimpse_push_slice_to_modal", "_glimpse_read_modal",
+    "_handle_compile_slice_search", "_merge_slice_groups",
+    "_project_slice_base_tree_for_scoped_lightning",
+    "_lightning_rod_render_lens",
+    "_resolve_generic_node_handle_with_cache",
+    "_system_archives_mount_impl", "build_lightning_rod_registry",
+    "build_slice_group_registry", "render_stage2_filter_sort",
+}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -1149,24 +1169,47 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
-    "server:other definitions": "f14eb18ef9946bca49e8a40e1e58c91efc5d572f179f5a4372adc64608637cc3",
+    "server:other definitions": "d7046ae41913b1c99666cb9a0d2367a062641706bbae9fb6d133aee2ea742cda",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
     "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
-    "server:algorithm:_promote_enumerate_subtree": "7e5345f0864aa89b5b5848789296091801f6ca3da7b7079fa4cc1e9ba17862aa",
-    "server:algorithm:_anchor_point_promote_impl": "507c903b2e1761328568b321a0fda2ede5c37345401f0a42cc2732f382f47de3",
+    "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
+    "server:algorithm:_anchor_point_promote_impl": "37ddcf0a30b2e1dfc8bc59cf2060860d8ae2a6a6822817a6946e13e066e427e3",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
     "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
     "server:algorithm:_node_set_completion_impl": "207eba8e07a5ffef4b6c0f9d11aa73803e22b4da1ee1ab6420c32e31693a4dbf",
+    # I2 identity routing + scoped heading facts: current docstring-free ASTs of
+    # the definitions that newly await or query carried identity/topology facts.
+    "server:algorithm:_anchor_reserve_ap_core": "57a6f8b4d4fb82b8ed46ae6665e58d6c065d614335d36a421e9b5886df523d6b",
+    "server:algorithm:_beacon_check_impl": "ea1f8e03d65639884adba2a311accde17fa911d977faae562ee933571502ec53",
+    "server:algorithm:_beacon_fix_impl": "b99d5de89550591f2febbe38d442a71f95f02c707d058ac91413064e11896e06",
+    "server:algorithm:_beacon_map_refresh_impl": "5e5a2be30576e2899dc41e3c10b7a39990a69b974f90beff2a6d3aedc72161d5",
+    "server:algorithm:_beacon_resolve_impl": "373247ed4c1581e108efb44e0466630463f83ac60593a89ac71fb176a7b2d3fa",
+    "server:algorithm:_beacon_snippet_impl": "df1427b5ec40347f71e2e17b1b9e26c4e235671a84073141d4ea8e2d6e4e6a6d",
+    "server:algorithm:_beacon_sync_node_impl": "c21163891b640073152b9f7a4b9f4e40258b5e53f51189fc23dbae6b704399a9",
+    "server:algorithm:_build_lens_stage0_snapshot": "5a9cb508266c933d9f994a6c96e74e4f79789014a9d352309e6250f2fc0d4860",
+    "server:algorithm:_glimpse_estate_impl": "58ca4bc44d83cc7a58bd9e852fe96d7720c52cc4143718c4040f8cc0f33a5ed7",
+    "server:algorithm:_glimpse_run_impl": "3d33d8015fb4ef90db2b911c2405f1b2331d5ed08249fc53f927a51a033c4a40",
+    "server:algorithm:_glimpse_push_slice_to_modal": "768621dfe2d5c27ba0f4f5e24185c051f073ee5f0dc13f018886fdf359d09aec",
+    "server:algorithm:_glimpse_read_modal": "0bc98e504ec639eb046f414106a3b64eb2e924ee0353d87b67f001b1a563731a",
+    "server:algorithm:_handle_compile_slice_search": "ccd0bacebced26e1c9c24f28e135865e5caf71f1d8b095b8b53156645a3ce36f",
+    "server:algorithm:_merge_slice_groups": "2dda7728a32b136aba4218c7e2092d5d3faecb0f720d1c2692ec2afc5a61afb1",
+    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "0ec2e0f522b66550d380d6b83ed0a2500e82c6252bb2dc47fb267d06eddc2ad1",
+    "server:algorithm:_lightning_rod_render_lens": "07ab3355c981154268e32f1006fa038c19ee916564fb67c99cd2fe1aaff6c1af",
+    "server:algorithm:_resolve_generic_node_handle_with_cache": "464a67a463759e49debba270cd38f41b2604c4bb6e85518df8a883fe220b4faa",
+    "server:algorithm:_system_archives_mount_impl": "4c37022452b686a6f3486f69507db4c7948ec559eeb9be28ac2746f3fbfc5411",
+    "server:algorithm:build_lightning_rod_registry": "c1b9e0f24c5cf9f52278bda629d41d11e31356abc8a6c986eb5c541ac5854f59",
+    "server:algorithm:build_slice_group_registry": "caf01c7f207ec3ee86784bed7804b8523e42847cf4f0ba6597b75995c9af0b22",
+    "server:algorithm:render_stage2_filter_sort": "6cf3facbf684599ab65f4305eb524318a99bc32f8c412bd201641404e6987e24",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
-    "server:algorithm:_glimpse_root_uuid_from_cache": "4be4be6715b2dc17becf01241e6154d20270b08aea3ddc9ca97ee8f221668a07",
-    "server:algorithm:_glimpse_slice_group_from_cache": "1631e8eb57e0075cfc7b3f56721b4fddf6130bb8a695a40cae54538b96c9cc7c",
-    "server:algorithm:_handle_render_slice_modal": "a690516ef17292f940dfa6d9a93c6bb90fa650146d2798d96745bd1bb833143e",
-    "server:algorithm:_lightning_rod_from_cache": "8cafe96318304f81fdd778ee064cd43f0a6799c81d9ac717109c6b41eb507a4f",
-    "server:algorithm:_lightning_rod_render_symbols": "224c3b490119e5c98b6e43aedf8176e60ba04ed43eade7c63b4398a4c9a12245",
+    "server:algorithm:_glimpse_root_uuid_from_cache": "a4b92f4cc6de5945cbde2bf8263cdee0317343b29c1afb2059ad760dcbfeeadf",
+    "server:algorithm:_glimpse_slice_group_from_cache": "b07f2bf38c45d0f74110447cbc2a0521408042488db0dea12ee462868af5397d",
+    "server:algorithm:_handle_render_slice_modal": "bde3b9fbadc2919913c8d383b8cd8eb8e11890477f928eb5706e51f14634afdd",
+    "server:algorithm:_lightning_rod_from_cache": "d6a2a4b754e519c4cc9cce57b8405d2742911958a1fef47dd15913da4a2bbee8",
+    "server:algorithm:_lightning_rod_render_symbols": "86ffdc8b09164f042047a672eccb54e94ae738107a3f3d57729a87adfeb4d055",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",

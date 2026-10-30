@@ -46,7 +46,7 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
-from .cache_metrics import map_for_pinned_nodes
+from .cache_index import index_facts_async, pinned_view
 from .client.api_client_core import (
     _resolve_split_name_and_tags,
     _semantic_name_for_tag_merge,
@@ -56,6 +56,8 @@ from .client.api_client_nexus import (
     _anchor_target_guard_error,
     _classify_node_map_state,
     build_uuid_prefix_collisions,
+    load_nodes_by_id_from_cache,
+    prepare_identity_for_read,
     LeadingEmojiMutation,
     ProtectedNameViolation,
     _compose_protected_name,
@@ -5092,7 +5094,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
 #   role=async _handle_compile_slice_search(data, websocket),
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=WebSocket handler for the slice-group copy button (action=compile_slice_search). Browser-initiated correlated request (client-minted request_id). TASK-DISPATCHED (NOT inline) so it can do a NESTED Direction-A get_slice_group_config round-trip back to the ORIGINATING tab without deadlocking the single websocket_handler pump. Reads the live slice-group config from that tab, resolves the requested group_id (or active group), and compiles the Workflowy membership search string via the single Python compiler compile_slice_search_expression (#P -#P--deprecated OR ...). Replies compile_slice_search_result with request_id + expression.,
+#   comment=Task-dispatched slice-copy request keeps its correlated originating-tab config read and single membership-search compiler. Stored-root resolution borrows the pinned map and awaits identity instead of copying the account; expression errors reply fields and deprecated-tag checks are unchanged.,
 # ]
 @_ws_cache_boundary("ws:compile_slice_search")
 async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
@@ -5199,12 +5201,10 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
         # group's root_uuid + the cache map.
         root_uuid = str(chosen.get("root_uuid") or "").strip()
         try:
-            _all_nodes = client._get_nodes_export_cache_nodes() or []
-            _cache_by_id = {
-                str(n["id"]): n for n in _all_nodes if isinstance(n, dict) and n.get("id")
-            }
+            _cache_by_id = load_nodes_by_id_from_cache(client)
         except Exception:
             _cache_by_id = {}
+        await prepare_identity_for_read(_cache_by_id)
 
         # Stored config accepts short roots too; use the same stored-identity
         # seam as MCP renders before the exact variant-completeness guard.
@@ -6151,8 +6151,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply), plus render_lens{lens,query?} (the recursive LensSpec cell: one nested config read, the shared immutable Stage-0 snapshot + transport-free _project_render_lens_from_cache, derived-LCA rooting, and explicit empty artifact). All five modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.,
-#   Borrows the exact pinned ID map for reusable metrics; other lists retain their original rebuild.,
+#   comment=Shared cache-modal and row-rerender handler proves the pinned map and awaits identity before synchronous root/symbol queries. Existing slice raw Lightning and lens projections selection scope echoes configuration reads suppression rows focus and snapshot-vs-single behavior are unchanged; its heading producers are routed separately and private lists retain their own computation.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -6547,11 +6546,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # BOTH cells (the raw dump's member_all projection + the slice funnel)
         # AND by the render_symbols resolver below, so build it up front.
         all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_by_id = map_for_pinned_nodes(all_nodes)
-        if cache_by_id is None:
+        _index_view = pinned_view(all_nodes)
+        if _index_view is not None:
+            cache_by_id = _index_view.nodes_by_id
+        else:
             cache_by_id = {
                 str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
             }
+        await prepare_identity_for_read(cache_by_id)
         if is_lightning:
             if group_id:
                 await _reply({
@@ -16110,7 +16112,7 @@ async def _resolve_mutator_node_id(
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.,
+#   comment=Generic non-symbol boundary resolves against one captured map after awaiting its heavy identity facts. UUID-first AP fallback ambiguity stops optional pass-through errors archive-aware misses limiter framing and the returned map are unchanged; no account copy or API refresh.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
     node_id: str,
@@ -16149,12 +16151,17 @@ async def _resolve_generic_node_handle_with_cache(
         archive_miss,
         ap_miss_hint,
     )
-    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    from .client.api_client_nexus import (
+        load_nodes_by_id_from_cache, prepare_identity_for_read,
+        resolve_uuid_or_anchor_point_handle,
+    )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
-        outcome = resolve_uuid_or_anchor_point_handle(candidate, client=client)
+        resolution_map = load_nodes_by_id_from_cache(client)
+        await prepare_identity_for_read(resolution_map)
+        outcome = resolve_uuid_or_anchor_point_handle(candidate, resolution_map)
         if _rate_limiter:
             _rate_limiter.on_success()
     except Exception as e:  # noqa: BLE001
@@ -17537,7 +17544,7 @@ def _archives_mount_error(message: str) -> dict:
 #   role=⚡ _system_archives_mount_impl(archive, parent_handle),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=system.archives.mount (§U3.2 D5, §5.11): set or clear ONE archive's mount_parent_id — the parent its root is planted under when the parent it was exported from is gone. Resolves the parent LIVE first (the ONE shared resolver; a unique live AP-ID match and a live clean-prefix/exact UUID match always win — Chain-1 W3/F4: a shave is told from the resolution OUTCOME via uuid_resolution_was_shave, never from string inequality, so an AP-ID input is never misclassified), else through the store's active overlay (an archived parent is allowed); only an ACTUAL corrective UUID shave is eligible for the exact-archive exception (the store's exact_only lookup); refuses per §5.11 (no such file, unreadable, whole-vault, parent nowhere, parent inside the archive, mounting would close a cycle) with NOTHING written; otherwise the ONE sanctioned write — with_mount_parent (nodes and nodes_sha256 untouched) through the format authority, parse-back verified, written atomically, read back byte-identical or reported UNVERIFIED. Returns {success, archive, mount_parent_id, previous_mount_parent_id, verified: true}.,
+#   comment=Archive mount awaits identity on its captured live map before shared parent resolution. Existing live-first precedence corrective-shave classification exact-archive exception mount refusals format-authority write and parse/readback verification are unchanged; archive discovery and composition remain the store's concern.,
 # ]
 async def _system_archives_mount_impl(
     archive: str, parent_handle: "str | None" = None
@@ -17595,6 +17602,7 @@ async def _system_archives_mount_impl(
             live_nodes = load_nodes_by_id_from_cache(current_operation_cache())
         except Exception:  # noqa: BLE001 - fall through to the overlay leg
             live_nodes = {}
+        await prepare_identity_for_read(live_nodes)
         resolved = resolve_uuid_or_anchor_point_handle(supplied, live_nodes)
         live_uuid = (
             str(resolved["resolved_uuid"]) if resolved.get("resolved_uuid") else None
@@ -18511,7 +18519,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared cache-sourced STAGE-2 presentation tail: delegates sort/since/count preparation, optional matching-node cap, then materializes and composes Markdown or UUID preview with occurrence-exact focus, source metrics, chronological/deprecated/lens policies. ONE _build_modal_rows call per final scope root supplies canonical whole-list identities plus cache_by_id timestamps even on focused renders. Successful in-memory Markdown privately carries the SAME resolved spec to the opt-in public shaper; legacy public returns scrub it. source_meta/advisory and file-summary behavior remain unchanged. Repository view projects after prepare/cap and writes its clean document D (never the advisory); no membership/config/root resolution lives here.,
+#   comment=Shared Stage-2 tail validates the original metric root before presentation early returns then asks counts sizes and global collision groups only for ids of the final canonical-row forest. Sort/since/cap focus materialization scaffold/body policies scope rows public shaping file/advisory behavior and errors are unchanged; no account-sized heading-fact copy.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -18577,6 +18585,16 @@ def render_stage2_filter_sort(
         The caller folds the ``ancestor_notes`` opt-out; nothing else passes
         it (byte-identical elsewhere).
 
+    HEADING FACTS (I2 M02): the three once-per-render maps this tail hands the
+    materializer's policy and the composer -- direct child counts (▸N),
+    four-field source metrics (▸/desc/self/tree) and the 8-hex collision index
+    -- are scoped to exactly the ids the finished forest displays, so the
+    render pays for its own scope and not for the whole account. The
+    authorities are unchanged (per-target count query; the metrics aggregator
+    with ``node_ids``; collisions with ``for_ids``, uniqueness still global),
+    so a displayed heading's fields are byte-identical to the account-shaped
+    call it replaces.
+
     Knows NOTHING about slice-group config or root_uuid resolution.
     Canonical rows retain the whole sorted/since-pruned scope even on focus;
     cache_by_id supplies their timestamps. Successful in-memory Markdown
@@ -18589,43 +18607,22 @@ def render_stage2_filter_sort(
     as_markdown = bool(spec.as_markdown)
     suppress_metadata = bool(spec.as_markdown)
     headings_only = bool(spec.headings_only)
-    from .node_child_counts import build_direct_child_counts
-
-    direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
-    # END-OF-LINE METADATA ([ap:UH0UOU]): the four-field headings vocabulary
-    # rides the SAME once-per-render channel as the child counts -- the ONE
-    # source-metrics aggregator over this render's top-level root, from the
-    # same pinned cache map, so every cache-sourced GLIMPSE surface (run,
-    # slice_group render/sift, Lightning render_tags/render_search, dock
-    # render, estates) carries dock.peek's ▸/desc/self/tree heading metrics.
-    from .dock_peek_metrics import build_render_source_metrics
-
-    source_metrics = (
-        build_render_source_metrics(
-            cache_by_id,
-            [
-                str(final_subtree.get("id") or final_subtree.get("uuid") or "")
-            ]
-            if isinstance(final_subtree, dict)
-            else [],
-        )
-        if headings_only
-        else None
-    )
-    # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3): the collision index
-    # rides the SAME channel as the child counts (built once per render from
-    # the same pinned cache map) so an ambiguous 8-hex heading id is
-    # lengthened just enough to be unique; the full_uuids opt-in skips it and
-    # prints full UUIDs instead. Both reach the composer via the materializer's
-    # RenderPolicy.
+    # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3): the full_uuids opt-in
+    # prints full UUIDs instead, so the collision index is not built at all.
     _full_uuid_headings = bool(getattr(spec, "full_uuids", False))
-    from .client.api_client_nexus import build_uuid_prefix_collisions
-
-    _uuid_prefix_collisions = (
-        build_uuid_prefix_collisions(cache_by_id)
-        if headings_only and not _full_uuid_headings
-        else None
+    # Keep the original root failure before sort/since/focus early returns.
+    # An empty selection validates that cell without owning its descendants.
+    _metric_roots = (
+        [str(final_subtree.get("id") or final_subtree.get("uuid") or "")]
+        if isinstance(final_subtree, dict) else []
     )
+    if headings_only:
+        from .dock_peek_metrics import build_render_source_metrics
+
+        build_render_source_metrics(cache_by_id, _metric_roots, node_ids=())
+    direct_child_counts: dict[str, int] | None = None
+    source_metrics: dict[str, dict[str, int]] | None = None
+    _uuid_prefix_collisions: dict[str, list[str]] | None = None
     since = spec.since or None
     root_uuid = spec.root_uuid or ""
     # sort_by_internal() translates the wire 'none' <-> internal None.
@@ -18914,6 +18911,51 @@ def render_stage2_filter_sort(
         except (TypeError, ValueError, NameError):
             _mat_focus["occurrence"] = 0
 
+    # Facts cover the canonical row forest after sort/since/cap, not merely
+    # the focused body. Counts/sizes include all source descendants; collision
+    # groups retain global uniqueness for only the displayed prefixes.
+    if headings_only:
+        # Depth-first, document order, deduped: the requested ids ARE the
+        # render's own forest, so this walk never touches the cache map.
+        _fact_ids: list[str] = []
+        _fact_seen: set[str] = set()
+        _fact_pending: list[Any] = [
+            _node for _node in reversed(_sorted_nodes) if isinstance(_node, dict)
+        ]
+        while _fact_pending:
+            _fact_node = _fact_pending.pop()
+            _fact_node_id = str(
+                _fact_node.get("id") or _fact_node.get("uuid") or ""
+            )
+            if _fact_node_id and _fact_node_id not in _fact_seen:
+                _fact_seen.add(_fact_node_id)
+                _fact_ids.append(_fact_node_id)
+            _fact_children = _fact_node.get("children")
+            if isinstance(_fact_children, list):
+                _fact_pending.extend(
+                    _child for _child in reversed(_fact_children)
+                    if isinstance(_child, dict)
+                )
+        from .node_child_counts import direct_child_count
+
+        _scoped_counts: dict[str, int] = {}
+        for _fact_id in _fact_ids:
+            _fact_count = direct_child_count(cache_by_id, _fact_id)
+            if _fact_count is not None:
+                _scoped_counts[_fact_id] = _fact_count
+        direct_child_counts = _scoped_counts
+        from .dock_peek_metrics import build_render_source_metrics
+
+        source_metrics = build_render_source_metrics(
+            cache_by_id, _metric_roots, node_ids=_fact_ids,
+        )
+        if not _full_uuid_headings:
+            from .client.api_client_nexus import build_uuid_prefix_collisions
+
+            _uuid_prefix_collisions = build_uuid_prefix_collisions(
+                cache_by_id, for_ids=_fact_ids
+            )
+
     _rv_document: str | None = None
     preview_tree = None
     preview_markdown = None
@@ -19159,8 +19201,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid: the content-return originator of a raw-dump render. NO WebSocket at all (not even the tab-agnostic slice-group config read) -- it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED resolve_uuid_or_anchor_point_handle (UUID exact -> unique prefix -> [ap:CORE] AP-ID; multi -> did-you-mean; none -> cache-miss error), builds ONE RenderProjectionSpec (kind raw_root) so STAGE-1 admission (exclude_completed) is read off the spec, projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3/4), then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. An optional boundary_predicate applies the descend_policy='stop_at_child_anchors' traversal. recursive ([ap:EPR86W] part a) is the depth leg: False walks the root + its DIRECT children only (max_depth=1 through the ONE shared walker; the boundary is moot under the cap, as on dock.peek). This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.,
-#   Borrows the exact pinned ID map for reusable metrics; other lists retain their original rebuild.,
+#   comment=Cache-only raw-root GLIMPSE proves the pinned map and awaits identity before unchanged UUID/AP resolution; headings await sizes before the scoped Stage-2 tail. Shared Stage-1 member_all admission boundary and recursive depth semantics spec errors source metadata and no-WebSocket behavior are unchanged; private lists retain their own computation.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -19266,11 +19307,14 @@ async def _glimpse_root_uuid_from_cache(
                 "workflowy_refresh_nodes_export_cache and retry."
             ),
         }
-    cache_by_id = map_for_pinned_nodes(all_nodes)
-    if cache_by_id is None:
+    _index_view = pinned_view(all_nodes)
+    if _index_view is not None:
+        cache_by_id = _index_view.nodes_by_id
+    else:
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+    await prepare_identity_for_read(cache_by_id)
 
     # Prefix-tolerant resolution via the shared UUID-OR-AP-ID helper: root_uuid
     # scopes a GENERIC Workflowy node, so it accepts either a UUID (exact or
@@ -19373,6 +19417,8 @@ async def _glimpse_root_uuid_from_cache(
     # ONE spec drives BOTH the render_scope echo (above) AND the shared render
     # tail (below). No render-request scalar crosses into the tail -- the
     # opaque spec carries them all.
+    if _raw_spec.headings_only and _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     return render_stage2_filter_sort(
         spec=_raw_spec,
         final_subtree=subtree,
@@ -20077,8 +20123,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=The MCP-return render_symbols cell over the SHARED _project_render_symbols_from_cache resolve->scope->suppress->bucket->LCA core and the ONE render tail. tier (54e8356f(ii), MCP-return ONLY) swaps each rendered member's note for a fenced body via _apply_render_symbols_tier + snippet_view.render_symbol_tier_note: 'slice' (default) unchanged; 'metadata' exactly the snippet size header (the ONE format_snippet_header format); 'context' comment + def + first context_lines lines + a trailer pointing at the rest. The parameter never enters the lightning selection / spec blob, so the docked-modal and push paths cannot see it; headings_only/output_file are refused with a non-slice tier, and a failed disk read keeps the member's original note plus a WARNING section.
-#   Borrows the exact pinned ID map for reusable metrics; other lists retain their original rebuild.,
+#   comment=MCP-return render_symbols proves its pinned map and awaits identity before the shared resolution scope suppression bucket and LCA core; headings await sizes before the scoped tail. Slice metadata/context tiers spec isolation disk-read warnings and output restrictions are unchanged; private lists keep their own computation.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -20231,11 +20276,14 @@ async def _lightning_rod_render_symbols(
                 "workflowy_refresh_nodes_export_cache and retry."
             ),
         }
-    cache_by_id = map_for_pinned_nodes(all_nodes)
-    if cache_by_id is None:
+    _index_view = pinned_view(all_nodes)
+    if _index_view is not None:
+        cache_by_id = _index_view.nodes_by_id
+    else:
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+    await prepare_identity_for_read(cache_by_id)
 
     # ---- Resolve the passed root(s) prefix-tolerantly --------------------
     # Layer-1 UUID/AP-ID primitive. Imported LOCALLY here, exactly like every
@@ -20437,6 +20485,8 @@ async def _lightning_rod_render_symbols(
     # (output_file is an I/O sink, not a spec field). REPOSITORY VIEW (§6.4):
     # under the view the report is never appended, so the tail's ONE write
     # site delivers the document and this caller's own write is skipped.
+    if _symbols_spec.headings_only and _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     result = render_stage2_filter_sort(
         spec=_symbols_spec,
         final_subtree=final_subtree,
@@ -21101,7 +21151,7 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=MergeSliceGroups ORCHESTRATOR (Phases A-G of the goal spec + the MRGAMD amendment layer). Mirrors _lightning_rod_mutate_tags in shape (phases, structured returns, complete reporting). Steps: (0) resolve config (postfix words + global-never + groups list) + cache; (1) resolve each group ref to (root_uuid, active_prefixes) -- named via _resolve_slice_group_handle, dynamic via resolve_uuid_or_anchor_point_handle + normalize_slice_group_tags; (2) PHASE A per-group leaf sets via build_stage1_base_tree + collect_effective_slice_leaf_ids; (3) PHASE B combine (union/intersection; empty -> loud error, Ruling 1); (4) PHASE C LCA via compute_lca_from_cache (None -> vault root, Ruling 2); (5) A4 bidirectional safety checks (reverse-prefix against existing prefixes + global-never stem collision); (6) PHASES D+E tag plan via compute_merge_tag_plan; (7) A3.2 congruent-residue pre-mutation check via find_tag_family_collisions against the planned node set; (8) A7 pre-mutation DRY-RUN via build_merge_overlay_cache + simulate_merge_projection (spine reproducibility refusal A6); (9) PHASE F apply via Q4 _lightning_rod_mutate_tags (the SAME asynchronous retry pipeline -- no new transport); (10) A3.4 post-mutation verification via verify_merge_projection; (11) PHASE G persist via create_slice_group (gated on exact completion + verification; idempotent A3.5; non-fatal Ruling 5). target_tab is an ORCHESTRATOR arg (transport routing), NOT a spec field (A10).,
+#   comment=Merge orchestrator borrows its captured and post-write pinned maps instead of copying account records and awaits identity before initial handle resolution. Existing leaf-set combination LCA tag planning private simulations collision checks mutation verification persistence reporting and transport routing are unchanged; policy walkers are routed separately.,
 # ]
 async def _merge_slice_groups(
     *,
@@ -21138,9 +21188,11 @@ async def _merge_slice_groups(
                 "workflowy_refresh_nodes_export_cache and retry."
             ),
         }
-    cache_by_id: dict[str, dict[str, Any]] = {
+    _merge_view = pinned_view(all_nodes)
+    cache_by_id = _merge_view.nodes_by_id if _merge_view is not None else {
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
+    await prepare_identity_for_read(cache_by_id)
 
     _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
     _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
@@ -21540,10 +21592,7 @@ async def _merge_slice_groups(
         # dict, so the pre-mutation cache_by_id still points at the stale
         # pre-tag node dicts and verification would always mismatch.
         try:
-            _fresh_nodes = client._get_nodes_export_cache_nodes() or []
-            cache_by_id = {
-                str(n["id"]): n for n in _fresh_nodes if isinstance(n, dict) and n.get("id")
-            }
+            cache_by_id = load_nodes_by_id_from_cache(client)
         except Exception as e:  # noqa: BLE001
             verification_block["post_mutation"] = {
                 "ran": False,
@@ -22030,8 +22079,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. The traversal pair rides the shared selection fragment ([ap:EPR86W] 4b): descend_policy builds the anchor-boundary predicate for all three render modes, and recursive=False is refused LOUDLY here -- a Lightning Rod selection is defined by its predicate over the whole scope, so a depth cap would silently change membership (render_symbols and the mutation modes dispatch above and never carry the flag). Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.,
-#   Borrows the exact pinned ID map for reusable metrics; other lists retain their original rebuild.,
+#   comment=Lightning gather/tags/search orchestrator proves the pinned map and awaits identity before shared root resolution; headings await sizes before the scoped tail. Existing predicates match_scope scope echo Dock boundary recursive guards and the optional full slice-postfix funnel are unchanged; gather remains a tag outline with no render and private lists compute on their own data.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -22328,11 +22376,14 @@ async def _lightning_rod_from_cache(
                 "workflowy_refresh_nodes_export_cache and retry."
             ),
         }
-    cache_by_id = map_for_pinned_nodes(all_nodes)
-    if cache_by_id is None:
+    _index_view = pinned_view(all_nodes)
+    if _index_view is not None:
+        cache_by_id = _index_view.nodes_by_id
+    else:
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+    await prepare_identity_for_read(cache_by_id)
 
     # Root resolution via the shared UUID-OR-AP-ID resolver (UUID exact ->
     # unique prefix -> [ap:CORE] AP-ID; NO source-code symbol). Lightning Rod's
@@ -22691,6 +22742,8 @@ async def _lightning_rod_from_cache(
                 output_file=output_file,
                 source_meta=_source_meta,
             )
+    if _render_spec.headings_only and _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     return render_stage2_filter_sort(
         spec=_render_spec,
         final_subtree=final_subtree,
@@ -22714,8 +22767,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a sink aimed at a stored root that names a visible archived node raises the §5.3.2 archived_node_read_only refusal before any render/file work. Chain-2 r1 (F1): with NO override, the EFFECTIVE STORED root itself resolves through the SAME shared composite resolve_uuid_or_anchor_point_handle the override root gets (live legs first, then the archive legs — the fallback gate and record_archive_served ride inside it), so an exported-and-deleted stored root is served by the automatic fallback re-run (banner + provenance via the finalizer) and an include-mode run records the archive answer; a live stored root resolves to itself unchanged, and an unknown one stays unresolved for the Stage-1 absent-root branch (today's error, sink refusal intact). Chain-2 r2 (R1): a SHAVED corrective match of the stored root is REJECTED, never adopted — the stored identity and the pre-r1 miss policy are preserved (uuid_resolution_was_shave classifies the outcome; the speculative correction echo is surgically discarded; the raw root falls to the absent-root branch) — while an exact archived record still beats a shave upstream (E2) and keeps the archive repair. No second resolver and no per-carrier banner copy: the lens group atom's inherited root shares this exact seam via lens_engine._resolve_root.,
-#   Borrows the exact pinned ID map for reusable metrics; other lists retain their original rebuild.,
+#   comment=Cache slice-group origin proves its pinned map and awaits identity before unchanged stored/override-root resolution; headings await sizes before the scoped Stage-2 tail. Shared four-phase slice policy curated pivot saved sort scope echo archive precedence sink guard and rejection of corrective stored-root shaves are unchanged; private lists keep their own computation.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -22890,11 +22942,14 @@ async def _glimpse_slice_group_from_cache(
                 "workflowy_refresh_nodes_export_cache and retry."
             ),
         }
-    cache_by_id = map_for_pinned_nodes(all_nodes)
-    if cache_by_id is None:
+    _index_view = pinned_view(all_nodes)
+    if _index_view is not None:
+        cache_by_id = _index_view.nodes_by_id
+    else:
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+    await prepare_identity_for_read(cache_by_id)
 
     # 3b) ROOT_UUID OVERRIDE (the COMBINED slice_group+root_uuid mode). When an
     #     override was supplied, it REPLACES the group's stored default root as
@@ -23153,6 +23208,8 @@ async def _glimpse_slice_group_from_cache(
     _pruned_zombies = int((_prune_meta or {}).get("pruned_zombie_count") or 0)
     if _pruned_zombies:
         _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
+    if _slice_spec.headings_only and _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
     return render_stage2_filter_sort(
         spec=_slice_spec,
         final_subtree=final_subtree,
@@ -23174,7 +23231,7 @@ async def _glimpse_slice_group_from_cache(
 #   id=slice-groups@_glimpse_push_slice_to_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Chain-1 W4 (F5): the funnel's resolve-HERE-before-the-round-trip doctrine now covers the render_lens cell's atom roots too -- a root naming a visible archived node raises the §5.3.2 archived_node_read_only refusal (the docked modal never serves archives), so a push can never ack success and then fail tab-side. Chain-1 r2 (R2-W2): the resolve-HERE doctrine now covers every indirect selection as well -- a render_lens GROUP atom pre-flights its group's STORED root (an explicit root_handle override is the target and wins; a bare group atom rides the stored default, so a recursive merged lens cannot hide an archived effective root), the render_symbols cell resolves its roots and runs its items through the SHARED _resolve_lightning_rod_symbol_items_from_cache router (live legs first; an archived root or item refuses before any command; items still ride verbatim per D5), and the direct slice-group cell resolves the chosen group's STORED root when no override root is present. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
+#   comment=Push-to-modal preflight borrows exact pinned maps for lens symbol group and raw roots and awaits identity before shared handle queries; no account-map copies. Resolve-before-round-trip archived-target rules group overrides supplied sort/since apply_slice_in_dock frame tab ack and watcher semantics are unchanged; this remains a command rather than a returned document.,
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
@@ -23359,13 +23416,10 @@ async def _glimpse_push_slice_to_modal(
             from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
             try:
-                _lens_cache = {
-                    str(n["id"]): n
-                    for n in (client._get_nodes_export_cache_nodes() or [])
-                    if isinstance(n, dict) and n.get("id")
-                }
+                _lens_cache = load_nodes_by_id_from_cache(client)
             except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
                 _lens_cache = {}
+            await prepare_identity_for_read(_lens_cache)
             _lens_groups: list | None = None
             for _atom_path, _atom in iter_lens_atoms(_llens):
                 _atom_root = str(getattr(_atom, "root_handle", "") or "").strip()
@@ -23473,13 +23527,10 @@ async def _glimpse_push_slice_to_modal(
             from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
             try:
-                _lsyms_cache = {
-                    str(n["id"]): n
-                    for n in (client._get_nodes_export_cache_nodes() or [])
-                    if isinstance(n, dict) and n.get("id")
-                }
+                _lsyms_cache = load_nodes_by_id_from_cache(client)
             except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
                 _lsyms_cache = {}
+            await prepare_identity_for_read(_lsyms_cache)
             _lsyms_roots_resolved: list[str] = []
             for _lroot in _lroots:
                 _lroot_handle = resolve_uuid_or_anchor_point_handle(
@@ -23573,13 +23624,10 @@ async def _glimpse_push_slice_to_modal(
             _stored_root = str(chosen.get("root_uuid") or "").strip()
             if _stored_root:
                 try:
-                    _grp_cache = {
-                        str(n["id"]): n
-                        for n in (client._get_nodes_export_cache_nodes() or [])
-                        if isinstance(n, dict) and n.get("id")
-                    }
+                    _grp_cache = load_nodes_by_id_from_cache(client)
                 except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
                     _grp_cache = {}
+                await prepare_identity_for_read(_grp_cache)
                 _stored_handle = _resolve_stored_slice_group_root(
                     _stored_root, _grp_cache
                 )
@@ -23626,10 +23674,11 @@ async def _glimpse_push_slice_to_modal(
                     "workflowy_refresh_nodes_export_cache and retry."
                 ),
             }
-        _cache_by_id = {
-            str(n["id"]): n for n in all_nodes
-            if isinstance(n, dict) and n.get("id")
+        _push_view = pinned_view(all_nodes)
+        _cache_by_id = _push_view.nodes_by_id if _push_view is not None else {
+            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+        await prepare_identity_for_read(_cache_by_id)
         _rh = resolve_uuid_or_anchor_point_handle(_root_in, _cache_by_id)
         if _rh.get("resolved_uuid"):
             resolved_root = str(_rh["resolved_uuid"])
@@ -24312,7 +24361,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod. Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- the one-way collapse of the slice, NEVER re-laundered into a durable spec. STAGE-1 POLICY THREADING (post-Sol-audit Finding 3): spec.exclude_completed and spec.descend_policy's shared anchor boundary now reach the projection -- they were silently dropped before, so a frozen scope's Scoped re-projection could surface completed nodes and descend through child anchors the original render excluded.,
+#   comment=Scoped Lightning slice-base projection borrows the pinned map and awaits identity before slice-root queries instead of copying the account. Existing raw/slice Stage-1 funnels completed and Dock-boundary seals config reads typed (tree,error) outcomes and one-way ephemeral DOM-capture projection are unchanged; no new renderer or durable selection.,
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -24412,10 +24461,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
                 "error_type": "scoped_lightning_bad_base_spec",
             }
         try:
-            all_nodes = client._get_nodes_export_cache_nodes() or []
-            cache_by_id = {
-                str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-            }
+            cache_by_id = load_nodes_by_id_from_cache(client)
             tree = build_slice_subtree_from_cache(
                 cache_by_id, raw_root, [], member_all=True,
                 exclude_completed=spec.exclude_completed,
@@ -24510,10 +24556,8 @@ async def _project_slice_base_tree_for_scoped_lightning(
     global_never_expand = _operands["global_never_expand"]
 
     try:
-        all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_by_id = {
-            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-        }
+        cache_by_id = load_nodes_by_id_from_cache(client)
+        await prepare_identity_for_read(cache_by_id)
         from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
         _root_handle = (
@@ -25663,7 +25707,7 @@ async def _glimpse_dispatch_dom_capture(
 #   id=slice-groups@_glimpse_read_modal,
 #   slice_labels=nexus--md-preview,live-dom,
 #   kind=ast,
-#   comment=THE render_spec="modal" path -- the primary 'GLIMPSE what I'm looking at in the docked modal' capability. Issues ONE Direction-A get_current_modal_render_spec WS query to the target tab via the generic _ws_request_response rail (request_id correlation; the tab answers from its OWN dockedSliceContext.render_spec + selected-row triple -- a LEAF query, NO nested back-to-tab round trip, so NO deadlock-note applies). Deserializes the reply's render_spec blob into a RenderProjectionSpec via from_render_spec_blob (the SAME normalizer every entry point uses), applies UUID prefix-grace to every UUID in the spec (root + focus triple) via _grace_resolve_spec_uuids against the /nodes-export cache, then dispatches by kind through _glimpse_dispatch_spec -> the existing focused-projection helpers. DETERMINISTIC end-to-end: the agent types ZERO UUIDs (the blob comes from the tab's own server-adopted scope), and SERVER code (not the agent) deserializes + re-projects, so this is the (b)-variant architecture Dan chose -- the Python composer stays the sole renderer, no client-string round-trips through the server. Fails loudly if the tab has no cache-sourced render to report (success:false + a clear message telling the human to Apply a slice / push a scope first).,
+#   comment=Modal readback keeps its one correlated spec query and shared normalizer grace focus and dispatch funnel. Grace borrows the exact pinned map and awaits identity instead of copying account records; no-scope teaching errors spec overrides output bytes and the sole Python composer are unchanged.,
 # ]
 async def _glimpse_read_modal(
     *,
@@ -25894,10 +25938,8 @@ async def _glimpse_read_modal(
     # came from the tab's own server-adopted scope -- but the SAME hardening the
     # pasted-blob path relies on, applied through one code path).
     try:
-        all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_by_id = {
-            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-        }
+        cache_by_id = load_nodes_by_id_from_cache(client)
+        await prepare_identity_for_read(cache_by_id)
         spec = _grace_resolve_spec_uuids(spec, cache_by_id)
     except Exception:
         # Cache unavailable -> skip grace (the downstream helpers surface their
@@ -26836,7 +26878,7 @@ async def _glimpse_estate_render_entry(
 #   id=saved-tabs@estate-verb,
 #   slice_labels=nexus--mcp-api,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork. Chain 1 r2 (WO [ap:4Q3LQV] W1): under repository_view the estate delivers the ONE coherence advisory authority's warning on its own reply -- the canonical line on the screen (text adapter on the document part, below the composed '> ' lines) and the structured key on the successful file acknowledgement -- while every file byte and assembled D stays clean; applicability rides the operation's captured status and is byte-identical when clean or with the flag off.,
+#   comment=Estate OUTPUT awaits identity on its captured map before shared simple-form interpretation. Dock-first role choice one live note read nonnesting entries the existing dispatch funnel alias/title headings scope echoes per-entry failures view/file/tabs semantics and coherence-advisory delivery are unchanged.,
 # ]
 async def _glimpse_estate_impl(
     *,
@@ -26929,6 +26971,7 @@ async def _glimpse_estate_impl(
         cache_by_id = _anchor_cache_by_id()
     except Exception:
         cache_by_id = {}
+    await prepare_identity_for_read(cache_by_id)
     groups = None
     vocabulary = None
     node_uuid = node_name = ""
@@ -27332,7 +27375,7 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 #   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
 #   slice_labels=nexus--md-preview,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=GLIMPSE ingress: modal sentinel then simple/formal grammar and the existing spec/grace/view-override/push/render path. Threads include_rows only to the public shaper: successful in-memory Markdown can carry canonical rows and the SAME resolved projection spec beside the finalized legacy string. Absent/false and full/UUID/file/push/error returns stay unchanged. Raw recursive=False uses the ONE walker's max_depth=1; slice/live-DOM depth caps remain refused.,
+#   comment=GLIMPSE ingress awaits identity before captured-map simple-form interpretation then keeps the modal grammar spec grace view-override push and render path. Canonical include_rows projection scope recursive-depth rules defaults errors file/full returns and the public shaper are unchanged.,
 # ]
 async def _glimpse_run_impl(
     output_file: str | None = None,
@@ -27853,6 +27896,7 @@ async def _glimpse_run_impl(
         if form.form == "bare_handle" or form.root is not None:
             try:
                 nodes = _anchor_cache_by_id()
+                await prepare_identity_for_read(nodes)
                 groups = (await _resolve_slice_group_config(target_tab))[0] if form.form == "bare_handle" else []
                 vocabulary = await _read_anchor_dock_vocabulary(target_tab) if form.form == "bare_handle" or form.requires_dock else None
                 form, role = _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, inside_note=False)
@@ -27900,10 +27944,8 @@ async def _glimpse_run_impl(
         # helpers surface their own errors).
         try:
             _client = get_client()
-            _all_nodes = _client._get_nodes_export_cache_nodes() or []
-            _cache_by_id = {
-                str(n["id"]): n for n in _all_nodes if isinstance(n, dict) and n.get("id")
-            }
+            _cache_by_id = load_nodes_by_id_from_cache(_client)
+            await prepare_identity_for_read(_cache_by_id)
             _spec = _grace_resolve_spec_uuids(_spec, _cache_by_id)
         except Exception:
             pass
@@ -34430,6 +34472,7 @@ def generate_ap_core(existing_check: Callable[[str], bool], tries: int = 8) -> s
 #   role=_anchor_reserve_ap_core,
 #   slice_labels=nexus--anchors,
 #   kind=ast,
+#   comment=Reserves AP cores using the carried identity core posting for the live uniqueness proof with its heavy carry awaited before the allocation lock. The existing admission gate archived-core reservation process-local sets and collision replies are unchanged.,
 # ]
 async def _anchor_reserve_ap_core(
     requested: str,
@@ -34465,6 +34508,9 @@ async def _anchor_reserve_ap_core(
 
     archived_cores = get_archive_store().all_ap_cores()
 
+    from .client.api_client_nexus import prepare_identity_for_read
+
+    await prepare_identity_for_read(nodes_by_id)
     async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
         def _exists(core: str) -> bool:
             if (
@@ -37464,25 +37510,28 @@ def _promote_enumerate_subtree(
 ) -> list[dict[str, Any]]:
     """Pure: the derivative copy's source node list in document order.
 
-    Uses the metrics owner's priority-ordered topology without byte sizing;
-    reachable cycles keep the same loud error, even behind completed nodes.
+    Queries the metrics owner's carried priority-ordered child buckets without
+    byte sizing; private maps build their own topology once. Reachable cycles
+    keep the same loud error, even behind completed nodes.
     ``children=False`` yields the root alone.
     Completed descendants are skipped (with their subtrees) unless
     ``include_completed``; the root is always included. Each entry is
     ``{"uuid", "parent", "depth", "completed"}``.
     """
-    from .dock_peek_metrics import _build_ordered_children
+    from .dock_peek_metrics import _build_ordered_children, children_for_parent
     from .f8_slice_policy import _node_is_completed
 
     if root_id not in nodes_by_id:
         raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
-    ordered = _build_ordered_children(nodes_by_id)
+    ordered = _build_ordered_children(nodes_by_id) if pinned_view(nodes_by_id) is None else None
+    def child_ids(parent_id):
+        return children_for_parent(nodes_by_id, parent_id) if ordered is None else ordered.get(parent_id, ())
     out: list[dict[str, Any]] = [{
         "uuid": root_id, "parent": None, "depth": 0,
         "completed": _node_is_completed(nodes_by_id.get(root_id) or {}),
     }]
     seen = {root_id}
-    stack = [(child, root_id, 1, not children) for child in reversed(ordered.get(root_id, ()))]
+    stack = [(child, root_id, 1, not children) for child in reversed(child_ids(root_id))]
     while stack:
         node_id, parent, depth, excluded = stack.pop()
         if node_id in seen:
@@ -37495,7 +37544,7 @@ def _promote_enumerate_subtree(
         excluded = excluded or (completed and not include_completed)
         if not excluded:
             out.append({"uuid": node_id, "parent": parent, "depth": depth, "completed": completed})
-        stack.extend((child, node_id, depth + 1, excluded) for child in reversed(ordered.get(node_id, ())))
+        stack.extend((child, node_id, depth + 1, excluded) for child in reversed(child_ids(node_id)))
     return out
 
 
@@ -37510,7 +37559,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Per-item move keeps source and parent-list ownership; its post-move live basis checks the trail/tags stage only. Known no-send collisions continue and sent-content uncertainty stops with the typed ledger. Derivative uses topology-only enumeration and frontier counting without discarded metrics; destination ownership ETCH re-completion provenance and managed-metadata policy stay unchanged.,
+#   comment=Per-item move ownership and trail/tags verification stay unchanged. Derivative awaits carried KEY priority topology for source enumeration and exact KEY-to-text RAW child buckets for completed-frontier counts; no account scan or discarded metrics. ETCH destination ownership re-completion provenance managed metadata collision continuation and uncertainty stops are unchanged.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -38070,6 +38119,14 @@ async def _anchor_point_promote_impl(
                     )
         else:
             try:
+                from .cache_index import TOPOLOGY, index_facts_async
+                from .dock_peek_metrics import DOCK_CHILD_TOPOLOGY
+
+                _source_view = pinned_view(nodes_by_id)
+                if _source_view is not None:
+                    await index_facts_async(_source_view, TOPOLOGY)
+                    if item["children"] and not include_completed:
+                        await index_facts_async(_source_view, DOCK_CHILD_TOPOLOGY)
                 plan = _promote_enumerate_subtree(
                     nodes_by_id, src, children=item["children"], include_completed=include_completed
                 )
@@ -38168,11 +38225,13 @@ async def _anchor_point_promote_impl(
                         else 0
                     )
                 else:
+                    from .dock_peek_metrics import description_child_ids
+
                     copied = {entry["uuid"] for entry in plan}
                     row["copy"]["completed_skipped"] = sum(
-                        1 for child_id, child in nodes_by_id.items()
-                        if str(child.get("parent_id") if "parent_id" in child else child.get("parentId")) in copied
-                        and str(child_id) not in copied
+                        1 for parent_id in copied
+                        for child_id in description_child_ids(nodes_by_id, parent_id)
+                        if str(child_id) not in copied
                     ) if item["children"] else 0
             try:
                 row["writes"] = int(row.get("writes") or 0) + len(plan)
@@ -39638,10 +39697,12 @@ async def _build_lens_stage0_snapshot(
         "deprecated", DEFAULT_DEPRECATED_POSTFIX
     )
     snapshot_reply["f8_global_never_expand_tags"] = list(global_never or [])
-    return _build_lens_stage0_snapshot_from_config(
+    snapshot = _build_lens_stage0_snapshot_from_config(
         snapshot_reply,
         exclude_completed=exclude_completed,
     )
+    await prepare_identity_for_read(snapshot.cache_by_id)
+    return snapshot
 
 
 # @beacon[
@@ -40226,7 +40287,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params, max_nodes),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction. Grep values/defaults/bounds AND the [ap:O3MDOY] match controls are owned by _normalize_note_grep_params and the schemas by _note_grep_properties + _search_match_controls_properties; lightning_rod.render_search's tier 'context' (5c, [ap:2EG7TD]) calls both too, through the SAME _render_sift_grep_result tail (CF-30). max_nodes ([ap:O3MDOY] half 2) caps the headings tier: it rides the Stage-2 call with the lens's sift_predicate so the cap counts only MATCHING nodes AFTER the sort and the since prune (selection -> order -> cap). lens_scaffold_ids ([ap:I506WY], unit 5g) rides the Stage-2 call too -- the projection's lens_scaffold_ids (the connective scaffolding above the input roots, lens_engine.lens_scaffold_ancestor_ids) forwarded so that ancestor path renders headings-only even in document order; the spec's ancestor_notes opt-out folds HERE (producer-side, like the chronological boolean's fold): an overridden render passes nothing and stays byte-identical.,
+#   comment=MCP lens consumer keeps shared Stage-0/projector normalization selection sift and empty-result paths; a proven pinned headings map awaits sizes and short-id identity before the scoped Stage-2 tail. Grep bypass match controls post-sort/since cap scaffold suppression ancestor_notes file delivery and output bytes are unchanged.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -40329,6 +40390,11 @@ async def _lightning_rod_render_lens(
                 output_file=output_file,
                 source_meta=source_meta,
             )
+        _render_view = pinned_view(projected["cache_by_id"])
+        if adopted_spec.headings_only and _render_view is not None:
+            await index_facts_async(_render_view, "sizes")
+            if not getattr(adopted_spec, "full_uuids", False):
+                await index_facts_async(_render_view, "identity")
         return render_stage2_filter_sort(
             spec=adopted_spec,
             final_subtree=projected["final_tree"],
@@ -40373,7 +40439,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--config,slices,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only. _normalize_note_grep_params is the ONE grep value/default/bound owner AND the ONE owner of the [ap:O3MDOY] node-level match controls (sort_by/sort_direction/recent/recent_by/max_nodes -- active on BOTH sift tiers; on 'context' at node level through _render_sift_grep_result, on 'headings' the render semantics plus the max_nodes cap through the Stage-2 tail), and _note_grep_properties + _search_match_controls_properties are the ONE schema fragments shared with node.search/anchor.search/render_search; lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both too, through the SAME _render_sift_grep_result tail (CF-30). [ap:I506WY] (unit 5g): render/sift/merge.render all expose ancestor_notes -- on a lens render the flag restores the LENS-SCAFFOLD notes (the connective scaffolding above the input roots renders heading-only by default, even in document order; the projection computes lens_scaffold_ids, the lens tail forwards it, the materializer owns the cause), besides its U6 chronological meaning.,
+#   comment=Slice registry keeps existing schemas describe errors grammar view shaping and lens/sift/render pipelines. Its simple-form recipe awaits identity on the captured map before interpretation; grep defaults shared match controls headings caps push restrictions and scaffold/chronological ancestor_notes semantics are unchanged.,
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -40620,6 +40686,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 raise LensSpecError(form.error_code, form.error_message, "$.lens")
             if form.form == "bare_handle" or form.root is not None:
                 nodes = _anchor_cache_by_id()
+                await prepare_identity_for_read(nodes)
                 groups = (await _resolve_slice_group_config(params.get("target_tab")))[0] if form.form == "bare_handle" else []
                 vocabulary = await _read_anchor_dock_vocabulary(params.get("target_tab")) if form.form == "bare_handle" or form.requires_dock else None
                 form, role = _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, inside_note=False)
@@ -41304,7 +41371,7 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 #   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Thin live-source front for text or JSON: the shared renderer keeps its window guard, the beacon projection keeps findings/degraded windows and paired close geometry, and resolved extraction errors retain file/id/identity instead of UUID fallback. Symbol-only suppression/scope and true unresolved-handle fallback stay unchanged.,
+#   comment=Thin live-source text/JSON front awaits heavy identity before a requested root-handle scope is resolved. Shared snippet windows findings degradation paired geometry resolved-error identity symbol-only suppression and unresolved-handle fallback are unchanged; no scope still touches no identity facts.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
@@ -41337,6 +41404,12 @@ async def _beacon_snippet_impl(
     # resolution only. Root resolution is cache-only; it never needs a
     # connected Workflowy tab.
     try:
+        _identity_view = pinned_view()
+        if _identity_view is not None and (
+            isinstance(root_handles, str) and root_handles.strip()
+            or isinstance(root_handles, (list, tuple)) and any(str(h or "").strip() for h in root_handles)
+        ):
+            await prepare_identity_for_read(_identity_view.nodes_by_id)
         scope_root_ids = _resolve_beacon_scope_roots(root_handles)
     except _BeaconOperationError:
         raise
@@ -41450,7 +41523,7 @@ async def _beacon_snippet_impl(
 #   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=The beacon identity resolve ([ap:CZ95R6]) behind beacon.resolve, through the ONE shared resolve_node_identity_record (prefer='symbol', with server.py's _looks_like_uuid_source_handle passed as the family's uuid_shaped_gate): the symbol leg stays first for symbol-shaped handles (suppress list + root_handles scope honoured, read lazily ONLY when the symbol leg actually runs so a UUID- or AP-shaped resolve never needs a connected tab), with U1's landed gates — a UUID-shaped handle (full UUID or 8-hex segment) routes to the uuid leg first (a colliding prefix is a loud N-candidate record, never a guess, never a symbol fallback; only fully-unresolved falls through to symbols) and an explicitly AP-shaped handle ([ap:CORE] / ap:CORE / [CORE]) routes to the AP leg first, with AP also the last fall-through for everything else. Returns the unified non-raising 0/1/N record: on a unique match the resolved node's full identifier vocabulary {short, uuid, ap_id} at the top level plus the symbol descriptor fields (resolved_symbol / resolved_symbol_kind / scope_filtered_count passthroughs); every candidate row carries its vocabulary. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only; the UUID and AP legs ignore the scope, exactly as they ignore #wfy-suppress.,
+#   comment=Beacon identity resolve awaits heavy identity before a requested root scope and delegates unchanged family-order arbitration and enrichment to the shared record builder. UUID/AP shape precedence symbol-only scope lazy suppression 0/1/N vocabulary diagnostics and no-tab direct-handle reads are unchanged; absent scope touches no identity here.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
@@ -41473,6 +41546,12 @@ async def _beacon_resolve_impl(
     # scope -- exactly as they ignore #wfy-suppress -- so a UUID- or
     # AP-shaped resolve still never needs a connected Workflowy tab for
     # filtering.
+    _identity_view = pinned_view()
+    if _identity_view is not None and (
+        isinstance(root_handles, str) and root_handles.strip()
+        or isinstance(root_handles, (list, tuple)) and any(str(h or "").strip() for h in root_handles)
+    ):
+        await prepare_identity_for_read(_identity_view.nodes_by_id)
     scope_root_ids = _resolve_beacon_scope_roots(root_handles)
     suppress_tags_cache: list[str] | None = None
 
@@ -41732,11 +41811,14 @@ async def _release_q3_leases_preserving_primary(
 #   role=async _beacon_sync_node_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Node-handle disk sync retains the protected writer's fail-closed success and noop reason plus current-disk findings after its non-abandoned worker completes; live note decoding and existing Q3 ownership are unchanged and no refresh follows.,
+#   comment=Node-handle disk sync awaits identity before scoped UUID/AP queries then retains the protected writer's success noop reasons and current-disk findings after its non-abandoned worker completes. Live note decoding Q3 ownership and no-refresh behavior are unchanged.,
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     """Write live semantic fields and retain reasons/findings, not a new success policy."""
 
+    _identity_view = pinned_view()
+    if _identity_view is not None:
+        await prepare_identity_for_read(_identity_view.nodes_by_id)
     resolved, outcome = _resolve_beacon_graph_handle(node_handle)
     if not resolved:
         raise _BeaconOperationError(
@@ -41822,7 +41904,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 #   role=async _beacon_map_refresh_impl(node_handle, mode),
 #   slice_labels=nexus--mcp-api,ra-carto-jobs,
 #   kind=ast,
-#   comment=Async F12+1 front resolves and validates its exact FILE/FOLDER target before artifacts then admits the common daemon task; explicit per-run force remains in job JSON and the task spec so the existing delete-threshold guard is overridden only for that run, never by default.,
+#   comment=Async F12+1 front awaits identity then resolves and validates its FILE/FOLDER target before artifacts and common daemon-task admission. Per-run force job JSON task spec and the existing delete-threshold behavior are unchanged.,
 # ]
 async def _beacon_map_refresh_impl(
     node_handle: str, mode: str, force: bool = False
@@ -41837,6 +41919,9 @@ async def _beacon_map_refresh_impl(
     bypasses the root-validity guard.
     """
 
+    _identity_view = pinned_view()
+    if _identity_view is not None:
+        await prepare_identity_for_read(_identity_view.nodes_by_id)
     resolved, outcome = _resolve_beacon_graph_handle(node_handle)
     if not resolved:
         raise _BeaconOperationError(
@@ -41913,7 +41998,7 @@ async def _beacon_map_refresh_impl(
 #   id=mcp-api@beacon-check-impl,
 #   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
-#   comment=Thin read-only check front resolves exactly one mapped node or file path and projects the engine report including stateless paging filters complete counts scope fingerprint and missing identities; target uses resolved_uuid and per-file failures remain rows while whole-engine failures remain operation errors. No write lease refresh job tab or independent finding policy.,
+#   comment=Read-only check front awaits heavy identity only for a node-handle target then projects the unchanged engine report paging complete counts scope fingerprint and missing identities. File-path-only reads remain cache-free; per-file failures stay rows and engine failures stay operation errors; no write lease refresh or tab.,
 # ]
 async def _beacon_check_impl(
     node_handle: str | None,
@@ -41950,6 +42035,9 @@ async def _beacon_check_impl(
     supported = " ".join(sorted(_BEACON_LANGUAGE_BY_EXT))
 
     if str(node_handle or "").strip():
+        _identity_view = pinned_view()
+        if _identity_view is not None:
+            await prepare_identity_for_read(_identity_view.nodes_by_id)
         resolved, outcome = _resolve_beacon_graph_handle(node_handle)
         if not resolved:
             raise _BeaconOperationError(
@@ -42063,7 +42151,7 @@ async def _beacon_check_impl(
 #   id=mcp-api@beacon-fix-impl,
 #   slice_labels=nexus--mcp-api,beacon-writeback,
 #   kind=ast,
-#   comment=Thin fix request front supplies the pinned cache and existing Q3 boundaries to shared per-file orchestration; malformed requests are typed errors and every item outcome and finding survives the disk-only mutation acknowledgement.,
+#   comment=Thin fix front supplies one pinned map with identity already awaited to the existing synchronous handle callback and Q3 per-file orchestration. Malformed-request errors item outcomes findings and disk-only mutation acknowledgements are unchanged.,
 # ]
 async def _beacon_fix_impl(params: dict[str, Any]) -> dict[str, Any]:
     """Delegate explicit fixes; no tab, Workflowy write or automatic refresh."""
@@ -42074,6 +42162,7 @@ async def _beacon_fix_impl(params: dict[str, Any]) -> dict[str, Any]:
         acquire=acquire_q3_leases_async, release=_release_q3_leases_preserving_primary,
         account_scope=_carto_account_scope, jobs_root=_governance_jobs_root,
     )
+    await prepare_identity_for_read(admission.cache_by_id)
     try:
         result = await run_beacon_fix(params, admission=admission, resolve_handle=_resolve_beacon_graph_handle)
     except BeaconFixRequestInvalid as exc:
@@ -43848,7 +43937,7 @@ def build_glimpse_registry() -> OperationRegistry:
 #   role=build_lightning_rod_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Five tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. render_nodes ([ap:OSQHRG]) is render_symbols NAMED FOR NODES: without root_handles it resolves every item as a NODE via the ONE shared resolve_uuid_or_anchor_point_handle and defaults the scope to the resolved nodes themselves (a {symbol} item or an unresolvable string refuses loud -- symbols need root_handles), then delegates to the ONE render_symbols path, so the wire still carries mode=render_symbols (no new lightning mode, no extension change). Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search). render_search ([ap:2EG7TD], 5c) is sift's same search over a root: tier 'headings' (the default, headings_only defaulting True at THIS boundary only) renders the matching nodes; tier 'context' validates grep values through _normalize_note_grep_params and returns the ONE shared grep tail (_sift_grep_documents + _render_sift_grep_result, CF-30), with sift-mirroring push/inert-knob refusals at this boundary.,
+#   comment=Render-only Lightning Rod registry keeps its five schemas mode defaults shared grep controls and delegated render authorities. render_nodes awaits identity on its captured map before unchanged node-only default-scope resolution then delegates to render_symbols; explicit roots symbols search tiers push restrictions and wire mode are unchanged.,
 # ]
 def build_lightning_rod_registry() -> OperationRegistry:
     """Build the five-operation render-only ``lightning_rod`` registry."""
@@ -44136,6 +44225,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 # sanctioned acquisition (the self-loading loader form is
                 # fence-banned), same snapshot seam the render itself reads.
                 cache_by_id = _current_cache_by_id()
+                await prepare_identity_for_read(cache_by_id)
             except Exception as e:  # noqa: BLE001
                 return _refuse(
                     f"/nodes-export cache unavailable ({e}); call "

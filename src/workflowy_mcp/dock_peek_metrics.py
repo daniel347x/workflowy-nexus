@@ -190,12 +190,11 @@ def build_source_metrics_for_ids(nodes_by_id, node_ids):
 
 
 def _build_ordered_children(nodes_by_id):
-    """Read carried topology alone; private maps share its pure kernel."""
-    view = pinned_view(nodes_by_id)
-    if view is not None:
-        topology = index_facts(view, TOPOLOGY)
-        if not topology.unresolved_parents:
-            return topology.ordered
+    """Private-map topology only; pinned readers query individual buckets.
+
+    A deferred pinned comparator is replayed by children_for_parent for that
+    requested parent, never by rebuilding the account's whole topology.
+    """
     return ordered_children_kernel(nodes_by_id)[1]
 
 

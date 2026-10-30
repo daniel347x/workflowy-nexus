@@ -158,8 +158,8 @@ def test_derivative_copy_frontier_count_uses_no_metrics(monkeypatch, tmp_path):
     assert len(fake.creates) == 4
 
 
-def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
-    from workflowy_mcp.cache_index import installed_facts
+def test_topology_only_owner_reuses_scoped_buckets_from_the_exact_view(monkeypatch):
+    from workflowy_mcp.cache_index import TOPOLOGY, index_facts, index_facts_async, installed_facts
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
 
     client = point.setup(monkeypatch)
@@ -167,9 +167,12 @@ def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
     async def check():
         async with cache_operation_boundary(client, "i0:topology-only") as snapshot:
             nodes = snapshot.nodes_by_id
-            topology = dock_peek_metrics._build_ordered_children(nodes)
+            await index_facts_async(snapshot.view, TOPOLOGY)
+            topology = index_facts(snapshot.view, TOPOLOGY).ordered
+            bucket = dock_peek_metrics.children_for_parent(nodes, point.DOCK)
             server._promote_enumerate_subtree(nodes, point.DOCK, children=True, include_completed=False)
-            assert dock_peek_metrics._build_ordered_children(nodes) is topology
+            assert index_facts(snapshot.view, TOPOLOGY).ordered is topology
+            assert dock_peek_metrics.children_for_parent(nodes, point.DOCK) is bucket
             assert installed_facts(snapshot.view, "sizes") is None
             with pytest.raises(TypeError):
                 topology[point.DOCK] = ()
@@ -179,7 +182,11 @@ def test_topology_only_owner_reuses_the_existing_exact_view_memo(monkeypatch):
             expected = {uid: topology[uid] for uid in metrics if uid in topology}
             assert ordered == expected and ordered is not topology
             assert metrics[point.DOCK]["descendant_count"] == 1
-            assert dock_peek_metrics._build_ordered_children(nodes) is topology
+            assert index_facts(snapshot.view, TOPOLOGY).ordered is topology
+            assert dock_peek_metrics.children_for_parent(nodes, point.DOCK) is bucket
+            private = dict(nodes)
+            assert dock_peek_metrics.pinned_view(private) is None
+            assert dock_peek_metrics._build_ordered_children(private) == topology
 
     asyncio.run(check())
 
