@@ -1,0 +1,407 @@
+"""I1 structural witnesses for the carried cache index: T7 · CF-189 · T10 · T6.
+
+All four use one instrumented reading of the published payload
+(``tests/carried_index_harness.py``): the CF-A01 frozen containers count the
+source records a reader actually touches, per phase.
+
+  * **CF-189** -- the count belongs to the published containers, so a helper
+    that never imports ``cache_index`` and is handed only ``view.nodes_by_id``
+    is observed record-for-record.
+  * **I1-T7** -- at 30k and 60k unrelated nodes the account-wide diff is
+    pointer-only (no field parse, no encode, no sort) and may scale, while the
+    change-sized patch and the scoped same-view reads are *identical* counter
+    dicts across the doubling and perform no owned whole-map copy.
+  * **I1-T10** -- at 6 and 18 writes/minute of virtual time every write's first
+    demand is a carry, an unchanged re-read moves no counter, and no family
+    builds twice.
+  * **I1-T6** -- marked
+    ``timing``: heavy families are served by the async accessor off the event
+    loop *before* the synchronous size/header/peek builders run, unrelated
+    derived families are not eagerly patched by a mapped-note or live-name
+    change, and the heartbeat's largest gap is recorded and printed -- never
+    asserted against wall clock.
+
+The production modules import nothing from the harness; with the meter
+inactive nothing is counted.  Facts are read directly (``index_facts``): the
+legacy whole-copy wrappers are recorded, never asserted to be scoped, because
+scoping those is I2's job.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+from workflowy_mcp import cache_index as ci
+from workflowy_mcp import dock_peek_metrics as dock
+from workflowy_mcp.coherence import cache_view as cv
+from test_cache_metrics import pinned
+from test_carried_index import isolated_registry  # noqa: F401 - re-exported fixture
+
+from carried_index_harness import (
+    COUNTER_KEYS,
+    MAPPED_NOTE,
+    Heartbeat,
+    Meter,
+    TARGET_ROOT,
+    UUID_A,
+    UUID_B,
+    account_rows,
+    leaf_id,
+    make_view,
+    planted_loop,
+    scoped_queries,
+    successor,
+)
+
+def families() -> tuple[str, ...]:
+    """The registered families at call time (registration is mutable)."""
+    return tuple(ci._FAMILIES)
+
+
+def zeroed() -> dict[str, int]:
+    return dict.fromkeys(COUNTER_KEYS, 0)
+
+
+def reset_carried_baseline() -> None:
+    """Per-measurement baseline: drop the lineage and zero the family counters.
+
+    Same idiom as the ``isolated_registry`` fixture (and for the same reason):
+    each account size must be seeded from an empty registry, or an unseeded
+    fresh build would be charged against the previous measurement.
+    """
+    for family in ci._FAMILIES.values():
+        family.base = None
+        family.counters = dict.fromkeys(family.counters, 0)
+
+
+@pytest.fixture
+def meter(monkeypatch):
+    """Count published-container visits for one test, then restore everything."""
+    assert cv.is_test_deep_freeze_active(), (
+        "the carried-index meter counts the CF-A01 frozen payload; the session "
+        "conftest fixture must have enabled deep freeze"
+    )
+    gauge = Meter()
+    with gauge.active(monkeypatch):
+        yield gauge
+
+
+# ---------------------------------------------------------------------------
+# CF-189 · O1: source-record counting is a property of the payload
+# ---------------------------------------------------------------------------
+def test_cf189_planted_account_loop_is_counted_on_the_container(meter, isolated_registry):
+    """A helper nobody instrumented still pays, because the payload counts.
+
+    This is the sanity test for the whole harness: if the counters lived in
+    ``cache_index`` helpers instead of the containers, this loop would read
+    zero while the module's own kernels looked expensive.
+    """
+    view = make_view(account_rows(64))
+    before = ci.counters_snapshot()
+
+    meter.reset()
+    with meter.phase("planted"):
+        visits = planted_loop(view.nodes_by_id)
+    counts = meter.phase_counts("planted")
+    assert visits > 0
+    assert counts["map_iter"] == len(view.nodes_by_id)
+    assert counts["field_reads"] == len(view.nodes_by_id)
+    assert counts["map_lookup"] == 0
+    assert counts["row_iter"] == 0
+    # No family was demanded: the count is not a module-helper counter.
+    assert ci.counters_snapshot() == before
+
+    # The very same helper over plain containers is unobserved.
+    plain = {f"plain-{index}": {"id": f"plain-{index}", "name": "x"} for index in range(8)}
+    meter.reset()
+    with meter.phase("plain"):
+        assert planted_loop(plain) == 8
+    assert meter.phase_counts("plain") == zeroed()
+
+    # Ordinary copies and export-row loops are observed at their source too.
+    meter.reset()
+    with meter.phase("copy"):
+        copied = dict(view.nodes_by_id)
+        exported = list(view.nodes_export["nodes"])
+    assert len(copied) == len(exported) == len(view.nodes_by_id)
+    assert meter.phase_counts("copy")["map_iter"] == len(copied)
+    assert meter.phase_counts("copy")["row_iter"] == len(exported)
+    with pytest.raises(TypeError):
+        view.nodes_by_id["not-allowed"] = {}
+
+
+# ---------------------------------------------------------------------------
+# I1-T7: phased structure at 30k and 60k unrelated nodes
+# ---------------------------------------------------------------------------
+def _measure_carried_read(meter, leaves):
+    """Seed one account, demand one changed successor, then read scoped facts."""
+    base = make_view(account_rows(leaves))
+    with meter.phase("fresh"):
+        for family in families():
+            ci.index_facts(base, family)
+    seeded = ci.counters_snapshot()
+    for family in families():
+        assert seeded[family]["fresh_builds"] == 1, family
+        assert ci.installed_facts(base, family) is not None, family
+
+    # One note replacement on an unrelated node and one live name change on the
+    # requested subtree: every other record keeps its proxy identity.
+    after = successor(base, {
+        leaf_id(0): {"note": MAPPED_NOTE},
+        "target-a": {"name": "[ap:TGA] Target A renamed"},
+    })
+    meter.reset()
+    for family in families():
+        ci.index_facts(after, family)  # first demand: carry, never a build
+    patch = meter.phase_counts("patch")
+    diff = meter.phase_counts("diff")
+    assert meter.phase_counts("fresh") == zeroed(), "a carry reached a fresh builder"
+    carried = ci.counters_snapshot()
+    for family in families():
+        assert carried[family]["carries"] == 1, family
+        assert carried[family]["fresh_builds"] == 1, family
+        assert carried[family]["unexpected_fresh_builds"] == 0, family
+
+    # The ChangeSet returned for the same pair is still lazy: no neighbourhood
+    # parse happened during the account-wide phase (which is why field_reads
+    # above is zero), and the cached delta hands back an unenriched envelope.
+    changes = ci.identity_order_diff(base, after)
+    assert "_neighbourhoods" not in changes.__dict__, (
+        "ChangeSet neighbourhoods must only be parsed when a patch asks for them"
+    )
+
+    meter.reset()
+    with meter.phase("same"):
+        observed = scoped_queries(after)
+    assert meter.phase_counts("fresh") == zeroed(), "a same-view read reached a fresh builder"
+    assert ci.counters_snapshot() == carried
+    return {
+        "leaves": leaves,
+        "patch": patch,
+        "diff": diff,
+        "same": meter.phase_counts("same"),
+        "observed": observed,
+        "after": after,
+    }
+
+
+def test_i1_t7_pointer_diff_scales_but_patch_and_scoped_reads_do_not(meter, isolated_registry):
+    small = _measure_carried_read(meter, 30_000)
+    small.pop("after")
+    reset_carried_baseline()  # release the 30k lineage before the 60k pass
+    large = _measure_carried_read(meter, 60_000)
+
+    for record in (small, large):
+        diff, patch, same = record["diff"], record["patch"], record["same"]
+        # Account-wide phase: records are compared by identity and row order.
+        assert diff["field_reads"] == 0
+        assert diff["encodes"] == 0
+        assert diff["sorts"] == 0
+        assert diff["account_copies"] == 0
+        # ...and it really does walk the account (that is the pointer diff).
+        assert diff["map_iter"] >= record["leaves"]
+        assert diff["row_iter"] >= record["leaves"]
+
+        # Change-sized patch: no account map iteration, no row scan, no copy.
+        assert patch["map_iter"] == 0
+        assert patch["row_iter"] == 0
+        assert patch["account_copies"] == 0
+        # Two touched records, two self sizes, four encoded source strings.
+        assert patch["encodes"] == 4
+        # A note/name change re-encodes but never re-sorts a sibling list.
+        assert patch["sorts"] == 0
+        assert patch["sorted_ids"] == 0
+        assert patch["field_reads"] > 0
+
+        # Scoped same-view reads touch no account-sized container at all.
+        assert same == zeroed()
+
+    # Exactly the same priced work at twice the account size.
+    assert large["patch"] == small["patch"]
+    assert large["same"] == small["same"]
+    assert large["observed"] == small["observed"]
+
+    observed = large["observed"]
+    assert observed["count_target"] == 3
+    assert observed["count_leaf"] == 0
+    assert observed["children_target"] == ("target-c", "target-b", "target-a")
+    assert observed["prefix"] == (UUID_A, UUID_B)
+    assert observed["sizes_target"]["child_count"] == 3
+    assert observed["sizes_target"]["descendant_count"] == 5
+    assert observed["sizes_leaf"]["child_count"] == 0
+    assert observed["sizes_leaf"]["self_bytes"] == (
+        len("Leaf 0".encode("utf-8")) + len(MAPPED_NOTE.encode("utf-8"))
+    )
+
+    # A priority change DOES re-sort -- but only the affected sibling group,
+    # never the account.
+    probe = successor(large["after"], {"target-c": {"priority": 7}})
+    meter.reset()
+    for family in families():
+        ci.index_facts(probe, family)
+    resort = meter.phase_counts("patch")
+    assert resort["sorts"] == 1
+    assert resort["sorted_ids"] == 3  # target-root's three children
+    assert resort["map_iter"] == 0
+    print("I1-T7 record: " + json.dumps({
+        "small": small, "large": {k: v for k, v in large.items() if k != "after"},
+        "priority_patch": resort,
+    }, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# I1-T10: hit rate under virtual write load
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("rate", (6, 18))
+def test_i1_t10_every_write_first_demand_is_a_carry(rate, meter, isolated_registry):
+    """Virtual time only: no sleeping, no wall clock, deterministic counters."""
+    minutes = 10
+    writes = rate * minutes
+    leaves = 64
+    current = make_view(account_rows(leaves))
+    with meter.phase("seed"):
+        for family in families():
+            ci.index_facts(current, family)
+    seeded = ci.counters_snapshot()
+    for family in families():
+        assert seeded[family]["fresh_builds"] == 1, family
+
+    clock_seconds = 0.0
+    for step in range(1, writes + 1):
+        clock_seconds += 60.0 / rate  # virtual time
+        current = successor(current, {leaf_id((step * 7) % leaves): {"note": f"write-{step}"}})
+        for family in families():
+            facts = ci.index_facts(current, family)  # the write's first demand
+            assert facts is ci.installed_facts(current, family), family
+        state = ci.counters_snapshot()
+        for family in families():
+            assert state[family]["carries"] == step, family
+            assert state[family]["fresh_builds"] == 1, family
+            assert state[family]["unexpected_fresh_builds"] == 0, family
+        # An unchanged re-read is a pure hit: no counter moves.
+        for family in families():
+            ci.index_facts(current, family)
+        assert ci.counters_snapshot() == state
+
+    assert clock_seconds == pytest.approx(writes * 60.0 / rate)
+    assert writes / (clock_seconds / 60.0) == pytest.approx(rate)
+    print("I1-T10 record: " + json.dumps({
+        "rate": rate, "minutes": minutes, "writes": writes,
+        "virtual_seconds": clock_seconds, "counters": ci.counters_snapshot(),
+    }, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# I1-T6: async-accessor ordering, patch threads, recorded heartbeat
+# ---------------------------------------------------------------------------
+def _toy_family(meter, name, stats):
+    """A registered stand-in for an expensive derived index (symbols/archives)."""
+
+    def build(view, deps):
+        stats["build"] += 1
+        return ()
+
+    def patch(base, changes, deps, view, base_view):
+        stats["patch"] += 1
+        return base
+
+    return meter.wrap_family(ci.register_family(name, build=build, patch=patch))
+
+
+@pytest.mark.timing
+def test_i1_t6_async_heavy_first_patch_threads_and_recorded_heartbeat(
+    meter, isolated_registry,
+):
+    loop_thread = threading.get_ident()
+    real_families = families()
+    heavy = tuple(name for name in real_families if ci._FAMILIES[name].heavy)
+    light = tuple(name for name in real_families if not ci._FAMILIES[name].heavy)
+
+    symbol_stats = {"build": 0, "patch": 0}
+    archive_stats = {"build": 0, "patch": 0}
+    _toy_family(meter, "toy-symbol", symbol_stats)
+    _toy_family(meter, "toy-archive", archive_stats)
+
+    base = make_view(account_rows(30_000))
+    big_note = "AST_QUALNAME: mapped\n" + "growth 📊" * 600
+    # Fixture construction is not reader work: prepare both immutable
+    # successors before starting the event-loop ticker.
+    mapped = successor(base, {leaf_id(index): {"note": big_note} for index in range(100)})
+    archive_relevant = successor(mapped, {"target-a": {"name": "[ap:TGA] Target A live"}})
+    targets = (mapped, archive_relevant)
+    steps = len(targets)
+    peek_scopes = []
+
+    async def scenario():
+        from workflowy_mcp.ancestor_path import build_ancestor_path_document
+        for view in targets:
+            # The async accessor serves every heavy family BEFORE any
+            # synchronous size/header/peek builder runs.
+            for family in real_families:
+                await ci.index_facts_async(view, family)
+                assert ci.installed_facts(view, family) is not None, family
+            settled = ci.counters_snapshot()
+            with meter.phase("peek"):
+                with pinned(view) as nodes:
+                    header = build_ancestor_path_document(
+                        [{"id": TARGET_ROOT, "name": "Requested subtree"}], nodes,
+                        markers=False, standalone=False,
+                    )
+                    assert header["path"][0]["metrics"]["child_count"] == 3
+                    ordered, metrics = dock.build_dock_peek_index(nodes, TARGET_ROOT)
+            # The synchronous builders performed no family work at all.
+            assert ci.counters_snapshot() == settled
+            assert ordered[TARGET_ROOT] == ("target-c", "target-b", "target-a")
+            assert metrics[TARGET_ROOT]["child_count"] == 3
+            peek_scopes.append(len(metrics))
+
+    beat = Heartbeat()
+    async def observed():
+        # Fresh baseline work is a separate phase, not the first-read carry.
+        for family in (*real_families, "toy-symbol", "toy-archive"):
+            await ci.index_facts_async(base, family)
+        beat.start()
+        await asyncio.sleep(0)  # ticker is running before the first miss
+        try:
+            await scenario()
+        finally:
+            await beat.stop()
+    asyncio.run(observed())
+
+    peek = meter.phase_counts("peek")
+    threads = {name: sorted(set(ids)) for name, ids in meter.patch_threads.items()}
+    evidence = {
+        "heavy_families": list(heavy),
+        "light_families": list(light),
+        "loop_thread": loop_thread,
+        "patch_threads": threads,
+        "toy_symbol": dict(symbol_stats),
+        "toy_archive": dict(archive_stats),
+        "heartbeat": beat.record(),
+        "peek_owned_copies_total": peek["account_copies"],
+        "peek_owned_copies_per_build": peek["account_copies"] // max(len(peek_scopes), 1),
+        "peek_scopes": peek_scopes[:3],
+    }
+    meter.notes["i1_t6"] = evidence
+    print("I1-T6 record: " + json.dumps(evidence, sort_keys=True))
+
+    # Flags honored in whichever direction the registry declares them.
+    for name in heavy:
+        assert threads.get(name), f"heavy family {name} was never patched"
+        assert loop_thread not in threads[name], f"{name} patched on the event loop"
+    for name in light:
+        assert all(tid == loop_thread for tid in threads.get(name, ())), name
+    # Neither change eagerly patches unrelated derived families.
+    assert symbol_stats == {"build": 1, "patch": 0}
+    assert archive_stats == {"build": 1, "patch": 0}
+    # Every family was served by the accessor before the builders ran.
+    assert len(peek_scopes) == steps
+    for family in families():
+        assert ci.counters_snapshot()[family]["unexpected_fresh_builds"] == 0, family
+    # The legacy peek wrapper's owned copy is recorded, not asserted scoped (I2).
+    assert peek["account_copies"] >= 1
+    # Heartbeat recorded, never a wall-clock assertion.
+    assert beat.finished_at is not None

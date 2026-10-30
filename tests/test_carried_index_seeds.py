@@ -320,3 +320,123 @@ def test_bad_cells_seed_and_warm_start_without_failing_unrelated_reads(tmp_path,
             build_dock_peek_index(nodes, "cycle")
         with pytest.raises(UnicodeEncodeError):
             build_dock_peek_index(nodes, "bad")
+
+
+def test_held_seed_worker_queued_compat_adopts_refresh_first_and_returns_receipt(tmp_path, monkeypatch):
+    """P5/R2: construct the interleaving, including a real claim waiter.
+
+    Queue compat while fetch is parked, then hold the refresh's actual seed
+    data worker. Let the waiter poll once more before releasing that worker.
+    Either it waits again (R2) or it publishes first (the planted R1 defect).
+    The latter is allowed to finish so the evidence includes the lost final
+    receipt, not just a timeout or a claim-status assertion.
+    """
+    client = client_fixture(tmp_path, monkeypatch)
+    loop_thread = threading.get_ident()
+    real_seed = ci._seed_data
+    real_compat = ra.run_compat_patch
+    publisher = client._cache_view_publisher
+    real_publish = publisher.publish_with_commit
+    release_worker = threading.Event()
+    worker_threads, adopted, compat_outcomes = [], [], []
+    evidence = {}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        fetch_entered, release_fetch = asyncio.Event(), asyncio.Event()
+        seed_entered, queued = asyncio.Event(), asyncio.Event()
+        allow_poll, waiter_progress = asyncio.Event(), asyncio.Event()
+        sleep_calls = 0
+        full = compat = None
+
+        async def fetch(*args, **kwargs):
+            fetch_entered.set()
+            await release_fetch.wait()
+            return s02_make_export([s02_node("A", name="downloaded"),
+                                    s02_node("B", name="child", parent_id="A")])
+
+        def held_worker(payload, *args):
+            # Only the full-refresh worker is held; compat's patch is allowed
+            # to complete if a wrongly terminalized refresh lets it overtake.
+            if not worker_threads:
+                worker_threads.append(threading.get_ident())
+                loop.call_soon_threadsafe(seed_entered.set)
+                release_worker.wait()
+            return real_seed(payload, *args)
+
+        async def acknowledged_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls == 1:
+                claim = ra._read_publication_record(client._coherence_paths())
+                evidence["queued_behind"] = (claim.refresh_kind, claim.is_terminal)
+                queued.set()
+                await allow_poll.wait()
+            else:
+                waiter_progress.set()
+            # Preserve the authority's default polling interval (0.25 s).
+            await asyncio.sleep(seconds)
+
+        async def compat_with_ack(**kwargs):
+            kwargs["sleep"] = acknowledged_sleep
+            outcome = await real_compat(**kwargs)
+            compat_outcomes.append(outcome)
+            return outcome
+
+        def observe_adoption(offer, **kwargs):
+            result = real_publish(offer, **kwargs)
+            adopted.append((offer.epoch_number, offer.epoch_id))
+            if len(adopted) == 1 and not release_worker.is_set():
+                waiter_progress.set()  # R1: compat really overtook the held seed.
+            return result
+
+        monkeypatch.setattr("workflowy_mcp.client.api_client_etch.fetch_nodes_export_uncached", fetch)
+        monkeypatch.setattr(ci, "_seed_data", held_worker)
+        monkeypatch.setattr(ra, "run_compat_patch", compat_with_ack)
+        monkeypatch.setattr(publisher, "publish_with_commit", observe_adoption)
+        try:
+            full = asyncio.create_task(client.refresh_nodes_export_cache(
+                settle_seconds=0, require_new_fetch=True))
+            await asyncio.wait_for(fetch_entered.wait(), 30)
+            compat = asyncio.create_task(client.patch_nodes_export_snapshot_on_disk(
+                [{"id": "B", "note": "compat-behind-held-seed"}]))
+            await asyncio.wait_for(queued.wait(), 30)
+            release_fetch.set()
+            await asyncio.wait_for(seed_entered.wait(), 30)
+            claim = ra._read_publication_record(client._coherence_paths())
+            evidence["claim_terminal_while_seed_held"] = claim.is_terminal
+            allow_poll.set()
+            await asyncio.wait_for(waiter_progress.wait(), 30)
+            evidence["adoptions_while_seed_held"] = list(adopted)
+            release_worker.set()
+            results = await asyncio.wait_for(asyncio.gather(full, compat, return_exceptions=True), 30)
+        finally:
+            release_fetch.set()
+            allow_poll.set()
+            release_worker.set()
+            await asyncio.gather(*(task for task in (full, compat) if task is not None), return_exceptions=True)
+
+        evidence["results"] = [str(result) if isinstance(result, BaseException) else result for result in results]
+        evidence["adoptions"] = adopted
+        print("I1-T4 held-seed record:", evidence)
+        refresh_result, compat_result = results
+        # Check the outcome first: R1's red names the missing final receipt.
+        assert not isinstance(refresh_result, BaseException), repr(refresh_result)
+        receipt = refresh_result["final_publication_receipt"]
+        assert receipt["adopted"] and receipt["new_fetch"]
+        assert compat_result["success"]
+        assert evidence["queued_behind"] == ("system", False)
+        assert evidence["claim_terminal_while_seed_held"] is False
+        assert evidence["adoptions_while_seed_held"] == []
+        assert adopted == [(receipt["epoch_number"], receipt["epoch_id"]),
+                           (compat_result["epoch_number"], compat_result["epoch_id"])]
+        assert compat_outcomes[0].previous_epoch_id == receipt["epoch_id"]
+        assert compat_result["epoch_number"] == receipt["epoch_number"] + 1
+        final = publisher.capture()
+        assert final.nodes_by_id["A"]["name"] == "downloaded"
+        assert final.nodes_by_id["B"]["note"] == "compat-behind-held-seed"
+        seeded(final)
+
+    asyncio.run(scenario())
+    assert worker_threads and loop_thread not in worker_threads
+    assert ci._PENDING_STAGE is None
