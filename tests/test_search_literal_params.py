@@ -104,7 +104,7 @@ def test_regex_contradiction_is_short_before_admission_or_io(search):
     assert result["error"]["code"] == "invalid_parameter_combination"
     assert result["error"]["message"] == f"literal=true conflicts with {mode_key}={'true' if mode_key == 'is_regex' else repr('regex')}; choose one search mode."
     assert result["operation"] == f"{registry.family}.{verb}"
-    assert "operation_doc" not in result and "operation_doc_error" not in result
+    assert "help" not in result and "operation_doc" not in result  # the short remedy alone
     assert len(json.dumps(result)) < 500
     assert calls == []
 
@@ -114,20 +114,22 @@ def test_literal_requires_boolean_with_short_error(search, value):
     result = run(search, literal=value)
     assert result["error"]["code"] == "invalid_parameter_type"
     assert result["error"]["message"] == "parameter 'literal' must be boolean"
-    assert "operation_doc" not in result
+    assert "help" not in result and "operation_doc" not in result
     assert search[4] == []
 
 
-def test_other_validation_errors_still_include_the_operation_doc(search):
+def test_other_validation_errors_still_point_at_the_operation_doc(search):
     result = run(search, literal=True, query=123)
     assert result["error"]["code"] == "invalid_parameter_type"
-    assert result["operation_doc"] == search[0].describe_full(search[1])
+    registry, verb = search[0], search[0].resolve(search[1]).verb
+    assert result["help"] == f"{registry.family}(verb='describe', params={{'of': '{verb}', 'detail': 'full'}})"
+    assert "operation_doc" not in result
 
 
 def test_invalid_canonical_mode_is_not_hidden_by_literal(search):
     result = run(search, literal=True, **{search[3]: "bogus"})
     assert result["error"]["code"] in {"invalid_parameter_type", "invalid_enum_value"}
-    assert "operation_doc" in result
+    assert "help" in result and "operation_doc" not in result
 
 
 def test_grace_is_unadvertised_and_does_not_mutate_caller_or_metadata(search):
@@ -148,11 +150,11 @@ def test_existing_regex_key_slip_is_normalized_before_literal_conflict(build):
     result = asyncio.run(dispatch_operation(build(), "search", {"query": "x", "literal": True, "regex": True}))
     assert result["error"]["code"] == "invalid_parameter_combination"
     assert "is_regex=true" in result["error"]["message"]
-    assert "operation_doc" not in result
+    assert "help" not in result and "operation_doc" not in result
 
 
 def test_literal_is_not_tolerated_on_non_search_verbs():
     registry = server.build_node_registry()
     result = asyncio.run(dispatch_operation(registry, "read", {"node_handle": "R", "literal": True}))
     assert result["error"]["code"] == "forbidden_parameter"
-    assert result["operation_doc"] == registry.describe_full("read")
+    assert result["help"] == "node(verb='describe', params={'of': 'read', 'detail': 'full'})" and "operation_doc" not in result

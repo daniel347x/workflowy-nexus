@@ -232,7 +232,7 @@ def test_invalid_flags_refuse_before_boundary_file_or_live_read(monkeypatch, tmp
     monkeypatch.setattr(nx, "_read_note_file_text", reader)
     result = dispatch(return_diff=bad, **{source: "not read"})
     assert result["error"]["code"] == "invalid_parameter_type"
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     reader.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
@@ -267,7 +267,7 @@ def test_inapplicable_and_conflicting_modes_are_zero_write(monkeypatch, tmp_path
     monkeypatch.setattr(nx, "_read_note_file_text", reader)
     result = dispatch(return_diff=True, **params)
     assert result["success"] is False
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     reader.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
@@ -307,7 +307,7 @@ def test_protected_names_remain_no_write(monkeypatch, tmp_path, name, code, sour
     params, _ = note_input(tmp_path, source, "new")
     result = dispatch(name=name, return_diff=True, **params)
     assert result["error"]["code"] == code
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     client.get_node.assert_awaited_once()
     client.update_node.assert_not_awaited()
 
@@ -320,7 +320,7 @@ def test_hard_barrier_precedes_file_read_snapshot_and_update(monkeypatch, tmp_pa
     monkeypatch.setattr(nx, "_read_note_file_text", reader)
     result = dispatch(return_diff=True, **params)
     assert result["error"]["code"] == "coherence_barrier_active"
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     reader.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
@@ -342,7 +342,7 @@ def test_failures_keep_original_exception_recovery_and_never_return_success_diff
     monkeypatch.setattr(server, "_render_note_edit_report", formatter)
     result = dispatch(note="new", return_diff=True)
     assert result["success"] is False
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     if typed:
         assert result["error"]["code"] == "coherence_barrier_active"
         assert result["error"]["extra"] == exc.refusal_extra()

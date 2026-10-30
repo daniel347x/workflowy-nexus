@@ -385,8 +385,8 @@ def test_dispatch_non_empty_string_and_dicts_pass_through_untouched():
     fail_registry = OperationRegistry("demo", "Demo operations.")
     fail_registry.register(_spec(handler=failure))
     result = asyncio.run(dispatch_operation(fail_registry, "run", {}))
-    # An explicit success:false dict gets the operation_doc attachment on the
-    # failure-documentation path, never the stub: JSON is out by construction.
+    # An explicit success:false dict gets the one-line help pointer on the
+    # failure path, never the stub: JSON is out by construction.
     assert result["success"] is False
     assert result["error"]["code"] == "x"
 

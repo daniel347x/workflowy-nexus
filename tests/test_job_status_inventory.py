@@ -203,13 +203,13 @@ def test_unknown_id_retains_existing_failure(monkeypatch):
     setup(monkeypatch)
     result = dispatch({"job_id": "unknown"})
     # The original failure envelope is retained verbatim ...
-    assert {k: v for k, v in result.items() if k != "operation_doc"} == {
+    assert {k: v for k, v in result.items() if k != "help"} == {
         "success": False,
         "error": "Unknown job_id: unknown",
     }
-    # ... and dispatch_operation now appends the operation doc to explicit
-    # failure outcomes (the immediate failure-documentation funnel).
-    assert result["operation_doc"] == server.build_system_registry().describe_full("job.status")
+    # ... and dispatch_operation adds one help line naming the verb's describe
+    # call to explicit failure outcomes (never the document itself).
+    assert result["help"] == "system(verb='describe', params={'of': 'job.status', 'detail': 'full'})" and "operation_doc" not in result
 
 
 @pytest.mark.parametrize("params,code", [

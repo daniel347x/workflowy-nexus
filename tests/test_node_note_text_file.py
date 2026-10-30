@@ -214,7 +214,7 @@ def test_source_combination_refused_before_file_read_or_edit(monkeypatch, host, 
     assert result["success"] is False
     assert result["error"]["code"] == "invalid_parameter_combination"
     assert "exactly one of" in result["error"]["message"]
-    assert result["operation_doc"] == server.build_node_registry().describe_full("append_note")
+    assert result["help"] == "node(verb='describe', params={'of': 'append_note', 'detail': 'full'})" and "operation_doc" not in result
     reader.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()

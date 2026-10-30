@@ -695,6 +695,15 @@ def make_error(
     return {"success": False, "operation": operation, "error": error}
 
 
+def describe_pointer(family: str, verb: str) -> str:
+    """The one-line call that returns ``verb``'s full describe document.
+
+    dispatch_operation sets it as a failure's top-level ``help`` instead of
+    attaching the document itself.
+    """
+    return f"{family}(verb='describe', params={{'of': '{verb}', 'detail': 'full'}})"
+
+
 # @beacon[
 #   id=mcp-api@make-job-record,
 #   role=ƒ make_job_record(operation, job_id, state, extra),
@@ -1137,7 +1146,7 @@ def stub_empty_text_result(result: Any) -> Any:
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The _dispatch_operation_core owns validation including unadvertised search-literal normalization before admission, cache boundaries, handlers and advisory/exception hooks. Explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope, except typed literal-flag errors whose short remedy is returned without a doc dump; successes and unknown verbs pass through. No new cache transport mutation or job path. The core resets handle-correction echo state before each handler invocation and applies the ONE empty-output stub to the raw handler result before the finalizer so advisory/echo lines cannot hide a blank body. The optional injected archive operation_invoker runs where _invoke runs inside the existing cache boundary; absent behavior is unchanged.,
+#   comment=One public family-dispatch and failure-help funnel. The _dispatch_operation_core owns validation including unadvertised search-literal normalization before admission, cache boundaries, handlers and advisory/exception hooks. Explicit success=false outcomes for known verbs gain one top-level help line naming the exact describe call for that verb (never the document itself), except typed literal-flag errors whose short remedy is returned as is; successes and unknown verbs pass through. No new cache transport mutation or job path. The core resets handle-correction echo state before each handler invocation and applies the ONE empty-output stub to the raw handler result before the finalizer so advisory/echo lines cannot hide a blank body. The optional injected archive operation_invoker runs where _invoke runs inside the existing cache boundary; absent behavior is unchanged.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
@@ -1152,21 +1161,20 @@ async def dispatch_operation(
         Callable[[OperationSpec, dict, Callable[[], Any]], Any] | None
     ) = None,
 ) -> Any:
-    """Dispatch once, then attach exact operation documentation to failures.
+    """Dispatch once, then point failures at their verb's full documentation.
 
     Only an explicit top-level ``success is False`` qualifies. Typed search
     literal-flag errors are the narrow exception: their short remedy is returned
-    directly, without the operation document that prompted this grace. All
-    other validation/handler failures retain the ordinary attachment. No error-text
-    parsing or reinterpretation of partial mutations, raw strings, or job
-    status records. The core retains ALL execution and coherence ordering;
-    this response-only step runs after that invocation has finished.
+    directly. Every other validation/handler failure of a known verb gains ONE
+    top-level ``help`` string, ``describe_pointer(family, verb)``: the exact
+    describe call that returns that verb's document. The document itself is
+    never attached (it ran 3-15 KB per failure). No error-text parsing or
+    reinterpretation of partial mutations, raw strings, or job status records.
+    The core retains ALL execution and coherence ordering; this response-only
+    step runs after that invocation has finished and calls no describe.
 
-    ``operation_doc`` is the ordinary describe_full result, not a second
-    serializer. It is newly owned metadata; the returned envelope is a shallow
-    copy and no original error/ledger/advisory or nested payload is modified.
-    A documentation failure must never mask the original operation outcome:
-    expose operation_doc_error instead, without fabricating fallback docs.
+    The returned envelope is a shallow copy; no original error/ledger/advisory
+    or nested payload is modified.
 
     ``operation_invoker`` (Archive Reads, §4.3.1) is an optional injected
     hook the core calls with ``(spec, normalized_params, _invoke)`` exactly
@@ -1196,11 +1204,7 @@ async def dispatch_operation(
     spec = registry._resolve_describable(verb)
     if spec is None:
         return result
-    try:
-        document = registry.describe_full(spec.verb)
-    except Exception as exc:  # preserve the original failure, including partial writes
-        return {**result, "operation_doc_error": f"{type(exc).__name__}: {exc}"}
-    return {**result, "operation_doc": document}
+    return {**result, "help": describe_pointer(registry.family, spec.verb)}
 
 
 async def _dispatch_operation_core(
@@ -1397,6 +1401,7 @@ __all__ = [
     "OperationSpec",
     "OperationSpecError",
     "OperationValidationError",
+    "describe_pointer",
     "dispatch_operation",
     "make_error",
     "make_job_record",

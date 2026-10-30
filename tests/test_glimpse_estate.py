@@ -524,8 +524,8 @@ def test_estate_tabs_refusal_through_the_family_envelope(monkeypatch):
     assert isinstance(out, dict) and out["success"] is False
     assert out["error"]["code"] == "glimpse_request_failed"
     assert "Tier 3" in out["error"]["message"] and "DNMYMZ" in out["error"]["message"]
-    # the standardized envelope carries the operation doc (describe machinery)
-    assert out.get("operation_doc", {}).get("operation") == "glimpse.estate"
+    # the standardized envelope points at the verb's describe (one line, no document)
+    assert out.get("help") == "glimpse(verb='describe', params={'of': 'estate', 'detail': 'full'})" and "operation_doc" not in out
 
 
 def test_estate_unknown_mode_refused(monkeypatch):

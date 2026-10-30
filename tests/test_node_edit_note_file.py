@@ -144,7 +144,7 @@ def test_conflicts_rejected_before_file_read_or_edit(monkeypatch, tmp_path, extr
     monkeypatch.setattr(nx, "_read_note_file_text", reader)
     result = dispatch({"note_file": str(tmp_path / "missing.md"), **extra})
     assert result["error"]["code"] == "invalid_parameter_combination"
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     reader.assert_not_called()
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
@@ -179,7 +179,7 @@ def test_file_failures_leave_existing_note_untouched(monkeypatch, tmp_path, kind
     assert result["success"] is False
     assert "node.edit note_file" in result["error"]["message"]
     assert needle in result["error"]["message"]
-    assert result["operation_doc"] == server.build_node_registry().describe_full("edit")
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     client.create_node.assert_not_awaited()

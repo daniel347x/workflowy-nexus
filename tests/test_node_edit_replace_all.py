@@ -187,7 +187,7 @@ def test_bad_entry_boolean_rejects_whole_batch_before_live_get(monkeypatch, tmp_
     result = dispatch(note_edits=[{"search": "x", "replace": "y"}, {"search": "y", "replace": "z", "replace_all": bad}])
     assert result["success"] is False
     assert "note_edits[1].replace_all must be a boolean" in result["error"]["message"]
-    assert "operation_doc" in result
+    assert result["help"] == "node(verb='describe', params={'of': 'edit', 'detail': 'full'})" and "operation_doc" not in result
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
 

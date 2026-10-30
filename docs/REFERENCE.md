@@ -147,33 +147,36 @@ model-facing `tool_result` for the entire body, not just a host diagnostic
 payload or an offload-file preview. The declaration alone is not live-delivery
 proof.
 
-## Failed family calls include the full operation documentation
+## Failed family calls point at the operation documentation
 
 An immediate family response with explicit top-level `success: false` now
-includes **`operation_doc`**, when the requested verb resolves. This is exactly
-the object returned by that family's `describe` with `of` set to the operation:
-summary, full parameter schema, returns, examples, related operations and error
-codes. It calls the existing `OperationRegistry.describe_full` serializer;
-there is no reduced template or second documentation source.
+includes **`help`**, when the requested verb resolves: one line naming the exact
+call that returns that operation's full documentation, for example
+`beacon(verb='describe', params={'of': 'tags.remove', 'detail': 'full'})`.
+That call returns the object from `OperationRegistry.describe_full` (summary,
+full parameter schema, returns, examples, related operations and error codes).
+The document itself is not attached: it ran 3–15 KB on every failed call, while
+the error message (for example `forbidden_parameter` naming the allowed
+parameters) is usually what a retry needs.
 
 This applies to validation errors **and other explicitly unsuccessful
 outcomes**, including nested ETCH validation ledgers, exceptions converted by
 the dispatcher, partial mutation acknowledgements and typed admission
 refusals. The original `error`, `describe_hint`, `detail`, `changed`, warnings
-and recovery instructions remain intact. **Documentation is not permission
+and recovery instructions remain intact. **The help line is not permission
 to retry:** a failed response can still report completed or uncertain writes.
-Always inspect its original ledger and recovery instructions.
+Always inspect its original ledger and recovery instructions. Typed search
+`literal`-flag errors carry their short remedy alone.
 
-The shared dispatcher delegates to its unchanged execution core and attaches
-documentation only after that call returns, on a fresh top-level envelope.
-No cache view, registry metadata or original result is edited. Admission,
-coherence boundaries, exception mapping, advisory ordering and transport are
-unchanged. If documentation generation itself fails, `operation_doc_error`
-reports that secondary problem without hiding the original outcome.
+The shared dispatcher delegates to its unchanged execution core and adds the
+line only after that call returns, on a fresh top-level envelope; it builds no
+documentation. No cache view, registry metadata or original result is edited.
+Admission, coherence boundaries, exception mapping, advisory ordering and
+transport are unchanged.
 
 Successful responses (including raw text and accepted async-job acknowledgements)
 are unchanged. Unknown/missing verbs keep their existing teaching response;
-there is no guessed operation document. The wrapper does not parse error text,
+there is no guessed operation pointer. The wrapper does not parse error text,
 inspect nested job records, or retrospectively enrich background-job failures.
 The policy applies to calls through the family dispatcher, not standalone
 older-profile tool implementations. Exposed MCP input schemas, operation

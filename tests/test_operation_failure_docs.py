@@ -1,4 +1,8 @@
-"""One response-only documentation attachment; real execution hooks stay authoritative.
+"""One response-only failure-help pointer; real execution hooks stay authoritative.
+
+Every explicit failure of a known verb gains ONE top-level ``help`` line naming
+the exact describe call for that verb; the describe document itself is never
+attached ([ap:DUT9LI]: it ran 3-15 KB per failed call).
 
 No live Workflowy, broker or production runtime is used. The integration cases
 reuse the isolated coherence harness and real nested validators, with writes
@@ -6,6 +10,7 @@ and live GETs forbidden. Pure cases lock the response contract across all famili
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import copy
 import json
@@ -21,6 +26,7 @@ from workflowy_mcp.mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
     _dispatch_operation_core,
+    describe_pointer,
     dispatch_operation,
     make_error,
     make_job_record,
@@ -49,10 +55,22 @@ def forbidden(*args, **kwargs):
     raise AssertionError("validation must not invoke execution/coherence hooks")
 
 
+def _size(reply) -> int:
+    """The MCP content text an agent receives (indent-2 JSON, UTF-8)."""
+    return len(json.dumps(reply, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def _pointer_params(pointer: str, family: str) -> dict:
+    """The params of the one-line pointer, checked to be a literal describe call."""
+    head = f"{family}(verb='describe', params="
+    assert pointer.startswith(head) and pointer.endswith(")") and "\n" not in pointer, pointer
+    return ast.literal_eval(pointer[len(head):-1])
+
+
 @pytest.mark.parametrize("family", [
     "node", "tag", "anchor", "beacon", "slice_group", "system", "glimpse", "lightning_rod",
 ])
-def test_every_registered_operation_gets_exact_describe_without_execution(family):
+def test_every_registered_operation_gets_a_one_line_describe_pointer_without_execution(family):
     registry = getattr(server, f"build_{family}_registry")()
     hooks = dict(
         operation_boundary=forbidden, mutation_admission=forbidden,
@@ -62,11 +80,15 @@ def test_every_registered_operation_gets_exact_describe_without_execution(family
         params = {"__unknown_argument__": "unchanged"}
         result = asyncio.run(dispatch_operation(registry, spec.canonical_name, params, **hooks))
         baseline = asyncio.run(_dispatch_operation_core(registry, spec.canonical_name, params, **hooks))
-        full = asyncio.run(dispatch_operation(registry, "describe", {"of": spec.verb}, **hooks))
-        assert baseline["success"] is False
-        assert result == {**baseline, "operation_doc": full}
-        # Same serializer and JSON bytes, not a reduced/synthetic mini-skill.
-        assert json.dumps(result["operation_doc"], ensure_ascii=False) == json.dumps(full, ensure_ascii=False)
+        assert baseline["success"] is False  # forbidden (or a missing required) parameter
+        assert result == {**baseline, "help": describe_pointer(family, spec.verb)}
+        # The pointer is the exact call that returns this verb's full document.
+        pointed = _pointer_params(result["help"], family)
+        assert pointed == {"of": spec.verb, "detail": "full"}
+        full = asyncio.run(dispatch_operation(registry, "describe", pointed, **hooks))
+        assert full == registry.describe_full(spec.verb)
+        # One line instead of the document: the reply grows by the pointer alone.
+        assert _size(result) - _size(baseline) < 120 + len(spec.verb)
         assert params == {"__unknown_argument__": "unchanged"}
 
 
@@ -84,7 +106,9 @@ def test_aliases_malformed_params_and_intrinsic_describe_preserve_original_error
     registry = demo(forbidden)
     baseline = asyncio.run(_dispatch_operation_core(registry, verb, params))
     result = asyncio.run(dispatch_operation(registry, verb, params))
-    assert result == {**baseline, "operation_doc": registry.describe_full(verb)}
+    canonical = registry._resolve_describable(verb).verb
+    assert result == {**baseline, "help": describe_pointer("demo", canonical)}
+    assert "operation_doc" not in result
 
 
 @pytest.mark.parametrize("verb,params", [(None, {}), ("", {}), ("unknown", {}), ("unknown", "bad JSON")])
@@ -93,7 +117,7 @@ def test_unknown_or_missing_verb_keeps_original_family_teaching(verb, params):
     baseline = asyncio.run(_dispatch_operation_core(registry, verb, params))
     result = asyncio.run(dispatch_operation(registry, verb, params))
     assert result == baseline
-    assert "operation_doc" not in result
+    assert "help" not in result and "operation_doc" not in result
 
 
 @pytest.mark.parametrize("payload", [
@@ -117,7 +141,7 @@ def test_no_inference_no_success_growth_no_job_record_recursion(payload, monkeyp
     assert asyncio.run(dispatch_operation(registry, "run", {})) is payload
 
 
-def test_partial_mutation_ledger_and_recovery_instructions_are_preserved():
+def test_partial_mutation_ledger_and_recovery_instructions_are_preserved(monkeypatch):
     ledger = {
         "success": False, "partial_success": True, "nodes_created": 1,
         "root_node_ids": ["CREATED"],
@@ -128,21 +152,17 @@ def test_partial_mutation_ledger_and_recovery_instructions_are_preserved():
     async def handler(params):
         return original
     registry = demo(handler)
+    monkeypatch.setattr(registry, "describe_full", forbidden)
     result = asyncio.run(dispatch_operation(registry, "run", {}))
     assert result is not original
-    assert original == before and "operation_doc" not in original
+    assert original == before and "help" not in original
     assert result["detail"] is ledger  # Preserved, not reclassified or rewritten.
     assert result["success"] is False and result["changed"] is True
-    assert {k: v for k, v in result.items() if k != "operation_doc"} == before
-    result["operation_doc"]["params_schema"]["properties"]["value"]["type"] = "integer"
-    result["operation_doc"]["examples"][0]["call"]["params"]["value"] = "modified copy"
-    fresh = registry.describe_full("run")
-    assert fresh["params_schema"]["properties"]["value"]["type"] == "string"
-    assert fresh["examples"][0]["call"]["params"]["value"] == "📊"
+    assert result == {**before, "help": "demo(verb='describe', params={'of': 'run', 'detail': 'full'})"}
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_documentation_runs_after_original_boundary_finalizer_and_exception_mapping(monkeypatch, raises):
+def test_pointer_follows_original_boundary_finalizer_and_exception_mapping(monkeypatch, raises):
     events = []
     original = {"success": False, "error": {"code": "unchanged"}}
     async def handler(params):
@@ -179,9 +199,9 @@ def test_documentation_runs_after_original_boundary_finalizer_and_exception_mapp
         result_finalizer=finalize,
     ))
     middle = ["exit", "exception_mapper"] if raises else ["finalizer", "exit"]
-    assert events == ["admission", "enter", "handler", *middle, "describe"]
-    assert result == {**original, "operation_doc": describe("run")}
-    assert "operation_doc" not in original
+    assert events == ["admission", "enter", "handler", *middle]  # no describe is built
+    assert result == {**original, "help": describe_pointer("demo", "run")}
+    assert "help" not in original
 
 
 def test_admission_refusal_remains_pre_handler_and_preserves_typed_error():
@@ -197,8 +217,8 @@ def test_admission_refusal_remains_pre_handler_and_preserves_typed_error():
         registry, "run", {}, mutation_admission=admission,
         operation_boundary=forbidden, result_finalizer=forbidden, exception_mapper=forbidden,
     ))
-    assert result == {**refusal, "operation_doc": registry.describe_full("run")}
-    assert "operation_doc" not in refusal
+    assert result == {**refusal, "help": describe_pointer("demo", "run")}
+    assert "help" not in refusal
 
 
 def test_unmapped_exception_still_uses_original_error_logger_and_envelope():
@@ -209,7 +229,7 @@ def test_unmapped_exception_still_uses_original_error_logger_and_envelope():
     result = asyncio.run(dispatch_operation(registry, "run", {}, error_logger=logged.append))
     assert result["error"]["code"] == "operation_failed"
     assert result["error"]["message"] == "ValueError: nested argument error"
-    assert result["operation_doc"] == registry.describe_full("run")
+    assert result["help"] == describe_pointer("demo", "run") and "operation_doc" not in result
     assert logged == ["demo.run failed: ValueError: nested argument error"]
 
 
@@ -222,7 +242,7 @@ def test_cancellation_is_not_converted_or_documented(monkeypatch):
         asyncio.run(dispatch_operation(registry, "run", {}))
 
 
-def test_documentation_failure_cannot_hide_original_outcome(monkeypatch):
+def test_pointer_needs_no_describe_so_documentation_defects_cannot_touch_failures(monkeypatch):
     original = {"success": False, "changed": True, "detail": {"created": ["A"]}}
     async def handler(params):
         return original
@@ -231,9 +251,9 @@ def test_documentation_failure_cannot_hide_original_outcome(monkeypatch):
         raise RuntimeError("metadata defect")
     monkeypatch.setattr(registry, "describe_full", broken_describe)
     result = asyncio.run(dispatch_operation(registry, "run", {}))
-    assert result == {**original, "operation_doc_error": "RuntimeError: metadata defect"}
-    assert "operation_doc" not in result
-    assert "operation_doc_error" not in original
+    assert result == {**original, "help": describe_pointer("demo", "run")}
+    assert "operation_doc" not in result and "operation_doc_error" not in result
+    assert "help" not in original
 
 
 PARENT = "11111111-2222-3333-4444-555555555555"
@@ -245,7 +265,7 @@ PARENT = "11111111-2222-3333-4444-555555555555"
     ("tag", "batch", {"operations": []}, "operations"),
     ("beacon", "tags.ensure", {"operations": [], "root_handles": [PARENT]}, "operations"),
 ])
-def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, tmp_path, family, verb, params, needle):
+def test_real_nested_validators_keep_diagnostic_and_get_the_pointer(monkeypatch, tmp_path, capsys, family, verb, params, needle):
     paths = make_coherence_root(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[
@@ -269,9 +289,19 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
         result_finalizer=server._mcp_operation_result_finalizer,
     ))
     assert result["success"] is False
-    assert result["operation_doc"] == registry.describe_full(verb)
-    diagnostic = json.dumps({k: v for k, v in result.items() if k != "operation_doc"})
+    assert result["help"] == describe_pointer(family, verb) and "operation_doc" not in result
+    diagnostic = json.dumps({k: v for k, v in result.items() if k != "help"})
     assert needle in diagnostic
+    # The whole failure reply is now a few hundred bytes; the attached document
+    # alone used to be several kilobytes.
+    assert _size(result) < 1500, _size(result)
+    document = registry.describe_full(verb)
+    assert _size(document) > 2 * _size(result)
+    before = {**{k: v for k, v in result.items() if k != "help"}, "operation_doc": document}
+    with capsys.disabled():
+        print("FAILURE_REPLY_SIZE " + json.dumps({
+            "case": f"{family}.{verb} {result['error']['code'] if 'error' in result else 'ledger'}",
+            "before_bytes": _size(before), "after_bytes": _size(result)}), flush=True)
     if verb == "etch":
         assert result["changed"] is False
         assert result["detail"]["nodes_created"] == 0
@@ -281,3 +311,25 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
     client.update_node.assert_not_awaited()
     assert client._cache_view_publisher.capture() is view
     assert current_operation_cache(required=False) is None
+
+
+@pytest.mark.parametrize("family,verb,params", [
+    ("node", "edit", {"node_handle": PARENT, "bogus": 1}),
+    ("beacon", "check", {"bogus": 1}),
+    ("glimpse", "run", {"bogus": 1}),
+])
+def test_forbidden_parameter_reply_is_a_few_lines(capsys, family, verb, params):
+    """The message already names the allowed parameters; the help is one line."""
+    registry = getattr(server, f"build_{family}_registry")()
+    hooks = dict(operation_boundary=forbidden, mutation_admission=forbidden,
+                 exception_mapper=forbidden, result_finalizer=forbidden)
+    result = asyncio.run(dispatch_operation(registry, verb, params, **hooks))
+    assert result["error"]["code"] == "forbidden_parameter" and "allowed parameters" in result["error"]["message"]
+    assert result["help"] == describe_pointer(family, verb) and "operation_doc" not in result
+    assert _size(result) < 2500, _size(result)
+    document = registry.describe_full(verb)
+    before = {**{k: v for k, v in result.items() if k != "help"}, "operation_doc": document}
+    with capsys.disabled():
+        print("FAILURE_REPLY_SIZE " + json.dumps({
+            "case": f"{family}.{verb} forbidden_parameter",
+            "before_bytes": _size(before), "after_bytes": _size(result)}), flush=True)

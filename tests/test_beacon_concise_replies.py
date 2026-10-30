@@ -39,6 +39,15 @@ def _receipt(capsys, label, compact, full):
             "full_bytes": _size(full), "full_lines": _lines(full)}), flush=True)
 
 
+def _failure_receipt(capsys, label, reply, document):
+    """Before = the same failure reply with the old attached describe document."""
+    before = {**{k: v for k, v in reply.items() if k != "help"}, "operation_doc": document}
+    with capsys.disabled():
+        print("FAILURE_REPLY_SIZE " + json.dumps({
+            "case": label, "before_bytes": _size(before), "after_bytes": _size(reply),
+            "after_lines": _lines(reply)}), flush=True)
+
+
 def _tags(verb, ops, **params):
     return asyncio.run(dispatch_operation(srv.build_beacon_registry(), verb, {
         "operations": ops, "root_handles": [modes._ROOT], **params}))
@@ -75,7 +84,7 @@ def test_fifty_row_remove_answers_in_a_few_lines_and_full_keeps_the_ledger(setup
     _receipt(capsys, "tags.remove 50 rows, one file", compact, full)
 
 
-def test_rows_that_did_not_simply_commit_get_one_line_each(setup_batch):
+def test_rows_that_did_not_simply_commit_get_one_line_each(setup_batch, capsys):
     build, _ = setup_batch
     names = [f"fn_{i}" for i in range(6)]
     build(names)
@@ -96,10 +105,12 @@ def test_rows_that_did_not_simply_commit_get_one_line_each(setup_batch):
     assert ack["warnings"] and ack["warnings"][0].startswith("fn_5: ")
     assert not any(line.startswith("#4 ") for line in lines)  # a plain commit has no line
     assert len(lines) == 4 and detail["full_detail"]
-    # success=false: the shared dispatcher attaches the verb's describe document to every
-    # family's failures (test_operation_failure_docs); the beacon reply itself stays short.
-    assert "operation_doc" in ack
-    assert _size({k: v for k, v in ack.items() if k != "operation_doc"}) < 2500
+    # success=false: the shared dispatcher adds one line pointing at the verb's describe
+    # (test_operation_failure_docs), never the document; the whole reply stays short.
+    assert ack["help"] == "beacon(verb='describe', params={'of': 'tags.ensure', 'detail': 'full'})"
+    assert "operation_doc" not in ack and _size(ack) < 2600, _size(ack)
+    _failure_receipt(capsys, "beacon.tags.ensure, 6 rows, partial success",
+                     ack, srv.build_beacon_registry().describe_full("tags.ensure"))
 
 
 def test_aborted_batch_groups_not_run_rows(setup_batch):
@@ -184,6 +195,16 @@ def test_folder_check_with_findings_lists_one_line_per_row(check_folder, capsys)
     # One row's whole evidence, as beacon.fix needs it.
     one = _check({"node_handle": ROOT, "detail": "full", "finding_ids": [full["rows"][1]["finding_id"]]})
     assert one["rows"] == [full["rows"][1]]
+
+
+def test_mistyped_check_handle_fails_in_a_few_lines(check_folder, capsys):
+    check_folder(files=1)
+    bad = _check({"node_handle": "deadbeef"})
+    assert bad["success"] is False and bad["error"]["code"] == "node_handle_unresolved"
+    assert bad["help"] == "beacon(verb='describe', params={'of': 'check', 'detail': 'full'})"
+    assert "operation_doc" not in bad and _size(bad) < 800, _size(bad)
+    _failure_receipt(capsys, "beacon.check, mistyped node_handle", bad,
+                     srv.build_beacon_registry().describe_full("check"))
 
 
 def test_check_detail_is_validated_like_any_enum(check_folder):

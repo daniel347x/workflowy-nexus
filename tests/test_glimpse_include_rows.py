@@ -74,15 +74,16 @@ def _legacy_value(name):
 
 
 def _strip_operation_doc(value):
-    """Errors carry dispatch-attached ``operation_doc``.
+    """Errors carry dispatch-attached failure help.
 
-    That document is generated from the live registry, so it necessarily
-    gains the new property's description; the error PAYLOAD (code, message,
-    legacy_result, ...) is what must stay unchanged. Byte equality is kept for
-    every result that is not an error envelope.
+    The recorded legacy outputs carry the old ``operation_doc`` document, the
+    current dispatcher a one-line ``help`` pointer to it; either is response
+    framing. The error PAYLOAD (code, message, legacy_result, ...) is what must
+    stay unchanged. Byte equality is kept for every result that is not an error
+    envelope.
     """
     if isinstance(value, dict) and value.get("success") is False:
-        return {k: v for k, v in value.items() if k != "operation_doc"}
+        return {k: v for k, v in value.items() if k not in {"operation_doc", "help"}}
     return value
 
 
