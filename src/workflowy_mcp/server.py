@@ -16122,7 +16122,7 @@ async def _resolve_mutator_node_id(
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Generic non-symbol boundary resolves against one captured map after awaiting its heavy identity facts. UUID-first AP fallback ambiguity stops optional pass-through errors archive-aware misses limiter framing and the returned map are unchanged; no account copy or API refresh.,
+#   comment=Generic non-symbol boundary keeps an exact live UUID hit suspension-free and awaits heavy identity only for directory-consuming resolution. UUID-first AP fallback ambiguity stops optional pass-through errors archive-aware misses limiter framing and the returned map are unchanged; no account copy or API refresh.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
     node_id: str,
@@ -16170,7 +16170,7 @@ async def _resolve_generic_node_handle_with_cache(
         await _rate_limiter.acquire()
     try:
         resolution_map = load_nodes_by_id_from_cache(client)
-        await prepare_identity_for_read(resolution_map)
+        await prepare_identity_for_read(resolution_map, uuid_candidate=candidate)
         outcome = resolve_uuid_or_anchor_point_handle(candidate, resolution_map)
         if _rate_limiter:
             _rate_limiter.on_success()

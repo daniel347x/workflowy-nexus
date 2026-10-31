@@ -2625,14 +2625,29 @@ def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
 #   role=prepare_identity_for_read,
 #   slice_labels=mci-cache-index,handle-resolution,
 #   kind=ast,
-#   comment=Loop-side exact-map proof awaits the carried heavy identity family before synchronous UUID AP or short-handle queries. Returns immutable facts for that view or None for a caller's private map; no copy or reacquisition.,
+#   comment=Loop-side exact-map proof prepares heavy identity only for a query that consumes it. An exact live UUID key needs no directory and returns without yielding; AP prefix archive and short-handle queries still await their carried facts. No copy reacquisition or second resolver.,
 # ]
-async def prepare_identity_for_read(nodes_by_id):
-    """Install identity off the loop when needed by this exact pinned map."""
+async def prepare_identity_for_read(nodes_by_id, *, uuid_candidate=None):
+    """Install needed identity facts off-loop, never suspend an exact live hit.
+
+    A UUID-first caller can supply its candidate: the primitive's exact live
+    key branch consumes no identity facts. Resolution itself, including the
+    archive partition and all arbitration, still belongs to that primitive.
+    Other callers demand the family as before. None means no facts needed
+    (an exact live key or a private map), not a failed or missing index.
+    """
     from ..cache_index import index_facts_async, pinned_view
 
     view = pinned_view(nodes_by_id)
-    return await index_facts_async(view, "identity") if view is not None else None
+    if view is None:
+        return None
+    if uuid_candidate is not None:
+        from ..archive_context import is_archive_record
+
+        exact = unwrap_bracketed_uuid_handle(uuid_candidate)
+        if isinstance(exact, str) and exact and exact in nodes_by_id and not is_archive_record(nodes_by_id[exact]):
+            return None
+    return await index_facts_async(view, "identity")
 
 
 # Grammar for the bracketed-UUID handle leniency (Dan, 2026): the WHOLE
@@ -16520,7 +16535,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-#   comment=Single Layer-3 UUID AP symbol arbitration loop awaits heavy identity only in a reached UUID/AP leg using its captured map. Family domain order live-first archive phase unique/ambiguous stops self-load degradation lazy symbol suppression and detailed enrichment extras are unchanged; symbols remain live-only.,
+#   comment=Single Layer-3 arbitration loop leaves an exact live UUID hit suspension-free and prepares heavy identity only when a reached leg consumes its directory. Domain order live-first archive phase unique/ambiguous stops self-load degradation lazy symbol suppression and enrichment extras are unchanged; symbols remain live-only.,
 # ]
     async def resolve_node_handle(
         self,
@@ -16669,14 +16684,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             """UUID leg via the Layer-1 primitive. None => unresolved (fall through).
 
             Passes the caller-owned map when present; otherwise captures the
-            map here. Its heavy identity carry is awaited before the primitive.
+            map here. A directory-consuming leg awaits its heavy identity carry;
+            an exact live key reaches the primitive without a suspension.
             ``universe`` (Archive Reads, §4.4.2) restricts the leg to the
             live or the archive partition; the live phase runs first and the
             archive phase only after every allowed domain missed live.
             """
             uuid_map = detail_map if _with_leg_details else nodes_by_id
             if uuid_map is not None:
-                await prepare_identity_for_read(uuid_map)
+                await prepare_identity_for_read(
+                    uuid_map, uuid_candidate=candidate if universe != "archive" else None,
+                )
                 h = resolve_uuid_like_node_handle(
                     candidate, uuid_map, max_candidates=max_candidates, universe=universe
                 )
@@ -16689,7 +16707,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # graceful degradation on a missing cache.
                 try:
                     uuid_map = load_nodes_by_id_from_cache(self)
-                    await prepare_identity_for_read(uuid_map)
+                    await prepare_identity_for_read(
+                        uuid_map, uuid_candidate=candidate if universe != "archive" else None,
+                    )
                     h = resolve_uuid_like_node_handle(
                         candidate, uuid_map, max_candidates=max_candidates, universe=universe
                     )

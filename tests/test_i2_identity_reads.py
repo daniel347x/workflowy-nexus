@@ -184,6 +184,51 @@ def test_i2_prepare_identity_private_map_does_not_index_pinned_view(isolated_reg
         assert ci.installed_facts(v, "identity") is None
 
 
+@pytest.mark.parametrize("origin", ["uuid", "generic"])
+@pytest.mark.parametrize("bracketed", [False, True])
+def test_i2_exact_live_uuid_needs_no_identity_or_suspension(
+    monkeypatch, isolated_registry, origin, bracketed,
+):
+    """Cold exact keys must reach a write's serialization hold as before I2."""
+    from workflowy_mcp import server
+
+    v = view([{"id": UUID_A, "name": "A"}])
+    client = SimpleNamespace(_get_nodes_export_cache_nodes=lambda: v.nodes_export["nodes"])
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    candidate = f"[{UUID_A}]" if bracketed else UUID_A
+
+    async def scenario():
+        yielded = []
+        with pinned(v):
+            asyncio.get_running_loop().call_soon(yielded.append, True)
+            if origin == "uuid":
+                result = await nexus.WorkFlowyClientNexus.resolve_node_handle(
+                    client, candidate, allow_uuid=True, allow_anchor_point=True,
+                    allow_symbol=False, prefer="uuid",
+                )
+                assert result["resolved_uuid"] == UUID_A
+            else:
+                resolved, nodes = await server._resolve_generic_node_handle_with_cache(candidate, label="fixture")
+                assert resolved == UUID_A and nodes is v.nodes_by_id
+            assert not yielded, "an exact live UUID hit introduced an observable suspension"
+            assert ci.installed_facts(v, "identity") is None
+
+    asyncio.run(scenario())
+
+
+def test_i2_exact_archive_key_still_prepares_the_identity_directory(isolated_registry):
+    """An archived key is NOT the live primitive's exact-hit branch."""
+    v = view([{"id": UUID_A, "name": "A", "_nexus_archive": {"file": "fixture"}}])
+
+    async def scenario():
+        with pinned(v):
+            facts = await nexus.prepare_identity_for_read(v.nodes_by_id, uuid_candidate=UUID_A)
+            assert facts is ci.installed_facts(v, "identity") and facts is not None
+
+    asyncio.run(scenario())
+
+
 def test_i2_promote_enumeration_and_frontier_buckets_flat(monkeypatch, isolated_registry):
     from workflowy_mcp import server, dock_peek_metrics as dock
 

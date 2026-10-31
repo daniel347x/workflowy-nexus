@@ -1199,7 +1199,7 @@ BASE_PINS = {
     "server:algorithm:_merge_slice_groups": "2dda7728a32b136aba4218c7e2092d5d3faecb0f720d1c2692ec2afc5a61afb1",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "0ec2e0f522b66550d380d6b83ed0a2500e82c6252bb2dc47fb267d06eddc2ad1",
     "server:algorithm:_lightning_rod_render_lens": "07ab3355c981154268e32f1006fa038c19ee916564fb67c99cd2fe1aaff6c1af",
-    "server:algorithm:_resolve_generic_node_handle_with_cache": "464a67a463759e49debba270cd38f41b2604c4bb6e85518df8a883fe220b4faa",
+    "server:algorithm:_resolve_generic_node_handle_with_cache": "5e260520689fd03a83d80453ec484cd30c971df4d9839b421a6467cb8766600d",
     "server:algorithm:_system_archives_mount_impl": "4c37022452b686a6f3486f69507db4c7948ec559eeb9be28ac2746f3fbfc5411",
     "server:algorithm:build_lightning_rod_registry": "c1b9e0f24c5cf9f52278bda629d41d11e31356abc8a6c986eb5c541ac5854f59",
     "server:algorithm:build_slice_group_registry": "caf01c7f207ec3ee86784bed7804b8523e42847cf4f0ba6597b75995c9af0b22",
