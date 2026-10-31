@@ -225,3 +225,45 @@ def test_i2_nonrepository_lens_demands_no_unused_projection_family(monkeypatch, 
         server.build_slice_group_registry(), "render", {"lens": _union_lens(), "as_markdown": False},
     ))
     assert answer["success"] and calls
+
+
+def test_i2_repository_projection_scoped_and_sensitive(monkeypatch, isolated_registry):
+    from test_repository_view import rv_rows, rv_forest
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+
+    shapes = []
+    for size in (30_000, 60_000):
+        reset_carried_facts()
+        meter = Meter()
+        with monkeypatch.context() as mp, meter.active(mp):
+            base = make_view(account_rows(size) + rv_rows())
+            ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+
+            def query(current):
+                return WorkFlowyClientNexus._repository_view_forest(
+                    rv_forest(), cache_by_id=current.nodes_by_id,
+                    cache_view=current, headings_only=False,
+                )
+
+            with pinned(base), meter.phase("same"):
+                expected = query(base)
+            assert expected[0] and expected[3] is None
+            after = successor(base, {"leaf-0000000": {"note": "unrelated growth"}})
+            ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            with pinned(after), meter.phase("after"):
+                assert query(after) == expected
+            for phase in ("same", "after", "patch"):
+                assert_scoped(meter.phase_counts(phase))
+            shapes.append(tuple(meter.phase_counts(p) for p in ("same", "after", "patch")))
+            original = policy.build_selected_subtree_from_cache
+
+            def mutant(*args, **kwargs):
+                policy._selection_children_kernel(args[0])
+                return original(*args, **kwargs)
+
+            mp.setattr(policy, "build_selected_subtree_from_cache", mutant)
+            with pinned(after), meter.phase("mutant"):
+                assert query(after) == expected
+            with pytest.raises(AssertionError):
+                assert_scoped(meter.phase_counts("mutant"))
+    assert shapes[0] == shapes[1]
