@@ -208,3 +208,20 @@ def test_i2_projection_real_loop_owners_prepare_heavy_facts(monkeypatch, isolate
         assert asyncio.run(scenario())["success"] and seen
         assert loop_thread not in meter.patch_threads[policy.SELECTION_TOPOLOGY]
         assert ci.counters_snapshot()[policy.SELECTION_TOPOLOGY]["fresh_builds"] == 1
+
+
+def test_i2_nonrepository_lens_demands_no_unused_projection_family(monkeypatch, isolated_registry):
+    from test_lightning_rod_render_lens import _fixture_state, _install_context_and_tail, _union_lens
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+    cache, groups = _fixture_state()
+    calls = _install_context_and_tail(monkeypatch, cache, groups)
+
+    async def unused(*args, **kwargs):
+        raise AssertionError("an already-projected lens needs no Stage-2 child buckets")
+
+    monkeypatch.setattr(server, "prepare_selection_topology", unused)
+    answer = asyncio.run(dispatch_operation(
+        server.build_slice_group_registry(), "render", {"lens": _union_lens(), "as_markdown": False},
+    ))
+    assert answer["success"] and calls

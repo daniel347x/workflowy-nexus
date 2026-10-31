@@ -6170,7 +6170,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner. Resolves the incoming scope and row/focus identity through the existing canonical spec then prepares carried SNAKE topology before cache projection. Existing heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
+#   comment=Task-dispatched Apply-slice modal owner. Resolves the incoming scope and row/focus identity through the existing canonical spec then prepares carried SNAKE topology only for the cache projections it performs; an already-projected lens demands none. Existing heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7108,7 +7108,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     root_uuid is that override (group tags/policy still drive it).
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
-        await prepare_selection_topology(cache_by_id)
+        if not (is_lightning and lightning_mode == "render_lens"):
+            await prepare_selection_topology(cache_by_id)
         if is_lightning:
             # Recursive lenses already completed their canonical per-atom
             # Stage-1 projections + effective-leaf algebra in the shared core.
@@ -40346,7 +40347,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params, max_nodes),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Async lens render origin: retains shared lens projection and diagnostics and prepares carried SNAKE topology before the synchronous Stage-2 repository projection. Heading size and identity families are awaited only where consumed; output modes scope echoes and errors are unchanged.,
+#   comment=Async lens render origin: retains shared lens projection and diagnostics and prepares carried SNAKE topology only when the synchronous Stage-2 repository projection consumes it. Heading size and identity families are awaited only where consumed; output modes scope echoes and errors are unchanged.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -40449,7 +40450,8 @@ async def _lightning_rod_render_lens(
                 output_file=output_file,
                 source_meta=source_meta,
             )
-        await prepare_selection_topology(projected["cache_by_id"])
+        if getattr(adopted_spec, "repository_view", False):
+            await prepare_selection_topology(projected["cache_by_id"])
         _render_view = pinned_view(projected["cache_by_id"])
         if adopted_spec.headings_only and _render_view is not None:
             await index_facts_async(_render_view, "sizes")
