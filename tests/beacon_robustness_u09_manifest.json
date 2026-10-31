@@ -15336,11 +15336,11 @@
         "kind": "ClassDef",
         "range": [
           7732,
-          18858
+          18860
         ],
-        "sha256": "6e2e87329855f36e4d33ecf1f6faf6ffd1e9700f59675b0069626ff4afaf4e48",
-        "body_sha256": "30f5735eacab76b9cde75e4aa84508f99f18d68c1e6adb335ff5e49b6e4df962",
-        "ast_sha256": "1cbafc0f5a325beb3e06c987c10e38db43872a9cba01b3eff5f76224244476dd"
+        "sha256": "f73a122bf7ce40386ae2521ac8d883bcf21d1e7c3b5948680122279be4ec533c",
+        "body_sha256": "1b101c4c0d50705abc67912eb2eeb63cab5fe544967edd7443998bddce75934a",
+        "ast_sha256": "484323de8b739c93796566af58b095194fdf4100e1726a99eff63fced1d66a98"
       },
       "disposition": "changed"
     },

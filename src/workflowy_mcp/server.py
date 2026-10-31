@@ -149,6 +149,7 @@ from .f8_slice_policy import (
     build_expansion_plan,
     build_slice_subtree_from_cache,
     build_selected_subtree_from_cache,
+    prepare_selection_topology,
     build_selected_subtree_from_forest,
     gather_tags_in_forest,
     build_tag_predicate,
@@ -6169,7 +6170,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Shared cache-modal and row-rerender handler borrows the proven map and prepares heavy heading facts on the loop then copies only final canonical-row counts metrics and collision prefixes. Slice raw Lightning and lens selection scope echoes configuration reads suppression focus and snapshot-vs-single behavior are unchanged; private lists keep their own computation.,
+#   comment=Task-dispatched Apply-slice modal owner. Resolves the incoming scope and row/focus identity through the existing canonical spec then prepares carried SNAKE topology before cache projection. Existing heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7107,6 +7108,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     root_uuid is that override (group tags/policy still drive it).
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
+        await prepare_selection_topology(cache_by_id)
         if is_lightning:
             # Recursive lenses already completed their canonical per-atom
             # Stage-1 projections + effective-leaf algebra in the shared core.
@@ -18557,7 +18559,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared Stage-2 tail validates the original metric root before presentation early returns then asks counts sizes and global collision groups only for ids of the final canonical-row forest. Sort/since/cap focus materialization scaffold/body policies scope rows public shaping file/advisory behavior and errors are unchanged; no account-sized heading-fact copy.,
+#   comment=Synchronous shared Stage-2 tail: preserves sorting since caps focus composition row policy and all reply bytes. Heading counts sizes and collisions remain final-forest scoped; repository-view projection receives the explicit pinned view prepared by the async owner and reads carried per-file child buckets.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -18787,6 +18789,7 @@ def render_stage2_filter_sort(
             client._repository_view_forest(
                 _sorted_nodes,
                 cache_by_id=cache_by_id,
+                cache_view=pinned_view(cache_by_id),
                 headings_only=headings_only,
             )
         )
@@ -19239,7 +19242,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only raw-root GLIMPSE proves the pinned map and awaits identity before unchanged UUID/AP resolution; headings await sizes before the scoped Stage-2 tail. Shared Stage-1 member_all admission boundary and recursive depth semantics spec errors source metadata and no-WebSocket behavior are unchanged; private lists retain their own computation.,
+#   comment=Raw-root cache render: preserves shared UUID/AP resolution and spec semantics then prepares carried SNAKE topology before projecting only the requested subtree. Root-exempt completed boundary and depth policies and the Stage-2 scoped facts replies and errors are unchanged.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -19420,6 +19423,7 @@ async def _glimpse_root_uuid_from_cache(
     # 'everything under here EXCEPT completed subtrees'. The root itself is
     # exempt by construction (see the policy block in f8_slice_policy), so
     # pointing this at a completed node still shows it.
+    await prepare_selection_topology(cache_by_id)
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
         resolved,
@@ -20171,7 +20175,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=MCP-return render_symbols proves its pinned map and awaits identity before the shared resolution scope suppression bucket and LCA core; headings await sizes before the scoped tail. Slice metadata/context tiers spec isolation disk-read warnings and output restrictions are unchanged; private lists keep their own computation.,
+#   comment=Async render-symbols orchestrator retains ordered resolution suppression per-item expand diagnostics and scope semantics. Prepares carried SNAKE topology before the existing predicate projection and scoped heading tail; symbol-internal and LCA work remain separate owners.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -20495,6 +20499,7 @@ async def _lightning_rod_render_symbols(
     # byte-for-byte the prior behavior, but a future client can flow a
     # different value through the spec. Still passed LOOSE into the selection
     # primitive (the funnel signature is unchanged this pass, per the plan).
+    await prepare_selection_topology(cache_by_id)
     final_subtree = build_selected_subtree_from_cache(
         cache_by_id,
         lca_root,
@@ -21199,7 +21204,7 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=Merge orchestrator borrows its captured and post-write pinned maps instead of copying account records and awaits identity before initial handle resolution. Existing leaf-set combination LCA tag planning private simulations collision checks mutation verification persistence reporting and transport routing are unchanged; policy walkers are routed separately.,
+#   comment=Merge orchestrator keeps effective-leaf algebra private dry-run mutation and verification ordering. Prepares carried SNAKE topology before the live per-group Stage-1 projections; private overlay simulations retain their own computation and reply bytes.,
 # ]
 async def _merge_slice_groups(
     *,
@@ -21321,6 +21326,7 @@ async def _merge_slice_groups(
     warnings: list[str] = []  # A12: accumulate Phase-2 projection warnings
     for g in resolved_groups:
         try:
+            await prepare_selection_topology(cache_by_id)
             final_subtree, plan, _prune_meta = build_stage1_base_tree(
                 cache_by_id,
                 g["root_uuid"],
@@ -22127,7 +22133,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Lightning gather/tags/search orchestrator proves the pinned map and awaits identity before shared root resolution; headings await sizes before the scoped tail. Existing predicates match_scope scope echo Dock boundary recursive guards and the optional full slice-postfix funnel are unchanged; gather remains a tag outline with no render and private lists compute on their own data.,
+#   comment=Cache Lightning Rod gather/tag/search orchestrator with unchanged selection and postfix semantics. Uses the exact pinned map and prepares carried SNAKE topology before Phase-1 or slice projection; final heading facts remain scoped at Stage 2. Gather and other policy walkers retain their own contracts.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -22700,6 +22706,7 @@ async def _lightning_rod_from_cache(
     prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
     if _mode == "render_tags" and _postfix_policy == "slice":
         try:
+            await prepare_selection_topology(cache_by_id)
             final_subtree, plan, prune_meta = build_stage1_base_tree(
                 cache_by_id,
                 resolved,
@@ -22722,6 +22729,7 @@ async def _lightning_rod_from_cache(
                 "error": f"Slice projection invariant violated: {e}",
             }
     else:
+        await prepare_selection_topology(cache_by_id)
         final_subtree = build_selected_subtree_from_cache(
             cache_by_id,
             resolved,
@@ -22815,7 +22823,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache slice-group origin proves its pinned map and awaits identity before unchanged stored/override-root resolution; headings await sizes before the scoped Stage-2 tail. Shared four-phase slice policy curated pivot saved sort scope echo archive precedence sink guard and rejection of corrective stored-root shaves are unchanged; private lists keep their own computation.,
+#   comment=Cache slice render through the one Stage-1 funnel and Stage-2 tail. Borrows the exact pinned map and prepares carried SNAKE projection topology on the loop before the synchronous funnel; keeps tag policy curated cursor sort scope echoes and all reply bytes.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -23127,6 +23135,7 @@ async def _glimpse_slice_group_from_cache(
         root_uuid=str(root_uuid),
     )
     try:
+        await prepare_selection_topology(cache_by_id)
         final_subtree, plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
             root_uuid,
@@ -24409,7 +24418,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Scoped Lightning slice-base projection borrows the pinned map and awaits identity before slice-root queries instead of copying the account. Existing raw/slice Stage-1 funnels completed and Dock-boundary seals config reads typed (tree,error) outcomes and one-way ephemeral DOM-capture projection are unchanged; no new renderer or durable selection.,
+#   comment=Scoped Lightning base projection for raw and slice scopes. Borrows the exact pinned map and prepares carried SNAKE topology on the loop before either canonical Stage-1 path; stored identity rules completion boundaries and return shape are unchanged.,
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -24510,6 +24519,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
             }
         try:
             cache_by_id = load_nodes_by_id_from_cache(client)
+            await prepare_selection_topology(cache_by_id)
             tree = build_slice_subtree_from_cache(
                 cache_by_id, raw_root, [], member_all=True,
                 exclude_completed=spec.exclude_completed,
@@ -24615,6 +24625,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
         )
         if _root_handle.get("resolved_uuid"):
             root_uuid = str(_root_handle["resolved_uuid"])
+        await prepare_selection_topology(cache_by_id)
         final_subtree, _plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
             root_uuid,
@@ -35898,7 +35909,7 @@ def _anchor_scope_documents(
 #   id=anchors@point-search,
 #   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
 #   kind=ast,
-#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds AND the [ap:O3MDOY] match controls (sort_by/sort_direction/recent/recent_by/max_nodes -- node-level: recent keeps the N newest matching nodes, hidden ones counted in the footer; max_nodes caps matching nodes) to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties + _search_match_controls_properties, shared with node.search/sift/render_search. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk, second vocabulary reader or second ranking idiom exists.,
+#   comment=Dock-scoped grep through the one Stage-1 selection and note-grep tail. After existing Dock/config/handle validation the loop prepares the carried SNAKE topology; search walks only this Dock scope with unchanged completion boundary title/note pagination and match-control semantics.,
 # ]
 async def _anchor_search_impl(
     dock_handle: str,
@@ -35997,6 +36008,7 @@ async def _anchor_search_impl(
         if descend_policy == "stop_at_child_anchors"
         else None
     )
+    await prepare_selection_topology(nodes_by_id)
     tree = build_selected_subtree_from_cache(
         nodes_by_id, resolved, lambda _node: True,
         exclude_completed=not include_completed,
@@ -40334,7 +40346,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params, max_nodes),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=MCP lens consumer keeps shared Stage-0/projector normalization selection sift and empty-result paths; a proven pinned headings map awaits sizes and short-id identity before the scoped Stage-2 tail. Grep bypass match controls post-sort/since cap scaffold suppression ancestor_notes file delivery and output bytes are unchanged.,
+#   comment=Async lens render origin: retains shared lens projection and diagnostics and prepares carried SNAKE topology before the synchronous Stage-2 repository projection. Heading size and identity families are awaited only where consumed; output modes scope echoes and errors are unchanged.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -40437,6 +40449,7 @@ async def _lightning_rod_render_lens(
                 output_file=output_file,
                 source_meta=source_meta,
             )
+        await prepare_selection_topology(projected["cache_by_id"])
         _render_view = pinned_view(projected["cache_by_id"])
         if adopted_spec.headings_only and _render_view is not None:
             await index_facts_async(_render_view, "sizes")

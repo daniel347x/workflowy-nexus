@@ -1,0 +1,210 @@
+"""I2 M03: reader-specific projection buckets, scoped reads and loop owners."""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from workflowy_mcp import cache_index as ci, f8_slice_policy as policy, server
+from workflowy_mcp.client import api_client_etch as etch
+from carried_index_harness import Meter, TARGET_ROOT, account_rows, make_view, successor
+from test_cache_metrics import pinned, reset_carried_facts
+from test_carried_index import isolated_registry, fresh, rows, view
+from test_i2_scoped_reads import assert_scoped
+
+
+def project(v, *, explicit=False):
+    return policy.build_selected_subtree_from_cache(
+        v.nodes_by_id, TARGET_ROOT, lambda node: True,
+        **({"view": v} if explicit else {}),
+    )
+
+
+def test_i2_projection_flat_across_account_doubling(monkeypatch, isolated_registry):
+    shapes = []
+    for size in (30_000, 60_000):
+        reset_carried_facts()
+        meter = Meter()
+        with monkeypatch.context() as mp, meter.active(mp):
+            base = make_view(account_rows(size))
+            ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+            with pinned(base), meter.phase("same"):
+                expected = project(base)
+            after = successor(base, {"leaf-0000000": {"note": "unrelated write"}})
+            ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            with pinned(after), meter.phase("after"):
+                assert project(after) == expected
+            for phase in ("same", "after", "patch"):
+                assert_scoped(meter.phase_counts(phase))
+            assert meter.phase_counts("same")["map_lookup"] < 100
+            shapes.append(tuple(meter.phase_counts(p) for p in ("same", "after", "patch")))
+    assert shapes[0] == shapes[1]
+
+
+def test_i2_projection_cell_rejects_planted_old_construction(monkeypatch, isolated_registry):
+    meter = Meter()
+    with meter.active(monkeypatch):
+        v = make_view(account_rows(80))
+        ci.index_facts(v, policy.SELECTION_TOPOLOGY)
+        with pinned(v), meter.phase("control"):
+            expected = project(v)
+        assert_scoped(meter.phase_counts("control"))
+        original = policy.build_selected_subtree_from_cache
+
+        def mutant(*args, **kwargs):
+            policy._selection_children_kernel(args[0])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(policy, "build_selected_subtree_from_cache", mutant)
+        with pinned(v), meter.phase("mutant"):
+            assert project(v) == expected
+        with pytest.raises(AssertionError):
+            assert_scoped(meter.phase_counts("mutant"))
+
+
+@pytest.mark.parametrize("mutation", range(1, 9))
+def test_i2_selection_ci_equiv_rm1_rm8_and_multi_view(isolated_registry, mutation):
+    source = rows() + [
+        {"id": "masked", "parent_id": "", "parentId": "root"},
+        {"id": "camel", "parentId": "root", "priority": -10},
+        {"id": "missing", "parent_id": "root"},
+        {"id": "tie", "parent_id": "root", "priority": 0},
+        {"id": "orphan", "parent_id": "absent"},
+    ]
+    base = view(source)
+    ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+    changed = list(base.nodes_export["nodes"])
+    if mutation in (1, 6):
+        changed[2] = {**changed[2], "note": "AST_QUALNAME: mapped\n" + "growth" * 600}
+    elif mutation == 2:
+        changed[2] = {**changed[2], "priority": -1}
+    elif mutation == 3:
+        changed[2] = {**changed[2], "parent_id": "other"}
+    elif mutation == 4:
+        changed.extend({"id": f"added-{i}", "parent_id": "root"} for i in range(20))
+    elif mutation == 5:
+        changed = [r for r in changed if r["id"] not in {"n001", "n009", "n017"}]
+    elif mutation == 7:
+        changed = [dict(r) for r in reversed(changed)]
+    else:
+        changed.append({"id": "absent", "name": "planted parent"})
+    for epoch, current in enumerate((changed, [*changed, {"id": "last", "parent_id": "masked"}]), 2):
+        after = view(current, epoch)
+        carried = ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+        assert dict(carried) == dict(fresh(after, policy.SELECTION_TOPOLOGY))
+        with pinned(after):
+            expected = policy.build_selected_subtree_from_cache(after.nodes_by_id, "root", lambda n: True)
+            private = dict(after.nodes_by_id)
+            assert ci.pinned_view(private) is None
+            assert policy.build_selected_subtree_from_cache(private, "root", lambda n: True) == expected
+        assert "camel" not in carried.get("root", ())
+        assert carried[""] == ("masked",)
+        assert carried["absent"] == ("orphan",)
+
+
+def test_i2_selection_o2_reordering_refresh_keeps_stable_ties_and_export_prefix(monkeypatch, isolated_registry):
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from unittest.mock import AsyncMock
+
+    root = "11111111-1111-4111-8111-111111111111"
+    base = view([
+        {"id": root, "name": "root"}, {"id": "other"},
+        {"id": "a", "parent_id": root, "priority": 0},
+        {"id": "b", "parent_id": root},
+        {"id": "x", "parent_id": "other"},
+    ])
+    for family in (policy.SELECTION_TOPOLOGY, etch.EXPORT_TOPOLOGY):
+        ci.index_facts(base, family)
+    # A refresh moves unrelated rows across parents, while root's raw sibling
+    # order is unchanged; the first-seen child precedes a bridge-appended row.
+    after = view([base.nodes_by_id[k] for k in ("x", root, "a")] + [
+        {"id": "first-seen", "parent_id": "other"},
+        base.nodes_by_id["b"], base.nodes_by_id["other"],
+    ], 2)
+    assert dict(ci.index_facts(after, policy.SELECTION_TOPOLOGY)) == dict(fresh(after, policy.SELECTION_TOPOLOGY))
+    assert ci.index_facts(after, policy.SELECTION_TOPOLOGY)[root] == ("a", "b")
+    assert etch._project_cached_export(after.nodes_export, root, after) == etch._project_cached_export(after.nodes_export, root)
+    reversed_ties = view([base.nodes_by_id[k] for k in (root, "b", "a", "other", "x")], 3)
+    assert ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY)[root] == ("b", "a")
+    assert dict(ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY)) == dict(fresh(reversed_ties, policy.SELECTION_TOPOLOGY))
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=list(after.nodes_export["nodes"]))
+    client.get_node = AsyncMock(side_effect=AssertionError("no live root fetch"))
+    monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
+
+    async def scry():
+        async with cache_operation_boundary(client, "i2:selection:o2"):
+            return await client.workflowy_scry(root, size_limit=2)
+
+    indexed = asyncio.run(scry())
+    original = etch._project_cached_export
+    monkeypatch.setattr(etch, "_project_cached_export", lambda data, uid, view=None: original(data, uid))
+    assert indexed == asyncio.run(scry())
+    assert [r["id"] for r in indexed["children"]] == ["a"]
+
+
+def test_i2_projection_worker_uses_explicit_view_without_context(monkeypatch, isolated_registry):
+    meter = Meter()
+    with meter.active(monkeypatch):
+        base = make_view(account_rows(80))
+        ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+        after = successor(base, {"target-a": {"priority": -10}})
+        loop_thread = threading.get_ident()
+        original = policy.pinned_view
+
+        def loop_only(*args):
+            assert threading.get_ident() == loop_thread, "worker tried a Context proof"
+            return original(*args)
+
+        monkeypatch.setattr(policy, "pinned_view", loop_only)
+
+        async def scenario():
+            with pinned(after):
+                return await asyncio.to_thread(contextvars.Context().run, project, after, explicit=True)
+
+        answer = asyncio.run(scenario())
+        assert answer["id"] == TARGET_ROOT
+        assert loop_thread not in meter.patch_threads[policy.SELECTION_TOPOLOGY]
+        assert ci.counters_snapshot()[policy.SELECTION_TOPOLOGY]["fresh_builds"] == 1
+
+
+@pytest.mark.parametrize("origin", ["raw", "tags"])
+def test_i2_projection_real_loop_owners_prepare_heavy_facts(monkeypatch, isolated_registry, origin):
+    meter = Meter()
+    with meter.active(monkeypatch):
+        source = account_rows(80)
+        source[2] = {**source[2], "name": "Target #fixture"}
+        base = make_view(source)
+        ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+        after = successor(base, {f"leaf-{i:07d}": {"priority": -1} for i in range(80)})
+        loop_thread = threading.get_ident()
+        monkeypatch.setattr(server, "get_client", lambda: SimpleNamespace(
+            _get_nodes_export_cache_nodes=lambda: after.nodes_export["nodes"]))
+        original = policy.build_selected_subtree_from_cache
+        seen = []
+
+        def installed(*args, **kwargs):
+            assert ci.installed_facts(after, policy.SELECTION_TOPOLOGY) is not None
+            seen.append(True)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(policy, "build_selected_subtree_from_cache", installed)
+        monkeypatch.setattr(server, "build_selected_subtree_from_cache", installed)
+        monkeypatch.setattr(server, "render_stage2_filter_sort", lambda **kw: {"success": True})
+
+        async def scenario():
+            with pinned(after):
+                if origin == "raw":
+                    return await server._glimpse_root_uuid_from_cache(
+                        root_uuid=TARGET_ROOT, as_markdown=True, output_file=None,
+                        sort_by=None, sort_direction="asc")
+                return await server._lightning_rod_from_cache(
+                    mode="render_tags", root_uuid=TARGET_ROOT, tags=["fixture"])
+
+        assert asyncio.run(scenario())["success"] and seen
+        assert loop_thread not in meter.patch_threads[policy.SELECTION_TOPOLOGY]
+        assert ci.counters_snapshot()[policy.SELECTION_TOPOLOGY]["fresh_builds"] == 1

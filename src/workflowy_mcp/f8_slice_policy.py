@@ -89,6 +89,109 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Iterable
 
+from .cache_index import (
+    TOPOLOGY, FactMap, index_facts, index_facts_async, pinned_view, register_family,
+)
+
+
+SELECTION_TOPOLOGY = "topology:SNAKE:ZERO_STABLE"
+
+
+def _selection_parent(node):
+    parent = node.get("parent_id")
+    return str(parent) if parent is not None else None
+
+
+def _selection_priority(node):
+    value = node.get("priority")
+    return value if isinstance(value, (int, float)) else 0
+
+
+# @beacon[
+#   id=f8policy@selection-children-kernel,
+#   role=_selection_children_kernel,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=The one fresh/private SNAKE child-bucket kernel for projection: only parent_id counts; nonnumeric priorities default to zero and ties retain source order. Keeps orphan buckets and stores keys only rather than source records.,
+# ]
+def _selection_children_kernel(nodes):
+    """Keep Phase 1's parent expression and stable zero-default comparator."""
+    children = {}
+    for uid, node in nodes.items():
+        parent = _selection_parent(node)
+        if parent is not None:
+            children.setdefault(parent, []).append(uid)
+    for ids in children.values():
+        ids.sort(key=lambda uid: _selection_priority(nodes[uid]))
+    return {parent: tuple(ids) for parent, ids in children.items()}
+
+
+def _build_selection_topology(view, deps):
+    return FactMap.from_items(_selection_children_kernel(view.nodes_by_id).items())
+
+
+# @beacon[
+#   id=f8policy@carry-selection-topology,
+#   role=_carry_selection_topology,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Carries projection's own SNAKE zero-default stable child buckets by changed parent priority and source-order neighbourhoods. Only affected siblings are sorted; unrelated name note completion or suppression writes leave topology shared.,
+# ]
+def _carry_selection_topology(base, changes, deps, view, base_view):
+    """Patch changed sibling buckets; source ranks express order, not positions."""
+    ranks = deps[TOPOLOGY].source_ranks
+    removed, added, affected = {}, {}, set()
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old = base_view.nodes_by_id.get(uid)
+        new = view.nodes_by_id.get(uid)
+        old_parent = _selection_parent(old) if old is not None else None
+        new_parent = _selection_parent(new) if new is not None else None
+        moved = uid in changes.adds or uid in changes.removes or old_parent != new_parent
+        if moved:
+            if old_parent is not None:
+                removed.setdefault(old_parent, set()).add(uid)
+                affected.add(old_parent)
+            if new_parent is not None:
+                added.setdefault(new_parent, []).append(uid)
+                affected.add(new_parent)
+        elif _selection_priority(old) != _selection_priority(new):
+            if new_parent is not None:
+                affected.add(new_parent)
+    for uid in changes.reordered:
+        parent = _selection_parent(view.nodes_by_id[uid])
+        if parent is not None:
+            affected.add(parent)
+    result = base
+    for parent in affected:
+        ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
+        ids.extend(added.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        ids.sort(key=lambda uid: _selection_priority(view.nodes_by_id[uid]))
+        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+    return result
+
+
+register_family(
+    SELECTION_TOPOLOGY, build=_build_selection_topology, patch=_carry_selection_topology,
+    depends=(TOPOLOGY,), heavy=True, fields=("parent_id", "priority"),
+)
+
+
+# @beacon[
+#   id=f8policy@prepare-selection-topology,
+#   role=prepare_selection_topology,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Loop-side preparation for synchronous selection readers. Proves only the exact supplied pinned map and awaits its heavy SNAKE zero-default topology before projection; private maps demand no account facts. Workers receive the captured view explicitly.,
+# ]
+async def prepare_selection_topology(cache_by_id, *, view=...):
+    """Install the selection family off-loop before a synchronous projection."""
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    if view is not None:
+        await index_facts_async(view, SELECTION_TOPOLOGY)
+    return view
+
 # ---------------------------------------------------------------------------
 # Cache-name tag normalization (the DOM-vs-cache parity fix).
 # ---------------------------------------------------------------------------
@@ -2214,7 +2317,7 @@ def build_anchor_boundary_predicate(
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD). A THIRD traversal policy, max_depth (ap:EPR86W part a; the spec's recursive=false maps to 1): the walk descends only while the CURRENT node's depth < max_depth (root = depth 0), so max_depth=1 renders the root + its DIRECT children and nothing deeper -- child Docks and plain nodes alike; descend_policy is moot under the cap (the cap stops the descent first). The same gate stops the materialize recursion, so a capped node is childless in the output by construction. None (the default) is the ordinary unbounded walk -- byte-for-byte prior behavior; only the raw-root surfaces thread the cap (a membership selection is unbounded by construction and refuses recursive=false loudly at the spec normalizer).,
+#   comment=The generic Stage-1 predicate selection: walks only requested SNAKE child buckets from the carried zero-default stable topology; private maps share its pure kernel and workers pass their view. Keeps minimal connective ancestors and the unchanged root-exempt completed boundary and depth policies; returns owned shadow nodes.,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2224,6 +2327,7 @@ def build_selected_subtree_from_cache(
     exclude_completed: bool = False,
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
     max_depth: int | None = None,
+    view=...,
 ) -> dict[str, Any] | None:
     """Generic Phase-1 SELECTION: minimal connective subtree by a predicate.
 
@@ -2295,14 +2399,14 @@ def build_selected_subtree_from_cache(
     if root_uuid not in cache_by_id:
         return None
 
-    # children index by parent_id (priority-sorted for stable document order).
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        if pid is not None:
-            children_by_parent.setdefault(str(pid), []).append(node)
-    for kids in children_by_parent.values():
-        kids.sort(key=lambda n: (n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0))
+    # Pinned views query immutable child buckets; only caller-private maps
+    # run the same pure fresh kernel over their own data. Workers pass view.
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, SELECTION_TOPOLOGY)
+        if view is not None else _selection_children_kernel(cache_by_id)
+    )
 
     # 1. DFS from root collecting member ids (and remember every node visited).
     member_ids: set[str] = set()
@@ -2339,7 +2443,8 @@ def build_selected_subtree_from_cache(
         # dock.peek.
         if max_depth is not None and depth >= max_depth:
             return
-        for ch in children_by_parent.get(nid, []):
+        for child_key in children_by_parent.get(nid, ()):
+            ch = cache_by_id[child_key]
             cid = _node_id(ch)
             if not cid:
                 continue
@@ -2402,7 +2507,8 @@ def build_selected_subtree_from_cache(
         # childless in the output (mirrors the boundary guarantee).
         if max_depth is not None and depth >= max_depth:
             return out
-        for ch in children_by_parent.get(nid, []):
+        for child_key in children_by_parent.get(nid, ()):
+            ch = cache_by_id[child_key]
             cid = _node_id(ch)
             child = materialize(cid, depth + 1) if cid else None
             if child is not None:
@@ -3105,7 +3211,7 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 #   id=f8policy@phase1-build-subtree-wrapper,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed, boundary_predicate and max_depth (ap:EPR86W part a: the raw-dump recursive=false depth cap; a membership projection is unbounded by construction) thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.,
+#   comment=Slice/raw wrapper over the one Stage-1 predicate walk; forwards explicit views and all traversal policies. member_all admits the whole requested scope; ordinary slices retain exact name/note membership and deprecated exclusion. No Phase-2/3/4 work here.,
 # ]
 def build_slice_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -3121,6 +3227,7 @@ def build_slice_subtree_from_cache(
     match_scope: str = "name_and_note",
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
     max_depth: int | None = None,
+    view=...,
 ) -> dict[str, Any] | None:
     """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
 
@@ -3188,6 +3295,7 @@ def build_slice_subtree_from_cache(
         exclude_completed=exclude_completed,
         boundary_predicate=boundary_predicate,
         max_depth=max_depth,
+        view=view,
     )
 
 
@@ -4421,7 +4529,7 @@ def prune_collapsed_leaf_zombies(
 #   id=f8policy@build-stage1-base-tree,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + global-never hydration seal + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal) -- AND, under postfix_policy='slice', the Lightning Rod render_tags projectors (ap:IMPPTX) -- which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. global_never_expand_tags threads into Phase 2 classification AND Phase 3 hydration (HYDSUP: a globally-suppressed node outside the Phase-1 minimal tree can no longer be re-grafted from raw cache under an --expand ancestor). Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.,
+#   comment=The shared Stage-1 slice funnel: predicate selection over carried SNAKE child buckets then the existing expansion plan hydration and zombie prune. Forwards an explicit view to Phase 1; every Phase-1 completion boundary and global suppression seal remains enforced by Phase 3. Returns the unchanged tree plan and prune metadata before Stage 2.,
 # ]
 def build_stage1_base_tree(
     cache_by_id: dict[str, dict[str, Any]],
@@ -4435,6 +4543,7 @@ def build_stage1_base_tree(
     exclude_completed: bool = False,
     match_scope: str = "name_and_note",
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+    view=...,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
     """Build the STAGE-1 base tree for a slice group from the cache (Phases 1-4).
 
@@ -4545,6 +4654,7 @@ def build_stage1_base_tree(
         exclude_completed=exclude_completed,
         match_scope=match_scope,
         boundary_predicate=boundary_predicate,
+        view=view,
     )
     if subtree is None:
         return None, None, {"pruned_zombie_count": 0}

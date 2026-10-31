@@ -8864,7 +8864,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=WorkFlowyClientNexus._repository_view_forest,
     #   slice_labels=glimpse-render,nexus--md-preview,agent-kit,
     #   kind=ast,
-    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Chain 1 r2 (WO [ap:4Q3LQV] W2): the body context also starts at the mapper's generated-prefix '---' terminator (so a FIRST source line survives), and the part cut applies inside body items too. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest. R2 (agent-kit): the per-entry display (the note-is-entry test, labels/comment, body parts, heading kind) lives in the module-level repository_view_* functions; this projection passes its counting AP stripper as strip_text.,
+    #   comment=Projects a Stage-2 forest into the same clean one-file-per-root repository document before the one composer. Finds paths and enclosing entries by ancestry; each per-file selection receives the captured view and queries carried SNAKE buckets rather than rebuilding account adjacency. Keeps source body text labels comments AP stripping left-out counts ordering and the multi-root refusal unchanged.,
     # ]
     @classmethod
     def _repository_view_forest(
@@ -8873,6 +8873,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         cache_by_id: dict[str, dict[str, Any]],
         headings_only: bool,
+        cache_view=...,
     ) -> tuple[list[dict[str, Any]], int, int, str | None]:
         """Project a Stage-2 forest into the repository-view forest (§4).
 
@@ -9059,6 +9060,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_id,
                 lambda node: str(node.get("id") or "") in r_ids,
                 exclude_completed=False,
+                view=cache_view,
             )
             if subtree is None:
                 continue
