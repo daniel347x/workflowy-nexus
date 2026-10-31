@@ -336,13 +336,14 @@ def test_i2_beacon_fix_requested_answers_q18_and_named_directory(tmp_path, monke
             item = {"finding_id": "not-a-current-finding", "resolution": "remove_block", "observed": observed,
                     **({"file_path": path} if kind == "path" else {"node_handle": "beacon-file"})}
             admission = SimpleNamespace(cache_by_id=current.nodes_by_id)
-            original_directory, original_covering = fix.mapped_path_index, fix._covering_entry
+            original_directory, original_covering = fix._requested_path_entries, fix._covering_entry
             directory_calls, answers = [], []
 
-            def directory(cache):
+            def directory(cache, requested_paths, *, facts=None):
                 directory_calls.append(cache)
                 with gauge.phase("I3:M35-directory"):
-                    return original_directory(cache)  # real unchanged I3 construction
+                    assert facts is ci.installed_facts(current, "symbols")
+                    return original_directory(cache, requested_paths, facts=facts)
 
             class GetOnly(dict):
                 def __iter__(self):
@@ -357,7 +358,7 @@ def test_i2_beacon_fix_requested_answers_q18_and_named_directory(tmp_path, monke
                 answers.append(len(requested))
                 return original_covering(path, GetOnly(requested))
 
-            mp.setattr(fix, "mapped_path_index", directory)
+            mp.setattr(fix, "_requested_path_entries", directory)
             mp.setattr(fix, "_covering_entry", covering)
 
             def query():
@@ -372,7 +373,8 @@ def test_i2_beacon_fix_requested_answers_q18_and_named_directory(tmp_path, monke
             assert len(directory_calls) == (1 if kind == "path" else 0)
             assert answers == ([1] if kind == "path" else [])
             if kind == "path":
-                assert gauge.phase_counts("I3:M35-directory")["map_iter"] >= len(current.nodes_by_id)
+                assert gauge.phase_counts("I3:M35-directory")["map_iter"] == 0
+                assert gauge.phase_counts("I3:M35-directory")["row_iter"] == 0
             assert_scoped(gauge.phase_counts("same"))
             shapes.append(gauge.phase_counts("same"))
             actual = fix._resolve_item

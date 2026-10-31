@@ -1188,7 +1188,7 @@ def _symres_node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
 #   role=class _SymbolResolutionIndex,
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Immutable data for the carried symbols family: extracted mapped fields exact postings FILE/repository shards syntactic headers and every fallback path spelling. Logical visits retain raw reverse-child DFS and first-owner order; no view record list or disk observation is retained.,
+#   comment=Immutable carried symbols data: extracted fields exact postings FILE/repository shards logical DFS visits and one syntactic path directory for symbols and fix. Literal and fixed-process-environment spellings are indexed; existence and realpath are observed only by a lookup. No source objects or disk observations are retained.,
 # ]
 @dataclass(frozen=True)
 class _SymbolResolutionIndex:
@@ -1230,6 +1230,16 @@ class _SymbolResolutionIndex:
             upper = (kind, spelling + "\U0010ffff", "") if prefix else (kind, spelling, "\U0010ffff")
             found.update(uid for _key, uid in self.path_directory.between(lower, upper) if uid in self.roots)
         return sorted(found, key=self.source_ranks.__getitem__)
+
+    def mapped_header_ids(self, spellings):
+        """Scoped fix candidates, including headers hidden from symbol roots."""
+        from beacon_findings import canonical_beacon_file
+        found = set()
+        for spelling in spellings:
+            key = canonical_beacon_file(os.path.normpath(str(spelling)))
+            found.update(uid for _key, uid in self.path_directory.between(
+                ("beacon", key), ("beacon", key + "\0")))
+        return tuple(sorted(found, key=self.source_ranks.__getitem__))
 
     @staticmethod
     def _fields_for(node: dict[str, Any]) -> tuple:
@@ -1297,6 +1307,7 @@ def _symres_ancestors(uid, nodes):
 
 
 def _symres_header(uid, nodes):
+    from beacon_findings import canonical_beacon_file
     node = nodes[uid]
     note = str(node.get("note") or node.get("no") or "")
     header = _extract_path_header_from_note(note)
@@ -1323,6 +1334,7 @@ def _symres_header(uid, nodes):
         directory.update((("basename", basename, uid), ("stem", Path(basename).stem, uid)))
     for spelling in _symres_path_spellings(plan) if plan else ():
         directory.update((("absolute", _symres_canonical_path(spelling), uid),
+                          ("beacon", canonical_beacon_file(spelling), uid),
                           ("suffix", _symres_normalize_note_path(spelling)[::-1], uid),
                           ("stem", Path(os.path.basename(spelling)).stem, uid)))
     return _SymbolHeader(symbol_path, header, plan, ancestors, repository, tuple(sorted(directory)))
@@ -5338,24 +5350,39 @@ def _symres_path_plan(
 
 
 def _symres_path_spellings(plan):
-    """All possible absolute spellings; selection is never cached in facts."""
-    _uid, primary, _base, _base_id, kind, relatives, names, _visited, root = plan
+    """Literal/expanded syntax, including both normalizer outcomes (N7FR03 Q2).
+
+    Process environment and cwd are process constants, not filesystem reads.
+    The observer alone selects expanded versus abspath and fallback existence.
+    Relative header segments retain the original non-expanding interpretation.
+    """
+    _uid, primary, base, _base_id, kind, relatives, names, _visited, root = plan
     paths = [primary] if primary else []
-    if root:
-        if names:
-            path = root
-            for rel in reversed(names):
-                path = os.path.join(path, rel.replace("/", os.sep))
-            paths.append(os.path.normpath(path))
-        root_base = os.path.basename(os.path.normpath(root))
-        filtered = [seg for seg in relatives if seg != root_base]
-        if root_base and tuple(filtered) != relatives:
-            path = root
-            for rel in reversed(filtered):
-                path = os.path.join(path, rel.replace("/", os.sep))
-            path = os.path.normpath(path)
-            if os.path.normcase(path) != os.path.normcase(os.path.normpath(root)) or kind == "Root":
-                paths.append(path)
+    def variants(value):
+        if not value:
+            return (None,)
+        expanded = os.path.expandvars(os.path.expanduser(value))
+        return tuple(dict.fromkeys((value, expanded, os.path.abspath(expanded))))
+
+    def joined(start, segments):
+        for segment in reversed(segments):
+            start = os.path.join(start, segment.replace("/", os.sep))
+        return os.path.normpath(start)
+
+    if base:
+        for base_spelling in variants(base):
+            for root_spelling in variants(root):
+                paths.append(joined(root_spelling if root_spelling and relatives else base_spelling, relatives))
+                if not root_spelling:
+                    continue
+                if names:
+                    paths.append(joined(root_spelling, names))
+                root_base = os.path.basename(os.path.normpath(root_spelling))
+                filtered = tuple(seg for seg in relatives if seg != root_base)
+                if root_base and filtered != relatives:
+                    path = joined(root_spelling, filtered)
+                    if os.path.normcase(path) != os.path.normcase(os.path.normpath(root_spelling)) or kind == "Root":
+                        paths.append(path)
     return tuple(dict.fromkeys(paths))
 
 

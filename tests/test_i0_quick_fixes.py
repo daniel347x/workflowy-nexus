@@ -220,11 +220,14 @@ def test_snippet_ordinal_only_for_markdown_but_ast_twin_evidence_stays(tmp_path,
 def test_fix_path_index_only_when_requested(env, monkeypatch, paths):
     from workflowy_mcp import beacon_fix
     indexed = Mock(wraps=beacon_fix.mapped_path_index)
+    requested = Mock(wraps=beacon_fix._requested_path_entries)
     monkeypatch.setattr(beacon_fix, "mapped_path_index", indexed)
+    monkeypatch.setattr(beacon_fix, "_requested_path_entries", requested)
     item = _item(env.a) if paths else _item(env.a, node_handle=env.nodes[2]["id"])
     result = _call([item], dry_run=True)
     assert result["success"], result
-    assert indexed.call_count == int(paths)
+    assert requested.call_count == int(paths)  # Q18: no directory demand for handles
+    assert indexed.call_count == 0  # the fixture's exact FILE never falls through
 
 
 def test_cached_export_has_no_dead_diagnostic_and_keeps_aliases(capsys):

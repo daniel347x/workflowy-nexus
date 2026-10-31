@@ -73,6 +73,15 @@
       "why": "S03 §8.1/§8.2 shared loader migration + nexus consumer dispositions"
     },
     {
+      "file": "src/workflowy_mcp/beacon_fix.py",
+      "symbols": [
+        "I3: run_beacon_fix.directory_query (path-only loop proof and heavy symbols preparation; Q18 retained, provided augmented/private maps keep their existing computation)",
+        "I3: _requested_path_entries / mapped_path_index (one carried header/path directory for verified exact FILE hits; original full realpath pass only on the logged N7FR03 Q1 fallthrough or private data)"
+      ],
+      "disposition": "modified",
+      "why": "I3's N6JPOT q3 consumer swap under N7FR03 Q1-Q2; no second family, new boundary or cached disk observation"
+    },
+    {
       "file": "src/workflowy_mcp/mcp_api_registry.py",
       "symbols": [
         "OperationSpec (+ cache_backed: bool — REQUIRED keyword, validated, frozen; the §7.2 classification lives on the one registry contract)",

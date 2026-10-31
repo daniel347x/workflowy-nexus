@@ -466,7 +466,8 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
         from workflowy_mcp import beacon_fix as fix
         for owner, name, phase in ((nexus._SymbolResolutionIndex, "_fields_for", "I3:symbol-index"),
                                    (nexus, "_resolve_symbol_candidates_sync", "I3:symbol-resolution"),
-                                   (fix, "mapped_path_index", "I3:M35-directory")):
+                                   (fix, "_requested_path_entries", "I3:M35-directory"),
+                                   (fix, "mapped_path_index", "I3:M35-fallthrough")):
             actual = getattr(owner, name)
 
             def attributed(*args, _actual=actual, _phase=phase, **kwargs):
@@ -689,7 +690,8 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     write_first, write_same = gauge.phase_counts("write-first"), gauge.phase_counts("write-same")
                     _assert_i2_read_phase(write_first)
                     _assert_i2_read_phase(write_same)
-                    assert gauge.phase_counts("I3:M35-directory")["map_iter"] >= len(current[0].nodes_by_id)
+                    assert gauge.phase_counts("I3:M35-directory")["map_iter"] == 0
+                    assert gauge.phase_counts("I3:M35-fallthrough") == zeroed(), "an exact FILE fell through"
                     assert gauge.phase_counts("I3:symbol-index") == zeroed(), "RM1 re-extracted a mapped record"
                     samples.append({"first": first_counts, "same": same, "patch": patch,
                                     "write_first": write_first, "write_same": write_same})

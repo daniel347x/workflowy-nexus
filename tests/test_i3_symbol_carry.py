@@ -378,3 +378,118 @@ def test_i3_symbols_warm_and_refresh_seed_use_the_same_kernel(isolated_registry)
     ci.install_lineage_seed(after.nodes_export, after, "full_refresh")
     assert canonical_symbols(ci.installed_facts(after, nexus.SYMBOLS)) == canonical_symbols(fresh(after, nexus.SYMBOLS))
     assert ci.counters_snapshot()[nexus.SYMBOLS]["seeds_installed"] == 2
+
+
+def test_i3_q2_environment_expansion_is_syntax_not_disk(tmp_path, monkeypatch, isolated_registry):
+    monkeypatch.setenv("I3_PATH_SEGMENT", "expanded")
+    root = tmp_path / "expanded"
+    root.mkdir()
+    target = root / "file.py"
+    target.write_text("def needle(): pass\n", encoding="utf-8")
+    view = make_view([
+        {"id": "root", "note": f"Root: {tmp_path}/$I3_PATH_SEGMENT"},
+        {"id": "file", "note": "Path: file.py", "parent_id": "root"},
+        {"id": "fn", "name": "needle", "note": "AST_QUALNAME: needle", "parent_id": "file"},
+    ])
+    with monkeypatch.context() as mp:
+        def no_disk(*args, **kwargs):
+            pytest.fail("Q2 expansion observed disk during a family build")
+        for name in ("exists", "isfile", "realpath"):
+            mp.setattr(nexus.os.path, name, no_disk)
+        facts = ci.index_facts(view, nexus.SYMBOLS)
+    query = {"symbol": "needle", "symbol_kind": "ast", "file_path": str(target)}
+    assert outcome(view, query, carried=True) == outcome(view, query, carried=False)
+    assert outcome(view, query, carried=True)["match_count"] == 1
+    assert facts.mapped_header_ids([str(target)]) == ("file",)
+    assert facts.mapped_header_ids([f"{tmp_path}/$I3_PATH_SEGMENT/file.py"]) == ("file",)
+
+
+def old_fix_answer(cache, requested):
+    """The old exact-file / longest-folder rule over its original full pass."""
+    from workflowy_mcp import beacon_fix as fix
+    from beacon_findings import canonical_beacon_file
+    import os
+    key = canonical_beacon_file(os.path.realpath(requested))
+    entries = fix.mapped_path_index(cache)
+    exact = [entry for entry in entries if entry["kind"] == "file" and entry["canonical_file"] == key]
+    if exact:
+        return exact[0]
+    folders = [entry for entry in entries if entry["kind"] == "folder" and (
+        key == entry["canonical_file"] or key.startswith(entry["canonical_file"].rstrip("/\\") + "/"))]
+    return max(folders, key=lambda entry: len(entry["canonical_file"]), default=None)
+
+
+def test_i3_q1_exact_fix_hit_uses_only_directory_and_hidden_headers(tmp_path, monkeypatch, isolated_registry):
+    from workflowy_mcp import beacon_fix as fix
+    from beacon_findings import canonical_beacon_file
+    path = tmp_path / "hit.py"
+    path.write_text("x = 1\n", encoding="utf-8")
+    view = make_view([
+        {"id": "hide", "name": "HIDE CARTOGRAPHER"},
+        {"id": "file", "parent_id": "hide", "note": f"Path: {path}"},
+    ])
+    facts = ci.index_facts(view, nexus.SYMBOLS)
+    assert "file" not in facts.roots and "file" in facts.headers
+    expected = old_fix_answer(view.nodes_by_id, str(path))
+    monkeypatch.setattr(fix, "mapped_path_index", lambda *a: pytest.fail("exact FILE walked headers"))
+    assert fix._requested_path_entries(view.nodes_by_id, [str(path)], facts=facts) == {
+        canonical_beacon_file(str(path)): expected}
+
+
+def test_i3_q1_alias_retarget_folder_and_miss_keep_full_pass(tmp_path, monkeypatch, isolated_registry):
+    from workflowy_mcp import beacon_fix as fix
+    from beacon_findings import canonical_beacon_file
+    import os
+    one, two, link = tmp_path / "one.py", tmp_path / "two.py", tmp_path / "link.py"
+    one.write_text("one = 1\n", encoding="utf-8")
+    two.write_text("two = 2\n", encoding="utf-8")
+    link.symlink_to(one)
+    view = make_view([
+        {"id": "root", "note": f"Root: {tmp_path}"},
+        {"id": "alias", "note": f"Path: {link}", "parent_id": "root"},
+    ])
+    facts = ci.index_facts(view, nexus.SYMBOLS)
+    original, scans, logs = fix.mapped_path_index, [], []
+    def scan(cache):
+        scans.append(cache)
+        return original(cache)
+    monkeypatch.setattr(fix, "mapped_path_index", scan)
+    monkeypatch.setattr(nexus._ClientLogger, "info", lambda self, msg, *a, **kw: logs.append((msg, a)))
+    for requested in (str(one), str(tmp_path / "unmapped.py"), str(tmp_path)):
+        expected = old_fix_answer(view.nodes_by_id, requested)
+        scans.clear(); logs.clear()
+        answer = fix._requested_path_entries(view.nodes_by_id, [requested, requested], facts=facts)
+        assert answer[canonical_beacon_file(os.path.realpath(requested))] == expected
+        assert len(scans) == 1 and len(logs) == 2
+        assert all(row[0] == "beacon.fix directory fallthrough: requested_path=%r stage=%s" for row in logs)
+    link.unlink()
+    link.symlink_to(two)
+    expected = old_fix_answer(view.nodes_by_id, str(two))
+    scans.clear(); logs.clear()
+    assert fix._requested_path_entries(view.nodes_by_id, [str(two)], facts=facts)[canonical_beacon_file(str(two))] == expected
+    assert len(scans) == len(logs) == 1
+    assert ci.installed_facts(view, nexus.SYMBOLS) is facts
+
+
+def test_i3_q1_same_disk_alias_tie_is_the_ruled_residual(tmp_path, isolated_registry):
+    from workflowy_mcp import beacon_fix as fix
+    from beacon_findings import canonical_beacon_file
+    actual, alias = tmp_path / "actual.py", tmp_path / "alias.py"
+    actual.write_text("x = 1\n", encoding="utf-8")
+    alias.symlink_to(actual)
+    view = make_view([
+        {"id": "earlier-alias", "note": f"Path: {alias}"},
+        {"id": "direct-file", "note": f"Path: {actual}"},
+    ])
+    assert old_fix_answer(view.nodes_by_id, str(actual))["node_id"] == "earlier-alias"
+    answer = fix._requested_path_entries(view.nodes_by_id, [str(actual)], facts=ci.index_facts(view, nexus.SYMBOLS))
+    assert answer[canonical_beacon_file(str(actual))]["node_id"] == "direct-file"
+
+
+def test_i3_q1_private_archive_marked_map_keeps_its_old_answer(tmp_path):
+    from workflowy_mcp import beacon_fix as fix
+    from beacon_findings import canonical_beacon_file
+    target = tmp_path / "private.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    private = {"archived": {"id": "archived", "note": f"Path: {target}", "_nexus_archive": True}}
+    assert fix._requested_path_entries(private, [str(target)])[canonical_beacon_file(str(target))] == old_fix_answer(private, str(target))

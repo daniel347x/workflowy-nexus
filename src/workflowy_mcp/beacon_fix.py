@@ -129,7 +129,10 @@ def normalize_fix_request(payload):
 
 
 def mapped_path_index(cache_by_id):
-    """Resolve each Path/Root once through the shared mapped-path authority."""
+    """Original full realpath pass, used only by a directory fallthrough/private map.
+
+    N7FR03 Q1 keeps this pass unchanged, not as a second carried directory.
+    """
     entries = []
     for uid, node in cache_by_id.items():
         header = _extract_path_header_from_note(str(node.get("note") or node.get("no") or ""))
@@ -145,6 +148,68 @@ def mapped_path_index(cache_by_id):
                         "canonical_file": canonical_beacon_file(path), "header": header,
                         "kind": "file" if header[0] == "Path" and _path_value_looks_like_any_file(header[1]) else "folder"})
     return entries
+
+
+# @beacon[
+#   id=beacon-fix@requested-path-directory,
+#   role=_requested_path_entries,
+#   slice_labels=beacon-writeback,mci-cache-index,
+#   kind=ast,
+#   comment=Queries the symbols family's syntactic path directory then verifies exact mapped FILE realpaths at lookup. Every non-exact request logs once and uses the original uncapped full pass including covering-folder precedence. Private maps keep their old computation; no disk observation is cached across calls.,
+# ]
+def _requested_path_entries(cache_by_id, requested_paths, *, facts=None):
+    """Exact verified FILE answers, else the ruled full-pass fallthrough (Q1)."""
+    from .client.api_client_core import _ClientLogger
+    from .client.api_client_nexus import _symres_observe_path
+
+    entries, answers = None, {}
+    for requested in requested_paths:
+        try:
+            resolution = resolve_tool_path(requested, param="file_path", context="beacon.fix", direction="write")
+            request_realpath = os.path.realpath(resolution.resolved)
+            key = canonical_beacon_file(request_realpath)
+        except Exception:
+            # The unchanged per-item resolution owns this error row.
+            continue
+        if facts is not None:
+            exact_entry = None
+            spellings = (requested, os.path.expandvars(os.path.expanduser(requested)),
+                         resolution.resolved, request_realpath)
+            for uid in facts.mapped_header_ids(spellings):
+                cell = facts.headers[uid]
+                header = cell.header
+                if not header or header[0] != "Path" or not _path_value_looks_like_any_file(header[1]):
+                    continue
+                try:
+                    path = os.path.realpath(_symres_observe_path(cell.plan)["abs_path"])
+                except Exception:
+                    continue  # same unrelated unresolved-header rule as the full pass
+                if canonical_beacon_file(path) == key:
+                    exact_entry = {"node_id": uid, "abs_path": path, "canonical_file": key,
+                                   "header": header, "kind": "file"}
+                    break
+            if exact_entry is not None:
+                answers[key] = exact_entry
+                continue
+        _ClientLogger().info(
+            "beacon.fix directory fallthrough: requested_path=%r stage=%s",
+            requested, "no-verified-exact-file" if facts is not None else "private-map",
+        )
+        if entries is None:
+            entries = mapped_path_index(cache_by_id)
+        exact = [entry for entry in entries if entry["kind"] == "file" and entry["canonical_file"] == key]
+        if exact:
+            answers[key] = exact[0]
+            continue
+        folders = []
+        for entry in entries:
+            if entry["kind"] != "folder":
+                continue
+            root = entry["canonical_file"]
+            if key == root or key.startswith(root.rstrip("/\\") + "/"):
+                folders.append(entry)
+        answers[key] = max(folders, key=lambda entry: len(entry["canonical_file"]), default=None)
+    return answers
 
 
 def _covering_entry(path, requested_entries):
@@ -579,7 +644,7 @@ def compact_beacon_fix_result(result):
 #   id=beacon-fix@run-beacon-fix,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Groups explicit finding choices under existing Q3 and awaits a requested-path directory query only for path inputs; item consumers read its scoped answers. The unchanged directory construction remains I3-owned; JIT planning final per-file observations previews and atomic no-rollback semantics stay intact.,
+#   comment=Groups explicit finding choices under existing Q3. Path inputs alone prepare the heavy live symbols family on the loop and ask its verified exact-FILE directory in a worker; non-exact requests retain the logged full realpath pass. Q18 handle laziness JIT planning previews and atomic no-rollback semantics stay intact.,
 # ]
 async def run_beacon_fix(payload, *, admission, resolve_handle):
     """Apply explicit choices, containing each item/file failure in its own row.
@@ -593,35 +658,28 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
     planning findings in the aggregate and each committed row's affected ids,
     while the acted-on finding remains historical evidence under ``finding``.
     Handle-only requests resolve their mapped chain without an all-path index.
+    Path requests use the carried directory for verified exact FILE hits; every
+    other case retains the original full pass and emits one observational line.
     """
     items, rows = normalize_fix_request(payload)
     dry_run, atomic = payload.get("dry_run", False), payload.get("atomic", False)
 
     async def directory_query(requested_paths):
-        # I3:M35-directory (N6JPOT): keep this construction byte-identical
-        # until I3 supplies its carried header/path directory. No second family.
-        entries = await asyncio.to_thread(mapped_path_index, admission.cache_by_id)
-        answers = {}
-        for requested in requested_paths:
-            try:
-                resolution = resolve_tool_path(requested, param="file_path", context="beacon.fix", direction="write")
-                key = canonical_beacon_file(os.path.realpath(resolution.resolved))
-            except Exception:
-                # The original per-item resolution below owns this error row.
-                continue
-            exact = [entry for entry in entries if entry["kind"] == "file" and entry["canonical_file"] == key]
-            if exact:
-                answers[key] = exact[0]
-                continue
-            folders = []
-            for entry in entries:
-                if entry["kind"] != "folder":
-                    continue
-                root = entry["canonical_file"]
-                if key == root or key.startswith(root.rstrip("/\\") + "/"):
-                    folders.append(entry)
-            answers[key] = max(folders, key=lambda e: len(e["canonical_file"]), default=None)
-        return answers
+        from .cache_index import index_facts_async, pinned_view
+        from .client.api_client_nexus import SYMBOLS
+        from .coherence.operation_cache import current_operation_cache
+
+        view = pinned_view(admission.cache_by_id)
+        snapshot = current_operation_cache(required=False)
+        overlay = getattr(getattr(snapshot, "archive", None), "overlay", None)
+        if overlay is not None and view is not overlay.live_view:
+            # An explicitly supplied augmented map keeps its old answers but
+            # must never seed LIVE symbol facts with archive records.
+            view = None
+        facts = await index_facts_async(view, SYMBOLS) if view is not None else None
+        return await asyncio.to_thread(
+            _requested_path_entries, admission.cache_by_id, requested_paths, facts=facts,
+        )
 
     requested_paths = [item["file_path"] for item in items if item is not None and "file_path" in item]
     entries = await directory_query(requested_paths) if requested_paths else {}
