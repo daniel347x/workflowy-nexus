@@ -6,7 +6,8 @@ production never compares carried facts with a rebuild.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import fields, is_dataclass
+from collections.abc import Mapping
+from dataclasses import fields, is_dataclass, replace
 import threading
 
 import pytest
@@ -235,21 +236,32 @@ def test_i3_facts_retain_no_source_container_or_view(isolated_registry):
     facts = ci.index_facts(view, nexus.SYMBOLS)
     forbidden = {id(view), id(view.nodes_export), id(view.nodes_export["nodes"]), id(view.nodes_by_id),
                  *(id(record) for record in view.nodes_by_id.values())}
-    seen, stack = set(), [facts]
-    while stack:
-        value = stack.pop()
-        assert id(value) not in forbidden
-        if id(value) in seen:
-            continue
-        seen.add(id(value))
-        if is_dataclass(value):
-            stack.extend(getattr(value, item.name) for item in fields(value))
-        elif isinstance(value, dict):
-            stack.extend(value.keys())
-            stack.extend(value.values())
-        elif isinstance(value, (tuple, list, frozenset, set)):
-            stack.extend(value)
-    assert seen
+
+    def assert_pure(candidate):
+        seen, stack = set(), [candidate]
+        while stack:
+            value = stack.pop()
+            assert id(value) not in forbidden
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if is_dataclass(value):
+                stack.extend(getattr(value, item.name) for item in fields(value))
+            elif isinstance(value, Mapping):
+                # FactMap's dataclass/AVL payload is followed above; inspect
+                # any other immutable Mapping containers by their payloads too.
+                stack.extend(value.keys())
+                stack.extend(value.values())
+            elif isinstance(value, (tuple, list, frozenset, set)):
+                stack.extend(value)
+        assert seen
+
+    assert_pure(facts)
+    planted = replace(facts, fields=ci.FactMap.from_items([
+        *facts.fields.items(), ("planted-source-record", view.nodes_by_id[FILE]),
+    ]))
+    with pytest.raises(AssertionError):
+        assert_pure(planted)
 
 
 def test_i3_fresh_and_carry_never_observe_disk(monkeypatch, isolated_registry):
