@@ -64,6 +64,7 @@
         "I3: _build_symbols / _carry_symbols (one heavy carried symbols family over explicit seed-compatible data; persistent mapped fields exact postings FILE/repository shards and syntactic header/path directory, no source references or disk observations)",
         "I3: _resolve_symbol_candidates_sync (explicit worker live view reads symbols via index_facts; private lists use the same fresh authority, original stage ladder and query-time filters unchanged)",
         "I3: _live_nodes_for_symbol_legs / WorkFlowyClientNexus.read_text_snippet_by_symbol / WorkFlowyClientNexus.beacon_get_code_snippet (daemon-loop original-live-list identity hands ONE view through the symbol and sibling-witness workers; archive overlays supply live_view only)",
+        "I3 R13: _live_view_for_symbol_legs / WorkFlowyClientNexus.read_uuid_from_symbol (synchronous main-loop LIVE capture for the two worker producers, forwarded as the symbol start's one view operand; default private/export loading unchanged)",
         "_modal_cache_nodes_by_id (fail-soft wrapper over the task-local/current view; disposition recorded)",
         "handle resolvers resolve_uuid_like_node_handle / resolve_uuid_from_anchor_point / resolve_uuid_or_anchor_point_handle / WorkFlowyClientNexus.resolve_node_handle (hybrid map-or-client forms retained; self-load path funnels through the migrated loader — disposition: already-clean once the loader is snapshot-funneled, pending fence proof)",
         "remaining direct _get_nodes_export_cache_nodes() / export_nodes_impl() consumer sites (per the S06 inventory lines 1558, 1573, 6928 and the nexus export_nodes_impl call sites): thread explicit snapshot/map where the caller already owns one; otherwise already-clean via the task-local accessor preference + the family-front boundary",
@@ -71,6 +72,14 @@
       ],
       "disposition": "modified",
       "why": "S03 §8.1/§8.2 shared loader migration + nexus consumer dispositions"
+    },
+    {
+      "file": "src/workflowy_mcp/beacon_batch.py",
+      "symbols": [
+        "I3 R13: run_beacon_batch (keeps the formal item/writer view and captures LIVE symbol_view on the main loop before the existing item-worker hop, without a new suspension)"
+      ],
+      "disposition": "modified",
+      "why": "N7FR03 Q3 / GQICK2 R13 forward-only handoff, one view per distinct chain"
     },
     {
       "file": "src/workflowy_mcp/beacon_fix.py",
@@ -93,6 +102,7 @@
     {
       "file": "src/workflowy_mcp/server.py",
       "symbols": [
+        "I3 R13: _project_render_symbols_from_cache / _resolve_lightning_rod_symbol_items_from_cache (formal UUID/AP view stays unchanged; separately loop-captured symbol_view forwards as view into the LIVE symbol chain only, no worker Context proof)",
         "_mcp_operation_boundary (NEW: server-side boundary factory — cache_operation_boundary(get_client(), canonical_name))",
         "the 8 family fronts (system/node/tag/anchor/beacon/slice_group fronts + glimpse_family_tool + lightning_rod_family_tool): pass operation_boundary=_mcp_operation_boundary",
         "all 57 OperationSpec registrations across build_system_registry / build_node_registry / build_tag_registry / build_anchor_registry / build_slice_group_registry / build_beacon_registry / build_glimpse_registry / build_lightning_rod_registry: explicit cache_backed= classification — 46 cache-backed / 11 cache-free (system.ping, system.broker.status, system.cache.refresh, system.config.get, system.job.status, system.job.cancel + slice_group.list/get/create/update/delete = False; audit A7.4 count correction) with named evidence in the S03-B registry artifact",

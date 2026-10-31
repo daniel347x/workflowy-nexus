@@ -694,7 +694,8 @@ def test_boundary_mutation_normalization_errors_surface():
 
 
 class _FakeSymbolClient:
-    async def read_uuid_from_symbol(self, file_path, symbol, symbol_kind):
+    async def read_uuid_from_symbol(self, file_path, symbol, symbol_kind, *, view=None):
+        assert view is None  # direct-loop private core fixtures keep today's start
         if symbol == "foo":
             return {
                 "candidates": [
@@ -770,7 +771,10 @@ class _PipelineClient:
     def _get_nodes_export_cache_nodes(self):
         return list(self.nodes)
 
-    async def read_uuid_from_symbol(self, file_path, symbol, symbol_kind):
+    async def read_uuid_from_symbol(self, file_path, symbol, symbol_kind, *, view=None):
+        from workflowy_mcp.coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=False)
+        assert view is (snapshot.view if snapshot is not None else None)
         uid = self.candidates.get(symbol)
         return {"candidates": ([{"uuid": uid, "name": symbol}] if uid else [])}
 

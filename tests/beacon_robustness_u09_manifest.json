@@ -13903,11 +13903,11 @@
         "kind": "AsyncFunctionDef",
         "range": [
           269,
-          486
+          489
         ],
-        "sha256": "8f472a2287c498214dfe0a457a8de75f1841cf5664ca865fe5f2febecc6cc642",
-        "body_sha256": "9d2605e94b1b12d745c36ec54985375e5e1a1ec39271cf29635610457772727a",
-        "ast_sha256": "e818a131dc493fca9324e24f8a07aedb5d2f2e98440eb5c8f1092abac51a6855"
+        "sha256": "26ae11e743e2bfa735fd10a10816c3cc99642be8400bf15d6089267a970f7455",
+        "body_sha256": "99defe52b0cbda63b6b8d6530c3786f0ea757c2425d50c3726a370214aa97f97",
+        "ast_sha256": "8f1d339775911bafa02abd14a9f5867fb541f88c42ff3bd8357f3c0b73cc987d"
       },
       "disposition": "added"
     },
@@ -13921,8 +13921,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          330,
-          334
+          332,
+          336
         ],
         "sha256": "0baa37b67f55f6c88734ad2cd6aee03e1654d069fcfe3993f1dbe1ec4b70f40a",
         "body_sha256": "55b28e0fb9292078c52c809ba295349ff57e4cad1efd7b0f7014836ef9991362",
@@ -13940,8 +13940,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          419,
-          463
+          422,
+          466
         ],
         "sha256": "0a11076fc341b5a84b2c5fde1a8988ff1c47e26a48bfc668b958a8ad4da920ca",
         "body_sha256": "16c194ccc7ab6c35bc25ebbd00d012faed11e245828ef9bfef13cf01fefeb789",
@@ -13959,8 +13959,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          288,
-          328
+          290,
+          330
         ],
         "sha256": "8c90bfe97aea7ab78cfaeadbe2d930d8f32e8aa220482b0720b01a1dbc212422",
         "body_sha256": "0643202800dee9a8bf3e0eb373e63bac915b714321e78aaeb326868f92dbf46d",
@@ -15335,12 +15335,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          8198,
-          19363
+          8219,
+          19396
         ],
-        "sha256": "2b2a1fe079747c30bc5b45167ec9e819a8c13630bc7e288f19f57ae019febdc5",
-        "body_sha256": "12e728127902389b3a4d4baf243a2450c4873f5c09ab136a82f820037627c2e2",
-        "ast_sha256": "f14c230d532a94bfbaed01c8ce57ab65cf8298139ba1b42b199692d83ac62aee"
+        "sha256": "3afcc6d6aeea0bcaa526066d417e600dcd4762edd5d5af2da459747637623664",
+        "body_sha256": "49e1f8e02cda72711b788c20e87305df3e6becb8d79991fefd0d9b043b75b3fe",
+        "ast_sha256": "79525385fd8ef235c436d3f1326d71e626bcc1eea4a6791f34768f26384c2ad6"
       },
       "disposition": "changed"
     },
@@ -15363,8 +15363,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          18427,
-          18452
+          18460,
+          18485
         ],
         "sha256": "1e54d6913857389a902f82ea8811400e624861ee8d7ca43b595443504fc7cca4",
         "body_sha256": "1b214a35ed1bdf164f202d84c210be11637371b11026ad22da00826027037566",
@@ -15391,8 +15391,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          16128,
-          16808
+          16149,
+          16829
         ],
         "sha256": "cd21160de51aa0d6ba9f40fe0d746ae5938a6d98f54c04e859d3e4416a09a480",
         "body_sha256": "29ffa8982b8e188d75aca3bdfef91dd827a0e599bd8af420ea836b0be6580391",
@@ -15419,8 +15419,8 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          16184,
-          16201
+          16205,
+          16222
         ],
         "sha256": "4150e36e8095538d7bf061cc1801fa3f7b2234f53e56e540d05b29e17c02e216",
         "body_sha256": "9208c0a04d9d27075d079ba1fae305dad59780174eb6712c32e5b74c7ab2dd82",
@@ -15447,8 +15447,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          18394,
-          18418
+          18427,
+          18451
         ],
         "sha256": "bd8be6399a5ab19c4ea1810810569b50fd634f8de226dbdc7cb592c77f5c6e5b",
         "body_sha256": "c5914ee3bdf08655f56ecb0896f2643283dc5f7a51eb2f0cb3c7b4b8667a2781",
@@ -15476,8 +15476,8 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          18360,
-          18385
+          18393,
+          18418
         ],
         "sha256": "23bff9673623f860015495555354e1d2f887896a49ac055ae251248e27af65c2",
         "body_sha256": "cc4ba4ccc95ef333ecc3308502c6dfee7f1be8159f683a2012ff8b21d5954c17",

@@ -264,7 +264,7 @@ def compact_sync_result(result):
 #   id=beacon-batch@run-beacon-batch,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Ordered tags ledger hands its proven view to item and writer workers and prepares only the target witnesses used by grouping and final findings tails. Private maps root semantics row-local outcomes Q3/atomic admission and leases outliving commit workers stay unchanged.,
+#   comment=Ordered tags ledger hands the formal view to UUID/AP and writer workers and a separately main-loop-captured LIVE symbol view to the shared item's symbol chain. Only consumed target witnesses are prepared. Private maps root semantics row-local outcomes Q3/atomic admission and leases outliving commit workers stay unchanged.,
 # ]
 async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error, suppress_tags,
                            resolve_items, resolve_target, check_uniqueness):
@@ -274,6 +274,8 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
     a raised per-item computation is local. No rollback, retry or refresh.
     The pinned map is borrowed on the loop and its view is an explicit operand
     of the item-resolution worker, never a copied-Context identity proof.
+    The symbol branch receives its own LIVE view captured on this same loop;
+    it does not substitute for the formal UUID/AP map's view.
     Full findings come once per resolved file at call end, including files with
     only noop/error rows; each row keeps its own beacon's subset and candidates.
     """
@@ -335,7 +337,7 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
 
     try:
         from .cache_index import pinned_view
-        from .client.api_client_nexus import prepare_identity_for_read
+        from .client.api_client_nexus import prepare_identity_for_read, _live_view_for_symbol_legs
 
         nodes = client._get_nodes_export_cache_nodes() or []
         cache_view = pinned_view(nodes)
@@ -350,9 +352,10 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
                 return await abort(root_error(resolved, display=str(handle), label="root_uuid").get("error") or "Invalid root")
             roots.append(str(resolved["resolved_uuid"]))
         suppressed = await suppress_tags()
+        symbol_view = _live_view_for_symbol_legs()
         core = await asyncio.to_thread(asyncio.run, resolve_items(
             cache_by_id=cache, symbols=[op.handle for op in ops], resolved_roots=list(dict.fromkeys(roots)),
-            suppress_tags=suppressed, favor=spec.favor, view=cache_view))
+            suppress_tags=suppressed, favor=spec.favor, view=cache_view, symbol_view=symbol_view))
         if not core.get("ok"):
             return await abort(core.get("error") or "symbol resolution failed")
     except Exception as exc:

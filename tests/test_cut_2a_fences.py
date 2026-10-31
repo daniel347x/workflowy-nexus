@@ -1254,7 +1254,7 @@ BASE_PINS = {
     # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
     "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
-    "server:algorithm:_project_render_symbols_from_cache": "cce8bbe5f7250c4d493a60ce0429491b461068bb7524191ad61eea6995c80335",
+    "server:algorithm:_project_render_symbols_from_cache": "763e08fa6db8368a3a741e30d479d95aca7753a015ceb508380d2c11d82d4d95",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "b22d285eca6a9c3d55b02167316abedd4acfaa856c33384bb704c6e5669cb903",
@@ -1269,7 +1269,7 @@ BASE_PINS = {
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
     "server:algorithm:_purge_preview_impl": "af9dc34ba7ac794a005ba73812517111928cc8d0ef80db50f6ce5aca2c557313",
     "server:algorithm:_lightning_rod_render_symbols": "2a1617722d1deb95fd82cf06652e01603ea29efa5d1fa6eb0b319d1ebf9ae957",
-    "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "41b60cd325a89520397d924caa170e44d76afbf61dfc7a47f499df642fab6fe3",
+    "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "9737b57fef4ccbc8f5948c77a6ec02716937be9b1fb4f5245e3a1d7dc5a117c6",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",

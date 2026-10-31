@@ -1552,6 +1552,27 @@ def _symres_private_index(all_nodes):
 
 
 # @beacon[
+#   id=symbols@live-worker-view,
+#   role=_live_view_for_symbol_legs,
+#   slice_labels=handle-resolution,ra-read-text-snippet,mci-cache-index,
+#   kind=ast,
+#   comment=Captures the LIVE operation view on the main loop before a shared item worker starts. An archive overlay supplies live_view; otherwise the pinned-view accessor proves the operation's own view. Formal UUID/AP maps keep their separate operand; no export await or family demand is added to an exact UUID path.,
+# ]
+def _live_view_for_symbol_legs():
+    """Capture worker data on the main loop, never from its copied Context.
+
+    The ordinary snippet start retains its original exporter/list proof below;
+    this synchronous capture is for the two already-cache-backed producers.
+    """
+    from ..cache_index import pinned_view
+    from ..coherence.operation_cache import current_operation_cache
+
+    snapshot = current_operation_cache(required=False)
+    overlay = getattr(getattr(snapshot, "archive", None), "overlay", None)
+    return overlay.live_view if overlay is not None else pinned_view()
+
+
+# @beacon[
 #   id=handle-resolution@_live_nodes_for_symbol_legs,
 #   role=_live_nodes_for_symbol_legs(client),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
@@ -16809,10 +16830,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol-ozt9,
-    #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids),
+    #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids, view),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
-    #   comment=The daemon loop hands the original live list and its exact live view to the symbol worker which reads the carried symbols family. After resolution that SAME one operand proves the original list by identity and prepares sibling witnesses for Layer 4's private worker loop. An archive overlay supplies live_view; private lists stay private and reply bytes stay unchanged.,
+    #   comment=The default loop start proves the original live exporter list; a shared item worker instead receives its main-loop-captured LIVE view as data and never reloads or proves a copied Context. That SAME view reaches symbol facts and Layer 4 witnesses. Archive overlays supply live_view; private defaults and all reply bytes stay unchanged.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -16824,12 +16845,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return_candidates_only: bool = False,
         suppress_tags: "list[str] | None" = None,
         scope_root_ids: "list[str] | None" = None,
+        view=None,
     ) -> dict[str, Any]:
         """Resolve a snippet by optional file path/name and symbol.
 
         The original live list and its view are handed explicitly to the symbol
         worker and, after resolution, to the existing sibling-witness chain.
         Facts carry changed mapped records; filesystem observations stay live.
+        ``view=None`` keeps the original loop-side load/proof. A handed LIVE
+        view is data from the shared producer, never a worker Context proof.
 
         ``suppress_tags`` (keyword-only): the live global-suppression list
         (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
@@ -16919,7 +16943,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 1) Load /nodes-export snapshot (cached if available).  The symbol
         # legs read the LIVE list only (Archive Reads §4.8).
-        all_nodes, view = await _live_nodes_for_symbol_legs(self)
+        if view is None:
+            all_nodes, view = await _live_nodes_for_symbol_legs(self)
+        else:
+            all_nodes = view.nodes_export["nodes"]
         if view is not None and all_nodes is not view.nodes_export.get("nodes"):
             view = None
 
@@ -16986,9 +17013,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_uuid_from_symbol-uuidsym,
-    #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str, *, suppress_tags, scope_root_ids),
+    #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str, *, suppress_tags, scope_root_ids, view),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
+    #   comment=Forwards the caller's one LIVE view operand unchanged to the shared symbol start. None retains today's loop-side loading; a worker receives data from its main-loop producer. Candidate scope suppression stage order and replies are unchanged.,
     # ]
     async def read_uuid_from_symbol(
         self,
@@ -16998,8 +17026,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         suppress_tags: "list[str] | None" = None,
         scope_root_ids: "list[str] | None" = None,
+        view=None,
     ) -> dict[str, Any]:
         """Resolve a symbol to its Workflowy UUID(s) WITHOUT reading source.
+
+        ``view`` forwards the shared producer's LIVE view as data; None keeps
+        today's start. The formal UUID/AP chain never supplies its own view here.
 
         ``suppress_tags`` passes straight to the shared engine: candidates under
         a globally suppressed ancestor are dropped before the 0/1/N count.
@@ -17051,6 +17083,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return_candidates_only=True,
             suppress_tags=suppress_tags,
             scope_root_ids=scope_root_ids,
+            view=view,
         )
 
     # @beacon[

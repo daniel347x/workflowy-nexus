@@ -19577,7 +19577,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared Lightning Rod per-input resolver keeps UUID AP and symbol leg order scope suppression and ordered reports. Workers receive the loop-captured view explicitly through each pure Workflowy leg; a copied Context never proves identity. AP item gating bracketed-UUID grammar live/archive fallthrough stop-on-ambiguity and source-symbol ownership remain unchanged.,
+#   comment=Shared per-input resolver keeps the formal view for UUID/AP and forwards the separately loop-captured symbol_view as view only into the LIVE symbol chain. Workers never prove a copied Context. Leg order scope suppression reports AP gating bracketed UUIDs archive fallthrough and ambiguity bytes remain unchanged.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -19588,6 +19588,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     favor: str = "uuid",
     allow_anchor_points: bool = False,
     view=...,
+    symbol_view=None,
 ) -> dict:
     """Resolve Lightning Rod UUID/symbol inputs into ordered per-item records.
 
@@ -19631,6 +19632,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     exactly as before.
     ``view`` is captured on the daemon loop and handed through the data worker;
     a direct loop caller may leave Ellipsis for the identity-only map proof.
+    ``symbol_view`` is the separately captured LIVE operand of the symbol
+    chain only; None retains that chain's original loop-side start.
     """
     from .client.api_client_nexus import (
         resolve_uuid_like_node_handle,
@@ -19681,7 +19684,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
         async def _try_symbol() -> list[str]:
             try:
                 res = await client.read_uuid_from_symbol(
-                    file_path=None, symbol=item, symbol_kind="auto"
+                    file_path=None, symbol=item, symbol_kind="auto", view=symbol_view,
                 )
             except Exception:  # noqa: BLE001
                 return []
@@ -19943,7 +19946,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render-symbols projection hands its loop-proved view explicitly into the resolution worker and pure UUID/AP legs. Keeps the one resolve scope suppress bucket LCA pipeline per-item expansion and rich reports; expansion sweeps and printed-candidate collision facts remain prepared and scoped. No worker relies on copied Context identity.,
+#   comment=Shared render projection hands its formal map view to UUID/AP and a separately main-loop-captured LIVE view to the symbol chain in the same worker. Resolve scope suppress LCA expansion and reports stay on the existing pipeline; no worker reloads symbol data or proves copied Context identity.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -19991,6 +19994,8 @@ async def _project_render_symbols_from_cache(
     modes call the core with the default False, so they are categorically
     unaffected (anchor points are created once and READ in bulk; batch
     mutation is meaningless for them).
+    The symbol branch receives its own main-loop-captured LIVE view, never the
+    potentially augmented/private formal map view used by UUID/AP resolution.
     """
     # OFF THE EVENT LOOP (NBBW follow-up): the per-item resolution (symbol
     # pipeline, scope/suppression checks, report rows) runs in a worker thread
@@ -19998,7 +20003,10 @@ async def _project_render_symbols_from_cache(
     # so a render of many names never blocks the daemon. Both callers (the MCP
     # return path and the docked-modal push cell) come through here. Cache-
     # only: the worker receives the exact loop-proved view as data.
+    from .client.api_client_nexus import _live_view_for_symbol_legs
+
     resolution_view = pinned_view(cache_by_id)
+    symbol_view = _live_view_for_symbol_legs()
     core = await asyncio.to_thread(
         asyncio.run,
         _resolve_lightning_rod_symbol_items_from_cache(
@@ -20011,6 +20019,7 @@ async def _project_render_symbols_from_cache(
             # gate); the beacon-mutation modes keep the default False.
             allow_anchor_points=True,
             view=resolution_view,
+            symbol_view=symbol_view,
         ),
     )
     if not core.get("ok"):
