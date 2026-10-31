@@ -95,6 +95,7 @@ from .cache_index import (
 
 
 SELECTION_TOPOLOGY = "topology:SNAKE:ZERO_STABLE"
+COLLECTOR_TOPOLOGY = "topology:SNAKE:RAW"
 
 
 def _selection_parent(node):
@@ -190,6 +191,78 @@ async def prepare_selection_topology(cache_by_id, *, view=...):
         view = pinned_view(cache_by_id)
     if view is not None:
         await index_facts_async(view, SELECTION_TOPOLOGY)
+    return view
+
+
+# @beacon[
+#   id=f8policy@collector-children-kernel,
+#   role=_collector_children_kernel,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=The one fresh/private SNAKE raw-order child-bucket kernel for tag discovery and descendant sweeps. Only parent_id counts; None has no bucket while empty and orphan parents remain. Stores map keys so each reader keeps its own record-id admission and cycle behavior.,
+# ]
+def _collector_children_kernel(nodes):
+    """Group map keys in source order, without a priority comparator."""
+    children = {}
+    for uid, node in nodes.items():
+        parent = _selection_parent(node)
+        if parent is not None:
+            children.setdefault(parent, []).append(uid)
+    return {parent: tuple(ids) for parent, ids in children.items()}
+
+
+def _build_collector_topology(view, deps):
+    return FactMap.from_items(_collector_children_kernel(view.nodes_by_id).items())
+
+
+def _carry_collector_topology(base, changes, deps, view, base_view):
+    """Carry only changed raw sibling neighbourhoods, ordered by source rank."""
+    ranks = deps[TOPOLOGY].source_ranks
+    removed, added, affected = {}, {}, set()
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old = base_view.nodes_by_id.get(uid)
+        new = view.nodes_by_id.get(uid)
+        old_parent = _selection_parent(old) if old is not None else None
+        new_parent = _selection_parent(new) if new is not None else None
+        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+            if old_parent is not None:
+                removed.setdefault(old_parent, set()).add(uid)
+                affected.add(old_parent)
+            if new_parent is not None:
+                added.setdefault(new_parent, []).append(uid)
+                affected.add(new_parent)
+    for uid in changes.reordered:
+        parent = _selection_parent(view.nodes_by_id[uid])
+        if parent is not None:
+            affected.add(parent)
+    result = base
+    for parent in affected:
+        ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
+        ids.extend(added.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+    return result
+
+
+register_family(
+    COLLECTOR_TOPOLOGY, build=_build_collector_topology, patch=_carry_collector_topology,
+    depends=(TOPOLOGY,), heavy=True, fields=("parent_id",),
+)
+
+
+# @beacon[
+#   id=f8policy@prepare-collector-topology,
+#   role=prepare_collector_topology,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Loop-side exact-map proof and awaited preparation of the heavy SNAKE raw-order discovery buckets. Private maps demand no facts; worker callers receive the captured view explicitly.,
+# ]
+async def prepare_collector_topology(cache_by_id, *, view=...):
+    """Prepare discovery buckets before a synchronous loop-side collector."""
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    if view is not None:
+        await index_facts_async(view, COLLECTOR_TOPOLOGY)
     return view
 
 # ---------------------------------------------------------------------------
@@ -1803,7 +1876,7 @@ SLICE_SEARCH_MAX_TERMS = 80
 #   id=f8policy@collect-deprecated-variant-tags,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=Scan the /nodes-export cache subtree under root_uuid for the DEPRECATED MIDDLE-SEGMENT variant tags of each active prefix (via the shared slice_tag_variant_match), returning {prefix: [dep_variant_tag, ...]}. Feeds compile_slice_search_expression so the wildcard-less Workflowy search can enumerate each P<middle>--deprecated as its own negation -- the server discovers them; the compiler lists them. Pure over the cache; empty map when cache unavailable. NOT needed by the server-side FILTER (is_slice_member reasons over the cache directly) -- this exists ONLY to make the live-GUI-sync search string reproduce the same member set.,
+#   comment=Discovers deprecated middle-segment variants from requested SNAKE raw-order subtree buckets, preserving recursive discovery and sorted per-prefix answers. Private maps use the same pure grouping kernel; compile_slice_search_expression still enumerates each variant as a separate live-GUI negation and unavailable roots retain their empty answers.,
 # ]
 def collect_deprecated_variant_tags(
     cache_by_id: dict[str, dict[str, Any]] | None,
@@ -1813,8 +1886,9 @@ def collect_deprecated_variant_tags(
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
     auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    view=...,
 ) -> dict[str, list[str]]:
-    """Scan the cache subtree for the deprecated MIDDLE-SEGMENT variant tags.
+    """Read the requested subtree's deprecated MIDDLE-SEGMENT variant tags.
 
     For each active base prefix ``P``, returns the SORTED, de-duped list of
     distinct ``'#'``-stripped tags actually present anywhere under ``root_uuid``
@@ -1850,12 +1924,12 @@ def collect_deprecated_variant_tags(
         deprecated_postfix=deprecated_postfix,
     )
 
-    # children index by parent_id (same idiom as build_slice_subtree_from_cache).
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        if pid is not None:
-            children_by_parent.setdefault(str(pid), []).append(node)
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, COLLECTOR_TOPOLOGY) if view is not None
+        else _collector_children_kernel(cache_by_id)
+    )
 
     seen_per_prefix: dict[str, set[str]] = {p: set() for p in prefixes}
 
@@ -1868,8 +1942,8 @@ def collect_deprecated_variant_tags(
                 m = slice_tag_variant_match(tag, p, postfix_words=postfix_words)
                 if m is not None and m["postfix"] == deprecated_postfix:
                     seen_per_prefix[p].add(tag)
-        for ch in children_by_parent.get(nid, []):
-            cid = _node_id(ch)
+        for key in children_by_parent.get(nid, ()):
+            cid = _node_id(cache_by_id[key])
             if cid:
                 visit(cid)
 
@@ -2851,13 +2925,14 @@ def node_has_suppress_ancestor(
 #   id=f8policy@collect-subtree-ids,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=render_symbols PER-ITEM EXPAND sweep (ap:EXPSWP; D1 member-set sweep, NOT the rejected Phase-3 plan hijack): collect the id of EVERY DESCENDANT of each id in root_ids into ONE set, so a caller-flagged node's whole cache subtree joins the Stage-1 member set exactly 'as though those descendants had been passed in the list'. The SEED ids themselves are NOT included -- the caller unions with its explicit resolved set, which already holds them. SUPPRESSION GUARD: before descending into a child, its name's TRAILING tag region (name_has_global_never_tag, the core splitter) is EXACT-matched against suppress_tags, mirroring node_has_suppress_ancestor's trailing-region exact-match semantics (NOT family/prefix; 084: a mid-title or note-only global tag never suppresses) -- a matching child is neither included nor descended into, so render_symbols' ABSOLUTE suppression doctrine is preserved at sweep time (the seeds are guaranteed non-suppressed by the upstream resolution gate). Does NOT filter completed nodes -- Phase 1 owns completed exclusion at admit time (the sweep adds them harmlessly; collect() never materializes them). Boundary-free by design: a flagged node's subtree is swept fully, child anchors included (the selection is an explicit agent request; descend_policy stays rejected for render_symbols). Pure, no I/O; sibling of _ancestor_chain_ids / is_descendant_of_any_root / compute_lca_from_cache.,
+#   comment=render_symbols per-item descendant sweep over requested SNAKE raw-order buckets, using an explicit worker view or a loop-side exact-map proof. Keeps seed exclusion visited-set cycle behavior record-id admission and absolute trailing-name suppression; completed nodes and child anchors remain collected for Phase-1 admission. Private maps retain their own raw grouping.,
 # ]
 def collect_subtree_ids(
     cache_by_id: dict[str, dict[str, Any]],
     root_ids: Iterable[str],
     *,
     suppress_tags: Iterable[str] = (),
+    view=...,
 ) -> set[str]:
     """Collect every DESCENDANT id of each id in ``root_ids`` (seeds excluded).
 
@@ -2887,20 +2962,20 @@ def collect_subtree_ids(
     """
     stems = normalize_global_never_stems(suppress_tags)
 
-    # children index by parent_id -- the SAME construction Phase 1
-    # (build_selected_subtree_from_cache) / Phase 3 use; order is irrelevant
-    # here because the deliverable is a SET, not an ordered render tree.
-    children_by_parent: dict[str, list[str]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        nid = _node_id(node)
-        if pid is not None and nid:
-            children_by_parent.setdefault(str(pid), []).append(nid)
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, COLLECTOR_TOPOLOGY) if view is not None
+        else _collector_children_kernel(cache_by_id)
+    )
 
     collected: set[str] = set()
 
     def _sweep(nid: str) -> None:
-        for cid in children_by_parent.get(nid, []):
+        for key in children_by_parent.get(nid, ()):
+            cid = _node_id(cache_by_id[key])
+            if not cid:
+                continue
             if cid in collected:
                 continue
             child = cache_by_id.get(cid)
@@ -2985,7 +3060,7 @@ def build_tag_predicate(
 #   id=f8policy@gather-tags-in-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found under root_uuid in the /nodes-export cache, sorted + de-duped. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> name AND note (strict recognizer); 'name' -> the NAME's TRAILING tag region via the core splitter (_core_trailing_name_tags; a mid-title prose '#tag' or a note-only '#tag' is not gathered) -- matched to the two render modes so a gather->render_tags handoff surveys exactly the fields the render will filter on. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) is a STOP-RECURSION traversal knob: when a descendant satisfies it (a child anchor), that node's OWN tags are still harvested (visible signpost) but its subtree is NOT surveyed -- so gather and a subsequent render_tags see the SAME bounded universe (root exempt). Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.,
+#   comment=Lightning Rod tag vocabulary survey over requested SNAKE raw-order child buckets, not an account-wide per-call adjacency. Preserves strict tag recognition name-only trailing tags root inclusion child-Dock boundaries sorted answers absent-root None and recursive cycle behavior; private maps group their own data.,
 # ]
 def gather_tags_in_subtree(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2993,6 +3068,7 @@ def gather_tags_in_subtree(
     *,
     match_scope: str = "name_and_note",
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+    view=...,
 ) -> list[str] | None:
     """Union of every REAL '#'-stripped tag under ``root_uuid`` (name OR note).
 
@@ -3027,11 +3103,12 @@ def gather_tags_in_subtree(
     if root_uuid not in cache_by_id:
         return None
 
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        if pid is not None:
-            children_by_parent.setdefault(str(pid), []).append(node)
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, COLLECTOR_TOPOLOGY) if view is not None
+        else _collector_children_kernel(cache_by_id)
+    )
 
     found: set[str] = set()
 
@@ -3069,8 +3146,8 @@ def gather_tags_in_subtree(
         # immediate subtree until the next child-anchor boundary.
         if nid != root_uuid and boundary_predicate is not None and boundary_predicate(node):
             return
-        for ch in children_by_parent.get(nid, []):
-            cid = _node_id(ch)
+        for key in children_by_parent.get(nid, ()):
+            cid = _node_id(cache_by_id[key])
             if cid:
                 walk(cid)
 

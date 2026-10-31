@@ -199,9 +199,10 @@ def _file_header(node: Mapping[str, Any] | None) -> tuple[str, str] | None:
     return None
 
 
-def collect_mapped_beacon_files(nodes_by_id: Mapping[str, Mapping], node_id: str) -> dict:
+def collect_mapped_beacon_files(nodes_by_id: Mapping[str, Mapping], node_id: str, *, view=...) -> dict:
     """The beacon-language FILE nodes a mapped FILE, FOLDER or ``Root:`` node
-    covers in the given cache, resolved to disk.
+    covers in the given cache, resolved to disk. Worker callers hand their
+    exact view explicitly so descendant enumeration reads only its scope.
 
     Returns ``{"root_abs", "files", "missing", "skipped"}``; each file entry
     is ``{"abs_path", "display_path", "node_id"}`` (missing entries add
@@ -212,7 +213,7 @@ def collect_mapped_beacon_files(nodes_by_id: Mapping[str, Mapping], node_id: str
         candidates = [node_id]
     else:
         candidates = [
-            cid for cid in collect_subtree_ids(nodes_by_id, [node_id])
+            cid for cid in collect_subtree_ids(nodes_by_id, [node_id], view=view)
             if _file_header(nodes_by_id.get(cid))
         ]
 

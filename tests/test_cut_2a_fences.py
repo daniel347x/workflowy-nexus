@@ -509,6 +509,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     # I2 Leg 4: exact-name admissions for the definitions this leg routed
     # (own current pin + the parametrized source-copy-damage cell).
     "_anchor_search_impl",
+    # I2 Leg 5: exact-name admission; own pin and source-copy-damage cell.
+    "_beacon_check_run",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1190,7 +1192,7 @@ BASE_PINS = {
     # I2 identity routing + scoped heading facts: current docstring-free ASTs of
     # the definitions that newly await or query carried identity/topology facts.
     "server:algorithm:_anchor_reserve_ap_core": "57a6f8b4d4fb82b8ed46ae6665e58d6c065d614335d36a421e9b5886df523d6b",
-    "server:algorithm:_beacon_check_impl": "ea1f8e03d65639884adba2a311accde17fa911d977faae562ee933571502ec53",
+    "server:algorithm:_beacon_check_impl": "d62ceaee5c3842d1ff3c6d1ace4771695085132d16f3ea9385004202402d3982",
     "server:algorithm:_beacon_fix_impl": "b99d5de89550591f2febbe38d442a71f95f02c707d058ac91413064e11896e06",
     "server:algorithm:_beacon_map_refresh_impl": "5e5a2be30576e2899dc41e3c10b7a39990a69b974f90beff2a6d3aedc72161d5",
     "server:algorithm:_beacon_resolve_impl": "373247ed4c1581e108efb44e0466630463f83ac60593a89ac71fb176a7b2d3fa",
@@ -1201,7 +1203,7 @@ BASE_PINS = {
     "server:algorithm:_glimpse_run_impl": "3d33d8015fb4ef90db2b911c2405f1b2331d5ed08249fc53f927a51a033c4a40",
     "server:algorithm:_glimpse_push_slice_to_modal": "768621dfe2d5c27ba0f4f5e24185c051f073ee5f0dc13f018886fdf359d09aec",
     "server:algorithm:_glimpse_read_modal": "0bc98e504ec639eb046f414106a3b64eb2e924ee0353d87b67f001b1a563731a",
-    "server:algorithm:_handle_compile_slice_search": "ccd0bacebced26e1c9c24f28e135865e5caf71f1d8b095b8b53156645a3ce36f",
+    "server:algorithm:_handle_compile_slice_search": "ff0c2516fc6e88cdfc3f6dc074171a88bf5a647a220add2b2b8a301c12265af0",
     "server:algorithm:_handle_resolve_node_titles": "8ccaa03e746b43211d6023ecfb9b8b52a62909283b9b94bace91616becb9030f",
     "server:algorithm:_merge_slice_groups": "429d07565bd3a5f3d6c8fe0d07127c6d293545fad8a33eaae1d09693819dc96d",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "9a89602d98859e61405679a9de5c8a910f4a26ffd3ea55edf034e080b0bc4c3a",
@@ -1216,13 +1218,15 @@ BASE_PINS = {
     # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
     "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
-    "server:algorithm:_project_render_symbols_from_cache": "c419ef90dfd70b586f75f9fc55d6e96258c43083c45dbe6578f664f9e6d21ac5",
+    "server:algorithm:_project_render_symbols_from_cache": "6fa2801236e767346e3c787bdf3f34cb7c4e55aceef4b41251b4f31f32a4e0fb",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "b22d285eca6a9c3d55b02167316abedd4acfaa856c33384bb704c6e5669cb903",
     "server:algorithm:_glimpse_slice_group_from_cache": "4a6b91bd3eaa8046c8f69b5bc1c1e50ea9dd6a5e7c368a0338d4eecd9d7c5df2",
-    "server:algorithm:_handle_render_slice_modal": "4a5f7e3940eef173bfad57d766c1ab607ec8dfb051db93dd133902a263a0bed7",
-    "server:algorithm:_lightning_rod_from_cache": "8d03d38b9a7ddbb52b43a350cbb1958a38fbdafe0b3fa6e5fa1e8cf13b423f86",
+    "server:algorithm:_handle_render_slice_modal": "89122bce9de09d92b3745dd53b36c7414709f43eae4c9b6b9425ea08f117b319",
+    "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
+    # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
+    "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
     "server:algorithm:_lightning_rod_render_symbols": "2f701f70ef9ecd15f479980aca5b6561f602764824c1a0ac118a64cbc112873c",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.

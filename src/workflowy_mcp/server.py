@@ -150,6 +150,7 @@ from .f8_slice_policy import (
     build_slice_subtree_from_cache,
     build_selected_subtree_from_cache,
     prepare_selection_topology,
+    prepare_collector_topology,
     build_selected_subtree_from_forest,
     gather_tags_in_forest,
     build_tag_predicate,
@@ -5113,7 +5114,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
 #   role=async _handle_compile_slice_search(data, websocket),
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=Task-dispatched slice-copy request keeps its correlated originating-tab config read and single membership-search compiler. Stored-root resolution borrows the pinned map and awaits identity instead of copying the account; expression errors reply fields and deprecated-tag checks are unchanged.,
+#   comment=Task-dispatched slice-copy request keeps its correlated originating-tab config read and single membership-search compiler. Stored-root resolution borrows the pinned map and awaits identity; after the existing completeness checks raw-order discovery buckets are awaited before scoped deprecated-tag collection. Expression errors and reply fields are unchanged.,
 # ]
 @_ws_cache_boundary("ws:compile_slice_search")
 async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
@@ -5270,6 +5271,7 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
             })
             return
 
+        await prepare_collector_topology(_cache_by_id)
         _dep_variants = collect_deprecated_variant_tags(
             _cache_by_id,
             root_uuid,
@@ -6170,7 +6172,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner. Resolves the incoming scope and row/focus identity through the existing canonical spec then prepares carried SNAKE topology only for the cache projections it performs; an already-projected lens demands none. Existing heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
+#   comment=Task-dispatched Apply-slice modal owner. Resolves scope and row/focus identity through the canonical spec and prepares carried SNAKE families only for the projections or raw-order gather/deprecated discovery it performs. Heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -6998,6 +7000,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # pre-render makes the root row an instant lookup. sort/since are
         # meaningless for a tag set and are ignored (echoed back inert).
         if is_lightning and lightning_mode == "gather":
+            await prepare_collector_topology(cache_by_id)
             gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope, boundary_predicate=boundary_predicate)
             if gathered is None:
                 await _reply({
@@ -7368,6 +7371,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "term_count": 0,
             }
         else:
+            await prepare_collector_topology(cache_by_id)
             _dep_variants = collect_deprecated_variant_tags(
                 cache_by_id,
                 root_uuid,
@@ -19854,7 +19858,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render-symbols projection retains the single resolve scope suppress bucket and LCA pipeline plus per-item expansion and rich reports. Report collision facts are prepared on the loop and copied only for candidate UUIDs actually printed; global uniqueness and all report bytes stay unchanged. The existing per-item resolution worker and policy/LCA readers are separate routing concerns.,
+#   comment=Shared render-symbols projection retains the single resolve scope suppress bucket and LCA pipeline plus per-item expansion and rich reports. Nonempty expansion sweeps await raw-order SNAKE facts and receive their exact view; report collision facts remain prepared and scoped to printed candidates. Per-item resolution and LCA retain their separate contracts.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -19950,8 +19954,9 @@ async def _project_render_symbols_from_cache(
         }
         if _expand_handles else set()
     )
+    collector_view = await prepare_collector_topology(cache_by_id) if expand_ids else None
     swept_ids: set[str] = (
-        collect_subtree_ids(cache_by_id, expand_ids, suppress_tags=suppress_tags)
+        collect_subtree_ids(cache_by_id, expand_ids, suppress_tags=suppress_tags, view=collector_view)
         if expand_ids else set()
     )
     member_ids: set[str] = set(resolved_ids) | swept_ids
@@ -22134,7 +22139,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Cache Lightning Rod gather/tag/search orchestrator with unchanged selection and postfix semantics. Uses the exact pinned map and prepares carried SNAKE topology before Phase-1 or slice projection; final heading facts remain scoped at Stage 2. Gather and other policy walkers retain their own contracts.,
+#   comment=Cache Lightning Rod gather/tag/search orchestrator with unchanged selection and postfix semantics. Uses the exact pinned map and awaits carried SNAKE projection or raw-order gather buckets only on their consuming branch; final heading facts remain scoped at Stage 2 and gather keeps its tag-domain serializer.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -22483,6 +22488,7 @@ async def _lightning_rod_from_cache(
     # one human-readable rendered string), not by forcing a tag set through
     # the tree sort/since/compose machinery. This bypass is by design.
     if _mode == "gather":
+        await prepare_collector_topology(cache_by_id)
         gathered = gather_tags_in_subtree(cache_by_id, resolved, match_scope=_match_scope, boundary_predicate=_boundary_predicate)
         if gathered is None:
             return {
@@ -42060,7 +42066,7 @@ async def _beacon_map_refresh_impl(
 #   id=mcp-api@beacon-check-impl,
 #   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
-#   comment=Read-only check front awaits heavy identity only for a node-handle target then projects the unchanged engine report paging complete counts scope fingerprint and missing identities. File-path-only reads remain cache-free; per-file failures stay rows and engine failures stay operation errors; no write lease refresh or tab.,
+#   comment=Read-only check front awaits identity for node handles then explicitly hands the exact cache view to the inventory worker for scoped descendant buckets. File-path-only reads remain cache-free; paging counts scope fingerprints missing identities failures and report bytes are unchanged, with no write lease refresh or tab.,
 # ]
 async def _beacon_check_impl(
     node_handle: str | None,
@@ -42139,7 +42145,8 @@ async def _beacon_check_impl(
                 extra,
             )
         root_abs, report = await _await_thread_to_completion(
-            _beacon_check_run, cache_by_id, resolved, None, min_severity, max_rows, offset, codes, finding_ids
+            _beacon_check_run, cache_by_id, resolved, None, min_severity, max_rows, offset, codes, finding_ids,
+            pinned_view(cache_by_id),
         )
         target_record = {
             "kind": kind,
@@ -42241,11 +42248,12 @@ def _beacon_check_run(
     offset: int = 0,
     codes: list[str] | None = None,
     finding_ids: list[str] | None = None,
+    cache_view=None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Worker-thread inventory adapter, returning ``(root_abs, paged_report)``.
 
     Node form: the engine collects the FILE nodes the pinned cache lists under
-    ``node_id``. Path form: the one ``file_entry``. All filters, paging, complete
+    ``node_id`` using its explicitly handed view. Path form: the one ``file_entry``. All filters, paging, complete
     counts and per-file failure containment delegate to the same engine call.
     """
 
@@ -42256,7 +42264,7 @@ def _beacon_check_run(
             [file_entry], repo_root=None, min_severity=min_severity, max_rows=max_rows,
             offset=offset, codes=codes, finding_ids=finding_ids,
         )
-    entry = collect_mapped_beacon_files(cache_by_id, node_id)
+    entry = collect_mapped_beacon_files(cache_by_id, node_id, view=cache_view)
     return entry["root_abs"], run_beacon_check(
         entry["files"],
         repo_root=entry["root_abs"],
