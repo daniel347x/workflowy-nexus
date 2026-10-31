@@ -285,6 +285,7 @@ from .glimpse_since_policy import (
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
+    prepare_policy_scope_topology,
     collect_leaf_branches as _collect_leaf_branches,
     since_from_edge_result as _since_from_edge_result,
     since_to_wire as _since_to_wire,
@@ -6172,7 +6173,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner. Resolves scope and row/focus identity through the canonical spec and prepares carried SNAKE families only for the projections or raw-order gather/deprecated discovery it performs. Heading facts stay final-forest scoped; lightning raw slice and lens cells row-click snapshots composer and reply framing are unchanged.,
+#   comment=Task-dispatched Apply-slice modal owner prepares only the carried families its branch consumes: SNAKE projection or raw gather/deprecated discovery and OR-truthy scope buckets for a curated pivot. Canonical scope row/focus resolution final-forest heading facts row-click snapshots composer and reply framing remain unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7411,6 +7412,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # guard above; a since_err here is surfaced loudly all the same.
         _curated_pivot_ts = None
         if since_is_curated:
+            await prepare_policy_scope_topology(cache_by_id)
             _curated_pivot_ts = _compute_curated_high_water_mark(
                 cache_by_id=cache_by_id,
                 root_uuid=root_uuid,
@@ -22830,7 +22832,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache slice render through the one Stage-1 funnel and Stage-2 tail. Borrows the exact pinned map and prepares carried SNAKE projection topology on the loop before the synchronous funnel; keeps tag policy curated cursor sort scope echoes and all reply bytes.,
+#   comment=Cache slice render borrows the exact pinned map and awaits SNAKE projection buckets before Stage 1 plus OR-truthy scope buckets only for a curated pivot. The shared funnel/tail tag policies branch-date comparator sort scope echoes and reply bytes stay unchanged.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -23229,6 +23231,7 @@ async def _glimpse_slice_group_from_cache(
     if _since_obj is not None and _since_obj.form == "curated":
         _since_axis = _since_obj.axis
         _since_axis_dir = _since_obj.direction
+        await prepare_policy_scope_topology(cache_by_id)
         _since_pivot_ts = _compute_curated_high_water_mark(
             cache_by_id=cache_by_id,
             root_uuid=root_uuid,
@@ -31571,7 +31574,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds AND the [ap:O3MDOY] match controls (sort_by orders the node groups; recent='last N'/'newest N' keeps the N newest matching NODES by resolve_item_count_basis -- trimmed ones counted in the footer; max_nodes caps matching nodes distinct from the matched-line cap; ranking is dock_peek_metrics.apply_dock_peek_recency, the ONE idiom) to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties + _search_match_controls_properties. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too -- through the SAME _render_sift_grep_result tail (CF-30, no third producer). The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Paged note grep keeps its one live-read/decoder branch and its pinned-subtree branch, which now awaits OR-truthy child buckets before the established preorder walker. Completed-descendant exclusion suppression/Dock inclusion literal/regex matching crops ranking controls pagination report formatting adoption/advisories and all wire bytes remain with the same shared owners; no per-descendant GETs or account-wide per-call adjacency.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -31650,6 +31653,7 @@ async def _node_search_impl(
         # Both resolution and traversal are pinned to the SAME operation.
         # Cache notes are already semantic: NEVER decode this map again.
         nodes = current_operation_cache().view.nodes_by_id
+        await prepare_policy_scope_topology(nodes)
         scope_ids = _walk_scope_ids(nodes, [root_id])
         if not include_completed:
             # Completed nodes are hidden by default (dock.peek's rule, TODO
@@ -33821,6 +33825,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
 #   role=_purge_preview_impl,
 #   slice_labels=slices,
 #   kind=ast,
+#   comment=Shared purge preview keeps config family and root validation then awaits the exact snapshot's OR-truthy scope buckets before the synchronous compiler. Preorder priority/id ties report-only occurrences shared-family checks fingerprints and reply bytes are unchanged.,
 # ]
 async def _purge_preview_impl(
     *,
@@ -33881,6 +33886,7 @@ async def _purge_preview_impl(
     except Exception as exc:  # noqa: BLE001
         raise _S07OperationError("root_resolution_failed", str(exc)) from exc
 
+    await prepare_policy_scope_topology(snapshot.cache_by_id)
     plan = plan_tag_family_purge(
         snapshot.cache_by_id, [root_uuid], families, postfix_words
     )
@@ -33926,7 +33932,7 @@ async def _purge_preview_impl(
 #   role=⚡ _purge_apply_impl(...),
 #   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
-#   comment=Shared low-level/group-aware purge apply orchestrator. Recomputes and fingerprint-gates the preview, refuses shared families by default, delegates exact removals to Q4, rebuilds the eager-patched cache, and verifies no mutable family occurrence remains.,
+#   comment=Shared purge apply retains preview fingerprint/shared-family checks and Q4 removals, then captures the FRESH postmutation map and awaits its OR-truthy topology before residual verification. Never reuses the prewrite view; existing no-op outcomes errors locks and reply bytes stay unchanged.,
 # ]
 async def _purge_apply_impl(
     *,
@@ -33973,6 +33979,7 @@ async def _purge_apply_impl(
     mutation = await _tag_batch_impl(ops)
     changed = bool(mutation.get("nodes_changed"))
     fresh_cache = _current_cache_by_id()
+    await prepare_policy_scope_topology(fresh_cache)
     postfix_words = tuple(preview.get("postfix_words") or (
         DEFAULT_AUTO_EXPAND_POSTFIX,
         DEFAULT_SUPPRESS_POSTFIX,

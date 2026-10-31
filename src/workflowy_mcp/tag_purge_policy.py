@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .client.api_client_core import _resolve_split_name_and_tags
+from .cache_index import index_facts, pinned_view
+from .glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
 from .f8_slice_policy import (
     DEFAULT_AUTO_EXPAND_POSTFIX,
     DEFAULT_DEPRECATED_POSTFIX,
@@ -85,9 +87,8 @@ def _node_priority(node: Mapping[str, Any]) -> tuple[float, str]:
     return priority, str(node.get("id") or "")
 
 
-def _walk_scope_ids(
-    cache_by_id: Mapping[str, Mapping[str, Any]], start_ids: Iterable[str]
-) -> list[str]:
+def _purge_children_kernel(cache_by_id):
+    """The private-map OR/float-priority/record-id-tie child construction."""
     children: dict[str, list[str]] = {}
     for node_id, node in cache_by_id.items():
         parent_id = node.get("parent_id") or node.get("parentId")
@@ -97,6 +98,22 @@ def _walk_scope_ids(
         children[parent_id].sort(
             key=lambda node_id: _node_priority(cache_by_id.get(node_id) or {})
         )
+    return children
+
+
+# @beacon[
+#   id=purge-policy@walk-scope-ids,
+#   role=_walk_scope_ids,
+#   slice_labels=mci-cache-index,slices,nexus--tags,
+#   kind=ast,
+#   comment=Purge and note-grep preorder walker reads requested OR-truthy buckets only and sorts each visited parent by the unchanged float-priority plus record-id tiebreak. Keeps visited-set cycle/overlap behavior; private maps retain their own complete scoped computation and raw map-key conversion.,
+# ]
+def _walk_scope_ids(
+    cache_by_id: Mapping[str, Mapping[str, Any]], start_ids: Iterable[str], *, view=...
+) -> list[str]:
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children = index_facts(view, POLICY_SCOPE_TOPOLOGY) if view is not None else _purge_children_kernel(cache_by_id)
 
     ordered: list[str] = []
     seen: set[str] = set()
@@ -106,7 +123,10 @@ def _walk_scope_ids(
             return
         seen.add(node_id)
         ordered.append(node_id)
-        for child_id in children.get(node_id, ()):
+        child_ids = children.get(node_id, ())
+        if view is not None:
+            child_ids = sorted(child_ids, key=lambda uid: _node_priority(cache_by_id.get(uid) or {}))
+        for child_id in child_ids:
             visit(child_id)
 
     for start_id in start_ids:

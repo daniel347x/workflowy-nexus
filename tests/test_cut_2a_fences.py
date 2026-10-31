@@ -512,6 +512,7 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     # I2 Leg 5: exact-name admission; own pin and source-copy-damage cell.
     "_beacon_check_run",
     "_merge_persist_lens_impl", "_project_render_lens_from_cache",
+    "_node_search_impl", "_purge_apply_impl", "_purge_preview_impl",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1179,7 +1180,7 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
-    "server:other definitions": "247e80479676add6057015fc27552544f22db232f738c19d22bc54974c41e836",
+    "server:other definitions": "e180e03165b4a4102f9e6ecbdb1d0ae5dd4366ed747171fac2532c8b0de601cd",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
@@ -1223,13 +1224,16 @@ BASE_PINS = {
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "b22d285eca6a9c3d55b02167316abedd4acfaa856c33384bb704c6e5669cb903",
-    "server:algorithm:_glimpse_slice_group_from_cache": "4a6b91bd3eaa8046c8f69b5bc1c1e50ea9dd6a5e7c368a0338d4eecd9d7c5df2",
-    "server:algorithm:_handle_render_slice_modal": "89122bce9de09d92b3745dd53b36c7414709f43eae4c9b6b9425ea08f117b319",
+    "server:algorithm:_glimpse_slice_group_from_cache": "70276158025f431ac33e413d61da26aa125ec61df4fc69033d5e0af28bda70eb",
+    "server:algorithm:_handle_render_slice_modal": "fab4573247b50739f06c21cbb345db2edbf68bc0ed77ab9f0be06e215b57a483",
     "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
     "server:algorithm:_merge_persist_lens_impl": "8c7073454c3165bcb0b97e5aea347eec6ee2bb7a04044edbe885edf2b1b17f8d",
     "server:algorithm:_project_render_lens_from_cache": "8b1a2311f6f17f88247f014d1de1f54c7cb50606f258bad833fe2c1a83ac14b5",
+    "server:algorithm:_node_search_impl": "8fcbc44a532ccdc187e59f24ad2d30b72d53789d26d2a037bda29cade68d1494",
+    "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
+    "server:algorithm:_purge_preview_impl": "af9dc34ba7ac794a005ba73812517111928cc8d0ef80db50f6ce5aca2c557313",
     "server:algorithm:_lightning_rod_render_symbols": "2f701f70ef9ecd15f479980aca5b6561f602764824c1a0ac118a64cbc112873c",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.

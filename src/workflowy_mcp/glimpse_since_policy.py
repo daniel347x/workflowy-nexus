@@ -8,7 +8,7 @@ the single orchestrator ``apply_since_to_forest`` below.
 
 This module imports NOTHING from ``server.py``, ``api_client_nexus.py``, or
 ``f8_slice_policy.py``; both sides import from HERE. Keeping the shared logic
-in one dependency-free module is what lets the server and client share ONE
+in one transport-independent module is what lets the server and client share ONE
 implementation without a client<-server import cycle (which is why the
 transforms live here rather than on either caller).
 
@@ -40,6 +40,90 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
+
+from .cache_index import (
+    TOPOLOGY, FactMap, index_facts, index_facts_async, pinned_view, register_family,
+)
+
+
+POLICY_SCOPE_TOPOLOGY = "topology:OR_TRUTHY:RAW"
+
+
+def _policy_scope_parent(node):
+    if not isinstance(node, dict):
+        return None
+    parent = node.get("parent_id") or node.get("parentId")
+    return str(parent) if parent else None
+
+
+# @beacon[
+#   id=since-policy@scope-children-kernel,
+#   role=_policy_scope_children_kernel,
+#   slice_labels=mci-cache-index,glimpse-render,slices,
+#   kind=ast,
+#   comment=One fresh/private OR-truthy raw-order scope kernel shared by curated discovery and purge/grep traversal. Falsy OR parents are dropped; orphan buckets remain and map keys stay raw so each reader retains its own record-id admission and comparator.,
+# ]
+def _policy_scope_children_kernel(nodes):
+    children = {}
+    for uid, node in nodes.items():
+        parent = _policy_scope_parent(node)
+        if parent is not None:
+            children.setdefault(parent, []).append(uid)
+    return {parent: tuple(ids) for parent, ids in children.items()}
+
+
+def _build_policy_scope_topology(view, deps):
+    return FactMap.from_items(_policy_scope_children_kernel(view.nodes_by_id).items())
+
+
+def _carry_policy_scope_topology(base, changes, deps, view, base_view):
+    """Carry only changed OR-truthy sibling buckets, retaining raw source order."""
+    ranks = deps[TOPOLOGY].source_ranks
+    removed, added, affected = {}, {}, set()
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old = base_view.nodes_by_id.get(uid)
+        new = view.nodes_by_id.get(uid)
+        old_parent = _policy_scope_parent(old)
+        new_parent = _policy_scope_parent(new)
+        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+            if old_parent is not None:
+                removed.setdefault(old_parent, set()).add(uid)
+                affected.add(old_parent)
+            if new_parent is not None:
+                added.setdefault(new_parent, []).append(uid)
+                affected.add(new_parent)
+    for uid in changes.reordered:
+        parent = _policy_scope_parent(view.nodes_by_id[uid])
+        if parent is not None:
+            affected.add(parent)
+    result = base
+    for parent in affected:
+        ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
+        ids.extend(added.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+    return result
+
+
+register_family(
+    POLICY_SCOPE_TOPOLOGY, build=_build_policy_scope_topology, patch=_carry_policy_scope_topology,
+    depends=(TOPOLOGY,), heavy=True, fields=("parent_id", "parentId"),
+)
+
+
+# @beacon[
+#   id=since-policy@prepare-policy-scope-topology,
+#   role=prepare_policy_scope_topology,
+#   slice_labels=mci-cache-index,glimpse-render,slices,
+#   kind=ast,
+#   comment=Loop-side exact-map proof and awaited OR-truthy scope topology for synchronous curated purge and grep readers. Private maps demand no facts; worker readers must receive their captured view explicitly.,
+# ]
+async def prepare_policy_scope_topology(cache_by_id, *, view=...):
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    if view is not None:
+        await index_facts_async(view, POLICY_SCOPE_TOPOLOGY)
+    return view
 
 
 # @beacon[
@@ -1013,7 +1097,7 @@ def prune_tree_since(
 #   id=since-policy@compute-curated-high-water-mark,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every CURATED node (curated_predicate(name, note) True -- the caller injects f8_slice_policy.node_is_curated_for_prefixes, deliberately looser than slice MEMBERSHIP on the triage axis: --deprecated variants still count, because deprecating a tag is itself a curation act; the --suppress/--expand PRESENTATION variants do NOT count and never move the mark -- Session-019 curated-cursor fix), computes each curated node's branch-date via the SHARED branch_timestamp_key over its root->leaf cache path, and returns the MAX (ascending; MIN descending) = the high-water mark. Returns None when NOTHING under root is curated (whole subtree is the uncurated tail). curated_predicate is passed IN (not imported) so this module needs no f8_slice_policy dependency -> zero import-cycle risk; the walk itself is postfix-agnostic -- the curation semantics live entirely in the injected predicate. server._compute_curated_high_water_mark delegates here.,
+#   comment=Curated-cursor pivot traverses only requested OR-truthy raw-order child buckets from the pinned view; private maps keep their own pure grouping. Preserves raw record-id visitation branch-date spine semantics aliases max/min direction and absent/empty None answers. The injected predicate alone owns curation semantics; no f8/client/server dependency or account-wide per-call topology.,
 # ]
 def compute_curated_high_water_mark(
     *,
@@ -1022,6 +1106,7 @@ def compute_curated_high_water_mark(
     curated_predicate: Callable[[str, str], bool],
     axis: str,
     axis_direction: str,
+    view=...,
 ) -> int | None:
     """Form-B pivot: branch-date of the most-recent CURATED node under root.
 
@@ -1056,15 +1141,12 @@ def compute_curated_high_water_mark(
         return None
     descending = str(axis_direction or "asc").lower() == "desc"
 
-    # Build child lists once so we can (a) DFS the subtree and (b) reconstruct
-    # each curated node's root->leaf-style ancestor path for the branch-date.
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for n in cache_by_id.values():
-        if not isinstance(n, dict):
-            continue
-        pid = n.get("parent_id") or n.get("parentId")
-        if pid:
-            children_by_parent.setdefault(str(pid), []).append(n)
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, POLICY_SCOPE_TOPOLOGY) if view is not None
+        else _policy_scope_children_kernel(cache_by_id)
+    )
 
     def _note_of(node: dict[str, Any]) -> str:
         return str(node.get("note") or node.get("no") or "")
@@ -1089,7 +1171,8 @@ def compute_curated_high_water_mark(
             k = branch_timestamp_key(here, sort_by=axis, cache_by_id=cache_by_id)
             if k is not None:
                 curated_dates.append(k)
-        for ch in children_by_parent.get(nid, []):
+        for key in children_by_parent.get(nid, ()):
+            ch = cache_by_id[key]
             if isinstance(ch, dict):
                 walk(ch, here)
 
