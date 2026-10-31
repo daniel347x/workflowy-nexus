@@ -511,6 +511,7 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_anchor_search_impl",
     # I2 Leg 5: exact-name admission; own pin and source-copy-damage cell.
     "_beacon_check_run",
+    "_merge_persist_lens_impl", "_project_render_lens_from_cache",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1178,7 +1179,7 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
-    "server:other definitions": "2f7f50e92b37aebadbb1ab4b28fb8a53842e36606f403f7e7d84438aa4347b63",
+    "server:other definitions": "247e80479676add6057015fc27552544f22db232f738c19d22bc54974c41e836",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
@@ -1227,6 +1228,8 @@ BASE_PINS = {
     "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
+    "server:algorithm:_merge_persist_lens_impl": "8c7073454c3165bcb0b97e5aea347eec6ee2bb7a04044edbe885edf2b1b17f8d",
+    "server:algorithm:_project_render_lens_from_cache": "8b1a2311f6f17f88247f014d1de1f54c7cb50606f258bad833fe2c1a83ac14b5",
     "server:algorithm:_lightning_rod_render_symbols": "2f701f70ef9ecd15f479980aca5b6561f602764824c1a0ac118a64cbc112873c",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.

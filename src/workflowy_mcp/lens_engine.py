@@ -26,6 +26,7 @@ from .lens_spec import (
     TagsAtom,
 )
 from .merge_slice_groups_policy import collect_effective_slice_leaf_ids
+from .cache_index import pinned_view
 
 
 @dataclass(frozen=True)
@@ -185,12 +186,12 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError. Chain-2 r1 (F1): a group atom's INHERITED stored root resolves through the SAME _resolve_root/Stage-0 resolve_root seam an override root uses (the shared two-phase composite resolve_uuid_or_anchor_point_handle), so an exported-and-deleted stored root is served by the automatic fallback re-run and an include-mode run records the archive answer (banner + provenance); a live stored root resolves to itself, and every resolution failure falls through to the pre-existing refusal check + group_resolution_failed error unchanged. Chain-2 r2 (R1): the inherited branch resolves under the STORED-IDENTITY policy — a SHAVED corrective match is REJECTED (never adopted as the atom's scope, even with no archive folder), the speculative correction echo is surgically discarded, and the rejection falls into the same miss path (group_resolution_failed / the archived-stored-root sink refusal); explicit override atoms keep today's forgiving correction, echo included, and an exact archived record still beats a shave upstream (E2).,
+#   comment=Pure recursive LensSpec evaluator borrows only the exact pinned snapshot map and keeps private-map copies private. Delegates atom projection to carried Stage-1 buckets already prepared by the async owner, then performs the same effective-leaf set algebra and canonical diagnostics. Match-scope inheritance stored-root no-shave resolution archive sink refusals and path-bearing errors remain unchanged.,
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
 
-    cache = dict(ctx.cache_by_id)
+    cache = ctx.cache_by_id if pinned_view(ctx.cache_by_id) is not None else dict(ctx.cache_by_id)
 
     def evaluate(current: LensNode, path: str) -> LensEvaluation:
         if isinstance(current, MergeNode):
@@ -490,7 +491,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 #   role=ƒ build_lens_result_tree(effective_leaf_ids, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Post-algebra LensSpec materializer. Empty selections become a typed zero-root result; non-empty leaf sets compute one real LCA, reject phantom/disjoint roots, and rebuild the minimal connective tree through the canonical cache selection primitive while re-enforcing completed exclusion.,
+#   comment=Post-algebra LensSpec materializer borrows the exact pinned map without an account copy; private maps keep their own computation. Known leaves resolve their LCA through ancestor chains and rebuild through carried selection buckets, retaining typed empty results phantom/disjoint-root errors and completed exclusion.,
 # ]
 def build_lens_result_tree(
     effective_leaf_ids: Iterable[str], ctx: LensEvalContext
@@ -501,7 +502,7 @@ def build_lens_result_tree(
     if not leaf_ids:
         return LensEmptyResult()
 
-    cache = dict(ctx.cache_by_id)
+    cache = ctx.cache_by_id if pinned_view(ctx.cache_by_id) is not None else dict(ctx.cache_by_id)
     if any(node_id not in cache for node_id in leaf_ids):
         missing = sorted(node_id for node_id in leaf_ids if node_id not in cache)
         raise LensSpecError(

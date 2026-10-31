@@ -23,6 +23,175 @@ def project(v, *, explicit=False):
     )
 
 
+@pytest.mark.parametrize("reader", ["phase3", "stage1"])
+def test_i2_phase3_and_stage1_are_scoped_and_sensitive(monkeypatch, isolated_registry, reader):
+    shapes = []
+    for size in (30_000, 60_000):
+        reset_carried_facts()
+        meter = Meter()
+        with monkeypatch.context() as mp, meter.active(mp):
+            source = account_rows(size)
+            source[2] = {**source[2], "name": "Target #fixture--expand"}
+            base = make_view(source)
+            ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+
+            def query(current):
+                if reader == "stage1":
+                    return policy.build_stage1_base_tree(current.nodes_by_id, TARGET_ROOT, ["fixture"])
+                return policy.apply_expansion_plan_to_subtree(
+                    {"id": TARGET_ROOT, "name": "Target", "note": None, "children": []},
+                    {"expand": [TARGET_ROOT]}, current.nodes_by_id,
+                )
+
+            with pinned(base), meter.phase("same"):
+                expected = query(base)
+            after = successor(base, {"leaf-0000000": {"note": "unrelated write"}})
+            ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            with pinned(after), meter.phase("after"):
+                assert query(after) == expected
+            for phase in ("same", "after", "patch"):
+                assert_scoped(meter.phase_counts(phase))
+            shapes.append(tuple(meter.phase_counts(p) for p in ("same", "after", "patch")))
+            original = policy.apply_expansion_plan_to_subtree
+
+            def mutant(*args, **kwargs):
+                policy._selection_children_kernel(args[2])
+                return original(*args, **kwargs)
+
+            mp.setattr(policy, "apply_expansion_plan_to_subtree", mutant)
+            with pinned(after), meter.phase("mutant"):
+                assert query(after) == expected
+            with pytest.raises(AssertionError):
+                assert_scoped(meter.phase_counts("mutant"))
+    assert shapes[0] == shapes[1]
+
+
+def test_i2_phase3_keeps_completed_boundary_suppression_order_and_ownership(isolated_registry):
+    current = view([
+        {"id": "root", "name": "Root"},
+        {"id": "late", "parent_id": "root", "priority": 2, "name": "Nonmember"},
+        {"id": "done", "parent_id": "root", "priority": -3, "completed": True},
+        {"id": "done-child", "parent_id": "done"},
+        {"id": "dock", "parent_id": "root", "priority": 0, "name": "#anchor"},
+        {"id": "behind-dock", "parent_id": "dock"},
+        {"id": "suppressed", "parent_id": "root", "name": "Hidden #wfy-suppress"},
+        {"id": "hidden-child", "parent_id": "suppressed"},
+        {"id": "early", "parent_id": "root", "priority": "bad"},
+        {"id": "camel", "parentId": "root"},
+        {"id": "None", "parent_id": "root"},
+    ])
+    ci.index_facts(current, policy.SELECTION_TOPOLOGY)
+    tree = {"id": "root", "name": "Root", "note": None, "children": []}
+    kwargs = dict(exclude_completed=True, boundary_predicate=lambda n: n["id"] in {"root", "dock"},
+                  boundary_root_uuid="root", global_never_expand_tags=["wfy-suppress"])
+    with pinned(current):
+        got = policy.apply_expansion_plan_to_subtree(tree, {"expand": ["root"]}, current.nodes_by_id, **kwargs)
+        private = dict(current.nodes_by_id)
+        assert ci.pinned_view(private) is None
+        assert got == policy.apply_expansion_plan_to_subtree(tree, {"expand": ["root"]}, private, **kwargs)
+    assert [n["id"] for n in got["children"]] == ["dock", "early", "late"]
+    assert got["children"][0]["children"] == []
+    assert tree["children"] == [] and got is not tree
+    assert policy.apply_expansion_plan_to_subtree(None, {}, private) is None
+
+
+def test_i2_phase3_worker_receives_explicit_view(monkeypatch, isolated_registry):
+    current = view([{"id": "root"}, {"id": "a", "parent_id": "root"}])
+    ci.index_facts(current, policy.SELECTION_TOPOLOGY)
+    monkeypatch.setattr(policy, "pinned_view", lambda *a: pytest.fail("worker attempted Context proof"))
+
+    def worker():
+        return policy.apply_expansion_plan_to_subtree(
+            {"id": "root", "children": []}, {"expand": ["root"]}, current.nodes_by_id, view=current,
+        )
+
+    async def scenario():
+        return await asyncio.to_thread(contextvars.Context().run, worker)
+
+    assert asyncio.run(scenario())["children"][0]["id"] == "a"
+
+
+def test_i2_lens_borrows_exact_map_and_keeps_private_computation(monkeypatch, isolated_registry):
+    from dataclasses import replace
+    from workflowy_mcp import lens_engine as le
+    from workflowy_mcp.lens_spec import TagsAtom
+
+    shapes = []
+    for size in (30_000, 60_000):
+        reset_carried_facts()
+        meter = Meter()
+        with monkeypatch.context() as mp, meter.active(mp):
+            source = account_rows(size)
+            source[2] = {**source[2], "name": "Target #fixture--expand"}
+            base = make_view(source)
+            ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+            ctx = le.LensEvalContext(base.nodes_by_id, lambda h: {}, lambda h: h)
+            atom = TagsAtom(TARGET_ROOT, ("fixture",))
+
+            def query(context):
+                evaluated = le.evaluate_lens(atom, context)
+                return evaluated, le.build_lens_result_tree(evaluated.effective_leaf_ids, context)
+
+            with pinned(base), meter.phase("same"):
+                expected = query(ctx)
+            private = dict(base.nodes_by_id)
+            with pinned(base):
+                assert ci.pinned_view(private) is None
+                assert query(replace(ctx, cache_by_id=private)) == expected
+            after = successor(base, {"leaf-0000000": {"note": "unrelated growth"}})
+            ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            with pinned(after), meter.phase("after"):
+                assert query(replace(ctx, cache_by_id=after.nodes_by_id)) == expected
+            for phase in ("same", "after", "patch"):
+                assert_scoped(meter.phase_counts(phase))
+            shapes.append(tuple(meter.phase_counts(p) for p in ("same", "after", "patch")))
+            original = le.evaluate_lens
+
+            def mutant(node, context):
+                dict(context.cache_by_id.items())
+                return original(node, context)
+
+            mp.setattr(le, "evaluate_lens", mutant)
+            with pinned(base), meter.phase("mutant"):
+                assert query(ctx) == expected
+            with pytest.raises(AssertionError):
+                assert_scoped(meter.phase_counts("mutant"))
+    assert shapes[0] == shapes[1]
+
+
+def test_i2_lens_real_loop_owner_prepares_before_evaluation(monkeypatch, isolated_registry):
+    from test_lightning_rod_render_lens import _fixture_state, _install_context_and_tail, _union_lens
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+    meter = Meter()
+    with meter.active(monkeypatch):
+        cache, groups = _fixture_state()
+        base = make_view(account_rows(80) + list(cache.values()))
+        ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+        after = successor(base, {f"leaf-{i:07d}": {"priority": -1} for i in range(80)})
+        calls = _install_context_and_tail(monkeypatch, after.nodes_by_id, groups)
+        original = server.evaluate_lens
+        seen = []
+
+        def installed(*args):
+            assert ci.installed_facts(after, policy.SELECTION_TOPOLOGY) is not None
+            seen.append(True)
+            return original(*args)
+
+        monkeypatch.setattr(server, "evaluate_lens", installed)
+        loop_thread = threading.get_ident()
+
+        async def scenario():
+            with pinned(after):
+                return await dispatch_operation(server.build_slice_group_registry(), "render", {
+                    "lens": _union_lens(), "as_markdown": False,
+                })
+
+        assert asyncio.run(scenario())["success"] and seen and calls
+        assert loop_thread not in meter.patch_threads[policy.SELECTION_TOPOLOGY]
+        assert ci.counters_snapshot()[policy.SELECTION_TOPOLOGY]["fresh_builds"] == 1
+
+
 def test_i2_projection_flat_across_account_doubling(monkeypatch, isolated_registry):
     shapes = []
     for size in (30_000, 60_000):
@@ -217,14 +386,21 @@ def test_i2_nonrepository_lens_demands_no_unused_projection_family(monkeypatch, 
     cache, groups = _fixture_state()
     calls = _install_context_and_tail(monkeypatch, cache, groups)
 
-    async def unused(*args, **kwargs):
-        raise AssertionError("an already-projected lens needs no Stage-2 child buckets")
+    preparations = []
+    original = server.prepare_selection_topology
 
-    monkeypatch.setattr(server, "prepare_selection_topology", unused)
+    async def prepared(*args, **kwargs):
+        preparations.append(args[0])
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(server, "prepare_selection_topology", prepared)
     answer = asyncio.run(dispatch_operation(
         server.build_slice_group_registry(), "render", {"lens": _union_lens(), "as_markdown": False},
     ))
     assert answer["success"] and calls
+    # C2b now needs this family for Phase 1/3; the nonrepository Stage-2
+    # tail must still make NO extra demand for an already-projected lens.
+    assert len(preparations) == 1 and preparations[0] is cache
 
 
 def test_i2_repository_projection_scoped_and_sensitive(monkeypatch, isolated_registry):

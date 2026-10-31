@@ -33487,7 +33487,7 @@ def _merge_persist_report_failure(
 #   role=⚡ _merge_persist_lens_impl(params),
 #   slice_labels=nexus--mcp-api,nexus--tags,nexus--config,slices,
 #   kind=ast,
-#   comment=Recursive LensSpec merge persistence orchestrator. Evaluates once against the immutable S06 T1 snapshot, materializes the authoritative tree, preflights reproducibility/identity/collisions, reuses the shipped plan-simulate-Q4-verify compiler, then performs a fresh T2 config identity check and atomic create/reuse update.,
+#   comment=Recursive LensSpec merge persistence orchestrator awaits the T1 snapshot's carried selection family before synchronous atom evaluation and materialization borrow that exact map. Keeps the shipped preflight plan-simulate-Q4-fresh-verify compiler and T2 config identity check with unchanged atomic create/reuse outcomes.,
 # ]
 async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     from .tag_purge_policy import normalize_base_tag_family
@@ -33520,6 +33520,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     # name-only default (trailing tag region via the core splitter), matching
     # slice_group.merge.render / slice_group.render. An explicit per-atom
     # match_scope (including 'name_and_note') still wins.
+    await prepare_selection_topology(snapshot.cache_by_id)
     evaluation = evaluate_lens(
         parsed, replace(snapshot.context, default_match_scope="name")
     )
@@ -40233,7 +40234,7 @@ def _grep_node_controls(
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope). A sift query returns sift_predicate -- the ONE build_search_predicate instance that decided the sifted tree -- so the MCP grep tier classifies its documents with the SAME predicate. The result ALWAYS carries lens_scaffold_ids ([ap:I506WY]): lens_engine.lens_scaffold_ancestor_ids receives the final tree, per-atom resolved roots AND the SAME pinned cache, so only strict input-root ancestors outside every member region become scaffold even when an input root is absent from the final tree. Every lens tail forwards this set to the existing materializer cause; ancestor_notes is folded producer-side. No second suppression path.,
+#   comment=Shared transport-free LensSpec projection awaits carried selection buckets before synchronous evaluation/materialization borrow the injected Stage-0 pinned map. Keeps canonical adoption effective-leaf algebra atom-vs-query match scopes the single sift predicate and strict input-root scaffold ancestry exactly as before; MCP and modal use this same core with no second suppression path.,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -40279,6 +40280,7 @@ async def _project_render_lens_from_cache(
         if atom_default_match_scope != snapshot.context.default_match_scope
         else snapshot.context
     )
+    await prepare_selection_topology(snapshot.cache_by_id)
     evaluation = evaluate_lens(lens, eval_context)
     materialized = build_lens_result_tree(
         evaluation.effective_leaf_ids,

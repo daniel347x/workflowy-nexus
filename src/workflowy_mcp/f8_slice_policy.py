@@ -4176,7 +4176,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, TRAILING-tag-region stems via name_has_global_never_tag, mirroring node_has_suppress_ancestor -- 084: a mid-title or note-only global tag never suppresses, under every scope) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).,
+#   comment=Phase-3 in-memory expansion reads requested carried SNAKE zero-default stable child buckets rather than rebuilding account topology. Private maps use the shared pure kernel. Returns a new subtree and keeps expand-before-collapse order; hydration includes nonmembers but re-enforces child-only completed and trailing-name global-never exclusion plus child-Dock boundary leaves and projection-root exemption. Workers receive the view explicitly; loop owners prepare the same family as Phase 1.,
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -4187,6 +4187,7 @@ def apply_expansion_plan_to_subtree(
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
     boundary_root_uuid: str | None = None,
     global_never_expand_tags: Iterable[str] = (),
+    view=...,
 ) -> dict[str, Any]:
     """Apply an F8 expansion plan to a subtree in memory (Phase 3, no DOM).
 
@@ -4285,20 +4286,14 @@ def apply_expansion_plan_to_subtree(
     # no-op.
     _never_stems = normalize_global_never_stems(global_never_expand_tags)
 
-    # Pre-index the cache's children by parent_id (priority-sorted), the same
-    # way build_slice_subtree_from_cache does, so EXPAND hydration produces
-    # identical document order to a Phase-1 build.
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        if pid is not None:
-            children_by_parent.setdefault(str(pid), []).append(node)
-    for kids in children_by_parent.values():
-        kids.sort(
-            key=lambda n: (
-                n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0
-            )
-        )
+    # The same SNAKE/zero-default stable order as Phase 1. Membership and
+    # hydration seals remain this reader's, never properties of the topology.
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    children_by_parent = (
+        index_facts(view, SELECTION_TOPOLOGY) if view is not None
+        else _selection_children_kernel(cache_by_id)
+    )
 
     # Deep-ish copy of the input subtree (shallow per-node dict + fresh children
     # lists) so we never mutate the caller's tree.
@@ -4364,7 +4359,8 @@ def apply_expansion_plan_to_subtree(
         if _is_boundary_uuid(nid):
             return []
         out: list[dict[str, Any]] = []
-        for ch in children_by_parent.get(nid, []):
+        for key in children_by_parent.get(nid, ()):
+            ch = cache_by_id[key]
             cid = _node_id(ch)
             if not cid:
                 continue
@@ -4761,6 +4757,7 @@ def build_stage1_base_tree(
         boundary_predicate=boundary_predicate,
         boundary_root_uuid=root_uuid,
         global_never_expand_tags=global_never_expand_tags,
+        view=view,
     )
     phase4 = prune_collapsed_leaf_zombies(applied, plan.get("pending_collapse_ids") or [])
     return (
