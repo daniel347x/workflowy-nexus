@@ -502,6 +502,10 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_resolve_generic_node_handle_with_cache",
     "_system_archives_mount_impl", "build_lightning_rod_registry",
     "build_slice_group_registry", "render_stage2_filter_sort",
+    # I2 Leg 3: exact-name admissions for the definitions this leg routed
+    # (own current pin + the parametrized source-copy-damage cell).
+    "_glimpse_dispatch_dom_capture", "_handle_render_markdown_modal",
+    "_project_render_symbols_from_cache",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1169,7 +1173,7 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
-    "server:other definitions": "d7046ae41913b1c99666cb9a0d2367a062641706bbae9fb6d133aee2ea742cda",
+    "server:other definitions": "9784d0510045a512b6c0cb697ab84d39cdc26c988d719d9ac79c0f1a5356a1b0",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
@@ -1204,11 +1208,15 @@ BASE_PINS = {
     "server:algorithm:build_lightning_rod_registry": "c1b9e0f24c5cf9f52278bda629d41d11e31356abc8a6c986eb5c541ac5854f59",
     "server:algorithm:build_slice_group_registry": "caf01c7f207ec3ee86784bed7804b8523e42847cf4f0ba6597b75995c9af0b22",
     "server:algorithm:render_stage2_filter_sort": "6cf3facbf684599ab65f4305eb524318a99bc32f8c412bd201641404e6987e24",
+    # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
+    "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
+    "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
+    "server:algorithm:_project_render_symbols_from_cache": "c419ef90dfd70b586f75f9fc55d6e96258c43083c45dbe6578f664f9e6d21ac5",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "a4b92f4cc6de5945cbde2bf8263cdee0317343b29c1afb2059ad760dcbfeeadf",
     "server:algorithm:_glimpse_slice_group_from_cache": "b07f2bf38c45d0f74110447cbc2a0521408042488db0dea12ee462868af5397d",
-    "server:algorithm:_handle_render_slice_modal": "bde3b9fbadc2919913c8d383b8cd8eb8e11890477f928eb5706e51f14634afdd",
+    "server:algorithm:_handle_render_slice_modal": "4aa3afa6d4ed30380ac79dc1df9f94b4ee5b1be72b04abb0984233b1f59ec694",
     "server:algorithm:_lightning_rod_from_cache": "d6a2a4b754e519c4cc9cce57b8405d2742911958a1fef47dd15913da4a2bbee8",
     "server:algorithm:_lightning_rod_render_symbols": "86ffdc8b09164f042047a672eccb54e94ae738107a3f3d57729a87adfeb4d055",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",

@@ -4704,7 +4704,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   role=async _handle_render_markdown_modal(data, websocket),
 #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes Markdown STRING(s) on the server from a DOM/captured-tree payload: snapshot -> all row option-Y views, rows_only -> server-authored row list only, single -> one focus_leaf row, rows -> frozen-DOM multi-select minimal covering subtree via _glimpse_dispatch_dom_capture. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness). TASK-DISPATCHED from the reader loop (U4), and the three SYNCHRONOUS compose_markdown_modal_* calls run via asyncio.to_thread so a large compose cannot monopolize the event loop -- the task's S03 operation-boundary snapshot propagates into the thread (contextvars).,
+#   comment=Task-dispatched modal handler captures its cache map and proves its view on the loop then awaits needed heavy heading facts before handing both explicitly to the three existing compose workers. Snapshot rows single and frozen multi-focus modes retain their correlation staleness focus sort since and reply bytes; copied Context is not the worker identity proof.,
 # ]
 @_ws_cache_boundary("ws:render_markdown_modal")
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
@@ -4853,6 +4853,22 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     _perf_n, _perf_d = _md_perf_tree_dims(visible_tree)
     _perf_t0 = time.perf_counter()
     try:
+        # Capture/prove on the loop, never from asyncio.to_thread's copied
+        # Context. Malformed trees keep their earlier context-free return.
+        _modal_cache, _modal_view = {}, None
+        if mode != "rows":
+            _cache_reader = getattr(client, "_modal_cache_nodes_by_id", None)
+            _normalizer = getattr(client, "_normalize_modal_visible_tree", None)
+            if callable(_cache_reader) and (
+                not callable(_normalizer) or _normalizer(visible_tree) is not None
+            ):
+                _modal_cache = _cache_reader()
+                _modal_view = pinned_view(_modal_cache)
+                if _modal_view is not None:
+                    # Context construction has always demanded these facts,
+                    # even on non-heading and rows-only replies.
+                    await index_facts_async(_modal_view, "sizes")
+                    await index_facts_async(_modal_view, "identity")
         if mode == "snapshot":
             # NOTE-1 OFFLOAD (U4): compose_markdown_modal_* are SYNCHRONOUS CPU
             # — spawning this handler alone would still let a large snapshot
@@ -4860,13 +4876,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # duration. The compose therefore runs in a worker thread; the loop
             # keeps servicing frames while sharing the GIL with it (millisecond
             # scheduling latency instead of a whole-compose freeze).
-            # asyncio.to_thread PROPAGATES the current context, so this task's
-            # S03 operation-boundary snapshot (established inside the spawned
-            # task by @_ws_cache_boundary) stays the cache authority in the
-            # thread: _get_nodes_export_cache_nodes reads current_operation_cache()
-            # and the immutable CacheView is read-only there. An exception in
-            # the thread propagates back through this await into the handler's
-            # own envelope below (unchanged failure reply).
+            # The immutable view and its map are explicit worker operands;
+            # an empty worker Context is sufficient. Worker exceptions still
+            # propagate into this handler's unchanged failure envelope.
             result = await asyncio.to_thread(
                 client.compose_markdown_modal_snapshot,
                 visible_tree,
@@ -4876,6 +4888,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_direction=sort_direction,
                 headings_only=headings_only,
                 since=since,
+                cache_by_id=_modal_cache,
+                cache_view=_modal_view,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4991,6 +5005,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 since=since,
+                cache_by_id=_modal_cache,
+                cache_view=_modal_view,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -5051,6 +5067,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 since=since,
                 # [ap:TVIIBN] 4d(a): the 'newest' item_count selection's basis.
                 recent_by=recent_by,
+                cache_by_id=_modal_cache,
+                cache_view=_modal_view,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -6151,7 +6169,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Shared cache-modal and row-rerender handler proves the pinned map and awaits identity before synchronous root/symbol queries. Existing slice raw Lightning and lens projections selection scope echoes configuration reads suppression rows focus and snapshot-vs-single behavior are unchanged; its heading producers are routed separately and private lists retain their own computation.,
+#   comment=Shared cache-modal and row-rerender handler borrows the proven map and prepares heavy heading facts on the loop then copies only final canonical-row counts metrics and collision prefixes. Slice raw Lightning and lens selection scope echoes configuration reads suppression focus and snapshot-vs-single behavior are unchanged; private lists keep their own computation.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7446,9 +7464,18 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         from .node_child_counts import build_direct_child_counts
         from .client.api_client_nexus import build_uuid_prefix_collisions
 
-        # One source-graph index per request, shared by full/row/snapshot paths.
-        # Never infer structural safety from the slice's visible children.
-        _direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+        # Owned facts cover the final canonical-row forest, not just one
+        # focused body's subset. Source totals still include hidden children.
+        from .dock_peek_metrics import render_forest_node_ids
+
+        _heading_ids_modal = render_forest_node_ids(preview_nodes) if headings_only else ()
+        _heading_view_modal = pinned_view(cache_by_id)
+        if headings_only and _heading_view_modal is not None:
+            await index_facts_async(_heading_view_modal, "sizes")
+        _direct_child_counts = (
+            build_direct_child_counts(cache_by_id, node_ids=_heading_ids_modal)
+            if headings_only else None
+        )
         # END-OF-LINE METADATA ([ap:0M6VP8]/[ap:UH0UOU]): the four-field
         # headings vocabulary rides the same once-per-request channel --
         # the ONE source-metrics aggregator over the prepared forest's
@@ -7463,6 +7490,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     for n in preview_nodes
                     if isinstance(n, dict)
                 ],
+                node_ids=_heading_ids_modal,
             )
             if headings_only
             else None
@@ -7471,7 +7499,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # (full_uuids comes off the incoming blob-driven spec).
         _full_uuid_headings_modal = bool(incoming_spec.full_uuids)
         _uuid_prefix_collisions_modal = (
-            build_uuid_prefix_collisions(cache_by_id)
+            build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_modal)
             if headings_only and not _full_uuid_headings_modal
             else None
         )
@@ -19821,7 +19849,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement. NBBW follow-up: the per-item resolution runs in a worker thread on a private loop (cache-only; the pinned snapshot rides the copied context), so a large render never blocks the daemon.,
+#   comment=Shared render-symbols projection retains the single resolve scope suppress bucket and LCA pipeline plus per-item expansion and rich reports. Report collision facts are prepared on the loop and copied only for candidate UUIDs actually printed; global uniqueness and all report bytes stay unchanged. The existing per-item resolution worker and policy/LCA readers are separate routing concerns.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -19963,12 +19991,22 @@ async def _project_render_symbols_from_cache(
     # resolution_report keeps the full UUIDs.
     from .client.api_client_nexus import build_uuid_prefix_collisions
 
+    _report_ids = tuple(
+        candidate.get("uuid", "")
+        for items in (ambiguous_items, out_of_scope_items, all_suppressed_items)
+        for entry in items
+        for candidate in entry.get("candidates") or ()
+    )
+    _report_collisions = {}
+    if _report_ids:
+        await prepare_identity_for_read(cache_by_id)
+        _report_collisions = build_uuid_prefix_collisions(cache_by_id, for_ids=_report_ids)
     report_markdown = _render_symbols_report_markdown(
         ambiguous_items,
         unresolved_items,
         out_of_scope_items,
         all_suppressed_items,
-        uuid_prefix_collisions=build_uuid_prefix_collisions(cache_by_id),
+        uuid_prefix_collisions=_report_collisions,
     )
 
     return {
@@ -25281,7 +25319,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=nexus--md-preview,live-dom,
 #   kind=ast,
-#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec. ADVISORY PROVENANCE (S04 Remediation Chain 4): the hard-barrier read advisory is a cache-provenance claim applied ONLY when the composed content is /nodes-export-derived -- the cache_sourced kwarg (default False, this function composes browser-captured trees) is carried explicitly to the ONE advisory authority; the render_spec="modal" dom_captured_tree read and genuinely DOM-frozen Scoped Lightning are unadvised, while a slice-frozen Scoped run passes cache_sourced=True and stays advised.,
+#   comment=Frozen-DOM modal sibling retains the shared sort since focus materializer and composer pipeline with its exact-or-error focus and headings-only full mode. Loop-prepared carried heading facts are owned only for the final forest; the original metric-root failure still precedes presentation returns. Honest ephemeral scope echoes advisory provenance fail-soft cache reads and all reply bytes remain unchanged.,
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
@@ -25367,30 +25405,16 @@ async def _glimpse_dispatch_dom_capture(
 
     from .node_child_counts import build_direct_child_counts
     from .client.api_client_nexus import build_uuid_prefix_collisions
+    from .dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
 
-    direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
-    # [ap:0M6VP8] part a: a frozen-DOM capture carries no spec, so headings
-    # always print the SHORT form here, lengthened just enough when ambiguous.
-    _uuid_prefix_collisions_dc = (
-        build_uuid_prefix_collisions(cache_by_id) if headings_only and cache_by_id else None
-    )
-    # [ap:UH0UOU]: the four-field headings vocabulary rides the same channel
-    # (fail-soft like the rest of this path: an empty cache means no index,
-    # which keeps the child-count-only suffix).
-    from .dock_peek_metrics import build_render_source_metrics
-
-    source_metrics = (
-        build_render_source_metrics(
-            cache_by_id,
-            [
-                str(root.get("id") or root.get("uuid") or "")
-            ]
-            if isinstance(root, dict)
-            else [],
-        )
-        if headings_only and cache_by_id
-        else None
-    )
+    _heading_view_dc = pinned_view(cache_by_id)
+    if headings_only and _heading_view_dc is not None:
+        await index_facts_async(_heading_view_dc, "sizes")
+        await index_facts_async(_heading_view_dc, "identity")
+    _metric_roots_dc = [str(root.get("id") or root.get("uuid") or "")] if isinstance(root, dict) else []
+    if headings_only and cache_by_id:
+        # Keep today's root exception before since/focus/empty-window returns.
+        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=())
     forest: list[dict] = [root]
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
@@ -25425,6 +25449,19 @@ async def _glimpse_dispatch_dom_capture(
     )
     if _since_err:
         return {"success": False, "error": _since_err}
+
+    _heading_ids_dc = render_forest_node_ids(_sorted_nodes) if headings_only else ()
+    direct_child_counts = (
+        build_direct_child_counts(cache_by_id, node_ids=_heading_ids_dc) if headings_only else None
+    )
+    _uuid_prefix_collisions_dc = (
+        build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_dc)
+        if headings_only and cache_by_id else None
+    )
+    source_metrics = (
+        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=_heading_ids_dc)
+        if headings_only and cache_by_id else None
+    )
 
     # FOCUS: EXACT-OR-ERROR. Unlike the cache tail (which degrades an
     # unresolvable focus to the whole document), a render_spec="modal" read of

@@ -169,20 +169,20 @@ this table names, and re-measure before concluding that a byte differs.
 
 | Protected qualified symbol | def–end | body SHA-256 |
 |---|---|---|
-| acn._prepare_carto_source_file | 6437–6458 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
-| acn._plan_carto_file_refresh | 6547–6716 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16922–17736 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17888–18790 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
+| acn._prepare_carto_source_file | 6438–6459 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
+| acn._plan_carto_file_refresh | 6548–6717 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 16970–17784 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 17936–18838 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
 | acn._detect_duplicate_source_beacon_ids | 5454–5458 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
-| acn._apply_beacon_from_node_data | 7646–7725 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 17745–17788 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
-| srv._carto_task_terminal_payload | 11399–11498 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
+| acn._apply_beacon_from_node_data | 7647–7726 | `81bf3f9504b52481caf696a8aedc332e240000aea5342fee0604af349cbbb901` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 17793–17836 | `771a92a48c25ae5e17161162bff92de82fde3cb827c04bce8c76fcc613c5e934` |
+| srv._carto_task_terminal_payload | 11427–11526 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
 | srv._handle_refresh_file_node | 3077–3254 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
-| srv._carto_terminal_payload_data | 11507–11577 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
-| srv._start_carto_refresh_job | 11716–11798 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job | 13075–13575 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
-| srv._start_carto_bulk_visible_apply_job | 13585–13737 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
-| srv._bulk_apply_per_file_inner_loop | 12642–12830 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
+| srv._carto_terminal_payload_data | 11535–11605 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
+| srv._start_carto_refresh_job | 11744–11826 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job | 13103–13603 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
+| srv._start_carto_bulk_visible_apply_job | 13613–13765 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
+| srv._bulk_apply_per_file_inner_loop | 12670–12858 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
 | mgp._run_phase8_refresh_inline | 437–506 | `cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61` |
 | mgp._write_generated_markdown | 384–421 | `927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455` |
 | mgp.run_markdown_generate_pipeline | 516–882 | `df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b` |

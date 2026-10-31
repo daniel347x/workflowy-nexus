@@ -5511,9 +5511,9 @@ def _is_uuid_shaped_id(raw_id: Any) -> bool:
 #   role=ƒ build_uuid_prefix_collisions(ids),
 #   slice_labels=handle-resolution,glimpse-render,ra-workflowy-cache,
 #   kind=ast,
-#   comment=ONE short-UUID collision authority: for_ids requests only those prefixes from carried identity facts while retaining global uniqueness and source-ordered owned lists. An omitted scope explicitly requests the full index; private ID iterables share the pure bucketing kernel. unique_short_uuid_prefix still owns lengthening.,
+#   comment=One short-UUID collision authority returns only for_ids prefixes while retaining global uniqueness and source-ordered owned lists. Explicit worker views need no Context proof; omitted scope explicitly requests the full index and private ID iterables share the pure bucketing kernel. unique_short_uuid_prefix still owns lengthening.,
 # ]
-def build_uuid_prefix_collisions(ids: Any, *, for_ids: Any = None) -> dict[str, list[str]]:
+def build_uuid_prefix_collisions(ids: Any, *, for_ids: Any = None, view=...) -> dict[str, list[str]]:
     """Index the 8-hex prefixes that more than one UUID-shaped id shares.
 
     The display-side partner of the shared prefix kernel: rendered short
@@ -5525,11 +5525,12 @@ def build_uuid_prefix_collisions(ids: Any, *, for_ids: Any = None) -> dict[str, 
     large vault. Hyphen-normalized comparison, matching the shared prefix
     kernel. Carried only for the exact immutable operation-view map; returned
     dicts and lists are owned by the caller. ``for_ids`` requests only the
-    prefixes those ids consume, not a copy of the account's collisions.
+    prefixes those ids consume, not a copy of the account's collisions. Workers
+    pass their loop-captured view, or explicit None for private data.
     """
     from ..cache_index import index_facts, pinned_view, uuid_groups_kernel
 
-    view = pinned_view(ids)
+    view = pinned_view(ids) if view is ... else view
     if view is not None:
         facts = index_facts(view, "identity")
         if for_ids is None:
@@ -11422,10 +11423,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@cache-nodes-by-id,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} only for genuinely unavailable cache reads. S03-CR-03: a missing operation boundary (CacheViewError) is a migration bug and now fails CLOSED — never silently render the modal without cache context.,
-    #   Reuses the exact pinned map with no rebuild; other lists retain their original normalization.,
+    #   comment=Borrows the exact pinned map with a loop-side identity proof or an explicitly handed worker view. Private export lists retain their own normalization; genuinely unavailable reads stay fail-soft and a missing operation boundary still raises CacheViewError. No copied Context proves a worker view.,
     # ]
-    def _modal_cache_nodes_by_id(self) -> dict[str, dict[str, Any]]:
+    def _modal_cache_nodes_by_id(self, *, view=...) -> dict[str, dict[str, Any]]:
         """Borrow the exact pinned ID map, otherwise rebuild (best-effort).
 
         Mirrors the pattern in _classify_bulk_f12p3_eligibility. Returns an
@@ -11436,6 +11436,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         (``CacheViewError``) is a migration bug, not an unavailable cache —
         it propagates loudly instead of rendering without cache context.
         """
+        if view is not ...:
+            return view.nodes_by_id if view is not None else {}
         from ..coherence.errors import CacheViewError
 
         try:
@@ -11444,11 +11446,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise
         except Exception:
             return {}
-        from ..cache_metrics import map_for_pinned_nodes
+        from ..cache_index import pinned_view
 
-        pinned_map = map_for_pinned_nodes(all_nodes)
-        if pinned_map is not None:
-            return pinned_map
+        view = pinned_view(all_nodes)
+        if view is not None:
+            return view.nodes_by_id
         return {str(n.get("id")): n for n in all_nodes if n.get("id")}
 
     @staticmethod
@@ -11768,6 +11770,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: _SinceSpec | None = None,
+        cache_by_id=...,
+        cache_view=...,
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -11802,6 +11806,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           * ``intersection_pruned`` - True iff render_root != the raw DOM root.
 
         Returns the context dict, or None when ``visible_tree`` is malformed.
+        Worker callers supply both the loop-captured map and its proven view
+        (None for private data); no worker consults a copied Context for facts.
         """
         # ── MD_MODAL_PERF stage timing (temporary, behavior-neutral) ──────────
         # Per-stage wall time inside the render-context build, so the dominant
@@ -11825,7 +11831,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ordered, by_id, parent_of = self._flatten_modal_tree(root)
         _perf_mark("flatten")
         root_uuid = str(root.get("id") or root.get("uuid") or "")
-        cache_by_id = self._modal_cache_nodes_by_id()
+        if cache_by_id is ...:
+            cache_by_id = (
+                self._modal_cache_nodes_by_id() if cache_view is ...
+                else self._modal_cache_nodes_by_id(view=cache_view)
+            )
         _perf_mark("cache_map")
         abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
         _perf_mark("abs_overrides")
@@ -12050,7 +12060,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # SAME once-per-context channel as the child counts (the DOM modal has
         # no full_uuids wire knob; headings always print the short form here).
         from .api_client_nexus import build_uuid_prefix_collisions
-        from ..dock_peek_metrics import build_render_source_metrics
+        from ..dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
+
+        heading_ids = render_forest_node_ids([render_root])
 
         return {
             "root": root,
@@ -12062,13 +12074,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "cache_by_id": cache_by_id,
             # Derived once per context, reused by every modal snapshot row;
             # never computed from the filtered/pruned render tree.
-            "direct_child_counts": build_direct_child_counts(cache_by_id),
-            "uuid_prefix_collisions": build_uuid_prefix_collisions(cache_by_id),
+            "direct_child_counts": build_direct_child_counts(
+                cache_by_id, node_ids=heading_ids, view=cache_view,
+            ),
+            "uuid_prefix_collisions": build_uuid_prefix_collisions(
+                cache_by_id, for_ids=heading_ids, view=cache_view,
+            ),
             # [ap:UH0UOU]: the four-field headings vocabulary over the same
             # cache map, rooted at the render root (GLIMPSE==modal parity).
             "source_metrics": build_render_source_metrics(
                 cache_by_id,
                 [str(render_root.get("id") or render_root.get("uuid") or "")],
+                node_ids=heading_ids,
+                view=cache_view,
             ),
             "abs_overrides": abs_overrides,
             "cache_stale": cache_stale,
@@ -12087,7 +12105,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-view,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), resolves the clicked focus occurrence-exactly (sorted branch from the supplied ancestor_path+occurrence; unsorted branch via the Step-9 scalar-focus bridge over render_parent_of, canonicalized occurrence=0), FAILS LOUD (focus_unresolved) on a requested-but-unresolvable leaf. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the resolved focus_index_path and routes through the ONE shared materializer core materialize_from_document_forest, feeding the composer render_forest + render_policy (breadcrumb body suppression occurrence/index-path keyed) with NO loose focus_* side channels; abs_path_overrides still forwarded (zoom-proof leaders survive over the note-preserving render_forest). Returns markdown + truncated + root_matched + membership-staleness cache_stale/stale_nodes (UUID-set check only; no content comparison). Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
+    #   comment=Composes one occurrence-exact option-Y modal view through the shared context materializer and composer. An explicit loop-captured map/view threads through worker context creation and heading facts; prebuilt snapshot contexts are reused. Focus errors membership staleness path leaders note suppression truncation and reply fields stay unchanged.,
     # ]
     def compose_markdown_modal_view(
         self,
@@ -12104,6 +12122,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         headings_only: bool = False,
         since: _SinceSpec | None = None,
         recent_by: str | None = None,
+        cache_by_id=...,
+        cache_view=...,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -12166,6 +12186,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 since=since,
+                cache_by_id=cache_by_id,
+                cache_view=cache_view,
             )
         if ctx is None:
             return {
@@ -12481,7 +12503,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-snapshot,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Pre-render EVERY visible row's option-Y view (below-threshold path) returning {uuid:{markdown,truncated}} the browser caches for instant row clicks. Builds the tree-global render context ONCE (cache map / abs-path overrides / UUID-set membership staleness / intersection prune) and reuses it per row, so only the irreducible O(N) per-row render walk remains (the prior per-row context rebuild was gratuitously quadratic-plus).,
+    #   comment=Pre-renders every canonical modal row with one shared context and scoped heading facts from an explicitly handed worker map/view. Per-row occurrence keys focus staleness sort since truncation and the browser snapshot reply remain unchanged; the existing compose owner is reused for every row.,
     # ]
     def compose_markdown_modal_snapshot(
         self,
@@ -12493,6 +12515,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_direction: str = "asc",
         headings_only: bool = False,
         since: _SinceSpec | None = None,
+        cache_by_id=...,
+        cache_view=...,
     ) -> dict[str, Any]:
         """Pre-render EVERY visible row's option-Y view (below-threshold path).
 
@@ -12517,6 +12541,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             sort_by=sort_by,
             sort_direction=sort_direction,
             since=since,
+            cache_by_id=cache_by_id,
+            cache_view=cache_view,
         )
         if ctx is None:
             return {
@@ -12631,7 +12657,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-rows-only,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=ROWS-ONLY docked-modal response (FIX 2 corollary ⑥b): build the SAME render context the snapshot/single paths build (sort + since prune -> render_root) and emit ONLY the ordered tree-view rows via the shared _build_modal_rows authority -- NO per-row markdown compose, so it is O(N) and never triggers the FROZEN-DOM-SINGLE freeze hang. Feeds the frozen top-half list + the occurrence triples that make each subsequent single render occurrence-exact. Reuses _build_modal_render_context + _build_modal_rows verbatim, so row identity cannot drift from the snapshot/single paths.,
+    #   comment=Rows-only modal response reuses the shared context and row authority with the worker's explicit loop-captured map/view. Only the supplied render forest is enumerated for heading facts; sort since occurrence triples staleness echoes and the absence of per-row Markdown composition stay unchanged.,
     # ]
     def compose_markdown_modal_rows(
         self,
@@ -12641,6 +12667,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: _SinceSpec | None = None,
+        cache_by_id=...,
+        cache_view=...,
     ) -> dict[str, Any]:
         """Ordered tree-view rows ONLY (no per-row Markdown compose).
 
@@ -12679,6 +12707,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             sort_by=sort_by,
             sort_direction=sort_direction,
             since=since,
+            cache_by_id=cache_by_id,
+            cache_view=cache_view,
         )
         if ctx is None:
             return {
@@ -12722,7 +12752,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
     #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
-    #   comment=Live-DOM GLIMPSE retains the existing extraction and composer paths; its headings facts share one pinned map and exact-view indexes while output-file fallback maps remain independently scoped.,
+    #   comment=Live-DOM GLIMPSE prepares carried heading facts on the loop and owns counts metrics and collision groups only for the preview forest carried in its reply. The output-file fallback scopes facts to its prepared forest; extraction source payloads sorting since full/Markdown rendering errors and bytes remain unchanged.,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
@@ -12956,15 +12986,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         _ho_source_metrics = None
                         if headings_only:
                             from ..cache_render_spec import RenderPolicy
-                            from ..dock_peek_metrics import build_render_source_metrics
+                            from ..dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
                             from ..node_child_counts import build_direct_child_counts
+                            from ..cache_index import index_facts_async, pinned_view
                             from .api_client_nexus import build_uuid_prefix_collisions
 
                             # Computed ONCE (Unit C): the full/UUID branch below
                             # keeps consuming _ho_policy unchanged; the markdown
                             # branch feeds the SAME index to the materializer.
                             _ho_cache = self._modal_cache_nodes_by_id()
-                            _ho_counts = build_direct_child_counts(_ho_cache)
+                            _ho_view = pinned_view(_ho_cache)
+                            if _ho_view is not None:
+                                await index_facts_async(_ho_view, "sizes")
+                                if not full_uuids:
+                                    await index_facts_async(_ho_view, "identity")
+                            # The public reply retains this DOM root/children
+                            # forest as well as its possibly since-pruned preview.
+                            _ho_ids = render_forest_node_ids(preview_nodes)
+                            _ho_counts = build_direct_child_counts(_ho_cache, node_ids=_ho_ids)
                             # [ap:UH0UOU]: the four-field headings vocabulary,
                             # over the same cache map rooted at this render's
                             # top-level preview nodes.
@@ -12975,6 +13014,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     for n in preview_nodes
                                     if isinstance(n, dict)
                                 ],
+                                node_ids=_ho_ids,
                             )
                             # [ap:0M6VP8] part a: heading ids print SHORT (the
                             # same authority every other surface uses), lengthened
@@ -12985,7 +13025,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 uuid_prefix_collisions=(
                                     None
                                     if full_uuids
-                                    else build_uuid_prefix_collisions(_ho_cache)
+                                    else build_uuid_prefix_collisions(_ho_cache, for_ids=_ho_ids)
                                 ),
                                 full_uuid_headings=bool(full_uuids),
                                 source_metrics=_ho_source_metrics,
@@ -13233,6 +13273,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                             _of_pruned2 if _of_pruned2 is not None else []
                                         )
                                 from ..node_child_counts import build_direct_child_counts
+                                from ..dock_peek_metrics import render_forest_node_ids
+                                from ..cache_index import index_facts_async, pinned_view
+
+                                _of_heading_ids = render_forest_node_ids(_of_sorted_nodes) if headings_only else ()
+                                _of_view = pinned_view(_of_since_cache)
+                                if headings_only and _of_view is not None:
+                                    await index_facts_async(_of_view, "sizes")
 
                                 # UNIT C: the fallback re-render routes through
                                 # the materializer EXACTLY like the in-memory
@@ -13243,7 +13290,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 _mrd_of = self.materialize_from_document_forest(
                                     _of_sorted_nodes,
                                     direct_child_counts=(
-                                        build_direct_child_counts(_of_since_cache)
+                                        build_direct_child_counts(_of_since_cache, node_ids=_of_heading_ids)
                                         if headings_only else None
                                     ),
                                     # [ap:UH0UOU]: the on-disk .md keeps matching
@@ -13258,6 +13305,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                                 for n in _of_sorted_nodes
                                                 if isinstance(n, dict)
                                             ],
+                                            node_ids=_of_heading_ids,
                                         )
                                         if headings_only and _of_since_cache
                                         else None

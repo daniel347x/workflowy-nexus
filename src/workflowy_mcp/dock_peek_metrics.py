@@ -102,10 +102,11 @@ def description_child_ids(nodes_by_id, parent_id):
 #   id=dock-peek@source-index,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Scoped source index: returns owned children and postorder metrics only under the requested root from carried topology counts and sizes. Private maps share the pure kernels; completed suppressed and behind-Dock totals and requested-root failure replay are unchanged.,
+#   comment=Scoped source index returns owned children and postorder metrics only under the requested root from carried topology counts and sizes. An explicit worker view avoids a Context proof; private maps share the pure kernels. Completed suppressed and behind-Dock totals and requested-root failure replay are unchanged.,
 # ]
 def build_dock_peek_index(
     nodes_by_id: Mapping[str, Mapping[str, Any]], root_id: str,
+    *, view=...,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, dict[str, int]]]:
     """Return owned topology and metrics for the requested subtree only.
 
@@ -117,15 +118,15 @@ def build_dock_peek_index(
     """
     if root_id not in nodes_by_id:
         raise ValueError(f"Dock peek metrics root {root_id!r} is absent from the snapshot")
-    view = pinned_view(nodes_by_id)
+    view = pinned_view(nodes_by_id) if view is ... else view
     if view is not None:
         topology = index_facts(view, TOPOLOGY)
         ordered = topology.ordered
         direct = index_facts(view, "counts")
     else:
         ordered = _build_ordered_children(nodes_by_id)
-        direct = build_direct_child_counts(nodes_by_id)
-    metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, {})
+        direct = build_direct_child_counts(nodes_by_id, view=None)
+    metrics = _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, {}, view=view)
     # Only the parents in this answer are owned. Restore the old first-child
     # source order without iterating the account's parent directory.
     parents = [uid for uid in metrics if uid in ordered]
@@ -161,16 +162,16 @@ def children_for_parent(nodes_by_id, parent_id):
 #   role=build_source_metrics_for_ids,
 #   slice_labels=mci-cache-index,glimpse-render,nexus--anchors,
 #   kind=ast,
-#   comment=Returns owned four-field source metrics for exactly the requested ids. Known cells cost scalar lookups; unresolved cells replay the existing kernel from the requested id. Private maps use the same pure scoped aggregator.,
+#   comment=Returns owned four-field source metrics for exactly the requested ids. Explicit worker views query facts without a Context proof; known cells cost scalar lookups and unresolved cells replay the existing kernel from the requested id. Private maps use the same pure scoped aggregator.,
 # ]
-def build_source_metrics_for_ids(nodes_by_id, node_ids):
+def build_source_metrics_for_ids(nodes_by_id, node_ids, *, view=...):
     """Size exactly these ids; absent ids remain unknown, not zero."""
     metrics = {}
-    view = pinned_view(nodes_by_id)
+    view = pinned_view(nodes_by_id) if view is ... else view
     if view is None:
         for uid in node_ids:
             if uid in nodes_by_id and uid not in metrics:
-                metrics[uid] = build_dock_peek_index(nodes_by_id, uid)[1][uid]
+                metrics[uid] = build_dock_peek_index(nodes_by_id, uid, view=None)[1][uid]
         return metrics
     facts = index_facts(view, "sizes")
     for uid in node_ids:
@@ -181,7 +182,7 @@ def build_source_metrics_for_ids(nodes_by_id, node_ids):
             # CI-DEFER: preserve today's scoped traversal and exact error.
             return_metrics = _aggregate_source_metrics(
                 nodes_by_id, uid, index_facts(view, "counts"),
-                index_facts(view, TOPOLOGY).ordered, {},
+                index_facts(view, TOPOLOGY).ordered, {}, view=view,
             )
             metrics[uid] = return_metrics[uid]
         else:
@@ -198,9 +199,9 @@ def _build_ordered_children(nodes_by_id):
     return ordered_children_kernel(nodes_by_id)[1]
 
 
-def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
-    """Read scoped cells; unresolved roots rerun the one pure legacy kernel."""
-    view = pinned_view(nodes_by_id)
+def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known, *, view=...):
+    """Read scoped cells, with an explicit worker view or a loop-side proof."""
+    view = pinned_view(nodes_by_id) if view is ... else view
     if view is not None:
         facts = index_facts(view, "sizes")
         topology = index_facts(view, TOPOLOGY)
@@ -230,6 +231,29 @@ def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
 
 
 # @beacon[
+#   id=dock-peek@render-forest-node-ids,
+#   role=render_forest_node_ids,
+#   slice_labels=mci-cache-index,glimpse-render,
+#   kind=ast,
+#   comment=Returns owned unique ids in document order from the supplied render forest only. It never reads the source account; modal and DOM producers use this canonical row scope for their carried heading facts.,
+# ]
+def render_forest_node_ids(forest):
+    """The requested heading-fact scope, never an enumeration of cache ids."""
+    ids, seen = [], set()
+    pending = [node for node in reversed(forest or ()) if isinstance(node, dict)]
+    while pending:
+        node = pending.pop()
+        uid = str(node.get("id") or node.get("uuid") or "")
+        if uid and uid not in seen:
+            seen.add(uid)
+            ids.append(uid)
+        children = node.get("children")
+        if isinstance(children, list):
+            pending.extend(child for child in reversed(children) if isinstance(child, dict))
+    return tuple(ids)
+
+
+# @beacon[
 #   id=dock-peek@render-source-metrics,
 #   role=ƒ build_render_source_metrics(nodes_by_id, root_ids),
 #   slice_labels=glimpse-render,nexus--mcp-api,nexus--anchors,
@@ -246,7 +270,8 @@ def _aggregate_source_metrics(nodes_by_id, root_id, direct, ordered, known):
 #   Requested node_ids restrict the owned answer to displayed ids, with KEY
 #   ancestry preserving each root's old membership and failure scope; omitted
 #   node_ids explicitly requests the roots' complete subtrees. Private maps
-#   keep their pure computation.
+#   keep their pure computation. An explicit worker view is threaded through
+#   every metric query without proving identity from a copied Context.
 #   Consumed via RenderPolicy.source_metrics at the composer's ONE
 #   heading-metadata emitter. Pure; no I/O.,
 # ]
@@ -255,6 +280,7 @@ def build_render_source_metrics(
     root_ids: Any,
     *,
     node_ids: Any = None,
+    view=...,
 ) -> dict[str, dict[str, int]]:
     """Query root-scoped source cells for a render or ancestor path.
 
@@ -266,7 +292,7 @@ def build_render_source_metrics(
     if not nodes_by_id:
         return metrics
     selected = tuple(dict.fromkeys(node_ids)) if node_ids is not None else None
-    view = pinned_view(nodes_by_id)
+    view = pinned_view(nodes_by_id) if view is ... else view
     topology = index_facts(view, TOPOLOGY) if view is not None and selected is not None else None
     for root_id in root_ids or ():
         root_key = str(root_id or "")
@@ -275,7 +301,7 @@ def build_render_source_metrics(
         if selected is not None and view is not None:
             # First demand the root even if it is not displayed: its unresolved
             # total has exactly the old subtree failure scope.
-            build_source_metrics_for_ids(nodes_by_id, (root_key,))
+            build_source_metrics_for_ids(nodes_by_id, (root_key,), view=view)
             membership = {root_key: True}
             def under_root(uid):
                 path, seen = [], set()
@@ -288,10 +314,10 @@ def build_render_source_metrics(
                 membership.update((key, included) for key in path)
                 return included
             root_metrics = build_source_metrics_for_ids(
-                nodes_by_id, (uid for uid in selected if under_root(uid)),
+                nodes_by_id, (uid for uid in selected if under_root(uid)), view=view,
             )
         else:
-            _ordered, root_metrics = build_dock_peek_index(nodes_by_id, root_key)
+            _ordered, root_metrics = build_dock_peek_index(nodes_by_id, root_key, view=view)
             if selected is not None:
                 root_metrics = {uid: root_metrics[uid] for uid in selected if uid in root_metrics}
         metrics.update(root_metrics)
