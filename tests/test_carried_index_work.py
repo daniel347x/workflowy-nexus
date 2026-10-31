@@ -523,7 +523,7 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
     return client
 
 
-async def _i2_read_verb_round(client):
+async def _i2_read_verb_round(client, *, snippets=False):
     from carried_index_harness import I2_ROOT
     from workflowy_mcp import server
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
@@ -545,6 +545,33 @@ async def _i2_read_verb_round(client):
             scry = await client.workflowy_scry(handle, depth=0, size_limit=4)
             assert scry["success"] and scry["node_count"] == 4
             replies.append((peek, point, headings, ancestors, search, scry))
+    if snippets:
+        replies.append(await _i2_snippet_verb_round(client))
+    return replies
+
+
+async def _i2_snippet_verb_round(client):
+    """Real beacon UUID/name fronts and render-symbols' snippet tier, both witnesses."""
+    from carried_index_harness import BATCH_SYMBOL_ID, MD_SECOND_SYMBOL_ID, SOURCE_REPO_ID
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+    replies = []
+    async with cache_operation_boundary(client, "i2:combined-snippet-verbs"):
+        for handle in (BATCH_SYMBOL_ID, MD_SECOND_SYMBOL_ID):
+            by_uuid = await server._beacon_snippet_impl(handle)
+            assert isinstance(by_uuid, str) and ("def batch_target" in by_uuid or "# Same" in by_uuid)
+            replies.append(by_uuid)
+        for name in ("carried@batch_target", "carried@same"):
+            by_name = await server._beacon_snippet_impl(name)
+            assert isinstance(by_name, str) and ("def batch_target" in by_name or "# Same" in by_name)
+            replies.append(by_name)
+        tier = await server._lightning_rod_render_symbols(
+            symbols=[BATCH_SYMBOL_ID, MD_SECOND_SYMBOL_ID], root_uuids=[SOURCE_REPO_ID],
+            tier="context", context_lines=2, tail_lines=0)
+        assert tier["success"] and "def batch_target" in tier["preview_markdown"]
+        assert "# Same" in tier["preview_markdown"] and "WARNING" not in tier["preview_markdown"]
+        replies.append(tier)
     return replies
 
 
@@ -572,7 +599,7 @@ def _i2_writer_fixture(tmp_path):
 
 
 async def _i2_write_verb_round(client, fixture, *, step):
-    """Real sync/fix/batch routes; snippet chain remains a named grant hold."""
+    """Real sync/fix/batch routes interleaved with the ordinary read fronts."""
     from carried_index_harness import SYNC_SYMBOL_ID, MD_SECOND_SYMBOL_ID, SOURCE_REPO_ID
     from workflowy_mcp import server
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
@@ -589,11 +616,21 @@ async def _i2_write_verb_round(client, fixture, *, step):
     return {"sync": sync, "fix": fix, "batch": batch}
 
 
+def _i2_snippet_account_rows(leaves, fixture):
+    """Extend the existing writer account with its actual on-disk beacon identity."""
+    from carried_index_harness import BATCH_SYMBOL_ID, i2_read_verb_rows
+
+    rows = i2_read_verb_rows(leaves, source_root=fixture["repo"])
+    for row in rows:
+        if row["id"] == BATCH_SYMBOL_ID:
+            row["note"] += "BEACON (AST)\nid: carried@batch_target\nkind: ast\n"
+    return rows
+
+
 @pytest.mark.timing
 @pytest.mark.parametrize("rate", (6, 18))
 def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_registry, rate, tmp_path):
     """B4: compare work, never time; heartbeat is recorded without a threshold."""
-    from carried_index_harness import i2_read_verb_rows
 
     records = []
     for leaves in (30_000, 60_000):
@@ -601,13 +638,13 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
         reset_carried_baseline()
         gauge = Meter()
         with monkeypatch.context() as mp, gauge.active(mp):
-            current = [make_view(i2_read_verb_rows(leaves, source_root=fixture["repo"]))]
+            current = [make_view(_i2_snippet_account_rows(leaves, fixture))]
             client = _i2_read_environment(mp, gauge, current, fixture=fixture)
             samples = []
 
             async def scenario():
                 # Initial replacement demand is the seed, not an ordinary carry.
-                await _i2_read_verb_round(client)
+                await _i2_read_verb_round(client, snippets=True)
                 await _i2_write_verb_round(client, fixture, step=0)
                 seeded = ci.counters_snapshot()
                 used = {name for name, counts in seeded.items() if counts["fresh_builds"]}
@@ -623,7 +660,7 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     with gauge.phase("write-first"):
                         wrote = await _i2_write_verb_round(client, fixture, step=step)
                     with gauge.phase("first"):
-                        first = await _i2_read_verb_round(client)
+                        first = await _i2_read_verb_round(client, snippets=True)
                     state = ci.counters_snapshot()
                     assert gauge.phase_counts("fresh") == zeroed()
                     for name in used:
@@ -631,7 +668,7 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                         assert state[name]["carries"] == step, name
                         assert state[name]["unexpected_fresh_builds"] == 0, name
                     with gauge.phase("same"):
-                        assert await _i2_read_verb_round(client) == first
+                        assert await _i2_read_verb_round(client, snippets=True) == first
                     assert ci.counters_snapshot() == state, "warm-copy read demanded another build/carry"
                     with gauge.phase("write-same"):
                         rewrote = await _i2_write_verb_round(client, fixture, step=step)
@@ -666,25 +703,28 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
     print("I2-T2 real-verb record: " + json.dumps(records, sort_keys=True))
 
 
-@pytest.mark.parametrize("origin", ["peek", "point", "headings", "ancestors", "search", "scry"])
-def test_i2_t2_real_read_verb_witness_rejects_each_old_copy(monkeypatch, isolated_registry, origin):
-    from carried_index_harness import i2_read_verb_rows
+@pytest.mark.parametrize("origin", ["peek", "point", "headings", "ancestors", "search", "scry",
+                                  "snippet-uuid", "snippet-symbol", "snippet-tier"])
+def test_i2_t2_real_read_verb_witness_rejects_each_old_copy(monkeypatch, isolated_registry, origin, tmp_path):
     from workflowy_mcp import server
 
+    fixture = _i2_writer_fixture(tmp_path)
     reset_carried_baseline()
     gauge = Meter()
     with gauge.active(monkeypatch):
-        current = [make_view(i2_read_verb_rows(80))]
-        client = _i2_read_environment(monkeypatch, gauge, current)
-        expected = asyncio.run(_i2_read_verb_round(client))
+        current = [make_view(_i2_snippet_account_rows(80, fixture))]
+        client = _i2_read_environment(monkeypatch, gauge, current, fixture=fixture)
+        expected = asyncio.run(_i2_read_verb_round(client, snippets=True))
         gauge.reset()
         with gauge.phase("same"):
-            assert asyncio.run(_i2_read_verb_round(client)) == expected
+            assert asyncio.run(_i2_read_verb_round(client, snippets=True)) == expected
         _assert_i2_read_phase(gauge.phase_counts("same"))
-        owner = client if origin == "scry" else server
+        owner = client if origin in {"scry", "snippet-uuid", "snippet-symbol"} else server
         name = {"peek": "_anchor_dock_peek_impl", "point": "_anchor_point_read_impl",
                 "headings": "_glimpse_run_impl", "ancestors": "_node_ancestors_impl",
-                "search": "_node_search_impl", "scry": "workflowy_scry"}[origin]
+                 "search": "_node_search_impl", "scry": "workflowy_scry",
+                 "snippet-uuid": "beacon_get_code_snippet", "snippet-symbol": "read_text_snippet_by_symbol",
+                 "snippet-tier": "_apply_render_symbols_tier"}[origin]
         original = getattr(owner, name)
 
         async def mutant(*args, **kwargs):
@@ -693,7 +733,7 @@ def test_i2_t2_real_read_verb_witness_rejects_each_old_copy(monkeypatch, isolate
 
         monkeypatch.setattr(owner, name, mutant)
         with gauge.phase("mutant"):
-            assert asyncio.run(_i2_read_verb_round(client)) == expected
+            assert asyncio.run(_i2_read_verb_round(client, snippets=True)) == expected
         with pytest.raises(AssertionError):
             _assert_i2_read_phase(gauge.phase_counts("mutant"))
 
