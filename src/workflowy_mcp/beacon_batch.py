@@ -82,9 +82,10 @@ def project_plan_result(plan, result=None):
     return evidence
 
 
-def project_sync_result(result, *, client, node_id):
+def project_sync_result(result, *, client, node_id, view=None):
     """Add an explicitly current observation after the protected legacy writer.
 
+    An explicit exact view supplies the map in this worker; no Context proof.
     This is not the writer's precommit witness. Protected F12 success mapping
     is unchanged; current-disk findings are additive and never authorize writes.
     """
@@ -96,9 +97,12 @@ def project_sync_result(result, *, client, node_id):
     if not path:
         try:
             from .client.api_client_nexus import _resolve_beacon_target_from_cache
-            nodes = client._get_nodes_export_cache_nodes() or []
-            cache = {str(n["id"]): n for n in nodes if isinstance(n, dict) and n.get("id")}
-            path = _resolve_beacon_target_from_cache(cache, node_id).get("source_path")
+            if view is not None:
+                cache = view.nodes_by_id
+            else:
+                nodes = client._get_nodes_export_cache_nodes() or []
+                cache = {str(n["id"]): n for n in nodes if isinstance(n, dict) and n.get("id")}
+            path = _resolve_beacon_target_from_cache(cache, node_id, view=view).get("source_path")
         except Exception as error:
             result["analysis_error"] = {"exception": type(error).__name__, "message": str(error)}
     if path:
@@ -260,7 +264,7 @@ def compact_sync_result(result):
 #   id=beacon-batch@run-beacon-batch,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Ordered tags ledger borrows only the exact pinned cache map prepares directory-consuming root resolution and hands its view explicitly into the item-resolution worker; private maps keep their own computation. Target-local plans Q3/atomic admission final per-file findings row-local errors and leases outliving commit workers remain unchanged.,
+#   comment=Ordered tags ledger hands its proven view to item and writer workers and prepares only the target witnesses used by grouping and final findings tails. Private maps root semantics row-local outcomes Q3/atomic admission and leases outliving commit workers stay unchanged.,
 # ]
 async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error, suppress_tags,
                            resolve_items, resolve_target, check_uniqueness):
@@ -279,16 +283,20 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
     preflight_failures = commit_failures = 0
     files_changed = set()
     cache = {}
+    cache_view = None
 
     async def finish(**kwargs):
         from .beacon_integrity import _observe_beacon_file
+        from .client.api_client_nexus import prepare_beacon_witnesses
 
+        await prepare_beacon_witnesses(cache, [row["uuid"] for row in rows
+            if not row.get("source_path") and row.get("uuid")], view=cache_view)
         by_file = {}
         for row in rows:
             path = row.get("source_path")
             if not path and row.get("uuid"):
                 try:
-                    target = resolve_target(cache, row["uuid"])
+                    target = resolve_target(cache, row["uuid"], view=cache_view)
                     path = target.get("source_path") if target.get("success") else None
                 except Exception:
                     path = None  # An unresolved file cannot supply an observation.
@@ -384,11 +392,13 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
             rows[index].update(status="error", error_kind="disk_target_collision",
                                error="disk_target_collision: multiple rows claim the same physical disk target")
     eligible = [i for i in eligible if rows[i]["status"] == "pending"]
+    from .client.api_client_nexus import prepare_beacon_witnesses
+    await prepare_beacon_witnesses(cache, [rows[index]["uuid"] for index in eligible], view=cache_view)
     groups = {}
     for index in eligible:
         row = rows[index]
         try:
-            target = resolve_target(cache, row["uuid"])
+            target = resolve_target(cache, row["uuid"], view=cache_view)
             if not target.get("success"):
                 raise ValueError(target.get("error") or "Cannot resolve mapped target")
             path = os.path.normcase(os.path.realpath(str(target["source_path"])))

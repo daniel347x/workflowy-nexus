@@ -9004,10 +9004,11 @@ def beacon_id_resemblance(snapshot: SourceSnapshot, block: dict | None, anchor: 
              "suggestions": ["rename_id", "relocate", "edit_descriptive_field", "keep"]}]
 
 
-def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
+def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict, *, view=None) -> dict | None:
     """Project ordered cached AST signatures; an ordinal alone proves nothing.
 
-    The selector checks every signature, count and order against current source.
+    A handed exact view supplies only the raw-parent sibling candidates. The
+    selector checks every signature, count and order against current source.
     Indistinguishable signatures cannot witness a twin without a pinned source
     observation. A unique physically attached note id needs no ordinal witness.
     """
@@ -9015,7 +9016,12 @@ def _beacon_cache_twin_witness(nodes_by_id: dict, node: dict) -> dict | None:
     parent = node.get("parent_id") or node.get("parentId")
     if not qualname or not parent:
         return None
-    siblings = sorted((n for n in nodes_by_id.values()
+    if view is not None and nodes_by_id is view.nodes_by_id:
+        from workflowy_mcp.client.api_client_nexus import _beacon_twin_child_ids
+        candidates = (nodes_by_id[uid] for uid in _beacon_twin_child_ids(view, parent))
+    else:
+        candidates = nodes_by_id.values()
+    siblings = sorted((n for n in candidates
                        if (n.get("parent_id") or n.get("parentId")) == parent
                        and _extract_ast_qualname_from_note(n.get("note") or n.get("no") or "") == qualname),
                       key=lambda n: n.get("priority", 999999))

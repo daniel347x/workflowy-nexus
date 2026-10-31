@@ -147,26 +147,16 @@ def mapped_path_index(cache_by_id):
     return entries
 
 
-def _covering_entry(path, entries):
-    key = canonical_beacon_file(path)
-    exact = [entry for entry in entries if entry["kind"] == "file" and entry["canonical_file"] == key]
-    if exact:
-        return exact[0]
-    folders = []
-    for entry in entries:
-        if entry["kind"] != "folder":
-            continue
-        root = entry["canonical_file"]
-        if key == root or key.startswith(root.rstrip("/\\") + "/"):
-            folders.append(entry)
-    return max(folders, key=lambda e: len(e["canonical_file"]), default=None)
+def _covering_entry(path, requested_entries):
+    """Read the directory query's answer for this requested canonical path."""
+    return requested_entries.get(canonical_beacon_file(path))
 
 
-def _resolve_item(item, cache_by_id, entries, resolve_handle):
+def _resolve_item(item, cache_by_id, requested_entries, resolve_handle):
     if "file_path" in item:
         resolution = resolve_tool_path(item["file_path"], param="file_path", context="beacon.fix", direction="write")
         path = os.path.realpath(resolution.resolved)
-        entry = _covering_entry(path, entries)
+        entry = _covering_entry(path, requested_entries)
         target = {"path_record": resolution.as_dict(), "resolved_uuid": None}
     else:
         uid, outcome = resolve_handle(item["node_handle"])
@@ -589,7 +579,7 @@ def compact_beacon_fix_result(result):
 #   id=beacon-fix@run-beacon-fix,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Groups explicit finding choices under existing Q3 with fresh per-item planning and request-owned offsets; builds the all-path index only for path inputs. After writes observes each committed file once for final full findings and affected-id subsets; previews remain read-only and atomic never rolls back.,
+#   comment=Groups explicit finding choices under existing Q3 and awaits a requested-path directory query only for path inputs; item consumers read its scoped answers. The unchanged directory construction remains I3-owned; JIT planning final per-file observations previews and atomic no-rollback semantics stay intact.,
 # ]
 async def run_beacon_fix(payload, *, admission, resolve_handle):
     """Apply explicit choices, containing each item/file failure in its own row.
@@ -606,8 +596,35 @@ async def run_beacon_fix(payload, *, admission, resolve_handle):
     """
     items, rows = normalize_fix_request(payload)
     dry_run, atomic = payload.get("dry_run", False), payload.get("atomic", False)
-    entries = (mapped_path_index(admission.cache_by_id)
-               if any(item is not None and "file_path" in item for item in items) else [])
+
+    async def directory_query(requested_paths):
+        # I3:M35-directory (N6JPOT): keep this construction byte-identical
+        # until I3 supplies its carried header/path directory. No second family.
+        entries = await asyncio.to_thread(mapped_path_index, admission.cache_by_id)
+        answers = {}
+        for requested in requested_paths:
+            try:
+                resolution = resolve_tool_path(requested, param="file_path", context="beacon.fix", direction="write")
+                key = canonical_beacon_file(os.path.realpath(resolution.resolved))
+            except Exception:
+                # The original per-item resolution below owns this error row.
+                continue
+            exact = [entry for entry in entries if entry["kind"] == "file" and entry["canonical_file"] == key]
+            if exact:
+                answers[key] = exact[0]
+                continue
+            folders = []
+            for entry in entries:
+                if entry["kind"] != "folder":
+                    continue
+                root = entry["canonical_file"]
+                if key == root or key.startswith(root.rstrip("/\\") + "/"):
+                    folders.append(entry)
+            answers[key] = max(folders, key=lambda e: len(e["canonical_file"]), default=None)
+        return answers
+
+    requested_paths = [item["file_path"] for item in items if item is not None and "file_path" in item]
+    entries = await directory_query(requested_paths) if requested_paths else {}
     files = {}
     for index, item in enumerate(items):
         if item is None:

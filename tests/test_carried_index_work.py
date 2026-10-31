@@ -412,7 +412,7 @@ def test_i1_t6_async_heavy_first_patch_threads_and_recorded_heartbeat(
 # ---------------------------------------------------------------------------
 # I2-T2: real read verbs, one shared loop, interleaved COW publications
 # ---------------------------------------------------------------------------
-def _i2_read_environment(monkeypatch, meter, current):
+def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
     """Fake external IO only; keep every reader, resolver and index owner real."""
     import contextvars
     from functools import partial
@@ -431,7 +431,32 @@ def _i2_read_environment(monkeypatch, meter, current):
     monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["dock"], [], None, {})))
     monkeypatch.setattr(server, "_resolve_slice_group_config", AsyncMock(return_value=(
         [], None, {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}, [], {})))
-    monkeypatch.setattr(server, "_read_live_node_note", AsyncMock(return_value=(None, "needle root")))
+    if fixture is None:
+        monkeypatch.setattr(server, "_read_live_node_note", AsyncMock(return_value=(None, "needle root")))
+    else:
+        async def live_note(node_id, *, decode_note=True):
+            record = fixture["live"].get(str(node_id))
+            if record is None:
+                return None, "needle root"
+            return server.WorkFlowyNode.model_validate({"id": str(node_id), **record}), record["note"]
+
+        async def exported_nodes(*args, **kwargs):
+            return {"nodes": current[0].nodes_export["nodes"]}
+
+        async def acquire(targets, **kwargs):
+            return [{"path": target["path"]} for target in targets]
+
+        async def release(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(server, "_read_live_node_note", live_note)
+        monkeypatch.setattr(nexus, "export_nodes_impl", exported_nodes)
+        monkeypatch.setattr(server, "_beacon_symbol_suppress_tags", AsyncMock(return_value=[]))
+        monkeypatch.setattr(server, "_carto_account_scope", lambda: "carried-index-scope")
+        monkeypatch.setattr(server, "_governance_jobs_root", lambda: "unused-by-io-double")
+        monkeypatch.setattr(server, "acquire_q3_leases_async", acquire)
+        monkeypatch.setattr(server, "_release_q3_leases_preserving_primary", release)
+        monkeypatch.setattr(server, "release_q3_leases_async", release)
     monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
     archive_keys = nexus._archive_keys_of
 
@@ -441,6 +466,18 @@ def _i2_read_environment(monkeypatch, meter, current):
             return archive_keys(nodes)
 
     monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
+    if fixture is not None:
+        from workflowy_mcp import beacon_fix as fix
+        for owner, name, phase in ((nexus, "_symbol_resolution_index_for", "I3:symbol-index"),
+                                   (nexus, "_resolve_symbol_candidates_sync", "I3:symbol-resolve"),
+                                   (fix, "mapped_path_index", "I3:M35-directory")):
+            actual = getattr(owner, name)
+
+            def attributed(*args, _actual=actual, _phase=phase, **kwargs):
+                with meter.phase(_phase):
+                    return _actual(*args, **kwargs)
+
+            monkeypatch.setattr(owner, name, attributed)
     to_thread = asyncio.to_thread
 
     async def measured_thread(function, *args, **kwargs):
@@ -463,6 +500,30 @@ def _i2_read_environment(monkeypatch, meter, current):
 
     monkeypatch.setattr(asyncio, "to_thread", measured_thread)
     monkeypatch.setattr(etch, "run_carto_cpu", cpu)
+    if fixture is not None:
+        async def nexus_cpu(label, function, *args, **kwargs):
+            phase = meter._label()
+
+            def run():
+                with meter.phase(phase):
+                    return contextvars.Context().run(partial(function, *args, **kwargs))
+
+            return await to_thread(run)
+
+        actual_await = nexus._await_thread_to_completion
+
+        async def joined(function, *args):
+            phase = meter._label()
+
+            def run(*inner):
+                with meter.phase(phase):
+                    return function(*inner)
+
+            return await actual_await(run, *args)
+
+        monkeypatch.setattr(nexus, "run_carto_cpu", nexus_cpu)
+        monkeypatch.setattr(nexus, "_await_thread_to_completion", joined)
+        monkeypatch.setattr(fix, "_await_thread_to_completion", joined)
     return client
 
 
@@ -496,24 +557,62 @@ def _assert_i2_read_phase(counts):
         assert counts[name] == 0, counts
 
 
+def _i2_writer_fixture(tmp_path):
+    from workflowy_mcp.beacon_integrity import check_beacon_file
+
+    repo = tmp_path / "fixture-repo"
+    repo.mkdir(parents=True)
+    def block(name, comment=True):
+        return (f"# @beacon[\n# id=carried@{name},\n# slice_labels=keep,\n# kind=ast,\n"
+                + ("# comment=Own.,\n" if comment else "") + f"# ]\ndef {name}():\n    return 1\n\n")
+    (repo / "source.py").write_text(block("sync_target") + block("batch_target"), encoding="utf-8")
+    (repo / "fixme.py").write_text(block("fix_target", False), encoding="utf-8")
+    (repo / "source.md").write_text("# Same\nfirst\n\n<!--\n@beacon[\nid=carried@same,\nslice_labels=one,\nkind=ast,\ncomment=Own.,\n]\n-->\n# Same\nsecond\n", encoding="utf-8")
+    finding = next(row for row in check_beacon_file(str(repo / "fixme.py")) if row["code"] == "empty_comment")
+    return {"repo": str(repo), "live": {}, "fix_item": {
+        "finding_id": finding["finding_id"], "observed": json.loads(json.dumps(finding["observed"])),
+        "resolution": "replace_comment", "params": {"member": 0, "comment": "Chosen."},
+        "file_path": str(repo / "fixme.py")}}
+
+
+async def _i2_write_verb_round(client, fixture, *, step):
+    """Real sync/fix/batch routes; snippet chain remains a named grant hold."""
+    from carried_index_harness import SYNC_SYMBOL_ID, MD_SECOND_SYMBOL_ID, SOURCE_REPO_ID
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from test_lightning_rod_mutation_modes import _spec_for
+
+    fixture["live"][SYNC_SYMBOL_ID] = {"name": "sync_target #keep" if step == 0 else f"sync_target #keep #step{step}",
+                                       "note": "AST_QUALNAME: sync_target\n"}
+    async with cache_operation_boundary(client, "i2:combined-write-verbs"):
+        sync = await server._beacon_sync_node_impl(SYNC_SYMBOL_ID)
+        fix = await server._beacon_fix_impl({"items": [dict(fixture["fix_item"])], "dry_run": True})
+        spec = _spec_for("ensure_beacons", symbols=["batch_target", MD_SECOND_SYMBOL_ID],
+                         tags=[f"step{step}"], roots=[SOURCE_REPO_ID])
+        batch = await server._lightning_rod_mutate_beacons(spec=spec)
+    return {"sync": sync, "fix": fix, "batch": batch}
+
+
 @pytest.mark.timing
 @pytest.mark.parametrize("rate", (6, 18))
-def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_registry, rate):
+def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_registry, rate, tmp_path):
     """B4: compare work, never time; heartbeat is recorded without a threshold."""
     from carried_index_harness import i2_read_verb_rows
 
     records = []
     for leaves in (30_000, 60_000):
+        fixture = _i2_writer_fixture(tmp_path / f"rate-{rate}-{leaves}")
         reset_carried_baseline()
         gauge = Meter()
         with monkeypatch.context() as mp, gauge.active(mp):
-            current = [make_view(i2_read_verb_rows(leaves))]
-            client = _i2_read_environment(mp, gauge, current)
+            current = [make_view(i2_read_verb_rows(leaves, source_root=fixture["repo"]))]
+            client = _i2_read_environment(mp, gauge, current, fixture=fixture)
             samples = []
 
             async def scenario():
                 # Initial replacement demand is the seed, not an ordinary carry.
                 await _i2_read_verb_round(client)
+                await _i2_write_verb_round(client, fixture, step=0)
                 seeded = ci.counters_snapshot()
                 used = {name for name, counts in seeded.items() if counts["fresh_builds"]}
                 assert used
@@ -525,6 +624,8 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     clock += 60.0 / rate
                     current[0] = successor(current[0], {leaf_id(0): {"note": f"write-{step}"}})
                     gauge.reset()
+                    with gauge.phase("write-first"):
+                        wrote = await _i2_write_verb_round(client, fixture, step=step)
                     with gauge.phase("first"):
                         first = await _i2_read_verb_round(client)
                     state = ci.counters_snapshot()
@@ -536,6 +637,9 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     with gauge.phase("same"):
                         assert await _i2_read_verb_round(client) == first
                     assert ci.counters_snapshot() == state, "warm-copy read demanded another build/carry"
+                    with gauge.phase("write-same"):
+                        rewrote = await _i2_write_verb_round(client, fixture, step=step)
+                    assert ci.counters_snapshot() == state, "warm writer demanded another build/carry"
                     first_counts, same = gauge.phase_counts("first"), gauge.phase_counts("same")
                     _assert_i2_read_phase(first_counts)
                     _assert_i2_read_phase(same)
@@ -544,7 +648,18 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     assert diff["field_reads"] == diff["encodes"] == diff["sorts"] == diff["account_copies"] == 0
                     assert diff["map_iter"] >= leaves and diff["row_iter"] >= leaves
                     assert gauge.phase_counts("I4:M20")["map_iter"] >= len(current[0].nodes_by_id)
-                    samples.append({"first": first_counts, "same": same, "patch": patch})
+                    assert wrote["sync"]["changed"] is True and rewrote["sync"]["changed"] is False
+                    assert wrote["fix"] == rewrote["fix"] and not wrote["fix"]["changed"]
+                    assert wrote["fix"]["detail"]["rows"][0]["status"] == "preview"
+                    assert [row["status"] for row in wrote["batch"]["results"]] == ["committed", "committed"]
+                    assert [row["status"] for row in rewrote["batch"]["results"]] == ["noop", "noop"]
+                    write_first, write_same = gauge.phase_counts("write-first"), gauge.phase_counts("write-same")
+                    _assert_i2_read_phase(write_first)
+                    _assert_i2_read_phase(write_same)
+                    assert gauge.phase_counts("I3:M35-directory")["map_iter"] >= len(current[0].nodes_by_id)
+                    assert gauge.phase_counts("I3:symbol-index")["row_iter"] >= leaves
+                    samples.append({"first": first_counts, "same": same, "patch": patch,
+                                    "write_first": write_first, "write_same": write_same})
                 await beat.stop()
                 assert clock == pytest.approx(60.0)
                 return {"used": sorted(used), "families": ci.counters_snapshot(), "heartbeat": beat.record()}
@@ -583,5 +698,35 @@ def test_i2_t2_real_read_verb_witness_rejects_each_old_copy(monkeypatch, isolate
         monkeypatch.setattr(owner, name, mutant)
         with gauge.phase("mutant"):
             assert asyncio.run(_i2_read_verb_round(client)) == expected
+        with pytest.raises(AssertionError):
+            _assert_i2_read_phase(gauge.phase_counts("mutant"))
+
+
+@pytest.mark.parametrize("origin", ["sync", "fix", "batch"])
+def test_i2_t2_writer_witness_rejects_each_old_copy(monkeypatch, isolated_registry, origin, tmp_path):
+    from carried_index_harness import i2_read_verb_rows
+    from workflowy_mcp import server
+
+    fixture = _i2_writer_fixture(tmp_path)
+    reset_carried_baseline()
+    gauge = Meter()
+    with gauge.active(monkeypatch):
+        current = [make_view(i2_read_verb_rows(80, source_root=fixture["repo"]))]
+        client = _i2_read_environment(monkeypatch, gauge, current, fixture=fixture)
+        asyncio.run(_i2_write_verb_round(client, fixture, step=0))
+        gauge.reset()
+        with gauge.phase("same"):
+            expected = asyncio.run(_i2_write_verb_round(client, fixture, step=0))
+        _assert_i2_read_phase(gauge.phase_counts("same"))
+        name = {"sync": "_beacon_sync_node_impl", "fix": "_beacon_fix_impl", "batch": "_lightning_rod_mutate_beacons"}[origin]
+        actual = getattr(server, name)
+
+        async def old_copy(*args, **kwargs):
+            dict(current[0].nodes_by_id)
+            return await actual(*args, **kwargs)
+
+        monkeypatch.setattr(server, name, old_copy)
+        with gauge.phase("mutant"):
+            assert asyncio.run(_i2_write_verb_round(client, fixture, step=0)) == expected
         with pytest.raises(AssertionError):
             _assert_i2_read_phase(gauge.phase_counts("mutant"))

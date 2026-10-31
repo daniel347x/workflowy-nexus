@@ -1066,13 +1066,14 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
     original = nexus._apply_beacon_from_node_data
     context = job_context(env.path, runtime.CartoJobControl(task=owner))
 
-    def phase(nodes_by_id, node_id, name, note, receipt_holder=None):
+    def phase(nodes_by_id, node_id, name, note, receipt_holder=None, view=None):
         assert threading.get_ident() != loop_thread, "beacon phase ran on loop"
         assert current_operation_cache(required=False) is None
         assert mutation_locks.MUTATION_LOCK_STATE.get() is None
         assert runtime.current_carto_job_context() is None
+        assert view is before and nodes_by_id is view.nodes_by_id
         phase_calls.append(nodes_by_id)
-        return original(nodes_by_id, node_id, name, note, receipt_holder)
+        return original(nodes_by_id, node_id, name, note, receipt_holder, view)
 
     def disk_helper(source_path, name, note, **kwargs):
         assert threading.get_ident() != loop_thread
@@ -1082,8 +1083,9 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
         path.write_text(name + "\n" + note, encoding="utf-8")
         return {"operation": "noop" if mode == "noop" else "update", "language": mode}
 
-    def target(nodes_by_id, node_id):
+    def target(nodes_by_id, node_id, *, view=None):
         assert mode != "virtual", "virtual group reached disk target resolution"
+        assert view is before and nodes_by_id is view.nodes_by_id
         language = "markdown" if mode == "markdown" else "python"
         cartographer = SimpleNamespace()
         if mode != "unsupported":

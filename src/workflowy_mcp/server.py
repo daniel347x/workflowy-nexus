@@ -41919,14 +41919,15 @@ def _governance_jobs_root() -> str:
 #   id=carto-governance@single-target-q3-lease,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Single-target disk-footprint boundary shared by beacon.sync_node and its retained legacy wrapper; scalar account scope and the same in-process Q3 registry before the disk-only writer.,
+#   comment=Single-target disk-footprint boundary proves and prepares the exact cache's sibling witness before target resolution. Scalar account scope and the same in-process Q3 lease still precede the disk-only writer.,
 # ]
 async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     """Resolve one disk beacon target and acquire its transient Q3 lease."""
-    from .client.api_client_nexus import _resolve_beacon_target_from_cache
+    from .client.api_client_nexus import _resolve_beacon_target_from_cache, prepare_beacon_witnesses
 
     cache_by_id = _current_cache_by_id()
-    target = _resolve_beacon_target_from_cache(cache_by_id, str(node_id))
+    view = await prepare_beacon_witnesses(cache_by_id, [node_id])
+    target = _resolve_beacon_target_from_cache(cache_by_id, str(node_id), view=view)
     if not target.get("success"):
         raise RuntimeError(target.get("error") or "Beacon target could not be resolved.")
     account_scope_id = _carto_account_scope()
@@ -41965,7 +41966,7 @@ async def _release_q3_leases_preserving_primary(
 #   role=async _beacon_sync_node_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Node-handle disk sync awaits identity before scoped UUID/AP queries then retains the protected writer's success noop reasons and current-disk findings after its non-abandoned worker completes. Live note decoding Q3 ownership and no-refresh behavior are unchanged.,
+#   comment=Node-handle disk sync prepares witnesses on the daemon loop and hands its exact view through the private-loop writer and findings worker. Identity resolution live fields Q3 ownership cancellation join reply evidence and no-refresh behavior are unchanged.,
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     """Write live semantic fields and retain reasons/findings, not a new success policy."""
@@ -41991,6 +41992,9 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     live_note = _note_wire_to_semantic(str(node_record.note or ""))
 
     client = get_client()
+    from .client.api_client_nexus import prepare_beacon_witnesses
+    view = (await prepare_beacon_witnesses(_identity_view.nodes_by_id, [resolved], view=_identity_view)
+            if _identity_view is not None else None)
     leases: list[dict[str, Any]] = []
     primary_error: BaseException | None = None
     try:
@@ -42006,6 +42010,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
                 node_id=resolved,
                 name=live_name,
                 note=live_note,
+                view=view,
             ),
         )
     except asyncio.CancelledError as exc:
@@ -42029,7 +42034,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     if not isinstance(result, dict):
         result = {"success": False, "error": "Unexpected beacon-writer result"}
     from .beacon_batch import project_sync_result
-    result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=resolved)
+    result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=resolved, view=view)
     if result.get("reason") == "unsupported_extension":
         raise _BeaconOperationError(
             "beacon_target_unsupported",

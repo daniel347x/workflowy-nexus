@@ -130,15 +130,18 @@ class AmbiguousMarkdownNodeError(NetworkError):
 #   role=_compute_same_name_sibling_ordinal(nodes_by_id, node),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,
 #   kind=ast,
+#   comment=Reads the carried stringified-OR parent bucket then keeps the original priority999999 stable same-name ordinal. Explicit worker views are data; caller-private maps retain their own computation.,
 # ]
 def _compute_same_name_sibling_ordinal(
     nodes_by_id: dict[str, dict[str, Any]],
     node: dict[str, Any] | None,
+    *,
+    view=None,
 ) -> int | None:
     """Return the 1-based ordinal of ``node`` among same-name siblings.
 
-    Option C duplicate-sibling disambiguation. Given the /nodes-export cache
-    (``nodes_by_id``) and a target node, find all children of the SAME parent
+    Option C duplicate-sibling disambiguation. Given the exact cache map or a
+    caller-private map and a target node, find all children of the SAME parent
     whose (decoration/tag-stripped) name matches the target's name, order them
     by the canonical Workflowy ``priority`` field (NOT raw JSON order, which is
     unreliable), and return the target's 1-based position in that list.
@@ -186,8 +189,15 @@ def _compute_same_name_sibling_ordinal(
 
     target_name = _clean_name(node)
 
+    from ..cache_index import index_facts
+    from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
+
+    if view is not None and nodes_by_id is view.nodes_by_id:
+        candidates = (nodes_by_id[uid] for uid in index_facts(view, POLICY_SCOPE_TOPOLOGY).get(str(parent_id), ()))
+    else:
+        candidates = nodes_by_id.values()
     siblings = [
-        n for n in nodes_by_id.values()
+        n for n in candidates
         if str(n.get("parent_id") or n.get("parentId") or "") == str(parent_id)
     ]
     # Canonical Workflowy order is by 'priority' ascending (JSON order is not).
@@ -200,6 +210,154 @@ def _compute_same_name_sibling_ordinal(
         return ids.index(target_id) + 1
     except ValueError:
         return None
+
+
+BEACON_TWIN_TOPOLOGY = "topology:OR_RAW_EQUAL:RAW"
+
+
+def _beacon_parent_equality_key(value):
+    """Immutable JSON equality key; the witness still checks raw equality."""
+    if isinstance(value, str):
+        return ("string", value)
+    if isinstance(value, (int, float)):
+        return ("nan",) if value != value else ("number", value)
+    if value is None:
+        return ("none",)
+    if isinstance(value, (list, tuple)):
+        return ("list" if isinstance(value, list) else "tuple",
+                tuple(_beacon_parent_equality_key(item) for item in value))
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted((_beacon_parent_equality_key(key), _beacon_parent_equality_key(item))
+                                     for key, item in value.items())))
+    # Non-JSON caller data shares a candidate bucket, never a new refusal.
+    return ("other",)
+
+
+def _beacon_twin_parent_key(node):
+    parent = (node.get("parent_id") or node.get("parentId")) if node is not None else None
+    return _beacon_parent_equality_key(parent) if parent else None
+
+
+@dataclass(frozen=True)
+class BeaconTwinTopologyFacts(Mapping):
+    children: Any
+
+    def __iter__(self):
+        return iter(self.children)
+
+    def __len__(self):
+        return len(self.children)
+
+    def __getitem__(self, key):
+        return self.children[key]
+
+    def child_ids(self, parent):
+        return self.children.get(_beacon_parent_equality_key(parent), ())
+
+
+# @beacon[
+#   id=beacon-writeback@twin-children-kernel,
+#   role=_beacon_twin_children_kernel,
+#   slice_labels=mci-cache-index,beacon-writeback,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=The one raw-OR equality candidate topology kernel for beacon twins. Keeps raw map order all ids orphans and completed nodes; no qualname text parsing priority sort or disk observation enters these facts.,
+# ]
+def _beacon_twin_children_kernel(nodes):
+    children = {}
+    for uid, node in nodes.items():
+        parent = _beacon_twin_parent_key(node)
+        if parent is not None:
+            children.setdefault(parent, []).append(uid)
+    return {parent: tuple(ids) for parent, ids in children.items()}
+
+
+def _build_beacon_twin_topology(view, deps):
+    from ..cache_index import FactMap
+    return BeaconTwinTopologyFacts(FactMap.from_items(_beacon_twin_children_kernel(view.nodes_by_id).items()))
+
+
+def _beacon_twin_child_ids(view, parent):
+    """The fact owner's scoped query; the root mapper keeps a data-only witness."""
+    from ..cache_index import index_facts
+    return index_facts(view, BEACON_TWIN_TOPOLOGY).child_ids(parent)
+
+
+def _carry_beacon_twin_topology(base, changes, deps, view, base_view):
+    """Carry changed raw-OR buckets, ordered by current raw source ranks."""
+    from ..cache_index import TOPOLOGY
+    ranks = deps[TOPOLOGY].source_ranks
+    removed, added, affected = {}, {}, set()
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old_parent = _beacon_twin_parent_key(base_view.nodes_by_id.get(uid))
+        new_parent = _beacon_twin_parent_key(view.nodes_by_id.get(uid))
+        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+            if old_parent is not None:
+                removed.setdefault(old_parent, set()).add(uid)
+                affected.add(old_parent)
+            if new_parent is not None:
+                added.setdefault(new_parent, []).append(uid)
+                affected.add(new_parent)
+    for uid in changes.reordered:
+        parent = _beacon_twin_parent_key(view.nodes_by_id[uid])
+        if parent is not None:
+            affected.add(parent)
+    children = base.children
+    for parent in affected:
+        ids = [uid for uid in children.get(parent, ()) if uid not in removed.get(parent, ())]
+        ids.extend(added.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        children = children.set(parent, tuple(ids)) if ids else children.discard(parent)
+    return BeaconTwinTopologyFacts(children)
+
+
+from ..cache_index import TOPOLOGY as _BEACON_SOURCE_TOPOLOGY, register_family as _register_beacon_family
+
+_register_beacon_family(
+    BEACON_TWIN_TOPOLOGY, build=_build_beacon_twin_topology, patch=_carry_beacon_twin_topology,
+    depends=(_BEACON_SOURCE_TOPOLOGY,), heavy=True, fields=("parent_id", "parentId"),
+)
+
+
+# @beacon[
+#   id=beacon-writeback@prepare-witnesses,
+#   role=prepare_beacon_witnesses,
+#   slice_labels=mci-cache-index,beacon-writeback,nexus-path-resolution-logic,ra-read-text-snippet,
+#   kind=ast,
+#   comment=Daemon-loop exact-map proof and heavy witness preparation for requested targets only. Raw twins are demanded by AST qualnames and ordinal topology by a Markdown enclosing header; workers receive the resulting view as data.,
+# ]
+async def prepare_beacon_witnesses(nodes_by_id, node_ids, *, view=...):
+    from ..cache_index import index_facts_async, pinned_view
+    from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
+
+    if view is ...:
+        view = pinned_view(nodes_by_id)
+    if view is None or nodes_by_id is not view.nodes_by_id:
+        return None
+    families = set()
+    for uid in node_ids:
+        node = nodes_by_id.get(str(uid))
+        if not node or not (node.get("parent_id") or node.get("parentId")):
+            continue
+        cartographer = _import_cartographer_module()
+        if cartographer._extract_ast_qualname_from_note(node.get("note") or node.get("no") or ""):
+            families.add(BEACON_TWIN_TOPOLOGY)
+        # Same OR ancestor chain, no path directory or disk observation.
+        current, visited = str(uid), set()
+        while current and current not in visited:
+            visited.add(current)
+            ancestor = nodes_by_id.get(current)
+            if not ancestor:
+                break
+            note = ancestor.get("note") or ancestor.get("no") or ""
+            if isinstance(note, str) and _extract_path_header_from_note(note) is not None:
+                if os.path.splitext(str(parse_path_or_root_from_note(note) or ""))[1].lower() in {".md", ".markdown"}:
+                    families.add(POLICY_SCOPE_TOPOLOGY)
+                break
+            parent = ancestor.get("parent_id") or ancestor.get("parentId")
+            current = str(parent) if parent else None
+    for family in sorted(families):
+        await index_facts_async(view, family)
+    return view
 
 
 # ===========================================================================
@@ -261,9 +419,9 @@ def _import_cartographer_module():
 #   role=_resolve_beacon_target_from_cache(nodes_by_id, node_id),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Shared cache path/FILE/language adapter for beacon writers and plan/commit seams; also projects ordered source-derived AST sibling signatures for the physical selector to validate as a current twin witness without granting authority to a cache ordinal alone.,
+#   comment=Shared target and ancestor-path adapter passes the explicit witness view into the unchanged raw-parent twin selector. Current physical source signatures still validate every twin; a cache ordinal alone grants no authority.,
 # ]
-def _resolve_beacon_target_from_cache(nodes_by_id: dict, node_id: str) -> dict:
+def _resolve_beacon_target_from_cache(nodes_by_id: dict, node_id: str, *, view=None) -> dict:
     """Resolve a node's beacon-write target from the /nodes-export cache.
 
     Shared path/identity extraction, not physical target selection. Ordered
@@ -350,7 +508,7 @@ def _resolve_beacon_target_from_cache(nodes_by_id: dict, node_id: str) -> dict:
         "ext": ext,
         "language": language,
         "cartographer": cartographer,
-        "twin_witness": cartographer._beacon_cache_twin_witness(nodes_by_id, node),
+        "twin_witness": cartographer._beacon_cache_twin_witness(nodes_by_id, node, view=view),
     }
 
 
@@ -402,7 +560,7 @@ def _is_carto_virtual_group_note(note: Any) -> bool:
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Thin cache/snapshot adapter delegates selection planning and comments unchanged and hands that same snapshot to the beacon evidence projector for findings field diagnostics and physical witnesses; never fingerprints a later read.,
+#   comment=Thin snapshot adapter hands the explicit witness view through target and Markdown ordinal resolution then retains the same selection planning comments findings and physical evidence; never fingerprints a later read.,
 # ]
 def _compute_beacon_write_plan(
     nodes_by_id: dict,
@@ -411,6 +569,7 @@ def _compute_beacon_write_plan(
     mode: str,
     *,
     include_fingerprint: bool,
+    view=None,
 ) -> "BeaconWritePlan":
     """Cache/IO adapter to the shared physical selector and delta planner.
 
@@ -491,7 +650,7 @@ def _compute_beacon_write_plan(
         )
 
     # 3) Shared target resolution (ONE path-resolution implementation).
-    target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+    target = _resolve_beacon_target_from_cache(nodes_by_id, node_id, view=view)
     if not target.get("success"):
         return _fail(
             target.get("error") or "target resolution failed",
@@ -530,7 +689,7 @@ def _compute_beacon_write_plan(
     md_path = carto._extract_md_path_from_note(cached_note) if language == "markdown" else None
     note_comment = _extract_note_beacon_comment(cached_note)
     occurrence = (
-        _compute_same_name_sibling_ordinal(nodes_by_id, node)
+        _compute_same_name_sibling_ordinal(nodes_by_id, node, view=view)
         if language == "markdown"
         else None
     )
@@ -670,15 +829,20 @@ def _compute_beacon_write_plan_over_nodes(
     mode: str,
     *,
     include_fingerprint: bool,
+    view=None,
 ) -> "BeaconWritePlan":
-    """Build the ``{uuid: node}`` map and run the pure plan computation.
+    """Borrow the explicitly handed exact view or index caller-private rows.
 
     The synchronous body of the preflight/plan client seams, kept in one place
     so both run it in a worker thread (NBBW) instead of on the event loop.
     """
-    nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
+    if view is not None and nodes is view.nodes_export["nodes"]:
+        nodes_by_id = view.nodes_by_id
+    else:
+        view = None
+        nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
     return _compute_beacon_write_plan(
-        nodes_by_id, node_id, operation, mode, include_fingerprint=include_fingerprint
+        nodes_by_id, node_id, operation, mode, include_fingerprint=include_fingerprint, view=view
     )
 
 
@@ -687,17 +851,21 @@ def _compute_beacon_write_plan_over_nodes(
 #   role=_commit_beacon_write_plan_over_nodes(nodes, plan, note),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=The synchronous body of commit_beacon_write_plan, run in a worker thread (NBBW): re-resolves the target from the cache, returns plan_mismatch with ZERO write on any path/FILE-node divergence, then calls the language helper with the plan (at most ONE atomic replacement behind the plan's sha256 CAS). No cache patching, no auto-refresh.,
+#   comment=Joined commit worker borrows its explicitly handed exact view and scoped sibling witnesses; private rows keep their own map. Target mismatch CAS at-most-one replacement cancellation join and no-refresh behavior stay unchanged.,
 # ]
-def _commit_beacon_write_plan_over_nodes(nodes: list, plan: "BeaconWritePlan", note: str) -> dict:
+def _commit_beacon_write_plan_over_nodes(nodes: list, plan: "BeaconWritePlan", note: str, view=None) -> dict:
     """The synchronous body of ``commit_beacon_write_plan`` (runs in a worker thread).
 
     Re-resolves the target, verifies it against the plan (divergence =
     ``plan_mismatch``, ZERO write) and calls the language helper with the plan,
     which performs at most ONE atomic replacement behind the plan's CAS.
     """
-    nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
-    target = _resolve_beacon_target_from_cache(nodes_by_id, plan.node_id)
+    if view is not None and nodes is view.nodes_export["nodes"]:
+        nodes_by_id = view.nodes_by_id
+    else:
+        view = None
+        nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
+    target = _resolve_beacon_target_from_cache(nodes_by_id, plan.node_id, view=view)
     if not target.get("success"):
         return {
             "success": False,
@@ -7657,9 +7825,9 @@ def _index_carto_export_nodes(all_nodes):
 #   id=carto-runtime@apply-beacon-from-node-data,
 #   slice_labels=ra-carto-jobs,ra-reconcile,beacon-writeback,
 #   kind=ast,
-#   comment=Runs the disk-only resolver and language writer on owned data then classifies explicit satisfied noops; an optional owned receipt holder retains the real returned result before the CPU cancellation checkpoint without a client task callback or second write.,
+#   comment=Runs the disk-only resolver and language writer on the handed map and explicit witness view then classifies the same satisfied noops; the owned receipt holder still retains the real result before the CPU cancellation checkpoint without another writer.,
 # ]
-def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note, receipt_holder=None):
+def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note, receipt_holder=None, view=None):
     """Disk-only writer with R7 classification; never holds a client.
 
     Only explicit already-satisfied/safely-absent noops succeed. Preserve the
@@ -7682,7 +7850,7 @@ def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note, receipt_holde
             "message": "This is a Cartographer virtual group. Edit the @carto-group marker in source to rename or remove it.",
         }
 
-    _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+    _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id, view=view)
     if not _target.get("success"):
         raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
     file_node = _target["file_node"]
@@ -7705,7 +7873,7 @@ def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note, receipt_holde
     # priority-ordered same-name sibling ordinal; other helpers get no keyword.
     try:
         if ext in {".md", ".markdown"}:
-            md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
+            md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node, view=view)
             result = helper(source_path, name, note, occurrence=md_occurrence)
         else:
             result = helper(source_path, name, note)
@@ -17829,7 +17997,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
     #   slice_labels=ra-reconcile,nexus-path-resolution-logic,nexus--tags,beacon-writeback,
     #   kind=ast,
-    #   comment=Captures the validated loop snapshot and returns the joined disk writer classification intact; optionally forwards an owned receipt holder so bulk cancellation retains a committed result before the existing CPU checkpoint. No shared callback or cache publication.,
+    #   comment=Captures and prepares the validated daemon-loop snapshot or accepts its explicit handed witness view before joining the disk writer. Classification receipt ownership cancellation checkpoint and no-publication behavior stay intact; a private worker loop never proves a copied Context.,
     # ]
     async def update_beacon_from_node(
         self,
@@ -17838,6 +18006,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         note: str,
         *,
         receipt_holder: dict[str, Any] | None = None,
+        view=...,
     ) -> dict[str, Any]:
         """Update/create/delete a Cartographer beacon from a single Workflowy node.
 
@@ -17874,14 +18043,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # Retained boundary-less/fake-export primitive callers: build their
             # already-returned rows off-loop too, never scan them in this task.
             nodes_by_id = await run_carto_cpu("beacon:index", _index_carto_export_nodes, raw.get("nodes", []) or [])
-        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note, receipt_holder)
+        view = await prepare_beacon_witnesses(nodes_by_id, [node_id], view=view)
+        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note, receipt_holder, view)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,
     #   role=⚡ preflight_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=Read-only classification retains target-local planning identity physical candidates noop reasons and fields without full-file analysis; the batch observes final findings once per file.,
+    #   comment=Read-only classification captures the exact exported view on the daemon loop and hands it to the existing plan worker; target-local identity candidates noop reasons and once-per-file batch findings are unchanged.,
     # ]
     async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
         """Classify a target-local read-only plan without full-file analysis.
@@ -17890,15 +18060,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         only returns actionable/noop/failure and the common evidence projection.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        # Off the event loop (NBBW): the dict build + whole-file parse run in a
-        # worker thread; a pure read, so cancellation may abandon it safely.
+        from ..cache_index import pinned_view
+        nodes = raw.get("nodes") or []
+        view = pinned_view(nodes)
+        # Same cancellable pure-read worker; no Context proof in the worker.
         plan = await asyncio.to_thread(
             _compute_beacon_write_plan_over_nodes,
-            raw.get("nodes") or [],
+            nodes,
             node_id,
             operation,
             mode,
             include_fingerprint=False,
+            view=view,
         )
         from ..beacon_batch import project_plan_result
         return project_plan_result(plan, {
@@ -17912,7 +18085,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ plan_beacon_write_from_node(self, node_id, operation, mode),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=JIT current-byte plan retains target-local snapshot identity candidates and fields for success failure and noop without full-file analysis; final findings belong to the batch's once-per-file observation.,
+    #   comment=JIT current-byte plan captures the exact exported view on the daemon loop and hands it to the existing plan worker; snapshot identity success failure noop and once-per-file final evidence are unchanged.,
     # ]
     async def plan_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> "BeaconWritePlan":
         """JIT executable plan with current-byte fingerprint and local evidence.
@@ -17923,14 +18096,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         file safe. Carries the CURRENT raw-bytes sha256 CAS fingerprint (§7).
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+        from ..cache_index import pinned_view
+        nodes = raw.get("nodes") or []
+        view = pinned_view(nodes)
         # Off the event loop (NBBW): pure read + parse in a worker thread.
         plan = await asyncio.to_thread(
             _compute_beacon_write_plan_over_nodes,
-            raw.get("nodes") or [],
+            nodes,
             node_id,
             operation,
             mode,
             include_fingerprint=True,
+            view=view,
         )
         from dataclasses import replace
         from ..beacon_batch import project_plan_result
@@ -17941,7 +18118,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ commit_beacon_write_plan(self, *, plan, note),
     #   slice_labels=beacon-writeback,
     #   kind=ast,
-    #   comment=Awaits the existing commit worker to completion then retains plan findings candidates and fields on its actual result without changing commit semantics or fail-closed legacy noop mapping.,
+    #   comment=Captures the exact exported view on the daemon loop and hands it to the non-abandoned commit worker then retains the same plan evidence and fail-closed legacy noop mapping; Q3 ownership still outlives the joined write.,
     # ]
     async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str) -> dict:
         """Await the existing writer and project its actual outcome with evidence.
@@ -17957,12 +18134,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         result plus ``file_node_id`` and ``language`` explicitly.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+        from ..cache_index import pinned_view
+        nodes = raw.get("nodes") or []
+        view = pinned_view(nodes)
         # Off the event loop (NBBW): target resolution + the language writer
         # (parse, atomic write, fsync) run in a worker thread that is NEVER
         # abandoned on cancellation, so the caller's Q3 lease is released only
         # after this write has finished.
         result = await _await_thread_to_completion(
-            _commit_beacon_write_plan_over_nodes, raw.get("nodes") or [], plan, note
+            _commit_beacon_write_plan_over_nodes, nodes, plan, note, view
         )
         from ..beacon_batch import project_plan_result
         return project_plan_result(plan, result)

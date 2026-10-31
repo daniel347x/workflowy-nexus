@@ -523,6 +523,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_handle_f8_expansion_plan", "_build_cache_subtree_for_bulk_materialize",
     "_build_carto_cache_subtree", "_build_carto_materialize_index",
     "_handle_bulk_materialize_markdown",
+    # I2 Leg 8: exact-name witness-view handoff, independently pinned.
+    "_acquire_single_beacon_q3_lease",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1190,6 +1192,7 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
+    "server:algorithm:_acquire_single_beacon_q3_lease": "ed81b252255792c2038a908047d88b00732a118a686799ee656cc61662975f4b",
     "server:other definitions": "7f84f53bbbe25eda39ee612a3ff2d0a110d8b2a183ee904a4641d445e56506ac",
     "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
@@ -1220,7 +1223,7 @@ BASE_PINS = {
     "server:algorithm:_beacon_map_refresh_impl": "5e5a2be30576e2899dc41e3c10b7a39990a69b974f90beff2a6d3aedc72161d5",
     "server:algorithm:_beacon_resolve_impl": "373247ed4c1581e108efb44e0466630463f83ac60593a89ac71fb176a7b2d3fa",
     "server:algorithm:_beacon_snippet_impl": "df1427b5ec40347f71e2e17b1b9e26c4e235671a84073141d4ea8e2d6e4e6a6d",
-    "server:algorithm:_beacon_sync_node_impl": "c21163891b640073152b9f7a4b9f4e40258b5e53f51189fc23dbae6b704399a9",
+    "server:algorithm:_beacon_sync_node_impl": "cd04627a55135fecbf83ec2c02afd05edf089ec2fef689a9e7d0291db82f7b64",
     "server:algorithm:_build_lens_stage0_snapshot": "5a9cb508266c933d9f994a6c96e74e4f79789014a9d352309e6250f2fc0d4860",
     "server:algorithm:_glimpse_estate_impl": "58ca4bc44d83cc7a58bd9e852fe96d7720c52cc4143718c4040f8cc0f33a5ed7",
     "server:algorithm:_glimpse_run_impl": "3d33d8015fb4ef90db2b911c2405f1b2331d5ed08249fc53f927a51a033c4a40",

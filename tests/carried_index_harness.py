@@ -433,7 +433,7 @@ def successor(base, replacements):
     return make_view(rows, epoch=base.epoch_number + 1)
 
 
-def i2_read_verb_rows(leaves):
+def i2_read_verb_rows(leaves, *, source_root=None):
     """The same I1 account with one real UUID/AP Dock for end-to-end readers."""
     rows = account_rows(leaves)
     for row in rows:
@@ -441,7 +441,37 @@ def i2_read_verb_rows(leaves):
             row.update(id=I2_ROOT, name="[ap:I2ROOT] Requested subtree #dock", note="needle root")
         if row.get("parent_id") == TARGET_ROOT:
             row["parent_id"] = I2_ROOT
+    if source_root is not None:
+        rows.extend(i2_writer_fixture_rows(source_root))
     return rows
+
+
+SOURCE_REPO_ID = "4444cccc-0000-4000-8000-000000000001"
+SOURCE_FILE_ID = "4444cccc-0000-4000-8000-000000000002"
+FIX_FILE_ID = "4444cccc-0000-4000-8000-000000000003"
+MARKDOWN_FILE_ID = "4444cccc-0000-4000-8000-000000000004"
+SYNC_SYMBOL_ID = "5555dddd-0000-4000-8000-000000000001"
+BATCH_SYMBOL_ID = "5555dddd-0000-4000-8000-000000000002"
+MD_FIRST_SYMBOL_ID = "5555dddd-0000-4000-8000-000000000005"
+MD_SECOND_SYMBOL_ID = "5555dddd-0000-4000-8000-000000000006"
+
+
+def i2_writer_fixture_rows(source_root):
+    """Tiny real writer fixture; unrelated synthetic account rows stay unchanged."""
+    return [
+        {"id": SOURCE_REPO_ID, "parent_id": "account-root", "name": "fixture repo", "note": f"Root: {source_root}"},
+        {"id": SOURCE_FILE_ID, "parent_id": SOURCE_REPO_ID, "name": "source.py", "note": "Path: source.py"},
+        {"id": FIX_FILE_ID, "parent_id": SOURCE_REPO_ID, "name": "fixme.py", "note": "Path: fixme.py"},
+        {"id": MARKDOWN_FILE_ID, "parent_id": SOURCE_REPO_ID, "name": "source.md", "note": "Path: source.md"},
+        {"id": SYNC_SYMBOL_ID, "parent_id": SOURCE_FILE_ID, "name": "sync_target #keep",
+         "note": "AST_QUALNAME: sync_target\n", "priority": 10},
+        {"id": BATCH_SYMBOL_ID, "parent_id": SOURCE_FILE_ID, "name": "batch_target #keep",
+         "note": "AST_QUALNAME: batch_target\n", "priority": 20},
+        {"id": MD_FIRST_SYMBOL_ID, "parent_id": MARKDOWN_FILE_ID, "name": "Same",
+         "note": "MD_PATH:\n# Same\n---\n", "priority": 4},
+        {"id": MD_SECOND_SYMBOL_ID, "parent_id": MARKDOWN_FILE_ID, "name": "Same #one",
+         "note": "MD_PATH:\n# Same\n---\nBEACON (MD AST)\nid: carried@same\nkind: ast\ncomment: Own.\n", "priority": 9},
+    ]
 
 
 def planted_loop(nodes):
