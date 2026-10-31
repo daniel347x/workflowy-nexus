@@ -1257,10 +1257,10 @@ BASE_PINS = {
     "server:algorithm:_project_render_symbols_from_cache": "763e08fa6db8368a3a741e30d479d95aca7753a015ceb508380d2c11d82d4d95",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
-    "server:algorithm:_glimpse_root_uuid_from_cache": "b22d285eca6a9c3d55b02167316abedd4acfaa856c33384bb704c6e5669cb903",
+    "server:algorithm:_glimpse_root_uuid_from_cache": "76e4572673cfb46f0c4bf356db75bb3cd3feccd85256c6c7a5acc6f299734dcc",
     "server:algorithm:_glimpse_slice_group_from_cache": "70276158025f431ac33e413d61da26aa125ec61df4fc69033d5e0af28bda70eb",
     "server:algorithm:_handle_render_slice_modal": "ce868fcedc4a28e9755541aeb854b43ea36b94ab0ebb04e1f0f8a41929408b31",
-    "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
+    "server:algorithm:_lightning_rod_from_cache": "279b17050acc7552e4e311aff9d605643ca657aac09a4e182d355c9d50ef503f",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
     "server:algorithm:_merge_persist_lens_impl": "db05a76660ab570fb0ee3578bdfce93fd7d91a0eae78e956cd5eede67e1c95f2",

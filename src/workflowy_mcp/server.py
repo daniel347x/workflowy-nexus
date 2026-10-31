@@ -19327,7 +19327,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Raw-root cache render: preserves shared UUID/AP resolution and spec semantics then prepares carried SNAKE topology before projecting only the requested subtree. Root-exempt completed boundary and depth policies and the Stage-2 scoped facts replies and errors are unchanged.,
+#   comment=Raw-root cache render prepares the carried archive marker family off-loop before synchronous UUID/AP resolution then SNAKE topology before projecting only the requested subtree. Invoker-prepared facts are hits; private maps and root-exempt completed boundary depth Stage-2 replies and errors are unchanged.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -19371,6 +19371,10 @@ async def _glimpse_root_uuid_from_cache(
     each carried a matching, non-deprecated tag); there is no slice membership
     filter and no Phase-2/3 expand/suppress/deprecated policy -- it is a raw
     dump by design.
+
+    The async front prepares this view's heavy archive marker facts before
+    shared synchronous root resolution; an invoker-prepared view only hits.
+    The resolver and exact-key mutation preludes remain suspension-free.
 
     ``root_uuid`` is resolved prefix-tolerantly against the cache via the
     shared ``resolve_uuid_or_anchor_point_handle`` (the same UUID-hallucination
@@ -19441,6 +19445,14 @@ async def _glimpse_root_uuid_from_cache(
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
     await prepare_identity_for_read(cache_by_id)
+
+    # M20 reads the marker family synchronously before any UUID branch. Keep
+    # its heavy dependencies on the same async front as identity, not on the
+    # loop inside the resolver. The archive invoker's pre-await makes a hit;
+    # private maps retain their own kernel and demand no carried facts.
+    if _index_view is not None:
+        from . import archive_store  # noqa: F401 - owns archive-family registration
+        await index_facts_async(_index_view, "archive")
 
     # Prefix-tolerant resolution via the shared UUID-OR-AP-ID helper: root_uuid
     # scopes a GENERIC Workflowy node, so it accepts either a UUID (exact or
@@ -22254,7 +22266,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Cache Lightning Rod gather/tag/search orchestrator with unchanged selection and postfix semantics. Uses the exact pinned map and awaits carried SNAKE projection or raw-order gather buckets only on their consuming branch; final heading facts remain scoped at Stage 2 and gather keeps its tag-domain serializer.,
+#   comment=Cache Lightning Rod gather/tag/search front prepares carried archive marker facts off-loop before synchronous root resolution; an invoker-prepared view only hits and mutation modes return earlier. Selection postfix private-map and serializer semantics stay unchanged; SNAKE projection and raw-order gather buckets remain branch-scoped.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -22368,6 +22380,10 @@ async def _lightning_rod_from_cache(
     tail. ``since='curated'`` is REJECTED (a Lightning Rod has no slice tag set
     to define 'curated'); item-count (``last N``) and time-window ``since`` are
     supported. Live-GUI-sync is never supported for Lightning Rod.
+
+    The async read front prepares this view's heavy archive marker facts
+    before shared synchronous root resolution; invoker-prepared facts only
+    hit. Mutation modes dispatch earlier and gain no suspension point.
 
     ``focus`` (the render_spec="modal" LIGHTNING read): an optional canonical
     row focus (a ``{mode:'row'|'rows', uuid, ancestor_path, occurrence}`` dict)
@@ -22559,6 +22575,13 @@ async def _lightning_rod_from_cache(
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
     await prepare_identity_for_read(cache_by_id)
+
+    # The synchronous root resolver consumes M20's archive marker family.
+    # Prepare it through the existing heavy-family worker mechanism here;
+    # the invoker-prepared view hits and private maps keep their own kernel.
+    if _index_view is not None:
+        from . import archive_store  # noqa: F401 - owns archive-family registration
+        await index_facts_async(_index_view, "archive")
 
     # Root resolution via the shared UUID-OR-AP-ID resolver (UUID exact ->
     # unique prefix -> [ap:CORE] AP-ID; NO source-code symbol). Lightning Rod's

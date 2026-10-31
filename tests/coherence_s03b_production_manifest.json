@@ -428,9 +428,9 @@
       },
       {
         "file": "src/workflowy_mcp/server.py",
-        "symbols": ["_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker", "lifespan"],
+        "symbols": ["_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker", "lifespan", "_glimpse_root_uuid_from_cache", "_lightning_rod_from_cache"],
         "disposition": "modified — exact-name CUT-2A re-pins, not exemptions",
-        "why": "The sixteen fallback footers count from a footprint prepared before their synchronous consumers; include and automatic rerun views use the same explicit-view accessor"
+        "why": "The sixteen fallback footers count from a footprint prepared before their synchronous consumers; include and automatic rerun views use the same explicit-view accessor. I4 F1 / R19 restores M02's own off-loop preparation before root resolution in the two async read origins; the resolver's synchronous carry and exact-key mutation preludes are unchanged"
       }
     ]
   },
