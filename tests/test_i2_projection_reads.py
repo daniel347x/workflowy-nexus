@@ -242,6 +242,8 @@ def test_i2_selection_ci_equiv_rm1_rm8_and_multi_view(isolated_registry, mutatio
         {"id": "missing", "parent_id": "root"},
         {"id": "tie", "parent_id": "root", "priority": 0},
         {"id": "orphan", "parent_id": "absent"},
+        {"id": "nonnumeric", "parent_id": "root", "priority": "bad"},
+        {"id": "None", "parent_id": "root"},
     ]
     base = view(source)
     ci.index_facts(base, policy.SELECTION_TOPOLOGY)
@@ -264,6 +266,10 @@ def test_i2_selection_ci_equiv_rm1_rm8_and_multi_view(isolated_registry, mutatio
         after = view(current, epoch)
         carried = ci.index_facts(after, policy.SELECTION_TOPOLOGY)
         assert dict(carried) == dict(fresh(after, policy.SELECTION_TOPOLOGY))
+        assert dict(carried.sibling_ranks) == dict(fresh(after, policy.SELECTION_TOPOLOGY).sibling_ranks)
+        assert dict(carried.sibling_ranks) == {
+            uid: rank for ids in carried.values() for rank, uid in enumerate(ids)
+        }
         with pinned(after):
             expected = policy.build_selected_subtree_from_cache(after.nodes_by_id, "root", lambda n: True)
             private = dict(after.nodes_by_id)
@@ -296,11 +302,17 @@ def test_i2_selection_o2_reordering_refresh_keeps_stable_ties_and_export_prefix(
         base.nodes_by_id["b"], base.nodes_by_id["other"],
     ], 2)
     assert dict(ci.index_facts(after, policy.SELECTION_TOPOLOGY)) == dict(fresh(after, policy.SELECTION_TOPOLOGY))
+    assert dict(ci.index_facts(after, policy.SELECTION_TOPOLOGY).sibling_ranks) == dict(
+        fresh(after, policy.SELECTION_TOPOLOGY).sibling_ranks)
     assert ci.index_facts(after, policy.SELECTION_TOPOLOGY)[root] == ("a", "b")
     assert etch._project_cached_export(after.nodes_export, root, after) == etch._project_cached_export(after.nodes_export, root)
     reversed_ties = view([base.nodes_by_id[k] for k in (root, "b", "a", "other", "x")], 3)
     assert ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY)[root] == ("b", "a")
     assert dict(ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY)) == dict(fresh(reversed_ties, policy.SELECTION_TOPOLOGY))
+    assert dict(ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY).sibling_ranks) == dict(
+        fresh(reversed_ties, policy.SELECTION_TOPOLOGY).sibling_ranks)
+    assert ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY).sibling_ranks["b"] == 0
+    assert ci.index_facts(reversed_ties, policy.SELECTION_TOPOLOGY).sibling_ranks["a"] == 1
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=list(after.nodes_export["nodes"]))
     client.get_node = AsyncMock(side_effect=AssertionError("no live root fetch"))
     monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
@@ -443,3 +455,115 @@ def test_i2_repository_projection_scoped_and_sensitive(monkeypatch, isolated_reg
             with pytest.raises(AssertionError):
                 assert_scoped(meter.phase_counts("mutant"))
     assert shapes[0] == shapes[1]
+
+
+def assert_known_set_scoped(counts):
+    assert_scoped(counts)
+    # A bucket lookup alone is not enough: walking a wide LCA's unrelated
+    # descendants still parses records without iterating the account map.
+    assert counts["map_lookup"] < 512 and counts["field_reads"] < 1000, counts
+
+
+def test_i2_lens_wider_lca_known_set_flat_and_sensitive(monkeypatch, isolated_registry):
+    from test_merge_lens_persist import _snapshot
+    from workflowy_mcp import lens_engine as le
+    from workflowy_mcp.lens_spec import MergeNode, SubtreeAtom
+    from carried_index_harness import UUID_A
+
+    selected = {"leaf-0000000", UUID_A}
+    recipe = MergeNode("union", tuple(SubtreeAtom(uid, "all") for uid in sorted(selected)))
+    shapes = []
+    for size in (30_000, 60_000):
+        reset_carried_facts()
+        meter = Meter()
+        with monkeypatch.context() as mp, meter.active(mp):
+            base = make_view(account_rows(size))
+            ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+
+            def query(nodes):
+                ctx = _snapshot(nodes).context
+                evaluation = le.evaluate_lens(recipe, ctx)
+                return evaluation, le.build_lens_result_tree(evaluation.effective_leaf_ids, ctx)
+
+            expected = query(dict(base.nodes_by_id))  # private, unchanged scoped computation
+            assert expected[1].root_uuid == "account-root"  # LCA encloses ALL unrelated nodes
+            with pinned(base), meter.phase("same"):
+                assert query(base.nodes_by_id) == expected
+            after = successor(base, {"leaf-0000001": {"note": "unrelated growth"}})
+            ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            with pinned(after), meter.phase("after"):
+                answer = query(after.nodes_by_id)
+                assert answer == expected
+            answer[1].tree["name"] = "owned shadow"
+            assert after.nodes_by_id["account-root"]["name"] == "Account root"
+            for phase in ("same", "after", "patch"):
+                assert_known_set_scoped(meter.phase_counts(phase))
+            shapes.append(tuple(meter.phase_counts(phase) for phase in ("same", "after", "patch")))
+            original = le.build_selected_subtree_from_cache
+
+            def rediscover(*args, **kwargs):
+                kwargs.pop("known_member_ids")  # the actual old wider-LCA traversal
+                return original(*args, **kwargs)
+
+            mp.setattr(le, "build_selected_subtree_from_cache", rediscover)
+            with pinned(after), meter.phase("mutant"):
+                assert query(after.nodes_by_id) == expected
+            with pytest.raises(AssertionError):
+                assert_known_set_scoped(meter.phase_counts("mutant"))
+    assert shapes[0] == shapes[1]
+
+
+@pytest.mark.parametrize("exclude_completed", [False, True])
+@pytest.mark.parametrize("boundary", [False, True])
+@pytest.mark.parametrize("max_depth", [None, 1])
+def test_i2_known_set_keeps_full_bucket_order_seals_and_private_maps(
+    isolated_registry, exclude_completed, boundary, max_depth,
+):
+    # NaN sort order is not a total numeric order. Sorting a selected subset
+    # again can differ from its order in the full bucket; carried ranks keep
+    # the exact original stable-sort result instead.
+    current = make_view([
+        {"id": "root", "completed": True},
+        {"id": "b", "parent_id": "root", "priority": 5},
+        {"id": "nan", "parent_id": "root", "priority": float("nan")},
+        {"id": "a", "parent_id": "root", "priority": 0, "completed": True},
+        {"id": "x", "parent_id": "a"},
+        {"id": "None", "parent_id": "root"},
+        {"id": "camel", "parentId": "root"},
+        {"id": "empty", "parent_id": "", "parentId": "root"},
+    ])
+    ci.index_facts(current, policy.SELECTION_TOPOLOGY)
+    known = {"b", "x", "None", "camel", "empty"}
+    predicate = lambda node: str(node.get("id") or "") in known
+    kwargs = {"exclude_completed": exclude_completed, "max_depth": max_depth,
+              "boundary_predicate": (lambda node: node["id"] == "a") if boundary else None}
+    private = dict(current.nodes_by_id)
+    expected = policy.build_selected_subtree_from_cache(private, "root", predicate, **kwargs)
+    with pinned(current):
+        assert policy.build_selected_subtree_from_cache(current.nodes_by_id, "root", predicate,
+            known_member_ids=known, **kwargs) == expected
+        assert policy.build_selected_subtree_from_cache(private, "root", predicate,
+            known_member_ids=known, **kwargs) == expected
+        assert ci.pinned_view(private) is None
+
+
+def test_i2_known_set_preserves_root_cycle_error_and_explicit_worker(monkeypatch, isolated_registry):
+    cycle = make_view([{"id": "root", "parent_id": "child"},
+                       {"id": "child", "parent_id": "root"}])
+    ci.index_facts(cycle, policy.SELECTION_TOPOLOGY)
+    with pinned(cycle), pytest.raises(RecursionError):
+        policy.build_selected_subtree_from_cache(cycle.nodes_by_id, "root", lambda n: True,
+            known_member_ids={"root"})
+    current = make_view(account_rows(80))
+    ci.index_facts(current, policy.SELECTION_TOPOLOGY)
+    monkeypatch.setattr(policy, "pinned_view", lambda *a: pytest.fail("worker Context proof"))
+    before = ci.counters_snapshot()
+
+    async def worker():
+        return await asyncio.to_thread(contextvars.Context().run, lambda:
+            policy.build_selected_subtree_from_cache(current.nodes_by_id, TARGET_ROOT,
+                lambda n: n["id"] == "target-a", view=current, known_member_ids={"target-a"}))
+
+    result = asyncio.run(worker())
+    assert result["id"] == TARGET_ROOT and [n["id"] for n in result["children"]] == ["target-a"]
+    assert ci.counters_snapshot() == before

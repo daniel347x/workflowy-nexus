@@ -491,7 +491,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 #   role=ƒ build_lens_result_tree(effective_leaf_ids, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Post-algebra LensSpec materializer borrows the exact pinned map without an account copy; private maps keep their own computation. Known leaves resolve their LCA through ancestor chains and rebuild through carried selection buckets, retaining typed empty results phantom/disjoint-root errors and completed exclusion.,
+#   comment=Post-algebra LensSpec materializer passes its exhaustive known leaves into the canonical selector, which reads only their connective paths and carried sibling ranks even beneath a wide LCA. Borrows only the exact pinned map; private maps retain their own computation and typed empty phantom/disjoint-root errors completed exclusion and owned output stay unchanged.,
 # ]
 def build_lens_result_tree(
     effective_leaf_ids: Iterable[str], ctx: LensEvalContext
@@ -523,6 +523,7 @@ def build_lens_result_tree(
         root_uuid,
         lambda node: str(node.get("id") or "") in leaf_ids,
         exclude_completed=ctx.exclude_completed,
+        known_member_ids=leaf_ids,
     )
     if tree is None:
         raise LensSpecError(

@@ -87,6 +87,8 @@ intra-set inconsistencies.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from .cache_index import (
@@ -109,6 +111,30 @@ def _selection_priority(node):
 
 
 # @beacon[
+#   id=f8policy@selection-topology-facts,
+#   role=SelectionTopologyFacts,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Selection's immutable carried child buckets plus each child's rank inside its fully sorted sibling bucket. Known-set projections order only their connective children without scanning a wide LCA's unrelated siblings; ranks retain the exact stable sort including NaN placement. Holds ids and ordinals only not source records or views.,
+# ]
+@dataclass(frozen=True)
+class SelectionTopologyFacts(Mapping):
+    """The existing selection variant's buckets and scoped ordering witness."""
+
+    children: FactMap
+    sibling_ranks: FactMap
+
+    def __getitem__(self, parent):
+        return self.children[parent]
+
+    def __iter__(self):
+        return iter(self.children)
+
+    def __len__(self):
+        return len(self.children)
+
+
+# @beacon[
 #   id=f8policy@selection-children-kernel,
 #   role=_selection_children_kernel,
 #   slice_labels=mci-cache-index,slices,
@@ -128,7 +154,10 @@ def _selection_children_kernel(nodes):
 
 
 def _build_selection_topology(view, deps):
-    return FactMap.from_items(_selection_children_kernel(view.nodes_by_id).items())
+    children = FactMap.from_items(_selection_children_kernel(view.nodes_by_id).items())
+    ranks = FactMap.from_items((uid, rank) for ids in children.values()
+                              for rank, uid in enumerate(ids))
+    return SelectionTopologyFacts(children, ranks)
 
 
 # @beacon[
@@ -136,7 +165,7 @@ def _build_selection_topology(view, deps):
 #   role=_carry_selection_topology,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Carries projection's own SNAKE zero-default stable child buckets by changed parent priority and source-order neighbourhoods. Only affected siblings are sorted; unrelated name note completion or suppression writes leave topology shared.,
+#   comment=Carries projection's SNAKE zero-default stable child buckets and their sibling-rank witnesses by changed parent priority and source-order neighbourhoods. Only affected siblings are sorted or re-ranked; unrelated name note completion or suppression writes leave both maps shared.,
 # ]
 def _carry_selection_topology(base, changes, deps, view, base_view):
     """Patch changed sibling buckets; source ranks express order, not positions."""
@@ -162,14 +191,19 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
         parent = _selection_parent(view.nodes_by_id[uid])
         if parent is not None:
             affected.add(parent)
-    result = base
+    result, sibling_ranks = base.children, base.sibling_ranks
+    for parent in affected:
+        for uid in base.get(parent, ()):
+            sibling_ranks = sibling_ranks.discard(uid)
     for parent in affected:
         ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
         ids.extend(added.get(parent, ()))
         ids.sort(key=ranks.__getitem__)
         ids.sort(key=lambda uid: _selection_priority(view.nodes_by_id[uid]))
         result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
-    return result
+        for rank, uid in enumerate(ids):
+            sibling_ranks = sibling_ranks.set(uid, rank)
+    return SelectionTopologyFacts(result, sibling_ranks)
 
 
 register_family(
@@ -2388,10 +2422,48 @@ def build_anchor_boundary_predicate(
 # ===========================================================================
 
 # @beacon[
+#   id=f8policy@known-selection-children,
+#   role=_known_selection_children,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Narrows an exhaustive known membership set to its SNAKE connective paths beneath the requested root. Orders only those path edges using selection's carried full-bucket ranks without reading unrelated siblings. A root in a parent cycle keeps the ordinary canonical traversal so its existing error is replayed rather than hidden.,
+# ]
+def _known_selection_children(cache_by_id, root_uuid, member_ids, topology):
+    """An owned edge selection for the canonical collector, not a renderer."""
+    # A single-parent cycle can be reachable below this root only if the root
+    # itself is in that cycle. Keep the existing collect/materialize traversal
+    # for that case, including its recursion failure (CI-DEFER's scoped replay).
+    seen, current = set(), root_uuid
+    while current is not None and current not in seen:
+        seen.add(current)
+        node = cache_by_id.get(current)
+        current = _selection_parent(node) if node is not None else None
+    if current == root_uuid:
+        return None
+
+    edges = {}
+    for member in member_ids:
+        path, seen, current = [], set(), member
+        while current != root_uuid and current is not None and current not in seen:
+            seen.add(current)
+            node = cache_by_id.get(current)
+            if node is None:
+                break
+            parent = _selection_parent(node)
+            path.append((parent, current))
+            current = parent
+        if current == root_uuid:
+            for parent, child in path:
+                edges.setdefault(parent, set()).add(child)
+    return {parent: tuple(sorted(ids, key=topology.sibling_ranks.__getitem__))
+            for parent, ids in edges.items()}
+
+
+# @beacon[
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=The generic Stage-1 predicate selection: walks only requested SNAKE child buckets from the carried zero-default stable topology; private maps share its pure kernel and workers pass their view. Keeps minimal connective ancestors and the unchanged root-exempt completed boundary and depth policies; returns owned shadow nodes.,
+#   comment=The canonical Stage-1 predicate selector reads carried SNAKE zero-default stable child buckets. An exhaustive known_member_ids operand restricts pinned traversal to connective paths using carried sibling ranks even beneath a wide LCA; private maps keep their pure computation. The same collector and materializer enforce root-exempt completed boundary and depth policies and return owned shadow nodes.,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2402,6 +2474,7 @@ def build_selected_subtree_from_cache(
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
     max_depth: int | None = None,
     view=...,
+    known_member_ids: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
     """Generic Phase-1 SELECTION: minimal connective subtree by a predicate.
 
@@ -2425,6 +2498,13 @@ def build_selected_subtree_from_cache(
     ``member_predicate`` is a pure ``(node) -> bool`` over the cache node dict
     (which carries ``id``/``name``/``note``/``parent_id``/``priority``). It is
     a MEMBERSHIP test only.
+
+    ``known_member_ids`` is an internal exhaustive membership operand: callers
+    that already own the selected ids need not rediscover them beneath a wide
+    LCA. Exact pinned maps collect and materialize only their connective paths,
+    ordered by the existing full sibling buckets' carried ranks. The predicate
+    and every traversal rule still run in the canonical collector below;
+    private maps keep their own computation and do not borrow carried facts.
 
     ``exclude_completed`` (default False) is a distinct TRAVERSAL policy, NOT
     folded into the predicate: the top-down ``collect`` DFS does NOT recurse
@@ -2481,6 +2561,12 @@ def build_selected_subtree_from_cache(
         index_facts(view, SELECTION_TOPOLOGY)
         if view is not None else _selection_children_kernel(cache_by_id)
     )
+    if known_member_ids is not None and view is not None:
+        selected_children = _known_selection_children(
+            cache_by_id, root_uuid, known_member_ids, children_by_parent,
+        )
+        if selected_children is not None:
+            children_by_parent = selected_children
 
     # 1. DFS from root collecting member ids (and remember every node visited).
     member_ids: set[str] = set()
