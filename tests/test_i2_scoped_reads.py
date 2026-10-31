@@ -222,9 +222,12 @@ def test_i2_export_worker_explicit_view_empty_context_and_no_fresh_build(monkeyp
         assert_scoped(meter.phase_counts("warm"))
 
 
+# R11 attribution includes archive callbacks, registered before the meter/fixture.
+from workflowy_mcp import archive_store as _i4_archive_family_registration  # noqa: F401
+
 @pytest.mark.parametrize("origin", ["peek", "point", "ancestors", "complete", "description"])
 def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, isolated_registry, origin):
-    """Actual resolver + metric fronts; unchanged M20 executes in I4's phase.
+    """Real resolver + metric fronts; synchronous M20 dependencies are attributed.
 
     No resolver is a lookup double. A real UUID root also reaches the typed
     completion boundary without bypassing its handle grammar. M20 is counted
@@ -261,9 +264,19 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         monkeypatch.setattr(server, "get_ws_connection", lambda: (None, None))
         monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["dock"], [], None, {})))
         archive_keys = nexus._archive_keys_of
-        def attributed_archive_keys(nodes):
+        m20_positions, m20_patch = {}, []
+        def attributed_archive_keys(nodes, *, view=...):
+            starts = {name: len(threads) for name, threads in meter.patch_threads.items()}
+            before_patch = meter.phase_counts("patch")
             with meter.phase("I4:M20"):
-                return archive_keys(nodes)
+                answer = archive_keys(nodes, view=view)
+            for name, threads in meter.patch_threads.items():
+                positions = range(starts.get(name, 0), len(threads))
+                m20_positions.setdefault(name, set()).update(positions)
+                assert all(threads[index] == threading.get_ident() for index in positions), name
+            after_patch = meter.phase_counts("patch")
+            m20_patch.append({key: after_patch[key] - before_patch[key] for key in after_patch})
+            return answer
         monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
         monkeypatch.setattr(server, "_read_live_node_note", AsyncMock(return_value=(None, "body")))
         @asynccontextmanager
@@ -310,16 +323,24 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         assert_scoped(meter.phase_counts("body"))
         assert_scoped(meter.phase_counts("front"))
         attributed = meter.phase_counts("I4:M20")
-        assert attributed["map_iter"] >= len(after.nodes_by_id)
-        assert attributed["map_iter"] % len(after.nodes_by_id) == 0
+        assert attributed["map_iter"] == 0
+        assert attributed["map_lookup"] == 0
         assert attributed["row_iter"] == attributed["account_copies"] == 0
+        outside_m20_threads = {name: [thread for index, thread in enumerate(threads)
+                                     if index not in m20_positions.get(name, ())]
+                               for name, threads in meter.patch_threads.items()}
+        assert m20_positions[ci.TOPOLOGY], "the real synchronous dependency carry was not witnessed"
+        assert all(meter.patch_threads[name][index] == loop_thread
+                   for name, positions in m20_positions.items() for index in positions)
+        assert m20_patch and all(row["map_iter"] == row["row_iter"] == row["account_copies"] == 0
+                                 for row in m20_patch)
         for name in (ci.TOPOLOGY, "counts"):
             assert meter.patch_threads[name]
-            assert loop_thread not in meter.patch_threads[name], name
+            assert loop_thread not in outside_m20_threads[name], name
         if origin == "peek":
-            assert loop_thread not in meter.patch_threads["identity"]
+            assert loop_thread not in outside_m20_threads["identity"]
         if origin == "description":
-            assert loop_thread not in meter.patch_threads[dock.DOCK_CHILD_TOPOLOGY]
+            assert loop_thread not in outside_m20_threads[dock.DOCK_CHILD_TOPOLOGY]
 
 
 def test_i2_export_dispatcher_hands_its_pinned_view_to_empty_context_worker(monkeypatch, isolated_registry):

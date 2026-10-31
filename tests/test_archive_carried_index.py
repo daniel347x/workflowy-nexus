@@ -401,3 +401,142 @@ def test_i4_standalone_store_reuses_marker_facts_and_scan_mutant_is_red(corpus, 
             assert private_store.lookup(NESTED[:8], "uuid", live_view=view) == NESTED
         with pytest.raises(AssertionError):
             assert gauge.phase_counts("mutant")["map_lookup"] < 200
+
+
+# --- I4 M20: all four map kinds, loop/handed worker, real old-scan mutants ---
+
+@pytest.mark.parametrize("kind", ("live", "augmented", "private", "no-overlay"))
+@pytest.mark.parametrize("worker", (False, True))
+def test_i4_m20_four_maps_flat_private_and_old_scan_mutants(corpus, monkeypatch, kind, worker):
+    from workflowy_mcp import archive_context as context
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from test_cache_metrics import pinned, reset_carried_facts
+
+    _, store = corpus
+    live_id = ROOT[:-1] + "f"
+    samples = []
+    for leaves in (30_000, 60_000):
+        reset_carried_facts()
+        gauge = Meter()
+        with monkeypatch.context() as mp, gauge.active(mp):
+            source = [*account_rows(leaves), _rec("parent"), _rec(live_id)]
+            if kind == "no-overlay":
+                # Marker authority without any decorated overlay, even a None marker.
+                source.append(_rec(ROOT, **{ARCHIVE_RECORD_KEY: None}))
+            live = make_view(source)
+            view = store.overlay_for(live).augmented_view if kind in {"augmented", "private"} else live
+            nodes = view.nodes_by_id
+            operand = None if kind == "private" else view if worker else ...
+            facts = store.footprint_for(view)
+            expected = frozenset(uid for uid, node in nodes.items() if context.is_archive_record(node))
+            assert set(facts.marked_ids) == expected
+            assert bool(expected) == (kind != "live")
+            ci.index_facts(view, "identity")
+            gauge.reset()
+            loop_thread = threading.get_ident()
+            proof = ci.pinned_view
+
+            def loop_only(*args):
+                assert threading.get_ident() == loop_thread, "worker Context proof"
+                return proof(*args)
+
+            mp.setattr(ci, "pinned_view", loop_only)
+
+            def queries(phase):
+                with gauge.phase(phase):
+                    partition = nexus._archive_keys_of(nodes, view=operand)
+                    assert set(partition) == expected
+                    # The old store leg has NO live view in an empty worker
+                    # Context. R8 hands marker data, never changes that store leg.
+                    assert context.is_exact_archived_id(ROOT, nodes, view=operand) == (kind != "live" or not worker)
+                    answers = []
+                    for universe in ("auto", "live", "archive"):
+                        for handle in (live_id, ROOT, ROOT[:8], NESTED[:8], "eeeeeeee", ROOT[:-1] + "e"):
+                            answer = nexus.resolve_uuid_like_node_handle(handle, nodes, universe=universe, view=operand)
+                            assert answer["nodes_by_id"] is nodes
+                            answers.append({key: value for key, value in answer.items() if key != "nodes_by_id"})
+                    return answers
+
+            def run(phase):
+                with pinned(view):
+                    if worker:
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            return pool.submit(contextvars.Context().run, queries, phase).result(timeout=30)
+                    return queries(phase)
+
+            answer = run("query")
+            counts = gauge.phase_counts("query")
+            if kind == "private":
+                assert counts["map_iter"] >= len(nodes)
+            else:
+                assert counts["map_iter"] == counts["row_iter"] == counts["account_copies"] == 0
+                samples.append((counts, answer))
+                # Plant the actual old private marker kernel into the real owner.
+                current = nexus._archive_keys_of
+                def old_partition(nodes, *, view=...):
+                    return current(nodes, view=None)  # unchanged 4e2db4a private scan
+                mp.setattr(nexus, "_archive_keys_of", old_partition)
+                assert run("partition-mutant") == answer
+                with pytest.raises(AssertionError):
+                    assert gauge.phase_counts("partition-mutant")["map_iter"] == 0
+                mp.setattr(nexus, "_archive_keys_of", current)
+                # The shave consumer also used to scan every record independently.
+                exact = context.is_exact_archived_id
+                def old_shave(supplied, nodes_by_id=None, *, view=...):
+                    return exact(supplied, nodes_by_id, view=None)
+                mp.setattr(context, "is_exact_archived_id", old_shave)
+                assert run("shave-mutant") == answer
+                with pytest.raises(AssertionError):
+                    assert gauge.phase_counts("shave-mutant")["map_iter"] == 0
+    if kind != "private":
+        assert samples[0] == samples[1]
+
+
+def test_i4_m20_marker_case_exact_store_and_unproven_copy(corpus, monkeypatch):
+    from workflowy_mcp import archive_context as context
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from test_cache_metrics import pinned
+
+    _, store = corpus
+    marked = "AaBbCcDd-0000-4000-8000-000000000005"
+    view = make_view([_rec(marked, **{ARCHIVE_RECORD_KEY: None}), _rec("parent")])
+    ci.index_facts(view, "archive")
+    with pinned(view):
+        assert context.is_exact_archived_id(marked, view.nodes_by_id)
+        assert context.is_exact_archived_id("[" + marked.replace("-", "") + "]", view.nodes_by_id)
+        assert not context.is_exact_archived_id(marked.lower(), view.nodes_by_id)
+        assert not context.is_exact_archived_id(marked[:8], view.nodes_by_id)
+        assert context.is_exact_archived_id(ROOT, view.nodes_by_id)  # unchanged exact store leg
+        assert not context.is_exact_archived_id(NESTED[:8], view.nodes_by_id)
+        # A copied/hand-built map must never borrow the pinned map's partition,
+        # even when handed that view: identity, not equality or content.
+        copied = dict(view.nodes_by_id)
+        copied[ROOT] = _rec(ROOT, **{ARCHIVE_RECORD_KEY: {}})
+        assert nexus._archive_keys_of(copied) == frozenset({marked, ROOT})
+        assert nexus._archive_keys_of(copied, view=view) == frozenset({marked, ROOT})
+        assert context.is_exact_archived_id(ROOT, copied, view=view)
+    assert store._overlay_slot is None  # the exact test never decorates
+
+
+@pytest.mark.parametrize("consumer", ("partition", "exact"))
+def test_i4_m20_standalone_import_registers_its_family(consumer):
+    """A pinned client-only consumer must not require importing server first."""
+    import subprocess
+    import sys
+    code = '''
+from workflowy_mcp.client import api_client_nexus as nexus
+from workflowy_mcp.archive_context import is_exact_archived_id
+from workflowy_mcp.coherence.cache_view import CacheView
+from workflowy_mcp.coherence.operation_cache import OperationCacheSnapshot, _OPERATION_CACHE_SNAPSHOT
+v = CacheView.build(epoch_number=1, epoch_id="client-only", adopted_sequence=0,
+                    nodes_export={"nodes": [{"id": "n", "name": "live"}]})
+token = _OPERATION_CACHE_SNAPSHOT.set(OperationCacheSnapshot("test", "client-only", v, v.nodes_export, v.nodes_by_id))
+try:
+    FIRST_QUERY
+finally:
+    _OPERATION_CACHE_SNAPSHOT.reset(token)
+'''
+    code = code.replace("FIRST_QUERY", "assert not nexus._archive_keys_of(v.nodes_by_id)" if consumer == "partition"
+                        else 'assert not is_exact_archived_id("00000000-0000-4000-8000-000000000001", v.nodes_by_id)')
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

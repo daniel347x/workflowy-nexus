@@ -393,6 +393,18 @@
         "why": "One registered heavy archive footprint per exact view and store generation; id-only live facts, scoped parent maxima, explicit derived bases, and no classification under the install mutex"
       },
       {
+        "file": "src/workflowy_mcp/client/api_client_nexus.py",
+        "symbols": ["_archive_keys_of", "resolve_uuid_like_node_handle (M20 partition call and R8 shave handoff only)"],
+        "disposition": "modified — carried marker membership, not an exemption",
+        "why": "One loop-proven or explicitly handed view supplies E39 marked_ids; the synchronous resolver forwards the same operand without any await; None and unproven maps keep their private kernel"
+      },
+      {
+        "file": "src/workflowy_mcp/archive_context.py",
+        "symbols": ["is_exact_archived_id"],
+        "disposition": "modified — R8 ONE view operand, not an exemption",
+        "why": "The exact shaved-match consumer queries the same view's case-sensitive marked_directory, preserving the private marker comparison and store exact lookup"
+      },
+      {
         "file": "src/workflowy_mcp/server.py",
         "symbols": ["_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker", "lifespan"],
         "disposition": "modified — exact-name CUT-2A re-pins, not exemptions",

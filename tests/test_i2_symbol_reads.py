@@ -27,8 +27,14 @@ def attribute_m20(monkeypatch, meter):
     actual = nexus._archive_keys_of
 
     def partition(*args, **kwargs):
+        nodes, view = args[0], kwargs.get("view", ...)
+        proven = ci.pinned_view(nodes) if view is ... else view
+        before = meter.phase_counts("I4:M20")["map_iter"]
         with meter.phase("I4:M20"):
-            return actual(*args, **kwargs)  # real marker scan, never a stub
+            answer = actual(*args, **kwargs)  # carried marker facts, never a stub
+        if proven is not None and nodes is proven.nodes_by_id:
+            assert meter.phase_counts("I4:M20")["map_iter"] - before == 0
+        return answer
 
     monkeypatch.setattr(nexus, "_archive_keys_of", partition)
 

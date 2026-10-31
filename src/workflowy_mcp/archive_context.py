@@ -225,9 +225,9 @@ ARCHIVE_REFUSAL_REASONS = frozenset(
 #   role=is_exact_archived_id(supplied, nodes_by_id),
 #   slice_labels=nexus--archives,handle-resolution,
 #   kind=ast,
-#   comment=THE exact-archive test (E2 at every handle, rev 2 §4.4.3): is the supplied string — bracket-unwrapped and hyphen-normalized as the prefix kernel compares — EXACTLY the full id of a VISIBLE archived record? Asked by the Layer-1 UUID primitive whenever its live kernel outcome is SHAVED, in EVERY mode and with no operation context alike, so an exact archived full UUID never becomes a wrong-target shave (F2); a beacon operation never asks it (Axiom 12 — its shave stands, as before this program). Answered from the map's archive partition when the map carries one (the record marker is the authority), else through the store's ONE lookup with exact_only=True against the active overlay for the operation's live view (lazy load; no second match algorithm). Side-effect-free: never raises, never resolves, never records, never requests the re-run; with no folder configured the answer is always no (G1). Only an exact full UUID counts — a prefix that also matches an archived record never displaces a shave.
+#   comment=THE E2 exact-archive shave test reads the ONE proven or handed view's carried case-sensitive marker directory; private maps retain their marker kernel. The record marker is the authority in every thread and without an operation context. Otherwise the store's ONE exact_only lookup keeps its existing live view and failure scope. Never resolves records or requests a rerun; only an exact full UUID displaces a live shave and beacon mode stays excluded.,
 # ]
-def is_exact_archived_id(supplied: str, nodes_by_id: Any = None) -> bool:
+def is_exact_archived_id(supplied: str, nodes_by_id: Any = None, *, view=...) -> bool:
     """Is ``supplied`` exactly the full id of a visible archived record?
 
     The exact-archive test (rev 2 §4.4.3, E2): asked by the Layer-1 UUID
@@ -238,6 +238,10 @@ def is_exact_archived_id(supplied: str, nodes_by_id: Any = None) -> bool:
     never requests the re-run (the gate keeps that job, in the archive
     phase only).  With no archive folder configured the answer is always
     ``False`` (G1).
+
+    Ellipsis proves the exact map on the loop; workers hand the view as data.
+    The view's case-sensitive marker directory is carried synchronously. None
+    or an unproven map retains the private marker scan and unchanged store leg.
     """
     context = current_archive_context()
     if context is not None and context.reason == "beacon":
@@ -252,14 +256,21 @@ def is_exact_archived_id(supplied: str, nodes_by_id: Any = None) -> bool:
     needle = str(unwrapped).replace("-", "")
     if len(needle) < 8:
         return False
-    # The map's archive partition when the map carries one (an augmented
-    # operation): the record marker is the authority, so the answer holds
-    # without a visible operation context.
-    if isinstance(nodes_by_id, Mapping) and nodes_by_id:
+    # E39's marker partition belongs to the ONE view, including a marked
+    # pinned fixture with no overlay. Workers never prove through Context.
+    from .cache_index import index_facts, pinned_view
+
+    view = pinned_view(nodes_by_id) if view is ... else view
+    if view is not None and nodes_by_id is view.nodes_by_id:
+        from . import archive_store  # noqa: F401 - owns archive-family registration
+        directory = index_facts(view, "archive").marked_directory
+        if next(directory.between((needle, ""), (needle + "\0", "")), None) is not None:
+            return True
+    elif isinstance(nodes_by_id, Mapping) and nodes_by_id:
         for nid, node in nodes_by_id.items():
             if is_archive_record(node) and str(nid).replace("-", "") == needle:
                 return True
-        # The map is live-only (no partition): fall through to the store.
+        # No exact marked id in this map: fall through to the store.
     try:
         from .archive_store import get_archive_store
 

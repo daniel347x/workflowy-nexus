@@ -456,10 +456,10 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
     monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
     archive_keys = nexus._archive_keys_of
 
-    def attributed_archive_keys(nodes):
+    def attributed_archive_keys(nodes, *, view=...):
         # Real M20, charged by its owner. Nothing is removed or silently mocked.
         with meter.phase("I4:M20"):
-            return archive_keys(nodes)
+            return archive_keys(nodes, view=view)
 
     monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
     if fixture is not None:
@@ -680,7 +680,7 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     assert patch["row_iter"] == patch["map_iter"] == patch["account_copies"] == 0
                     assert diff["field_reads"] == diff["encodes"] == diff["sorts"] == diff["account_copies"] == 0
                     assert diff["map_iter"] >= leaves and diff["row_iter"] >= leaves
-                    assert gauge.phase_counts("I4:M20")["map_iter"] >= len(current[0].nodes_by_id)
+                    assert gauge.phase_counts("I4:M20")["map_iter"] == 0
                     assert wrote["sync"]["changed"] is True and rewrote["sync"]["changed"] is False
                     assert wrote["fix"] == rewrote["fix"] and not wrote["fix"]["changed"]
                     assert wrote["fix"]["detail"]["rows"][0]["status"] == "preview"
@@ -836,5 +836,191 @@ def test_i4_t8_first_peek_carries_archive_off_loop_and_keeps_footer(
                 "archive_threads": gauge.patch_threads["archive"],
                 "samples": evidence, "heartbeat": beat.record(),
             }, sort_keys=True))
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
+# --- I4 M20: first synchronous resolution after RM1-RM8, B1 recorded only ---
+# Register before isolated_registry snapshots the catalog for each parameter.
+from workflowy_mcp import archive_store as _i4_archive_family_registration  # noqa: F401
+
+@pytest.mark.timing
+@pytest.mark.parametrize("rm,shape", [(rm, "unrelated") for rm in range(1, 9)] + [(3, "wide-parent"), (5, "wide-parent")])
+def test_i4_m20_synchronous_first_resolution_rm1_rm8(monkeypatch, isolated_registry, tmp_path, rm, shape):
+    import time
+    from test_archive_carried_index import ROOT as ARCHIVED_ROOT, write_archive
+    from test_cache_metrics import pinned, reset_carried_facts
+    from workflowy_mcp import archive_store as archives
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    write_archive(tmp_path, parent=TARGET_ROOT)
+    store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+    archives.set_archive_store_for_tests(store)
+    records = []
+    try:
+        for leaves in (30_000, 60_000):
+            reset_carried_facts()
+            gauge = Meter()
+            with monkeypatch.context() as mp, gauge.active(mp):
+                source = account_rows(leaves)
+                if shape == "unrelated":
+                    # Doubled buckets belong to NO parent any ordinary RM touches.
+                    for row in source:
+                        if row["id"].startswith("bucket-"):
+                            row["parent_id"] = "unrelated-container"
+                    source.append({"id": "unrelated-container", "parent_id": "account-root", "name": "Unrelated"})
+                before = make_view([*source,
+                    {"id": "move-root", "parent_id": TARGET_ROOT, "name": "100-descendant move"},
+                    *({"id": f"move-{i}", "parent_id": "move-root", "name": "descendant"} for i in range(100)),
+                    {"id": "delete-root", "parent_id": "account-root", "name": "50-descendant delete"},
+                    *({"id": f"delete-{i}", "parent_id": "delete-root", "name": "descendant"} for i in range(50))])
+                store.footprint_for(before)
+                touched_parent_children = {
+                    uid: len(ci.index_facts(before, ci.TOPOLOGY).children_for(uid))
+                    for uid in ("account-root", "bucket-0000000", TARGET_ROOT, "delete-root")}
+                if rm == 1:
+                    after = successor(before, {leaf_id(0): {"note": "ordinary note change 📊" * 256}})
+                elif rm == 2:
+                    after = successor(before, {"target-a": {"priority": 9}})
+                elif rm == 3:
+                    after = successor(before, {TARGET_ROOT: {"parent_id": "bucket-0000000"}})
+                elif rm == 4:
+                    after = make_view([*before.nodes_export["nodes"],
+                        {"id": ARCHIVED_ROOT, "name": "Restored live id", "parent_id": TARGET_ROOT},
+                        *({"id": f"etch-{i}", "parent_id": TARGET_ROOT, "name": "new"} for i in range(19))])
+                elif rm == 5:
+                    after = make_view([row for row in before.nodes_export["nodes"] if not row["id"].startswith("delete-")])
+                elif rm == 6:
+                    after = successor(before, {leaf_id(0): {"note": "AST_QUALNAME: mapped\nchanged"}})
+                elif rm == 7:
+                    # Canonical full refresh, every endpoint replaced, INV-19.
+                    after = make_view([dict(row) for row in reversed(before.nodes_export["nodes"])])
+                else:
+                    write_archive(tmp_path, title=f"[ap:RM8] changed {leaves}", parent=TARGET_ROOT)
+                    store.ensure_loaded()
+                    after = before  # no live publication
+                original = ci._FAMILIES["archive"].patch_facts
+                carry_ms, own_counts = [], []
+                def observed(*args):
+                    counts_before = gauge.phase_counts("patch")
+                    started = time.perf_counter()
+                    answer = original(*args)
+                    carry_ms.append((time.perf_counter() - started) * 1000)
+                    counts_after = gauge.phase_counts("patch")
+                    own_counts.append({key: counts_after[key] - counts_before[key] for key in COUNTER_KEYS})
+                    return answer
+                mp.setattr(ci._FAMILIES["archive"], "patch_facts", observed)
+                loop_thread = threading.get_ident()
+                gauge.reset()
+                async def resolve():
+                    with pinned(after), gauge.phase("resolve"):
+                        started = time.perf_counter()
+                        result = nexus.resolve_uuid_like_node_handle(UUID_A, after.nodes_by_id)
+                        return result, (time.perf_counter() - started) * 1000
+                answer, elapsed_ms = asyncio.run(resolve())
+                assert answer["success"] and answer["resolved_uuid"] == UUID_A
+                assert gauge.patch_threads["archive"] == [loop_thread]
+                state = ci.counters_snapshot()["archive"]
+                patch = gauge.phase_counts("patch")
+                if shape == "unrelated":
+                    assert state["fresh_builds"] == 1 and state["carries"] == 1
+                    assert state["unexpected_fresh_builds"] == 0
+                    assert patch["account_copies"] == 0
+                    assert gauge.phase_counts("resolve")["map_iter"] == 0
+                records.append({"rm": rm, "shape": shape, "leaves": leaves, "loop_thread": loop_thread,
+                    "touched_parent_children_before": touched_parent_children,
+                    "archive_threads": gauge.patch_threads["archive"], "all_family_patch_threads": gauge.patch_threads,
+                    "patch": patch, "archive_own_patch": own_counts,
+                    "archive_carry_ms": carry_ms, "resolution_ms": elapsed_ms,
+                    "all_endpoints_replaced": rm == 7, "INV19_full_refresh_exempt": rm == 7,
+                    "B1_test_budget_ms": 10, "counters": state})
+        print("I4-M20 synchronous RM record: " + json.dumps(records, sort_keys=True))
+        if shape == "unrelated" and rm != 7:
+            assert records[0]["archive_own_patch"] == records[1]["archive_own_patch"]
+            assert records[0]["patch"] == records[1]["patch"]
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
+# --- I4 R10: the real-copy RM3/RM5 synchronous dependency budget, no pre-await ---
+@pytest.mark.timing
+@pytest.mark.parametrize("rm", (3, 5))
+def test_i4_m20_real_snapshot_loop_dependency_budget(monkeypatch, isolated_registry, rm):
+    import hashlib
+    from pathlib import Path
+    import time
+    from test_cache_metrics import pinned
+    from workflowy_mcp import archive_store as archives
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    snapshot = Path("/mnt/c/tmp/mci-087/i2/snapshot.json")
+    corpus = Path("/mnt/c/tmp/mci-100/i4/corpus")
+    if not snapshot.is_file() or not corpus.is_dir():
+        pytest.skip("I4 read-only real snapshot/corpus evidence fixtures are not installed")
+    raw = snapshot.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "8dc942e2e8a2f82cf130866d593b66425a66451430743109df284e3cd69150da"
+    data = json.loads(raw)
+    store = archives.ArchiveStore(folder_provider=lambda: str(corpus))
+    archives.set_archive_store_for_tests(store)
+    root = "b49affa1-3930-95e3-b2fe-ad9b881285e2"
+    moving = "3c2bb6f3-1165-40a5-8c43-d43958e64235"  # frozen role: 92-node Dock
+    small = "f7095a5d-5bb6-4b9a-8c85-70158b9083f5"   # frozen role: 40-node subtree
+    gauge = Meter()
+    try:
+        with gauge.active(monkeypatch):
+            before = cv.CacheView.build(nodes_export=data["nodes_export"], epoch_number=data["epoch_number"],
+                epoch_id=data["epoch_id"], adopted_sequence=data.get("incorporated_through_seq") or 0,
+                account_scope_id=data.get("account_scope_id"), ownership="transferred")
+            store.footprint_for(before)  # the startup-warm base, before the measured write
+            topology = ci.index_facts(before, ci.TOPOLOGY)
+            old_parent = before.nodes_by_id[moving if rm == 3 else small].get("parent_id")
+            if rm == 3:
+                after = successor(before, {moving: {"parent_id": small}})
+                touched = (old_parent, small)
+                mutation_nodes = 1
+            else:
+                pending, deleted = [small], set()
+                while pending:
+                    uid = pending.pop()
+                    if uid in deleted:
+                        continue
+                    deleted.add(uid)
+                    pending.extend(topology.children_for(uid))
+                after = make_view([row for row in before.nodes_export["nodes"] if row["id"] not in deleted],
+                                  epoch=before.epoch_number + 1)
+                touched = (old_parent,)
+                mutation_nodes = len(deleted)
+            child_counts = {str(uid): len(topology.children_for(uid)) for uid in touched}
+            costs = {}
+            for family in ci._FAMILIES.values():
+                actual = family.patch_facts
+                def observed(*args, _actual=actual, _name=family.name):
+                    started = time.perf_counter()
+                    answer = _actual(*args)
+                    costs.setdefault(_name, []).append({"ms": (time.perf_counter() - started) * 1000,
+                                                       "thread": threading.get_ident()})
+                    return answer
+                monkeypatch.setattr(family, "patch_facts", observed)
+            loop_thread = threading.get_ident()
+            gauge.reset()
+            async def resolve():
+                with pinned(after), gauge.phase("resolve"):
+                    started = time.perf_counter()
+                    answer = nexus.resolve_uuid_like_node_handle(root, after.nodes_by_id)
+                    return answer, (time.perf_counter() - started) * 1000
+            answer, resolution_ms = asyncio.run(resolve())
+            assert answer["success"] and answer["resolved_uuid"] == root
+            assert costs and "archive" in costs and ci.TOPOLOGY in costs and "identity" in costs
+            assert all(sample["thread"] == loop_thread for samples in costs.values() for sample in samples)
+            record = {"rm": rm, "snapshot_sha256": hashlib.sha256(raw).hexdigest(),
+                "live_nodes": len(before.nodes_by_id), "mutation_nodes": mutation_nodes,
+                "touched_parent_children_before": child_counts, "loop_thread": loop_thread,
+                "family_carries": costs, "resolution_ms": resolution_ms,
+                "patch": gauge.phase_counts("patch"), "diff": gauge.phase_counts("diff"),
+                "B1_test_budget_ms": 10, "archive_counters": ci.counters_snapshot()["archive"]}
+            print("I4-M20 real-copy dependency record: " + json.dumps(record, sort_keys=True))
+            over_budget = [(name, sample["ms"]) for name, samples in costs.items()
+                           for sample in samples if sample["ms"] > 10]
+            assert not over_budget, f"R10 B1 exceeded on the real copy; STOP AND ASK: {over_budget}"
     finally:
         archives.set_archive_store_for_tests(None)

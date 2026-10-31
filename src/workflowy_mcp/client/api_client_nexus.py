@@ -2888,15 +2888,21 @@ def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
 #   role=_archive_keys_of(nodes_by_id),
 #   slice_labels=nexus--archives,handle-resolution,
 #   kind=ast,
-#   comment=The ARCHIVE PARTITION of a cache map (Archive Reads U1, §4.4.1), computed ONCE per call: the ids whose records carry the _nexus_archive marker — the marker, never the operation context, is the authority, so the partition is correct in any thread and everywhere the map travels. Consumed by the Layer-1 primitive and the AP primitive to split their candidate universes live-first; empty when the map is live-only, which keeps every kernel call byte-identical to pre-archive behaviour. (U2: the beacon block this helper inherited at the U1 insertion point carried a duplicate id — the map refresh flagged it; this is now the helper's own block with a unique id.)
+#   comment=The E39 archive-marker partition comes from carried archive facts for the exact loop-proven or explicitly handed view; private and unproven maps keep their own marker kernel. The record marker never the operation context or overlay visibility is the authority. Layer-1 keeps live-first arbitration with no await or per-call pinned-map scan.,
 # ]
-def _archive_keys_of(nodes_by_id: Any) -> "frozenset[str]":
-    """The archive partition of a cache map, computed ONCE per call (E39).
+def _archive_keys_of(nodes_by_id: Any, *, view=...) -> "Mapping[str, Any] | frozenset[str]":
+    """The E39 marker partition, carried for one proven or handed view.
 
-    Archive Reads (§4.4.1): membership is read off the record MARKER (the
-    ``_nexus_archive`` key), never the operation context, so the partition
-    is correct in any thread and everywhere the map travels.
+    Ellipsis proves identity on the loop; a worker hands its view as data.
+    None and unproven maps keep the private marker kernel, never content
+    matching. Membership follows each record's marker, not archive visibility.
     """
+    from ..cache_index import index_facts, pinned_view
+
+    view = pinned_view(nodes_by_id) if view is ... else view
+    if view is not None and nodes_by_id is view.nodes_by_id:
+        from .. import archive_store  # noqa: F401 - owns archive-family registration
+        return index_facts(view, "archive").marked_ids
     if not nodes_by_id:
         return frozenset()
     from ..archive_context import is_archive_record
@@ -2959,7 +2965,7 @@ def _record_shave_correction_if_shaved(
 #   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Layer-1 UUID primitive preserves exact-before-prefix resolution bracket leniency 8-hex invented-tail grace shave echoes and live-before-archive arbitration with the same tri-state and reused map. An explicit worker view threads into both prefix phases without a Context proof; exact live hits remain suspension-free. Hybrid load errors and caller-owned miss policy stay unchanged; M20's marker partition and call site are untouched.,
+#   comment=Layer-1 UUID primitive preserves exact-before-prefix resolution bracket leniency 8-hex invented-tail grace shave echoes and live-before-archive arbitration with the same tri-state and reused map. One view threads through carried marker membership both prefix phases and exact-archive shave arbitration without a worker Context proof or an await; private maps retain their own computation. Hybrid load errors and caller-owned miss policy stay unchanged.,
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
@@ -3015,8 +3021,8 @@ def resolve_uuid_like_node_handle(
     ``key_prefix`` threads to the kernel for the slice-group ``'grp-'`` case;
     the exact-hit check honors it too. (The slice-group id resolver does NOT
     use this wrapper -- it matches the config map, not the nodes cache.)
-    An explicit worker ``view`` reaches both prefix phases unchanged; the
-    exact-hit path does not consult it or add a suspension.
+    One ``view`` reaches the marker partition, both prefix phases and shave
+    arbitration; exact live hits remain synchronous and suspension-free.
     """
     if nodes_by_id is None and client is None:
         raise ValueError(
@@ -3045,11 +3051,10 @@ def resolve_uuid_like_node_handle(
     # falls through). Pure pass-through for every other input shape.
     supplied_uuid = unwrap_bracketed_uuid_handle(supplied_uuid)
 
-    # The live/archive partition, computed ONCE per call from the record
-    # marker -- never from the operation context (E39).  Empty when the map
-    # is live-only (the common case), which keeps the kernel call
-    # byte-identical to before archives existed.
-    archive_keys = _archive_keys_of(nodes_by_id)
+    # The E39 marker partition comes from this ONE view's carried archive
+    # facts, or the caller-private map's kernel; never from operation context
+    # or overlay visibility. The resolver carries synchronously, never awaits.
+    archive_keys = _archive_keys_of(nodes_by_id, view=view)
 
     # 2. EXACT hit over the LIVE partition -- position unchanged (before any
     # prefix work).  Rev 2 §4.4.2 steps 2(a)/3: an archive record's key is
@@ -3108,8 +3113,8 @@ def resolve_uuid_like_node_handle(
                 # mode: a read serves the archive after its total live miss,
                 # and a write/parent/export/sink/purge context stays
                 # unresolved so the site's archive-aware miss refuses it.
-                # The side-effect-free test answers from the map's archive
-                # partition when the map carries one, else from the store;
+                # The side-effect-free test reads this view's carried marker
+                # directory (a private map keeps its kernel), else the store;
                 # the re-run request stays the GATE's job, in the archive
                 # phase only.  The discard leaves the live phase UNRESOLVED
                 # -- the primitive continues (universe 'auto' falls through
@@ -3117,7 +3122,7 @@ def resolve_uuid_like_node_handle(
                 # unresolved there).
                 from ..archive_context import is_exact_archived_id
 
-                if is_exact_archived_id(supplied_uuid, nodes_by_id):
+                if is_exact_archived_id(supplied_uuid, nodes_by_id, view=view):
                     resolved = None
             if resolved:
                 _record_shave_correction_if_shaved(

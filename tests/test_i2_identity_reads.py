@@ -119,6 +119,9 @@ def test_i2_identity_directory_keeps_case_grace_prefix_filter_and_ap_arbitration
             assert nexus.node_identity(uid, v.nodes_by_id) == expected
 
 
+# R11's real-store fixture must register before isolated_registry takes its snapshot.
+from workflowy_mcp import archive_store as _i4_archive_family_registration  # noqa: F401
+
 @pytest.mark.parametrize("origin", ["uuid", "ap", "record", "symbol-record", "generic", "reserve"])
 def test_i2_identity_async_fronts_install_before_sync_query(monkeypatch, isolated_registry, origin):
     """Heavy misses carry on a worker before the reached synchronous consumer."""
@@ -138,7 +141,8 @@ def test_i2_identity_async_fronts_install_before_sync_query(monkeypatch, isolate
         from workflowy_mcp.coherence import admission
         from workflowy_mcp import archive_store
         monkeypatch.setattr(admission, "require_cache_identity_proof", AsyncMock())
-        monkeypatch.setattr(archive_store, "get_archive_store", lambda: SimpleNamespace(all_ap_cores=lambda: {}))
+        empty_store = archive_store.ArchiveStore(folder_provider=lambda: None)
+        monkeypatch.setattr(archive_store, "get_archive_store", lambda: empty_store)
         observed = []
         for name in ("_resolve_uuid_with_prefix_fallback", "resolve_uuid_from_anchor_point", "node_identity"):
             real = getattr(nexus, name)
@@ -186,10 +190,10 @@ def test_i2_prepare_identity_private_map_does_not_index_pinned_view(isolated_reg
 
 @pytest.mark.parametrize("origin", ["uuid", "generic"])
 @pytest.mark.parametrize("bracketed", [False, True])
-def test_i2_exact_live_uuid_needs_no_identity_or_suspension(
+def test_i2_exact_live_uuid_installs_archive_dependency_without_suspension(
     monkeypatch, isolated_registry, origin, bracketed,
 ):
-    """Cold exact keys must reach a write's serialization hold as before I2."""
+    """M20 installs same-view marker dependencies without suspending an exact hit."""
     from workflowy_mcp import server
 
     v = view([{"id": UUID_A, "name": "A"}])
@@ -212,7 +216,11 @@ def test_i2_exact_live_uuid_needs_no_identity_or_suspension(
                 resolved, nodes = await server._resolve_generic_node_handle_with_cache(candidate, label="fixture")
                 assert resolved == UUID_A and nodes is v.nodes_by_id
             assert not yielded, "an exact live UUID hit introduced an observable suspension"
-            assert ci.installed_facts(v, "identity") is None
+            archive = ci.installed_facts(v, "archive")
+            identity = ci.installed_facts(v, "identity")
+            assert archive is not None and identity is not None
+            assert "identity" in ci._FAMILIES["archive"].depends
+            assert UUID_A in identity.membership and UUID_A not in archive.marked_ids
 
     asyncio.run(scenario())
 

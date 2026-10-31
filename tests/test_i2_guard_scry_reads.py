@@ -56,11 +56,10 @@ async def query(client, origin, handle=TARGET_ROOT):
 def arrange(monkeypatch, meter, phase):
     monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
 
-    def attributed_archive_keys(nodes):
-        # The scan is neither removed nor mocked: this is precisely I4's
-        # unchanged M20, separated from the work this leg owns.
+    def attributed_archive_keys(nodes, *, view=...):
+        # Real carried M20, never a stub; private callers keep their kernel.
         with meter.phase(phase + ":I4:M20"):
-            return _ARCHIVE_KEYS(nodes)
+            return _ARCHIVE_KEYS(nodes, view=view)
 
     monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
 
@@ -110,7 +109,7 @@ def test_i2_guard_and_scry_flat_across_account_doubling(monkeypatch, isolated_re
             assert_scoped(carried)
             for phase in ("same", "after"):
                 attributed = meter.phase_counts(phase + ":I4:M20")
-                assert attributed["map_iter"] == (len(base.nodes_by_id) if origin == "add" else 0)
+                assert attributed["map_iter"] == 0
                 assert attributed["row_iter"] == attributed["account_copies"] == 0
             shapes.append((same, carried, meter.phase_counts("patch")))
     assert shapes[0] == shapes[1]
