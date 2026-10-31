@@ -224,22 +224,31 @@ def test_i2_export_worker_explicit_view_empty_context_and_no_fresh_build(monkeyp
 
 @pytest.mark.parametrize("origin", ["peek", "point", "ancestors", "complete", "description"])
 def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, isolated_registry, origin):
-    """Actual fronts, with their not-yet-routed handle prelude isolated.
+    """Actual resolver + metric fronts; unchanged M20 executes in I4's phase.
 
-    This is not a claim that M20-M22 are finished: the boundary resolver is a
-    lookup double here, while separate existing tests retain its reply policy.
+    No resolver is a lookup double. A real UUID root also reaches the typed
+    completion boundary without bypassing its handle grammar. M20 is counted
+    separately by name, never silently stubbed out or claimed solved by I2.
     """
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from coherence_harness import make_boundary_capable
     from workflowy_mcp import server, node_child_counts
+    from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
 
     meter = Meter()
     with meter.active(monkeypatch):
         source = account_rows(80)
         source[1] = {**source[1], "name": "Requested subtree #dock"}
+        root = "2222aaaa-1111-4111-8111-111111111111"
+        source = [dict(row) for row in source]
+        for row in source:
+            if row["id"] == TARGET_ROOT:
+                row["id"] = root
+            if row.get("parent_id") == TARGET_ROOT:
+                row["parent_id"] = root
         base = make_view(source)
         ci.index_facts(base, "sizes")
         ci.index_facts(base, "identity")
@@ -251,18 +260,18 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         monkeypatch.setattr(server, "_rate_limiter", None)
         monkeypatch.setattr(server, "get_ws_connection", lambda: (None, None))
         monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["dock"], [], None, {})))
-        async def lookup_with_cache(handle, **kw):
-            return handle, current_operation_cache().nodes_by_id
-        monkeypatch.setattr(server, "_resolve_generic_node_handle_with_cache", lookup_with_cache)
-        monkeypatch.setattr(server, "_resolve_generic_node_handle", AsyncMock(side_effect=lambda handle, **kw: handle))
-        monkeypatch.setattr(server, "_resolve_mutation_region_handle", AsyncMock(side_effect=lambda handle, **kw: handle))
+        archive_keys = nexus._archive_keys_of
+        def attributed_archive_keys(nodes):
+            with meter.phase("I4:M20"):
+                return archive_keys(nodes)
+        monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
         monkeypatch.setattr(server, "_read_live_node_note", AsyncMock(return_value=(None, "body")))
         @asynccontextmanager
         async def held(**kw):
             yield
         monkeypatch.setattr(server, "mutation_region_locks", held)
         client.complete_node = AsyncMock(return_value=SimpleNamespace(
-            id=TARGET_ROOT, name="Requested subtree #dock", cp=True, completedAt=1, modifiedAt=1))
+            id=root, name="Requested subtree #dock", cp=True, completedAt=1, modifiedAt=1))
 
         def observe(fn, family):
             def scoped(*args, **kw):
@@ -282,24 +291,28 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         async def scenario():
             async with cache_operation_boundary(client, "i2:front"):
                 if origin == "peek":
-                    answer = await server._anchor_dock_peek_impl(TARGET_ROOT, detail="full")
+                    answer = await server._anchor_dock_peek_impl(root, detail="full")
                     assert answer["root_metrics"]["child_count"] == 3
                 elif origin == "point":
-                    answer = await server._anchor_point_read_impl(TARGET_ROOT)
+                    answer = await server._anchor_point_read_impl(root)
                     assert "▸3" in answer
                 elif origin == "ancestors":
                     answer = await server._node_ancestors_impl("target-a", markers=False, detail="full")
                     assert len(answer["rows"]) == 3
                 elif origin == "description":
-                    answer = await server._anchor_dock_get_description_impl(TARGET_ROOT)
+                    answer = await server._anchor_dock_get_description_impl(root)
                     assert "child docks: 0" in answer and "▸3" in answer
                 else:
-                    answer = await server._node_set_completion_impl(TARGET_ROOT, completed=True)
+                    answer = await server._node_set_completion_impl(root, completed=True)
                     assert answer["child_count"] == 3
         with meter.phase("front"):
             asyncio.run(scenario())
         assert_scoped(meter.phase_counts("body"))
         assert_scoped(meter.phase_counts("front"))
+        attributed = meter.phase_counts("I4:M20")
+        assert attributed["map_iter"] >= len(after.nodes_by_id)
+        assert attributed["map_iter"] % len(after.nodes_by_id) == 0
+        assert attributed["row_iter"] == attributed["account_copies"] == 0
         for name in (ci.TOPOLOGY, "counts"):
             assert meter.patch_threads[name]
             assert loop_thread not in meter.patch_threads[name], name

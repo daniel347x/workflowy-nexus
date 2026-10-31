@@ -14238,7 +14238,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@create_note_session,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Attribute tags are ONE per attribute (family encoding): when local_postfix / favorite_postfix WORDS are given, _attribute_tags emits <SEP><word> variants as SEPARATE tags appended to EACH anchor/session tag only (NOT extra_tags) -- #wfy-ns--local and/or #wfy-ns--fav -- producing a LOCAL anchor (hidden from list_anchors, still a descendants boundary) and/or a FAVORITE anchor (the dock.list ⭐ shortlist); neither word -> the bare tag, byte-for-byte the prior behavior. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.,
+    #   comment=Creates one plain tagged note via ETCH after the existing placement guard reads only the parent's ancestor chain from the loop-proved view map. Private exports retain their raw-id normalization. Attribute tags missing-parent errors mapped warnings ETCH payloads and returned metadata stay unchanged; no account-map copy for a pinned export.,
     # ]
     async def create_note_session(
         self,
@@ -14272,6 +14272,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Caller is responsible for resolving ``parent_uuid`` and ``session_tags``
         (from the live extension config) BEFORE calling, and for ensuring
         ``description`` does not contain the literal words "note session".
+        The placement guard borrows the exact view map and reads one ancestry
+        path; a private export keeps its original raw-id map computation.
         """
         from ..f8_slice_policy import POSTFIX_SEP  # local import (load-cycle safety)
 
@@ -14342,7 +14344,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # normal case for a plain note-sessions parent -- is allowed silently.
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
+        from ..cache_index import pinned_view
+
+        view = pinned_view(all_nodes)
+        nodes_by_id = view.nodes_by_id if view is not None else {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
         # Fail CLOSED if the parent isn't in the cache: the map-state guard
@@ -14388,7 +14393,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded nodes/note_file/content capture keeps placement XOR naming provenance and fresh-root tag policy; the optional default-None fresh_root_hold is forwarded unchanged to ETCH's recursion hook and this intermediate method acquires nothing itself.,
+    #   comment=Guarded capture borrows the loop-proved export map for parent resolution and its ancestor-only placement guard; directory-consuming handles await heavy identity while an exact live key does not suspend. Private raw-id computation XOR naming provenance ETCH fresh-root holds tags mapped warnings and replies stay unchanged; no account-map copy for a pinned export.,
     # ]
     async def add_to_anchor(
         self,
@@ -14507,7 +14512,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
+        from ..cache_index import pinned_view
+
+        view = pinned_view(all_nodes)
+        nodes_by_id = view.nodes_by_id if view is not None else {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
         # Resolve the parent handle via the shared UUID-OR-AP-ID helper: the
@@ -14530,6 +14538,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # is a valid capture parent, exactly like passing its raw UUID); a
         # confirm-it-lives-in-the-named-anchor guard is a deferred [ap:APCHILD]
         # enhancement, deliberately NOT gating capture here.
+        await prepare_identity_for_read(nodes_by_id, uuid_candidate=parent_uuid)
         _handle = resolve_uuid_or_anchor_point_handle(parent_uuid, nodes_by_id)
         if _handle.get("resolved_uuid") and _handle["resolved_uuid"] != parent_uuid:
             log_event(
@@ -14692,7 +14701,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@update_note_session,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Edit an existing anchor: rename its TOPIC and/or replace its DESCRIPTION (note). The rename runs the ONE protected-name composer on ONE live snapshot (never a stale cache name): supplied trailing #tags or an added/changed leading [ap:] handle are loud errors; existing tags + AP-ID are preserved automatically. Refuses non-anchor nodes via the ONE shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) is editable exactly like a global one (locality only hides it from list_anchors, never from editing). Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.,
+    #   comment=Edits an anchor using the loop-proved export map without an account copy; an exact target is a direct lookup and a nonexact handle prepares identity before the shared resolver. Private raw-id maps protected live-snapshot renames tag/AP preservation anchor checks mapped warnings and replies remain unchanged; no disk reconciliation.,
     # ]
     async def update_note_session(
         self,
@@ -14768,7 +14777,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
+        from ..cache_index import pinned_view
+
+        view = pinned_view(all_nodes)
+        nodes_by_id = view.nodes_by_id if view is not None else {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
         node = nodes_by_id.get(node_id)
@@ -14785,6 +14797,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # this tool mutates Workflowy); only a fully-unresolved UUID falls
             # through to the AP-ID leg. Tri-state shape is Layer-1-identical, so
             # _anchor_uuid_cache_miss_error is unchanged.
+            await prepare_identity_for_read(nodes_by_id, uuid_candidate=node_id)
             _handle = resolve_uuid_or_anchor_point_handle(node_id, nodes_by_id)
             _resolved = _handle.get("resolved_uuid")
             if _resolved:
@@ -15050,7 +15063,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path. Chain-1 W4 (F5): in a SINK operation (output_file) whose root names a visible archived node, the total-miss fall-through RAISES the §5.3.2 archived_node_read_only refusal before the exporter — never the historical zero-node file-mode success with no file; non-sink reads keep today's flow (the fallback re-run serves archived roots).,
+    #   comment=SCRY borrows the loop-proved map for its lookup prelude and reads the requested subtree through the scoped export. Nonexact handles prepare heavy identity before the shared resolver; private raw-id exports keep their own computation. Root note size-reserved descendant prefix preview-before-depth behavior node_count sink/archive errors and output bytes stay unchanged.,
     # ]
     async def workflowy_scry(
         self,
@@ -15066,6 +15079,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         size/depth limits restrict descendants, never omit the root note.
         File exports keep the existing children-only terrain layout while
         retaining the root note separately via the shared bulk exporter.
+        The read prelude borrows the pinned map; only a directory-consuming
+        nonexact handle needs an identity demand before the scoped export.
         """
         logger = _ClientLogger()
 
@@ -15082,9 +15097,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # we do not pre-empt genuine staleness here).
         try:
             _scry_export = await self.export_nodes(node_id=None, use_cache=True)
-            _scry_nodes_by_id = {
+            _scry_nodes = _scry_export.get("nodes", []) or []
+            from ..cache_index import pinned_view
+
+            _scry_view = pinned_view(_scry_nodes)
+            _scry_nodes_by_id = _scry_view.nodes_by_id if _scry_view is not None else {
                 n.get("id"): n
-                for n in (_scry_export.get("nodes", []) or [])
+                for n in _scry_nodes
                 if n.get("id")
             }
         except Exception:  # noqa: BLE001
@@ -15097,6 +15116,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # the exact-hit and empty-cache cases, so we see only uuid_prefix /
             # anchor_point / ambiguous / unresolved here. Shape is Layer-1-
             # identical, so the miss-error + candidates handling is unchanged.
+            await prepare_identity_for_read(_scry_nodes_by_id, uuid_candidate=node_id)
             _scry_handle = resolve_uuid_or_anchor_point_handle(node_id, _scry_nodes_by_id)
             _scry_resolved = _scry_handle.get("resolved_uuid")
             if _scry_resolved:
