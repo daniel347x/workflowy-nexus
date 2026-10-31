@@ -773,7 +773,8 @@ def test_beacon_snippet_8hex_prefix_snippets_same_bytes_as_full_uuid(monkeypatch
     async def fake_export_nodes_impl(client, node_id=None, use_cache=True, force_refresh=False):
         return {"nodes": fixture_nodes}
 
-    async def fake_extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10):
+    async def fake_extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10, *, view=None):
+        assert view is None, "private export list must not acquire a pinned view"
         return {
             "success": True,
             "snippet": f"SOURCE of {beacon_node['name']}",

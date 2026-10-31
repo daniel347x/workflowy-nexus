@@ -456,17 +456,19 @@ def test_render_symbols_resolution_runs_off_the_event_loop(tmp_path, monkeypatch
 def test_snippet_extraction_runs_off_the_event_loop(tmp_path, monkeypatch):
     _path, _ids, nodes = _one_file_fixture(tmp_path, names=("alpha",))
     client = _install(monkeypatch, nodes)
-    seen = []
+    seen, views = [], []
     real = acn.WorkFlowyClientNexus.get_code_snippet_for_resolved_node
 
     async def recording(self, *args, **kwargs):
         seen.append(threading.current_thread() is threading.main_thread())
+        views.append(kwargs.get("view"))
         return await real(self, *args, **kwargs)
 
     monkeypatch.setattr(type(client), "get_code_snippet_for_resolved_node", recording)
     out = asyncio.run(dispatch_operation(srv.build_beacon_registry(), "snippet", {"source_handle": "alpha"}))
     assert isinstance(out, str) and "def alpha" in out
     assert seen == [False]
+    assert views == [None]
 
 
 def test_sync_node_writer_runs_off_the_loop_inside_the_lease(tmp_path, monkeypatch):

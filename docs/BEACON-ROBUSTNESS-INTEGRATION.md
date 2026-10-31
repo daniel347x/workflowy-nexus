@@ -158,7 +158,7 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 
 ## Current protected-definition measurements
 
-Re-measured statically from NEXUS `f984c2d` plus the I2 Leg 8 working bytes,
+Re-measured statically from NEXUS `d987752` plus the I2 Leg 9 working bytes,
 including all seven previously drifted acn coordinates, with
 `tests/test_cut_2b_fences.definition_record`: source text is
 parsed directly, with no product import. Ranges are coordinates, never identity;
@@ -171,11 +171,11 @@ this table names, and re-measure before concluding that a byte differs.
 |---|---|---|
 | acn._prepare_carto_source_file | 6621–6642 | `8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed` |
 | acn._plan_carto_file_refresh | 6731–6900 | `422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03` |
-| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 17179–17993 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
-| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 18157–19059 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
+| acn.WorkFlowyClientNexus.refresh_file_node_beacons | 17193–18007 | `ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293` |
+| acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync | 18171–19073 | `025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e` |
 | acn._detect_duplicate_source_beacon_ids | 5637–5641 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
 | acn._apply_beacon_from_node_data | 7830–7909 | `ae0412e5e8117da2e2d0fa837051fde3d73977fa768e229f08ad25e92905a4c2` |
-| acn.WorkFlowyClientNexus.update_beacon_from_node | 18002–18047 | `3be693d12d814d8caf3e3c6b4753737a8f0b04236b16ca3ad2ed0a82d60b6137` |
+| acn.WorkFlowyClientNexus.update_beacon_from_node | 18016–18061 | `3be693d12d814d8caf3e3c6b4753737a8f0b04236b16ca3ad2ed0a82d60b6137` |
 | srv._carto_task_terminal_payload | 11498–11597 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
 | srv._handle_refresh_file_node | 3081–3258 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
 | srv._carto_terminal_payload_data | 11606–11676 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |

@@ -42,14 +42,14 @@ def mark_snippet_error(error, *, file_path=None, beacon_id=None, cause=None, res
 #   id=beacon-snippet@resolved_snippet_errors,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Exception-only adapter for the permitted resolved-node extraction seam; preserves its error types and candidates while marking resolved identity so later content or infrastructure failure cannot become a UUID miss or suppression-list lookup.,
+#   comment=Exception-only resolved-node adapter forwards the caller's view operand unchanged; preserves error types and candidates while marking resolved identity so extraction failure cannot become a UUID miss or suppression-list lookup.,
 # ]
 def resolved_snippet_errors(function):
-    """The resolved-node method is the boundary, not a handle resolver wrapper."""
+    """Forward the caller's view; mark errors at the resolved-node boundary."""
     @wraps(function)
-    async def extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10):
+    async def extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10, *, view=None):
         try:
-            return await function(self, beacon_node_id, beacon_node, nodes_by_id, context)
+            return await function(self, beacon_node_id, beacon_node, nodes_by_id, context, view=view)
         except Exception as error:
             bid, _kind, _present = snippet_note_identity(beacon_node.get("note") or beacon_node.get("no") or "")
             raise mark_snippet_error(error, beacon_id=getattr(error, "source_extraction", {}).get("beacon_id", bid),
@@ -57,12 +57,12 @@ def resolved_snippet_errors(function):
     return extract
 
 
-def snippet_target(note, nodes_by_id, node, occurrence):
-    """Delegate cached twin evidence to U03; a cache line alone is never used."""
+def snippet_target(note, nodes_by_id, node, occurrence, *, view=None):
+    """Hand the caller's view to U03's twin witness; never prove it in a worker."""
     import nexus_map_codebase as source
     import beacon_obtain_code_snippet as snippets
     return snippets.snippet_target_from_note(note, occurrence=occurrence,
-                                             twin_witness=source._beacon_cache_twin_witness(nodes_by_id, node))
+                                             twin_witness=source._beacon_cache_twin_witness(nodes_by_id, node, view=view))
 
 
 def snippet_metadata_projection(metadata):

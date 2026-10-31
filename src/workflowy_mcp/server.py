@@ -20138,7 +20138,7 @@ def _render_symbols_tier_failures_markdown(failures: list[dict[str, str]]) -> st
 #   id=beacon-snippet@render-symbols-read-projection,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Projects independent Layer-4 reads into shadow render members, retaining typed failure rows and degraded source/findings while siblings continue; current disk anchors win over cache lines and the pinned cache is never mutated.,
+#   comment=Prepares sibling witnesses on the daemon loop and hands one explicit view to independent Layer-4 reads in the worker; shadow members retain typed failures and degraded findings while siblings continue. Disk anchors win and the pinned cache is never mutated.,
 # ]
 async def _apply_render_symbols_tier(
     final_subtree: dict[str, Any],
@@ -20162,6 +20162,8 @@ async def _apply_render_symbols_tier(
     failure row for the in-band WARNING section, including typed extraction
     evidence. Successful degraded reads keep their window plus a findings notice;
     disk-derived anchors take precedence over stale cached display lines.
+    Witness families are prepared on the daemon loop; the worker receives the
+    proven view as data, while a caller-private map keeps its own computation.
     """
     members: list[dict[str, Any]] = []
 
@@ -20172,6 +20174,19 @@ async def _apply_render_symbols_tier(
             _walk(child)
 
     _walk(final_subtree)
+
+    from .archive_context import is_archive_record
+    from .cache_index import pinned_view
+    from .client.api_client_nexus import prepare_beacon_witnesses
+
+    view = pinned_view(cache_by_id)
+    view = await prepare_beacon_witnesses(
+        cache_by_id,
+        [str(member.get("id")) for member in members
+         if (node := cache_by_id.get(str(member.get("id")))) is not None
+         and not is_archive_record(node)],
+        view=view,
+    )
 
     async def _read_all() -> "dict[str, Any]":
         reads: "dict[str, Any]" = {}
@@ -20189,7 +20204,7 @@ async def _apply_render_symbols_tier(
                 continue
             try:
                 reads[mid] = await client.get_code_snippet_for_resolved_node(
-                    mid, node, cache_by_id, 0
+                    mid, node, cache_by_id, 0, view=view
                 )
             except Exception as e:  # noqa: BLE001
                 reads[mid] = e

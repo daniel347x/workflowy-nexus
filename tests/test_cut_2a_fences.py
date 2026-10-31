@@ -525,6 +525,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_handle_bulk_materialize_markdown",
     # I2 Leg 8: exact-name witness-view handoff, independently pinned.
     "_acquire_single_beacon_q3_lease",
+    # I2 Leg 9: snippet-tier witness handoff; own pin and damage cell.
+    "_apply_render_symbols_tier",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1223,6 +1225,7 @@ BASE_PINS = {
     "server:algorithm:_beacon_map_refresh_impl": "5e5a2be30576e2899dc41e3c10b7a39990a69b974f90beff2a6d3aedc72161d5",
     "server:algorithm:_beacon_resolve_impl": "373247ed4c1581e108efb44e0466630463f83ac60593a89ac71fb176a7b2d3fa",
     "server:algorithm:_beacon_snippet_impl": "df1427b5ec40347f71e2e17b1b9e26c4e235671a84073141d4ea8e2d6e4e6a6d",
+    "server:algorithm:_apply_render_symbols_tier": "459a2abc279a2de9134b07bc3148d72db9b4fcc21278c921354a01589a7bd781",
     "server:algorithm:_beacon_sync_node_impl": "cd04627a55135fecbf83ec2c02afd05edf089ec2fef689a9e7d0291db82f7b64",
     "server:algorithm:_build_lens_stage0_snapshot": "5a9cb508266c933d9f994a6c96e74e4f79789014a9d352309e6250f2fc0d4860",
     "server:algorithm:_glimpse_estate_impl": "58ca4bc44d83cc7a58bd9e852fe96d7720c52cc4143718c4040f8cc0f33a5ed7",

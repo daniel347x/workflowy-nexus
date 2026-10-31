@@ -15690,7 +15690,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ beacon_get_code_snippet(self, beacon_node_id: str, context: int),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=The UUID snippet leg borrows only an exactly proven pinned live-list map and awaits identity only on a directory-consuming miss. Private live lists keep their own map; symbol/live-view handoff and the existing off-loop resolved-node extraction are unchanged.,
+    #   comment=The UUID snippet leg borrows the exactly proven live-list map and awaits identity only on a directory-consuming miss. After resolution it prepares the consumed sibling witnesses on the daemon loop and hands one view to off-loop Layer 4; private lists stay private and symbol resolution is unchanged.,
     # ]
     async def beacon_get_code_snippet(
         self,
@@ -15823,10 +15823,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # Layer-4 extraction reads and parses the source file synchronously:
         # run it OFF THE EVENT LOOP (NBBW follow-up) on a private loop in a
         # worker thread. Pure read; nothing to finish on cancellation.
+        view = await prepare_beacon_witnesses(
+            nodes_by_id, [beacon_node.get("id") or beacon_node_id], view=_snippet_view
+        )
         return await asyncio.to_thread(
             asyncio.run,
             self.get_code_snippet_for_resolved_node(
-                beacon_node_id, beacon_node, nodes_by_id, context
+                beacon_node_id, beacon_node, nodes_by_id, context, view=view
             ),
         )
 
@@ -15834,7 +15837,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 resolved-node extraction only: scoped BEACON headers and current U03 anchor/witness feed the single source reader; the same-name ordinal is computed only for Markdown while AST twin evidence stays intact. Own windows strategy findings and typed failures retain resolved identity; no cache reload or handle retry.,
+    #   comment=LAYER-4 resolved-node extraction uses the caller's explicit view for scoped sibling witnesses; no worker Context proof. Markdown ordinals and AST twin evidence feed the single source reader unchanged; windows findings and typed failures retain resolved identity with no reload or handle retry.,
     # ]
     @resolved_snippet_errors
     async def get_code_snippet_for_resolved_node(
@@ -15843,6 +15846,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         beacon_node: dict[str, Any],
         nodes_by_id: dict[str, dict[str, Any]],
         context: int = 10,
+        *,
+        view=None,
     ) -> dict[str, Any]:
         """Extract a code snippet for an ALREADY-RESOLVED Cartographer node.
 
@@ -15854,6 +15859,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         Header/result/error adapters delegate to beacon_snippet; a failure here
         is after identity resolution, never permission to retry the UUID text.
+        The daemon-loop caller hands witness facts as ``view``; None keeps the
+        caller-private computation without consulting a worker's copied Context.
         Only Markdown consumes a same-name ordinal; AST twin evidence is unchanged.
 
         Args:
@@ -16031,9 +16038,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 snippet_result = bos.get_snippet_data(  # type: ignore[attr-defined]
                     file_path, beacon_id or "", context,
                     target=snippet_target(note, nodes_by_id, beacon_node,
-                                          _compute_same_name_sibling_ordinal(nodes_by_id, beacon_node)
+                                          _compute_same_name_sibling_ordinal(nodes_by_id, beacon_node, view=view)
                                           if _BEACON_LANGUAGE_BY_EXT.get(Path(file_path).suffix.lower()) == "markdown"
-                                          else None))
+                                          else None, view=view))
             except Exception as e:  # noqa: BLE001
                 raise mark_snippet_error(NetworkError(
                     f"Failed to obtain snippet for beacon id {beacon_id!r} in file {file_path!r}: {e}"
@@ -16351,7 +16358,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # equals the disk document-order occurrence, so we pass it to
                 # the resolver to pick the exact duplicate instead of failing.
                 md_occurrence = _compute_same_name_sibling_ordinal(
-                    nodes_by_id, beacon_node
+                    nodes_by_id, beacon_node, view=view
                 )
                 try:
                     snippet_result = bos.get_snippet_for_md_path(  # type: ignore[attr-defined]
@@ -16520,6 +16527,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
+    #   comment=Keeps the symbol-resolution pipeline unchanged; after resolution the daemon loop borrows only its exactly proven live-list map and prepares sibling witnesses before handing one explicit view to Layer 4's private worker loop. Candidates-only and private lists keep their existing paths.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -16639,6 +16647,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if return_candidates_only:
             return outcome
         _resolved, target_id, nodes_by_id, requested_symbol_kind, node_to_file_path = outcome
+        from ..cache_index import pinned_view
+        view = pinned_view(all_nodes)
+        if view is not None:
+            nodes_by_id = view.nodes_by_id
         logger.info(
             "read_text_snippet_by_symbol: resolved symbol %r (kind=%r) to node %s",
             symbol,
@@ -16655,6 +16667,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # node. (Falls back to a bare {} node dict defensively; the ancestor
         # walk in L4 keys off nodes_by_id by id anyway.)
         # Layer-4 extraction (synchronous file read + parse) OFF THE EVENT LOOP.
+        view = await prepare_beacon_witnesses(nodes_by_id, [target_id], view=view)
         result = await asyncio.to_thread(
             asyncio.run,
             self.get_code_snippet_for_resolved_node(
@@ -16662,6 +16675,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 nodes_by_id.get(target_id) or {"id": target_id},
                 nodes_by_id,
                 context,
+                view=view,
             ),
         )
 
