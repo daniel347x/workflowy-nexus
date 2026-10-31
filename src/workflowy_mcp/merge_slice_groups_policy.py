@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from .f8_slice_policy import (
+    COLLECTOR_TOPOLOGY,
     build_stage1_base_tree,
     compute_lca_from_cache,
     slice_tag_variant_match,
@@ -43,6 +44,58 @@ from .f8_slice_policy import (
 )
 from .glimpse_since_policy import collect_leaf_branches
 from .client.api_client_core import _resolve_split_name_and_tags
+from .cache_index import TOPOLOGY, index_facts, pinned_view
+
+
+# @beacon[
+#   id=merge@children-kernel,
+#   role=_merge_children_kernel,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Private-map merge adjacency kernel: only parent_id counts and only truthy raw record ids enter the buckets before str conversion. Shared by coverage planner and collision reads; pinned reads use the carried SNAKE raw buckets instead.,
+# ]
+def _merge_children_kernel(cache_by_id):
+    """Keep merge's raw-record-id admission, including literal 'None'."""
+    children = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        nid = node.get("id")
+        if pid is not None and nid:
+            children.setdefault(str(pid), []).append(str(nid))
+    return children
+
+
+# @beacon[
+#   id=merge@children-for-read,
+#   role=_merge_children_for_read,
+#   slice_labels=mci-cache-index,slices,
+#   kind=ast,
+#   comment=Returns a request-local child query for merge readers. Exact pinned maps read only requested SNAKE raw buckets then apply merge's own record-id admission and optional priority-or-zero stable order; private maps retain their pure adjacency computation and workers receive the view explicitly.,
+# ]
+def _merge_children_for_read(cache_by_id, *, ordered=False, view=...):
+    """Own only demanded buckets; never normalize merge ids onto map keys."""
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    source = (index_facts(view, COLLECTOR_TOPOLOGY) if view is not None
+              else _merge_children_kernel(cache_by_id))
+    requested = {}
+
+    def children(parent):
+        if parent not in requested:
+            if view is None:
+                ids = list(source.get(parent, ()))
+            else:
+                ids = [str(nid) for key in source.get(parent, ())
+                       if (nid := cache_by_id[key].get("id"))]
+            if ordered:
+                def priority(cid):
+                    value = (cache_by_id.get(cid) or {}).get("priority")
+                    return value if isinstance(value, (int, float)) else 0
+                ids.sort(key=priority)
+            requested[parent] = tuple(ids)
+        return requested[parent]
+
+    return children
 
 # Re-export for convenience
 __all__ = [
@@ -133,7 +186,7 @@ def collect_effective_slice_leaf_ids(
 #   id=merge@compute-merge-full-cover,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A2: bottom-up coverage set -- the workhorse compute_merge_tag_plan calls. Returns the set of node ids B where EVERY visible TERMINAL leaf under B is in merged_leaf_ids (recursive). 'Visible' = NOT suppression-invisible (name_has_global_never_tag on the CHILD, root-exempt) and, when skip_completed=True, NOT completed (CHILD-only test, root-exempt) -- mirroring the Phase-3 HYDSUP hydration seals so a later render of the expand tag reproduces exactly the covered set. O(N) per start subtree; the children-by-parent index mirrors collect_subtree_ids' construction.,
+#   comment=A2 bottom-up merge coverage reads requested carried SNAKE raw buckets with merge's unchanged truthy record-id admission. Every visible terminal leaf must be merged; child-only suppression/completion seals and root exemptions remain. Private maps retain their own kernel and workers pass a view.,
 # ]
 def compute_merge_full_cover(
     cache_by_id: dict[str, dict[str, Any]],
@@ -142,6 +195,7 @@ def compute_merge_full_cover(
     global_never_stems: "set[str]",
     *,
     skip_completed: bool = True,
+    view=...,
 ) -> set[str]:
     """Bottom-up coverage set: node ids B where every visible terminal leaf
     under B is in ``merged_leaf_ids``.
@@ -151,19 +205,13 @@ def compute_merge_full_cover(
     ``skip_completed=True``, NOT completed.  Both tests are CHILD-ONLY
     (root-exempt), mirroring the Phase-3 hydration seals.
 
-    Pure; no I/O.  O(N) total.
+    Pure; no I/O. Pinned work is bounded by the requested start subtrees.
     """
-    # children index by parent_id
-    children_by_parent: dict[str, list[str]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        nid = node.get("id")
-        if pid is not None and nid:
-            children_by_parent.setdefault(str(pid), []).append(str(nid))
+    children_for = _merge_children_for_read(cache_by_id, view=view)
 
     def _visible_children(nid: str) -> list[str]:
         result: list[str] = []
-        for cid in children_by_parent.get(nid, []):
+        for cid in children_for(nid):
             child = cache_by_id.get(cid)
             if child is None:
                 continue
@@ -211,7 +259,7 @@ def compute_merge_full_cover(
 #   id=merge@compute-merge-tag-plan,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A7: the MERGE TAG PLANNER (Phases C+D+E of the goal spec). Given the merged leaf set + the LCA root (or top-level start_ids for vault-root), walks the cache top-down and locates the HIGHEST-LEVEL fully-covered branches (expand_nodes -- tagged once with tag+--expand) and the remaining uncovered merged leaves (plain_nodes -- tagged with just the tag). 'Highest-level' falls out by construction: full_cover is tested BEFORE descending; an expand node ends the walk beneath it. The PLANNER COMPLETENESS ASSERTION (A7) verifies every merged leaf ends up in (union of expand-covered sets) OR plain_nodes; on assertion failure the result carries spine_blockers naming any completed/global-never node(s) strictly between a start root and a blocked leaf (A6 diagnostics). Pure; no I/O.,
+#   comment=A7 merge tag planner uses requested carried SNAKE raw buckets with merge's own truthy record ids and priority-or-zero stable descendant order; top-level starts keep their UUID tie. Selects highest covered branches then plain leaves with unchanged completeness/blocker diagnostics; private maps and explicit worker views retain their own data.,
 # ]
 def compute_merge_tag_plan(
     cache_by_id: dict[str, dict[str, Any]],
@@ -222,6 +270,7 @@ def compute_merge_tag_plan(
     expand_postfix_word: str,
     global_never_expand_tags: "Iterable[str]" = (),
     skip_completed: bool = True,
+    view=...,
 ) -> dict[str, Any]:
     """Plan the tag operations (Phases C+D+E of the goal spec).
 
@@ -229,7 +278,7 @@ def compute_merge_tag_plan(
     start_ids: [...], root_is_vault_root: bool}`` or
     ``{ok: False, error: str, spine_blockers: [...]}``.
 
-    Pure; no I/O.
+    Pure; no I/O. Only requested parent buckets are ordered for pinned reads.
     """
     stems = normalize_global_never_stems(global_never_expand_tags)
 
@@ -261,23 +310,16 @@ def compute_merge_tag_plan(
         merged_leaf_ids,
         stems,
         skip_completed=skip_completed,
+        view=view,
     )
 
-    # children index by parent_id (for the merged_present + has-visible-child
-    # checks). Priority-sorted (stable: ties keep cache insertion order) so the
-    # plan's expand/plain node lists come out in Workflowy document order (A12).
-    children_by_parent: dict[str, list[str]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        nid = node.get("id")
-        if pid is not None and nid:
-            children_by_parent.setdefault(str(pid), []).append(str(nid))
-    for kids in children_by_parent.values():
-        kids.sort(key=_prio)
+    # A12 descendant order is stable priority-or-zero, NOT the UUID tie used
+    # for vault-root starts above. Raw record ids remain merge's own policy.
+    children_for = _merge_children_for_read(cache_by_id, ordered=True, view=view)
 
     def _visible_children(nid: str) -> list[str]:
         result: list[str] = []
-        for cid in children_by_parent.get(nid, []):
+        for cid in children_for(nid):
             child = cache_by_id.get(cid)
             if child is None:
                 continue
@@ -402,7 +444,7 @@ def compute_merge_tag_plan(
 #   id=merge@find-tag-family-collisions,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A3/A4: the Ruling-3 SAFETY CHECKER with the A3.2 CONGRUENT-RESIDUE rule folded INSIDE the walk. Walks every descendant of each start_id IGNORING global suppression (suppression must not hide a collision) and skipping completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS are invisible; an explicit start ROOT stays completion-exempt). For every node the name is split FIRST via the canonical _resolve_split_name_and_tags and the THREE regions are scanned INDEPENDENTLY (trailing NAME tags / non-trailing base NAME text / NOTE body) -- extract_node_tags dedupes name+note, which would let a congruent trailing copy hide a duplicate note/inline occurrence of the same tag (post-audit fix). A match is TOLERATED as congruent resume residue ONLY when the node is in planned_node_forms AND the matched tag equals the exact required form (target_tag | expand_form) AND sits in the trailing NAME region. Every base-NAME or NOTE occurrence, a wrong form, an unplanned node, or an unrelated family variant is NONCONGRUENT. Counting happens DURING the full walk (never from a capped report): returns {count (true noncongruent total), collisions (first max_rows rows, document order, each with a source field), truncated, congruent_count}. Pure; no I/O.,
+#   comment=A3/A4 collision checker reads requested carried SNAKE raw buckets with unchanged record-id admission and stable priority-or-zero order. Ignores suppression and skips completed descendants root-exempt; counts independent trailing NAME inline NAME and NOTE regions before report capping. Only the exact planned trailing form is congruent residue. Private maps retain their scoped kernel and workers pass their view.,
 # ]
 def find_tag_family_collisions(
     cache_by_id: dict[str, dict[str, Any]],
@@ -414,6 +456,7 @@ def find_tag_family_collisions(
     expand_form: "str | None" = None,
     skip_completed: bool = True,
     max_rows: int = 25,
+    view=...,
 ) -> dict[str, Any]:
     """Walk descendants of each start_id and find NONCONGRUENT target-family
     tag occurrences.
@@ -453,22 +496,7 @@ def find_tag_family_collisions(
     planned = dict(planned_node_forms or {})
     start_set = {str(s) for s in start_ids}
 
-    # children index (priority-sorted: collision rows come out in document
-    # order -- A12)
-    children_by_parent: dict[str, list[str]] = {}
-    for node in cache_by_id.values():
-        pid = node.get("parent_id")
-        nid = node.get("id")
-        if pid is not None and nid:
-            children_by_parent.setdefault(str(pid), []).append(str(nid))
-    for kids in children_by_parent.values():
-        kids.sort(
-            key=lambda cid: (
-                (cache_by_id.get(cid) or {}).get("priority")
-                if isinstance((cache_by_id.get(cid) or {}).get("priority"), (int, float))
-                else 0
-            )
-        )
+    children_for = _merge_children_for_read(cache_by_id, ordered=True, view=view)
 
     noncongruent: list[dict[str, Any]] = []
     congruent_count = 0
@@ -536,7 +564,7 @@ def find_tag_family_collisions(
                     "matched_tag": t,
                     "source": "note",
                 })
-        for cid in children_by_parent.get(nid, []):
+        for cid in children_for(nid):
             _walk(cid)
 
     for sid in start_ids:
@@ -560,7 +588,7 @@ def find_tag_family_collisions(
 #   id=merge@build-merge-overlay-cache,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A7: build an in-memory OVERLAY cache for the pre-mutation dry-run. Shallow dict-copy of the affected node entries with the planned tags appended to their NAMEs (rendered exactly as workflowy_add_tag would append them). The overlay is a full cache_by_id dict so build_stage1_base_tree can project against it identically. Pure; no I/O.,
+#   comment=A7 pre-mutation overlay owns only the requested simulation start subtrees for an exact pinned map, from carried SNAKE raw buckets; only tagged records are shallow-copied. Private input maps retain their own full copy. The private overlay projects through the existing Stage-1 engine with unchanged tag spelling and scoped results.,
 # ]
 def build_merge_overlay_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -568,15 +596,41 @@ def build_merge_overlay_cache(
     plain_nodes: "list[str]",
     target_tag: str,
     expand_postfix_word: str,
+    *,
+    start_ids=None,
+    view=...,
 ) -> dict[str, dict[str, Any]]:
     """Build an overlay cache with planned tags appended to node NAMEs.
 
-    Tags are appended as Workflowy-style trailing tags (`` #tag``), exactly
-    as ``workflowy_add_tag`` would append them.  The overlay is a full
-    ``cache_by_id`` dict (shallow copies of affected entries + the rest
-    verbatim) so ``build_stage1_base_tree`` can project against it.
+    Tags keep Workflowy's trailing spelling. An exact pinned source returns an
+    owned map only for ``start_ids`` and their SNAKE descendants; omitted starts
+    are inferred from planned nodes' connective root(s). A private source keeps
+    its full copy. Untagged records remain shared and immutable.
     """
-    overlay: dict[str, dict[str, Any]] = dict(cache_by_id)
+    if view is ...:
+        view = pinned_view(cache_by_id)
+    if view is None:
+        overlay: dict[str, dict[str, Any]] = dict(cache_by_id)
+    else:
+        children = index_facts(view, COLLECTOR_TOPOLOGY)
+        if start_ids is None:
+            planned = [*expand_nodes, *plain_nodes]
+            lca = compute_lca_from_cache(cache_by_id, planned)
+            start_ids = ([lca] if lca is not None else
+                         [chain[0] for uid in planned
+                          if (chain := _ancestor_chain_ids(cache_by_id, uid))])
+        overlay = {}
+        pending = list(start_ids)
+        while pending:
+            uid = pending.pop()
+            if uid in overlay or uid not in cache_by_id:
+                continue
+            overlay[uid] = cache_by_id[uid]
+            pending.extend(children.get(uid, ()))
+        # A private projection's stable ties depend on source-map insertion
+        # order, not DFS discovery. Restore that order for this scope only.
+        ranks = index_facts(view, TOPOLOGY).source_ranks
+        overlay = {uid: overlay[uid] for uid in sorted(overlay, key=ranks.__getitem__)}
     expand_tag_str = f"#{target_tag}{POSTFIX_SEP}{expand_postfix_word}"
     plain_tag_str = f"#{target_tag}"
 
@@ -611,7 +665,7 @@ def build_merge_overlay_cache(
 #   id=merge@simulate-merge-projection,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A7: run a PRE-MUTATION DRY-RUN projection of the generated family through build_stage1_base_tree over the overlay cache. Returns the projected NODE SET (spine + leaves). The caller compares this against the expected set (spine ∪ merged leaves) -- mismatch catches spine-blocked merges (A6), compiler bugs, and postfix-generation mistakes BEFORE a single tag is written. For the vault-root case (lca=None), simulates once per top-level start root and unions the node sets. Pure; no I/O.,
+#   comment=A7 pre-mutation dry-run projects the private scoped overlay through the existing Stage-1 engine; a pinned verification source instead forwards its explicitly prepared view. Unions each requested start root's spine-and-leaf set with unchanged root failures and projection error behavior; no whole-account copy.,
 # ]
 def simulate_merge_projection(
     overlay_cache: dict[str, dict[str, Any]],
@@ -624,6 +678,7 @@ def simulate_merge_projection(
     global_never_expand_tags: "Iterable[str]" = (),
     exclude_completed: bool = True,
     match_scope: str = "name_and_note",
+    view=...,
 ) -> "set[str] | None":
     """Dry-run: project the generated family from the overlay cache and
     return the node set.
@@ -634,6 +689,8 @@ def simulate_merge_projection(
     Returns the set of node ids in the projected tree, or ``None`` on
     projection failure (e.g. a root not in the overlay cache).
     """
+    if view is ...:
+        view = pinned_view(overlay_cache)
     all_node_ids: set[str] = set()
 
     for sid in start_ids:
@@ -649,6 +706,7 @@ def simulate_merge_projection(
                 exclude_completed=exclude_completed,
                 match_scope=match_scope,
                 boundary_predicate=None,
+                view=view,
             )
         except SliceProjectionInvariantError:
             return None
@@ -677,7 +735,7 @@ def simulate_merge_projection(
 #   id=merge@verify-merge-projection,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A3.4: POST-MUTATION VERIFICATION. After a fully-successful mutation, re-project the generated family from the (patched) cache via build_stage1_base_tree and compare the node set against expected (spine ∪ merged leaves). Returns {matched: bool, missing: [...], unexpected: [...]} so the orchestrator can gate persistence and emit the verification block (A12). Shares the comparison core with the dry-run (simulate_merge_projection). Pure; no I/O.,
+#   comment=A3.4 post-mutation verification projects the caller's fresh cache capture through the shared simulation and Stage-1 engine with an explicit prepared view for pinned data. Keeps exact matched/missing/unexpected facts and projection failures; never substitutes the pre-mutation map.,
 # ]
 def verify_merge_projection(
     cache_by_id: dict[str, dict[str, Any]],
@@ -691,6 +749,7 @@ def verify_merge_projection(
     global_never_expand_tags: "Iterable[str]" = (),
     exclude_completed: bool = True,
     match_scope: str = "name_and_note",
+    view=...,
 ) -> dict[str, Any]:
     """Post-mutation verification: re-project from the (patched) cache and
     compare the node set against ``expected_node_ids``.
@@ -707,6 +766,7 @@ def verify_merge_projection(
         global_never_expand_tags=global_never_expand_tags,
         exclude_completed=exclude_completed,
         match_scope=match_scope,
+        view=view,
     )
     if projected is None:
         return {

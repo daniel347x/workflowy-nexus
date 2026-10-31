@@ -21212,7 +21212,7 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=Merge orchestrator keeps effective-leaf algebra private dry-run mutation and verification ordering. Prepares carried SNAKE topology before the live per-group Stage-1 projections; private overlay simulations retain their own computation and reply bytes.,
+#   comment=Merge orchestrator prepares carried selection and raw SNAKE merge buckets before their consuming phases. Builds only the requested private simulation subtrees and prepares the fresh post-mutation capture before verification; effective-leaf algebra comparator policies Q4 order and reply bytes remain unchanged.,
 # ]
 async def _merge_slice_groups(
     *,
@@ -21473,6 +21473,7 @@ async def _merge_slice_groups(
         }
 
     # ---- STEP 6: PHASES D+E -- the tag plan ---------------------------------
+    await prepare_collector_topology(cache_by_id)
     plan_result = compute_merge_tag_plan(
         cache_by_id,
         merged,
@@ -21538,6 +21539,7 @@ async def _merge_slice_groups(
         plain_nodes,
         spec.tag,
         _pf_auto,
+        start_ids=start_ids,
     )
 
     # Expected node set: spine + merged leaves.  Build the spine: the minimal
@@ -21662,6 +21664,7 @@ async def _merge_slice_groups(
                 "error": f"post-mutation cache rebuild failed: {e}",
             }
         else:
+            await prepare_selection_topology(cache_by_id)
             verify_result = verify_merge_projection(
                 cache_by_id,
                 start_ids,
@@ -33491,7 +33494,7 @@ def _merge_persist_report_failure(
 #   role=⚡ _merge_persist_lens_impl(params),
 #   slice_labels=nexus--mcp-api,nexus--tags,nexus--config,slices,
 #   kind=ast,
-#   comment=Recursive LensSpec merge persistence orchestrator awaits the T1 snapshot's carried selection family before synchronous atom evaluation and materialization borrow that exact map. Keeps the shipped preflight plan-simulate-Q4-fresh-verify compiler and T2 config identity check with unchanged atomic create/reuse outcomes.,
+#   comment=Recursive LensSpec merge persistence borrows the exact T1 pinned map and awaits carried selection and raw merge buckets only at their consuming phases. Its overlay owns the simulation subtree; verification prepares a fresh post-mutation capture. Keeps the plan-simulate-Q4-fresh-verify order and T2 config create/reuse identity outcomes.,
 # ]
 async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     from .tag_purge_policy import normalize_base_tag_family
@@ -33570,7 +33573,9 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         exempt_group_id=(str(exact_t1.get("id") or "") if exact_t1 else None),
     )
 
-    cache_t1 = dict(snapshot.cache_by_id)
+    cache_t1 = (snapshot.cache_by_id if pinned_view(snapshot.cache_by_id) is not None
+                else dict(snapshot.cache_by_id))
+    await prepare_collector_topology(cache_t1)
     plan = compute_merge_tag_plan(
         cache_t1,
         effective_leaf_ids,
@@ -33607,7 +33612,8 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     overlay = build_merge_overlay_cache(
-        cache_t1, expand_nodes, plain_nodes, target_tag, postfix_words[0]
+        cache_t1, expand_nodes, plain_nodes, target_tag, postfix_words[0],
+        start_ids=[root_uuid],
     )
     dry_run_ids = simulate_merge_projection(
         overlay,
@@ -33671,6 +33677,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     fresh_cache = _current_cache_by_id()
+    await prepare_selection_topology(fresh_cache)
     verified = verify_merge_projection(
         fresh_cache,
         [root_uuid],

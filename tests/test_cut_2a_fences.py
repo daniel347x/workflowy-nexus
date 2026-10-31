@@ -1207,7 +1207,7 @@ BASE_PINS = {
     "server:algorithm:_glimpse_read_modal": "0bc98e504ec639eb046f414106a3b64eb2e924ee0353d87b67f001b1a563731a",
     "server:algorithm:_handle_compile_slice_search": "ff0c2516fc6e88cdfc3f6dc074171a88bf5a647a220add2b2b8a301c12265af0",
     "server:algorithm:_handle_resolve_node_titles": "8ccaa03e746b43211d6023ecfb9b8b52a62909283b9b94bace91616becb9030f",
-    "server:algorithm:_merge_slice_groups": "429d07565bd3a5f3d6c8fe0d07127c6d293545fad8a33eaae1d09693819dc96d",
+    "server:algorithm:_merge_slice_groups": "e8176ef5c169c1b0d8c4e5f862f9bc74dc8a722d6335a4bba176fc9a6c9e3f95",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "9a89602d98859e61405679a9de5c8a910f4a26ffd3ea55edf034e080b0bc4c3a",
     "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",
     "server:algorithm:_resolve_generic_node_handle_with_cache": "5e260520689fd03a83d80453ec484cd30c971df4d9839b421a6467cb8766600d",
@@ -1229,7 +1229,7 @@ BASE_PINS = {
     "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
-    "server:algorithm:_merge_persist_lens_impl": "8c7073454c3165bcb0b97e5aea347eec6ee2bb7a04044edbe885edf2b1b17f8d",
+    "server:algorithm:_merge_persist_lens_impl": "db05a76660ab570fb0ee3578bdfce93fd7d91a0eae78e956cd5eede67e1c95f2",
     "server:algorithm:_project_render_lens_from_cache": "8b1a2311f6f17f88247f014d1de1f54c7cb50606f258bad833fe2c1a83ac14b5",
     "server:algorithm:_node_search_impl": "8fcbc44a532ccdc187e59f24ad2d30b72d53789d26d2a037bda29cade68d1494",
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
