@@ -4602,7 +4602,7 @@ def prune_collapsed_leaf_zombies(
 #   id=f8policy@build-stage1-base-tree,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=The shared Stage-1 slice funnel: predicate selection over carried SNAKE child buckets then the existing expansion plan hydration and zombie prune. Forwards an explicit view to Phase 1; every Phase-1 completion boundary and global suppression seal remains enforced by Phase 3. Returns the unchanged tree plan and prune metadata before Stage 2.,
+#   comment=The shared Stage-1 slice funnel forwards the same explicit view to both carried SNAKE selection and Phase-3 hydration before zombie pruning. Every completion boundary and global suppression seal remains enforced; tree plan and prune metadata are unchanged before Stage 2.,
 # ]
 def build_stage1_base_tree(
     cache_by_id: dict[str, dict[str, Any]],
