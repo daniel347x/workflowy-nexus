@@ -368,3 +368,36 @@ def test_i4_old_overlay_account_walk_and_uuid_sort_mutants_are_red(corpus, monke
     assert archives._lookup_uuid(facts, NESTED[:8], exact_only=False) == NESTED
     with pytest.raises(AssertionError):
         assert calls == []
+
+
+def test_i4_standalone_store_reuses_marker_facts_and_scan_mutant_is_red(corpus, monkeypatch):
+    folder, _store = corpus
+    # A separately constructed injected store keeps its own archive answers,
+    # but must not introduce another per-call walk of the handed live view.
+    private_store = archives.ArchiveStore(folder_provider=lambda: str(folder))
+    samples = []
+    for leaves in (30_000, 60_000):
+        gauge = Meter()
+        with monkeypatch.context() as mp, gauge.active(mp):
+            view = make_view([*account_rows(leaves), _rec("parent")])
+            private_store.footprint_for(view)
+            gauge.reset()
+            with gauge.phase("same-private-store"):
+                assert private_store.lookup(NESTED[:8], "uuid", live_view=view) == NESTED
+            query = gauge.phase_counts("same-private-store")
+            assert query["map_lookup"] < 200
+            assert query["map_iter"] < 200
+            samples.append(query)
+    assert samples[0] == samples[1]
+    actual = archives._compose_archive
+    def old_marker_scan(store, view, deps, *, markers=None):
+        return actual(store, view, deps, markers=None if store is private_store else markers)
+    monkeypatch.setattr(archives, "_compose_archive", old_marker_scan)
+    gauge = Meter()
+    with gauge.active(monkeypatch):
+        view = make_view([*account_rows(512), _rec("parent")])
+        private_store.footprint_for(view)
+        with gauge.phase("mutant"):
+            assert private_store.lookup(NESTED[:8], "uuid", live_view=view) == NESTED
+        with pytest.raises(AssertionError):
+            assert gauge.phase_counts("mutant")["map_lookup"] < 200

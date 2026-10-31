@@ -750,18 +750,20 @@ class ArchiveStore:
         """Read the registered footprint, without constructing an overlay.
 
         Stand-alone injected stores retain the same pure composition over
-        their own corpus; only the ONE production store uses the registry.
-        Neither path keeps another footprint/overlay cache.
+        their own corpus, borrowing the view's marker partition from the
+        same registered family rather than rescanning live records. Neither
+        path keeps another footprint/overlay cache.
         """
         from .cache_index import index_facts
 
         self.ensure_loaded()
+        indexed = index_facts(live_view, "archive")
         if self is get_archive_store():
-            return index_facts(live_view, "archive")
+            return indexed
         return _compose_archive(self, live_view, {
             "identity": index_facts(live_view, "identity"),
             ARCHIVE_TOPOLOGY: index_facts(live_view, ARCHIVE_TOPOLOGY),
-        })
+        }, markers=(indexed.marked_ids, indexed.marked_directory))
 
     def _resolve_parent_target(
         self,
