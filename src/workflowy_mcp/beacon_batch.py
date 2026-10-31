@@ -260,7 +260,7 @@ def compact_sync_result(result):
 #   id=beacon-batch@run-beacon-batch,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Ordered tags ledger keeps target-local plans and existing per-file Q3/atomic admission; after all rows run each resolved canonical file is read and observed once for final full findings and row-local subsets; analysis errors stay data and leases outlive commit workers.,
+#   comment=Ordered tags ledger borrows only the exact pinned cache map prepares directory-consuming root resolution and hands its view explicitly into the item-resolution worker; private maps keep their own computation. Target-local plans Q3/atomic admission final per-file findings row-local errors and leases outliving commit workers remain unchanged.,
 # ]
 async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error, suppress_tags,
                            resolve_items, resolve_target, check_uniqueness):
@@ -268,6 +268,8 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
 
     Shared cache/root/suppression/resolver failures are global. Once available,
     a raised per-item computation is local. No rollback, retry or refresh.
+    The pinned map is borrowed on the loop and its view is an explicit operand
+    of the item-resolution worker, never a copied-Context identity proof.
     Full findings come once per resolved file at call end, including files with
     only noop/error rows; each row keeps its own beacon's subset and candidates.
     """
@@ -324,11 +326,17 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
         return await finish(aborted=True, error=message)
 
     try:
+        from .cache_index import pinned_view
+        from .client.api_client_nexus import prepare_identity_for_read
+
         nodes = client._get_nodes_export_cache_nodes() or []
-        cache = {str(n["id"]): n for n in nodes if isinstance(n, dict) and n.get("id")}
+        cache_view = pinned_view(nodes)
+        cache = (cache_view.nodes_by_id if cache_view is not None else
+                 {str(n["id"]): n for n in nodes if isinstance(n, dict) and n.get("id")})
         admission.cache_by_id = cache
         roots = []
         for handle in spec.root_handles:
+            await prepare_identity_for_read(cache, uuid_candidate=str(handle).strip())
             resolved = resolve_root(str(handle).strip(), cache)
             if not resolved.get("resolved_uuid"):
                 return await abort(root_error(resolved, display=str(handle), label="root_uuid").get("error") or "Invalid root")
@@ -336,7 +344,7 @@ async def run_beacon_batch(*, spec, client, admission, resolve_root, root_error,
         suppressed = await suppress_tags()
         core = await asyncio.to_thread(asyncio.run, resolve_items(
             cache_by_id=cache, symbols=[op.handle for op in ops], resolved_roots=list(dict.fromkeys(roots)),
-            suppress_tags=suppressed, favor=spec.favor))
+            suppress_tags=suppressed, favor=spec.favor, view=cache_view))
         if not core.get("ok"):
             return await abort(core.get("error") or "symbol resolution failed")
     except Exception as exc:

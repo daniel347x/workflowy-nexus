@@ -6173,7 +6173,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner prepares only the carried families its branch consumes: SNAKE projection or raw gather/deprecated discovery and OR-truthy scope buckets for a curated pivot. Heading facts cover the navigable row tree including an empty-window root signpost; scope focus snapshots composer and reply framing remain unchanged.,
+#   comment=Task-dispatched Apply-slice modal owner prepares only its consuming carried families. Known symbol members use the canonical connective-path selector rather than rediscovery beneath a wide LCA; heading facts cover every document root and the empty-window row signpost. Scope focus snapshots row counts composer and reply framing remain unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7180,6 +7180,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # lightning/focus).
                     exclude_completed=incoming_spec.exclude_completed,
                     boundary_predicate=boundary_predicate,
+                    known_member_ids=(_member_ids if lightning_mode == "render_symbols" else None),
                 )
             if lightning_mode == "render_lens" and final_subtree is None:
                 # Explicit empty artifact. Intrinsically-empty lenses retain a
@@ -7473,11 +7474,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         from .node_child_counts import build_direct_child_counts
         from .client.api_client_nexus import build_uuid_prefix_collisions
 
-        # Owned facts cover the navigable row tree, including an empty-window
-        # root signpost, not just the document. Totals include hidden children.
+        # Cover every document root; an empty window still has a navigable
+        # root-row signpost. Both channels need owned, source-sized facts.
         from .dock_peek_metrics import render_forest_node_ids
 
-        _heading_ids_modal = render_forest_node_ids([render_tree]) if headings_only else ()
+        _heading_ids_modal = render_forest_node_ids(preview_nodes or [render_tree]) if headings_only else ()
         _heading_view_modal = pinned_view(cache_by_id)
         if headings_only and _heading_view_modal is not None:
             await index_facts_async(_heading_view_modal, "sizes")
@@ -19499,7 +19500,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node. BRACKETED-UUID ITEMS (Dan, 2026): an item whose AP-ID-style brackets wrap a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is unwrapped via the SAME pure normalizer the Layer-1 primitive consumes (unwrap_bracketed_uuid_handle) BEFORE the _uuid_shaped routing classification, so it ROUTES to the UUID leg instead of falling to the symbol leg; '[ap:CORE]' items (colon => non-hex) and bracketed non-hex cores ('[K7M2QF]') are never unwrapped and route exactly as before.,
+#   comment=Shared Lightning Rod per-input resolver keeps UUID AP and symbol leg order scope suppression and ordered reports. Workers receive the loop-captured view explicitly through each pure Workflowy leg; a copied Context never proves identity. AP item gating bracketed-UUID grammar live/archive fallthrough stop-on-ambiguity and source-symbol ownership remain unchanged.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -19509,6 +19510,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     suppress_tags: "list[str] | None" = None,
     favor: str = "uuid",
     allow_anchor_points: bool = False,
+    view=...,
 ) -> dict:
     """Resolve Lightning Rod UUID/symbol inputs into ordered per-item records.
 
@@ -19550,6 +19552,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     ``[ap:CORE]`` items (colon => non-hex, owned by the gated AP branch above)
     and bracketed non-hex cores (``[K7M2QF]``) are never unwrapped and route
     exactly as before.
+    ``view`` is captured on the daemon loop and handed through the data worker;
+    a direct loop caller may leave Ellipsis for the identity-only map proof.
     """
     from .client.api_client_nexus import (
         resolve_uuid_like_node_handle,
@@ -19581,6 +19585,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     _favor = str(favor or "uuid").strip().lower()
     if _favor not in ("uuid", "symbol"):
         return {"ok": False, "error": f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."}
+    if view is ...:
+        view = pinned_view(cache_by_id)
 
     for item in _symbols:
         raw_candidate_ids: list[str] = []
@@ -19615,7 +19621,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             # order, then -- only if both returned nothing -- the ARCHIVE
             # UUID leg.
             h = resolve_uuid_like_node_handle(
-                uuid_item, cache_by_id, universe=universe
+                uuid_item, cache_by_id, universe=universe, view=view,
             )
             if h.get("resolved_uuid"):
                 uid = str(h["resolved_uuid"])
@@ -19636,7 +19642,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             # symbol classification; dedupe, the unresolved bucket, the scope
             # gate, suppression, and the ambiguous bucket all come free from
             # the shared tail below.
-            aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id)
+            aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id, view=view)
             if aph.get("resolved_uuid"):
                 uid = str(aph["resolved_uuid"])
                 _remember({"uuid": uid, "name": (cache_by_id.get(uid) or {}).get("name")})
@@ -19860,7 +19866,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render-symbols projection retains the single resolve scope suppress bucket and LCA pipeline plus per-item expansion and rich reports. Nonempty expansion sweeps await raw-order SNAKE facts and receive their exact view; report collision facts remain prepared and scoped to printed candidates. Per-item resolution and LCA retain their separate contracts.,
+#   comment=Shared render-symbols projection hands its loop-proved view explicitly into the resolution worker and pure UUID/AP legs. Keeps the one resolve scope suppress bucket LCA pipeline per-item expansion and rich reports; expansion sweeps and printed-candidate collision facts remain prepared and scoped. No worker relies on copied Context identity.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -19914,7 +19920,8 @@ async def _project_render_symbols_from_cache(
     # on its own private loop -- the same pattern as the Q3 batch's Phase B --
     # so a render of many names never blocks the daemon. Both callers (the MCP
     # return path and the docked-modal push cell) come through here. Cache-
-    # only: the pinned operation snapshot rides the copied context.
+    # only: the worker receives the exact loop-proved view as data.
+    resolution_view = pinned_view(cache_by_id)
     core = await asyncio.to_thread(
         asyncio.run,
         _resolve_lightning_rod_symbol_items_from_cache(
@@ -19926,6 +19933,7 @@ async def _project_render_symbols_from_cache(
             # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
             # gate); the beacon-mutation modes keep the default False.
             allow_anchor_points=True,
+            view=resolution_view,
         ),
     )
     if not core.get("ok"):
@@ -20183,7 +20191,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=Async render-symbols orchestrator retains ordered resolution suppression per-item expand diagnostics and scope semantics. Prepares carried SNAKE topology before the existing predicate projection and scoped heading tail; symbol-internal and LCA work remain separate owners.,
+#   comment=Async render-symbols orchestrator retains ordered resolution suppression per-item expand diagnostics and scope semantics. Prepares carried selection facts then passes the exhaustive member set into the canonical connective-path projection so a wide LCA does not rediscover unrelated descendants; heading facts remain scoped and symbol internals keep their owner.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -20513,6 +20521,7 @@ async def _lightning_rod_render_symbols(
         lca_root,
         member_predicate,
         exclude_completed=_symbols_spec.exclude_completed,
+        known_member_ids=member_ids,
     )
     if final_subtree is None:
         return {

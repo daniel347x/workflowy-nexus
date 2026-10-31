@@ -98,6 +98,9 @@
     "src/workflowy_mcp/coherence/transition_create.py::TransitionCreateTransaction._joined_verification": "same_operation_inherit (N03 joined verification child retains its caller's snapshot and parent grant until classified and joined through cancellation; transition retirement owner N08)"
   },
   "consumer_dispositions": {
+    "merge_slice_groups_policy._merge_children_for_read": "I2: explicit supplied map and loop-proved or handed worker view; requests only one raw SNAKE parent bucket then retains merge's own record-id admission and stable requested-bucket order; no cache acquisition",
+    "merge_slice_groups_policy.build_merge_overlay_cache": "I2: an explicit pinned view produces an owned private simulation map only for requested start subtrees in source order; private maps keep their own copy; no capture or publication",
+    "server._resolve_lightning_rod_symbol_items_from_cache": "I2: loop callers prove the supplied map or workers receive the view explicitly through UUID/AP legs; exact hits stay suspension-free; no recapture and M20's marker partition remains I4's",
     "cache_index.pinned_view": "I1: the one identity-only proof of the operation's pinned containers; no capture adoption or content matching",
     "cache_index.index_facts": "I1: receives an explicit immutable view; the sole carried-family accessor, safe in an empty-context data worker",
     "cache_index.index_facts_async": "I1: explicit view and awaited heavy-family data carry, no recapture or publication",
@@ -162,7 +165,7 @@
     "server._glimpse_root_uuid_from_cache": "already-clean (boundary: glimpse.run front via dispatch hook)",
     "server._lightning_rod_render_symbols": "already-clean (boundary: lightning_rod family front / ws:render_slice_modal)",
     "server._lightning_rod_mutate_beacons": "already-clean (boundary: beacon.tags.ensure/remove family fronts)",
-    "beacon_batch.run_beacon_batch": "already-clean (boundary: beacon.tags.ensure/remove or legacy lightning_rod fronts; delegated pinned-cache read, no adoption or cache mutation)",
+    "beacon_batch.run_beacon_batch": "I2: boundary-owned batch prelude borrows only an exact pinned list's map, prepares directory-consuming root resolution and hands the view explicitly into the item worker; private lists keep their own map; no adoption or cache mutation",
     "beacon_batch.project_sync_result": "already-clean (boundary: beacon.sync_node front inherited by asyncio.to_thread; read-only current-disk findings projection, no cache mutation)",
     "server._lightning_rod_from_cache": "already-clean (boundary: lightning_rod family front)",
     "server._merge_slice_groups": "already-clean (boundary: ws:merge_slice_groups front; same-operation COW advance serves post-mutation verification, §6.3)",

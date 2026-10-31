@@ -390,9 +390,12 @@ def test_phase_b_resolver_thread_sees_the_callers_operation_cache_snapshot(tmp_p
     operation snapshot as the calling task, or every symbol would silently
     resolve against no cache (the resolver swallows cache errors as 'unresolved')."""
     from workflowy_mcp.coherence import operation_cache as oc
+    from carried_index_harness import make_view
 
     _path, ids, nodes = _one_file_fixture(tmp_path, names=("alpha",))
-    _install(monkeypatch, nodes)
+    client = _install(monkeypatch, nodes)
+    view = make_view(nodes)
+    client._get_nodes_export_cache_nodes = lambda: view.nodes_export["nodes"]
     _observe_leases(monkeypatch)
     seen = {}
 
@@ -400,11 +403,15 @@ def test_phase_b_resolver_thread_sees_the_callers_operation_cache_snapshot(tmp_p
         seen["snapshot"] = oc.current_operation_cache(required=False)
         seen["main_thread"] = threading.current_thread() is threading.main_thread()
         seen["suppress_tags"] = kwargs.get("suppress_tags")
+        seen["view"] = kwargs.get("view")
+        seen["cache"] = kwargs.get("cache_by_id")
         return {"ok": True, "records": [{"item": "alpha", "status": "unresolved", "candidates": []}],
                 "resolution_report": {}}
 
     monkeypatch.setattr(srv, "_resolve_lightning_rod_symbol_items_from_cache", recording_resolver)
-    sentinel = object()
+    # Keep the original copied-context identity oracle, now with a valid
+    # snapshot shape so the loop can also prove and hand over its exact view.
+    sentinel = SimpleNamespace(view=view, nodes_export=view.nodes_export, nodes_by_id=view.nodes_by_id)
 
     async def main():
         token = oc._OPERATION_CACHE_SNAPSHOT.set(sentinel)
@@ -417,6 +424,7 @@ def test_phase_b_resolver_thread_sees_the_callers_operation_cache_snapshot(tmp_p
     assert seen["snapshot"] is sentinel
     assert seen["main_thread"] is False
     assert seen["suppress_tags"] == []
+    assert seen["view"] is view and seen["cache"] is view.nodes_by_id
     assert [r["status"] for r in res["results"]] == ["unresolved"]
 
 

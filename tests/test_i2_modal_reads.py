@@ -298,6 +298,46 @@ def test_i2_modal_dock_curated_empty_window_keeps_signpost_count(
 
 
 @pytest.mark.parametrize("plant", [False, True])
+def test_i2_modal_heading_scope_covers_every_document_root(monkeypatch, isolated_registry, plant):
+    """The document forest can be wider than its first navigable row tree."""
+    from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+    from test_render_slice_modal_spec_e3 import _FakeCaptureWebsocket, _to_wire_frame
+
+    current = make_view(account_rows(80))
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[])
+    client._cache_view_publisher = CacheViewPublisher(current)
+    client._capture_view_and_dirty = lambda: (current, frozenset())
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    forest = [{"id": uid, "name": current.nodes_by_id[uid]["name"],
+               "note": current.nodes_by_id[uid].get("note"), "children": []}
+              for uid in ("target-a", UUID_A)]
+    # Exercise the producer against the Stage-2 forest contract directly;
+    # neither the composer nor any heading-fact builder is doubled.
+    monkeypatch.setattr(server, "prepare_stage2_render_forest",
+                        lambda **kw: (forest, None, False, 2, 0, None))
+    if plant:
+        real = dock.render_forest_node_ids
+        monkeypatch.setattr(dock, "render_forest_node_ids", lambda roots: real(roots[:1]))
+    ws = _FakeCaptureWebsocket()
+    asyncio.run(server._handle_render_slice_modal(_to_wire_frame({
+        "action": "render_slice_modal", "request_id": "all-heading-roots",
+        "root_uuid": TARGET_ROOT, "headings_only": True,
+    }), ws))
+    reply = ws.sent[-1]
+    assert reply["success"], reply
+
+    def complete_heading_facts():
+        assert reply["markdown"].count("▸0") == 2
+        assert "▸?" not in reply["markdown"]
+
+    if plant:
+        with pytest.raises(AssertionError):
+            complete_heading_facts()
+    else:
+        complete_heading_facts()
+
+
+@pytest.mark.parametrize("plant", [False, True])
 def test_i2_slice_modal_heading_producer_scoped_interval(monkeypatch, isolated_registry, plant):
     """Actual handler; pending M03/M20 work is outside this named interval."""
     from workflowy_mcp.coherence.cache_view import CacheViewPublisher
