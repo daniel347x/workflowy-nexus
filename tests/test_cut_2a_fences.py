@@ -1225,7 +1225,7 @@ BASE_PINS = {
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "b22d285eca6a9c3d55b02167316abedd4acfaa856c33384bb704c6e5669cb903",
     "server:algorithm:_glimpse_slice_group_from_cache": "70276158025f431ac33e413d61da26aa125ec61df4fc69033d5e0af28bda70eb",
-    "server:algorithm:_handle_render_slice_modal": "fab4573247b50739f06c21cbb345db2edbf68bc0ed77ab9f0be06e215b57a483",
+    "server:algorithm:_handle_render_slice_modal": "38fb1af0df167f257453ae764a1b5b17b913b0dee30f05ecec958adb5ecd2437",
     "server:algorithm:_lightning_rod_from_cache": "0e22cea44669915bf2fed7d9e506132d850d99f2ae6fc9bc8b830cec8c694318",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",

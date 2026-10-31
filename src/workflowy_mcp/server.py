@@ -6173,7 +6173,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner prepares only the carried families its branch consumes: SNAKE projection or raw gather/deprecated discovery and OR-truthy scope buckets for a curated pivot. Canonical scope row/focus resolution final-forest heading facts row-click snapshots composer and reply framing remain unchanged.,
+#   comment=Task-dispatched Apply-slice modal owner prepares only the carried families its branch consumes: SNAKE projection or raw gather/deprecated discovery and OR-truthy scope buckets for a curated pivot. Heading facts cover the navigable row tree including an empty-window root signpost; scope focus snapshots composer and reply framing remain unchanged.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7473,11 +7473,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         from .node_child_counts import build_direct_child_counts
         from .client.api_client_nexus import build_uuid_prefix_collisions
 
-        # Owned facts cover the final canonical-row forest, not just one
-        # focused body's subset. Source totals still include hidden children.
+        # Owned facts cover the navigable row tree, including an empty-window
+        # root signpost, not just the document. Totals include hidden children.
         from .dock_peek_metrics import render_forest_node_ids
 
-        _heading_ids_modal = render_forest_node_ids(preview_nodes) if headings_only else ()
+        _heading_ids_modal = render_forest_node_ids([render_tree]) if headings_only else ()
         _heading_view_modal = pinned_view(cache_by_id)
         if headings_only and _heading_view_modal is not None:
             await index_facts_async(_heading_view_modal, "sizes")

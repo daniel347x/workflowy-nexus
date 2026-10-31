@@ -231,6 +231,72 @@ def test_i2_modal_keeps_preexisting_since_name_error(isolated_registry):
         client._build_modal_render_context(projected_root(), since=SinceSpec(form="item_count", count=1))
 
 
+@pytest.mark.parametrize("child_count", [0, 15])
+@pytest.mark.parametrize("mode", ["snapshot", "row"])
+def test_i2_modal_dock_curated_empty_window_keeps_signpost_count(
+    monkeypatch, isolated_registry, child_count, mode,
+):
+    """C0: an empty document still has a navigable root and row snapshot."""
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+    from workflowy_mcp.glimpse_since_policy import SinceSpec
+    from test_render_slice_modal_spec_e3 import _FakeCaptureWebsocket
+
+    rows = [{"id": TARGET_ROOT, "name": "Dock #wfy-ns #cursor", "note": "",
+             "parent_id": None, "createdAt": 100}]
+    rows.extend({"id": f"child-{i}", "name": f"Uncurated {i}", "note": "",
+                 "parent_id": TARGET_ROOT, "priority": i, "createdAt": i + 1}
+                for i in range(child_count))
+    v = make_view(rows)
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[])
+    client._cache_view_publisher = CacheViewPublisher(v)
+    client._capture_view_and_dirty = lambda: (v, frozenset())
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    group_id = "grp-i2-c0"
+    config = {
+        "expand_groups": [{"id": group_id, "name": "C0", "root_uuid": TARGET_ROOT,
+                           "prefixes": ["cursor"]}],
+        "active_group": None, "f8_postfix_auto_expand": "expand",
+        "f8_postfix_suppress": "suppress", "f8_postfix_deprecated": "deprecated",
+        "f8_global_never_expand_tags": ["wfy-suppress"],
+        "note_session_tags": ["wfy-ns"], "note_session_local_postfixes": ["local"],
+    }
+    monkeypatch.setattr(server, "_read_slice_group_config_nested", AsyncMock(return_value=(config, None)))
+    scopes = []
+    real_counts = counts.build_direct_child_counts
+
+    def scoped_counts(*args, **kwargs):
+        scopes.append(kwargs.get("node_ids"))
+        return real_counts(*args, **kwargs)
+
+    monkeypatch.setattr(counts, "build_direct_child_counts", scoped_counts)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        group_id=group_id, headings_only=True, since=SinceSpec(form="curated"),
+        focus=({"mode": "row", "uuid": TARGET_ROOT, "ancestor_path": [], "occurrence": 0}
+               if mode == "row" else None),
+    )
+    ws = _FakeCaptureWebsocket()
+    asyncio.run(server._handle_render_slice_modal({
+        "action": "render_slice_row" if mode == "row" else "render_slice_modal",
+        "request_id": "i2-c0", "endpoint_id": "tab-c0",
+        "render_spec": spec.to_render_spec_blob(),
+    }, ws))
+    reply = ws.sent[-1]
+    assert reply["success"], reply
+    if mode == "snapshot":
+        assert reply["empty_window"] and reply["node_count"] == 0
+        assert reply["markdown"] == ""
+        assert [row["uuid"] for row in reply["rows"]] == [TARGET_ROOT]
+        assert len(reply["renders"]) == 1
+        markdown = next(iter(reply["renders"].values()))["markdown"]
+    else:
+        assert not reply.get("slice_row_stale")
+        markdown = reply["markdown"]
+    assert f"Dock #wfy-ns #cursor ▸{child_count}" in markdown
+    assert "▸?" not in markdown
+    assert scopes == [(TARGET_ROOT,)]  # owned fact scope, never the account
+
+
 @pytest.mark.parametrize("plant", [False, True])
 def test_i2_slice_modal_heading_producer_scoped_interval(monkeypatch, isolated_registry, plant):
     """Actual handler; pending M03/M20 work is outside this named interval."""
