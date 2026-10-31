@@ -1,4 +1,9 @@
-"""I1-T4 / O2: pre-swap seeds and claim-owned worker lifetime/order."""
+"""I1-T4 / O2: live pre-swap seeds and claim-owned worker lifetime/order.
+
+LK9RP5 §3.7 excludes only the generation-keyed ``archive`` family from the
+live seed: startup or an on-demand read composes it. The view-only archive
+topology variant remains part of every live-family seed assertion below.
+"""
 import asyncio
 import contextvars
 from pathlib import Path
@@ -27,7 +32,11 @@ def client_fixture(tmp_path, monkeypatch):
 
 
 def seeded(v):
+    """All live families are installed; archive is still lazy until demanded."""
     for name in ci._FAMILIES:
+        if name == "archive":
+            assert ci.installed_facts(v, name) is None, name
+            continue
         assert ci.installed_facts(v, name) is not None, name
     equivalent(v)
 
@@ -47,7 +56,8 @@ def test_warm_seed_empty_context_before_swap_and_never_inside_mutex(tmp_path, mo
     seeded(v)
     assert seen and all(thread != loop_thread and context == "empty" for thread, context in seen)
     assert ci._PENDING_STAGE is None
-    assert all(spec.counters["seeds_installed"] >= 1 for spec in ci._FAMILIES.values())
+    assert all(spec.counters["seeds_installed"] >= 1
+               for name, spec in ci._FAMILIES.items() if name != "archive")
 
 
 @pytest.mark.parametrize("kind", ["full_refresh", "compat_patch"])
@@ -99,7 +109,8 @@ def test_seed_shares_value_diff_and_reordering_refresh_equivalence(monkeypatch):
         ci.install_lineage_seed(payload, after, "full_refresh")
         seeded(after)
         ci.install_lineage_seed(payload, after, "full_refresh")
-        assert all(spec.counters["seeds_installed"] == 1 for spec in ci._FAMILIES.values())
+        assert all(spec.counters["seeds_installed"] == 1
+                   for name, spec in ci._FAMILIES.items() if name != "archive")
     asyncio.run(scenario())
     assert len(calls) == 1
     assert not calls[0].replaced and calls[0].reordered
@@ -300,7 +311,8 @@ def test_full_refresh_worker_inherits_foreign_carto_owner_but_seed_is_installed(
         assert result["final_publication_receipt"]["adopted"]
         seeded(client._cache_view_publisher.capture())
     asyncio.run(scenario())
-    assert all(spec.counters["seeds_installed"] == installed[name] + 1 for name, spec in ci._FAMILIES.items())
+    assert all(spec.counters["seeds_installed"] == installed[name] + (name != "archive")
+               for name, spec in ci._FAMILIES.items())
     assert "preparer failed" not in caplog.text
 
 
