@@ -2719,11 +2719,12 @@ async def test_bulk_ingress_collects_data_off_loop_with_original_front_order(tas
         assert threading.get_ident() != loop_thread, "bulk ingress traversal ran on loop"
         assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
         assert MUTATION_LOCK_STATE.get() is None
-    def tree(values, root):
+    def tree(values, root, view=None):
         data()
         assert values is rows and root == root_id
+        assert view is None, "this caller-private row list must not acquire pinned facts"
         events.append("tree")
-        return original_tree(values, root)
+        return original_tree(values, root, view)
     def collect(root, kind):
         data()
         assert kind == front

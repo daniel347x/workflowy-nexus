@@ -46,7 +46,7 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
-from .cache_index import index_facts_async, pinned_view
+from .cache_index import index_facts, index_facts_async, pinned_view
 from .client.api_client_core import (
     _resolve_split_name_and_tags,
     _semantic_name_for_tag_merge,
@@ -286,6 +286,7 @@ from .glimpse_since_policy import (
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
     prepare_policy_scope_topology,
+    POLICY_SCOPE_TOPOLOGY,
     collect_leaf_branches as _collect_leaf_branches,
     since_from_edge_result as _since_from_edge_result,
     since_to_wire as _since_to_wire,
@@ -3786,18 +3787,47 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 
 
 # @beacon[
+#   id=carto-rev-mat@copy-ancestor-scope,
+#   role=_copy_carto_ancestor_scope,
+#   slice_labels=mci-cache-index,carto-rev-markdown-materialize,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Owns only the requested nodes and their OR-parent ancestor chains for materialization overlays and footprint proofs. Direct lookups preserve missing ancestors and cycles for the existing consumers to judge; no account map is copied.,
+# ]
+def _copy_carto_ancestor_scope(nodes_by_id, start_ids):
+    """Copy the records an owned overlay can reach, not the pinned account."""
+    result = {}
+    for start in start_ids:
+        current = str(start)
+        while current not in result:
+            node = nodes_by_id.get(current)
+            if node is None:
+                break
+            result[current] = dict(node)
+            parent = node.get("parent_id") or node.get("parentId")
+            if not parent:
+                break
+            current = str(parent)
+    return result
+
+
+# @beacon[
 #   id=carto-runtime@single-materialize-plan,
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Plans the existing single-node materialization on captured cache rows and plain gesture data off-loop; preserves ancestor overlay child refusal metadata stripping target resolution and collision naming without a client or graph effect.,
+#   comment=Plans single-node materialization off-loop from an explicit view using only target/live-ancestor copies and a carried OR-truthy raw child bucket. Private exports retain their own computation; ancestor overlay child refusal metadata target resolution and collision naming stay unchanged.,
 # ]
-def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file, discard_generated_file):
-    """Owned intent only; the unchanged getter, proof and admissions stay on-loop."""
-    cache_by_id = {
-        str(node["id"]): dict(node)
-        for node in all_nodes
-        if isinstance(node, dict) and node.get("id")
-    }
+def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file, discard_generated_file, view=None):
+    """Own only the target/live-ancestor overlay; workers receive their view."""
+    if view is not None:
+        starts = [node_id, *(entry["id"] for entry in data.get("ancestors") or []
+                              if isinstance(entry, dict) and entry.get("id"))]
+        cache_by_id = _copy_carto_ancestor_scope(view.nodes_by_id, starts)
+    else:
+        cache_by_id = {
+            str(node["id"]): dict(node)
+            for node in all_nodes
+            if isinstance(node, dict) and node.get("id")
+        }
     # Overlay the live ancestor chain before the pre-B0 footprint decision.
     previous = node_id
     for entry in data.get("ancestors") or []:
@@ -3813,9 +3843,9 @@ def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file
             prior["parent_id"] = aid
         previous = aid
 
-    if any(
+    if (bool(index_facts(view, POLICY_SCOPE_TOPOLOGY).get(node_id, ())) if view is not None else any(
         str(node.get("parent_id") or node.get("parentId") or "") == node_id for node in all_nodes
-    ):
+    )):
         return {"error": "Refusing to materialize a node that has children."}
 
     cached = cache_by_id.get(node_id)
@@ -3904,7 +3934,7 @@ def _plan_carto_single_materialize(all_nodes, data, node_id, keep_generated_file
 #   role=⚡ _handle_materialize_markdown_file(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Captures cache rows on-loop then joins single-node materialization planning digest and reply data work; admission and graph effects stay in the owning task whose original-target grant covers joined disk output before note and cache updates.,
+#   comment=Captures the exact cache view on-loop and hands it to the joined single-node planner for a target/ancestor-only owned overlay and carried child query. Digest reply admissions and original-target grants around joined output and graph effects are unchanged.,
 # ]
 @_ws_cache_boundary("ws:materialize_markdown_file")
 async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
@@ -3929,7 +3959,8 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes() or []
     plan = await run_carto_cpu("materialize:plan", _plan_carto_single_materialize,
-                               all_nodes, data, node_id, keep_generated_file, discard_generated_file)
+                               all_nodes, data, node_id, keep_generated_file, discard_generated_file,
+                               pinned_view(all_nodes))
     if "error" in plan:
         await websocket.send(await run_carto_cpu("materialize:reply", json.dumps, {
             "action": "materialize_markdown_file_result", "success": False,
@@ -4090,7 +4121,7 @@ def _path_value_looks_like_any_file(value: str) -> bool:
 #   role=_classify_bulk_materialize_eligibility(),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
-#   comment=FIRST server-queried F12 menu-visibility check. Walks UP the nodes-export cache ancestor chain (zoom-proof, unlike the DOM) to classify the hovered node, then combines that with the client-reported visible/hidden child booleans to decide whether the F12+4 entry appears and which bulk sub-options enable. Returns {show, mode, visible_option_enabled, all_option_enabled, reason, classification}.,
+#   comment=FIRST server-queried F12 menu-visibility check borrows only the exactly proven pinned map and follows the hovered node's ancestor chain. F12+4 verdicts and visible/hidden child option booleans stay unchanged; private exports retain their own map.,
 # ]
 def _classify_bulk_materialize_eligibility(
     *,
@@ -4160,9 +4191,10 @@ def _classify_bulk_materialize_eligibility(
         all_nodes = client._get_nodes_export_cache_nodes()
     except Exception as e:  # noqa: BLE001
         return _verdict(False, "none", f"nodes-export cache unavailable ({e})", "error")
-    nodes_by_id: dict[str, dict[str, Any]] = {
+    cache_view = pinned_view(all_nodes)
+    nodes_by_id = (cache_view.nodes_by_id if cache_view is not None else {
         str(n.get("id")): n for n in all_nodes if n.get("id")
-    }
+    })
 
     node = nodes_by_id.get(str(node_id))
     if node is None:
@@ -4277,7 +4309,7 @@ async def _handle_classify_bulk_materialize(data: dict[str, Any], websocket) -> 
 #   role=_resolve_enclosing_markdown_file_via_cache(node_id: str),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Zoom-proof resolver for F12+3: given ANY node_id, walk UP the /nodes-export cache ancestor chain (which never hides anything, unlike the zoomed-in DOM) to find the enclosing Markdown FILE node. If the node itself IS a markdown FILE node, returns it. Crucially IGNORES the md-in-md temp node's SECOND-line Path: (that node is never a reverse-Markdown target); the true primary file is the enclosing markdown FILE ancestor. Returns the FILE node's UUID, or None when no enclosing markdown file exists (e.g. inside a non-markdown file, or no file at all).,
+#   comment=Zoom-proof F12+3 resolver borrows only the exactly proven pinned map and follows the requested ancestor chain to the first FILE. First-line header rules still ignore md-in-md temp Path lines; missing non-markdown folder and cycle outcomes stay unchanged.,
 # ]
 def _resolve_enclosing_markdown_file_via_cache(node_id: str) -> str | None:
     """Resolve the enclosing Markdown FILE node UUID for ``node_id`` via cache.
@@ -4308,9 +4340,10 @@ def _resolve_enclosing_markdown_file_via_cache(node_id: str) -> str | None:
         all_nodes = client._get_nodes_export_cache_nodes()
     except Exception:  # noqa: BLE001
         return None
-    nodes_by_id: dict[str, dict[str, Any]] = {
+    cache_view = pinned_view(all_nodes)
+    nodes_by_id = (cache_view.nodes_by_id if cache_view is not None else {
         str(n.get("id")): n for n in all_nodes if n.get("id")
-    }
+    })
 
     node = nodes_by_id.get(str(node_id))
     if node is None:
@@ -4363,7 +4396,7 @@ def _resolve_enclosing_markdown_file_via_cache(node_id: str) -> str | None:
 #   role=_classify_bulk_f12p3_eligibility(),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Cache-backed (zoom-proof) eligibility classifier for the BULK F12+3 menu entry. Decision tree is SIMPLER than F12+4 (no submenu for availability, no child-visibility input needed to decide SHOW): a markdown FILE node -> single F12+3 (mode='single', no bulk entry); a node INSIDE a mapped file -> no bulk entry (degenerates to standard single F12+3 on the enclosing file, which the server resolves zoom-safely); any node that is NOT a file node and NOT inside a file (a folder/Root: node OR a plain unmapped Workflowy node) -> bulk. Returns {show, mode, reason, classification}.,
+#   comment=Zoom-proof BULK F12+3 eligibility borrows only an exactly proven pinned map and follows the requested ancestor chain. Markdown FILE means single non-markdown FILE means none and folder/plain means bulk; verdict bytes and permissive uncached behavior stay unchanged.,
 # ]
 def _classify_bulk_f12p3_eligibility(*, node_id: str) -> dict[str, Any]:
     """Decide whether the BULK F12+3 entry appears for ``node_id``.
@@ -4400,9 +4433,10 @@ def _classify_bulk_f12p3_eligibility(*, node_id: str) -> dict[str, Any]:
         all_nodes = client._get_nodes_export_cache_nodes()
     except Exception as e:  # noqa: BLE001
         return _verdict(False, "none", f"nodes-export cache unavailable ({e})", "error")
-    nodes_by_id: dict[str, dict[str, Any]] = {
+    cache_view = pinned_view(all_nodes)
+    nodes_by_id = (cache_view.nodes_by_id if cache_view is not None else {
         str(n.get("id")): n for n in all_nodes if n.get("id")
-    }
+    })
 
     node = nodes_by_id.get(str(node_id))
     if node is None:
@@ -5330,7 +5364,7 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 #   role=async _handle_f8_expansion_plan(data, websocket),
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=WebSocket handler for the live F8 keypress (action=f8_expansion_plan). Browser-initiated correlated request (client-minted request_id) carrying the visible DOM subtree. TASK-DISPATCHED (NOT inline) -- twin of _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab to read the active slice group's prefixes + the live postfix config (one settings reader, no client-side policy). Then runs Phase 0 (validate_subtree_against_cache, fail-closed) and Phase 2 (build_expansion_plan) over the validated visible tree and replies f8_expansion_plan_result (echoing request_id) with {collapse_suppressed, collapse_deprecated, expand, warnings} for the client to execute mechanically. No fallback: on validation failure or no live tab it replies with an error the client surfaces loudly.,
+#   comment=Task-dispatched live F8 request reads the originating tab's config then borrows only the exact pinned cache map for visible-id validation and diagnostics. Phase 0 rules Phase 2 expansion targets correlation errors and reply bytes stay unchanged; private exports retain their own map.,
 # ]
 @_ws_cache_boundary("ws:f8_expansion_plan")
 async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
@@ -5495,13 +5529,13 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
         chosen_id = chosen.get("id") if isinstance(chosen, dict) else None
         chosen_name = chosen.get("name") if isinstance(chosen, dict) else None
 
-        # Build the cache map the Phase-0 validator consumes (flat node list
-        # keyed by id; each node carries parent_id). Same idiom as the bulk
-        # handlers (client._get_nodes_export_cache_nodes()).
+        # Borrow only the exact pinned map. Validation and diagnostics read
+        # the visible ids/edges; private exports keep their own computation.
         all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_by_id: dict[str, dict[str, Any]] = {
+        cache_view = pinned_view(all_nodes)
+        cache_by_id = (cache_view.nodes_by_id if cache_view is not None else {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-        }
+        })
 
         # PHASE 0 -- strict, fail-closed validation of the visible tree against
         # the cache. On any divergence (missing node / moved edge) we return
@@ -8141,21 +8175,26 @@ async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str,
     """
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes()
-    return await run_carto_cpu("bulk-cache:tree", _build_carto_cache_subtree, all_nodes, root_uuid)
+    return await run_carto_cpu("bulk-cache:tree", _build_carto_cache_subtree, all_nodes, root_uuid,
+                               pinned_view(all_nodes))
 
 
-def _build_carto_cache_subtree(all_nodes, root_uuid):
-    """The original owned tree/index projection; no implicit cache or loop capability."""
-    nodes_by_id: dict[str, dict[str, Any]] = {}
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for n in all_nodes:
-        nid = n.get("id")
-        if not nid:
-            continue
-        nodes_by_id[str(nid)] = n
-        pid = n.get("parent_id") or n.get("parentId")
-        if pid:
-            children_by_parent.setdefault(str(pid), []).append(n)
+def _build_carto_cache_subtree(all_nodes, root_uuid, view=None):
+    """Own the requested OR/raw subtree; an explicit worker view supplies buckets."""
+    if view is not None:
+        nodes_by_id = view.nodes_by_id
+        child_ids = index_facts(view, POLICY_SCOPE_TOPOLOGY)
+    else:
+        nodes_by_id = {}
+        children_by_parent = {}
+        for n in all_nodes:
+            nid = n.get("id")
+            if not nid:
+                continue
+            nodes_by_id[str(nid)] = n
+            pid = n.get("parent_id") or n.get("parentId")
+            if pid:
+                children_by_parent.setdefault(str(pid), []).append(n)
 
     root = nodes_by_id.get(str(root_uuid))
     if root is None:
@@ -8163,7 +8202,8 @@ def _build_carto_cache_subtree(all_nodes, root_uuid):
 
     def _build(n: dict[str, Any], depth: int) -> dict[str, Any]:
         nid = str(n.get("id"))
-        kids = children_by_parent.get(nid, []) if depth < 64 else []
+        kids = ([nodes_by_id[uid] for uid in child_ids.get(nid, ()) if nodes_by_id[uid].get("id")]
+                if view is not None else children_by_parent.get(nid, [])) if depth < 64 else []
         return {
             "id": nid,
             "name": str(n.get("name") or n.get("nm") or ""),
@@ -8178,14 +8218,26 @@ def _build_carto_cache_subtree(all_nodes, root_uuid):
 #   id=carto-runtime@materialize-intent-index,
 #   slice_labels=ra-carto-jobs,carto-rev-markdown-materialize,
 #   kind=ast,
-#   comment=Builds the original bulk materialization cache index and overlays owned visible name/note values off-loop; preserves cached parent aliases and fills only missing parents without changing the real job-region proof or touching a client publisher registry or send.,
+#   comment=Owns only visible-tree ids and their cached ancestor chains from the explicit worker view before overlaying visible name/note values. Private exports retain their own full computation; cached parent aliases missing-parent fills and the real job-region proof stay unchanged.,
 # ]
-def _build_carto_materialize_index(all_nodes, walk_root):
-    cache_by_id = {
-        str(node["id"]): dict(node)
-        for node in all_nodes
-        if isinstance(node, dict) and node.get("id")
-    }
+def _build_carto_materialize_index(all_nodes, walk_root, view=None):
+    if view is not None:
+        starts = []
+        def collect(node):
+            if not node.get("id"):
+                return
+            starts.append(node["id"])
+            for child in node.get("children") or []:
+                if isinstance(child, Mapping):
+                    collect(child)
+        collect(walk_root)
+        cache_by_id = _copy_carto_ancestor_scope(view.nodes_by_id, starts)
+    else:
+        cache_by_id = {
+            str(node["id"]): dict(node)
+            for node in all_nodes
+            if isinstance(node, dict) and node.get("id")
+        }
 
     def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
         if not node.get("id"):
@@ -8305,7 +8357,7 @@ def _assign_collision_safe_md_filenames(
 #   role=⚡ _handle_bulk_materialize_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk materialization joins tree leaf index target filename note/digest and aggregate reply data phases off-loop around independent admissions; unchanged original-target grants cover joined output then loop note/cache effects and refresh without a worker or parent coordinator.,
+#   comment=Bulk materialization hands its exact view to joined subtree and owned visible/ancestor overlay workers rather than copying the account. Leaf target filename note/digest replies independent admissions and original-target grants around joined output and graph effects are unchanged.,
 # ]
 @_ws_cache_boundary("ws:bulk_materialize_markdown")
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
@@ -8380,7 +8432,8 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         return
 
     all_nodes = client._get_nodes_export_cache_nodes() or []
-    cache_by_id = await run_carto_cpu("bulk-materialize:index", _build_carto_materialize_index, all_nodes, walk_root)
+    cache_by_id = await run_carto_cpu("bulk-materialize:index", _build_carto_materialize_index,
+                                     all_nodes, walk_root, pinned_view(all_nodes))
 
     from .client.api_client_nexus import (
         _F12P4_DUMMY_BLOCK_COMMENT,

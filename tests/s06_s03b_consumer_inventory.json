@@ -7,7 +7,7 @@
       "src/workflowy_mcp/client/api_client_core.py": 1,
       "src/workflowy_mcp/client/api_client_nexus.py": 3,
       "src/workflowy_mcp/markdown_generate_pipeline.py": 1,
-      "src/workflowy_mcp/server.py": 17
+      "src/workflowy_mcp/server.py": 16
     },
     "export_nodes_impl(": {
       "src/workflowy_mcp/client/api_client_core.py": 2,

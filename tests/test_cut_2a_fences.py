@@ -515,6 +515,14 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_node_search_impl", "_purge_apply_impl", "_purge_preview_impl",
     # I2 Leg 6: core worker handoff; own pin and source-copy-damage cell.
     "_resolve_lightning_rod_symbol_items_from_cache",
+    # I2 Leg 7 C4: exact-name scoped frontier/worker admissions, each with
+    # an own current pin and the existing source-copy-damage cell.
+    "_copy_carto_ancestor_scope", "_plan_carto_single_materialize",
+    "_handle_materialize_markdown_file", "_classify_bulk_materialize_eligibility",
+    "_resolve_enclosing_markdown_file_via_cache", "_classify_bulk_f12p3_eligibility",
+    "_handle_f8_expansion_plan", "_build_cache_subtree_for_bulk_materialize",
+    "_build_carto_cache_subtree", "_build_carto_materialize_index",
+    "_handle_bulk_materialize_markdown",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1182,7 +1190,18 @@ BASE_PINS = {
     # I2: re-derived from 481c27e with CARRIED_INDEX_SERVER_EVOLUTION also
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
-    "server:other definitions": "dff6bb914970c07633aed29bea46eb1df5910fdc38aae694b416f7cb034ad0f5",
+    "server:other definitions": "7f84f53bbbe25eda39ee612a3ff2d0a110d8b2a183ee904a4641d445e56506ac",
+    "server:algorithm:_copy_carto_ancestor_scope": "c45c790fe8f1e26fb942b903162fb0e17894b1e1c3605bb5dfebb5df134c1236",
+    "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
+    "server:algorithm:_handle_materialize_markdown_file": "44e8839b842415d6d49bb6d34ee7f69704fb7164be2acf8161e31cdaf348737f",
+    "server:algorithm:_classify_bulk_materialize_eligibility": "1a7fb427719ec5db690a1be5c88a3592949d10579c246c52b830ce1809ff0a85",
+    "server:algorithm:_resolve_enclosing_markdown_file_via_cache": "9e9bc7fb569eb8862c84db8c789ae32d20aa3f2d2a876e6fdc18fc48dfbee6fb",
+    "server:algorithm:_classify_bulk_f12p3_eligibility": "913f84f10f63c802b6971dee03440fd621c6b17e6edc332b09103565a4ffadda",
+    "server:algorithm:_handle_f8_expansion_plan": "c1679a099901031251ead4f535461496f1bec25a5e54e4bd5a882f253badef38",
+    "server:algorithm:_build_cache_subtree_for_bulk_materialize": "8b9c4e977fa2e9a5b35e3ced873d0c6a96c2aef14ef027284847201d9a00fdfa",
+    "server:algorithm:_build_carto_cache_subtree": "9a3d9a4e74e1abd79d54f0412c85b6d2f399b5077961670441642c710390d5b5",
+    "server:algorithm:_build_carto_materialize_index": "8fc444e06df29de7caf0d803ccaf6c4d6efd5343a544eaa214dbea5f3102a69f",
+    "server:algorithm:_handle_bulk_materialize_markdown": "905eeea33584ce28aa52e9e99e3add3badcf4d262f7d542f357e00baf74141b0",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",

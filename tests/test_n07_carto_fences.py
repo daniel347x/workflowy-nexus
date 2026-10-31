@@ -794,25 +794,32 @@ def _check_bulk_tree_data_definition(definition):
     """Narrow E0VOGK X02 arm, not the complete unit-wide forbidden-edge census."""
     import ast
     arguments, calls = {
-        "_build_carto_cache_subtree": (("all_nodes", "root_uuid"), {"str", "_build"}),
+        "_build_carto_cache_subtree": (("all_nodes", "root_uuid", "view"), {"str", "_build", "index_facts"}),
         "_collect_carto_bulk_nodes": (("root", "kind"), {"_collect_bulk_f12p3_markdown_file_nodes", "_collect_bulk_materialize_leaves"}),
-        "_build_carto_materialize_index": (("all_nodes", "walk_root"), {"str", "dict", "isinstance", "overlay"}),
+        "_build_carto_materialize_index": (("all_nodes", "walk_root", "view"),
+                                           {"str", "dict", "isinstance", "overlay", "collect", "_copy_carto_ancestor_scope"}),
     }[definition.name]
     assert isinstance(definition, ast.FunctionDef), "bulk data phase became an async client wrapper"
     assert tuple(argument.arg for argument in definition.args.args) == arguments, "bulk data phase accepts an authority or callback"
     bound = {node.id for node in ast.walk(definition) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
     bound.update(node.arg for node in ast.walk(definition) if isinstance(node, ast.arg))
     bound.update(node.name for node in ast.walk(definition) if isinstance(node, ast.FunctionDef))
-    allowed_loads = bound | calls | {"str", "dict", "list", "int", "Any", "Mapping"}
+    allowed_loads = bound | calls | {"str", "dict", "list", "int", "Any", "Mapping", "POLICY_SCOPE_TOPOLOGY"}
     for node in ast.walk(definition):
         assert not isinstance(node, (ast.Import, ast.ImportFrom, ast.Await, ast.Global, ast.Nonlocal)), "bulk data phase gained an implicit authority"
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             assert node.id in allowed_loads, "bulk data phase captures implicit client cache or task-table state"
         if isinstance(node, ast.Attribute):
-            assert node.attr in {"get", "setdefault", "append"}, "bulk data phase reaches client publisher registry or executor state"
+            explicit_nodes = (node.attr == "nodes_by_id" and isinstance(node.value, ast.Name)
+                              and node.value.id == "view")
+            assert explicit_nodes or node.attr in {"get", "setdefault", "append"}, "bulk data phase reaches client publisher registry or executor state"
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id in calls, "bulk data phase calls an undeclared authority or aliased callback"
+                if node.func.id == "index_facts":
+                    assert len(node.args) == 2 and not node.keywords
+                    assert isinstance(node.args[0], ast.Name) and node.args[0].id == "view"
+                    assert isinstance(node.args[1], ast.Name) and node.args[1].id == "POLICY_SCOPE_TOPOLOGY"
             else:
                 assert isinstance(node.func, ast.Attribute), "bulk data phase calls a dynamic factory"
 
@@ -837,6 +844,11 @@ def test_bulk_tree_offload_definitions_have_only_explicit_data_capabilities(name
     "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return executor.submit(all_nodes)\n",
     "def _collect_carto_bulk_nodes(root, kind):\n    from workflowy_mcp.coherence.operation_cache import current_operation_cache\n    return current_operation_cache()\n",
     "def _collect_carto_bulk_nodes(root, kind):\n    _carto_job_controls['job'] = root\n    return []\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid, view=None):\n    return view.capture()\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid, view=None):\n    return pinned_view(all_nodes)\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid, view=None):\n    return index_facts(all_nodes, POLICY_SCOPE_TOPOLOGY)\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid, view=None):\n    return index_facts(view, all_nodes)\n",
+    "def _build_carto_materialize_index(all_nodes, walk_root, view=None):\n    return view.publisher\n",
 ])
 def test_bulk_tree_data_fence_rejects_authority_alias_async_and_thread_escapes(source):
     import ast
