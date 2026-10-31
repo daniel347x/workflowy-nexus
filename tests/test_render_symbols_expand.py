@@ -114,12 +114,17 @@ def _make_client():
 
     ``read_uuid_from_symbol`` is only consulted for NON-UUID-shaped items:
     'ambigname' resolves to the TWO bar nodes (the ambiguous pair); anything
-    else resolves nothing (the 'unresolved' bucket).
+    else resolves nothing (the 'unresolved' bucket). Its R13 operand must be
+    this archive-free fixture's operation view, or None for a private projection.
     """
     c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
 
-    async def _ruf(*, file_path=None, symbol=None, symbol_kind="auto"):
+    async def _ruf(*, file_path=None, symbol=None, symbol_kind="auto", view=None):
+        from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+        snapshot = current_operation_cache(required=False)
+        assert view is (snapshot.view if snapshot is not None else None)
         if symbol == "ambigname":
             return {"candidates": [
                 {"uuid": _G, "name": "def bar()"},
