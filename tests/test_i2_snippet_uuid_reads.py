@@ -35,7 +35,8 @@ def test_i2_snippet_uuid_map_flat_private_and_actual_copy_mutant(monkeypatch, is
             ci.index_facts(base, "identity")
             active = [base.nodes_export["nodes"]]
             current = [base]
-            mp.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(side_effect=lambda client: active[0]))
+            mp.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(side_effect=lambda client: (
+                active[0], current[0] if active[0] is current[0].nodes_export["nodes"] else None)))
             archive_keys = nexus._archive_keys_of
 
             def archive_phase(nodes, *, view=...):
@@ -105,7 +106,7 @@ def test_i2_snippet_uuid_miss_prepares_heavy_identity_on_the_loop(monkeypatch, i
         base = make_view(rows)
         ci.index_facts(base, "identity")
         after = successor(base, {"target-a": {"name": "[ap:NEW] Renamed"}})
-        monkeypatch.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(return_value=after.nodes_export["nodes"]))
+        monkeypatch.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(return_value=(after.nodes_export["nodes"], after)))
         client = object.__new__(nexus.WorkFlowyClientNexus)
         seen = []
 
@@ -173,7 +174,8 @@ def test_i2_snippet_starts_flat_private_empty_context_and_actual_scan_mutant(
             base = make_view(rows)
             current, private = [base], [False]
             active_rows, active_map = [base.nodes_export["nodes"]], [base.nodes_by_id]
-            mp.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(side_effect=lambda client: active_rows[0]))
+            mp.setattr(nexus, "_live_nodes_for_symbol_legs", AsyncMock(side_effect=lambda client: (
+                active_rows[0], current[0] if active_rows[0] is current[0].nodes_export["nodes"] else None)))
             attribute_m20(mp, gauge)
             resolver = nexus._resolve_symbol_candidates_sync
 

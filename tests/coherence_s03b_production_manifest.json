@@ -61,6 +61,9 @@
       "file": "src/workflowy_mcp/client/api_client_nexus.py",
       "symbols": [
         "load_nodes_by_id_from_cache (§8.1: accepts OperationCacheSnapshot | CacheView | nodes_by_id mapping | client; never independently reacquires when the caller already owns a map; client form funnels through the §6.4 accessor — task-local snapshot or loud)",
+        "I3: _build_symbols / _carry_symbols (one heavy carried symbols family over explicit seed-compatible data; persistent mapped fields exact postings FILE/repository shards and syntactic header/path directory, no source references or disk observations)",
+        "I3: _resolve_symbol_candidates_sync (explicit worker live view reads symbols via index_facts; private lists use the same fresh authority, original stage ladder and query-time filters unchanged)",
+        "I3: _live_nodes_for_symbol_legs / WorkFlowyClientNexus.read_text_snippet_by_symbol / WorkFlowyClientNexus.beacon_get_code_snippet (daemon-loop original-live-list identity hands ONE view through the symbol and sibling-witness workers; archive overlays supply live_view only)",
         "_modal_cache_nodes_by_id (fail-soft wrapper over the task-local/current view; disposition recorded)",
         "handle resolvers resolve_uuid_like_node_handle / resolve_uuid_from_anchor_point / resolve_uuid_or_anchor_point_handle / WorkFlowyClientNexus.resolve_node_handle (hybrid map-or-client forms retained; self-load path funnels through the migrated loader — disposition: already-clean once the loader is snapshot-funneled, pending fence proof)",
         "remaining direct _get_nodes_export_cache_nodes() / export_nodes_impl() consumer sites (per the S06 inventory lines 1558, 1573, 6928 and the nexus export_nodes_impl call sites): thread explicit snapshot/map where the caller already owns one; otherwise already-clean via the task-local accessor preference + the family-front boundary",

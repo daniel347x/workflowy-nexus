@@ -136,7 +136,7 @@ def test_production_cosmetic_sites_use_only_the_neutral_constant() -> None:
         node for node in ast.walk(tree)
         if isinstance(node, ast.Name) and node.id == "CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS"
     ]
-    # Exactly one definition-site store + five loads (resolver ×2,
+    # Exactly one definition-site store + five loads (resolver's pure plan ×2,
     # folder-for-path ×2, folder-relpath ×1).
     stores = [n for n in constant_refs if isinstance(n.ctx, ast.Store)]
     loads = [n for n in constant_refs if isinstance(n.ctx, ast.Load)]
@@ -151,10 +151,16 @@ def test_production_cosmetic_sites_use_only_the_neutral_constant() -> None:
 
     # All three cosmetic-stripping regions use the constant.
     for region in (
-        "def resolve_cartographer_path_from_node",
+        "def _symres_path_plan",
         "def _segment_from_node_name_for_path",
         "def _compute_folder_relpath",
     ):
         start = source.index(region)
         window = source[start:start + 6000]
         assert "CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS" in window, region
+    # I3 moved the stripping region, not its authority or its load census.
+    # The public path resolver must still call that exact pure kernel.
+    resolver = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "resolve_cartographer_path_from_node")
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+               and node.func.id == "_symres_path_plan" for node in ast.walk(resolver))

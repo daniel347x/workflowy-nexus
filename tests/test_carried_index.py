@@ -59,6 +59,9 @@ def canonical(family, facts):
         return {uid: cell.metrics() for uid, cell in facts.items()}
     if family == "identity":
         return (facts.owned_collisions(), dict(facts.ap_cores), dict(facts.normalized_ids), dict(facts.membership))
+    if family == "symbols":
+        from test_i3_symbol_carry import canonical_symbols
+        return canonical_symbols(facts)
     return dict(facts)
 
 

@@ -9,8 +9,8 @@ beacon/ast/name hits, qualified and short AST names, dotted-tail and contains
 fallbacks, symbol_kind restrictions and aliases, file_path narrowing, Markdown
 headings, HIDE CARTOGRAPHER and #wfy-suppress. (The same comparison over a
 copy of the real 36k-node cache is recorded in the program socket [ap:0SXHT8].)
-Also: the index is reused for one cache generation and rebuilt for a new one,
-and resolution runs off the event loop.
+Also: one carried family serves successive live views, only changed mapped
+records are re-extracted, and resolution runs off the event loop.
 """
 
 import asyncio
@@ -29,6 +29,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from workflowy_mcp.client import api_client_nexus as acn  # noqa: E402
+from test_carried_index import isolated_registry  # noqa: E402
 
 
 
@@ -172,28 +173,39 @@ def test_indexed_resolver_matches_the_pre_index_golden(monkeypatch):
         assert n == g, f"query {q!r} diverged from the pre-index resolver"
 
 
-def test_index_is_reused_per_generation_and_rebuilt_for_a_new_one(monkeypatch):
-    nodes = build_corpus()
-    client = _install(monkeypatch, nodes)
-    builds = []
-    real_init = acn._SymbolResolutionIndex.__init__
+def test_index_is_reused_per_generation_and_carried_for_a_new_one(monkeypatch, isolated_registry):
+    from workflowy_mcp import cache_index as ci
+    from test_cache_metrics import pinned
+    from test_carried_index import view
+    from carried_index_harness import successor
 
-    def counting_init(self, all_nodes):
+    before = view(build_corpus())
+    builds, extractions = [], []
+    family = ci._FAMILIES[acn.SYMBOLS]
+    build, extract = family.build, acn._SymbolResolutionIndex._fields_for
+
+    def counted_build(*args):
         builds.append(threading.current_thread() is threading.main_thread())
-        real_init(self, all_nodes)
+        return build(*args)
 
-    monkeypatch.setattr(acn._SymbolResolutionIndex, "__init__", counting_init)
-    monkeypatch.setattr(acn, "_SYMBOL_INDEX_SLOT", [])
+    def counted_extract(node):
+        extractions.append(node["id"])
+        return extract(node)
+
+    monkeypatch.setattr(family, "build", counted_build)
+    monkeypatch.setattr(acn._SymbolResolutionIndex, "_fields_for", staticmethod(counted_extract))
+    client = _install(monkeypatch, before.nodes_export["nodes"])
     for sym in ("helper", "fetch", "duplicate_name"):
-        asyncio.run(client.read_uuid_from_symbol(None, sym))
-    assert builds == [False]  # one build, in a worker thread
-    # A new generation (a new immutable nodes list) rebuilds, and sees the change.
-    renamed = [dict(n) for n in nodes]
-    for n in renamed:
-        if n["id"] == "10000000-0000-0000-0000-000000000004":
-            n["note"] = "AST_QUALNAME: fetch_everything\n"
-            n["name"] = "ƒ fetch_everything()"
-    client = _install(monkeypatch, renamed)
-    r = asyncio.run(client.read_uuid_from_symbol(None, "fetch_everything"))
-    assert builds == [False, False]
-    assert [c["uuid"] for c in r["candidates"]] == ["10000000-0000-0000-0000-000000000004"]
+        with pinned(before):
+            asyncio.run(client.read_uuid_from_symbol(None, sym))
+    assert builds == [False]  # one fresh build, in the actual symbol worker
+    extractions.clear()
+    changed_id = "10000000-0000-0000-0000-000000000004"
+    after = successor(before, {changed_id: {"note": "AST_QUALNAME: fetch_everything\n", "name": "ƒ fetch_everything()"}})
+    client = _install(monkeypatch, after.nodes_export["nodes"])
+    with pinned(after):
+        r = asyncio.run(client.read_uuid_from_symbol(None, "fetch_everything"))
+    assert builds == [False]  # a new list carries, it never rebuilds the account
+    assert extractions == [changed_id]
+    assert ci.counters_snapshot()[acn.SYMBOLS]["carries"] == 1
+    assert [c["uuid"] for c in r["candidates"]] == [changed_id]

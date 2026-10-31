@@ -2,8 +2,8 @@
 
 The symbol legs read the LIVE list only: inside an augmented scope
 ``read_uuid_from_symbol`` never finds an archived mapped node, and the
-per-generation symbol index slot keeps holding the live view's list
-object.
+carried symbols family is installed for that exact live view, never the
+augmented view; facts retain no source list or record.
 """
 
 from __future__ import annotations
@@ -19,8 +19,10 @@ from workflowy_mcp.archive_store import ArchiveStore, set_archive_store_for_test
 from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
 from workflowy_mcp.client.api_client_nexus import (
     WorkFlowyClientNexus,
-    _SYMBOL_INDEX_SLOT,
+    SYMBOLS,
 )
+from workflowy_mcp import cache_index as ci
+from test_carried_index import isolated_registry
 from workflowy_mcp.coherence.cache_view import CacheView
 from workflowy_mcp.coherence.operation_cache import (
     archive_operation_scope,
@@ -163,18 +165,20 @@ def test_symbol_legs_never_see_overlay_records(tmp_path):
     assert [c["uuid"] for c in live_result2.get("candidates") or []] == [LIVE_UUID]
 
 
-def test_symbol_index_slot_holds_the_live_list(tmp_path):
+def test_symbol_family_is_installed_for_the_exact_live_view(tmp_path, isolated_registry):
     client, overlay, live_view = _setup(tmp_path)
 
     async def _probe():
         await client.read_uuid_from_symbol(
             file_path=None, symbol="shared_symbol", symbol_kind="auto"
         )
-        assert _SYMBOL_INDEX_SLOT, "the index slot must be populated"
-        index = _SYMBOL_INDEX_SLOT[0]
-        # the slot's list IS the live view's list object — never the
-        # augmented list, so no thrash and no archived symbols
-        assert index.nodes_ref is live_view.nodes_export["nodes"]
+        index = ci.installed_facts(live_view, SYMBOLS)
+        assert index is not None, "the live view's registry entry must be populated"
+        assert ci._ENTRIES[id(live_view)].reference() is live_view
+        assert ci.installed_facts(overlay.augmented_view, SYMBOLS) is None
+        assert set(index.fields) == {LIVE_UUID}
+        assert not ({ARCHIVE_SHARED, ARCHIVE_ONLY} & set(index.headers))
+        assert not hasattr(index, "nodes_ref") and not hasattr(index, "nodes_by_id")
         return True
 
     assert asyncio.run(_inside_augmented(client, overlay, _probe))

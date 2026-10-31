@@ -464,8 +464,8 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
     monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
     if fixture is not None:
         from workflowy_mcp import beacon_fix as fix
-        for owner, name, phase in ((nexus, "_symbol_resolution_index_for", "I3:symbol-index"),
-                                   (nexus, "_resolve_symbol_candidates_sync", "I3:symbol-resolve"),
+        for owner, name, phase in ((nexus._SymbolResolutionIndex, "_fields_for", "I3:symbol-index"),
+                                   (nexus, "_resolve_symbol_candidates_sync", "I3:symbol-resolution"),
                                    (fix, "mapped_path_index", "I3:M35-directory")):
             actual = getattr(owner, name)
 
@@ -690,7 +690,7 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     _assert_i2_read_phase(write_first)
                     _assert_i2_read_phase(write_same)
                     assert gauge.phase_counts("I3:M35-directory")["map_iter"] >= len(current[0].nodes_by_id)
-                    assert gauge.phase_counts("I3:symbol-index")["row_iter"] >= leaves
+                    assert gauge.phase_counts("I3:symbol-index") == zeroed(), "RM1 re-extracted a mapped record"
                     samples.append({"first": first_counts, "same": same, "patch": patch,
                                     "write_first": write_first, "write_same": write_same})
                 await beat.stop()
@@ -1024,3 +1024,78 @@ def test_i4_m20_real_snapshot_loop_dependency_budget(monkeypatch, isolated_regis
             assert not over_budget, f"R10 B1 exceeded on the real copy; STOP AND ASK: {over_budget}"
     finally:
         archives.set_archive_store_for_tests(None)
+
+
+# ---------------------------------------------------------------------------
+# I3-T3 · the real snippet-by-name fronts on the SAME combined instrument
+# ---------------------------------------------------------------------------
+@pytest.mark.timing
+def test_i3_t3_real_snippet_fronts_count_only_changed_extraction(monkeypatch, isolated_registry, tmp_path):
+    from carried_index_harness import BATCH_SYMBOL_ID
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    records = []
+    for leaves in (30_000, 60_000):
+        fixture = _i2_writer_fixture(tmp_path / f"i3-{leaves}")
+        reset_carried_baseline()
+        gauge = Meter()
+        with monkeypatch.context() as mp, gauge.active(mp):
+            current = [make_view(_i2_snippet_account_rows(leaves, fixture))]
+            client = _i2_read_environment(mp, gauge, current, fixture=fixture)
+            expected = asyncio.run(_i2_snippet_verb_round(client))
+            extractions, extract = [], nexus._SymbolResolutionIndex._fields_for
+
+            def counted(node):
+                extractions.append(node["id"])
+                return extract(node)
+
+            mp.setattr(nexus._SymbolResolutionIndex, "_fields_for", staticmethod(counted))
+            samples = []
+            for mutation, uid, edit, extracted in (
+                ("RM1", leaf_id(0), {"note": "unrelated"}, []),
+                ("RM2", BATCH_SYMBOL_ID, {"priority": -99}, []),
+                ("RM6", BATCH_SYMBOL_ID, {"note": current[0].nodes_by_id[BATCH_SYMBOL_ID]["note"] + "\nchanged mapped body"}, [BATCH_SYMBOL_ID]),
+            ):
+                current[0] = successor(current[0], {uid: edit})
+                gauge.reset()
+                extractions.clear()
+                with gauge.phase("first"):
+                    assert asyncio.run(_i2_snippet_verb_round(client)) == expected
+                assert extractions == extracted, mutation
+                assert gauge.phase_counts("fresh") == zeroed()
+                for phase in ("first", "I3:symbol-resolution"):
+                    _assert_i2_read_phase(gauge.phase_counts(phase))
+                patch = gauge.phase_counts("patch")
+                assert patch["row_iter"] == patch["map_iter"] == patch["account_copies"] == patch["encodes"] == 0
+                # I1's canonical topology owns the shared source ranks. RM2
+                # legitimately re-sorts this fixture's ONE two-child bucket;
+                # the symbols extraction above still does exactly no work.
+                assert patch["sorts"] == (1 if mutation == "RM2" else 0)
+                assert patch["sorted_ids"] == (2 if mutation == "RM2" else 0)
+                state = ci.counters_snapshot()
+                assert state[nexus.SYMBOLS]["fresh_builds"] == 1
+                assert state[nexus.SYMBOLS]["unexpected_fresh_builds"] == 0
+                extractions.clear()
+                with gauge.phase("same"):
+                    assert asyncio.run(_i2_snippet_verb_round(client)) == expected
+                assert extractions == [] and ci.counters_snapshot() == state
+                _assert_i2_read_phase(gauge.phase_counts("same"))
+                samples.append({"mutation": mutation, "phases": {
+                    phase: gauge.phase_counts(phase) for phase in ("first", "same", "patch", "I3:symbol-resolution")}})
+
+            actual = nexus._resolve_symbol_candidates_sync
+
+            def actual_rebuild(*args, **kwargs):
+                kwargs["view"] = None  # actual fresh/private whole-account kernel
+                return actual(*args, **kwargs)
+
+            mp.setattr(nexus, "_resolve_symbol_candidates_sync", actual_rebuild)
+            gauge.reset()
+            with gauge.phase("mutant"):
+                assert asyncio.run(_i2_snippet_verb_round(client)) == expected
+            with pytest.raises(AssertionError):
+                _assert_i2_read_phase(gauge.phase_counts("I3:symbol-resolution"))
+            assert gauge.phase_counts("I3:symbol-resolution")["row_iter"] >= leaves
+            records.append({"leaves": leaves, "samples": samples})
+    assert records[0]["samples"] == records[1]["samples"]
+    print("I3-T3 real-snippet record: " + json.dumps(records, sort_keys=True))

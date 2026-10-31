@@ -1188,121 +1188,48 @@ def _symres_node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
 #   role=class _SymbolResolutionIndex,
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
 #   kind=ast,
-#   comment=ONE per cache generation (NBBW follow-up): everything the symbol resolver used to rebuild on every call -- the {uuid: node} map, HIDE CARTOGRAPHER filtering, the FILE nodes with their resolved absolute paths, the children index, every FILE root's subtree walk in the original order (visits), per-node pre-extracted fields (beacon id/role, AST_QUALNAME and its short name, code and Markdown normalized names, Path header, basename/stem, Markdown-ness) and one exact-key map (key -> node ids) that is a superset of every exact match. Built from the immutable nodes list of the pinned CacheView; keyed on that list's identity (every refresh, journal adoption and local COW publication makes a new list). Pure, read-only after build.,
+#   comment=Immutable data for the carried symbols family: extracted mapped fields exact postings FILE/repository shards syntactic headers and every fallback path spelling. Logical visits retain raw reverse-child DFS and first-owner order; no view record list or disk observation is retained.,
 # ]
+@dataclass(frozen=True)
 class _SymbolResolutionIndex:
-    """Precomputed symbol-resolution state for ONE immutable nodes list."""
+    """Pure carried symbol data, bound to the live map only by a query."""
 
-    def __init__(self, all_nodes: list) -> None:
-        self.nodes_ref = all_nodes
-        self.nodes_by_id: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes if n.get("id")
-        }
-        nodes_by_id = self.nodes_by_id
-        # (file_node, path_header, abs_path) in the original scan order.
-        self.file_nodes: list[tuple[dict[str, Any], str, str | None]] = []
-        # Per FILE root position: owner_path_for_record and its Markdown-ness.
-        self.root_owner: list[str] = []
-        self.root_owner_md: list[bool] = []
-        # nid -> [(global_visit_position, root_position), ...] in scan order.
-        self.node_visits: dict[str, list[tuple[int, int]]] = {}
-        # Every visit in the original full-scan order: (nid, root_position).
-        self.all_visits: list[tuple[str, int]] = []
-        # nid -> pre-extracted fields tuple (see _fields_for).
-        self.fields: dict[str, tuple] = {}
-        # exact key -> node ids whose beacon id/role, AST_QUALNAME, short AST
-        # name, code/Markdown normalized name, or Path basename/stem equals it.
-        self.keys: dict[str, set[str]] = {}
-        if not nodes_by_id:
-            return
+    fields: Any
+    keys: Any
+    headers: Any
+    roots: Any
+    root_order: Any
+    shards: Any
+    node_visits: Any
+    path_directory: Any
+    repositories: Any
+    path_users: Any
+    header_users: Any
+    children: Any
+    source_ranks: Any
 
-        # HIDE CARTOGRAPHER sentinels (unchanged semantics).
-        parent_by_id: dict[str, str] = {}
-        for n in all_nodes:
-            nid = n.get("id")
-            pid = n.get("parent_id") or n.get("parentId")
-            if nid and pid:
-                parent_by_id[str(nid)] = str(pid)
-        hide_ids: set[str] = set()
-        for n in nodes_by_id.values():
-            if _symres_is_hide_cartographer_node(n):
-                nid = n.get("id")
-                if nid:
-                    hide_ids.add(str(nid))
+    def all_visits(self):
+        for root in self.root_order.values():
+            for nid in self.shards[root].values():
+                yield nid, root
 
-        def _is_under_hidden_subtree(node_id: str) -> bool:
-            cur = node_id
-            visited: set[str] = set()
-            while cur and cur not in visited:
-                if cur in hide_ids:
-                    return True
-                visited.add(cur)
-                cur = parent_by_id.get(cur)
-            return False
-
-        # FILE nodes via Path:/Root: headers, resolved to absolute paths once
-        # per generation (portability PR1.1 semantics unchanged).
-        for n in nodes_by_id.values():
-            n_note = n.get("note") or n.get("no") or ""
-            path_header = parse_path_or_root_from_note(str(n_note))
-            if not path_header:
-                continue
-            nid = n.get("id")
-            sid = str(nid) if nid else None
-            if sid and _is_under_hidden_subtree(sid):
-                continue
-            abs_path: str | None = None
-            if sid:
-                try:
-                    resolved = resolve_cartographer_path_from_node(
-                        node_id=sid,
-                        nodes_by_id=nodes_by_id,
-                    )
-                    abs_path = str(resolved.get("abs_path") or "") or None
-                except Exception:
-                    abs_path = None
-            self.file_nodes.append((n, path_header, abs_path))
-
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in all_nodes:
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        pos = 0
-        for root_pos, (file_node, owner_path, owner_abs_path) in enumerate(self.file_nodes):
-            owner_path_for_record = owner_abs_path or owner_path
-            self.root_owner.append(owner_path_for_record)
-            self.root_owner_md.append(_symres_is_markdownish_path(owner_path_for_record))
-            root_id = str(file_node.get("id")) if file_node.get("id") else None
-            if not root_id:
-                continue
-            # The original _iter_subtree walk, verbatim (stack DFS, per-root visited).
-            stack = [root_id]
-            visited: set[str] = set()
-            while stack:
-                nid = stack.pop()
-                if nid in visited:
-                    continue
-                visited.add(nid)
-                node = nodes_by_id.get(nid)
-                if not node:
-                    continue
-                self.all_visits.append((nid, root_pos))
-                self.node_visits.setdefault(nid, []).append((pos, root_pos))
-                pos += 1
-                if nid not in self.fields:
-                    self.fields[nid] = self._fields_for(node)
-                for child in children_by_parent.get(nid, []) or []:
-                    cid = child.get("id")
-                    if cid:
-                        stack.append(str(cid))
-
-        keys = self.keys
-        for nid, f in self.fields.items():
-            for k in f[_F_KEYS]:
-                if k:
-                    keys.setdefault(k, set()).add(nid)
+    def file_root_ids(self, file_path):
+        """Query syntactic spellings, then let the lookup observe its matches."""
+        fp = file_path.strip()
+        normalized = _symres_normalize_note_path(fp)
+        probes = []
+        if _looks_absolute_path(fp):
+            probes.append(("absolute", _symres_canonical_path(fp), False))
+        elif "/" in normalized or "\\" in fp:
+            probes.extend((("header", normalized, False), ("suffix", normalized[::-1], True)))
+        else:
+            probes.extend((("basename", fp, False), ("stem", fp, False)))
+        found = set()
+        for kind, spelling, prefix in probes:
+            lower = (kind, spelling, "")
+            upper = (kind, spelling + "\U0010ffff", "") if prefix else (kind, spelling, "\U0010ffff")
+            found.update(uid for _key, uid in self.path_directory.between(lower, upper) if uid in self.roots)
+        return sorted(found, key=self.source_ranks.__getitem__)
 
     @staticmethod
     def _fields_for(node: dict[str, Any]) -> tuple:
@@ -1322,7 +1249,7 @@ class _SymbolResolutionIndex:
         return (note_str, bid, role, ast_q, short, norm_code, norm_md, hdr, hdr_base, hdr_stem, node_md, exact_keys)
 
 
-# Field positions in _SymbolResolutionIndex.fields tuples.
+# Field positions in the carried symbols family's extraction tuples.
 (
     _F_NOTE, _F_BID, _F_ROLE, _F_AST, _F_SHORT, _F_NORM_CODE, _F_NORM_MD,
     _F_HDR, _F_HDR_BASE, _F_HDR_STEM, _F_NODE_MD, _F_KEYS,
@@ -1341,8 +1268,275 @@ def _symres_short_ast_name(q: str) -> str:
     return s
 
 
-_SYMBOL_INDEX_LOCK = threading.Lock()
-_SYMBOL_INDEX_SLOT: "list[_SymbolResolutionIndex]" = []
+SYMBOLS = "symbols"
+
+
+@dataclass(frozen=True)
+class _SymbolHeader:
+    symbol_path: Any
+    header: Any
+    plan: Any
+    ancestors: tuple
+    repository: str
+    directory_keys: tuple
+
+
+def _symres_parent(node):
+    parent = node.get("parent_id") or node.get("parentId")
+    return str(parent) if parent else None
+
+
+def _symres_ancestors(uid, nodes):
+    seen, result = set(), []
+    while uid and uid not in seen:
+        seen.add(uid)
+        result.append(uid)
+        node = nodes.get(uid)
+        uid = _symres_parent(node) if node else None
+    return tuple(result)
+
+
+def _symres_header(uid, nodes):
+    node = nodes[uid]
+    note = str(node.get("note") or node.get("no") or "")
+    header = _extract_path_header_from_note(note)
+    symbol_path = parse_path_or_root_from_note(note)
+    if not header and not symbol_path:
+        return None
+    ancestors = _symres_ancestors(uid, nodes)
+    try:
+        plan = _symres_path_plan(node_id=uid, nodes_by_id=nodes)
+    except Exception:
+        # The old consumers ignore an unrelated unresolvable header.
+        plan = None
+    repository = (plan[3] if plan else None) or uid
+    for ancestor in ancestors:
+        record = nodes.get(ancestor) or {}
+        ancestor_header = _extract_path_header_from_note(str(record.get("note") or record.get("no") or ""))
+        if ancestor_header and ancestor_header[0] == "Root" and _looks_absolute_path(ancestor_header[1]):
+            repository = ancestor
+            break
+    directory = set()
+    if symbol_path:
+        directory.add(("header", _symres_normalize_note_path(symbol_path), uid))
+        basename = os.path.basename(symbol_path)
+        directory.update((("basename", basename, uid), ("stem", Path(basename).stem, uid)))
+    for spelling in _symres_path_spellings(plan) if plan else ():
+        directory.update((("absolute", _symres_canonical_path(spelling), uid),
+                          ("suffix", _symres_normalize_note_path(spelling)[::-1], uid),
+                          ("stem", Path(os.path.basename(spelling)).stem, uid)))
+    return _SymbolHeader(symbol_path, header, plan, ancestors, repository, tuple(sorted(directory)))
+
+
+def _symres_hidden(header, nodes):
+    return any(_symres_is_hide_cartographer_node(nodes[uid]) for uid in header.ancestors if uid in nodes)
+
+
+def _symres_visits(uid, nodes, roots, ranks):
+    """Root ids and relative DFS keys; negative source ranks mean stack order."""
+    trail, visits = [], []
+    for ancestor in _symres_ancestors(uid, nodes):
+        if ancestor in roots:
+            visits.append((tuple(reversed(trail)), ancestor))
+        if ancestor in ranks:
+            trail.append(-ranks[ancestor])
+    return tuple(sorted(visits, key=lambda visit: ranks[visit[1]]))
+
+
+def _symres_posting(mapping, key, uid, add):
+    ids = mapping.get(key, frozenset())
+    ids = ids | {uid} if add else ids - {uid}
+    return mapping.set(key, frozenset(ids)) if ids else mapping.discard(key)
+
+
+def _symres_descendants(starts, children):
+    seen, stack = set(), list(starts)
+    while stack:
+        uid = stack.pop()
+        if uid not in seen:
+            seen.add(uid)
+            stack.extend(children.get(uid, ()))
+    return seen
+
+
+# @beacon[
+#   id=symbols@build,
+#   role=_build_symbols,
+#   slice_labels=mci-cache-index,handle-resolution,ra-read-text-snippet,
+#   kind=ast,
+#   comment=The one fresh symbol kernel. Extracts mapped records once into persistent fields/postings FILE and repository shards with logical DFS visits and a syntactic path directory. Uses only seed-compatible data and same-view raw topology; no source objects or filesystem observations survive.,
+# ]
+def _build_symbols(view, deps):
+    """Fresh authority for live views and caller-private data, never a slot."""
+    from ..cache_index import FactMap, TOPOLOGY
+    from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
+
+    nodes, ranks = view.nodes_by_id, deps[TOPOLOGY].source_ranks
+    headers, roots, directory, repositories, path_users, header_users = {}, {}, {}, {}, {}, {}
+    for uid in nodes:
+        header = _symres_header(uid, nodes)
+        if header is None:
+            continue
+        headers[uid] = header
+        if header.symbol_path and not _symres_hidden(header, nodes):
+            roots[uid] = True
+        for key in header.directory_keys:
+            directory[key] = uid
+        repositories.setdefault(header.repository, set()).add(uid)
+        for ancestor in header.plan[7] if header.plan else header.ancestors:
+            path_users.setdefault(ancestor, set()).add(uid)
+        for ancestor in header.ancestors:
+            header_users.setdefault(ancestor, set()).add(uid)
+    fields, keys, shards, node_visits = {}, {}, {uid: {} for uid in roots}, {}
+    for uid, node in nodes.items():
+        visits = _symres_visits(uid, nodes, roots, ranks)
+        if not visits:
+            continue
+        node_visits[uid] = visits
+        fields[uid] = extracted = _SymbolResolutionIndex._fields_for(node)
+        for key in extracted[_F_KEYS]:
+            if key:
+                keys.setdefault(key, set()).add(uid)
+        for position, root in visits:
+            shards[root][position] = uid
+    postings = lambda values: FactMap.from_items((key, frozenset(ids)) for key, ids in values.items())
+    return _SymbolResolutionIndex(
+        FactMap.from_items(fields.items()), postings(keys), FactMap.from_items(headers.items()),
+        FactMap.from_items(roots.items()), FactMap.from_items(((ranks[uid], uid), uid) for uid in roots),
+        FactMap.from_items((uid, FactMap.from_items(visits.items())) for uid, visits in shards.items()),
+        FactMap.from_items(node_visits.items()), FactMap.from_items(directory.items()),
+        postings(repositories), postings(path_users), postings(header_users),
+        deps[POLICY_SCOPE_TOPOLOGY], ranks,
+    )
+
+
+# @beacon[
+#   id=symbols@carry,
+#   role=_carry_symbols,
+#   slice_labels=mci-cache-index,handle-resolution,ra-read-text-snippet,
+#   kind=ast,
+#   comment=Carries only changed mapped extraction tuples and postings. Moves source-order crossings and header/HIDE visibility changes rederive affected subtree visits; ancestor path edits update only dependent header plans. Priority-only and unrelated notes re-extract nothing; immutable maps share data not predecessor views.,
+# ]
+def _carry_symbols(base, changes, deps, view, base_view):
+    """Patch endpoint changes; source order is labels, never rebuilt positions."""
+    from ..cache_index import FactMap, TOPOLOGY
+    from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
+
+    nodes, old_nodes = view.nodes_by_id, base_view.nodes_by_id
+    ranks, children = deps[TOPOLOGY].source_ranks, deps[POLICY_SCOPE_TOPOLOGY]
+    content, structural, header_changes = set(), set(changes.reordered), set()
+    changed = set(changes.adds) | set(changes.removes) | set(changes.replaced)
+    for uid in changed:
+        old, new = old_nodes.get(uid), nodes.get(uid)
+        if old is None or new is None or _symres_parent(old) != _symres_parent(new):
+            structural.add(uid)
+            header_changes.update(base.header_users.get(uid, ()))
+        if old is None or new is None or any(old.get(key) != new.get(key) for key in ("name", "nm", "note", "no")):
+            content.add(uid)
+            old_header = _extract_path_header_from_note(str((old or {}).get("note") or (old or {}).get("no") or ""))
+            new_header = _extract_path_header_from_note(str((new or {}).get("note") or (new or {}).get("no") or ""))
+            renamed_segment = (old_header or new_header) and any(
+                (old or {}).get(key) != (new or {}).get(key) for key in ("name", "nm"))
+            if old_header != new_header or renamed_segment:
+                header_changes.add(uid)
+                header_changes.update(base.path_users.get(uid, ()))
+        if _symres_is_hide_cartographer_node(old or {}) != _symres_is_hide_cartographer_node(new or {}):
+            header_changes.update(base.header_users.get(uid, ()))
+
+    headers, roots, order, shards = base.headers, base.roots, base.root_order, base.shards
+    directory, repositories = base.path_directory, base.repositories
+    path_users, header_users = base.path_users, base.header_users
+    root_changes = set()
+    for uid in header_changes:
+        old = base.headers.get(uid)
+        new = _symres_header(uid, nodes) if uid in nodes else None
+        if old == new:
+            continue
+        for header, adding in ((old, False), (new, True)):
+            if header is None:
+                continue
+            for key in header.directory_keys:
+                directory = directory.set(key, uid) if adding else directory.discard(key)
+            repositories = _symres_posting(repositories, header.repository, uid, adding)
+            for ancestor in header.plan[7] if header.plan else header.ancestors:
+                path_users = _symres_posting(path_users, ancestor, uid, adding)
+            for ancestor in header.ancestors:
+                header_users = _symres_posting(header_users, ancestor, uid, adding)
+        headers = headers.set(uid, new) if new is not None else headers.discard(uid)
+        visible = new is not None and bool(new.symbol_path) and not _symres_hidden(new, nodes)
+        if visible != (uid in roots):
+            root_changes.add(uid)
+            roots = roots.set(uid, True) if visible else roots.discard(uid)
+
+    # A HIDE change can leave a header's syntax unchanged but change visibility.
+    for uid in header_changes:
+        header = headers.get(uid)
+        visible = header is not None and bool(header.symbol_path) and not _symres_hidden(header, nodes)
+        if visible != (uid in roots):
+            root_changes.add(uid)
+            roots = roots.set(uid, True) if visible else roots.discard(uid)
+    for uid in root_changes | set(changes.reordered) | set(changes.removes):
+        if uid in base.roots:
+            order = order.discard((base.source_ranks[uid], uid))
+        if uid in roots:
+            order = order.set((ranks[uid], uid), uid)
+        elif uid in shards:
+            shards = shards.discard(uid)
+
+    affected = (_symres_descendants(structural | root_changes, base.children)
+                | _symres_descendants(structural | root_changes, children))
+    fields, keys, node_visits = base.fields, base.keys, base.node_visits
+    revised_visits = {}
+    for uid in affected:
+        old_visits = base.node_visits.get(uid, ())
+        new_visits = _symres_visits(uid, nodes, roots, ranks) if uid in nodes else ()
+        revised_visits[uid] = new_visits
+        for position, root in old_visits:
+            if root in roots:
+                shards = shards.set(root, shards.get(root, FactMap()).discard(position))
+    for uid, new_visits in revised_visits.items():
+        for position, root in new_visits:
+            shards = shards.set(root, shards.get(root, FactMap()).set(position, uid))
+        node_visits = node_visits.set(uid, new_visits) if new_visits else node_visits.discard(uid)
+
+    for uid in content | affected:
+        old = base.fields.get(uid)
+        mapped = uid in node_visits
+        new = (_SymbolResolutionIndex._fields_for(nodes[uid])
+               if mapped and (old is None or uid in content) else old if mapped else None)
+        if old == new:
+            continue
+        for extracted, adding in ((old, False), (new, True)):
+            if extracted is not None:
+                for key in set(extracted[_F_KEYS]) - {None, ""}:
+                    keys = _symres_posting(keys, key, uid, adding)
+        fields = fields.set(uid, new) if new is not None else fields.discard(uid)
+    return _SymbolResolutionIndex(fields, keys, headers, roots, order, shards, node_visits,
+                                  directory, repositories, path_users, header_users, children, ranks)
+
+
+from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY as _SYMBOL_CHILDREN
+
+_register_beacon_family(
+    SYMBOLS, build=_build_symbols, patch=_carry_symbols,
+    depends=(_BEACON_SOURCE_TOPOLOGY, _SYMBOL_CHILDREN), heavy=True, fields=("id",),
+)
+
+
+def _symres_private_index(all_nodes):
+    """Private lists use the SAME fresh authority, never registry identity."""
+    from types import SimpleNamespace
+    from ..cache_index import FactMap, TOPOLOGY
+    nodes = {str(node.get("id")): node for node in all_nodes if node.get("id")}
+    ranks = FactMap.from_items((str(node.get("id")), rank) for rank, node in enumerate(all_nodes) if node.get("id"))
+    children = {}
+    for node in all_nodes:
+        parent = _symres_parent(node)
+        if parent and node.get("id"):
+            children.setdefault(parent, []).append(str(node["id"]))
+    data = SimpleNamespace(nodes_by_id=nodes)
+    return _build_symbols(data, {TOPOLOGY: SimpleNamespace(source_ranks=ranks),
+                                _SYMBOL_CHILDREN: FactMap.from_items((key, tuple(ids)) for key, ids in children.items())}), nodes
 
 
 # @beacon[
@@ -1350,53 +1544,34 @@ _SYMBOL_INDEX_SLOT: "list[_SymbolResolutionIndex]" = []
 #   role=_live_nodes_for_symbol_legs(client),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
 #   kind=ast,
-#   comment=THE ONE node list the symbol legs read (Archive Reads U1, §4.8): when the current snapshot's archive context carries an overlay, the LIVE view's nodes list -- the symbol legs never see an overlay record and the per-generation symbol index stays keyed on the live list (same identity as a non-augmented operation's, so no index thrash); otherwise today's export_nodes_impl list, byte-identically. read_text_snippet_by_symbol and beacon_get_code_snippet obtain all_nodes ONLY through it. A UUID or AP item of render_symbols/render_nodes that resolves to an archive record renders from the record and is never passed to a disk or snippet tier.,
+#   comment=The one loop-side hand-off for symbol legs: returns the original live list and its view proven by identity. An archive overlay supplies its live_view not the augmented view; private exporter data gets None. Both snippet starts reuse this one view operand for symbol facts and sibling witnesses; no worker proves Context.,
 # ]
-async def _live_nodes_for_symbol_legs(client: Any) -> list:
-    """The node list for every symbol leg — always the LIVE list (Axiom 12).
-
-    Inside an archive-augmented operation the pinned map carries overlay
-    records; feeding them to the symbol legs would index archived mapped
-    nodes AND evict the live per-generation symbol index.  This ONE
-    accessor hands back the live view's own nodes list in that case, and
-    today's ``export_nodes_impl`` list otherwise (byte-identical; the same
-    loud CacheViewError outside a boundary).
-    """
+async def _live_nodes_for_symbol_legs(client: Any) -> tuple[list, Any]:
+    """Hand the original LIVE list and its exact view to each symbol worker."""
+    from ..cache_index import pinned_view
     from ..coherence.operation_cache import current_operation_cache
 
     snapshot = current_operation_cache(required=False)
     context = getattr(snapshot, "archive", None) if snapshot is not None else None
     overlay = getattr(context, "overlay", None) if context is not None else None
     if overlay is not None:
-        return overlay.live_view.nodes_export["nodes"]
+        view = overlay.live_view
+        return view.nodes_export["nodes"], view
     raw = await export_nodes_impl(
         client, node_id=None, use_cache=True, force_refresh=False
     )
-    return raw.get("nodes") or []
-
-
-# @beacon[
-#   id=handle-resolution@_symbol_resolution_index_for,
-#   role=_symbol_resolution_index_for(all_nodes),
-#   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
-#   kind=ast,
-#   comment=The ONE accessor for the per-generation symbol index: a single slot keyed on the identity of the pinned CacheView's immutable nodes list (strong reference held, so identity is sound); a new generation rebuilds and replaces it under one lock. Called from worker threads only (the build walks the whole cache). No TTL, no knob. Always the live list (archives never reach it) -- every symbol leg obtains all_nodes through _live_nodes_for_symbol_legs, so the slot never holds an augmented list.,
-# ]
-def _symbol_resolution_index_for(all_nodes: list) -> _SymbolResolutionIndex:
-    with _SYMBOL_INDEX_LOCK:
-        if _SYMBOL_INDEX_SLOT and _SYMBOL_INDEX_SLOT[0].nodes_ref is all_nodes:
-            return _SYMBOL_INDEX_SLOT[0]
-        index = _SymbolResolutionIndex(all_nodes)
-        _SYMBOL_INDEX_SLOT[:] = [index]
-        return index
+    all_nodes = raw.get("nodes")
+    if all_nodes is None:
+        all_nodes = []
+    return all_nodes, pinned_view(all_nodes)
 
 
 # @beacon[
 #   id=handle-resolution@_resolve_symbol_candidates_sync,
-#   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags, scope_root_ids),
+#   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags, scope_root_ids, view),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=THE symbol-resolution pipeline behind read_text_snippet_by_symbol / read_uuid_from_symbol (beacon.resolve, beacon.snippet by name, the Q3 batch Phase B, render_symbols), synchronous so callers run it in a worker thread. Same steps and results as before the index (file_path narrowing, beacon/ast/name exact scan, dotted-tail, contains and cross-kind fallbacks, #wfy-suppress filter before 0/1/N, descriptors, errors); the per-visit match block runs only over the visits of nodes whose exact keys can match a symbol variant (a superset of every exact hit), and over every visit, exactly as before, only when the requested kinds find no exact hit. scope_root_ids ([ap:WB323O] root_handles) drops candidates outside every root AFTER suppression and BEFORE the 0/1/N decision -- the same descendant-of-any-root gate render_symbols applies; a symbol matched only outside the scope raises a not-found naming the scope (candidates-only mode reports scope_filtered_count instead of raising). Returns the candidates-only dict, or ('resolved', target_id, nodes_by_id, requested_symbol_kind, node_to_file_path) for the snippet path; raises NetworkError on none / many.,
+#   comment=The unchanged symbol stage ladder reads the carried symbols family for its explicitly handed live view in the worker; private data uses the same fresh kernel. Exact visits and file filters ask scoped directories with disk paths observed at lookup. Suppression and root scope remain query-time postfilters; an exact-stage fallthrough logs once then retains the complete original visit pass and diagnostics.,
 # ]
 def _resolve_symbol_candidates_sync(
     all_nodes: list,
@@ -1407,14 +1582,20 @@ def _resolve_symbol_candidates_sync(
     return_candidates_only: bool,
     suppress_tags: "list[str] | None",
     scope_root_ids: "list[str] | None" = None,
+    view=None,
 ) -> Any:
-    index = _symbol_resolution_index_for(all_nodes)
-    nodes_by_id = index.nodes_by_id
+    """Resolve over data-only live facts; a worker never proves a Context view."""
+    from ..cache_index import index_facts
+    if view is not None and all_nodes is view.nodes_export.get("nodes"):
+        index = index_facts(view, SYMBOLS)
+        nodes_by_id = view.nodes_by_id
+    else:
+        index, nodes_by_id = _symres_private_index(all_nodes)
     if not nodes_by_id:
         raise NetworkError(
             "read_text_snippet_by_symbol: /nodes-export snapshot is empty; cannot resolve symbol",
         )
-    file_nodes = index.file_nodes
+    file_nodes = index.roots
     if not file_nodes:
         raise NetworkError(
             "read_text_snippet_by_symbol: no Cartographer-mapped FILE nodes with Path:/Root: found",
@@ -1424,14 +1605,31 @@ def _resolve_symbol_candidates_sync(
     # - If file_path is absolute, match against resolved abs_path.
     # - If file_path is relative with separators, match against the note header.
     # - If file_path is a basename, match by basename of the note header.
-    search_roots: list[tuple[dict[str, Any], str, str | None]]
+    search_roots = None
+    observed_paths = {}
+
+    def _root_path(root):
+        if root not in observed_paths:
+            header = index.headers[root]
+            try:
+                observed_paths[root] = str(_symres_observe_path(header.plan).get("abs_path") or "") or None
+            except Exception:
+                observed_paths[root] = None
+        return observed_paths[root]
+
+    def _root_owner(root):
+        return _root_path(root) or index.headers[root].symbol_path
+
     if file_path:
         fp = file_path.strip()
         if not fp:
-            search_roots = file_nodes
+            search_roots = None
         else:
             is_abs = _looks_absolute_path(fp)
             fp_norm = _symres_normalize_note_path(fp)
+            # A directory query, not a per-query walk of every FILE root.
+            file_nodes = [(nodes_by_id[uid], index.headers[uid].symbol_path, _root_path(uid))
+                          for uid in index.file_root_ids(fp)]
 
             matches: list[tuple[dict[str, Any], str, str | None]] = []
             if is_abs:
@@ -1493,9 +1691,6 @@ def _resolve_symbol_candidates_sync(
                     + ", ".join(repr(p) for p in paths),
                 )
             search_roots = matches
-
-    else:
-        search_roots = file_nodes
 
     # Build symbol variants for robust matching.
     #
@@ -1628,18 +1823,17 @@ def _resolve_symbol_candidates_sync(
     # variant (every exact hit is such a node), or (b) every visit, when the
     # requested kinds find no exact hit and the contains / cross-kind
     # fallbacks need the complete buckets.
-    root_pos_by_node = {id(n): i for i, (n, _p, _ap) in enumerate(file_nodes)}
-    allowed_roots = {root_pos_by_node[id(n)] for (n, _p, _ap) in search_roots}
+    # Root identity/order and the unfiltered allowed set already belong to
+    # the family. A narrowed set contains only this lookup's path matches.
+    allowed_roots = index.roots if search_roots is None else {str(n["id"]) for n, _p, _ap in search_roots}
     fields_by_id = index.fields
-    root_owner = index.root_owner
-    root_owner_md = index.root_owner_md
 
     def _scan_visit(nid: str, root_pos: int) -> None:
         node = nodes_by_id[nid]
         f = fields_by_id[nid]
         note_str = f[_F_NOTE]
-        owner_path_for_record = root_owner[root_pos]
-        node_is_markdown = root_owner_md[root_pos] or f[_F_NODE_MD]
+        owner_path_for_record = _root_owner(root_pos)
+        node_is_markdown = _symres_is_markdownish_path(owner_path_for_record) or f[_F_NODE_MD]
         exact_variants = markdown_symbol_variants if node_is_markdown else symbol_variants
 
         if collect_beacon:
@@ -1727,7 +1921,7 @@ def _resolve_symbol_candidates_sync(
             if v:
                 cand.update(index.keys.get(v, ()))
         visits = [
-            (gpos, rpos, nid)
+            ((index.source_ranks[rpos], gpos), rpos, nid)
             for nid in cand
             for (gpos, rpos) in index.node_visits.get(nid, ())
             if rpos in allowed_roots
@@ -1743,7 +1937,7 @@ def _resolve_symbol_candidates_sync(
             bucket.clear()
         node_to_file_path.clear()
         if full:
-            for nid, rpos in index.all_visits:
+            for nid, rpos in index.all_visits():
                 if rpos in allowed_roots:
                     _scan_visit(nid, rpos)
         else:
@@ -1788,8 +1982,8 @@ def _resolve_symbol_candidates_sync(
         for _gpos, rpos, nid in _keyed_visits([tail]):
             node = nodes_by_id[nid]
             f = fields_by_id[nid]
-            owner_path_for_record = root_owner[rpos]
-            if root_owner_md[rpos] or f[_F_NODE_MD]:
+            owner_path_for_record = _root_owner(rpos)
+            if _symres_is_markdownish_path(owner_path_for_record) or f[_F_NODE_MD]:
                 # Dotted-tail fallback is identifier-oriented. For Markdown,
                 # periods are normal prose punctuation and should not trigger
                 # a second broad search on the final sentence fragment.
@@ -1826,6 +2020,10 @@ def _resolve_symbol_candidates_sync(
         # EVERY visit, exactly as the pre-index full scan, then the dotted
         # tail again, so the contains / cross-kind fallbacks below see the
         # complete buckets.
+        _ClientLogger().info(
+            "symbol exact-stage fallthrough: symbol=%r kind=%r file_path=%r",
+            symbol, symbol_kind, file_path,
+        )
         _main_pass(full=True)
         _dotted_tail_pass()
         union_ids = set()
@@ -1879,8 +2077,7 @@ def _resolve_symbol_candidates_sync(
     # given, drop candidates outside EVERY root -- AFTER suppression and
     # BEFORE the 0/1/N decision, the same descendant-of-any-root gate
     # render_symbols applies (scope FILTERS, it never picks an LCA). The
-    # filter runs outside the per-generation index (like suppression), so
-    # the index stays keyed on the node list only. A symbol matched only
+    # filter runs outside the carried facts (like suppression). A symbol matched only
     # outside the scope raises a not-found NAMING the scope (the agent can
     # widen or drop it) instead of a bare "no matching node".
     scope_dropped = 0
@@ -4932,17 +5129,18 @@ def _merge_file_note_header(
 
 
 # @beacon[
-#   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
-#   role=resolve_cartographer_path_from_node(),
+#   id=symbols@syntactic-path-plan,
+#   role=_symres_path_plan,
 #   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,nexus--md-preview,
 #   kind=ast,
+#   comment=Extracts the mapped ancestor chain and every path spelling as immutable syntax only; disk existence and fallback selection belong to the lookup observer.,
 # ]
-def resolve_cartographer_path_from_node(
+def _symres_path_plan(
     *,
     node_id: str,
     nodes_by_id: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Resolve a Cartographer Path:/Root: value into an on-disk absolute path.
+    """Extract a Cartographer path plan without observing the filesystem.
 
     Supports the portability model:
     - A top-level ancestor has an absolute Root: (repo root).
@@ -4958,12 +5156,12 @@ def resolve_cartographer_path_from_node(
       to find an absolute Root: (repo root) so callers can rewrite Path headers
       to portable relative paths.
 
-    Returns dict:
-      {abs_path, base_abs, base_node_id, base_kind, rel_chain, visited_ids, root_abs}
+    The tuple owns only scalar syntax. An absent absolute base is retained in
+    the plan, so an unrelated unresolved header cannot fail a family build.
     """
     # @beacon[
     #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7,
-    #   role=resolve_cartographer_path_from_node._segment_from_node_name,
+    #   role=_symres_path_plan._segment_from_node_name,
     #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
     #   kind=ast,
     # ]
@@ -5070,7 +5268,9 @@ def resolve_cartographer_path_from_node(
 
             if val:
                 if _looks_absolute_path(val):
-                    abs_val = normalize_cartographer_path(val) or val
+                    # Carry syntax only. Environment expansion, the normalizer's
+                    # existence observation and abspath choice run at lookup.
+                    abs_val = val
 
                     # First absolute encountered becomes the base used for joining
                     # the collected relative segments.
@@ -5106,12 +5306,6 @@ def resolve_cartographer_path_from_node(
         parent_id_val = n.get("parent_id") or n.get("parentId")
         current_id = str(parent_id_val) if parent_id_val else None
 
-    if not base_abs:
-        raise NetworkError(
-            "resolve_cartographer_path_from_node: no absolute Path:/Root: base was found "
-            f"for node_id={node_id} (visited_chain={list(visited)})"
-        )
-
     if root_abs is None and base_kind == "Root":
         root_abs = base_abs
 
@@ -5133,10 +5327,53 @@ def resolve_cartographer_path_from_node(
         join_base = root_abs
 
     abs_path = join_base
-    for rel in reversed(rel_chain):
-        rel2 = rel.replace("/", os.sep)
-        abs_path = os.path.join(abs_path, rel2)
+    if abs_path:
+        for rel in reversed(rel_chain):
+            rel2 = rel.replace("/", os.sep)
+            abs_path = os.path.join(abs_path, rel2)
+        abs_path = os.path.normpath(abs_path)
 
+    return (str(node_id), abs_path, base_abs, base_node_id, base_kind,
+            tuple(rel_chain), tuple(rel_chain_by_name), tuple(visited), root_abs)
+
+
+def _symres_path_spellings(plan):
+    """All possible absolute spellings; selection is never cached in facts."""
+    _uid, primary, _base, _base_id, kind, relatives, names, _visited, root = plan
+    paths = [primary] if primary else []
+    if root:
+        if names:
+            path = root
+            for rel in reversed(names):
+                path = os.path.join(path, rel.replace("/", os.sep))
+            paths.append(os.path.normpath(path))
+        root_base = os.path.basename(os.path.normpath(root))
+        filtered = [seg for seg in relatives if seg != root_base]
+        if root_base and tuple(filtered) != relatives:
+            path = root
+            for rel in reversed(filtered):
+                path = os.path.join(path, rel.replace("/", os.sep))
+            path = os.path.normpath(path)
+            if os.path.normcase(path) != os.path.normcase(os.path.normpath(root)) or kind == "Root":
+                paths.append(path)
+    return tuple(dict.fromkeys(paths))
+
+
+def _symres_observe_path(plan):
+    """Observe today's disk and replay the original fallback order verbatim."""
+    node_id, abs_path, base_abs, base_node_id, base_kind, relatives, names, visited, root_abs = plan
+    rel_chain, rel_chain_by_name = list(relatives), list(names)
+    if not base_abs:
+        raise NetworkError(
+            "resolve_cartographer_path_from_node: no absolute Path:/Root: base was found "
+            f"for node_id={node_id} (visited_chain={list(visited)})"
+        )
+    base_abs = normalize_cartographer_path(base_abs) or base_abs
+    root_abs = (base_abs if base_kind == "Root" else
+                normalize_cartographer_path(root_abs) or root_abs) if root_abs else None
+    abs_path = root_abs if root_abs and rel_chain else base_abs
+    for rel in reversed(rel_chain):
+        abs_path = os.path.join(abs_path, rel.replace("/", os.sep))
     abs_path = os.path.normpath(abs_path)
 
     # Emergency robustness: In segments-mode, it's possible for Workflowy notes to
@@ -5197,6 +5434,20 @@ def resolve_cartographer_path_from_node(
         "root_abs": root_abs,
         "fallback_used": fallback_used,
     }
+
+
+# @beacon[
+#   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
+#   role=resolve_cartographer_path_from_node(),
+#   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,nexus--md-preview,
+#   kind=ast,
+#   comment=The shared mapped-path authority: extracts a pure ancestor plan then observes disk existence and the original name/drop-segment fallbacks at lookup. The symbols family carries the same syntax without retaining disk observations.,
+# ]
+def resolve_cartographer_path_from_node(
+    *, node_id: str, nodes_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Resolve the current chain and disk through the one path-plan kernel."""
+    return _symres_observe_path(_symres_path_plan(node_id=node_id, nodes_by_id=nodes_by_id))
 
 
 # @beacon[
@@ -15695,7 +15946,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ beacon_get_code_snippet(self, beacon_node_id: str, context: int),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=The UUID snippet leg borrows the exactly proven live-list map and awaits identity only on a directory-consuming miss. After resolution it prepares the consumed sibling witnesses on the daemon loop and hands one view to off-loop Layer 4; private lists stay private and symbol resolution is unchanged.,
+    #   comment=The UUID snippet leg receives the original live list and its exact live view even inside an archive overlay; it borrows that view's map by identity and awaits identity only on a directory-consuming miss. After resolution the same one view prepares consumed sibling witnesses and reaches off-loop Layer 4; private data stays private.,
     # ]
     async def beacon_get_code_snippet(
         self,
@@ -15721,7 +15972,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           window around the first matching line.
 
         This allows the MCP tool to return source for *any* Cartographer node
-        (AST or span), not just beacon nodes.
+        (AST or span), not just beacon nodes. The daemon loop hands the one
+        live view to the worker; an augmented operation never supplies archives.
         """
         logger = _ClientLogger()
 
@@ -15731,11 +15983,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # _live_nodes_for_symbol_legs hands back the live view's list even
         # inside an archive-augmented operation.
         nodes_by_id: dict[str, dict[str, Any]] = {}
+        view = None
         try:
-            all_nodes = await _live_nodes_for_symbol_legs(self)
-            from ..cache_index import pinned_view
-            _snippet_view = pinned_view(all_nodes)
-            nodes_by_id = (_snippet_view.nodes_by_id if _snippet_view is not None else {
+            all_nodes, view = await _live_nodes_for_symbol_legs(self)
+            if view is not None and all_nodes is not view.nodes_export.get("nodes"):
+                view = None
+            nodes_by_id = (view.nodes_by_id if view is not None else {
                 str(n.get("id")): n for n in all_nodes if n.get("id")
             })
             logger.info(
@@ -15829,7 +16082,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # run it OFF THE EVENT LOOP (NBBW follow-up) on a private loop in a
         # worker thread. Pure read; nothing to finish on cancellation.
         view = await prepare_beacon_witnesses(
-            nodes_by_id, [beacon_node.get("id") or beacon_node_id], view=_snippet_view
+            nodes_by_id, [beacon_node.get("id") or beacon_node_id], view=view
         )
         return await asyncio.to_thread(
             asyncio.run,
@@ -16532,7 +16785,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
-    #   comment=Keeps the symbol-resolution pipeline unchanged; after resolution the daemon loop borrows only its exactly proven live-list map and prepares sibling witnesses before handing one explicit view to Layer 4's private worker loop. Candidates-only and private lists keep their existing paths.,
+    #   comment=The daemon loop hands the original live list and its exact live view to the symbol worker which reads the carried symbols family. After resolution that SAME one operand proves the original list by identity and prepares sibling witnesses for Layer 4's private worker loop. An archive overlay supplies live_view; private lists stay private and reply bytes stay unchanged.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -16546,6 +16799,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         scope_root_ids: "list[str] | None" = None,
     ) -> dict[str, Any]:
         """Resolve a snippet by optional file path/name and symbol.
+
+        The original live list and its view are handed explicitly to the symbol
+        worker and, after resolution, to the existing sibling-witness chain.
+        Facts carry changed mapped records; filesystem observations stay live.
 
         ``suppress_tags`` (keyword-only): the live global-suppression list
         (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
@@ -16635,10 +16892,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 1) Load /nodes-export snapshot (cached if available).  The symbol
         # legs read the LIVE list only (Archive Reads §4.8).
-        all_nodes = await _live_nodes_for_symbol_legs(self)
+        all_nodes, view = await _live_nodes_for_symbol_legs(self)
+        if view is not None and all_nodes is not view.nodes_export.get("nodes"):
+            view = None
 
         # 2-6) Resolve OFF THE EVENT LOOP (NBBW follow-up) through the ONE
-        # pipeline, over the per-cache-generation symbol index.
+        # pipeline, over the carried live-view symbols family.
         outcome = await asyncio.to_thread(
             _resolve_symbol_candidates_sync,
             all_nodes,
@@ -16648,13 +16907,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return_candidates_only=return_candidates_only,
             suppress_tags=suppress_tags,
             scope_root_ids=scope_root_ids,
+            view=view,
         )
         if return_candidates_only:
             return outcome
         _resolved, target_id, nodes_by_id, requested_symbol_kind, node_to_file_path = outcome
-        from ..cache_index import pinned_view
-        view = pinned_view(all_nodes)
-        if view is not None:
+        if view is not None and all_nodes is view.nodes_export.get("nodes"):
             nodes_by_id = view.nodes_by_id
         logger.info(
             "read_text_snippet_by_symbol: resolved symbol %r (kind=%r) to node %s",
