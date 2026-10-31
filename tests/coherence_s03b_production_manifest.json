@@ -383,6 +383,23 @@
       ]
     }
   ],
+  "i4_carried_archive_amendment": {
+    "baseline_commit": "4e2db4a",
+    "entries": [
+      {
+        "file": "src/workflowy_mcp/archive_store.py",
+        "symbols": ["ArchiveOverlay.augmented_view", "ArchiveStore.footprint_for", "ArchiveStore._build_overlay", "_build_archive_topology", "_carry_archive_topology", "_compose_archive", "_build_archive", "_carry_archive", "load_archive_facts"],
+        "disposition": "modified — carried archive facts, not an exemption",
+        "why": "One registered heavy archive footprint per exact view and store generation; id-only live facts, scoped parent maxima, explicit derived bases, and no classification under the install mutex"
+      },
+      {
+        "file": "src/workflowy_mcp/server.py",
+        "symbols": ["_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker", "lifespan"],
+        "disposition": "modified — exact-name CUT-2A re-pins, not exemptions",
+        "why": "The sixteen fallback footers count from a footprint prepared before their synchronous consumers; include and automatic rerun views use the same explicit-view accessor"
+      }
+    ]
+  },
   "explicitly_out_of_scope": [
     "no checkpoint rotation or hard-barrier read policy (S04)",
     "no mutation leases (S05)",

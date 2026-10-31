@@ -97,7 +97,7 @@ def test_nonhex_invented_tail_keeps_grace_ambiguity_order_and_filters(key_prefix
         "resolved_uuid": second, "matched_prefix_len": 8}
 
 
-def test_ap_hint_reuses_overlay_and_rebuilds_for_view_and_store_changes(tmp_path, monkeypatch):
+def test_ap_hint_reuses_footprint_without_overlay_for_view_and_store_changes(tmp_path, monkeypatch):
     from workflowy_mcp.archive_store import get_archive_store, set_archive_store_for_tests
     from workflowy_mcp.coherence.cache_view import CacheView
 
@@ -106,17 +106,22 @@ def test_ap_hint_reuses_overlay_and_rebuilds_for_view_and_store_changes(tmp_path
     view = CacheView.build(nodes_export={"nodes": []}, epoch_number=1, epoch_id="e", adopted_sequence=0)
     build = Mock(wraps=store._build_overlay)
     monkeypatch.setattr(store, "_build_overlay", build)
+    classify = Mock(wraps=store._classify)
+    monkeypatch.setattr(store, "_classify", classify)
     try:
         assert store.overlay_for(view) is not None
         expected = {"state": "B", "folder": str(tmp_path), "n": 1}
         assert store.ap_hint_facts(view) == store.ap_hint_facts(view) == expected
         assert build.call_count == 1
+        initial_classifications = classify.call_count
         successor = CacheView.build(nodes_export={"nodes": []}, epoch_number=1, epoch_id="e", adopted_sequence=0)
         assert store.ap_hint_facts(successor) == expected
-        assert build.call_count == 2
+        assert build.call_count == 1
+        assert classify.call_count == initial_classifications
         (tmp_path / "arch.json").unlink()
         assert store.ap_hint_facts(successor) == {**expected, "n": 0}
-        assert build.call_count == 3
+        assert build.call_count == 1
+        assert classify.call_count == initial_classifications + 1
     finally:
         set_archive_store_for_tests(None)
 

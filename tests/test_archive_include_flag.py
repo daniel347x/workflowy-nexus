@@ -353,6 +353,27 @@ def test_flag_false_and_absent_leave_the_footer(flag_env, verb, params):
 
 
 @pytest.mark.parametrize("verb,params", FLAG_VERB_PARAMS, ids=[v for v, _ in FLAG_VERB_PARAMS])
+def test_i4_t1_footer_counts_footprint_when_overlay_build_is_forbidden(flag_env, verb, params, monkeypatch):
+    """All sixteen real dispatches retain the footer without any decoration."""
+    from workflowy_mcp.archive_store import get_archive_store
+    from workflowy_mcp.archive_texts import archives_left_out_footer
+    store = get_archive_store()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("footer built a decorated archive overlay")
+    monkeypatch.setattr(store, "_build_overlay", forbidden)
+    for extra in ({}, {"include_archives": False}):
+        result = _run(flag_env, verb, {**params, **extra})
+        count = 3 if verb == "anchor.dock.list" else 1
+        line = archives_left_out_footer(count)
+        if isinstance(result, str):
+            assert result.rstrip("\n").endswith(line)
+        else:
+            assert result.get("success") is not False
+            assert result["archives_left_out"] == {"count": count, "line": line}
+        assert store._overlay_slot is None
+
+
+@pytest.mark.parametrize("verb,params", FLAG_VERB_PARAMS, ids=[v for v, _ in FLAG_VERB_PARAMS])
 def test_no_archive_planted_under_scope_is_byte_identical(flag_env, verb, params):
     """Scope with nothing planted under it: flag true and false are
     byte-identical, and both equal the emptied-store run."""

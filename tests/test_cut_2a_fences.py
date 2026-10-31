@@ -527,6 +527,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_acquire_single_beacon_q3_lease",
     # I2 Leg 9: snippet-tier witness handoff; own pin and damage cell.
     "_apply_render_symbols_tier",
+    # I4: footprint footer and its awaited invoker; own pins and damage cells.
+    "_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1195,7 +1197,12 @@ BASE_PINS = {
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
     "server:algorithm:_acquire_single_beacon_q3_lease": "ed81b252255792c2038a908047d88b00732a118a686799ee656cc61662975f4b",
-    "server:other definitions": "7f84f53bbbe25eda39ee612a3ff2d0a110d8b2a183ee904a4641d445e56506ac",
+    # I4: reproduce 7f84f53b from 481c27e before admitting exactly its three
+    # definitions; the same historical blob yields this new remainder.
+    "server:other definitions": "31b927ca8f489c5dc0a9a039ea05d1701eca3f735c13b7af666a1e175cb4f13d",
+    "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
+    "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
+    "server:algorithm:_mcp_archive_operation_invoker": "61f8a5166a86cb493009ff2a82bfb0804b384328a1e764ca3c342e2c908a9ad0",
     "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
     "server:algorithm:_handle_materialize_markdown_file": "44e8839b842415d6d49bb6d34ee7f69704fb7164be2acf8161e31cdaf348737f",

@@ -10145,10 +10145,10 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Refuses WSL and takes the lifetime writer guard before startup; one named read-only lock observer and existing task probes supply the admission controller's drain checks; upgrade teardown joins admitted work before idle transport cleanup and client closure without unlocking.,
+#   comment=Refuses WSL and takes the lifetime writer guard before startup; after client construction a joined empty-Context data worker loads archives and composes the warm view's footprint before abandoned-task marking or job pumps. Records startup load time and logs failures for on-demand composition. Existing drain probes and upgrade teardown keep their ordering and joins.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Guard startup; register one read-only lock observer and join safe upgrade work."""
+    """Guard startup, prepare archive data off-loop, and join safe upgrade work."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
@@ -10214,6 +10214,22 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     )
 
     log_event(f"WorkFlowy client initialized with base URL: {api_config.base_url}", "LIFESPAN")
+
+    # One joined data step, not a spawned operation: capture on the loop and
+    # hand the warm-started view to I1's empty-Context worker mechanism.
+    from .archive_store import load_archive_facts
+    from .cache_index import _data_worker
+    archive_started = time.perf_counter()
+    try:
+        archive_view, _archive_dirty = _client._capture_view_and_dirty()
+        await _data_worker(load_archive_facts, archive_view)
+    except Exception as exc:  # noqa: BLE001 - reads still compose on demand
+        log_event(f"Archive startup load failed; reads will compose on demand: {exc}", "WARN")
+    else:
+        log_event(
+            f"Archive startup load and footprint composed in {(time.perf_counter() - archive_started) * 1000:.1f} ms",
+            "LIFESPAN",
+        )
 
     await _mark_abandoned_carto_tasks_at_startup()
 
@@ -44961,12 +44977,12 @@ _ARCHIVE_FLAG_VERBS = frozenset(
 )
 
 
-def _archive_left_out_count(overlay: Any, state: Any) -> int:
+def _archive_left_out_count(footprint: Any, state: Any) -> int:
     """§5.5's ``{n}``: the active/orphaned archives "under this scope".
 
     Chain basis (E16): an archive counts when its planted-parent chain
     (the planted parent and every ancestor, live or archived — precomputed
-    per overlay as ``planted_chains``) contains one of the operation's
+    in the carried footprint as ``planted_chains``) contains one of the operation's
     recorded scope roots.  Vault-wide scope (``anchor.dock.list``): every
     active/orphaned archive.  An orphan (no planted parent) therefore only
     ever counts for a vault-wide scope.
@@ -44975,17 +44991,17 @@ def _archive_left_out_count(overlay: Any, state: Any) -> int:
     active_states = ("active", "orphaned")
     if getattr(state, "vault_scope", False):
         return sum(
-            1 for entry in overlay.files if entry.state in active_states
+            1 for entry in footprint.files if entry.state in active_states
         )
     roots = set(state.scope_roots)
     if not roots:
         return 0
     count = 0
-    for entry in overlay.files:
+    for entry in footprint.files:
         if entry.state not in active_states:
             continue
-        chain = overlay.planted_chains.get(entry.path) or frozenset()
-        if roots & set(chain):
+        chain = footprint.planted_chains.get(entry.path) or frozenset()
+        if roots & chain:
             count += 1
     return count
 
@@ -44997,10 +45013,11 @@ def _apply_archive_footer(spec: Any, result: Any) -> Any:
     — never after an include run, where nothing was left out), the verb is
     one of the 16 flag verbs, and the result is a SUCCESS: ``{n}`` counts
     the active/orphaned archives planted under the operation's recorded
-    scope roots (E16), from the overlay for the operation's live view.
+    scope roots (E16), from the carried footprint for its pinned live view,
+    without constructing a decorated overlay.
     String results gain ``\\n`` + the footer as the LAST line; dict results
     gain a top-level ``archives_left_out: {"count", "line"}``.  Every other
-    shape, ``n == 0``, or no overlay: byte-identical return.
+    shape or ``n == 0``: byte-identical return.
     """
 
     from .archive_context import ARCHIVE_MODE_FALLBACK, current_archive_context
@@ -45019,12 +45036,14 @@ def _apply_archive_footer(spec: Any, result: Any) -> Any:
         return result
     try:
         snapshot = current_operation_cache()
-        overlay = get_archive_store().overlay_for(snapshot.view)
+        footprint = get_archive_store().footprint_for(snapshot.view)
+        from .cache_index import Unresolved
+        if any(isinstance(value, Unresolved) for value in footprint.sibling_max.values()):
+            # The old decoration would fail; the footer still never raises.
+            return result
+        count = _archive_left_out_count(footprint, context.state)
     except Exception:  # noqa: BLE001 - the footer never raises
         return result
-    if overlay is None:
-        return result
-    count = _archive_left_out_count(overlay, context.state)
     if count <= 0:
         return result
     line = archives_left_out_footer(count)
@@ -45302,7 +45321,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads — ON since U2 (_ARCHIVE_FALLBACK_ENABLED); none with reason write/export/purge_preview/beacon/system/sink otherwise; U3 §5.9: a refused flag combination — with output_file, with push_to_modal, or glimpse.run with no server-side scope — raises BEFORE any handler work and returns the universal invalid_parameter_combination envelope), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
+#   comment=THE archive operation invoker: classifies and consumes the flag once after existing validation; include reads and the 16 fallback footer verbs await the heavy archive footprint for the pinned live view before the handler. Include and the ONE automatic fallback rerun prepare their derived augmented view as data; the synchronous gate hint and finalizer read installed facts. Flag refusals errors corrections and first-outcome discard keep their existing order and bytes.,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -45316,7 +45335,9 @@ async def _mcp_archive_operation_invoker(
     when it has none); ``fallback`` and ``none`` run on the live view with
     the decision carried for the gate and the miss texts.  A ``fallback``
     run whose gate requested a re-run runs the handler EXACTLY once more,
-    augmented, and returns only the second outcome (§4.5).
+    augmented, and returns only the second outcome (§4.5). Prepare heavy
+    archive facts before their synchronous consumers, never for a verb that
+    has no footer or include consumer; workers receive the exact view as data.
     """
     from .archive_context import (
         ARCHIVE_MODE_FALLBACK,
@@ -45326,6 +45347,7 @@ async def _mcp_archive_operation_invoker(
         ArchiveOperationState,
     )
     from .archive_store import get_archive_store
+    from .cache_index import index_facts_async, pinned_view
     from .coherence.operation_cache import (
         archive_operation_scope,
         current_operation_cache,
@@ -45352,6 +45374,13 @@ async def _mcp_archive_operation_invoker(
     # the schemas).
     normalized_params.pop("include_archives", None)
 
+    if mode == ARCHIVE_MODE_INCLUDE or (
+        mode == ARCHIVE_MODE_FALLBACK and spec.canonical_name in _ARCHIVE_FLAG_VERBS
+    ):
+        live_view = pinned_view()
+        get_archive_store().ensure_loaded()
+        await index_facts_async(live_view, "archive")
+
     if mode == ARCHIVE_MODE_INCLUDE:
         snapshot = current_operation_cache()
         overlay = get_archive_store().overlay_for(snapshot.view)
@@ -45374,7 +45403,9 @@ async def _mcp_archive_operation_invoker(
             state=ArchiveOperationState(),
             operation=spec.canonical_name,
         )
-        with archive_operation_scope(context, view=overlay.augmented_view):
+        augmented = overlay.augmented_view
+        await index_facts_async(augmented, "archive")
+        with archive_operation_scope(context, view=augmented):
             return await invoke()
 
     if mode == ARCHIVE_MODE_FALLBACK:
@@ -45415,7 +45446,9 @@ async def _mcp_archive_operation_invoker(
             state=ArchiveOperationState(),
             operation=spec.canonical_name,
         )
-        with archive_operation_scope(rerun_context, view=overlay.augmented_view):
+        augmented = overlay.augmented_view
+        await index_facts_async(augmented, "archive")
+        with archive_operation_scope(rerun_context, view=augmented):
             return await invoke()
 
     context = ArchiveOperationContext(

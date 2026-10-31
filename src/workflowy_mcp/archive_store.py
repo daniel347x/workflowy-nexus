@@ -8,8 +8,9 @@ lookup questions the rest of the feature asks: *would an archive answer
 this handle?* (the fallback gate) and *which AP-IDs do the archives carry?*
 (AP-ID allocation).
 
-Loading is lazy and change-driven (Axiom 17): ``ensure_loaded`` lists the
-folder and stats each entry on every call, parses a file only when its
+Startup loads the corpus in a joined data worker; ordinary discovery stays
+lazy and change-driven (Axiom 17): ``ensure_loaded`` lists the folder and
+stats each entry on every call, parses a file only when its
  ``(mtime_ns, size)`` changed or it is new, and drops vanished files.  No
 TTL, no background thread, no on-disk index.  The store holds everything in
 memory; it writes ONLY the daemon's ``archive_folder.json`` memory and —
@@ -23,7 +24,9 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass
+from collections import ChainMap
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from .carto_job_governance import atomic_write_text
@@ -72,6 +75,60 @@ class ArchiveFileEntry:
     mount_parent_id: "str | None" = None
     root_ap_id: str = ""
     planted_under_name: "str | None" = None
+
+
+@dataclass(frozen=True)
+class ArchiveFacts(Mapping):
+    """Id/scalar footprint for one exact view and archive-store generation.
+
+    The generation's parsed corpus is shared with the store (never a live
+    view or its records); decorated records stay in the overlay. Persistent
+    maps let unrelated writes share the footprint and
+    let marker/ancestor changes replace only their own cells.
+    """
+
+    generation: tuple
+    corpus: Any
+    files: tuple
+    per_file_ids: Any
+    per_file_membership: Any
+    visible_ids: Any
+    normalized_ids: Any
+    ap_index: Any
+    marked_ids: Any
+    marked_directory: Any
+    archive_ids: frozenset
+    record_components: Any
+    parent_ids: frozenset
+    archive_parents: Any
+    root_planting: Any
+    planted_chains: Any
+    chain_files: Any
+    sibling_max: Any
+
+    def __iter__(self):
+        return iter(self.__dataclass_fields__)
+
+    def __len__(self):
+        return len(self.__dataclass_fields__)
+
+    def __getitem__(self, key):
+        if key not in self.__dataclass_fields__:
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def provenance_for(self, record_id):
+        path = self.visible_ids.get(record_id)
+        if path is None:
+            return None
+        entry = next(entry for entry in self.files if entry.path == path)
+        return {
+            "archive_file": path,
+            "archive_name": entry.archive_name,
+            "exported_at": entry.exported_at,
+            "archive_root": entry.root_ids[0] if entry.root_ids else "",
+            "state": entry.state,
+        }
 
 
 class ArchiveOverlay:
@@ -124,11 +181,12 @@ class ArchiveOverlay:
 
     @property
     def augmented_view(self) -> Any:
-        """The augmented CacheView: live records plus the overlay records."""
+        """Compose once, sharing live records and carrying their indexed base."""
         holder = self._augmented_holder
         if holder:
             return holder[0]
         from .coherence.cache_view import CacheView
+        from .cache_index import note_derived_view
 
         live = self.live_view
         view = CacheView(
@@ -142,6 +200,7 @@ class ArchiveOverlay:
             nodes_by_id={**live.nodes_by_id, **dict(self.by_id)},
             account_scope_id=live.account_scope_id,
         )
+        note_derived_view(view, base=live)
         holder.append(view)
         return view
 
@@ -359,11 +418,10 @@ def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: s
 #   role=📦 ArchiveStore,
 #   slice_labels=nexus--archives,ra-workflowy-cache,
 #   kind=ast,
-#   comment=THE one archive store (Archive Reads U1, §4.1-§4.2; U3 adds the inventory, the mount write and the folder memory): lists the archive folder through the injected folder provider (production: read_remembered_archive_folder), lazily and change-driven (list + stat on every ensure_loaded; reparse only on (mtime_ns, size) change; drop vanished; one store_generation counter), parses every file ONLY through node_archive.parse_archive (no second reader), classifies each file per live generation (unreadable / skipped vault / dormant root-still-live / candidate, then shadowing: live wins per subtree, newest exported_at wins per subtree, ties by file name; planting under mount_parent_id else source_parent_id else top, orphans and mount cycles at the top; sibling priority M+1+k after the live children), and builds the one overlay of 📦-marked records carrying the _nexus_archive provenance marker. Looks up: all_ap_cores (Axiom 11, every readable state), lookup(supplied, kind) for the fallback gate, and inventory(live_view) — EVERY file as one row, whatever its state, also when no overlay exists. Writes ONLY the daemon's archive_folder.json memory (remember_archive_folder_from_reply, deferred inside augmented operations) and, for the mount verb, the ONE sanctioned mount_parent_id edit through with_mount_parent + serialize_archive + a parse-back/byte-identity verification (nodes untouched). No TTL, no background reload, no on-disk index (Axiom 17).,
+#   comment=THE one archive store: discovers files on every access and parses changed files only through node_archive outside its install mutex. The carried archive family owns id-only visibility planting chains and lookup directories per view and corpus generation; the ONE overlay slot holds decorated records and its derived augmented view. Live-first/newest-export precedence planting and all-readable AP reservations stay unchanged. Inventory lists every file; only the existing mount writer changes archive bytes. No TTL background reload or second overlay cache.,
 # ]
 class ArchiveStore:
-    """The one archive store: folder provider, lazy loading, classification,
-    the overlay, the all-cores index and the two lookups."""
+    """One parsed corpus, carried footprints, and one decorated-overlay slot."""
 
     def __init__(
         self,
@@ -375,10 +433,11 @@ class ArchiveStore:
         # Parsed documents keyed by absolute path as listed.
         self._parsed: "dict[str, dict[str, Any]]" = {}
         self._store_generation = 0
+        self._generation_identity = object()
         self._last_listing_signature: "tuple | None" = None
         self._folder_reason: "str | None" = None  # unreadable-folder reason
         self._folder_value: str = ""  # the last configured folder value (§5.4 texts)
-        self._all_cores: "dict[str, str]" = {}
+        self._all_cores: "Mapping[str, str]" = MappingProxyType({})
         # The ONE overlay slot: (live_view, store_generation, overlay|None).
         self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None] | None" = None
 
@@ -395,40 +454,28 @@ class ArchiveStore:
 
         With no folder configured: no file I/O at all, no files, every
         lookup misses (state A).  A folder that cannot be resolved, listed
-        or read makes the folder ``unreadable`` with the reason.
+        or read makes the folder ``unreadable`` with the reason. Discovery,
+        parsing and core composition are outside the mutex; only a complete
+        generation is installed under it. Duplicate concurrent parses are
+        benign: the first installation wins.
         """
         with self._mutex:
-            try:
-                folder_value = str(self._folder_provider() or "").strip()
-            except Exception:  # noqa: BLE001 - a failing provider is "no folder"
-                folder_value = ""
-            if not folder_value:
-                self._folder_reason = None
-                self._folder_value = ""
-                if self._parsed:
-                    self._parsed = {}
-                    self._rebuild_all_cores()
-                    self._store_generation += 1
-                self._last_listing_signature = None
-                return
-
-            listed = self._list_folder(folder_value)
-            self._folder_value = folder_value
-            if isinstance(listed, str):  # an unreadable-folder reason
-                self._folder_reason = listed
-                if self._parsed:
-                    self._parsed = {}
-                    self._rebuild_all_cores()
-                    self._store_generation += 1
-                self._last_listing_signature = None
-                return
-            self._folder_reason = None
-
+            generation = self._store_generation
+            previous = self._parsed
+            previous_signature = self._last_listing_signature
+        try:
+            folder_value = str(self._folder_provider() or "").strip()
+        except Exception:  # noqa: BLE001 - a failing provider is "no folder"
+            folder_value = ""
+        listed = self._list_folder(folder_value) if folder_value else {}
+        reason = listed if isinstance(listed, str) else None
+        parsed: "dict[str, dict[str, Any]]" = {}
+        signature = None
+        if folder_value and reason is None:
             signature = tuple(sorted(listed.keys()))
-            parsed: "dict[str, dict[str, Any]]" = {}
-            changed = signature != self._last_listing_signature
+            changed = signature != previous_signature
             for path, (name, mtime_ns, size) in listed.items():
-                cached = self._parsed.get(path)
+                cached = previous.get(path)
                 if (
                     cached is not None
                     and cached["mtime_ns"] == mtime_ns
@@ -437,14 +484,31 @@ class ArchiveStore:
                     parsed[path] = cached
                     continue
                 changed = True
-                parsed[path] = self._parse_file(path, name, mtime_ns, size)
+                item = self._parse_file(path, name, mtime_ns, size)
+                item["records_by_id"] = {
+                    str(record.get("id")): record
+                    for record in (item.get("document") or {}).get("nodes", ())
+                }
+                children = {}
+                for record in (item.get("document") or {}).get("nodes", ()):
+                    parent = record.get("parent_id") or record.get("parentId")
+                    children.setdefault(str(parent) if parent else "", []).append(str(record.get("id")))
+                item["record_children"] = children
+                from .coherence.cache_view import _deep_freeze
+                parsed[path] = _deep_freeze(item, {})
+        else:
+            changed = bool(previous)
+        cores = self._rebuild_all_cores(parsed) if changed else None
+        with self._mutex:
+            if self._store_generation != generation:
+                return
+            self._folder_value = folder_value
+            self._folder_reason = reason
+            self._parsed = parsed
+            self._last_listing_signature = signature
             if changed:
-                self._parsed = parsed
-                self._last_listing_signature = signature
-                self._rebuild_all_cores()
+                self._all_cores = cores
                 self._store_generation += 1
-            else:
-                self._parsed = parsed
 
     def _list_folder(
         self, folder_value: str
@@ -542,27 +606,47 @@ class ArchiveStore:
             parsed["document"] = {"archive": document["archive"], "nodes": []}
         return parsed
 
-    def _rebuild_all_cores(self) -> None:
+    def _rebuild_all_cores(self, parsed) -> "Mapping[str, str]":
         """The all-cores index (Axiom 11): every readable file's cores,
         whatever its state; ``unreadable`` contributes nothing."""
         cores: "dict[str, str]" = {}
-        for parsed in self._parsed.values():
-            if parsed["state"] == FILE_STATE_UNREADABLE:
+        for item in parsed.values():
+            if item["state"] == FILE_STATE_UNREADABLE:
                 continue
-            for core, path in parsed["cores"].items():
+            for core, path in item["cores"].items():
                 cores.setdefault(core, path)
-        self._all_cores = cores
+        return MappingProxyType(cores)
 
     # -- classification, shadowing, planting (§4.1.3–§4.2.2) ----------------
 
-    def _classify(self, live_view: Any) -> "list[dict[str, Any]]":
+    def _classify(self, live_view: Any, *, live_ids=None, corpus=None,
+                  previous=None, affected=None) -> "list[dict[str, Any]]":
         """One state per parsed file for THIS live view, then the overlay
         inputs: visible records, planted parents, priorities.  Deterministic
-        for the same inputs (G9): everything iterates in sorted-path order."""
-        live_ids = set(live_view.nodes_by_id.keys())
+        for the same inputs (G9): everything iterates in sorted-path order.
+        Live membership is borrowed, never copied. A carry replays visibility
+        only for changed overlap components; disjoint files retain their ids.
+        Planting is the same file-level kernel in both cases. The corpus is
+        immutable after installation; classification never holds _mutex.
+        """
+        if live_ids is None:
+            live_ids = live_view.nodes_by_id
 
-        parsed = [dict(item) for _, item in sorted(self._parsed.items())]
+        if corpus is None:
+            with self._mutex:
+                corpus = self._parsed
+        parsed = [dict(item) for _, item in sorted(corpus.items())]
+        old_files = {entry.path: entry for entry in previous.files} if previous is not None else {}
         for item in parsed:
+            if previous is not None and item["path"] not in affected:
+                old = old_files[item["path"]]
+                item.update(state=old.state, reason=old.reason,
+                            visible_ids=previous.per_file_ids.get(item["path"], ()),
+                            visible_membership=previous.per_file_membership.get(item["path"], frozenset()),
+                            visible_records=())
+                if old.state in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED, FILE_STATE_SUPERSEDED):
+                    item["state"] = None
+                continue
             if item["state"] == FILE_STATE_UNREADABLE:
                 continue
             if item["scope"] == "vault":
@@ -586,11 +670,18 @@ class ArchiveStore:
         candidates.sort(key=lambda item: item["name"])
         candidates.sort(key=lambda item: item["exported_at"], reverse=True)
 
-        claimed = set(live_ids)
+        claimed = ChainMap({}, live_ids)
         claimed_by: "dict[str, str]" = {}
         for item in candidates:
+            if previous is not None and item["path"] not in affected:
+                # Overlap components are disjoint by record id, so their
+                # unchanged winners cannot claim any changed component's id.
+                if not item["visible_ids"]:
+                    item["state"] = FILE_STATE_SUPERSEDED
+                continue
             visible_ids, visible_records = _visible_records_of(item, claimed)
             item["visible_ids"] = visible_ids
+            item["visible_membership"] = frozenset(visible_ids)
             item["visible_records"] = visible_records
             if not visible_ids:
                 item["state"] = FILE_STATE_SUPERSEDED
@@ -602,7 +693,7 @@ class ArchiveStore:
                 )
                 continue
             for record_id in visible_ids:
-                claimed.add(record_id)
+                claimed[record_id] = True
                 claimed_by.setdefault(record_id, item["path"])
 
         # Planting (§4.2.2): effective parent → live id / visible record of
@@ -655,6 +746,23 @@ class ArchiveStore:
                 )
         return parsed
 
+    def footprint_for(self, live_view: Any) -> ArchiveFacts:
+        """Read the registered footprint, without constructing an overlay.
+
+        Stand-alone injected stores retain the same pure composition over
+        their own corpus; only the ONE production store uses the registry.
+        Neither path keeps another footprint/overlay cache.
+        """
+        from .cache_index import index_facts
+
+        self.ensure_loaded()
+        if self is get_archive_store():
+            return index_facts(live_view, "archive")
+        return _compose_archive(self, live_view, {
+            "identity": index_facts(live_view, "identity"),
+            ARCHIVE_TOPOLOGY: index_facts(live_view, ARCHIVE_TOPOLOGY),
+        })
+
     def _resolve_parent_target(
         self,
         item: "dict[str, Any]",
@@ -672,7 +780,7 @@ class ArchiveStore:
             other = by_path[other_path]
             if other is item:
                 continue
-            if parent in other["visible_ids"]:
+            if parent in other.get("visible_membership", other["visible_ids"]):
                 return (other_path, parent)
         return parent  # exists nowhere — the caller marks the orphan
 
@@ -683,31 +791,48 @@ class ArchiveStore:
     #   role=ArchiveStore.overlay_for,
     #   slice_labels=nexus--archives,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=THE one overlay accessor (§4.2.3): overlay_for(live_view) returns None when no archive record is visible (callers stay on the live view, Axiom 14 — byte-identical behaviour), else the ArchiveOverlay cached in ONE slot keyed on (live view identity, store generation), holding a strong reference to live_view; a new live generation or a store change rebuilds, nothing else is cached. overlay.augmented_view is constructed DIRECTLY (two container copies, live node dicts shared by identity, no deep copy) and lazily cached on the overlay.,
+    #   comment=THE one decorated-overlay accessor: reads the carried archive footprint and builds records once per live-view identity and store generation in the existing ONE slot. Classification and parent sibling maxima belong to the footprint; decoration runs outside the mutex. None still means no visible record and the augmented view still shares live records through its two shallow spreads.,
     # ]
     def overlay_for(self, live_view: Any) -> "ArchiveOverlay | None":
         """The overlay for one live view, or None when nothing is visible.
 
-        One slot keyed on ``(live view identity, store generation)``,
-        holding a strong reference to ``live_view``; a new live generation
-        or a store change rebuilds; nothing else is cached.  Callers stay
-        on the live view when None is returned (Axiom 14).
+        The existing one slot is keyed on live-view identity and corpus
+        generation. Classification comes from the footprint, not another
+        per-view account walk; decoration never holds the install mutex.
+        Callers stay on the live view when None is returned (Axiom 14).
         """
-        self.ensure_loaded()
+        facts = self.footprint_for(live_view)
         with self._mutex:
             slot = self._overlay_slot
             if (
                 slot is not None
                 and slot[0] is live_view
-                and slot[1] == self._store_generation
+                and slot[1] == facts.generation[1]
             ):
                 return slot[2]
-            overlay = self._build_overlay(live_view)
-            self._overlay_slot = (live_view, self._store_generation, overlay)
-            return overlay
+        overlay = self._build_overlay(live_view, facts)
+        with self._mutex:
+            slot = self._overlay_slot
+            if slot is not None and slot[0] is live_view and slot[1] == facts.generation[1]:
+                return slot[2]
+            self._overlay_slot = (live_view, facts.generation[1], overlay)
+        return overlay
 
-    def _build_overlay(self, live_view: Any) -> "ArchiveOverlay | None":
-        parsed = self._classify(live_view)
+    def _build_overlay(self, live_view: Any, facts=None) -> "ArchiveOverlay | None":
+        """Decorate only footprint-visible records, with scoped sibling maxima."""
+        facts = self.footprint_for(live_view) if facts is None else facts
+        corpus = facts.corpus
+        parsed = []
+        for entry in facts.files:
+            ids = facts.per_file_ids.get(entry.path, ())
+            if not ids:
+                continue
+            by_id = corpus[entry.path]["records_by_id"]
+            item = dict(path=entry.path, name=entry.name, state=entry.state,
+                        root_ids=entry.root_ids, archive_name=entry.archive_name,
+                        exported_at=entry.exported_at, planted_parent_id=entry.planted_parent_id,
+                        visible_ids=ids, visible_records=tuple(by_id[uid] for uid in ids))
+            parsed.append(item)
         visible_items = [
             item
             for item in parsed
@@ -723,23 +848,6 @@ class ArchiveStore:
             _split_leading_ap_handle,
         )
 
-        live_nodes_by_id = live_view.nodes_by_id
-
-        def _live_sibling_max(parent_id: "str | None") -> int:
-            best = -1
-            for node in live_nodes_by_id.values():
-                node_parent = node.get("parent_id") or node.get("parentId")
-                if parent_id is None:
-                    if node_parent:
-                        continue
-                elif node_parent != parent_id:
-                    continue
-                priority = node.get("priority")
-                if isinstance(priority, bool) or not isinstance(priority, (int, float)):
-                    continue
-                best = max(best, int(priority))
-            return best
-
         # Group planted roots by planted-parent key for the k ordering:
         # ordered by their own in-file priority, then exported_at, then file
         # name; k is the rank; priority = M + 1 + k (§4.2.2).
@@ -754,7 +862,10 @@ class ArchiveStore:
         priorities: "dict[str, int]" = {}
         for members in root_groups.values():
             parent_key = members[0][0]["planted_parent_id"]
-            m = _live_sibling_max(parent_key)
+            m = facts.sibling_max[parent_key or ""]
+            from .cache_index import Unresolved, index_facts
+            if isinstance(m, Unresolved):
+                m = _archive_sibling_max(live_view, index_facts(live_view, ARCHIVE_TOPOLOGY), parent_key)
             ordered = sorted(
                 members,
                 key=lambda pair: (
@@ -807,7 +918,6 @@ class ArchiveStore:
                 if core is not None:
                     ap_index.setdefault(core, []).append(record_id)
 
-        entries = self._entries_for(live_view, parsed)
         return ArchiveOverlay(
             live_view=live_view,
             records=tuple(records),
@@ -815,9 +925,9 @@ class ArchiveStore:
             visible_ids=frozenset(visible_ids),
             ap_index=ap_index,
             provenance=provenance,
-            files=entries,
-            store_generation=self._store_generation,
-            planted_chains=_planted_chains(parsed, live_view),
+            files=facts.files,
+            store_generation=facts.generation[1],
+            planted_chains=facts.planted_chains,
         )
 
     def _entries_for(
@@ -826,7 +936,9 @@ class ArchiveStore:
         """One inventory row per parsed file — active, orphaned, dormant,
         superseded, skipped and unreadable alike (the §5.12 inventory lists
         EVERY file, also when no archive is visible and the overlay itself
-        is ``None``).  Deterministic (sorted-path order, G9)."""
+        is ``None``). Original root/parent names come from the generation's
+        per-file record directories. Deterministic (sorted-path order, G9).
+        """
 
         live_nodes = (
             live_view.nodes_by_id if live_view is not None else {}
@@ -837,12 +949,9 @@ class ArchiveStore:
             root_ap_id = ""
             root_id = item["root_ids"][0] if item["root_ids"] else None
             if root_id:
-                document = item.get("document") or {}
-                for record in document.get("nodes") or ():
-                    if str(record.get("id")) == root_id:
-                        core = _record_ap_core(record.get("name"))
-                        root_ap_id = core or ""
-                        break
+                record = item.get("records_by_id", {}).get(root_id)
+                if record is not None:
+                    root_ap_id = _record_ap_core(record.get("name")) or ""
             planted_under_name: "str | None" = None
             planted_parent_id = item.get("planted_parent_id")
             if planted_parent_id:
@@ -856,12 +965,9 @@ class ArchiveStore:
                     # file that holds it (the inventory names the record as
                     # stored — the 📦 mark is a render-side behaviour).
                     for other in parsed:
-                        for record in other.get("visible_records") or ():
-                            if str(record.get("id")) == planted_parent_id:
-                                planted_under_name = str(
-                                    record.get("name") or record.get("nm") or ""
-                                )
-                                break
+                        if planted_parent_id in other.get("visible_membership", ()):
+                            record = other["records_by_id"][planted_parent_id]
+                            planted_under_name = str(record.get("name") or record.get("nm") or "")
                         if planted_under_name is not None:
                             break
             entries.append(
@@ -906,9 +1012,7 @@ class ArchiveStore:
                 "archive inventory: no populated /nodes-export cache is "
                 "available (call system.cache.refresh and retry)."
             )
-        with self._mutex:
-            parsed = self._classify(live_view)
-            return list(self._entries_for(live_view, parsed))
+        return list(self.footprint_for(live_view).files)
 
     def mount_target(self, archive: str) -> "dict[str, Any] | None":
         """The named file's mount facts (§U3 D5): ``{"name", "path",
@@ -943,13 +1047,10 @@ class ArchiveStore:
             live_view = snapshot.view if snapshot is not None else None
             if live_view is None:
                 return None
-            with self._mutex:
-                for item in self._classify(live_view):
-                    if item["state"] not in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
-                        continue
-                    for record in item.get("visible_records") or ():
-                        if str(record.get("id")) == str(record_id):
-                            return (item["path"], item["name"])
+            facts = self.footprint_for(live_view)
+            path = facts.visible_ids.get(str(record_id))
+            if path is not None:
+                return (path, next(entry.name for entry in facts.files if entry.path == path))
             return None
         except Exception:  # noqa: BLE001 - the check never raises
             return None
@@ -976,42 +1077,30 @@ class ArchiveStore:
             live_view = snapshot.view if snapshot is not None else None
             if live_view is None:
                 return None
-            with self._mutex:
-                parsed = self._classify(live_view)
+            facts = self.footprint_for(live_view)
             live_nodes = live_view.nodes_by_id
-            archived_by_id: "dict[str, dict[str, Any]]" = {}
-            root_planting: "dict[str, str | None]" = {}
-            holder_of: "dict[str, tuple[str, str]]" = {}  # id -> (path, name)
-            for item in parsed:
-                if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
-                    for record in item.get("visible_records") or ():
-                        rid = str(record.get("id"))
-                        archived_by_id[rid] = record
-                        holder_of[rid] = (item["path"], item["name"])
-                    for rid in item["root_ids"]:
-                        root_planting[str(rid)] = item.get("planted_parent_id")
+            names = {entry.path: entry.name for entry in facts.files}
             node: "str | None" = str(parent_id)
             visited: "set[str]" = set()
             first_other: "str | None" = None
             hops = 0
             while node and node not in visited and hops < 100000:
                 visited.add(node)
-                holder = holder_of.get(node)
+                holder = facts.visible_ids.get(node)
                 if holder is not None:
-                    if holder[0] == archive_path:
-                        return first_other or holder[1]
+                    if holder == archive_path:
+                        return first_other or names[holder]
                     if first_other is None:
-                        first_other = holder[1]
+                        first_other = names[holder]
                 live = live_nodes.get(node)
                 if isinstance(live, Mapping):
                     parent = live.get("parent_id") or live.get("parentId")
-                elif node in root_planting:
-                    parent = root_planting[node]
+                elif node in facts.root_planting:
+                    parent = facts.root_planting[node]
                 else:
-                    record = archived_by_id.get(node)
-                    if record is None:
+                    if node not in facts.archive_parents:
                         break
-                    parent = record.get("parent_id") or record.get("parentId")
+                    parent = facts.archive_parents[node]
                 node = str(parent) if parent else None
                 hops += 1
             return None
@@ -1069,16 +1158,17 @@ class ArchiveStore:
 
     # -- lookups -------------------------------------------------------------
 
-    def all_ap_cores(self) -> "dict[str, str]":
+    def all_ap_cores(self) -> "Mapping[str, str]":
         """Every AP core any readable archive file carries → its file path.
 
         Read once per allocation, before the lock (§4.9); whatever the
         files' states (dormant, skipped, superseded included); an
-        ``unreadable`` file contributes nothing (E42).
+        ``unreadable`` file contributes nothing (E42). The installed mapping
+        is read-only and replaced on corpus changes, never copied per call.
         """
         self.ensure_loaded()
         with self._mutex:
-            return dict(self._all_cores)
+            return self._all_cores
 
     def lookup(
         self,
@@ -1097,13 +1187,13 @@ class ArchiveStore:
         Never raises.
         """
         try:
-            overlay = self.overlay_for(live_view) if live_view is not None else None
-            if overlay is None:
+            facts = self.footprint_for(live_view) if live_view is not None else None
+            if facts is None or _archive_priorities_deferred(facts):
                 return None
             if kind == "uuid":
-                return _lookup_uuid(overlay, supplied, exact_only=exact_only)
+                return _lookup_uuid(facts, supplied, exact_only=exact_only)
             if kind == "ap":
-                return _lookup_ap(overlay, supplied)
+                return _lookup_ap(facts, supplied)
             return None
         except Exception:  # noqa: BLE001 - the gate's lookup never raises
             return None
@@ -1123,20 +1213,19 @@ class ArchiveStore:
         texts can name them.  ``(None, None)`` on any miss.  Never raises.
         """
         try:
-            overlay = self.overlay_for(live_view) if live_view is not None else None
-            if overlay is None:
+            facts = self.footprint_for(live_view) if live_view is not None else None
+            if facts is None or _archive_priorities_deferred(facts):
                 return None, None
             if kind == "uuid":
-                uuid_hit = _lookup_uuid(overlay, supplied, exact_only=exact_only)
+                uuid_hit = _lookup_uuid(facts, supplied, exact_only=exact_only)
             elif kind == "ap":
-                uuids = _lookup_ap(overlay, supplied) or []
+                uuids = _lookup_ap(facts, supplied) or []
                 uuid_hit = uuids[0] if uuids else None
             else:
                 return None, None
             if not uuid_hit:
                 return None, None
-            provenance = overlay.provenance.get(uuid_hit)
-            return uuid_hit, dict(provenance) if isinstance(provenance, dict) else None
+            return uuid_hit, facts.provenance_for(uuid_hit)
         except Exception:  # noqa: BLE001 - the miss text never raises
             return None, None
 
@@ -1146,7 +1235,8 @@ class ArchiveStore:
         ``state="A"`` when no folder is configured; ``"C"`` when the folder
         could not be resolved/listed or at least one file is ``unreadable``;
         else ``"B"`` with ``n`` = the number of files in state ``active`` or
-        ``orphaned`` for this live generation, reusing the one overlay accessor.
+        ``orphaned`` for this live generation, from the carried footprint
+        without building a decorated overlay.
         Never raises.
         """
         try:
@@ -1160,12 +1250,12 @@ class ArchiveStore:
                     for parsed in self._parsed.values()
                 ):
                     return {"state": "C", "folder": folder, "n": 0}
-            # The accessor owns the same non-reentrant mutex. Keep A/C's
-            # early returns above; ask it outside the folder-state lock.
-            overlay = self.overlay_for(live_view) if live_view is not None else None
+            facts = self.footprint_for(live_view) if live_view is not None else None
+            if facts is not None and _archive_priorities_deferred(facts):
+                return {"state": "A", "folder": "", "n": 0}
             n = sum(
                 1
-                for entry in (overlay.files if overlay is not None else ())
+                for entry in (facts.files if facts is not None and facts.visible_ids else ())
                 if entry.state in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
             )
             return {"state": "B", "folder": folder, "n": n}
@@ -1187,7 +1277,9 @@ class ArchiveStore:
         restricted to the records VISIBLE for the current live generation
         (live wins per subtree, shadowing included), in the file's own
         preorder emission order.  Returns owned shallow copies — the store's
-        parsed records are never handed out.  ``None`` when the file is
+        parsed records are never handed out. Per-file id/child directories
+        restrict the copy to this subtree rather than rebuilding the file's
+        adjacency on every request. ``None`` when the file is
         unknown, not visible for this generation, or ``uuid`` is not one of
         its visible records.  Never raises.  (The one sanctioned copy that
         READS archived content; it writes nothing.)
@@ -1201,27 +1293,26 @@ class ArchiveStore:
                 live_view = snapshot.view if snapshot is not None else None
             if live_view is None:
                 return None
-            classified = {item["path"]: item for item in self._classify(live_view)}
-            item = classified.get(archive_file)
-            if item is None or not item.get("visible_records"):
+            facts = self.footprint_for(live_view)
+            ids = facts.per_file_ids.get(archive_file, ())
+            item = facts.corpus.get(archive_file)
+            if item is None or not ids:
                 return None
-            records = list(item["visible_records"])
-            by_id = {str(record.get("id")): record for record in records}
-            root = by_id.get(str(uuid))
-            if root is None:
+            visible = facts.per_file_membership[archive_file]
+            by_id = item["records_by_id"]
+            if str(uuid) not in visible:
                 return None
-            children: "dict[str, list[dict[str, Any]]]" = {}
-            for record in records:
-                parent = record.get("parent_id") or record.get("parentId")
-                children.setdefault(str(parent) if parent else "", []).append(record)
+            children = item["record_children"]
             # Preorder DFS from the root; children in the file's own order —
             # the file's emission IS preorder, so this reproduces it exactly.
             subtree: "list[dict[str, Any]]" = []
-            stack = [root]
+            stack = [str(uuid)]
             while stack:
-                record = stack.pop()
-                subtree.append(dict(record))
-                kids = children.get(str(record.get("id")), [])
+                rid = stack.pop()
+                if rid not in visible:
+                    continue
+                subtree.append(dict(by_id[rid]))
+                kids = children.get(rid, ())
                 for kid in reversed(kids):
                     stack.append(kid)
             return subtree
@@ -1272,7 +1363,8 @@ def _visible_records_of(
 
 
 def _planted_chains(
-    parsed: "list[dict[str, Any]]", live_view: Any
+    parsed: "list[dict[str, Any]]", live_view: Any, *,
+    archive_parents=None, root_planting=None, paths=None,
 ) -> "dict[str, frozenset]":
     """Per visible archive: its planted-parent chain (§5.5, E16).
 
@@ -1282,21 +1374,25 @@ def _planted_chains(
     its in-file parent, except a file's root, whose parent in the merged
     universe is that file's own planted parent (the overlay re-parents
     roots).  The §5.5 footer counts an archive when one of the operation's
-    recorded scope roots is in this chain.  Precomputed once per overlay.
+    recorded scope roots is in this chain. The footprint owns these chains;
+    a carry can hand its id-only archived edges and just the affected files.
     """
 
     live_nodes = live_view.nodes_by_id if live_view is not None else {}
-    archived_by_id: "dict[str, dict[str, Any]]" = {}
-    root_planting: "dict[str, str | None]" = {}
-    for item in parsed:
-        if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
-            for record in item.get("visible_records") or ():
-                archived_by_id[str(record.get("id"))] = record
-            for rid in item["root_ids"]:
-                root_planting[str(rid)] = item.get("planted_parent_id")
+    if archive_parents is None:
+        archive_parents, root_planting = {}, {}
+        for item in parsed:
+            if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+                for record in item.get("visible_records") or ():
+                    parent = record.get("parent_id") or record.get("parentId")
+                    archive_parents[str(record.get("id"))] = str(parent) if parent else None
+                for rid in item["root_ids"]:
+                    root_planting[str(rid)] = item.get("planted_parent_id")
     chains: "dict[str, frozenset]" = {}
     for item in parsed:
         if item["state"] not in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+            continue
+        if paths is not None and item["path"] not in paths:
             continue
         chain: "set[str]" = set()
         node: "str | None" = item.get("planted_parent_id")
@@ -1311,10 +1407,9 @@ def _planted_chains(
             elif node in root_planting:
                 parent = root_planting[node]
             else:
-                record = archived_by_id.get(node)
-                if record is None:
+                if node not in archive_parents:
                     break
-                parent = record.get("parent_id") or record.get("parentId")
+                parent = archive_parents[node]
             node = str(parent) if parent else None
             hops += 1
         if chain:
@@ -1386,34 +1481,33 @@ def _archive_marked_name(
 
 
 def _lookup_uuid(
-    overlay: ArchiveOverlay, supplied: str, *, exact_only: bool
+    footprint: ArchiveFacts, supplied: str, *, exact_only: bool
 ) -> "str | None":
-    """An exact visible id, or a unique visible id with the supplied prefix."""
+    """Query the normalized directory: exact first, else one unique prefix.
+
+    A normalization tie keeps the old raw-id lexical winner; prefix work is
+    bounded by matching ids, never a sort of the entire visible corpus.
+    """
     if not isinstance(supplied, str) or not supplied:
         return None
     needle = supplied.replace("-", "").lower()
     if len(needle) < 8:
         return None
-    exact: "str | None" = None
-    prefix_matches: "list[str]" = []
-    for visible_id in sorted(overlay.visible_ids):
-        candidate = visible_id.replace("-", "").lower()
-        if candidate == needle:
-            exact = visible_id
-            break
-        if not exact_only and candidate.startswith(needle):
-            prefix_matches.append(visible_id)
-    if exact is not None:
-        return exact
+    exact = footprint.normalized_ids.between((needle, ""), (needle + "\0", ""))
+    hit = next(exact, None)
+    if hit is not None:
+        return hit[1]
     if exact_only:
         return None
-    if len(prefix_matches) == 1:
-        return prefix_matches[0]
+    matches = footprint.normalized_ids.between((needle, ""), (needle + chr(0x10FFFF), ""))
+    first = next(matches, None)
+    if first is not None and next(matches, None) is None:
+        return first[1]
     return None
 
 
-def _lookup_ap(overlay: ArchiveOverlay, supplied: str) -> "list[str] | None":
-    """The visible AP core, or None."""
+def _lookup_ap(footprint: ArchiveFacts, supplied: str) -> "list[str] | None":
+    """The requested visible AP posting as an owned sorted list, or None."""
     if not isinstance(supplied, str) or not supplied:
         return None
     from .client.api_client_nexus import _normalize_ap_id_input
@@ -1421,7 +1515,7 @@ def _lookup_ap(overlay: ArchiveOverlay, supplied: str) -> "list[str] | None":
     core = _normalize_ap_id_input(supplied)
     if core is None:
         return None
-    uuids = overlay.ap_index.get(core)
+    uuids = footprint.ap_index.get(core)
     if uuids:
         return sorted(uuids)
     return None
@@ -1450,3 +1544,345 @@ def set_archive_store_for_tests(store: "ArchiveStore | None") -> None:
     global _ARCHIVE_STORE
     with _ARCHIVE_STORE_LOCK:
         _ARCHIVE_STORE = store
+
+
+# ---------------------------------------------------------------------------
+# The carried archive family. No source records or views live in these facts.
+# ---------------------------------------------------------------------------
+
+from .cache_index import TOPOLOGY, FactMap, UNRESOLVED, Unresolved, register_family
+
+ARCHIVE_TOPOLOGY = "topology:ARCHIVE_OR:RAW"
+
+
+def _archive_parent_bucket(record):
+    if record is None:
+        return None
+    parent = record.get("parent_id") or record.get("parentId")
+    # Planted ids are strings. Falsy raw parents ALL belong to the top bucket;
+    # truthy non-string parents cannot equal a planted string or None.
+    return (parent or "") if not parent or isinstance(parent, str) else None
+
+
+# @beacon[
+#   id=nexus-archives@build-archive-topology,
+#   role=archive sibling topology fresh build,
+#   slice_labels=mci-cache-index,nexus--archives,
+#   kind=ast,
+#   comment=Builds archive sibling adjacency with the exact raw-OR rule including every falsy-parent node in one top bucket. Keeps source order and ids only; other topology variants drop this bucket and cannot serve this reader.,
+# ]
+def _build_archive_topology(view, deps):
+    children = {}
+    for uid, record in view.nodes_by_id.items():
+        parent = _archive_parent_bucket(record)
+        if parent is not None:
+            children.setdefault(parent, []).append(uid)
+    return FactMap.from_items((parent, tuple(ids)) for parent, ids in children.items())
+
+
+# @beacon[
+#   id=nexus-archives@carry-archive-topology,
+#   role=archive sibling topology carry,
+#   slice_labels=mci-cache-index,nexus--archives,
+#   kind=ast,
+#   comment=Patches only changed raw-OR sibling buckets including the falsy-parent top bucket and restores their source-rank order. Unrelated note writes inspect no sibling neighbourhood and retain the immutable adjacency.,
+# ]
+def _carry_archive_topology(base, changes, deps, view, base_view):
+    """Only changed raw-OR buckets; unlike OR_TRUTHY, keep falsy parents."""
+    subtract, append, affected = {}, {}, set()
+    ranks = deps[TOPOLOGY].source_ranks
+    for uid in (*changes.adds, *changes.removes, *changes.replaced):
+        old = _archive_parent_bucket(base_view.nodes_by_id.get(uid))
+        new = _archive_parent_bucket(view.nodes_by_id.get(uid))
+        if uid in changes.adds or uid in changes.removes or old != new:
+            if old is not None:
+                subtract.setdefault(old, set()).add(uid)
+                affected.add(old)
+            if new is not None:
+                append.setdefault(new, []).append(uid)
+                affected.add(new)
+    for uid in changes.reordered:
+        parent = _archive_parent_bucket(view.nodes_by_id[uid])
+        if parent is not None:
+            affected.add(parent)
+    result = base
+    for parent in affected:
+        ids = [uid for uid in base.get(parent, ()) if uid not in subtract.get(parent, ())]
+        ids.extend(append.get(parent, ()))
+        ids.sort(key=ranks.__getitem__)
+        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+    return result
+
+
+def _archive_sibling_max(view, topology, parent):
+    best = -1
+    for uid in topology.get(parent or "", ()):
+        record = view.nodes_by_id[uid]
+        priority = record.get("priority")
+        if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+            continue
+        best = max(best, int(priority))
+    return best
+
+
+def _archive_max_cell(view, topology, parent):
+    try:
+        return _archive_sibling_max(view, topology, parent)
+    except Exception:
+        return UNRESOLVED
+
+
+def _archive_priorities_deferred(facts):
+    """Preserve the old lookup/hint failure scope without decorating records."""
+    return any(isinstance(value, Unresolved) for value in facts.sibling_max.values())
+
+
+def _archive_generation():
+    store = get_archive_store()
+    # Store identity namespaces generations when tests replace the singleton.
+    return (store._generation_identity, store._store_generation)
+
+
+def _archive_markers(view, membership):
+    from .archive_context import is_archive_record
+    ids = [uid for uid in membership if is_archive_record(view.nodes_by_id[uid])]
+    return (FactMap.from_items((uid, True) for uid in ids),
+            FactMap.from_items(((str(uid).replace("-", ""), uid), uid) for uid in ids))
+
+
+def _archive_components(corpus):
+    """Per-generation overlap incidence; only a shared id can propagate shadowing."""
+    parents = {path: path for path in corpus}
+    def root(path):
+        while parents[path] != path:
+            path = parents[path]
+        return path
+    owners = {}
+    for path, item in corpus.items():
+        for uid in item["records_by_id"]:
+            if uid in owners:
+                parents[root(path)] = root(owners[uid])
+            else:
+                owners[uid] = path
+    groups = {}
+    for path in corpus:
+        groups.setdefault(root(path), set()).add(path)
+    frozen = {key: frozenset(paths) for key, paths in groups.items()}
+    return FactMap.from_items((uid, frozen[root(path)]) for uid, path in owners.items())
+
+
+def _compose_archive(store, view, deps, *, markers=None):
+    with store._mutex:
+        corpus, generation = store._parsed, store._store_generation
+    parsed = store._classify(view, live_ids=deps["identity"].membership, corpus=corpus)
+    entries = store._entries_for(view, parsed)
+    visible, per_file, per_membership, parents, roots, ap = {}, {}, {}, {}, {}, {}
+    archive_ids, parent_ids, sibling_parents = set(), set(), set()
+    for item in parsed:
+        archive_ids.update(str(record.get("id")) for record in (item.get("document") or {}).get("nodes", ()))
+        parent = item["mount_parent_id"] or item["source_parent_id"]
+        if parent:
+            parent_ids.add(parent)
+        ids = tuple(item.get("visible_ids") or ())
+        if not ids:
+            continue
+        per_file[item["path"]] = ids
+        per_membership[item["path"]] = item["visible_membership"]
+        for record in item["visible_records"]:
+            uid = str(record.get("id"))
+            visible[uid] = item["path"]
+            parent = record.get("parent_id") or record.get("parentId")
+            parents[uid] = str(parent) if parent else None
+            core = _record_ap_core(record.get("name"))
+            if core is not None:
+                ap.setdefault(core, []).append(uid)
+            if uid in item["root_ids"]:
+                sibling_parents.add(item["planted_parent_id"] or "")
+        for uid in item["root_ids"]:
+            roots[uid] = item.get("planted_parent_id")
+    chains = _planted_chains(parsed, view, archive_parents=parents, root_planting=roots)
+    chain_files = {}
+    for path, chain in chains.items():
+        for uid in chain:
+            chain_files.setdefault(uid, set()).add(path)
+    if markers is None:
+        markers = _archive_markers(view, deps["identity"].membership)
+    return ArchiveFacts(
+        generation=(store._generation_identity, generation), corpus=MappingProxyType(corpus), files=entries,
+        per_file_ids=FactMap.from_items(per_file.items()), per_file_membership=FactMap.from_items(per_membership.items()),
+        visible_ids=FactMap.from_items(visible.items()),
+        normalized_ids=FactMap.from_items(((uid.replace("-", "").lower(), uid), uid) for uid in visible),
+        ap_index=FactMap.from_items((core, tuple(sorted(ids))) for core, ids in ap.items()),
+        marked_ids=markers[0], marked_directory=markers[1], archive_ids=frozenset(archive_ids), parent_ids=frozenset(parent_ids),
+        record_components=_archive_components(corpus),
+        archive_parents=FactMap.from_items(parents.items()), root_planting=FactMap.from_items(roots.items()),
+        planted_chains=FactMap.from_items(chains.items()),
+        chain_files=FactMap.from_items((uid, frozenset(paths)) for uid, paths in chain_files.items()),
+        sibling_max=FactMap.from_items((parent, _archive_max_cell(view, deps[ARCHIVE_TOPOLOGY], parent or None)) for parent in sibling_parents),
+    )
+
+
+def _carry_archive_visibility(base, changes, deps, view, store):
+    """Reclassify changed overlap components; plant the resulting file facts.
+
+    Unchanged files lend their immutable id tuples/membership. Record reads
+    and directory edits are restricted to components touched by a live
+    membership change, never the unrelated archive corpus or live account.
+    """
+    paths = set()
+    for uid in (*changes.adds, *changes.removes):
+        paths.update(base.record_components.get(uid, ()))
+    parsed = store._classify(view, live_ids=deps["identity"].membership,
+                             corpus=base.corpus, previous=base, affected=paths)
+    files = store._entries_for(view, parsed)
+    per_file, per_membership = base.per_file_ids, base.per_file_membership
+    visible, normalized, parents, ap = base.visible_ids, base.normalized_ids, base.archive_parents, base.ap_index
+    new_owners, touched = {}, set()
+    for item in parsed:
+        if item["path"] not in paths:
+            continue
+        ids = tuple(item.get("visible_ids") or ())
+        touched.update(per_file.get(item["path"], ()))
+        touched.update(ids)
+        new_owners.update((uid, item["path"]) for uid in ids)
+        per_file = per_file.set(item["path"], ids) if ids else per_file.discard(item["path"])
+        per_membership = per_membership.set(item["path"], frozenset(ids)) if ids else per_membership.discard(item["path"])
+    affected_chains = set()
+    for uid in touched:
+        old_path, new_path = base.visible_ids.get(uid), new_owners.get(uid)
+        if old_path == new_path:
+            continue
+        affected_chains.update(base.chain_files.get(uid, ()))
+        for path, add in ((old_path, False), (new_path, True)):
+            if path is None:
+                continue
+            record = base.corpus[path]["records_by_id"][uid]
+            core = _record_ap_core(record.get("name"))
+            if core is not None:
+                ids = set(ap.get(core, ()))
+                ids.add(uid) if add else ids.discard(uid)
+                ap = ap.set(core, tuple(sorted(ids))) if ids else ap.discard(core)
+        key = (uid.replace("-", "").lower(), uid)
+        if new_path is None:
+            visible, normalized, parents = visible.discard(uid), normalized.discard(key), parents.discard(uid)
+        else:
+            record = base.corpus[new_path]["records_by_id"][uid]
+            parent = record.get("parent_id") or record.get("parentId")
+            visible, normalized = visible.set(uid, new_path), normalized.set(key, uid)
+            parents = parents.set(uid, str(parent) if parent else None)
+    roots = base.root_planting
+    old_files = {entry.path: entry for entry in base.files}
+    sibling_parents = set()
+    for entry in files:
+        old = old_files[entry.path]
+        ids = per_membership.get(entry.path, frozenset())
+        old_ids = base.per_file_membership.get(entry.path, frozenset())
+        for uid in entry.root_ids:
+            if ids:
+                roots = roots.set(uid, entry.planted_parent_id)
+            else:
+                roots = roots.discard(uid)
+            if (uid in ids) != (uid in old_ids) or old.planted_parent_id != entry.planted_parent_id:
+                affected_chains.add(entry.path)
+                affected_chains.update(base.chain_files.get(uid, ()))
+            if uid in ids:
+                sibling_parents.add(entry.planted_parent_id or "")
+    maxima = base.sibling_max
+    for parent in tuple(maxima):
+        if parent not in sibling_parents:
+            maxima = maxima.discard(parent)
+    for parent in sibling_parents:
+        if parent not in maxima:
+            maxima = maxima.set(parent, _archive_max_cell(view, deps[ARCHIVE_TOPOLOGY], parent or None))
+    return (replace(base, files=files, per_file_ids=per_file, per_file_membership=per_membership,
+                    visible_ids=visible, normalized_ids=normalized, ap_index=ap,
+                    archive_parents=parents, root_planting=roots, sibling_max=maxima), affected_chains)
+
+
+# @beacon[
+#   id=nexus-archives@build-archive-facts,
+#   role=archive family fresh build,
+#   slice_labels=mci-cache-index,nexus--archives,
+#   kind=ast,
+#   comment=Composes id-only visibility planting directories marker membership and scoped sibling maxima while sharing the generation's immutable corpus parse facts. Borrows identity membership instead of copying live ids; retains no live view or live records and keeps decorated records in the overlay.,
+# ]
+def _build_archive(view, deps):
+    return _compose_archive(get_archive_store(), view, deps)
+
+
+# @beacon[
+#   id=nexus-archives@carry-archive-facts,
+#   role=archive family carry,
+#   slice_labels=mci-cache-index,nexus--archives,
+#   kind=ast,
+#   comment=Carries marker membership changed ancestor paths parent displays and sibling maxima with persistent maps. Live membership changes reclassify only overlapping archive-file components and reuse disjoint winners; unrelated writes share the footprint. Only a corpus-generation change recomposes the whole archive generation under INV-19.,
+# ]
+def _carry_archive(base, changes, deps, view, base_view):
+    from .archive_context import is_archive_record
+    store = get_archive_store()
+    marked, directory = base.marked_ids, base.marked_directory
+    changed_ids = (*changes.adds, *changes.removes, *changes.replaced)
+    for uid in changed_ids:
+        before = uid in marked
+        after = uid in deps["identity"].membership and is_archive_record(view.nodes_by_id[uid])
+        if before != after:
+            key = (str(uid).replace("-", ""), uid)
+            marked = marked.set(uid, True) if after else marked.discard(uid)
+            directory = directory.set(key, uid) if after else directory.discard(key)
+    if base.generation != (store._generation_identity, store._store_generation):
+        return _compose_archive(store, view, deps, markers=(marked, directory))
+
+    affected_paths, max_parents = set(), set()
+    if any(uid in base.archive_ids or uid in base.parent_ids for uid in (*changes.adds, *changes.removes)):
+        base, affected_paths = _carry_archive_visibility(base, changes, deps, view, store)
+    for uid in changed_ids:
+        old, new = base_view.nodes_by_id.get(uid), view.nodes_by_id.get(uid)
+        if (old or {}).get("parent_id") != (new or {}).get("parent_id") or (old or {}).get("parentId") != (new or {}).get("parentId") or uid in changes.removes:
+            affected_paths.update(base.chain_files.get(uid, ()))
+        if _archive_parent_bucket(old) != _archive_parent_bucket(new) or (old or {}).get("priority") != (new or {}).get("priority") or type((old or {}).get("priority")) is not type((new or {}).get("priority")) or uid in changes.adds or uid in changes.removes:
+            max_parents.update(parent for parent in (_archive_parent_bucket(old), _archive_parent_bucket(new))
+                               if parent is not None and parent in base.sibling_max)
+    files = tuple(
+        replace(entry, planted_under_name=str(view.nodes_by_id[entry.planted_parent_id].get("name") or view.nodes_by_id[entry.planted_parent_id].get("nm") or ""))
+        if entry.planted_parent_id in changes.replaced and entry.planted_parent_id in view.nodes_by_id else entry
+        for entry in base.files
+    )
+    chains, users = base.planted_chains, base.chain_files
+    if affected_paths:
+        parsed = [dict(path=entry.path, state=entry.state, planted_parent_id=entry.planted_parent_id) for entry in files]
+        new_chains = _planted_chains(parsed, view, archive_parents=base.archive_parents, root_planting=base.root_planting, paths=affected_paths)
+        for path in affected_paths:
+            old, new = chains.get(path, frozenset()), new_chains.get(path, frozenset())
+            for uid in old - new:
+                remaining = users[uid] - {path}
+                users = users.set(uid, remaining) if remaining else users.discard(uid)
+            for uid in new - old:
+                users = users.set(uid, users.get(uid, frozenset()) | {path})
+            chains = chains.set(path, new) if new else chains.discard(path)
+    maxima = base.sibling_max
+    for parent in max_parents:
+        maxima = maxima.set(parent, _archive_max_cell(view, deps[ARCHIVE_TOPOLOGY], parent or None))
+    return replace(base, files=files, marked_ids=marked, marked_directory=directory,
+                   planted_chains=chains, chain_files=users, sibling_max=maxima)
+
+
+register_family(ARCHIVE_TOPOLOGY, build=_build_archive_topology, patch=_carry_archive_topology,
+                depends=(TOPOLOGY,), heavy=True)
+register_family("archive", build=_build_archive, patch=_carry_archive,
+                depends=("identity", ARCHIVE_TOPOLOGY), key_extra=_archive_generation,
+                heavy=True, fields=("_nexus_archive",))
+
+
+# @beacon[
+#   id=nexus-archives@load-archive-facts,
+#   role=startup archive data worker,
+#   slice_labels=mci-cache-index,nexus--archives,
+#   kind=ast,
+#   comment=Startup's joined empty-Context worker loads the corpus and composes archive facts for the warm-started immutable view handed by lifespan. No Context proof task spawn timeout or refusal; a startup failure is logged by the owner and ordinary reads still compose on demand.,
+# ]
+def load_archive_facts(view):
+    """Load and compose in the owner's data worker, with its explicit view."""
+    from .cache_index import index_facts
+    store = get_archive_store()
+    store.ensure_loaded()
+    return index_facts(view, "archive")

@@ -158,8 +158,8 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 
 ## Current protected-definition measurements
 
-Re-measured statically from NEXUS `d987752` plus the I2 Leg 9 working bytes,
-including all seven previously drifted acn coordinates, with
+Re-measured statically from NEXUS `4e2db4a` plus the I4 Leg 1 working bytes,
+including the six srv coordinates moved by the archive startup step, with
 `tests/test_cut_2b_fences.definition_record`: source text is
 parsed directly, with no product import. Ranges are coordinates, never identity;
 the body hash is SHA-256 of the exact UTF-8 source lines from the first body
@@ -176,13 +176,13 @@ this table names, and re-measure before concluding that a byte differs.
 | acn._detect_duplicate_source_beacon_ids | 5637–5641 | `0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f` |
 | acn._apply_beacon_from_node_data | 7830–7909 | `ae0412e5e8117da2e2d0fa837051fde3d73977fa768e229f08ad25e92905a4c2` |
 | acn.WorkFlowyClientNexus.update_beacon_from_node | 18016–18061 | `3be693d12d814d8caf3e3c6b4753737a8f0b04236b16ca3ad2ed0a82d60b6137` |
-| srv._carto_task_terminal_payload | 11498–11597 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
+| srv._carto_task_terminal_payload | 11514–11613 | `b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd` |
 | srv._handle_refresh_file_node | 3081–3258 | `298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad` |
-| srv._carto_terminal_payload_data | 11606–11676 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
-| srv._start_carto_refresh_job | 11815–11897 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
-| srv._run_carto_bulk_visible_apply_job | 13174–13674 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
-| srv._start_carto_bulk_visible_apply_job | 13684–13836 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
-| srv._bulk_apply_per_file_inner_loop | 12741–12929 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
+| srv._carto_terminal_payload_data | 11622–11692 | `ba1ad546f43722ee4b110813b0a1e9ee3e8e39af39781db151166d4f3a7329bb` |
+| srv._start_carto_refresh_job | 11831–11913 | `6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308` |
+| srv._run_carto_bulk_visible_apply_job | 13190–13690 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
+| srv._start_carto_bulk_visible_apply_job | 13700–13852 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
+| srv._bulk_apply_per_file_inner_loop | 12757–12945 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
 | mgp._run_phase8_refresh_inline | 437–506 | `cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61` |
 | mgp._write_generated_markdown | 384–421 | `927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455` |
 | mgp.run_markdown_generate_pipeline | 516–882 | `df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b` |

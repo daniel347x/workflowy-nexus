@@ -766,3 +766,75 @@ def test_i2_t2_writer_witness_rejects_each_old_copy(monkeypatch, isolated_regist
             assert asyncio.run(_i2_write_verb_round(client, fixture, step=0)) == expected
         with pytest.raises(AssertionError):
             _assert_i2_read_phase(gauge.phase_counts("mutant"))
+
+
+# --- I4-T8: the real fallback peek prepares the archive family before its handler.
+@pytest.mark.timing
+def test_i4_t8_first_peek_carries_archive_off_loop_and_keeps_footer(
+    monkeypatch, isolated_registry, tmp_path,
+):
+    from carried_index_harness import I2_ROOT, i2_read_verb_rows
+    from test_archive_carried_index import ROOT as ARCHIVED_ROOT, write_archive
+    from workflowy_mcp import archive_store as archives, server
+    from workflowy_mcp.archive_texts import archives_left_out_footer
+
+    write_archive(tmp_path, parent=I2_ROOT)
+    store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+    archives.set_archive_store_for_tests(store)
+    loop_thread = threading.get_ident()
+    gauge = Meter()
+    beat = Heartbeat()
+    evidence = []
+    try:
+        with gauge.active(monkeypatch):
+            current = [make_view(i2_read_verb_rows(30_000))]
+            client = _i2_read_environment(monkeypatch, gauge, current)
+            async def peek():
+                return await server.anchor(verb="dock.peek", params={"dock_handle": I2_ROOT})
+            async def scenario():
+                initial = await peek()
+                assert archives_left_out_footer(1) in str(initial)
+                seeded = ci.counters_snapshot()
+                assert seeded["archive"]["fresh_builds"] == 1
+                beat.start()
+                try:
+                    for step, kind in enumerate(("irrelevant", "parent-move", "restored-id"), 1):
+                        if kind == "irrelevant":
+                            current[0] = successor(current[0], {leaf_id(0): {"note": "ordinary write"}})
+                        elif kind == "parent-move":
+                            current[0] = successor(current[0], {I2_ROOT: {"parent_id": "bucket-0000000"}})
+                        else:
+                            current[0] = make_view([*current[0].nodes_export["nodes"], {
+                                "id": ARCHIVED_ROOT, "parent_id": I2_ROOT, "name": "restored live root",
+                            }])
+                        gauge.reset()
+                        with gauge.phase("peek-first"):
+                            result = await peek()
+                        footer = archives_left_out_footer(1)
+                        assert (footer in str(result)) == (kind != "restored-id")
+                        assert ci.installed_facts(current[0], "archive") is not None
+                        counters = ci.counters_snapshot()
+                        assert counters["archive"]["fresh_builds"] == 1
+                        assert counters["archive"]["carries"] == step
+                        assert counters["archive"]["unexpected_fresh_builds"] == 0
+                        patch = gauge.phase_counts("patch")
+                        assert patch["row_iter"] == patch["account_copies"] == 0
+                        assert patch["map_iter"] < 200  # changed archive metadata only, not 30k live ids
+                        if kind == "irrelevant":
+                            assert patch["map_iter"] == 0
+                        assert store._overlay_slot is None, "a fallback footer decorated records"
+                        for family, threads in gauge.patch_threads.items():
+                            if ci._FAMILIES[family].heavy:
+                                assert loop_thread not in threads, family
+                        evidence.append({"change": kind, "patch": patch, "counters": counters["archive"]})
+                finally:
+                    await beat.stop()
+            asyncio.run(scenario())
+            assert len(gauge.patch_threads["archive"]) == 3
+            print("I4-T8 record: " + json.dumps({
+                "loop_thread": loop_thread,
+                "archive_threads": gauge.patch_threads["archive"],
+                "samples": evidence, "heartbeat": beat.record(),
+            }, sort_keys=True))
+    finally:
+        archives.set_archive_store_for_tests(None)
