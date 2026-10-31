@@ -1191,7 +1191,7 @@ BASE_PINS = {
     # excluded (the completion and ancestors fronts); the metrics readers named
     # in METRICS_SERVER_EVOLUTION are re-pinned on their own current bodies.
     "server:other definitions": "7f84f53bbbe25eda39ee612a3ff2d0a110d8b2a183ee904a4641d445e56506ac",
-    "server:algorithm:_copy_carto_ancestor_scope": "c45c790fe8f1e26fb942b903162fb0e17894b1e1c3605bb5dfebb5df134c1236",
+    "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
     "server:algorithm:_handle_materialize_markdown_file": "44e8839b842415d6d49bb6d34ee7f69704fb7164be2acf8161e31cdaf348737f",
     "server:algorithm:_classify_bulk_materialize_eligibility": "1a7fb427719ec5db690a1be5c88a3592949d10579c246c52b830ce1809ff0a85",

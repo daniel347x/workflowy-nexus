@@ -3791,22 +3791,30 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 #   role=_copy_carto_ancestor_scope,
 #   slice_labels=mci-cache-index,carto-rev-markdown-materialize,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Owns only the requested nodes and their OR-parent ancestor chains for materialization overlays and footprint proofs. Direct lookups preserve missing ancestors and cycles for the existing consumers to judge; no account map is copied.,
+#   comment=Owns only requested ids and the exact OR-resolver and None-precedence footprint ancestor paths for materialization overlays. Both parent policies remain distinct; missing ancestors and cycles are left for existing consumers to judge and no account map is copied.,
 # ]
 def _copy_carto_ancestor_scope(nodes_by_id, start_ids):
-    """Copy the records an owned overlay can reach, not the pinned account."""
+    """Own both consumers' ancestor paths without normalizing their parent rules."""
+    from .carto_job_governance import _node_parent_id
+
     result = {}
-    for start in start_ids:
-        current = str(start)
-        while current not in result:
-            node = nodes_by_id.get(current)
-            if node is None:
-                break
-            result[current] = dict(node)
-            parent = node.get("parent_id") or node.get("parentId")
-            if not parent:
-                break
-            current = str(parent)
+    starts = tuple(str(start) for start in start_ids)
+    for footprint_parent in (False, True):
+        visited = set()
+        for start in starts:
+            current = start
+            while current is not None and current not in visited:
+                visited.add(current)
+                node = nodes_by_id.get(current)
+                if node is None:
+                    break
+                if current not in result:
+                    result[current] = dict(node)
+                if footprint_parent:
+                    current = _node_parent_id(node)
+                else:
+                    parent = node.get("parent_id") or node.get("parentId")
+                    current = str(parent) if parent else None
     return result
 
 

@@ -261,3 +261,48 @@ def test_i2_materialize_real_owners_hand_views_to_workers(monkeypatch, isolated_
                                   if kind == "single" else "probe-stop")
         assert seen == ["materialize:plan" if kind == "single" else "bulk-materialize:index"]
         assert_scoped(meter.phase_counts("worker-read"))
+
+
+@pytest.mark.parametrize("parent", [False, 0, ""])
+def test_i2_materialize_scope_keeps_both_resolver_and_footprint_parent_rules(monkeypatch, isolated_registry, parent):
+    from workflowy_mcp.carto_job_governance import compute_footprint, FootprintUnresolvableError
+
+    key = str(parent)
+    current = view([
+        {"id": "root", "note": "Root: /fixture"}, {"id": "foot-root"},
+        *([{"id": key, "parent_id": "foot-root"}] if parent != "" else []),
+        {"id": "bridge", "parent_id": parent, "parentId": "root"},
+        {"id": "leaf", "parent_id": "bridge"}, {"id": "unrelated"},
+    ])
+    tree = {"id": "leaf", "name": "Visible leaf"}
+    full = server._build_carto_materialize_index(current.nodes_export["nodes"], tree)
+    scoped = server._build_carto_materialize_index(current.nodes_export["nodes"], tree, current)
+    expected = {"leaf", "bridge", "root"} | ({key, "foot-root"} if parent != "" else set())
+    assert set(scoped) == expected
+    assert scoped == {uid: full[uid] for uid in scoped}
+    assert compute_footprint(None, "leaf", scoped, kind="file") == compute_footprint(None, "leaf", full, kind="file")
+    assert scoped["bridge"]["parentId"] == "root"
+    assert scoped["bridge"]["parent_id"] is parent
+
+    def old_or_only(nodes, starts):
+        result = {}
+        for start in starts:
+            current_id = str(start)
+            while current_id not in result:
+                node = nodes.get(current_id)
+                if node is None:
+                    break
+                result[current_id] = dict(node)
+                above = node.get("parent_id") or node.get("parentId")
+                if not above:
+                    break
+                current_id = str(above)
+        return result
+
+    monkeypatch.setattr(server, "_copy_carto_ancestor_scope", old_or_only)
+    mutant = server._build_carto_materialize_index(current.nodes_export["nodes"], tree, current)
+    if parent != "":
+        with pytest.raises(FootprintUnresolvableError, match="Missing ancestor"):
+            compute_footprint(None, "leaf", mutant, kind="file")
+    else:
+        assert compute_footprint(None, "leaf", mutant, kind="file") == compute_footprint(None, "leaf", full, kind="file")
