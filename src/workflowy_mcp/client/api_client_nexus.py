@@ -323,7 +323,7 @@ _register_beacon_family(
 #   role=prepare_beacon_witnesses,
 #   slice_labels=mci-cache-index,beacon-writeback,nexus-path-resolution-logic,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Daemon-loop exact-map proof and heavy witness preparation for requested targets only. Raw twins are demanded by AST qualnames and ordinal topology by a Markdown enclosing header; workers receive the resulting view as data.,
+#   comment=Daemon-loop exact-map proof and heavy witness preparation after the requested target has an enclosing header. Orphan early failures demand no facts; qualified twins and Markdown ordinals keep their distinct families and workers receive the resulting view as data.,
 # ]
 async def prepare_beacon_witnesses(nodes_by_id, node_ids, *, view=...):
     from ..cache_index import index_facts_async, pinned_view
@@ -338,9 +338,6 @@ async def prepare_beacon_witnesses(nodes_by_id, node_ids, *, view=...):
         node = nodes_by_id.get(str(uid))
         if not node or not (node.get("parent_id") or node.get("parentId")):
             continue
-        cartographer = _import_cartographer_module()
-        if cartographer._extract_ast_qualname_from_note(node.get("note") or node.get("no") or ""):
-            families.add(BEACON_TWIN_TOPOLOGY)
         # Same OR ancestor chain, no path directory or disk observation.
         current, visited = str(uid), set()
         while current and current not in visited:
@@ -350,6 +347,9 @@ async def prepare_beacon_witnesses(nodes_by_id, node_ids, *, view=...):
                 break
             note = ancestor.get("note") or ancestor.get("no") or ""
             if isinstance(note, str) and _extract_path_header_from_note(note) is not None:
+                cartographer = _import_cartographer_module()
+                if cartographer._extract_ast_qualname_from_note(node.get("note") or node.get("no") or ""):
+                    families.add(BEACON_TWIN_TOPOLOGY)
                 if os.path.splitext(str(parse_path_or_root_from_note(note) or ""))[1].lower() in {".md", ".markdown"}:
                     families.add(POLICY_SCOPE_TOPOLOGY)
                 break

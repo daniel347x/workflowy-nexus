@@ -471,10 +471,12 @@ def test_snippet_extraction_runs_off_the_event_loop(tmp_path, monkeypatch):
 
 def test_sync_node_writer_runs_off_the_loop_inside_the_lease(tmp_path, monkeypatch):
     events = []
+    handed_views = []
 
     class Client:
-        async def update_beacon_from_node(self, *, node_id, name, note):
+        async def update_beacon_from_node(self, *, node_id, name, note, view=None):
             events.append(("write", threading.current_thread() is threading.main_thread()))
+            handed_views.append(view)
             return {"success": True, "operation": "updated_beacon"}
 
     async def read(_handle, as_raw_node=False):
@@ -495,6 +497,7 @@ def test_sync_node_writer_runs_off_the_loop_inside_the_lease(tmp_path, monkeypat
     ack = asyncio.run(srv._beacon_sync_node_impl("node-1"))
     assert ack["changed"] is True
     assert events == ["acquire", ("write", False), "release"]
+    assert handed_views == [None]  # boundary-less fixture stays caller-private
 
 
 # ---------------------------------------------------------------------------

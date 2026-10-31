@@ -296,6 +296,23 @@ def test_i2_beacon_loop_preparation_demands_only_consumed_families_off_loop(monk
             assert ci.counters_snapshot()[family]["fresh_builds"] == 1
 
 
+def test_i2_beacon_orphan_preparation_keeps_early_failure_without_family(monkeypatch, isolated_registry):
+    current = make_view(account_rows(80) + [{"id": "orphan-ast", "parent_id": "account-root",
+                                          "name": "mapped", "note": "AST_QUALNAME: mapped"}])
+    demand = AsyncMock(side_effect=AssertionError("unused witness family demanded"))
+    monkeypatch.setattr(ci, "index_facts_async", demand)
+    monkeypatch.setattr(nexus, "_import_cartographer_module", lambda: pytest.fail("early failure imported source selector"))
+
+    async def scenario():
+        with pinned(current):
+            assert await nexus.prepare_beacon_witnesses(current.nodes_by_id, ["orphan-ast"]) is current
+            return nexus._resolve_beacon_target_from_cache(current.nodes_by_id, "orphan-ast", view=current)
+
+    result = asyncio.run(scenario())
+    assert not result["success"] and result["error_kind"] == "no_enclosing_file_node"
+    demand.assert_not_awaited()
+
+
 @pytest.mark.parametrize("kind", ["path", "handle"])
 def test_i2_beacon_fix_requested_answers_q18_and_named_directory(tmp_path, monkeypatch, isolated_registry, kind):
     from workflowy_mcp import beacon_fix as fix

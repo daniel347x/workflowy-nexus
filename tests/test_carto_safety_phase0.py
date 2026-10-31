@@ -131,6 +131,7 @@ def test_markdown_parser_sanitizes_c0_in_memory_without_writing(tmp_path):
 
 def test_low_level_beacon_writer_is_disk_only(monkeypatch):
     calls: list[tuple[str, str, str]] = []
+    resolve_views = []
 
     async def fake_export(*_args, **_kwargs):
         return {"nodes": [{"id": "AST", "name": "old", "note": "AST_QUALNAME: f"}]}
@@ -153,11 +154,15 @@ def test_low_level_beacon_writer_is_disk_only(monkeypatch):
         "language": "python",
         "cartographer": SimpleNamespace(update_beacon_from_node_python=helper),
     }
+    def resolve_target(_cache, _node_id, *, view=None):
+        resolve_views.append(view)
+        return target
+
     monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export)
     monkeypatch.setattr(
         api_client_nexus,
         "_resolve_beacon_target_from_cache",
-        lambda _cache, _node_id: target,
+        resolve_target,
     )
 
     async def forbidden(*_args, **_kwargs):  # pragma: no cover - failure sentinel
@@ -175,10 +180,12 @@ def test_low_level_beacon_writer_is_disk_only(monkeypatch):
     assert "cache_name_updated" not in result
     assert "cache_note_updated" not in result
     assert "auto_refresh" not in result
+    assert resolve_views == [None]  # boundary-less primitive never proves a worker Context
 
 
 def test_virtual_group_discriminator_preserves_present_empty_frozen_note(monkeypatch):
     calls: list[tuple[str, str, str | None]] = []
+    resolve_views = []
 
     async def fake_export(*_args, **_kwargs):
         return {
@@ -209,11 +216,15 @@ def test_virtual_group_discriminator_preserves_present_empty_frozen_note(monkeyp
         "language": "python",
         "cartographer": SimpleNamespace(update_beacon_from_node_python=helper),
     }
+    def resolve_target(_cache, _node_id, *, view=None):
+        resolve_views.append(view)
+        return target
+
     monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export)
     monkeypatch.setattr(
         api_client_nexus,
         "_resolve_beacon_target_from_cache",
-        lambda _cache, _node_id: target,
+        resolve_target,
     )
 
     client = object.__new__(WorkFlowyClientNexus)
@@ -231,6 +242,7 @@ def test_virtual_group_discriminator_preserves_present_empty_frozen_note(monkeyp
     )
     assert compatibility_result["reason"] == "virtual_group_noop"
     assert calls == [("x.py", "f #topic", "")]
+    assert resolve_views == [None]  # absent-note noop never reaches target resolution
 
 
 class _Socket:

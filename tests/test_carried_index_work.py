@@ -440,9 +440,6 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
                 return None, "needle root"
             return server.WorkFlowyNode.model_validate({"id": str(node_id), **record}), record["note"]
 
-        async def exported_nodes(*args, **kwargs):
-            return {"nodes": current[0].nodes_export["nodes"]}
-
         async def acquire(targets, **kwargs):
             return [{"path": target["path"]} for target in targets]
 
@@ -450,7 +447,6 @@ def _i2_read_environment(monkeypatch, meter, current, *, fixture=None):
             return None
 
         monkeypatch.setattr(server, "_read_live_node_note", live_note)
-        monkeypatch.setattr(nexus, "export_nodes_impl", exported_nodes)
         monkeypatch.setattr(server, "_beacon_symbol_suppress_tags", AsyncMock(return_value=[]))
         monkeypatch.setattr(server, "_carto_account_scope", lambda: "carried-index-scope")
         monkeypatch.setattr(server, "_governance_jobs_root", lambda: "unused-by-io-double")

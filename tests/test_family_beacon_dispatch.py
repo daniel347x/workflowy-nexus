@@ -482,6 +482,7 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
     monkeypatch.setattr(server, "release_q3_leases_async", AsyncMock(return_value=[]))
     reads = []
     writes = []
+    handed_views = []
     node = SimpleNamespace(
         name="🔱 exact live name #topic",
         note='&lt;token&gt; <a href="https://example.test">https://example.test</a>',
@@ -498,8 +499,9 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
         return node
 
     class Client:
-        async def update_beacon_from_node(self, *, node_id, name, note):
+        async def update_beacon_from_node(self, *, node_id, name, note, view=None):
             writes.append((node_id, name, note))
+            handed_views.append(view)
             return {
                 "success": True,
                 "operation": "updated_beacon",
@@ -519,6 +521,7 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
     ]
     assert result["operation"] == "beacon.sync_node"
     assert result["changed"] is True
+    assert handed_views == [None]  # semantic bytes and private-view contract both kept
 
 
 def test_beacon_sync_node_declared_failures_and_virtual_group(monkeypatch):
