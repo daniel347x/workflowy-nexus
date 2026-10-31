@@ -47,8 +47,9 @@ Counter vocabulary (``COUNTER_KEYS``), per phase
 Phases are labelled by the harness around the registered build (``fresh``),
 ``identity_order_diff`` (``diff``) and the registered patch (``patch``); tests
 label scoped queries (``same``) explicitly.  Anything else lands under
-``unphased`` and is never compared.  The phase stack is thread-local: a data
-worker has no phase, so its work is visible in ``unphased`` only.
+``unphased`` and is never compared. The phase stack is thread-local: a data
+worker is unphased unless a test explicitly hands it the caller's read phase
+(I2-T2 does this); registered builds, diffs and carries retain their own phases.
 
 Deliberate narrow deviation: ``keys()/items()/values()`` yield one-shot
 generators, because a stock ``dict`` view object cannot be intercepted.  No
@@ -357,6 +358,7 @@ class Heartbeat:
 # Synthetic account and scoped-query shapes
 # ---------------------------------------------------------------------------
 TARGET_ROOT = "target-root"
+I2_ROOT = "2222aaaa-1111-4111-8111-111111111111"
 UUID_A = "abcdef01-1111-4111-8111-111111111111"
 UUID_B = "abcdef01-2222-4222-8222-222222222222"
 FANOUT = 8
@@ -429,6 +431,17 @@ def successor(base, replacements):
         position = positions[uid]
         rows[position] = {**rows[position], **fields}
     return make_view(rows, epoch=base.epoch_number + 1)
+
+
+def i2_read_verb_rows(leaves):
+    """The same I1 account with one real UUID/AP Dock for end-to-end readers."""
+    rows = account_rows(leaves)
+    for row in rows:
+        if row["id"] == TARGET_ROOT:
+            row.update(id=I2_ROOT, name="[ap:I2ROOT] Requested subtree #dock", note="needle root")
+        if row.get("parent_id") == TARGET_ROOT:
+            row["parent_id"] = I2_ROOT
+    return rows
 
 
 def planted_loop(nodes):

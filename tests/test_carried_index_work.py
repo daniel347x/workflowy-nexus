@@ -1,4 +1,4 @@
-"""I1 structural witnesses for the carried cache index: T7 · CF-189 · T10 · T6.
+"""Carried-index structural witnesses: I1 T7/CF-189/T10/T6 and real-verb I2-T2.
 
 All four use one instrumented reading of the published payload
 (``tests/carried_index_harness.py``): the CF-A01 frozen containers count the
@@ -22,9 +22,10 @@ source records a reader actually touches, per phase.
     asserted against wall clock.
 
 The production modules import nothing from the harness; with the meter
-inactive nothing is counted.  Facts are read directly (``index_facts``): the
-legacy whole-copy wrappers are recorded, never asserted to be scoped, because
-scoping those is I2's job.
+inactive nothing is counted. I1's cells read facts directly; I2-T2 extends the
+same instrument across actual peek, point headers, headings, ancestors, subtree
+search and depth-zero SCRY, including warm reads and exact/prefix/AP handles.
+The real M20 archive partition is separately attributed to I4, never stubbed.
 """
 from __future__ import annotations
 
@@ -406,3 +407,181 @@ def test_i1_t6_async_heavy_first_patch_threads_and_recorded_heartbeat(
     assert peek["account_copies"] == 0
     # Heartbeat recorded, never a wall-clock assertion.
     assert beat.finished_at is not None
+
+
+# ---------------------------------------------------------------------------
+# I2-T2: real read verbs, one shared loop, interleaved COW publications
+# ---------------------------------------------------------------------------
+def _i2_read_environment(monkeypatch, meter, current):
+    """Fake external IO only; keep every reader, resolver and index owner real."""
+    import contextvars
+    from functools import partial
+    from unittest.mock import AsyncMock
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp import server
+    from workflowy_mcp.client import api_client_etch as etch, api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[])
+    client._capture_view_and_dirty = lambda: (current[0], frozenset())
+    client.get_node = AsyncMock(side_effect=AssertionError("these reads are cache-backed"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    monkeypatch.setattr(server, "get_ws_connection", lambda: (None, None))
+    monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["dock"], [], None, {})))
+    monkeypatch.setattr(server, "_resolve_slice_group_config", AsyncMock(return_value=(
+        [], None, {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}, [], {})))
+    monkeypatch.setattr(server, "_read_live_node_note", AsyncMock(return_value=(None, "needle root")))
+    monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
+    archive_keys = nexus._archive_keys_of
+
+    def attributed_archive_keys(nodes):
+        # Real M20, charged by its owner. Nothing is removed or silently mocked.
+        with meter.phase("I4:M20"):
+            return archive_keys(nodes)
+
+    monkeypatch.setattr(nexus, "_archive_keys_of", attributed_archive_keys)
+    to_thread = asyncio.to_thread
+
+    async def measured_thread(function, *args, **kwargs):
+        label = meter._label()
+        def run():
+            with meter.phase(label):
+                return function(*args, **kwargs)
+        return await to_thread(run)
+
+    async def cpu(label, function, *args, **kwargs):
+        # The export still crosses its actual empty-Context data seam, with its
+        # explicit view. Carry/diff wrappers retain their own named phases.
+        assert label == "export:project"
+        assert args[2] is current_operation_cache().view
+        phase = meter._label()
+        def run():
+            with meter.phase(phase):
+                return contextvars.Context().run(partial(function, *args, **kwargs))
+        return await to_thread(run)
+
+    monkeypatch.setattr(asyncio, "to_thread", measured_thread)
+    monkeypatch.setattr(etch, "run_carto_cpu", cpu)
+    return client
+
+
+async def _i2_read_verb_round(client):
+    from carried_index_harness import I2_ROOT
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+    replies = []
+    for handle in (I2_ROOT, I2_ROOT[:8], "[ap:I2ROOT]"):
+        async with cache_operation_boundary(client, "i2:combined-read-verbs"):
+            peek = await server._anchor_dock_peek_impl(handle, detail="full")
+            assert peek["root_metrics"]["child_count"] == 3
+            point = await server._anchor_point_read_impl(handle)
+            assert "▸3" in point
+            headings = await server._glimpse_run_impl(
+                root_uuid=handle, headings_only=True, as_markdown=True, allow_anchor_dock=True)
+            assert isinstance(headings, str) and "Requested subtree" in headings
+            ancestors = await server._node_ancestors_impl(handle, markers=False, detail="full")
+            assert len(ancestors["rows"]) == 2
+            search = await server._node_search_impl(root_handle=handle, query="needle")
+            assert "needle root" in search
+            scry = await client.workflowy_scry(handle, depth=0, size_limit=4)
+            assert scry["success"] and scry["node_count"] == 4
+            replies.append((peek, point, headings, ancestors, search, scry))
+    return replies
+
+
+def _assert_i2_read_phase(counts):
+    for name in ("row_iter", "map_iter", "account_copies", "encodes", "sorts", "sorted_ids"):
+        assert counts[name] == 0, counts
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize("rate", (6, 18))
+def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_registry, rate):
+    """B4: compare work, never time; heartbeat is recorded without a threshold."""
+    from carried_index_harness import i2_read_verb_rows
+
+    records = []
+    for leaves in (30_000, 60_000):
+        reset_carried_baseline()
+        gauge = Meter()
+        with monkeypatch.context() as mp, gauge.active(mp):
+            current = [make_view(i2_read_verb_rows(leaves))]
+            client = _i2_read_environment(mp, gauge, current)
+            samples = []
+
+            async def scenario():
+                # Initial replacement demand is the seed, not an ordinary carry.
+                await _i2_read_verb_round(client)
+                seeded = ci.counters_snapshot()
+                used = {name for name, counts in seeded.items() if counts["fresh_builds"]}
+                assert used
+                assert all(seeded[name]["fresh_builds"] == 1 for name in used)
+                beat = Heartbeat()
+                beat.start()
+                clock = 0.0
+                for step in range(1, rate + 1):  # one virtual minute
+                    clock += 60.0 / rate
+                    current[0] = successor(current[0], {leaf_id(0): {"note": f"write-{step}"}})
+                    gauge.reset()
+                    with gauge.phase("first"):
+                        first = await _i2_read_verb_round(client)
+                    state = ci.counters_snapshot()
+                    assert gauge.phase_counts("fresh") == zeroed()
+                    for name in used:
+                        assert state[name]["fresh_builds"] == 1, name
+                        assert state[name]["carries"] == step, name
+                        assert state[name]["unexpected_fresh_builds"] == 0, name
+                    with gauge.phase("same"):
+                        assert await _i2_read_verb_round(client) == first
+                    assert ci.counters_snapshot() == state, "warm-copy read demanded another build/carry"
+                    first_counts, same = gauge.phase_counts("first"), gauge.phase_counts("same")
+                    _assert_i2_read_phase(first_counts)
+                    _assert_i2_read_phase(same)
+                    patch, diff = gauge.phase_counts("patch"), gauge.phase_counts("diff")
+                    assert patch["row_iter"] == patch["map_iter"] == patch["account_copies"] == 0
+                    assert diff["field_reads"] == diff["encodes"] == diff["sorts"] == diff["account_copies"] == 0
+                    assert diff["map_iter"] >= leaves and diff["row_iter"] >= leaves
+                    assert gauge.phase_counts("I4:M20")["map_iter"] >= len(current[0].nodes_by_id)
+                    samples.append({"first": first_counts, "same": same, "patch": patch})
+                await beat.stop()
+                assert clock == pytest.approx(60.0)
+                return {"used": sorted(used), "families": ci.counters_snapshot(), "heartbeat": beat.record()}
+
+            evidence = asyncio.run(scenario())
+            records.append({"leaves": leaves, "rate": rate, "samples": samples, **evidence})
+    assert records[0]["samples"] == records[1]["samples"]
+    print("I2-T2 real-verb record: " + json.dumps(records, sort_keys=True))
+
+
+@pytest.mark.parametrize("origin", ["peek", "point", "headings", "ancestors", "search", "scry"])
+def test_i2_t2_real_read_verb_witness_rejects_each_old_copy(monkeypatch, isolated_registry, origin):
+    from carried_index_harness import i2_read_verb_rows
+    from workflowy_mcp import server
+
+    reset_carried_baseline()
+    gauge = Meter()
+    with gauge.active(monkeypatch):
+        current = [make_view(i2_read_verb_rows(80))]
+        client = _i2_read_environment(monkeypatch, gauge, current)
+        expected = asyncio.run(_i2_read_verb_round(client))
+        gauge.reset()
+        with gauge.phase("same"):
+            assert asyncio.run(_i2_read_verb_round(client)) == expected
+        _assert_i2_read_phase(gauge.phase_counts("same"))
+        owner = client if origin == "scry" else server
+        name = {"peek": "_anchor_dock_peek_impl", "point": "_anchor_point_read_impl",
+                "headings": "_glimpse_run_impl", "ancestors": "_node_ancestors_impl",
+                "search": "_node_search_impl", "scry": "workflowy_scry"}[origin]
+        original = getattr(owner, name)
+
+        async def mutant(*args, **kwargs):
+            dict(current[0].nodes_by_id)
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, mutant)
+        with gauge.phase("mutant"):
+            assert asyncio.run(_i2_read_verb_round(client)) == expected
+        with pytest.raises(AssertionError):
+            _assert_i2_read_phase(gauge.phase_counts("mutant"))

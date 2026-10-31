@@ -15522,6 +15522,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ beacon_get_code_snippet(self, beacon_node_id: str, context: int),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
+    #   comment=The UUID snippet leg borrows only an exactly proven pinned live-list map and awaits identity only on a directory-consuming miss. Private live lists keep their own map; symbol/live-view handoff and the existing off-loop resolved-node extraction are unchanged.,
     # ]
     async def beacon_get_code_snippet(
         self,
@@ -15559,9 +15560,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nodes_by_id: dict[str, dict[str, Any]] = {}
         try:
             all_nodes = await _live_nodes_for_symbol_legs(self)
-            nodes_by_id = {
+            from ..cache_index import pinned_view
+            _snippet_view = pinned_view(all_nodes)
+            nodes_by_id = (_snippet_view.nodes_by_id if _snippet_view is not None else {
                 str(n.get("id")): n for n in all_nodes if n.get("id")
-            }
+            })
             logger.info(
                 f"beacon_get_code_snippet: /nodes-export snapshot loaded with {len(nodes_by_id)} nodes"
             )
@@ -15607,6 +15610,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # run its symbol fallback for it -- the same stop-on-ambiguity
         # invariant Layer 3 enforces).
         if not beacon_node:
+            await prepare_identity_for_read(nodes_by_id, uuid_candidate=beacon_node_id)
             # Archive Reads U2 (Axiom 12): this is a BEACON front -- the
             # UUID leg is pinned to the LIVE universe so an archived id can
             # never answer here (and never fires the fallback gate's
