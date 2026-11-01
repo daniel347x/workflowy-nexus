@@ -170,7 +170,7 @@
     "server._build_lens_stage0_snapshot": "I2: awaits the built snapshot's carried identity facts before returning it to the lens pipeline; the snapshot content is unchanged",
     "server._resolve_generic_node_handle_with_cache": "I2: captures one cache map and awaits its identity facts before the generic UUID/AP boundary resolve; limiter framing and archive outcomes are unchanged",
     "server._system_archives_mount_impl": "I2: awaits the live cache map's identity facts before the shared handle resolves the mount target; the overlay leg is unchanged",
-    "server._handle_resolve_node_titles": "I2: proves the existing whole-vault export alias by identity and looks up only the accepted requested ids; private exports keep their original list rule and no derived family is demanded",
+    "server._handle_resolve_node_titles": "I2 Leg 10: proves the exact normalized export row list by identity even under a shallow copied envelope and looks up only accepted requested ids; private rows retain their original last-record list rule, missing/None/empty rows stay empty, and no derived family is demanded",
     "server.build_lightning_rod_registry._render_nodes": "I2: awaits the captured cache map's identity facts before the render_symbols resolve; the registry's reply shape is unchanged",
     "server.build_slice_group_registry._render_recipe": "I2: awaits the current pinned identity facts before the simple-form snapshot resolves a bare handle or root; the registry's reply shape is unchanged",
     "dock_peek_metrics._build_ordered_children": "I2: private-map-only pure topology kernel; pinned readers query individual carried child buckets and replay an unresolved comparator only for its requested parent",

@@ -8676,7 +8676,7 @@ _RESOLVE_NODE_TITLES_MAX_UUIDS = 500
 #   role=async _handle_resolve_node_titles(data, websocket),
 #   slice_labels=nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Correlated drawer title lookup queries only requested ids from the proven pinned export view; private exports keep their own list computation. Existing 500-item truncation request-id validation title/tag/entity formatting and best-effort nested Dock-vocabulary read are unchanged; no account-wide name scan for a small request.,
+#   comment=Correlated drawer title lookup proves the exact normalized export row list even under a shallow envelope and queries only requested ids; private rows keep their own list computation. Existing 500-item truncation request-id validation title/tag/entity formatting and best-effort nested Dock-vocabulary read are unchanged; no account-wide name scan for a small request.,
 # ]
 @_ws_cache_boundary("ws:resolve_node_titles")
 async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
@@ -8689,7 +8689,7 @@ async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
     best-effort: ``None`` for every entry when the Dock vocabulary cannot be
     read from the tab.
 
-    The pinned export aliases its view: only requested ids are looked up.
+    Exact export rows prove the view even under a shallow copied envelope.
     A private export retains the original list membership/last-record rule.
     """
     import html as _html
@@ -8729,14 +8729,15 @@ async def _handle_resolve_node_titles(data: dict[str, Any], websocket) -> None:
         export_data = await client.export_nodes(node_id=None, use_cache=True)
         wanted = set(uuids)
         names_by_id: dict[str, str] = {}
-        _title_view = pinned_view(export_data)
+        _title_nodes = export_data.get("nodes", []) or []
+        _title_view = pinned_view(_title_nodes)
         if _title_view is not None:
             for nid in wanted:
                 n = _title_view.nodes_by_id.get(nid)
                 if n is not None:
                     names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
         else:
-            for n in export_data.get("nodes", []) or []:
+            for n in _title_nodes:
                 nid = n.get("id")
                 if nid in wanted:
                     names_by_id[nid] = str(n.get("name") or n.get("nm") or "")
