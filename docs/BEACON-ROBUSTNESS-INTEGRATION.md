@@ -159,7 +159,7 @@ Branch residual: mgp `run_markdown_generate_pipeline` still writes phase-6 beaco
 ## Current protected-definition measurements
 
 Re-measured statically from NEXUS `5aa420d` plus I2 Leg 10's working bytes,
-including the title reader's one-line shift below its definition, with
+including the title reader's one-line shift and the legacy findings handoff, with
 `tests/test_cut_2b_fences.definition_record`: source text is
 parsed directly, with no product import. Ranges are coordinates, never identity;
 the body hash is SHA-256 of the exact UTF-8 source lines from the first body
@@ -183,6 +183,7 @@ this table names, and re-measure before concluding that a byte differs.
 | srv._run_carto_bulk_visible_apply_job | 13191–13691 | `b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed` |
 | srv._start_carto_bulk_visible_apply_job | 13701–13853 | `69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1` |
 | srv._bulk_apply_per_file_inner_loop | 12758–12946 | `ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779` |
+| srv.update_beacon_from_node | 46459–46513 | `51806e77f03551d95dacf49659b3a33b328477764ed49b4895aad0bdd3401517` |
 | mgp._run_phase8_refresh_inline | 437–506 | `cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61` |
 | mgp._write_generated_markdown | 384–421 | `927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455` |
 | mgp.run_markdown_generate_pipeline | 516–882 | `df28947fd08ab5ff602be56872fc9157c4fcdc61e06550333a40f96c5d7e392b` |

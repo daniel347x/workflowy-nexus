@@ -99,7 +99,7 @@ J_PINS = {
     "mgp._run_phase8_refresh_inline": "cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
     "srv._bulk_apply_per_file_inner_loop": "ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779",
-    "srv.update_beacon_from_node": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
+    "srv.update_beacon_from_node": "51806e77f03551d95dacf49659b3a33b328477764ed49b4895aad0bdd3401517",
     "acn._detect_duplicate_source_beacon_ids": "0117b74115bea889b1f212c4b81a368bad45b1098fad7dcf0ad26c8c38f0645f",
 }
 J_DELETED = {"ww.main", "mgp._launch_phase8_refresh_via_authority"}

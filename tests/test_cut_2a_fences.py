@@ -527,6 +527,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_acquire_single_beacon_q3_lease",
     # I2 Leg 9: snippet-tier witness handoff; own pin and damage cell.
     "_apply_render_symbols_tier",
+    # I2 Leg 10: the legacy findings worker's exact-view handoff.
+    "update_beacon_from_node",
     # I4: footprint footer and its awaited invoker; own pins and damage cells.
     "_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker",
 }
@@ -1241,6 +1243,7 @@ BASE_PINS = {
     "server:algorithm:_glimpse_read_modal": "0bc98e504ec639eb046f414106a3b64eb2e924ee0353d87b67f001b1a563731a",
     "server:algorithm:_handle_compile_slice_search": "ff0c2516fc6e88cdfc3f6dc074171a88bf5a647a220add2b2b8a301c12265af0",
     "server:algorithm:_handle_resolve_node_titles": "3476f1812676411ba2ac0204f2a98193d1467a0cc9569696e94da50fab8f3205",
+    "server:algorithm:update_beacon_from_node": "213cfd0ae4e3e198093db5fd0074ba86e60b3d1015305dbac8d19f25ecb9fc1d",
     "server:algorithm:_merge_slice_groups": "e8176ef5c169c1b0d8c4e5f862f9bc74dc8a722d6335a4bba176fc9a6c9e3f95",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "9a89602d98859e61405679a9de5c8a910f4a26ffd3ea55edf034e080b0bc4c3a",
     "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",

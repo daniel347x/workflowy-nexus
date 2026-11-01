@@ -16474,12 +16474,12 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          45642,
-          45693
+          46459,
+          46513
         ],
-        "sha256": "50bc8c416b4624987d712f014c70d0903df75f07a4126904f4702f772fc44dfb",
-        "body_sha256": "0b71c7249607e6157009524f23467b8da47e0bb8873c1254904d347dacc6136f",
-        "ast_sha256": "917473e51df9c717f45daee463d7e9e3e58e184ba4c21cb309f8d9e6117b9937"
+        "sha256": "60400178cccfc45c5d52d88a878ef7245389a52cdadf468ab16b52e2568a1bc0",
+        "body_sha256": "51806e77f03551d95dacf49659b3a33b328477764ed49b4895aad0bdd3401517",
+        "ast_sha256": "a36986565fb25202eb8f58364e1c31bccc9cf040c417a24bc76a8a090da3cce0"
       },
       "disposition": "changed"
     },

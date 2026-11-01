@@ -46454,7 +46454,7 @@ async def read_uuid_from_anchor_point(ap_id: str) -> dict:
 #   role=⚡ update_beacon_from_node(node_id: str, name: str, note: str),
 #   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Legacy single-node tool retains its existing Q3 lease rate limiter and fail-closed writer result while delegating an explicitly labelled post-writer current-disk findings and noop-reason projection.,
+#   comment=Legacy single-node tool captures its pinned view on the daemon loop for the post-writer current-disk findings worker; Q3 lease rate limiter fail-closed writer result and noop-reason projection remain unchanged.,
 # ]
 async def update_beacon_from_node(
     node_id: str,
@@ -46465,6 +46465,8 @@ async def update_beacon_from_node(
 
     U06's projection observes after the protected writer, not its precommit
     snapshot. Findings do not gate the write or change noop success mapping.
+    Capture the operation view on this loop and hand it to the findings worker;
+    the worker never proves a copied Context or rebuilds the pinned account map.
 
     The client is expected to:
     - Call this tool when F12 is pressed on a Cartographer-mapped node.
@@ -46490,7 +46492,8 @@ async def update_beacon_from_node(
         if isinstance(result, dict):
             from .beacon_batch import project_sync_result
 
-            result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=node_id)
+            view = pinned_view()
+            result = await asyncio.to_thread(project_sync_result, result, client=client, node_id=node_id, view=view)
         if _rate_limiter:
             _rate_limiter.on_success()
         return result

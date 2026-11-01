@@ -103,6 +103,7 @@
       "file": "src/workflowy_mcp/server.py",
       "symbols": [
         "I2 Leg 10: _handle_resolve_node_titles (proves the normalized exact export row list, including a shallow envelope from the real exporter; requested-id lookups only, original private/empty reply rules retained)",
+        "I2 Leg 10: update_beacon_from_node (legacy wrapper hands the loop-captured pinned view to project_sync_result after its unchanged writer; no new await, protected Q3 lifetime and result/findings/error bytes retained)",
         "I3 R13: _project_render_symbols_from_cache / _resolve_lightning_rod_symbol_items_from_cache (formal UUID/AP view stays unchanged; separately loop-captured symbol_view forwards as view into the LIVE symbol chain only, no worker Context proof)",
         "_mcp_operation_boundary (NEW: server-side boundary factory — cache_operation_boundary(get_client(), canonical_name))",
         "the 8 family fronts (system/node/tag/anchor/beacon/slice_group fronts + glimpse_family_tool + lightning_rod_family_tool): pass operation_boundary=_mcp_operation_boundary",
