@@ -914,8 +914,10 @@ def counts_kernel(nodes):
 
 @dataclass(frozen=True, eq=False)
 class CountsFacts(Mapping):
+    """Counts and their source-order directory share this family's own labels."""
     values_by_id: FactMap
     order: FactMap
+    source_ranks: FactMap
 
     def __getitem__(self, key):
         return self.values_by_id[key]
@@ -935,12 +937,14 @@ class CountsFacts(Mapping):
 #   role=counts fresh build,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Runs the single direct-child count kernel for every known id including zero leaves and retains source order as immutable data. Completed suppressed and out-of-slice records are included.,
+#   comment=Runs the single direct-child count kernel for every known id including zero leaves and retains the directory's own source-order labels as immutable data. Completed suppressed and out-of-slice records are included.,
 # ]
 def _build_counts(view, deps):
+    """Start counts and its order directory on the same immutable rank map."""
     values = counts_kernel(view.nodes_by_id)
     ranks = deps[TOPOLOGY].source_ranks
-    return CountsFacts(FactMap.from_items(values.items()), FactMap.from_items((ranks[uid], uid) for uid in values))
+    return CountsFacts(FactMap.from_items(values.items()),
+                       FactMap.from_items((ranks[uid], uid) for uid in values), ranks)
 
 
 # @beacon[
@@ -948,24 +952,25 @@ def _build_counts(view, deps):
 #   role=counts patch,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Updates counts only for added removed and touched parent ids using the target topology; updates only reordered directory entries. No account-sized copy or count rebuild.,
+#   comment=Updates counts only for added removed and touched parent ids using target topology; carries directory keys on this family's own rank history independently of topology demand. No account-sized copy or count rebuild.,
 # ]
 def _patch_counts(base, changes, deps, view, base_view):
+    """Delete with the directory's stored labels; patch only its own rank chain."""
     topology = deps[TOPOLOGY]
     values, order = base.values_by_id, base.order
-    old_ranks = index_facts(base_view, TOPOLOGY).source_ranks
+    ranks = _patch_ranks(base.source_ranks, changes)
     for uid in changes.removes:
         values = values.discard(uid)
-        order = order.discard(old_ranks[uid])
+        order = order.discard(base.source_ranks[uid])
     for uid in changes.reordered:
-        if uid in old_ranks:
-            order = order.discard(old_ranks[uid])
+        if uid in base.source_ranks:
+            order = order.discard(base.source_ranks[uid])
     for uid in changes.reordered:
-        order = order.set(topology.source_ranks[uid], uid)
+        order = order.set(ranks[uid], uid)
     for uid in set(changes.adds) | changes.parents_touched:
         if uid in view.nodes_by_id:
             values = values.set(uid, len(topology.raw_children.get(uid, ())))
-    return CountsFacts(values, order)
+    return CountsFacts(values, order, ranks)
 
 
 def _self_bytes(record):

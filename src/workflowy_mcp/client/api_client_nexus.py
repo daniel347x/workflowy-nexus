@@ -1427,15 +1427,15 @@ def _build_symbols(view, deps):
 #   role=_carry_symbols,
 #   slice_labels=mci-cache-index,handle-resolution,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Carries only changed mapped extraction tuples and postings. Moves source-order crossings and header/HIDE visibility changes rederive affected subtree visits; ancestor path edits update only dependent header plans. Priority-only and unrelated notes re-extract nothing; immutable maps share data not predecessor views.,
+#   comment=Carries changed mapped extraction and postings on this family's own source-label history. Moves source-order crossings and header/HIDE changes rederive affected subtree visits; ancestor path edits update dependent header plans. Priority-only and unrelated notes re-extract nothing; maps share data not views.,
 # ]
 def _carry_symbols(base, changes, deps, view, base_view):
-    """Patch endpoint changes; source order is labels, never rebuilt positions."""
-    from ..cache_index import FactMap, TOPOLOGY
+    """Patch this family's own labels so retained root and DFS keys stay valid."""
+    from ..cache_index import FactMap, _patch_ranks
     from ..glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
 
     nodes, old_nodes = view.nodes_by_id, base_view.nodes_by_id
-    ranks, children = deps[TOPOLOGY].source_ranks, deps[POLICY_SCOPE_TOPOLOGY]
+    ranks, children = _patch_ranks(base.source_ranks, changes), deps[POLICY_SCOPE_TOPOLOGY]
     content, structural, header_changes = set(), set(changes.reordered), set()
     changed = set(changes.adds) | set(changes.removes) | set(changes.replaced)
     for uid in changed:
