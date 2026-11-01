@@ -553,14 +553,27 @@ async def _data_worker(function, *args):
 
 
 async def index_facts_async(view, family):
-    """Heavy misses carry off-loop; hits and light families remain synchronous."""
+    """Await heavy misses and every miss on the operation's archive-augmented view.
+
+    Hits never suspend. Live and own-write-overlay light misses stay inline;
+    only the archive context's exact augmented-view identity overrides heavy.
+    Synchronous consumers still follow their owner's awaited preparation, and
+    workers receive the explicit view through the Context-free sync accessor.
+    """
     present = installed_facts(view, family)
     if present is not None:
         return present
     spec = _FAMILIES[family]
     for dependency in spec.depends:
         await index_facts_async(view, dependency)
-    if spec.heavy:
+    off_loop = spec.heavy
+    if not off_loop:
+        from .archive_context import current_archive_context
+
+        context = current_archive_context()
+        off_loop = (context is not None and context.overlay is not None
+                    and view is context.overlay.augmented_view)
+    if off_loop:
         return await _data_worker(index_facts, view, family)
     return index_facts(view, family)
 

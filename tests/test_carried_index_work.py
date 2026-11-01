@@ -914,6 +914,274 @@ def test_i4_t8_first_peek_carries_archive_off_loop_and_keeps_footer(
         archives.set_archive_store_for_tests(None)
 
 
+# --- WO-1: real augmented handlers never carry a family on the shared loop ---
+# Import before isolated_registry takes its catalog snapshot, including when
+# this file is selected alone. The observer must cover ALL production families.
+from workflowy_mcp import server as _wo1_server_registration  # noqa: F401
+
+
+def _wo1_observe_family_work(monkeypatch):
+    """Record both callback kinds and loop-side synchronous accessor readiness."""
+    import time
+
+    assert set(ci._FAMILIES) == {
+        ci.TOPOLOGY, "counts", "sizes", "identity", "symbols", "archive",
+        "topology:ARCHIVE_OR:RAW", "topology:KEY_TEXT:RAW",
+        "topology:OR:RAW", "topology:OR_RAW_EQUAL:RAW",
+        "topology:OR_TRUTHY:RAW", "topology:SNAKE:RAW",
+        "topology:SNAKE:ZERO_STABLE",
+    }
+    loop_thread = threading.get_ident()
+    evidence = {"loop_thread": loop_thread, "calls": [], "sync_reads": []}
+
+    def augmented(view):
+        entry = ci._ENTRIES.get(id(view))
+        return entry is not None and entry.reference() is view and entry.derived
+
+    for family in ci._FAMILIES.values():
+        for kind in ("build", "patch_facts"):
+            actual = getattr(family, kind)
+
+            def observed(*args, _actual=actual, _kind=kind, _family=family.name):
+                view = args[0] if _kind == "build" else args[3]
+                derived = augmented(view)
+                started = time.perf_counter()
+                try:
+                    return _actual(*args)
+                finally:
+                    evidence["calls"].append({
+                        "family": _family, "kind": _kind, "augmented": derived,
+                        "view_id": id(view), "thread": threading.get_ident(),
+                        "ms": (time.perf_counter() - started) * 1000,
+                        "changes": None if _kind == "build" else len(args[1]),
+                    })
+
+            monkeypatch.setattr(family, kind, observed)
+
+    synchronous = ci.index_facts
+
+    def observed_sync(view, family):
+        if augmented(view) and threading.get_ident() == loop_thread:
+            evidence["sync_reads"].append({
+                "family": family, "ready": ci.installed_facts(view, family) is not None,
+            })
+        return synchronous(view, family)
+
+    monkeypatch.setattr(ci, "index_facts", observed_sync)
+    monkeypatch.setattr(dock, "index_facts", observed_sync)
+    return evidence
+
+
+def _wo1_assert_augmented_workers(evidence):
+    """Structural witness only: neither a time budget nor a family allowlist."""
+    augmented = [call for call in evidence["calls"] if call["augmented"]]
+    assert augmented, evidence
+    assert not [call for call in augmented if call["thread"] == evidence["loop_thread"]], evidence
+    assert evidence["sync_reads"], "the real handlers never reached synchronous consumers"
+    assert all(read["ready"] for read in evidence["sync_reads"]), evidence
+    assert not any(call["family"] == "symbols" for call in augmented), evidence
+
+
+@pytest.mark.timing
+def test_wo1_augmented_real_handlers_carry_and_build_off_loop(
+    monkeypatch, isolated_registry, tmp_path, capsys,
+):
+    """Cold fallback AND include paths, patch AND build, through the real invoker."""
+    import time
+    from carried_index_harness import I2_ROOT, i2_read_verb_rows
+    from test_archive_carried_index import ROOT as ARCHIVED_ROOT, CHILD, write_archive
+    from test_archive_store import _archive_bytes, _rec
+    from workflowy_mcp import archive_store as archives, server
+    from workflowy_mcp.archive_texts import archives_left_out_footer
+
+    write_archive(tmp_path, parent=I2_ROOT)
+    nested = "abcd0002-0000-4000-8000-000000000003"
+    (tmp_path / "large.json").write_bytes(_archive_bytes([
+        _rec(nested, name="Large archive", parent_id=CHILD),
+        *(_rec(f"abcd0003-0000-4000-8000-{index:012x}", parent_id=nested)
+          for index in range(4096)),
+    ], node_id=nested))
+    records = []
+    try:
+        for cold_sizes in (False, True):
+            for verb in ("point.read", "dock.peek"):
+                reset_carried_baseline()
+                store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+                archives.set_archive_store_for_tests(store)
+                with monkeypatch.context() as mp:
+                    current = [make_view(i2_read_verb_rows(256))]
+                    live_note = server._read_live_node_note
+                    _i2_read_environment(mp, Meter(), current)
+                    # Keep the real archive note branch too; a live GET is an
+                    # error in this fixture, not a replacement for the handler.
+                    mp.setattr(server, "_read_live_node_note", live_note)
+                    store.footprint_for(current[0])
+                    if not cold_sizes:
+                        ci.index_facts(current[0], "sizes")
+                    # One ordinary COW note publication; no fixture row mutates.
+                    current[0] = successor(current[0], {leaf_id(0): {"note": "ordinary write"}})
+                    evidence = _wo1_observe_family_work(mp)
+
+                    async def read():
+                        if verb == "point.read":
+                            return await server.anchor(verb=verb, params={"node_handle": ARCHIVED_ROOT})
+                        return await server.anchor(verb=verb, params={
+                            "dock_handle": I2_ROOT, "include_archives": True, "detail": "full",
+                        })
+
+                    async def scenario():
+                        started = time.perf_counter()
+                        answer = await read()
+                        evidence["elapsed_ms"] = (time.perf_counter() - started) * 1000
+                        overlay = store._overlay_slot[2]
+                        evidence["overlay_records"] = len(overlay.records)
+                        assert evidence["overlay_records"] == 4099
+                        if verb == "point.read":
+                            assert isinstance(answer, str) and "📦" in answer
+                            assert " ▸1 · desc:4098 · self:" in answer
+                            assert ARCHIVED_ROOT[:8] in answer
+                        else:
+                            assert answer["success"], answer
+                            assert answer["root_metrics"]["child_count"] == 4
+                            archived = next(row for row in answer["rows"] if row["uuid"] == ARCHIVED_ROOT)
+                            assert archived["descendant_count"] == 4098
+                            assert not answer.get("archives_left_out"), answer
+                        assert archives_left_out_footer(2) not in str(answer)
+                        settled = len(evidence["calls"])
+                        assert await read() == answer  # exact warm reply/footer bytes
+                        assert len(evidence["calls"]) == settled
+
+                    asyncio.run(scenario())
+                    augmented_sizes = [call for call in evidence["calls"]
+                                       if call["augmented"] and call["family"] == "sizes"]
+                    assert len(augmented_sizes) == 1, evidence
+                    assert augmented_sizes[0]["kind"] == ("build" if cold_sizes else "patch_facts")
+                    records.append({"verb": verb, "cold_sizes": cold_sizes, **evidence})
+        with capsys.disabled():
+            print("WO-1 synthetic record: " + json.dumps(records, sort_keys=True))
+        for evidence in records:
+            _wo1_assert_augmented_workers(evidence)
+
+        # The derived mark alone is NOT the scheduling rule: G5-13's own-write
+        # overlay and live light misses must still finish without yielding.
+        reset_carried_baseline()
+        base = make_view(i2_read_verb_rows(8))
+        ci.index_facts(base, "sizes")
+        live = successor(base, {leaf_id(0): {"note": "live control"}})
+        own_write = successor(base, {leaf_id(0): {"note": "G5-13 control"}})
+        ci.note_derived_view(own_write, base=base)
+        threads = []
+        with monkeypatch.context() as mp:
+            actual = ci._FAMILIES["sizes"].patch_facts
+
+            def observed_light(*args):
+                threads.append(threading.get_ident())
+                return actual(*args)
+
+            mp.setattr(ci._FAMILIES["sizes"], "patch_facts", observed_light)
+
+            async def controls():
+                yielded = []
+                for target in (live, own_write):
+                    ci.index_facts(target, "counts")  # dependencies ready, light miss cold
+                    with pinned(target):
+                        asyncio.get_running_loop().call_soon(yielded.append, True)
+                        await ci.index_facts_async(target, "sizes")
+                        assert not yielded, "a live/G5-13 light miss suspended"
+                        await ci.index_facts_async(target, "sizes")
+                        assert not yielded, "an exact installed hit suspended"
+
+            asyncio.run(controls())
+        assert threads == [threading.get_ident()] * 2
+        assert not ci._FAMILIES["sizes"].heavy
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
+@pytest.mark.timing
+def test_wo1_real_snapshot_archived_point_read_record(
+    monkeypatch, isolated_registry, capsys,
+):
+    """Read-only R-A1 replay through the actual invoker; record, never gate time."""
+    import hashlib
+    from pathlib import Path
+    import time
+    from workflowy_mcp import archive_store as archives, server
+
+    snapshot = Path("/mnt/c/tmp/mci-087/i2/snapshot.json")
+    corpus = Path("/mnt/c/tmp/mci-100/i4/corpus")
+    if not snapshot.is_file() or not corpus.is_dir():
+        pytest.skip("WO-1 read-only real snapshot/corpus evidence fixtures are not installed")
+    raw = snapshot.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == "8dc942e2e8a2f82cf130866d593b66425a66451430743109df284e3cd69150da"
+    data = json.loads(raw)
+    archived = "f3e0fb3b-af40-4853-9349-2a2e580d75d4"
+    store = archives.ArchiveStore(folder_provider=lambda: str(corpus))
+    archives.set_archive_store_for_tests(store)
+    try:
+        payload = data["nodes_export"]
+        before = cv.CacheView.build(nodes_export=payload, epoch_number=data["epoch_number"],
+            epoch_id=data["epoch_id"], adopted_sequence=data.get("incorporated_through_seq") or 0,
+            account_scope_id=data.get("account_scope_id"), ownership="transferred")
+        ci.install_lineage_seed(payload, before, None)
+        archives.load_archive_facts(before)
+        current = [successor(before, {next(iter(before.nodes_by_id)): {"note": "one ordinary live write"}})]
+        live_note = server._read_live_node_note
+        _i2_read_environment(monkeypatch, Meter(), current)
+        monkeypatch.setattr(server, "_read_live_node_note", live_note)
+        evidence = _wo1_observe_family_work(monkeypatch)
+        overlay_times, worker_waits = [], []
+        overlay_for, data_worker = store.overlay_for, ci._data_worker
+
+        def observed_overlay(view):
+            started = time.perf_counter()
+            try:
+                return overlay_for(view)
+            finally:
+                overlay_times.append((time.perf_counter() - started) * 1000)
+
+        async def observed_worker(*args):
+            started = time.perf_counter()
+            try:
+                return await data_worker(*args)
+            finally:
+                worker_waits.append((time.perf_counter() - started) * 1000)
+
+        monkeypatch.setattr(store, "overlay_for", observed_overlay)
+        monkeypatch.setattr(ci, "_data_worker", observed_worker)
+
+        async def read():
+            started = time.perf_counter()
+            answer = await server.anchor(verb="point.read", params={"node_handle": archived})
+            return answer, (time.perf_counter() - started) * 1000
+
+        answer, elapsed_ms = asyncio.run(read())
+        overlay = store._overlay_slot[2]
+        metrics = ci.installed_facts(overlay.augmented_view, "sizes")[archived].metrics()
+        expected = {"child_count": 10, "descendant_count": 6961,
+                    "self_bytes": 66, "subtree_bytes": 119402283}
+        assert metrics == expected
+        assert isinstance(answer, str) and "📦" in answer and " ▸10 · desc:6961 · self:66B · tree:113.9MiB" in answer
+        calls, loop_thread = evidence["calls"], evidence["loop_thread"]
+        evidence.update(snapshot_sha256=digest, live_nodes=len(before.nodes_by_id),
+            overlay_records=len(overlay.records), target_metrics=metrics,
+            elapsed_ms=elapsed_ms, awaited_data_worker_ms=sum(worker_waits),
+            loop_side_elapsed_ms=elapsed_ms - sum(worker_waits),
+            overlay_for_loop_ms=sum(overlay_times),
+            loop_ms_augmented_callbacks=sum(call["ms"] for call in calls
+                if call["augmented"] and call["thread"] == loop_thread),
+            worker_ms_augmented_callbacks=sum(call["ms"] for call in calls
+                if call["augmented"] and call["thread"] != loop_thread),
+            base_reference={"commit": "2b63f5f", "all_on_loop_ms": 410,
+                            "source": "R-A1 exploratory reference; not remeasured here"})
+        with capsys.disabled():
+            print("WO-1 real-data record: " + json.dumps(evidence, sort_keys=True))
+        _wo1_assert_augmented_workers(evidence)
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
 # --- I4 M20: first synchronous resolution after RM1-RM8, B1 recorded only ---
 # Register before isolated_registry snapshots the catalog for each parameter.
 from workflowy_mcp import archive_store as _i4_archive_family_registration  # noqa: F401
