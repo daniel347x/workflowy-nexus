@@ -1032,6 +1032,7 @@ def test_wo1_augmented_real_handlers_carry_and_build_off_loop(
                     async def scenario():
                         started = time.perf_counter()
                         answer = await read()
+                        evidence["sequence"] = [verb]
                         evidence["elapsed_ms"] = (time.perf_counter() - started) * 1000
                         overlay = store._overlay_slot[2]
                         evidence["overlay_records"] = len(overlay.records)
@@ -1050,6 +1051,16 @@ def test_wo1_augmented_real_handlers_carry_and_build_off_loop(
                         settled = len(evidence["calls"])
                         assert await read() == answer  # exact warm reply/footer bytes
                         assert len(evidence["calls"]) == settled
+                        if verb == "point.read":
+                            # The ordered pair on ONE post-write view, in
+                            # addition to the independently cold include case.
+                            included = await server.anchor(verb="dock.peek", params={
+                                "dock_handle": I2_ROOT, "include_archives": True, "detail": "full",
+                            })
+                            assert included["success"] and included["root_metrics"]["child_count"] == 4
+                            assert any(row["uuid"] == ARCHIVED_ROOT for row in included["rows"])
+                            assert len(evidence["calls"]) == settled
+                            evidence["sequence"].append("dock.peek include_archives=true")
 
                     asyncio.run(scenario())
                     augmented_sizes = [call for call in evidence["calls"]
