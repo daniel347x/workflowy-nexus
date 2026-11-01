@@ -443,6 +443,104 @@
       "retirement_session": "S16"
     }
   ],
+  "account_construction_allowlist": [
+    {
+      "file": "src/workflowy_mcp/cache_index.py",
+      "function": "_source_ids",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: the accessor's identity/order kernel recovers scalar source ids by record identity once per immutable view; this is the permitted pointer-only diff, not a reader-side builder."
+    },
+    {
+      "file": "src/workflowy_mcp/cache_index.py",
+      "function": "identity_order_diff",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3 / INV-19: the one index-owned endpoint pointer diff, cached per exact base/view pair and shared across family demands; the permanent meter prices it separately."
+    },
+    {
+      "file": "src/workflowy_mcp/cache_index.py",
+      "function": "value_diff",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: seed-only value comparison inside the index's full-replacement/warm-start preparation; never an ordinary scoped reader's carry."
+    },
+    {
+      "file": "src/workflowy_mcp/cache_index.py",
+      "function": "_build_topology",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: the registered topology family's sole fresh builder over the explicit immutable view; ordinary successors carry through the same accessor instead."
+    },
+    {
+      "file": "src/workflowy_mcp/cache_index.py",
+      "function": "_build_identity",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: the registered identity family's sole fresh membership/AP-core/prefix builder; global uniqueness is answered from these facts, not rebuilt by readers."
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_nexus.py",
+      "function": "_build_symbols",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: the registered symbols family's sole fresh builder, also used by the ruled private-data kernel; exact scoped reads use carried symbol facts."
+    },
+    {
+      "file": "src/workflowy_mcp/archive_store.py",
+      "function": "_build_archive_topology",
+      "contract_site": "index-kernel",
+      "reason": "I5-P3: the registered archive-topology family's sole fresh raw-OR adjacency builder, inside the accessor; ordinary live changes patch the changed neighbourhoods."
+    },
+    {
+      "file": "src/workflowy_mcp/archive_store.py",
+      "function": "ArchiveOverlay.augmented_view",
+      "contract_site": "private-simulations-and-overlays",
+      "reason": "I5-P3 / INV-19: the single shallow live/archive container composition per (live view, archive generation), retained in the overlay holder; records remain shared and the derived view is explicitly registered."
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_nexus.py",
+      "function": "WorkFlowyClientNexus.list_note_sessions",
+      "contract_site": "Dock-discovery",
+      "reason": "I5-P3 / CI-GLOBAL / INV-19: explicit dock.list discovery returns the whole account's Dock inventory in visual order; it is deliberately not an ordinary scoped peek or point header."
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "publish_local_cache_view",
+      "contract_site": "CI-GLOBAL",
+      "reason": "CI-GLOBAL's kept MCI invariants, INV-2 (spine M40): the write-side COW publication bridge constructs an owned successor outer row list, sharing unchanged records; it is publication, never a read-side derived builder."
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/transition_effects.py",
+      "function": "merge_offer_with_transition_effects",
+      "contract_site": "CI-GLOBAL",
+      "reason": "CI-GLOBAL's kept MCI invariants, INV-2: refresh/replay adoption composes the offered immutable view with sparse local write effects; it is a publication/private overlay operation, not an ordinary scoped read."
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/transition_create.py",
+      "function": "TransitionCreateTransaction._baseline",
+      "contract_site": "M45",
+      "reason": "I5-P3's retained M45 create-baseline scan: N03 gathers the granted parent's membership from its held snapshot for write verification; the spine expressly leaves this write-path scan to its later owner."
+    },
+    {
+      "file": "src/workflowy_mcp/server.py",
+      "function": "_handle_refresh_file_node",
+      "contract_site": "M44",
+      "reason": "M44: protected J body, byte-identical by contract (CUT-2B pin, U09 protected row); the F12 file-refresh preparation, not an ordinary read"
+    },
+    {
+      "file": "src/workflowy_mcp/node_child_counts.py",
+      "function": "build_direct_child_counts",
+      "contract_site": "index-kernel",
+      "reason": "I1-P3 kernel, explicit full-answer form (node_ids None = every id): answer-sized copy; no pinned ordinary caller reaches it (I2 scoped them); the timing test guards scoped callers"
+    },
+    {
+      "file": "src/workflowy_mcp/server.py",
+      "function": "_maybe_create_ast_beacon_from_tags",
+      "contract_site": "unwired-helper",
+      "reason": "retained unwired helper: zero production callers (U09 named disposition); I5-P3 scopes the fence to construction reachable from an ordinary read; if it is ever wired, route it through the accessor and remove this entry"
+    },
+    {
+      "file": "src/workflowy_mcp/beacon_batch.py",
+      "function": "project_sync_result",
+      "contract_site": "no-view-compatibility",
+      "reason": "no-view compatibility branch: every production caller hands the loop-captured pinned view (the consolidated caller, and the legacy wrapper after I2 Leg 10, [ap:RE2K2T] pre_ruling_109); kept for direct callers; the view branch borrows view.nodes_by_id and builds nothing"
+    }
+  ],
   "admission_classes": {
     "mcp:node.edit": {
       "class": "refuse_under_hard_dirt",

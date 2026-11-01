@@ -1,4 +1,4 @@
-"""I1-T7 structural phased meter for carried cache-index reads (O1 · CF-189).
+"""Permanent I1-I5 structural meter for carried-index reads (O1 · CF-189).
 
 What is being witnessed
 -----------------------
@@ -9,6 +9,9 @@ The claim is structural, not temporal.  A carried family read is
   * an O(1)-shaped *scoped* query over the already-installed facts,
 
 Only the pointer-diff phase may grow when the unrelated account doubles.
+The same instrument serves I1's kernels, I2's real reads/writers, I3's snippet
+and symbol phases, and I4's archive membership and footer. I5 keeps those
+phases permanent and complements the meter with the S03 construction rule.
 
 Where the numbers come from
 ---------------------------
@@ -50,6 +53,9 @@ label scoped queries (``same``) explicitly.  Anything else lands under
 ``unphased`` and is never compared. The phase stack is thread-local: a data
 worker is unphased unless a test explicitly hands it the caller's read phase
 (I2-T2 does this); registered builds, diffs and carries retain their own phases.
+``diff_records`` records endpoint identities, sizes and source-counter deltas
+for each existing diff call (no view references). Cached calls can be free;
+the tests distinguish a paid endpoint walk from a cache hit and bound its work.
 
 Deliberate narrow deviation: ``keys()/items()/values()`` yield one-shot
 generators, because a stock ``dict`` view object cannot be intercepted.  No
@@ -184,6 +190,7 @@ class Meter:
         self._counts: dict[str, dict[str, int]] = {}
         self._monkeypatch = None
         self.patch_threads: dict[str, list[int]] = {}
+        self.diff_records: list[dict] = []
         self.notes: dict[str, object] = {}
 
     # -- phase bookkeeping -------------------------------------------------
@@ -217,6 +224,7 @@ class Meter:
     def reset(self) -> None:
         with self._lock:
             self._counts.clear()
+            self.diff_records.clear()
 
     def snapshot(self) -> dict[str, dict[str, int]]:
         with self._lock:
@@ -282,8 +290,20 @@ class Meter:
         real = ci.identity_order_diff
 
         def counted(base_view, view):
+            before = self.phase_counts("diff")
             with self.phase("diff"):
-                return real(base_view, view)
+                answer = real(base_view, view)
+            after = self.phase_counts("diff")
+            record = {
+                "base": id(base_view), "view": id(view),
+                "base_nodes": len(base_view.nodes_by_id), "view_nodes": len(view.nodes_by_id),
+                "base_rows": len(base_view.nodes_export["nodes"]),
+                "view_rows": len(view.nodes_export["nodes"]),
+                "counts": {key: after[key] - before[key] for key in COUNTER_KEYS},
+            }
+            with self._lock:
+                self.diff_records.append(record)
+            return answer
 
         counted._carried_meter = True  # noqa: SLF001 - idempotence marker
         monkeypatch.setattr(ci, "identity_order_diff", counted)

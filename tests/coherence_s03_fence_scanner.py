@@ -40,18 +40,27 @@ Rules enforced (each maps to a named violation class):
                            ``asyncio.get_running_loop().create_task(...)`` (A4.3),
                            and project-level ``create_isolated_context_task(...)``
                            calls (A4.6: safe with respect to ContextVar isolation,
-                           but still ledgered — a new site needs its H1 disposition).
+                            but still ledgered — a new site needs its H1 disposition).
+- ``account_construction`` — iteration, sorting or copying of a whole-account
+                            cache container or carried facts outside the EXACT
+                            function identities in the registry's I5 allowlist.
+                            Uses this visitor's cache origins and assignment
+                            tracking; an extent annotation distinguishes the
+                            account from one fetched record or scoped query.
+                            Copying clears mutation ownership, NOT this rule:
+                            the copy itself is the forbidden work (DR-2/INV-19).
 
 Limitation (W5/O3, recorded honestly): the taint analysis is per-function —
-a published alias passed as an argument into another function that mutates
-its parameter is NOT tracked; runtime discipline and code review remain the
-guard there.
+a published alias passed as an argument into another function is NOT tracked.
+For construction, the permanent carried-index source-container meter is the
+complement (CF-189); neither mechanism claims interprocedural taint analysis.
 """
 
 from __future__ import annotations
 
 import ast
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,6 +96,17 @@ CACHE_ORIGIN_CALLS = frozenset(
         "export_nodes_impl",
         "current_operation_cache",
         "capture_operation_cache",
+        # I5 / CF-188: these adapters borrow the pinned map, never a private copy.
+        "_anchor_cache_by_id",
+        "_current_cache_by_id",
+        "_resolve_generic_node_handle_with_cache",
+        # I5 / CF-189(a): accessor facts are account-wide containers too. Only
+        # their small queries are scoped; iterating the facts rebuilds the bug.
+        "index_facts",
+        "index_facts_async",
+        "pinned_view",
+        # The same exact-container proof, exposed as a borrowed map adapter.
+        "map_for_pinned_nodes",
     }
 )
 VIEW_ATTRS = frozenset({"nodes_by_id", "nodes_export"})
@@ -98,6 +118,10 @@ SHALLOW_COPY_CONSTRUCTORS = frozenset(
     {"list", "dict", "set", "frozenset", "tuple", "sorted", "copy"}
 )
 DEEP_COPY_CONSTRUCTORS = frozenset({"deepcopy"})
+ACCOUNT_CONSUMERS = SHALLOW_COPY_CONSTRUCTORS | DEEP_COPY_CONSTRUCTORS | frozenset(
+    {"sum", "any", "all", "min", "max", "update", "extend"}
+)
+ITERATOR_ADAPTERS = frozenset({"iter", "reversed", "enumerate", "filter", "map", "zip"})
 
 # A4.4 — machine-checkable permission atoms derived from the registry's
 # ``access_kind`` vocabulary.  An allowlist entry clears ONLY the forbidden-
@@ -173,6 +197,19 @@ def _allowlist_functions(registry: dict) -> set[tuple[str, str]]:
     """Back-compat view of the H2 allowlist as exact (file, function) keys."""
 
     return set(_allowlist_entries(registry))
+
+
+def _construction_allowlist(registry: dict) -> set[tuple[str, str]]:
+    """I5's separate permission: never grants any of the six S03 permissions.
+
+    Exact file + full dotted function only, without nested-scope inheritance or
+    display-annotation stripping. Hygiene tests require live function identities
+    and a contract-site reason for every entry in the ONE registry.
+    """
+    return {
+        (entry.get("file", ""), entry.get("function", ""))
+        for entry in registry.get("account_construction_allowlist", [])
+    }
 
 
 def _classify_spawn_call(node: ast.Call, imports: _ImportTable) -> str | None:
@@ -270,6 +307,7 @@ class _ImportTable:
         self.asyncio_module_names: set[str] = {"asyncio"}
         self.asyncio_spawn_names: set[str] = set()
         self.asyncio_loop_producer_names: set[str] = set()
+        self.cache_origin_aliases: dict[str, str] = {}
 
 
 def _collect_imports(tree: ast.AST) -> _ImportTable:
@@ -291,6 +329,10 @@ def _collect_imports(tree: ast.AST) -> _ImportTable:
                     # names as potentially asyncio-bound (fail-closed).
                     table.asyncio_spawn_names.update(SPAWN_ATTRS)
                     table.asyncio_loop_producer_names.update(LOOP_PRODUCERS)
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in CACHE_ORIGIN_CALLS:
+                    table.cache_origin_aliases[alias.asname or alias.name] = alias.name
     return table
 
 
@@ -366,6 +408,7 @@ class _FenceVisitor(ast.NodeVisitor):
         dispo: set[tuple[str, str]],
         spawns: set[tuple[str, str]],
         imports: _ImportTable,
+        construction_allow: set[tuple[str, str]],
     ) -> None:
         self.rel = rel
         self.fn_map = fn_map
@@ -373,6 +416,7 @@ class _FenceVisitor(ast.NodeVisitor):
         self.dispo = dispo
         self.spawns = spawns
         self.imports = imports
+        self.construction_allow = construction_allow
         self.violations: list[Violation] = []
         self.fn_stack: list[str] = []
         # Per-function taint scopes (R1 three-state model):
@@ -387,6 +431,15 @@ class _FenceVisitor(ast.NodeVisitor):
         self.alias_names: list[set[str]] = []
         self.shallow_names: list[set[str]] = []
         self.owned_subscripts: list[dict[str, set]] = []
+        # Extent is an annotation on the SAME per-function cache-taint flow,
+        # not a second scanner. Mutation ownership above is deliberately kept:
+        # a copied outer container is owned but its account-sized construction
+        # must still be reported. Shapes: account, export envelope, view,
+        # snapshot, or the generic resolver's (id, pinned-map) tuple.
+        self.account_shapes: list[dict[str, str]] = []
+        self.identity_proofs: list[dict[str, set[str]]] = []
+        self.account_dependencies: list[dict[str, set[str]]] = []
+        self.private_sources: list[set[str]] = []
 
     # -- helpers ---------------------------------------------------------
     def _fn(self, lineno: int) -> str:
@@ -426,9 +479,17 @@ class _FenceVisitor(ast.NodeVisitor):
         self.alias_names.append(set())
         self.shallow_names.append(set())
         self.owned_subscripts.append({})
+        self.account_shapes.append({})
+        self.identity_proofs.append({})
+        self.account_dependencies.append({})
+        self.private_sources.append(set())
         for child in ast.iter_child_nodes(node):
             self.visit(child)
         self.owned_subscripts.pop()
+        self.account_shapes.pop()
+        self.identity_proofs.pop()
+        self.account_dependencies.pop()
+        self.private_sources.pop()
         self.shallow_names.pop()
         self.alias_names.pop()
         self.fn_stack.pop()
@@ -445,16 +506,334 @@ class _FenceVisitor(ast.NodeVisitor):
     def _current_owned_subscripts(self) -> dict[str, set]:
         return self.owned_subscripts[-1] if self.owned_subscripts else {}
 
+    def _current_account_shapes(self) -> dict[str, str]:
+        return self.account_shapes[-1] if self.account_shapes else {}
+
+    def _cache_call_name(self, node: ast.Call) -> str:
+        func = node.func
+        if isinstance(func, ast.Name):
+            return self.imports.cache_origin_aliases.get(func.id, func.id)
+        return func.attr if isinstance(func, ast.Attribute) else ""
+
+    def _proof_sources(self, node: ast.AST) -> set[str]:
+        """Operands of the one exact-container proof, including its map adapter.
+
+        A None result means that operand is private, not the pinned account.
+        The explicit-view conditional is the landed CI-WORKER convention:
+        omitted proves here; a handed None means private data. A wrong operand
+        passed by another function is the meter's interprocedural witness.
+        """
+        if isinstance(node, ast.Name):
+            return self.identity_proofs[-1].get(node.id, set()) if self.identity_proofs else set()
+        if isinstance(node, ast.Call):
+            name = self._cache_call_name(node)
+            if name in {"pinned_view", "map_for_pinned_nodes"} and node.args:
+                return {ast.dump(node.args[0], include_attributes=False)}
+        if isinstance(node, ast.Attribute) and node.attr == "nodes_by_id":
+            return self._proof_sources(node.value)
+        if isinstance(node, ast.IfExp):
+            # Only proof-derived values/None (or the handed view operand) keep
+            # a proof binding; arbitrary calls never confer one.
+            sources = self._proof_sources(node.body) | self._proof_sources(node.orelse)
+            branches = (node.body, node.orelse)
+            if sources and all(self._proof_sources(value) or isinstance(value, ast.Name)
+                               or (isinstance(value, ast.Constant) and value.value is None)
+                               for value in branches):
+                return sources
+        return set()
+
+    def _private_branch_sources(self, test: ast.AST, *, truth: bool) -> set[str]:
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self._private_branch_sources(test.operand, truth=not truth)
+        if isinstance(test, ast.Compare) and len(test.ops) == len(test.comparators) == 1:
+            left, right = test.left, test.comparators[0]
+            if isinstance(left, ast.Constant) and left.value is None:
+                left, right = right, left
+            if isinstance(right, ast.Constant) and right.value is None:
+                op = test.ops[0]
+                if (isinstance(op, ast.Is) and truth) or (isinstance(op, ast.IsNot) and not truth):
+                    return self._proof_sources(left)
+        return set()
+
+    def _extent_sources(self, node: ast.AST) -> set[str]:
+        """Keep a fact alias tied to the operand whose identity proved its view.
+
+        This preserves branch correlation: a directory built in the pinned arm
+        must not taint a different private directory assigned in the other arm.
+        It never proves a new identity or follows a call into another function.
+        """
+        while isinstance(node, ast.Await):
+            node = node.value
+        if isinstance(node, ast.Name):
+            return self.account_dependencies[-1].get(node.id, set()) if self.account_dependencies else set()
+        if isinstance(node, ast.Attribute):
+            return self._proof_sources(node.value) | self._extent_sources(node.value)
+        if isinstance(node, ast.Call):
+            name = self._cache_call_name(node)
+            if name in {"index_facts", "index_facts_async"} and node.args:
+                return self._proof_sources(node.args[0])
+            if isinstance(node.func, ast.Attribute):
+                return self._extent_sources(node.func.value)
+            if name in SHALLOW_COPY_CONSTRUCTORS | DEEP_COPY_CONSTRUCTORS | ITERATOR_ADAPTERS:
+                return set().union(*(self._extent_sources(arg) for arg in node.args))
+        if isinstance(node, ast.IfExp):
+            return self._extent_sources(node.body) | self._extent_sources(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            return set().union(*(self._extent_sources(value) for value in node.values))
+        return set()
+
+    @contextmanager
+    def _private_extent(self, sources: set[str]):
+        if not self.private_sources:
+            yield
+            return
+        previous = set(self.private_sources[-1])
+        self.private_sources[-1].update(sources)
+        try:
+            yield
+        finally:
+            self.private_sources[-1] = previous
+
+    def _account_shape(self, node: ast.AST, *, ignore_private_outer: bool = False) -> str | None:
+        """Extent of the existing cache taint, before a construction consumes it.
+
+        Known envelope extraction preserves account extent; a record lookup or
+        an accessor's scoped method does not. Unknown calls/parameters retain
+        the scanner's documented per-function limit. No inference from a name
+        like ``nodes`` or from a function's final-name allowlist equivalence.
+        """
+        while isinstance(node, ast.Await):
+            node = node.value
+        if (not ignore_private_outer and self.private_sources and self.private_sources[-1]
+                and ast.dump(node, include_attributes=False) in self.private_sources[-1]):
+            return None
+        if (not ignore_private_outer and self.private_sources and self.private_sources[-1]
+                and self._extent_sources(node) & self.private_sources[-1]):
+            return None
+        if isinstance(node, ast.Name):
+            return self._current_account_shapes().get(node.id)
+        if isinstance(node, ast.Attribute):
+            if node.attr in VIEW_ATTRS:
+                return "export" if node.attr == "nodes_export" else "account"
+            base = self._account_shape(node.value)
+            if node.attr == "view" and base == "snapshot":
+                return "view"
+            return "account" if base == "account" else None
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Slice) and node.slice.lower is None and node.slice.upper is None:
+                return self._account_shape(node.value)
+            # A private export ENVELOPE may still borrow the pinned row list.
+            # Failing pinned_view(envelope) proves only its outer identity,
+            # never that envelope['nodes'] is private (CF-189 shallow-copy case).
+            base = self._account_shape(node.value, ignore_private_outer=True)
+            key = node.slice.value if isinstance(node.slice, ast.Constant) else None
+            if base == "export" and key == "nodes":
+                return "account"
+            if base == "resolved_map" and key == 1:
+                return "account"
+            return None  # one record, cell or child bucket is not the account
+        if isinstance(node, ast.BoolOp):
+            return next((shape for value in node.values
+                         if (shape := self._account_shape(value))), None)
+        if isinstance(node, ast.IfExp):
+            with self._private_extent(self._private_branch_sources(node.test, truth=True)):
+                body = self._account_shape(node.body)
+            with self._private_extent(self._private_branch_sources(node.test, truth=False)):
+                otherwise = self._account_shape(node.orelse)
+            return body or otherwise
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.BitOr)):
+            return self._account_shape(node.left) or self._account_shape(node.right)
+        if not isinstance(node, ast.Call):
+            return None
+        func = node.func
+        name = self._cache_call_name(node)
+        if self._is_cache_origin_expr(node):
+            if name in {"export_nodes", "export_nodes_impl"}:
+                # An explicitly scoped export is already answer-sized. The
+                # client's method takes node_id first; export_nodes_impl takes
+                # client first, then node_id. Unspecified/None is whole-vault.
+                position = 1 if name == "export_nodes_impl" else 0
+                scope = next((kw.value for kw in node.keywords if kw.arg == "node_id"),
+                             node.args[position] if len(node.args) > position else None)
+                if scope is not None and not (isinstance(scope, ast.Constant) and scope.value is None):
+                    return None
+                return "export"
+            if name in {"current_operation_cache", "capture_operation_cache"}:
+                return "snapshot"
+            if name == "pinned_view":
+                return "view"
+            if name == "_resolve_generic_node_handle_with_cache":
+                return "resolved_map"
+            return "account"
+        if isinstance(func, ast.Attribute):
+            receiver = self._account_shape(func.value)
+            if func.attr == "get" and node.args:
+                key = node.args[0]
+                raw_receiver = self._account_shape(func.value, ignore_private_outer=True)
+                if raw_receiver == "export" and isinstance(key, ast.Constant) and key.value == "nodes":
+                    return "account"
+                return None
+            if func.attr in {"keys", "items", "values", "__iter__"}:
+                # Includes explicit base-class bypasses, e.g. dict.values(map)
+                # and list.__iter__(rows), which evade Python meter overrides.
+                return receiver or next((self._account_shape(arg) for arg in node.args
+                                         if self._account_shape(arg)), None)
+            if func.attr == "copy":
+                return receiver or (self._account_shape(node.args[0]) if node.args else None)
+        if name in SHALLOW_COPY_CONSTRUCTORS | DEEP_COPY_CONSTRUCTORS | ITERATOR_ADAPTERS:
+            return next((shape for arg in node.args if (shape := self._account_shape(arg))), None)
+        if name == "range":
+            for arg in node.args:
+                if (isinstance(arg, ast.Call) and self._cache_call_name(arg) == "len"
+                        and arg.args and self._account_shape(arg.args[0]) == "account"):
+                    return "account"
+        return None
+
+    def _track_account_assignment(self, target: ast.expr, value: ast.AST) -> None:
+        shapes = self._current_account_shapes()
+        if isinstance(target, ast.Name):
+            shape = self._account_shape(value)
+            proof = self._proof_sources(value)
+            dependencies = self._extent_sources(value)
+            key = ast.dump(target, include_attributes=False).replace("ctx=Store()", "ctx=Load()")
+            if self.private_sources:
+                self.private_sources[-1].discard(key)
+            if self.identity_proofs:
+                # Rebinding an operand invalidates an earlier proof of that
+                # operand. A new pinned map must not borrow its old privacy.
+                self.identity_proofs[-1] = {
+                    name: sources for name, sources in self.identity_proofs[-1].items()
+                    if key not in sources
+                }
+            if self.account_dependencies:
+                self.account_dependencies[-1] = {
+                    name: sources for name, sources in self.account_dependencies[-1].items()
+                    if key not in sources
+                }
+                if shape is not None and dependencies:
+                    self.account_dependencies[-1][target.id] = dependencies
+                else:
+                    self.account_dependencies[-1].pop(target.id, None)
+            if shape is None:
+                shapes.pop(target.id, None)
+            else:
+                shapes[target.id] = shape
+            if self.identity_proofs:
+                if proof:
+                    self.identity_proofs[-1][target.id] = proof
+                else:
+                    self.identity_proofs[-1].pop(target.id, None)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if self._account_shape(value) == "resolved_map" and len(target.elts) == 2:
+                for index, elt in enumerate(target.elts):
+                    if isinstance(elt, ast.Name):
+                        if index == 1:
+                            shapes[elt.id] = "account"
+                        else:
+                            shapes.pop(elt.id, None)
+            elif isinstance(value, (ast.Tuple, ast.List)):
+                for elt, item in zip(target.elts, value.elts):
+                    self._track_account_assignment(elt, item)
+
+    def _check_account_construction(self, expression: ast.AST, lineno: int, operation: str) -> None:
+        if (self.rel, self._fn(lineno)) in self.construction_allow:
+            return
+        # An export envelope has a bounded handful of metadata keys; copying
+        # that outer dict is NOT an account-sized copy. Its borrowed 'nodes'
+        # list remains tainted and is checked wherever it is consumed.
+        if self._account_shape(expression) == "account":
+            self.violations.append(Violation(
+                "account_construction", self.rel, lineno, self._fn(lineno),
+                f"{operation} over whole-account cache-derived container (DR-2 / INV-19)",
+            ))
+
+    def visit_For(self, node: ast.For) -> None:
+        self._check_account_construction(node.iter, node.lineno, "iteration")
+        self.generic_visit(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        self.visit(node.test)
+        with self._private_extent(self._private_branch_sources(node.test, truth=True)):
+            self.visit(node.body)
+        with self._private_extent(self._private_branch_sources(node.test, truth=False)):
+            self.visit(node.orelse)
+
+    def visit_If(self, node: ast.If) -> None:
+        """Keep None-proof fallback branches private without allowlisting readers.
+
+        Only the construction extent is branch-sensitive. The six S03 rules'
+        existing ownership/permission handling is unchanged. Joining paths is
+        conservative: an account value on either continuing path remains one.
+        """
+        if not self.account_shapes:
+            self.generic_visit(node)
+            return
+        self.visit(node.test)
+        initial = (dict(self.account_shapes[-1]), dict(self.identity_proofs[-1]),
+                   dict(self.account_dependencies[-1]), set(self.private_sources[-1]))
+        outcomes = []
+        for truth, statements in ((True, node.body), (False, node.orelse)):
+            self.account_shapes[-1] = dict(initial[0])
+            self.identity_proofs[-1] = dict(initial[1])
+            self.account_dependencies[-1] = dict(initial[2])
+            self.private_sources[-1] = initial[3] | self._private_branch_sources(node.test, truth=truth)
+            for statement in statements:
+                self.visit(statement)
+            if not statements or not isinstance(statements[-1], (ast.Return, ast.Raise)):
+                outcomes.append((dict(self.account_shapes[-1]), dict(self.identity_proofs[-1]),
+                                 dict(self.account_dependencies[-1]), set(self.private_sources[-1])))
+        if not outcomes:
+            outcomes = [initial]
+        shapes, proofs, dependencies, private = outcomes[0]
+        for other_shapes, other_proofs, other_dependencies, other_private in outcomes[1:]:
+            dependencies = {
+                name: (dependencies.get(name, set()) & other_dependencies.get(name, set())
+                       if name in shapes and name in other_shapes else
+                       dependencies.get(name, set()) | other_dependencies.get(name, set()))
+                for name in shapes.keys() | other_shapes.keys()
+            }
+            shapes.update(other_shapes)
+            proofs = {name: sources for name, sources in proofs.items()
+                      if other_proofs.get(name) == sources}
+            private &= other_private
+        self.account_shapes[-1], self.identity_proofs[-1] = shapes, proofs
+        self.account_dependencies[-1], self.private_sources[-1] = dependencies, private
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        self._check_account_construction(node.iter, node.iter.lineno, "comprehension")
+        self.generic_visit(node)
+
+    def visit_Starred(self, node: ast.Starred) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._check_account_construction(node.value, node.lineno, "starred copy/unpack")
+        self.generic_visit(node)
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                self._check_account_construction(value, node.lineno, "mapping copy/unpack")
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.slice, ast.Slice) and node.slice.lower is None and node.slice.upper is None:
+            self._check_account_construction(node.value, node.lineno, "full slice copy")
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if isinstance(node.op, (ast.Add, ast.BitOr)):
+            for value in (node.left, node.right):
+                self._check_account_construction(value, node.lineno, "concatenation/union copy")
+        self.generic_visit(node)
+
     def _is_cache_origin_expr(self, node: ast.AST) -> bool:
         """True for direct cache-originating calls or view-structure attribute reads."""
         # Unwrap ``await`` so awaited client export/cache calls are caught too.
         while isinstance(node, ast.Await):
             node = node.value
         if isinstance(node, ast.Call):
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else (
-                func.attr if isinstance(func, ast.Attribute) else ""
-            )
+            name = self._cache_call_name(node)
             if name in CACHE_ORIGIN_CALLS:
                 return True
             # W2b: ONLY the dynamic string-form read of the cache payload
@@ -607,6 +986,7 @@ class _FenceVisitor(ast.NodeVisitor):
     def _track_alias_assignment(self, targets: list[ast.expr], value: ast.AST) -> None:
         taint = self._taint_of_expr(value)
         for target in targets:
+            self._track_account_assignment(target, value)
             if isinstance(target, ast.Name):
                 if taint == "tainted":
                     self._current_aliases().add(target.id)
@@ -660,6 +1040,8 @@ class _FenceVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.op, (ast.Add, ast.BitOr)):
+            self._check_account_construction(node.value, node.lineno, "augmented copy")
         self._check_subscript_writes([node.target], node.lineno, "augmented subscript assignment")
         # W1c: ``name += ...`` on a TAINTED bare name is an in-place
         # mutation of the published structure (__iadd__); a SHALLOW name's
@@ -701,6 +1083,17 @@ class _FenceVisitor(ast.NodeVisitor):
             func.attr if isinstance(func, ast.Attribute) else ""
         )
         lineno = node.lineno
+
+        if name in ACCOUNT_CONSUMERS:
+            for arg in node.args:
+                self._check_account_construction(arg, lineno, f"{name} construction")
+            for kw in node.keywords:
+                if kw.arg is None:
+                    self._check_account_construction(kw.value, lineno, f"{name} keyword copy")
+            if isinstance(func, ast.Attribute) and name == "copy":
+                self._check_account_construction(func.value, lineno, "method copy")
+        if isinstance(func, ast.Attribute) and name == "sort":
+            self._check_account_construction(func.value, lineno, "in-place sort")
 
         if name == ACCESSOR and (self.rel, self._fn(lineno)) not in self.allow and not self._dispo_cleared(lineno):
             self.violations.append(
@@ -803,6 +1196,7 @@ def scan_source(rel: str, text: str, registry: dict) -> list[Violation]:
         _disposition_functions(registry),
         _spawn_dispositions(registry),
         _collect_imports(tree),
+        _construction_allowlist(registry),
     )
     visitor.visit(tree)
     return visitor.violations

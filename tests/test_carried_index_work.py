@@ -1,6 +1,6 @@
-"""Carried-index structural witnesses: I1 T7/CF-189/T10/T6 and real-verb I2-T2.
+"""Permanent carried-index work contract: I1-I4 phases, fenced by I5.
 
-All four use one instrumented reading of the published payload
+All units use one instrumented reading of the published payload
 (``tests/carried_index_harness.py``): the CF-A01 frozen containers count the
 source records a reader actually touches, per phase.
 
@@ -26,6 +26,13 @@ inactive nothing is counted. I1's cells read facts directly; I2-T2 extends the
 same instrument across actual peek, point headers, headings, ancestors, subtree
 search and depth-zero SCRY, including warm reads and exact/prefix/AP handles.
 The real M20 archive partition is separately attributed to I4, never stubbed.
+I3-T3 measures changed-only symbol extraction and the real snippet fronts;
+I4-T8 doubles the fallback footer/peek scenario, and I4-M20 compares both first
+and warm resolution plus archive patches. Every ordinary endpoint diff stays
+pointer-only and is paid at most once per base/view pair; cache-hit accessor
+calls are not miscounted as fresh diffs. Times are recorded, never product caps.
+The complementary S03 construction rule and CF-189's three neutralizable
+plants live in test_i5_construction_fence.py/test_i5_recurrence_acceptance.py.
 """
 from __future__ import annotations
 
@@ -64,6 +71,38 @@ def families() -> tuple[str, ...]:
 
 def zeroed() -> dict[str, int]:
     return dict.fromkeys(COUNTER_KEYS, 0)
+
+
+def _assert_pointer_only_diffs(gauge):
+    """One paid endpoint walk per exact pair; cached diff calls may be free.
+
+    The existing kernel visits each endpoint map once to compare pointers and
+    at most twice to recover source order, and each endpoint row list at most
+    once. This is a source-visit budget for a test, never a wall-clock gate or
+    a production cap. No record field, encode, sort or owned copy belongs here.
+    """
+    paid = set()
+    for record in gauge.diff_records:
+        counts = record["counts"]
+        for key in ("field_reads", "encodes", "sorts", "sorted_ids", "account_copies"):
+            assert counts[key] == 0, record
+        if counts["map_iter"] or counts["row_iter"]:
+            pair = (record["base"], record["view"])
+            assert pair not in paid, f"endpoint pair was diffed twice: {record}"
+            paid.add(pair)
+            assert counts["map_iter"] <= 3 * (record["base_nodes"] + record["view_nodes"]), record
+            assert counts["row_iter"] <= record["base_rows"] + record["view_rows"], record
+    return paid
+
+
+def _assert_no_fresh_rebuilds(gauge, seeded):
+    """No family rebuild is hidden behind another unit's attributed phase."""
+    assert gauge.phase_counts("fresh") == zeroed()
+    state = ci.counters_snapshot()
+    for name, counts in state.items():
+        assert counts["fresh_builds"] == seeded[name]["fresh_builds"], name
+        assert counts["unexpected_fresh_builds"] == 0, name
+    return state
 
 
 def reset_carried_baseline() -> None:
@@ -161,6 +200,7 @@ def _measure_carried_read(meter, leaves):
     diff = meter.phase_counts("diff")
     assert meter.phase_counts("fresh") == zeroed(), "a carry reached a fresh builder"
     carried = ci.counters_snapshot()
+    assert len(_assert_pointer_only_diffs(meter)) == 1
     for family in families():
         assert carried[family]["carries"] == 1, family
         assert carried[family]["fresh_builds"] == 1, family
@@ -274,10 +314,12 @@ def test_i1_t10_every_write_first_demand_is_a_carry(rate, meter, isolated_regist
     for step in range(1, writes + 1):
         clock_seconds += 60.0 / rate  # virtual time
         current = successor(current, {leaf_id((step * 7) % leaves): {"note": f"write-{step}"}})
+        meter.reset()
         for family in families():
             facts = ci.index_facts(current, family)  # the write's first demand
             assert facts is ci.installed_facts(current, family), family
         state = ci.counters_snapshot()
+        assert len(_assert_pointer_only_diffs(meter)) == 1
         for family in families():
             assert state[family]["carries"] == step, family
             assert state[family]["fresh_builds"] == 1, family
@@ -371,6 +413,7 @@ def test_i1_t6_async_heavy_first_patch_threads_and_recorded_heartbeat(
         finally:
             await beat.stop()
     asyncio.run(observed())
+    assert len(_assert_pointer_only_diffs(meter)) == steps
 
     peek = meter.phase_counts("peek")
     threads = {name: sorted(set(ids)) for name, ids in meter.patch_threads.items()}
@@ -662,8 +705,8 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                         wrote = await _i2_write_verb_round(client, fixture, step=step)
                     with gauge.phase("first"):
                         first = await _i2_read_verb_round(client, snippets=True)
-                    state = ci.counters_snapshot()
-                    assert gauge.phase_counts("fresh") == zeroed()
+                    state = _assert_no_fresh_rebuilds(gauge, seeded)
+                    assert len(_assert_pointer_only_diffs(gauge)) == 1
                     for name in used:
                         assert state[name]["fresh_builds"] == 1, name
                         assert state[name]["carries"] == step, name
@@ -679,6 +722,8 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     _assert_i2_read_phase(same)
                     patch, diff = gauge.phase_counts("patch"), gauge.phase_counts("diff")
                     assert patch["row_iter"] == patch["map_iter"] == patch["account_copies"] == 0
+                    assert patch["encodes"] == 2  # the one unrelated note replacement
+                    assert patch["sorts"] == patch["sorted_ids"] == 0
                     assert diff["field_reads"] == diff["encodes"] == diff["sorts"] == diff["account_copies"] == 0
                     assert diff["map_iter"] >= leaves and diff["row_iter"] >= leaves
                     assert gauge.phase_counts("I4:M20")["map_iter"] == 0
@@ -693,8 +738,15 @@ def test_i2_t2_real_read_verbs_phased_at_write_rates(monkeypatch, isolated_regis
                     assert gauge.phase_counts("I3:M35-directory")["map_iter"] == 0
                     assert gauge.phase_counts("I3:M35-fallthrough") == zeroed(), "an exact FILE fell through"
                     assert gauge.phase_counts("I3:symbol-index") == zeroed(), "RM1 re-extracted a mapped record"
+                    attributed = {phase: gauge.phase_counts(phase) for phase in (
+                        "I4:M20", "I3:symbol-index", "I3:symbol-resolution",
+                        "I3:M35-directory", "I3:M35-fallthrough",
+                    )}
+                    for counts in attributed.values():
+                        _assert_i2_read_phase(counts)
                     samples.append({"first": first_counts, "same": same, "patch": patch,
-                                    "write_first": write_first, "write_same": write_same})
+                                    "write_first": write_first, "write_same": write_same,
+                                    "attributed": attributed})
                 await beat.stop()
                 assert clock == pytest.approx(60.0)
                 return {"used": sorted(used), "families": ci.counters_snapshot(), "heartbeat": beat.record()}
@@ -775,69 +827,89 @@ def test_i2_t2_writer_witness_rejects_each_old_copy(monkeypatch, isolated_regist
 def test_i4_t8_first_peek_carries_archive_off_loop_and_keeps_footer(
     monkeypatch, isolated_registry, tmp_path,
 ):
+    import time
     from carried_index_harness import I2_ROOT, i2_read_verb_rows
     from test_archive_carried_index import ROOT as ARCHIVED_ROOT, write_archive
     from workflowy_mcp import archive_store as archives, server
     from workflowy_mcp.archive_texts import archives_left_out_footer
 
     write_archive(tmp_path, parent=I2_ROOT)
-    store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
-    archives.set_archive_store_for_tests(store)
     loop_thread = threading.get_ident()
-    gauge = Meter()
-    beat = Heartbeat()
-    evidence = []
+    records = []
     try:
-        with gauge.active(monkeypatch):
-            current = [make_view(i2_read_verb_rows(30_000))]
-            client = _i2_read_environment(monkeypatch, gauge, current)
-            async def peek():
-                return await server.anchor(verb="dock.peek", params={"dock_handle": I2_ROOT})
-            async def scenario():
-                initial = await peek()
-                assert archives_left_out_footer(1) in str(initial)
-                seeded = ci.counters_snapshot()
-                assert seeded["archive"]["fresh_builds"] == 1
-                beat.start()
-                try:
-                    for step, kind in enumerate(("irrelevant", "parent-move", "restored-id"), 1):
-                        if kind == "irrelevant":
-                            current[0] = successor(current[0], {leaf_id(0): {"note": "ordinary write"}})
-                        elif kind == "parent-move":
-                            current[0] = successor(current[0], {I2_ROOT: {"parent_id": "bucket-0000000"}})
-                        else:
-                            current[0] = make_view([*current[0].nodes_export["nodes"], {
-                                "id": ARCHIVED_ROOT, "parent_id": I2_ROOT, "name": "restored live root",
-                            }])
-                        gauge.reset()
-                        with gauge.phase("peek-first"):
-                            result = await peek()
-                        footer = archives_left_out_footer(1)
-                        assert (footer in str(result)) == (kind != "restored-id")
-                        assert ci.installed_facts(current[0], "archive") is not None
-                        counters = ci.counters_snapshot()
-                        assert counters["archive"]["fresh_builds"] == 1
-                        assert counters["archive"]["carries"] == step
-                        assert counters["archive"]["unexpected_fresh_builds"] == 0
-                        patch = gauge.phase_counts("patch")
-                        assert patch["row_iter"] == patch["account_copies"] == 0
-                        assert patch["map_iter"] < 200  # changed archive metadata only, not 30k live ids
-                        if kind == "irrelevant":
-                            assert patch["map_iter"] == 0
-                        assert store._overlay_slot is None, "a fallback footer decorated records"
-                        for family, threads in gauge.patch_threads.items():
-                            if ci._FAMILIES[family].heavy:
-                                assert loop_thread not in threads, family
-                        evidence.append({"change": kind, "patch": patch, "counters": counters["archive"]})
-                finally:
-                    await beat.stop()
-            asyncio.run(scenario())
-            assert len(gauge.patch_threads["archive"]) == 3
-            print("I4-T8 record: " + json.dumps({
-                "loop_thread": loop_thread,
-                "archive_threads": gauge.patch_threads["archive"],
-                "samples": evidence, "heartbeat": beat.record(),
-            }, sort_keys=True))
+        for leaves in (30_000, 60_000):
+            started = time.perf_counter()  # price the added 60k pass, never gate it
+            reset_carried_baseline()
+            store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+            archives.set_archive_store_for_tests(store)
+            gauge, beat, evidence = Meter(), Heartbeat(), []
+            with monkeypatch.context() as mp, gauge.active(mp):
+                rows = i2_read_verb_rows(leaves)
+                # Doubling must be unrelated to BOTH endpoints of the move:
+                # otherwise account-root's legitimately touched sibling bucket
+                # grows with the fixture and is not a fixed-size change.
+                for row in rows:
+                    if row["id"].startswith("bucket-"):
+                        row["parent_id"] = "unrelated-container"
+                rows.append({"id": "unrelated-container", "parent_id": "account-root", "name": "Unrelated"})
+                current = [make_view(rows)]
+                client = _i2_read_environment(mp, gauge, current)
+                async def peek():
+                    return await server.anchor(verb="dock.peek", params={"dock_handle": I2_ROOT})
+                async def scenario():
+                    initial = await peek()
+                    assert archives_left_out_footer(1) in str(initial)
+                    seeded = ci.counters_snapshot()
+                    assert seeded["archive"]["fresh_builds"] == 1
+                    beat.start()
+                    try:
+                        for step, kind in enumerate(("irrelevant", "parent-move", "restored-id"), 1):
+                            if kind == "irrelevant":
+                                current[0] = successor(current[0], {leaf_id(0): {"note": "ordinary write"}})
+                            elif kind == "parent-move":
+                                current[0] = successor(current[0], {I2_ROOT: {"parent_id": "bucket-0000000"}})
+                            else:
+                                current[0] = make_view([*current[0].nodes_export["nodes"], {
+                                    "id": ARCHIVED_ROOT, "parent_id": I2_ROOT, "name": "restored live root",
+                                }])
+                            gauge.reset()
+                            with gauge.phase("peek-first"):
+                                result = await peek()
+                            footer = archives_left_out_footer(1)
+                            assert (footer in str(result)) == (kind != "restored-id")
+                            assert ci.installed_facts(current[0], "archive") is not None
+                            counters = _assert_no_fresh_rebuilds(gauge, seeded)
+                            assert len(_assert_pointer_only_diffs(gauge)) == 1
+                            assert counters["archive"]["fresh_builds"] == 1
+                            assert counters["archive"]["carries"] == step
+                            assert counters["archive"]["unexpected_fresh_builds"] == 0
+                            patch = gauge.phase_counts("patch")
+                            assert patch["row_iter"] == patch["account_copies"] == 0
+                            assert patch["map_iter"] < 200  # changed archive metadata only, not live ids
+                            if kind == "irrelevant":
+                                assert patch["map_iter"] == 0
+                            first = gauge.phase_counts("peek-first")
+                            _assert_i2_read_phase(first)
+                            with gauge.phase("peek-same"):
+                                assert await peek() == result
+                            same = gauge.phase_counts("peek-same")
+                            _assert_i2_read_phase(same)
+                            assert ci.counters_snapshot() == counters
+                            assert store._overlay_slot is None, "a fallback footer decorated records"
+                            for family, threads in gauge.patch_threads.items():
+                                if ci._FAMILIES[family].heavy:
+                                    assert loop_thread not in threads, family
+                            evidence.append({"change": kind, "first": first, "same": same,
+                                             "patch": patch, "counters": counters["archive"]})
+                    finally:
+                        await beat.stop()
+                asyncio.run(scenario())
+                assert len(gauge.patch_threads["archive"]) == 3
+                records.append({"leaves": leaves, "samples": evidence, "heartbeat": beat.record(),
+                                "archive_threads": gauge.patch_threads["archive"],
+                                "elapsed_s": time.perf_counter() - started})
+        assert records[0]["samples"] == records[1]["samples"]
+        print("I4-T8 record: " + json.dumps({"loop_thread": loop_thread, "records": records}, sort_keys=True))
     finally:
         archives.set_archive_store_for_tests(None)
 
@@ -913,6 +985,7 @@ def test_i4_m20_synchronous_first_resolution_rm1_rm8(monkeypatch, isolated_regis
                     return answer
                 mp.setattr(ci._FAMILIES["archive"], "patch_facts", observed)
                 loop_thread = threading.get_ident()
+                seeded = ci.counters_snapshot()
                 gauge.reset()
                 async def resolve():
                     with pinned(after), gauge.phase("resolve"):
@@ -924,6 +997,16 @@ def test_i4_m20_synchronous_first_resolution_rm1_rm8(monkeypatch, isolated_regis
                 assert gauge.patch_threads["archive"] == [loop_thread]
                 state = ci.counters_snapshot()["archive"]
                 patch = gauge.phase_counts("patch")
+                _assert_no_fresh_rebuilds(gauge, seeded)
+                assert len(_assert_pointer_only_diffs(gauge)) <= 1
+                first = gauge.phase_counts("resolve")
+                _assert_i2_read_phase(first)
+                settled = ci.counters_snapshot()
+                with pinned(after), gauge.phase("resolve-same"):
+                    assert nexus.resolve_uuid_like_node_handle(UUID_A, after.nodes_by_id) == answer
+                same = gauge.phase_counts("resolve-same")
+                _assert_i2_read_phase(same)
+                assert ci.counters_snapshot() == settled
                 if shape == "unrelated":
                     assert state["fresh_builds"] == 1 and state["carries"] == 1
                     assert state["unexpected_fresh_builds"] == 0
@@ -933,6 +1016,7 @@ def test_i4_m20_synchronous_first_resolution_rm1_rm8(monkeypatch, isolated_regis
                     "touched_parent_children_before": touched_parent_children,
                     "archive_threads": gauge.patch_threads["archive"], "all_family_patch_threads": gauge.patch_threads,
                     "patch": patch, "archive_own_patch": own_counts,
+                    "first": first, "same": same,
                     "archive_carry_ms": carry_ms, "resolution_ms": elapsed_ms,
                     "all_endpoints_replaced": rm == 7, "INV19_full_refresh_exempt": rm == 7,
                     "B1_test_budget_ms": 10, "counters": state})
@@ -940,6 +1024,8 @@ def test_i4_m20_synchronous_first_resolution_rm1_rm8(monkeypatch, isolated_regis
         if shape == "unrelated" and rm != 7:
             assert records[0]["archive_own_patch"] == records[1]["archive_own_patch"]
             assert records[0]["patch"] == records[1]["patch"]
+            assert records[0]["first"] == records[1]["first"]
+            assert records[0]["same"] == records[1]["same"]
     finally:
         archives.set_archive_store_for_tests(None)
 
@@ -1004,6 +1090,7 @@ def test_i4_m20_real_snapshot_loop_dependency_budget(monkeypatch, isolated_regis
                     return answer
                 monkeypatch.setattr(family, "patch_facts", observed)
             loop_thread = threading.get_ident()
+            seeded = ci.counters_snapshot()
             gauge.reset()
             async def resolve():
                 with pinned(after), gauge.phase("resolve"):
@@ -1012,6 +1099,8 @@ def test_i4_m20_real_snapshot_loop_dependency_budget(monkeypatch, isolated_regis
                     return answer, (time.perf_counter() - started) * 1000
             answer, resolution_ms = asyncio.run(resolve())
             assert answer["success"] and answer["resolved_uuid"] == root
+            _assert_no_fresh_rebuilds(gauge, seeded)
+            assert len(_assert_pointer_only_diffs(gauge)) == 1
             assert costs and "archive" in costs and ci.TOPOLOGY in costs and "identity" in costs
             assert all(sample["thread"] == loop_thread for samples in costs.values() for sample in samples)
             record = {"rm": rm, "snapshot_sha256": hashlib.sha256(raw).hexdigest(),
@@ -1045,6 +1134,7 @@ def test_i3_t3_real_snippet_fronts_count_only_changed_extraction(monkeypatch, is
             current = [make_view(_i2_snippet_account_rows(leaves, fixture))]
             client = _i2_read_environment(mp, gauge, current, fixture=fixture)
             expected = asyncio.run(_i2_snippet_verb_round(client))
+            seeded = ci.counters_snapshot()
             extractions, extract = [], nexus._SymbolResolutionIndex._fields_for
 
             def counted(node):
@@ -1053,18 +1143,19 @@ def test_i3_t3_real_snippet_fronts_count_only_changed_extraction(monkeypatch, is
 
             mp.setattr(nexus._SymbolResolutionIndex, "_fields_for", staticmethod(counted))
             samples = []
-            for mutation, uid, edit, extracted in (
+            for step, (mutation, uid, edit, extracted) in enumerate((
                 ("RM1", leaf_id(0), {"note": "unrelated"}, []),
                 ("RM2", BATCH_SYMBOL_ID, {"priority": -99}, []),
                 ("RM6", BATCH_SYMBOL_ID, {"note": current[0].nodes_by_id[BATCH_SYMBOL_ID]["note"] + "\nchanged mapped body"}, [BATCH_SYMBOL_ID]),
-            ):
+            ), 1):
                 current[0] = successor(current[0], {uid: edit})
                 gauge.reset()
                 extractions.clear()
                 with gauge.phase("first"):
                     assert asyncio.run(_i2_snippet_verb_round(client)) == expected
                 assert extractions == extracted, mutation
-                assert gauge.phase_counts("fresh") == zeroed()
+                _assert_no_fresh_rebuilds(gauge, seeded)
+                assert len(_assert_pointer_only_diffs(gauge)) == 1
                 for phase in ("first", "I3:symbol-resolution"):
                     _assert_i2_read_phase(gauge.phase_counts(phase))
                 patch = gauge.phase_counts("patch")
@@ -1077,13 +1168,16 @@ def test_i3_t3_real_snippet_fronts_count_only_changed_extraction(monkeypatch, is
                 state = ci.counters_snapshot()
                 assert state[nexus.SYMBOLS]["fresh_builds"] == 1
                 assert state[nexus.SYMBOLS]["unexpected_fresh_builds"] == 0
+                assert state[nexus.SYMBOLS]["carries"] == step
                 extractions.clear()
                 with gauge.phase("same"):
                     assert asyncio.run(_i2_snippet_verb_round(client)) == expected
                 assert extractions == [] and ci.counters_snapshot() == state
                 _assert_i2_read_phase(gauge.phase_counts("same"))
                 samples.append({"mutation": mutation, "phases": {
-                    phase: gauge.phase_counts(phase) for phase in ("first", "same", "patch", "I3:symbol-resolution")}})
+                    phase: gauge.phase_counts(phase) for phase in (
+                        "first", "same", "patch", "I3:symbol-resolution", "I3:symbol-index", "I4:M20",
+                    )}})
 
             actual = nexus._resolve_symbol_candidates_sync
 
