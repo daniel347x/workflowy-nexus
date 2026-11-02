@@ -9,13 +9,16 @@ $null = New-Item -ItemType Directory -Force -Path $scratch
 $savedEnv = @{}
 foreach ($key in @('WORKFLOWY_MCP_HTTP_PORT', 'WORKFLOWY_MCP_HTTP_DIAL_HOST', 'WORKFLOWY_MCP_HTTP_PATH',
         'WORKFLOWY_BROKER_TOKEN', 'WORKFLOWY_BROKER_TOKEN_FILE', 'LOCALAPPDATA', 'XDG_CONFIG_HOME',
-        'APPDATA', 'USERPROFILE', 'WORKFLOWY_NEXUS_DEPLOYMENT_ROOT', 'WORKFLOWY_API_KEY', 'WORKFLOWY_NEXUS_CONFIG')) {
+        'APPDATA', 'USERPROFILE', 'WORKFLOWY_NEXUS_DEPLOYMENT_ROOT', 'WORKFLOWY_API_KEY', 'WORKFLOWY_NEXUS_CONFIG',
+        'TEMP', 'TMP')) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
     [Environment]::SetEnvironmentVariable($key, $null, 'Process')
 }
 $env:LOCALAPPDATA = $scratch
 $env:APPDATA = $scratch
 $env:USERPROFILE = $scratch
+$env:TEMP = $scratch
+$env:TMP = $scratch
 $env:WORKFLOWY_MCP_HTTP_DIAL_HOST = '127.0.0.1'
 $env:WORKFLOWY_MCP_HTTP_PATH = '/mcp'
 $env:WORKFLOWY_MCP_HTTP_PORT = '18797'
@@ -189,6 +192,65 @@ try {
     Assert ((Get-NexusSelectedCommit -DeploymentRoot $deploymentRoot) -eq $realCommit) 'selected commit not read through P1'
     Assert-Throws { Get-NexusSelectedCommit -DeploymentRoot (Join-Path $scratch 'no-selection') 2>$null } 'exited 1' 'missing selection'
 
+    # --- real Git object disambiguation (offline, local scratch repository) --
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    Assert ($null -ne $git) 'git is required for the revision-resolution contract'
+    $resolveRepo = Join-Path $scratch 'resolve-repo'
+    $null = New-Item -ItemType Directory -Force -Path $resolveRepo
+    $null = & git -C $resolveRepo init -q 2>&1
+    $null = & git -C $resolveRepo config user.email 'restart-contract@example.invalid' 2>&1
+    $null = & git -C $resolveRepo config user.name 'Restart Contract' 2>&1
+    $null = & git -C $resolveRepo commit -q --allow-empty -m 'base' 2>&1
+    $null = & git -C $resolveRepo branch -M main 2>&1
+    $baseFull = (& git -C $resolveRepo rev-parse HEAD).Trim()
+    Assert ((Resolve-NexusRestartCommit -Revision $baseFull -Source 'https://example.invalid/repo.git') -eq $baseFull) 'a full SHA resolution touched the network'
+    Assert ((Resolve-NexusRestartCommit -Revision 'main' -Source $resolveRepo) -eq $baseFull) 'main was not resolved through the local source'
+    Assert ((Resolve-NexusRestartCommit -Revision $baseFull.Substring(0, 8) -Source $resolveRepo) -eq $baseFull) 'a unique short hash was not resolved to its full SHA'
+    Assert-Throws { Resolve-NexusRestartCommit -Revision 'deadbeefdead' -Source $resolveRepo } 'No commit matches' 'unknown short hash'
+    # A four-hex prefix collision is certain enough within the cap; the test
+    # proves Git's object database (not installed candidates) names the
+    # ambiguity.
+    $prefixes = @{}
+    $ambiguousPrefix = $null
+    $ambiguousPair = $null
+    for ($i = 0; $i -lt 1500; $i++) {
+        $null = & git -C $resolveRepo commit -q --allow-empty -m "probe-$i" 2>&1
+        $probeSha = (& git -C $resolveRepo rev-parse HEAD).Trim()
+        $probePrefix = $probeSha.Substring(0, 4)
+        if ($prefixes.ContainsKey($probePrefix)) {
+            $ambiguousPrefix = $probePrefix
+            $ambiguousPair = @($prefixes[$probePrefix], $probeSha)
+            break
+        }
+        $prefixes[$probePrefix] = $probeSha
+    }
+    Assert ($null -ne $ambiguousPrefix) 'could not build an ambiguous commit prefix'
+    $ambiguousMessage = ''
+    try { $null = Resolve-NexusRestartCommit -Revision $ambiguousPrefix -Source $resolveRepo }
+    catch { $ambiguousMessage = $_.Exception.Message }
+    Assert ($ambiguousMessage -match 'ambiguous') "an ambiguous prefix was not refused: $ambiguousMessage"
+    Assert ($ambiguousMessage -match [regex]::Escape($ambiguousPair[0]) -and
+        $ambiguousMessage -match [regex]::Escape($ambiguousPair[1])) 'the ambiguous candidates were not both named'
+
+    # --- real offline reselection of an installed deployment -----------------
+    $selectionRoot = Join-Path $scratch 'selection-root'
+    $selectionCommit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $selectionDir = Join-Path $selectionRoot "deploy\$selectionCommit"
+    $null = New-Item -ItemType Directory -Force -Path $selectionDir
+    $selectionRecord = [ordered]@{
+        schema_version = 1; commit = $selectionCommit
+        environment_path = (Join-Path $selectionDir 'venv'); interpreter = (Join-Path $selectionDir 'venv\python.exe')
+        shim_target = (Join-Path $selectionDir 'shim.exe'); source = 'test'; installed_at = '2026-01-01T00:00:00Z'
+    }
+    Set-Content -LiteralPath (Join-Path $selectionDir 'deployment.json') -Value (($selectionRecord | ConvertTo-Json -Depth 10) + "`n")
+    Select-NexusRestartVersion -Commit $selectionCommit -DeploymentRoot $selectionRoot -DesktopConfigPath (Join-Path $scratch 'no-desktop.json')
+    $written = [IO.File]::ReadAllText((Join-Path $selectionRoot 'selected.json')) | ConvertFrom-Json
+    Assert ($written.commit -eq $selectionCommit) 'offline reselection wrote a different commit'
+    Assert-Throws {
+        Select-NexusRestartVersion -Commit 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -DeploymentRoot $selectionRoot `
+            -DesktopConfigPath (Join-Path $scratch 'no-desktop.json')
+    } 'no installed deployment' 'missing installed commit'
+
     # -----------------------------------------------------------------------
     # Orchestration: scripted control responses, one mocked process handle,
     # mocked P1 start/read steps. The real script logic is exercised.
@@ -196,7 +258,17 @@ try {
     $script:httpCalls = [System.Collections.Generic.List[object]]::new()
     $script:httpResponses = [System.Collections.Generic.Queue[object]]::new()
     $script:startCalls = [System.Collections.Generic.List[object]]::new()
+    $script:updateCalls = [System.Collections.Generic.List[object]]::new()
+    $script:resolveCalls = [System.Collections.Generic.List[object]]::new()
+    $script:selectCalls = [System.Collections.Generic.List[object]]::new()
     $script:startExit = 0
+    $script:updateExit = 0
+    $script:resolveCommit = $null
+    $script:resolveError = $null
+    $script:selectionReadError = $null
+    $script:selectionError = $null
+    $script:updateSelectedCommit = $null
+    $script:startSelectedCommit = $null
     $script:selectedCommit = 'e7615123aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     $script:process = $null
     $script:waitCalls = 0
@@ -216,9 +288,44 @@ try {
                 DeploymentRoot = $DeploymentRoot; ApiKey = $ApiKey
                 NexusConfig = $NexusConfig; DesktopConfigPath = $DesktopConfigPath })
         $script:events.Add('start')
+        if ($script:startSelectedCommit) { $script:selectedCommit = $script:startSelectedCommit }
         return $script:startExit
     }
-    function Get-NexusSelectedCommit { param([string]$DeploymentRoot) return $script:selectedCommit }
+    function Resolve-NexusRestartCommit {
+        param([string]$Revision, [string]$DesktopConfigPath, [string]$Source)
+        $script:resolveCalls.Add([pscustomobject]@{
+                Revision = $Revision; DesktopConfigPath = $DesktopConfigPath; Source = $Source })
+        $script:events.Add('resolve')
+        if ($script:resolveError) { throw $script:resolveError }
+        if ($Revision -match '^[0-9a-fA-F]{40}$') { return $Revision.ToLowerInvariant() }
+        if ($script:resolveCommit) { return $script:resolveCommit }
+        return $script:selectedCommit
+    }
+    function Select-NexusRestartVersion {
+        param([string]$Commit, [string]$DeploymentRoot, [string]$DesktopConfigPath)
+        $script:selectCalls.Add([pscustomobject]@{
+                Commit = $Commit; DeploymentRoot = $DeploymentRoot; DesktopConfigPath = $DesktopConfigPath })
+        $script:events.Add('select')
+        if ($script:selectionError) { throw $script:selectionError }
+        $script:selectedCommit = $Commit
+    }
+    function Invoke-NexusUpdateStep {
+        param([string]$Revision, [string]$DeploymentRoot, [string]$DesktopConfigPath)
+        $script:updateCalls.Add([pscustomobject]@{
+                Revision = $Revision; DeploymentRoot = $DeploymentRoot
+                DesktopConfigPath = $DesktopConfigPath })
+        $script:events.Add('update')
+        # P1 selects the commit it installed; default and pinned forms then read
+        # it back and freeze it before the drain.
+        $script:selectedCommit = if ($script:updateSelectedCommit) { $script:updateSelectedCommit } else { $Revision }
+        return $script:updateExit
+    }
+    function Get-NexusSelectedCommit {
+        param([string]$DeploymentRoot)
+        $script:events.Add('selected')
+        if ($script:selectionReadError) { throw $script:selectionReadError }
+        return $script:selectedCommit
+    }
     function Get-Process {
         param([int]$Id)
         $script:events.Add('handle')
@@ -252,10 +359,29 @@ try {
         $script:exitAfterWaitCalls = $ExitAfter
         $process = [pscustomobject]@{ Id = $Id }
         $process | Add-Member ScriptProperty Handle { $script:events.Add('handle-open'); return 7 }
+        # The unbounded OS wait: WaitForExitAsync (no cancellation) returns a
+        # task the progress loop slices; the no-argument WaitForExit is the
+        # final blocking wait. Both are recorded so a regression to a
+        # WaitForExit(1000)-only loop fails the contract.
+        $process | Add-Member ScriptMethod WaitForExitAsync {
+            $script:events.Add('wait-async')
+            $task = [pscustomobject]@{}
+            $task | Add-Member ScriptMethod Wait {
+                param([int]$Milliseconds)
+                $script:waitCalls += 1
+                return ($script:waitCalls -ge $script:exitAfterWaitCalls)
+            }
+            return $task
+        }
         $process | Add-Member ScriptMethod WaitForExit {
             param([int]$Milliseconds)
-            $script:waitCalls += 1
-            return ($script:waitCalls -ge $script:exitAfterWaitCalls)
+            if ($Milliseconds -gt 0) {
+                $script:events.Add('wait-timeout')
+                $script:waitCalls += 1
+                return ($script:waitCalls -ge $script:exitAfterWaitCalls)
+            }
+            $script:events.Add('wait-final')
+            return
         }
         return $process
     }
@@ -263,8 +389,18 @@ try {
         $script:httpCalls.Clear()
         $script:httpResponses.Clear()
         $script:startCalls.Clear()
+        $script:updateCalls.Clear()
+        $script:resolveCalls.Clear()
+        $script:selectCalls.Clear()
         $script:events.Clear()
         $script:startExit = 0
+        $script:updateExit = 0
+        $script:resolveCommit = $null
+        $script:resolveError = $null
+        $script:selectionReadError = $null
+        $script:selectionError = $null
+        $script:updateSelectedCommit = $null
+        $script:startSelectedCommit = $null
         $script:process = $null
         $script:processError = $null
         $script:waitCalls = 0
@@ -306,10 +442,13 @@ try {
     $postIndex = $script:events.IndexOf('http:POST')
     Assert ($handleIndex -ge 0 -and $postIndex -gt $handleIndex) 'OS handle was not opened before the POST'
     $startIndex = $script:events.IndexOf('start')
-    Assert ($startIndex -gt $script:events.IndexOf('http:GET', 3)) 'start ran before the drain exit was observed'
+    Assert ($startIndex -gt $script:events.IndexOf('http:POST')) 'start ran before the drain request'
+    Assert ($startIndex -gt $script:events.IndexOf('wait-async')) 'start ran before the OS wait'
     $text = ($progress | ForEach-Object { [string]$_ }) -join "`n"
     Assert ($text -match 'drain: phase=draining') "no drain progress printed: $text"
     Assert ($text -match 'Drain accepted \(restart_id=R1\)') 'accepted drain not printed'
+    Assert ($script:events -contains 'wait-async') 'the OS handle was not waited on through the unbounded async wait'
+    Assert ($script:events -contains 'wait-final') 'the no-argument WaitForExit was not called'
 
     # 2b. A selected daemon that does not serve the drain route is reported
     #     before anything is drained or started.
@@ -323,12 +462,12 @@ try {
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
     $script:process = New-TestProcess -Id 4242 -ExitAfter 999999
-    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $true; restart_id = 'R2' })
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true; restart_id = 'R2' })
     $ended = New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Phase 'running' -Status 'restart_failed'
-    $ended | Add-Member -Force NoteProperty reason 'drain_timeout'
-    $ended | Add-Member -Force NoteProperty message 'Automatic daemon restart could not drain within 3600 seconds.'
+    $ended | Add-Member -Force NoteProperty error ([pscustomobject]@{
+            reason = 'drain_timeout'; message = 'Automatic daemon restart could not drain within 3600 seconds.' })
     Add-HttpResponse 200 $ended
-    Assert-Throws { Invoke-NexusRestart } 'drain attempt ended.*phase=running.*drain_timeout' 'bound failure'
+    Assert-Throws { Invoke-NexusRestart } 'drain attempt ended.*phase=running.*drain_timeout.*Automatic daemon restart' 'bound failure'
     Assert ($script:startCalls.Count -eq 0) 'bound failure started a daemon'
     Assert ($script:events.IndexOf('start') -lt 0) 'bound failure reached the start step'
 
@@ -352,7 +491,16 @@ try {
     Assert-Throws { Invoke-NexusRestart } 'accepted by instance other-1' '202 instance mismatch'
     Assert ($script:startCalls.Count -eq 0) '202 mismatch started a daemon'
 
-    # 4c. A handle that cannot be opened aborts before the POST.
+    # 4c. A 202 that does not name the observed instance proves nothing: the
+    #     handle's identity is unproven, so no successor is started.
+    Reset-Scenario
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $true })
+    Assert-Throws { Invoke-NexusRestart } '202 carries no instance_id' '202 missing instance'
+    Assert ($script:startCalls.Count -eq 0) '202 without an instance started a daemon'
+
+    # 4d. A handle that cannot be opened aborts before the POST.
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
     $script:process = New-TestProcess -Id 4242
@@ -374,7 +522,7 @@ try {
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
     $script:process = New-TestProcess -Id 4242 -ExitAfter 1
-    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $true })
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
     $script:startExit = 1
     Assert-Throws { Invoke-NexusRestart } 'Start-WorkflowyNexusDaemon.ps1 exited 1 after process 4242 exited' 'start failure'
     Assert ($script:startCalls.Count -eq 1) 'start failure did not call start exactly once'
@@ -395,9 +543,9 @@ try {
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
     $script:process = New-TestProcess -Id 4242 -ExitAfter 1
-    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $false })
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $false })
     Add-HttpResponse 200 (New-Snapshot -Instance 'shim-new' -DaemonPid 999 -Commit 'feedfacebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
-    Assert-Throws { Invoke-NexusRestart } 'phase=running with commit=feedface.*not the selected commit' 'wrong successor commit'
+    Assert-Throws { Invoke-NexusRestart } 'phase=running with commit=feedface.*not the target commit' 'wrong successor commit'
     Assert ($script:startCalls.Count -eq 1) 'wrong-commit successor did not use P1 start once'
 
     # 9. Running under the drained instance is not a successor: fail even at the
@@ -405,9 +553,27 @@ try {
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
     $script:process = New-TestProcess -Id 4242 -ExitAfter 1
-    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $true })
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit $script:selectedCommit)
     Assert-Throws { Invoke-NexusRestart } 'drained instance old-1' 'same instance'
+
+    # 9b. A running answer without any instance_id cannot be a verified new
+    #     successor, even when its commit matches the frozen selection.
+    Reset-Scenario
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance '' -DaemonPid 888 -Commit $script:selectedCommit)
+    Assert-Throws { Invoke-NexusRestart } 'without an instance_id' 'running without instance'
+    Assert ($script:startCalls.Count -eq 1) 'drain path did not start exactly once'
+
+    # 9c. The no-daemon path verifies the same identity: an answer without an
+    #     instance_id is not a successor, even with the selected commit.
+    Reset-Scenario
+    Add-HttpFailure 'connection refused'
+    Add-HttpResponse 200 (New-Snapshot -Instance '' -DaemonPid 888 -Commit $script:selectedCommit)
+    Assert-Throws { Invoke-NexusRestart } 'without an instance_id' 'no-listener start without instance'
+    Assert ($script:startCalls.Count -eq 1) 'no-listener missing-instance path did not start'
 
     # 10. Process already gone before the POST: no drain POST, P1 leaves an
     #     already-answering listener alone, and the commit/instance are verified.
@@ -425,7 +591,7 @@ try {
     Reset-Scenario
     Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Phase 'draining' -Status 'restarting')
     $script:process = New-TestProcess -Id 4242 -ExitAfter 1
-    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; accepted = $false; restart_id = 'R3' })
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $false; restart_id = 'R3' })
     Add-HttpResponse 200 (New-Snapshot -Instance 'successor-3' -DaemonPid 666 -Commit $script:selectedCommit)
     Invoke-NexusRestart
     Assert ($script:startCalls.Count -eq 1) 'joined drain did not start the successor'
@@ -454,6 +620,190 @@ try {
     Add-HttpResponse 404 ([pscustomobject]@{ status = 'not_found' })
     Assert-Throws { Invoke-NexusRestart } 'answered HTTP 404' 'successor 404'
     Reset-Scenario
+
+    # -----------------------------------------------------------------------
+    # Three forms: (a) newest main by default, (b) -Revision pinned/rollback,
+    # (c) -SameVersion no-network warm restart. Each resolves ONCE, freezes the
+    # target before any drain, and verifies that exact commit under a new
+    # instance.
+    # -----------------------------------------------------------------------
+
+    # F1. Default form: main is resolved once, the resolved full SHA (not
+    #     'main') is installed/selected while the daemon serves, and the
+    #     from/to pair is printed before the drain.
+    Reset-Scenario
+    $defaultTarget = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $script:resolveCommit = $defaultTarget
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit 'old-commit')
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true; restart_id = 'R4' })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-4' -DaemonPid 888 -Commit $defaultTarget)
+    $progress = & { Invoke-NexusRestart } 6>&1
+    Assert ($script:resolveCalls.Count -eq 1) 'the default form did not resolve main exactly once'
+    Assert ($script:resolveCalls[0].Revision -eq 'main') "the default form resolved $($script:resolveCalls[0].Revision), not main"
+    Assert ($script:updateCalls.Count -eq 1) 'the default form did not install/select exactly once'
+    Assert ($script:updateCalls[0].Revision -eq $defaultTarget) "the resolved SHA was not forwarded to P1: $($script:updateCalls[0].Revision)"
+    Assert ($script:events[0] -eq 'resolve') 'resolution did not run first'
+    $resolveIndex = $script:events.IndexOf('resolve')
+    $updateIndex = $script:events.IndexOf('update')
+    $selectedIndex = $script:events.IndexOf('selected')
+    $firstHttp = $script:events.IndexOf('http:GET')
+    $postIndex = $script:events.IndexOf('http:POST')
+    Assert ($resolveIndex -lt $updateIndex -and $updateIndex -lt $selectedIndex -and $selectedIndex -lt $firstHttp) 'install/select did not finish before the drain'
+    $text = ($progress | ForEach-Object { [string]$_ }) -join "`n"
+    Assert ($text -match "Restart: from-commit=old-commit to-commit=$defaultTarget") "from/to commits not printed: $text"
+    Assert ($script:startCalls.Count -eq 1) 'the default form did not start'
+
+    # F2. A default-form resolution failure (GitHub unreachable) names
+    #     -SameVersion and restarts nothing.
+    Reset-Scenario
+    $script:resolveError = 'git exited 128: fatal: unable to access https://github.com/: Could not resolve host: github.com'
+    Assert-Throws { Invoke-NexusRestart } '-SameVersion.*Nothing was restarted' 'default network resolution failure'
+    Assert ($script:updateCalls.Count -eq 0 -and $script:httpCalls.Count -eq 0 -and $script:startCalls.Count -eq 0) 'a failed default resolution proceeded'
+
+    # F3. A default-form update failure names -SameVersion, drains nothing and
+    #     starts nothing (the scripted drain/successor would be used if a
+    #     regression continued).
+    Reset-Scenario
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    $script:updateExit = 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-x' -DaemonPid 888 -Commit $script:selectedCommit)
+    Assert-Throws { Invoke-NexusRestart } 'Update-WorkflowyNexus.ps1 exited 1.*nothing was drained or restarted.*SameVersion' 'default update failure'
+    Assert ($script:updateCalls.Count -eq 1) 'an update failure did not call the update once'
+    Assert ($script:httpCalls.Count -eq 0) 'an update failure touched the control route'
+    Assert ($script:startCalls.Count -eq 0) 'an update failure started a daemon'
+
+    # F4. The update must have selected exactly the resolved target; a moved
+    #     selection fails before the drain.
+    Reset-Scenario
+    $frozenTarget = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $script:resolveCommit = $frozenTarget
+    $script:updateSelectedCommit = 'cccccccccccccccccccccccccccccccccccccccc'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242
+    Assert-Throws { Invoke-NexusRestart } 'selected cccccccc.*not the resolved target aaaaaaaa' 'update selected another commit'
+    Assert ($script:httpCalls.Count -eq 0 -and $script:startCalls.Count -eq 0) 'a mismatched update selection proceeded'
+
+    # F5. -Revision with a full SHA: exact input, no rewriting.
+    Reset-Scenario
+    $fullSha = '0123456789abcdef0123456789abcdef01234567'
+    Add-HttpFailure 'connection refused'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-5' -DaemonPid 777 -Commit $fullSha)
+    Invoke-NexusRestart -Revision $fullSha -DeploymentRoot 'C:\selected-root' -DesktopConfigPath 'C:\desktop.json'
+    Assert ($script:resolveCalls[0].Revision -eq $fullSha) 'a full SHA was not passed to resolution as given'
+    Assert ($script:updateCalls[0].Revision -eq $fullSha) 'a full SHA was not installed/selected exactly'
+    Assert ($script:updateCalls[0].DeploymentRoot -eq 'C:\selected-root') 'the deployment root did not reach the update'
+    Assert ($script:updateCalls[0].DesktopConfigPath -eq 'C:\desktop.json') 'the desktop config did not reach the update'
+    Assert ($script:startCalls[0].DeploymentRoot -eq 'C:\selected-root') 'the deployment root did not reach the start'
+
+    # F6. -Revision with a short hash: resolved once to the full SHA, which is
+    #     then installed/selected and verified.
+    Reset-Scenario
+    $shortSha = '1a2b3c4'
+    $shortFull = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    $script:resolveCommit = $shortFull
+    Add-HttpFailure 'connection refused'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-6' -DaemonPid 777 -Commit $shortFull)
+    Invoke-NexusRestart -Revision $shortSha
+    Assert ($script:resolveCalls[0].Revision -eq $shortSha) 'the short hash was not the resolution input'
+    Assert ($script:updateCalls[0].Revision -eq $shortFull) 'the resolved full SHA was not installed/selected'
+    Assert ($script:startCalls.Count -eq 1) 'the short-hash form did not start'
+
+    # F7. Ambiguous and unknown short hashes fail before update, drain or start.
+    Reset-Scenario
+    $script:resolveError = "Commit prefix 'abc1234' is ambiguous in https://example/repo.git: it matches 2 commits:`n  1111111111111111111111111111111111111111 one`n  2222222222222222222222222222222222222222 two`nNothing was restarted."
+    Assert-Throws { Invoke-NexusRestart -Revision 'abc1234' } 'ambiguous.*matches 2 commits' 'ambiguous revision'
+    Assert ($script:updateCalls.Count -eq 0 -and $script:httpCalls.Count -eq 0 -and $script:startCalls.Count -eq 0) 'an ambiguous revision proceeded'
+    Reset-Scenario
+    $script:resolveError = "No commit matches 'deadbeef' in https://example/repo.git."
+    Assert-Throws { Invoke-NexusRestart -Revision 'deadbeef' } 'No commit matches.*Nothing was restarted' 'unknown revision'
+    Assert ($script:updateCalls.Count -eq 0 -and $script:httpCalls.Count -eq 0 -and $script:startCalls.Count -eq 0) 'an unknown revision proceeded'
+
+    # F8. -SameVersion: no resolution, no update, no network. The running
+    #     commit is re-selected when a later update-only moved the selection.
+    Reset-Scenario
+    $runningCommit = 'dddddddddddddddddddddddddddddddddddddddd'
+    $script:selectedCommit = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit $runningCommit)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-7' -DaemonPid 888 -Commit $runningCommit)
+    $progress = & { Invoke-NexusRestart -SameVersion } 6>&1
+    Assert ($script:resolveCalls.Count -eq 0 -and $script:updateCalls.Count -eq 0) '-SameVersion reached resolution or update'
+    Assert ($script:selectCalls.Count -eq 1) '-SameVersion did not reselect the moved selection exactly once'
+    Assert ($script:selectCalls[0].Commit -eq $runningCommit) '-SameVersion reselected a different commit'
+    $text = ($progress | ForEach-Object { [string]$_ }) -join "`n"
+    Assert ($text -match "Restart: from-commit=$runningCommit to-commit=$runningCommit") "-SameVersion from/to wrong: $text"
+    Assert ($script:startCalls.Count -eq 1) '-SameVersion did not start'
+
+    # F9. -SameVersion with the selection already on the running commit does
+    #     not touch selection, install or network.
+    Reset-Scenario
+    $script:selectedCommit = $runningCommit
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit $runningCommit)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-8' -DaemonPid 888 -Commit $runningCommit)
+    Invoke-NexusRestart -SameVersion
+    Assert ($script:selectCalls.Count -eq 0) '-SameVersion reselected an unchanged selection'
+    Assert ($script:resolveCalls.Count -eq 0 -and $script:updateCalls.Count -eq 0) '-SameVersion reached resolution or update'
+
+    # F10. -SameVersion with no daemon uses the selected version and still
+    #      never resolves, installs or reaches the network.
+    Reset-Scenario
+    $selectedOnly = 'ffffffffffffffffffffffffffffffffffffffff'
+    $script:selectedCommit = $selectedOnly
+    Add-HttpFailure 'connection refused'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-9' -DaemonPid 777 -Commit $selectedOnly)
+    $progress = & { Invoke-NexusRestart -SameVersion } 6>&1
+    Assert ($script:resolveCalls.Count -eq 0 -and $script:updateCalls.Count -eq 0 -and $script:selectCalls.Count -eq 0) '-SameVersion no-daemon path touched selection/update'
+    Assert ($script:startCalls.Count -eq 1) '-SameVersion no-daemon path did not start'
+    $text = ($progress | ForEach-Object { [string]$_ }) -join "`n"
+    Assert ($text -match "Restart: from-commit=<none> to-commit=$selectedOnly") "-SameVersion no-daemon from/to wrong: $text"
+
+    # F11. -SameVersion works while every resolution attempt would fail
+    #      (GitHub unreachable).
+    Reset-Scenario
+    $script:resolveError = 'github unreachable'
+    $script:selectedCommit = $runningCommit
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit $runningCommit)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-10' -DaemonPid 888 -Commit $runningCommit)
+    Invoke-NexusRestart -SameVersion
+    Assert ($script:resolveCalls.Count -eq 0) '-SameVersion attempted a network resolution'
+
+    # F12. -Revision and -SameVersion together is an error before anything runs.
+    Reset-Scenario
+    Assert-Throws { Invoke-NexusRestart -Revision 'abc1234' -SameVersion } 'either -Revision or -SameVersion' 'both flags'
+    Assert ($script:resolveCalls.Count -eq 0 -and $script:updateCalls.Count -eq 0 -and $script:httpCalls.Count -eq 0 -and $script:startCalls.Count -eq 0) 'both flags proceeded'
+
+    # F13. The target commit is frozen before the drain: a selection that
+    #      moves after the start cannot be accepted as the successor.
+    Reset-Scenario
+    $frozen = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $script:resolveCommit = $frozen
+    $script:startSelectedCommit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-11' -DaemonPid 888 -Commit 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+    Assert-Throws { Invoke-NexusRestart } 'not the target commit aaaaaaaa' 'selection moved after the start'
+    Assert ($script:startCalls.Count -eq 1) 'the moved-selection test did not start'
+
+    # F14. -SameVersion reselects when the selection record is unreadable.
+    Reset-Scenario
+    $script:selectedCommit = $runningCommit
+    $script:selectionReadError = 'No selected NEXUS deployment at C:\scratch\selected.json.'
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-1' -DaemonPid 4242 -Commit $runningCommit)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-1'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'successor-12' -DaemonPid 888 -Commit $runningCommit)
+    Invoke-NexusRestart -SameVersion
+    Assert ($script:selectCalls.Count -eq 1) '-SameVersion did not reselect when the selection was unreadable'
+    Assert ($script:selectCalls[0].Commit -eq $runningCommit) '-SameVersion reselected a different commit after an unreadable selection'
 
     # -----------------------------------------------------------------------
     # End-to-end child invocations of the real command (no live daemon, no
@@ -539,7 +889,7 @@ try {
     $childDeployment = Join-Path $scratch 'child-deployment'
     $null = New-Item -ItemType Directory -Force -Path $childDeployment
     [IO.File]::WriteAllText((Join-Path $childDeployment 'selected.json'), (($record | ConvertTo-Json -Depth 10) + "`n"))
-    $child = Invoke-ChildRestart -Arguments @('-DeploymentRoot', $childDeployment, '-ApiKey', 'fake-key')
+    $child = Invoke-ChildRestart -Arguments @('-SameVersion', '-DeploymentRoot', $childDeployment, '-ApiKey', 'fake-key')
     Stop-FakeDaemon $fake
     $childText = $child.Output + "`n" + $child.Error
     Assert ($child.ExitCode -eq 0) "real restart exited $($child.ExitCode): $childText"
@@ -550,10 +900,10 @@ try {
     #     error is named and the command exits 1 without starting anything.
     $port = Get-FreePort
     Use-ChildPort $port
-    $child = Invoke-ChildRestart -Arguments @('-DeploymentRoot', (Join-Path $scratch 'no-deployment'), '-ApiKey', 'fake-key')
+    $child = Invoke-ChildRestart -Arguments @('-SameVersion', '-DeploymentRoot', (Join-Path $scratch 'no-deployment'), '-ApiKey', 'fake-key')
     Assert ($child.ExitCode -eq 1) "start failure exited $($child.ExitCode): $($child.Output) $($child.Error)"
     $childText = $child.Output + "`n" + $child.Error
-    Assert ($childText -match 'Restart failed: Start-WorkflowyNexusDaemon.ps1 exited 1') "start failure not named: $childText"
+    Assert ($childText -match 'No selected NEXUS deployment') "start failure not named: $childText"
     $probe = [System.Net.Sockets.TcpClient]::new()
     try {
         $probe.Connect('127.0.0.1', $port)

@@ -3,7 +3,8 @@
 The ordinary runner executes this on ext4; the harness itself is native Windows
 PowerShell 7 reached through the WSL UNC path. A missing PowerShell is an
 explicit skip, not a simulated pass. The harness mocks the process handle and
-the P1 start/read steps, and its only real listener is a fake daemon on a
+the P1 update/selection/start/read steps, resolves short hashes against a
+scratch local Git repository, and its only real listener is a fake daemon on a
 scratch loopback port; it never contacts the live daemon, broker or configs.
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ import pytest
 #   role=test_windows_restart_contract: isolated operator drain-and-restart regression entrypoint,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs the actual PowerShell restart command and its real HTTP child-process and P1 entrypoint paths against scratch ports and a fake daemon; never touches the live daemon or configs.,
+#   comment=Runs the actual PowerShell restart command in its default-main, -Revision and -SameVersion forms, with real local-Git hash disambiguation, real HTTP and P1 entrypoint paths, against scratch ports and a fake daemon; never touches the live daemon or configs.,
 # ]
 def test_windows_restart_contract():
     powershell = shutil.which("pwsh.exe") or shutil.which("pwsh")
