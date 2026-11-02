@@ -44,6 +44,7 @@ def reset_carried_facts():
     cache_index._ENTRIES.clear()
     for family in cache_index._FAMILIES.values():
         family.base = None
+        family.augmented_base = None
         family.counters = dict.fromkeys(family.counters, 0)
 
 

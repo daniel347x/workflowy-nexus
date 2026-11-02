@@ -145,12 +145,15 @@ def test_one_slot_per_live_view_and_generation(store_env, tmp_path):
     overlay_a2 = store.overlay_for(live_a)
     assert overlay_a1 is overlay_a2  # same view + generation -> same object
     overlay_b = store.overlay_for(live_b)
-    assert overlay_b is not overlay_a1  # a new live view rebuilds
-    # the ONE slot: returning to live_a rebuilds (the slot holds the last
+    assert overlay_b is not overlay_a1  # a new live view composes
+    assert overlay_b.by_id["AR"] is overlay_a1.by_id["AR"]
+    assert overlay_b.augmented_view.nodes_by_id["AR"] is overlay_a1.augmented_view.nodes_by_id["AR"]
+    # the ONE slot: returning to live_a composes (the slot holds the last
     # (view, generation) pair only) — equal content, a new object
     overlay_a3 = store.overlay_for(live_a)
     assert overlay_a3 is not overlay_a1
     assert overlay_a3.by_id.keys() == overlay_a1.by_id.keys()
+    assert overlay_a3.by_id["AR"] is overlay_a1.by_id["AR"]
 
     # a store change (a new file) rebuilds for the same view
     document = build_archive_document(

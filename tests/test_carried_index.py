@@ -27,6 +27,7 @@ def isolated_registry():
     ci._ENTRIES.clear()
     for family in saved.values():
         family.base = None
+        family.augmented_base = None
         family.counters = dict.fromkeys(family.counters, 0)
     yield
     ci._PENDING_STAGE = None
@@ -35,6 +36,7 @@ def isolated_registry():
     ci._FAMILIES.update(saved)
     for family in saved.values():
         family.base = None
+        family.augmented_base = None
 
 
 def view(rows, epoch=1):
@@ -167,6 +169,66 @@ def test_derived_views_never_advance_a_family_base():
     equivalent(derived)
     assert all(spec.base[0] is live for spec in ci._FAMILIES.values())
     assert ci._ENTRIES[id(derived)].diffs[id(base)][0]() is base
+
+
+def test_augmented_views_advance_only_their_own_per_family_lineage():
+    """I6-P3: staggered demands cannot borrow another family's augmented base.
+
+    The ordinary derived-view cell above stays unchanged: G5-13 still tries
+    its indexed explicit base first, and advances neither strong lineage.
+    """
+    calls = {name: [] for name in ("augmented-a", "augmented-b")}
+
+    def register(name):
+        def build(v, deps):
+            return tuple(row["id"] for row in v.nodes_export["nodes"])
+
+        def carry(facts, changes, deps, v, base):
+            calls[name].append(base)
+            return build(v, deps)
+
+        return ci.register_family(name, build=build, patch=carry)
+
+    left, right = (register(name) for name in calls)
+    live = view([{"id": "live"}])
+    for name in calls:
+        ci.index_facts(live, name)
+    first = view([*live.nodes_export["nodes"], {"id": "archive"}])
+    ci.note_derived_view(first, base=live, augmented=True)
+    ci.index_facts(first, left.name)
+    assert left.augmented_base[0] is first and right.augmented_base is None
+    second_live = view([*live.nodes_export["nodes"], {"id": "new-live"}], epoch=2)
+    for name in calls:
+        ci.index_facts(second_live, name)
+    second = view([*second_live.nodes_export["nodes"], first.nodes_by_id["archive"]], epoch=2)
+    ci.note_derived_view(second, base=second_live, augmented=True)
+    for name in calls:
+        ci.index_facts(second, name)
+    assert calls[left.name][-1] is first
+    assert calls[right.name][-1] is second_live  # its first augmented demand
+    assert left.augmented_base[0] is right.augmented_base[0] is second
+    assert left.base[0] is right.base[0] is second_live
+    assert ci._ENTRIES[id(second)].base() is second_live
+    assert ci._ENTRIES[id(second)].augmented
+
+    # An unindexed explicit live base cannot send an established augmented
+    # lineage back through the live corpus-sized composition.
+    unindexed = view([*second_live.nodes_export["nodes"], {"id": "unindexed"}], epoch=3)
+    third = view([*unindexed.nodes_export["nodes"], first.nodes_by_id["archive"]], epoch=3)
+    ci.note_derived_view(third, base=unindexed, augmented=True)
+    ci.index_facts(third, left.name)
+    assert calls[left.name][-1] is second
+    assert left.augmented_base[0] is third and right.augmented_base[0] is second
+
+    own_write = view([*live.nodes_export["nodes"], {"id": "own-write"}])
+    ci.note_derived_view(own_write, base=live)
+    for name in calls:
+        ci.index_facts(own_write, name)
+        assert calls[name][-1] is live
+    assert left.augmented_base[0] is third and right.augmented_base[0] is second
+    assert left.base[0] is right.base[0] is second_live
+    for family in (left, right):
+        assert family.counters["augmented_compositions"] == 1
 
 
 def test_extra_only_calls_patch_with_empty_changes():

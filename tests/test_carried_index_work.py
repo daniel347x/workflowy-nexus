@@ -114,6 +114,7 @@ def reset_carried_baseline() -> None:
     """
     for family in ci._FAMILIES.values():
         family.base = None
+        family.augmented_base = None
         family.counters = dict.fromkeys(family.counters, 0)
 
 

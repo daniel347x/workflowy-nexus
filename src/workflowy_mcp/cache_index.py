@@ -221,6 +221,7 @@ class _Entry:
     facts: dict = field(default_factory=dict)
     diffs: dict = field(default_factory=dict)
     derived: bool = False
+    augmented: bool = False
     base: Any = None
     source_ids: Any = None
     lineage_seeded: bool = False
@@ -236,8 +237,10 @@ class Family:
     heavy: bool
     fields: tuple
     base: Any = None
+    augmented_base: Any = None
     counters: dict = field(default_factory=lambda: dict(
-        views_indexed=0, carries=0, fresh_builds=0, seeds_installed=0, unexpected_fresh_builds=0))
+        views_indexed=0, carries=0, fresh_builds=0, seeds_installed=0, unexpected_fresh_builds=0,
+        augmented_compositions=0))
 
 
 _LOCK = RLock()
@@ -292,11 +295,19 @@ def pinned_view(obj=None):
     return view if obj is None or obj is view.nodes_by_id or obj is view.nodes_export or obj is view.nodes_export.get("nodes") else None
 
 
-def note_derived_view(view, *, base):
-    """An overlay carries from its explicit base and never advances a live base."""
+# @beacon[
+#   id=cache-index@note-derived-view,
+#   role=derived lineage registration,
+#   slice_labels=mci-cache-index,
+#   kind=ast,
+#   comment=Registers a weak explicit base without advancing a live family base. Archive augmented views opt into each family's independent strong augmented base; ordinary own-write overlays keep explicit-base then live-base carry order.,
+# ]
+def note_derived_view(view, *, base, augmented=False):
+    """Register a derived view; only augmented views have a strong family lineage."""
     entry = _entry(view)
     with _LOCK:
         entry.derived = True
+        entry.augmented = augmented
         entry.base = weakref.ref(base)
 
 
@@ -459,12 +470,13 @@ def installed_facts(view, family):
         return entry.facts.get((family, extra))
 
 
-def _install(view, family, extra, facts, kind, *, seed=False):
+def _install(view, family, extra, facts, kind, *, seed=False, augmented_composition=False):
     from .coherence.cache_view import is_unpopulated_view
     entry = _entry(view)
     sentinel = is_unpopulated_view(view)
     with _LOCK:
         previous_base = family.base  # Its weak-entry cleanup stays outside the lock.
+        previous_augmented_base = family.augmented_base
         key = (family.name, extra)
         if key in entry.facts:
             return entry.facts[key]
@@ -474,7 +486,11 @@ def _install(view, family, extra, facts, kind, *, seed=False):
             family.counters[kind] += 1
         if seed:
             family.counters["seeds_installed"] += 1
-        if not entry.derived and not sentinel:
+        if augmented_composition:
+            family.counters["augmented_compositions"] += 1
+        if entry.augmented and not sentinel:
+            family.augmented_base = (view, extra, facts)
+        elif not entry.derived and not sentinel:
             family.base = (view, extra, facts)
     return facts
 
@@ -484,24 +500,27 @@ def _install(view, family, extra, facts, kind, *, seed=False):
 #   role=family carry,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Carries one demanded family by a shared endpoint diff and its change-sized patch_facts callback; explicit-base overlays never advance the live base. Unseeded views are diffed even with equal markers; duplicate complete installs are benign.,
+#   comment=Carries each augmented family from its own augmented base before any live base; ordinary derived views keep explicit-base then live-base order. Augmented compositions are expected once per family per process plus one for each concurrent first demand on another augmented view; first install wins and only a count growing with writes shows D-1. Snapshots under the existing lock and computes outside it; no race prevention or predecessor chain.,
 # ]
 def _carry(view, family, extra, deps):
     entry = _entry(view)
     with _LOCK:
-        base = family.base
-        derived_base = entry.base() if entry.derived and entry.base else None
-        if derived_base is not None:
-            explicit = _ENTRIES.get(id(derived_base))
-            if explicit is not None and explicit.reference() is derived_base:
-                facts = explicit.facts.get((family.name, extra))
-                if facts is not None:
-                    base = (derived_base, extra, facts)
+        base = family.augmented_base if entry.augmented else None
+        augmented_composition = entry.augmented and base is None
+        if base is None:
+            base = family.base
+            derived_base = entry.base() if entry.derived and entry.base else None
+            if derived_base is not None:
+                explicit = _ENTRIES.get(id(derived_base))
+                if explicit is not None and explicit.reference() is derived_base:
+                    facts = explicit.facts.get((family.name, extra))
+                    if facts is not None:
+                        base = (derived_base, extra, facts)
     if base is not None:
         base_view, _old_extra, base_facts = base
         changes = identity_order_diff(base_view, view)
         facts = family.patch_facts(base_facts, changes, deps, view, base_view)
-        return _install(view, family, extra, facts, "carries")
+        return _install(view, family, extra, facts, "carries", augmented_composition=augmented_composition)
     facts = family.build(view, deps)
     from .coherence.cache_view import is_unpopulated_view
     sentinel = is_unpopulated_view(view)
@@ -512,7 +531,7 @@ def _carry(view, family, extra, deps):
     if unexpected:
         log.warning("Unexpected cache-index fresh build family=%s view=%s base=None changes=unknown path=unseeded-lineage",
                     family.name, (view.epoch_number, view.epoch_id, view.adopted_sequence))
-    return _install(view, family, extra, facts, "fresh_builds")
+    return _install(view, family, extra, facts, "fresh_builds", augmented_composition=augmented_composition)
 
 
 # @beacon[

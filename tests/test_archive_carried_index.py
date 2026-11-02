@@ -305,6 +305,7 @@ def test_i4_irrelevant_write_and_queries_flat_at_account_doubling(corpus, monkey
         ci._ENTRIES.clear()
         for family in ci._FAMILIES.values():
             family.base = None
+            family.augmented_base = None
         gauge = Meter()
         with monkeypatch.context() as mp, gauge.active(mp):
             before = make_view([*account_rows(leaves), _rec("parent")])

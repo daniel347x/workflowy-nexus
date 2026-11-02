@@ -33,9 +33,9 @@
     "src/workflowy_mcp/server.py::_manifest_base_usable"
   ],
   "consumer_dispositions": {
-    "archive_store.ArchiveOverlay.augmented_view": "I4: the unchanged shallow CacheView constructor registers its explicit live base immediately; the derived view never advances live family bases",
+    "archive_store.ArchiveOverlay.augmented_view": "I6: the unchanged shallow CacheView constructor registers its explicit live base and augmented lineage immediately; each demanded family advances only its own augmented base, never its live base",
     "archive_store.ArchiveStore.footprint_for": "I4: the explicitly handed view's marker partition always comes from the registered archive family; stand-alone injected stores compose only their own corpus while borrowing those same marker facts, never rescanning the live account or adding another cache; no Context proof in workers",
-    "archive_store.ArchiveStore._build_overlay": "I4: decorates only the footprint's visible archive records; a deferred sibling maximum replays only that planted parent's carried child bucket, never the live account",
+    "archive_store.ArchiveStore._build_overlay": "I6: the slot's same-generation file states and root parent/priority keys reuse decorated records; unchanged file id tuples and keys share all record containers, otherwise composition copies held pointers through one decoration kernel; a deferred sibling maximum is never reusable and replays only that parent's carried bucket",
     "archive_store._build_archive_topology": "I4: fresh raw-OR adjacency for archive sibling maxima, including every falsy-parent node in the top bucket; explicit immutable view, ids only",
     "archive_store._carry_archive_topology": "I4: patches changed raw-OR sibling neighbourhoods and source-rank order from the explicit view; no acquisition or publication",
     "archive_store._compose_archive": "I4: per-generation archive composition borrows same-view identity membership and scoped sibling buckets; parsed corpus facts never contain live view or record references",

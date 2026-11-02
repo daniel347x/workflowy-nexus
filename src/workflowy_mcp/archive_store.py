@@ -175,7 +175,7 @@ class ArchiveOverlay:
         object.__setattr__(self, "files", files)
         object.__setattr__(self, "store_generation", store_generation)
         object.__setattr__(
-            self, "planted_chains", dict(planted_chains or {})
+            self, "planted_chains", planted_chains if planted_chains is not None else {}
         )
         object.__setattr__(self, "_augmented_holder", [])
 
@@ -200,9 +200,44 @@ class ArchiveOverlay:
             nodes_by_id={**live.nodes_by_id, **dict(self.by_id)},
             account_scope_id=live.account_scope_id,
         )
-        note_derived_view(view, base=live)
+        note_derived_view(view, base=live, augmented=True)
         holder.append(view)
         return view
+
+
+# @beacon[
+#   id=nexus-archives@decorate-record,
+#   role=archive record decoration kernel,
+#   slice_labels=nexus--archives,
+#   kind=ast,
+#   comment=The one decoration kernel for a parsed archive record and its file-state plus root parent/priority key. Copies in original key order and marks the raw name once; returns held provenance and AP metadata for pointer-only recomposition. Test records freeze here once so augmented views preserve their identity; production records remain plain dicts.,
+# ]
+def _decorate_archive_record(record, entry, priority):
+    """Decorate once, never mutate afterwards; fresh and reuse share this kernel."""
+    from .archive_context import ARCHIVE_RECORD_KEY
+    from .client.api_client_nexus import _insert_leading_name_emojis, _split_leading_ap_handle
+    from .coherence.cache_view import _deep_freeze, is_test_deep_freeze_active
+
+    provenance = {
+        "archive_file": entry.path,
+        "archive_name": entry.archive_name,
+        "exported_at": entry.exported_at,
+        "archive_root": entry.root_ids[0] if entry.root_ids else "",
+        "state": entry.state,
+    }
+    overlay_record = dict(record)
+    overlay_record["name"] = _archive_marked_name(
+        record.get("name"), _split_leading_ap_handle, _insert_leading_name_emojis,
+    )
+    if str(record.get("id")) in entry.root_ids:
+        overlay_record["parent_id"] = entry.planted_parent_id
+        if "parentId" in overlay_record:
+            overlay_record["parentId"] = entry.planted_parent_id
+        overlay_record["priority"] = priority
+    overlay_record[ARCHIVE_RECORD_KEY] = dict(provenance)
+    if is_test_deep_freeze_active():
+        overlay_record = _deep_freeze(overlay_record, {})
+    return overlay_record, provenance, _record_ap_core(record.get("name"))
 
 
 # ---------------------------------------------------------------------------
@@ -438,8 +473,10 @@ class ArchiveStore:
         self._folder_reason: "str | None" = None  # unreadable-folder reason
         self._folder_value: str = ""  # the last configured folder value (§5.4 texts)
         self._all_cores: "Mapping[str, str]" = MappingProxyType({})
-        # The ONE overlay slot: (live_view, store_generation, overlay|None).
-        self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None] | None" = None
+        # The ONE holder: (last composed live view, generation, overlay|None,
+        # per-file decoration state). Every composition replaces it, even
+        # when zero records need re-decoration; no predecessor is retained.
+        self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None, dict] | None" = None
 
     # -- loading -----------------------------------------------------------
 
@@ -793,15 +830,21 @@ class ArchiveStore:
     #   role=ArchiveStore.overlay_for,
     #   slice_labels=nexus--archives,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=THE one decorated-overlay accessor: reads the carried archive footprint and builds records once per live-view identity and store generation in the existing ONE slot. Classification and parent sibling maxima belong to the footprint; decoration runs outside the mutex. None still means no visible record and the augmented view still shares live records through its two shallow spreads.,
+    #   comment=THE one decorated-overlay accessor: same-generation file-state and root parent/priority keys reuse held records. A non-slot live view gets its own pointer composition and replaces the ONE slot at every composition including zero re-decorations; the slot's own live view shares its overlay object. A generation change decorates afresh. Key comparison and decoration stay outside the existing read/install mutex; None still means no visible record and the two augmented spreads stay unchanged.,
     # ]
     def overlay_for(self, live_view: Any) -> "ArchiveOverlay | None":
         """The overlay for one live view, or None when nothing is visible.
 
-        The existing one slot is keyed on live-view identity and corpus
-        generation. Classification comes from the footprint, not another
-        per-view account walk; decoration never holds the install mutex.
-        Callers stay on the live view when None is returned (Axiom 14).
+        The ONE slot holds the last composition's live view, generation,
+        overlay and decoration keys. Its own live view shares that overlay;
+        another view composes from the held same-generation records and
+        replaces the slot at EVERY composition, even with zero re-decorated
+        records (I6-P2, ruling A). A new generation decorates afresh.
+
+        Classification comes from the footprint. Key comparison, decoration
+        and pointer composition never hold the install mutex; first complete
+        install for the requested view wins. None keeps callers on the live
+        view (Axiom 14). No completed record or container is mutated.
         """
         facts = self.footprint_for(live_view)
         with self._mutex:
@@ -812,72 +855,108 @@ class ArchiveStore:
                 and slot[1] == facts.generation[1]
             ):
                 return slot[2]
-        overlay = self._build_overlay(live_view, facts)
+        previous = (slot[2], slot[3]) if slot is not None and slot[1] == facts.generation[1] else None
+        decoration = {}
+        overlay = self._build_overlay(live_view, facts, previous=previous, decoration=decoration)
         with self._mutex:
             slot = self._overlay_slot
             if slot is not None and slot[0] is live_view and slot[1] == facts.generation[1]:
                 return slot[2]
-            self._overlay_slot = (live_view, facts.generation[1], overlay)
+            self._overlay_slot = (live_view, facts.generation[1], overlay, decoration)
         return overlay
 
-    def _build_overlay(self, live_view: Any, facts=None) -> "ArchiveOverlay | None":
-        """Decorate only footprint-visible records, with scoped sibling maxima."""
+    def _build_overlay(self, live_view: Any, facts=None, *, previous=None,
+                       decoration=None) -> "ArchiveOverlay | None":
+        """Compose visible records, decorating only new or changed keys.
+
+        ``previous`` is the same-generation slot's (overlay, decoration).
+        ``decoration`` is an owned output map, completed before slot install:
+        per file it holds state, visible ids, root keys and the held records
+        with their provenance/AP core. A non-root's key is its file state;
+        a root adds planted parent and priority. None is an unresolved root
+        key and is never reusable. No completed container is mutated.
+
+        With no previous decoration this is the fresh oracle too; both paths
+        call the one record-decoration kernel. Unchanged files/roots require
+        no record walk; changed containers are composed from held pointers.
+        """
         facts = self.footprint_for(live_view) if facts is None else facts
         corpus = facts.corpus
-        parsed = []
+        visible_items = []
         for entry in facts.files:
             ids = facts.per_file_ids.get(entry.path, ())
-            if not ids:
+            if not ids or entry.state not in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
                 continue
-            by_id = corpus[entry.path]["records_by_id"]
-            item = dict(path=entry.path, name=entry.name, state=entry.state,
-                        root_ids=entry.root_ids, archive_name=entry.archive_name,
-                        exported_at=entry.exported_at, planted_parent_id=entry.planted_parent_id,
-                        visible_ids=ids, visible_records=tuple(by_id[uid] for uid in ids))
-            parsed.append(item)
-        visible_items = [
-            item
-            for item in parsed
-            if item.get("visible_ids")
-            and item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
-        ]
+            visible_items.append((entry, ids))
         if not visible_items:
             return None
-
-        from .archive_context import ARCHIVE_RECORD_KEY
-        from .client.api_client_nexus import (
-            _insert_leading_name_emojis,
-            _split_leading_ap_handle,
-        )
 
         # Group planted roots by planted-parent key for the k ordering:
         # ordered by their own in-file priority, then exported_at, then file
         # name; k is the rank; priority = M + 1 + k (§4.2.2).
-        root_groups: "dict[Any, list[tuple[dict[str, Any], dict[str, Any]]]]" = {}
-        for item in visible_items:
-            for record in item["visible_records"]:
-                if str(record.get("id")) in item["root_ids"]:
-                    root_groups.setdefault(item["planted_parent_id"], []).append(
-                        (item, record)
+        root_groups: "dict[Any, list[tuple[ArchiveFileEntry, dict[str, Any]]]]" = {}
+        for entry, _ids in visible_items:
+            membership = facts.per_file_membership[entry.path]
+            for uid in entry.root_ids:
+                if uid in membership:
+                    root_groups.setdefault(entry.planted_parent_id, []).append(
+                        (entry, corpus[entry.path]["records_by_id"][uid])
                     )
 
         priorities: "dict[str, int]" = {}
+        unresolved = set()
         for members in root_groups.values():
-            parent_key = members[0][0]["planted_parent_id"]
+            parent_key = members[0][0].planted_parent_id
             m = facts.sibling_max[parent_key or ""]
             from .cache_index import Unresolved, index_facts
             if isinstance(m, Unresolved):
+                unresolved.add(parent_key)
                 m = _archive_sibling_max(live_view, index_facts(live_view, ARCHIVE_TOPOLOGY), parent_key)
             ordered = sorted(
                 members,
                 key=lambda pair: (
                     _numeric_priority(pair[1].get("priority")),
-                    pair[0]["exported_at"],
-                    pair[0]["name"],
+                    pair[0].exported_at,
+                    pair[0].name,
                 ),
             )
             for k, (item, record) in enumerate(ordered):
                 priorities[str(record.get("id"))] = m + 1 + k
+
+        old_overlay, old_decoration = previous if previous is not None else (None, {})
+        decoration = {} if decoration is None else decoration
+        unchanged = old_overlay is not None and len(visible_items) == len(old_decoration)
+        for entry, ids in visible_items:
+            roots = {
+                uid: (None if entry.planted_parent_id in unresolved else
+                      (entry.state, entry.planted_parent_id, priorities[uid]))
+                for uid in entry.root_ids if uid in facts.per_file_membership[entry.path]
+            }
+            old = old_decoration.get(entry.path)
+            if (old is not None and old[0] == entry.state and (old[1] is ids or old[1] == ids)
+                    and old[2] == roots and all(key is not None for key in roots.values())):
+                decoration[entry.path] = old
+                continue
+            unchanged = False
+            held = {}
+            for uid in ids:
+                key = roots.get(uid, (entry.state,))
+                old_key = old[2].get(uid, (old[0],)) if old is not None else None
+                if old is not None and key is not None and key == old_key and uid in old[3]:
+                    held[uid] = old[3][uid]
+                else:
+                    held[uid] = _decorate_archive_record(
+                        corpus[entry.path]["records_by_id"][uid], entry, priorities.get(uid, 0)
+                    )
+            decoration[entry.path] = (entry.state, ids, roots, held)
+
+        if unchanged:
+            return ArchiveOverlay(
+                live_view=live_view, records=old_overlay.records, by_id=old_overlay.by_id,
+                visible_ids=old_overlay.visible_ids, ap_index=old_overlay.ap_index,
+                provenance=old_overlay.provenance, files=facts.files,
+                store_generation=facts.generation[1], planted_chains=facts.planted_chains,
+            )
 
         records: "list[dict[str, Any]]" = []
         by_id: "dict[str, dict[str, Any]]" = {}
@@ -885,38 +964,14 @@ class ArchiveStore:
         ap_index: "dict[str, list[str]]" = {}
         provenance: "dict[str, dict[str, Any]]" = {}
 
-        for item in visible_items:
-            state = (
-                FILE_STATE_ACTIVE
-                if item["state"] == FILE_STATE_ACTIVE
-                else FILE_STATE_ORPHANED
-            )
-            prov_common = {
-                "archive_file": item["path"],
-                "archive_name": item["archive_name"],
-                "exported_at": item["exported_at"],
-                "archive_root": item["root_ids"][0] if item["root_ids"] else "",
-                "state": state,
-            }
-            for record in item["visible_records"]:
-                record_id = str(record.get("id"))
-                overlay_record = dict(record)
-                overlay_record["name"] = _archive_marked_name(
-                    record.get("name"),
-                    _split_leading_ap_handle,
-                    _insert_leading_name_emojis,
-                )
-                if record_id in item["root_ids"]:
-                    overlay_record["parent_id"] = item["planted_parent_id"]
-                    if "parentId" in overlay_record:
-                        overlay_record["parentId"] = item["planted_parent_id"]
-                    overlay_record["priority"] = priorities.get(record_id, 0)
-                overlay_record[ARCHIVE_RECORD_KEY] = dict(prov_common)
+        for entry, ids in visible_items:
+            held = decoration[entry.path][3]
+            for record_id in ids:
+                overlay_record, record_provenance, core = held[record_id]
                 records.append(overlay_record)
                 by_id[record_id] = overlay_record
                 visible_ids.add(record_id)
-                provenance[record_id] = dict(prov_common)
-                core = _record_ap_core(record.get("name"))
+                provenance[record_id] = record_provenance
                 if core is not None:
                     ap_index.setdefault(core, []).append(record_id)
 
