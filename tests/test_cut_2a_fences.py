@@ -1170,7 +1170,9 @@ BASE_PINS = {
     # the complete current file pinned, including the non-cutting server runner.
     "file:daemon.py": "f84730dbfb59194e6b3f80a78569c013401274b7296e7dabd1d0231580e122c9",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
-    "file:daemon_lifecycle.py": "5fda77d4db85bba27392b58683d2cbdf7bd154e4aa2c73c879e511aa4ca0a0c4",
+    # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
+    # preserve the complete resulting lifecycle file, not an exemption.
+    "file:daemon_lifecycle.py": "fc0d3fa5c996f970e6013d8217e1d426cf41092e5811b5206b975fc6a1619374",
     "file:hatch_build.py": "03511e46952441676c803f90d11b0f2b64dac31de54f5da35ff3122d01d90380",
     "file:mutation_lease_governance.py": "35295c88be0c9c8bde8df086b1ea51d9ca2171756ae19cd3e530dad94c97ea0b",
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
