@@ -458,6 +458,26 @@ try {
     Assert-Throws { Invoke-NexusRestart } 'answered HTTP 404' 'drain route missing'
     Assert ($script:httpCalls.Count -eq 1 -and $script:startCalls.Count -eq 0) 'missing drain route proceeded'
 
+    # 2c. A deliberate rollback successor can predate /drain. The old process
+    # still drains/exits normally; verify the successor on its read-only N06
+    # snapshot, never by accepting a port or sending a legacy restart POST.
+    Reset-Scenario
+    Add-HttpResponse 200 (New-Snapshot -Instance 'old-p4' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'old-p4'; accepted = $true })
+    Add-HttpResponse 404 ([pscustomobject]@{ status = 'not_found' })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'legacy-successor' -DaemonPid $null -Commit $script:selectedCommit)
+    Invoke-NexusRestart
+    Assert ($script:httpCalls.Count -eq 4 -and $script:httpCalls[3].Url -eq 'http://127.0.0.1:18797/mcp/_nexus/restart') 'legacy successor snapshot was not read'
+    Assert ($script:httpCalls[3].Method -eq 'GET') 'legacy verification dispatched a restart'
+    Assert ($script:startCalls.Count -eq 1 -and $script:events.IndexOf('start') -gt $script:events.IndexOf('wait-final')) 'rollback bypassed process exit'
+
+    Reset-Scenario
+    Add-HttpFailure 'old process already gone'
+    Add-HttpResponse 404 ([pscustomobject]@{ status = 'not_found' })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'wrong-legacy' -DaemonPid $null -Commit 'wrong-target')
+    Assert-Throws { Invoke-NexusRestart } 'not the target commit' 'legacy successor wrong commit'
+
     # 3. The attempt bound ends the attempt: report the phase/identity, never
     #    start, never retry.
     Reset-Scenario

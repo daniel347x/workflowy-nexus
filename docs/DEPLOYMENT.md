@@ -141,6 +141,11 @@ with the selected deployment's commit; a shim-started successor on another
 commit is reported as an error, not silently accepted. Nothing is killed and
 the broker, Chrome and MCP hosts are not restarted.
 
+A rollback successor that predates `/drain` is verified through its existing
+read-only `/_nexus/restart` snapshot, with the same exact-commit/new-instance
+checks. This does not give that older daemon the new whole-work drain: a later
+restart *from* a pre-drain version still needs its older shutdown routine.
+
 N06's existing drain-attempt bound is 3600 seconds, lengthen-only via
 `-DrainTimeoutSeconds` (or `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S`). It never cuts
 work: an overlong attempt returns the daemon to `running` and the command exits

@@ -571,6 +571,13 @@ function Invoke-NexusRestart {
     $noted = @{}
     while ($true) {
         $answer = Invoke-NexusControlRequest -Method GET -Url $endpoint.DrainUrl -Token $token -TimeoutSec 5
+        if ($answer.StatusCode -eq 404) {
+            # A deliberate rollback may start an N06/pre-P2 installation. Its
+            # existing read-only restart snapshot still proves commit/instance;
+            # never POST that legacy route or weaken the old-process OS wait.
+            $legacyUrl = $endpoint.DrainUrl -replace '/_nexus/drain$', '/_nexus/restart'
+            $answer = Invoke-NexusControlRequest -Method GET -Url $legacyUrl -Token $token -TimeoutSec 5
+        }
         if ($answer.Error) {
             Start-Sleep -Milliseconds 1000
             continue
