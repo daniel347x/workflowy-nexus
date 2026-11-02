@@ -42,6 +42,9 @@ shutdown runner. It preserves FastMCP's app and reference-counted lifespan;
 an active full-server lifecycle can request exit only after quiescence, with
 no graceful-shutdown task cut. A disappearing listener is not lock-release
 proof: cold-start retries observe only an own child's guard-busy exit.
+On Windows, a loop-local AcceptEx workaround discards WinError 64 reset peers
+instead of closing the listener; unfamiliar asyncio internals warn and run
+unpatched. Other accept errors and cancellation retain their normal behavior.
 """
 
 from __future__ import annotations
@@ -332,19 +335,23 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Mirrors FastMCP Host/Origin app setup and its reference-counted lifespan around uvicorn.serve; graceful shutdown has no timer cut and only the drained lifecycle coordinator requests should_exit.,
+#   comment=Installs loop-local Windows accept reset recovery before app startup then preserves FastMCP Host/Origin and lifespan around uvicorn.serve; no shutdown timer cut and only the drained coordinator requests should_exit.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
     allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
 ) -> None:
-    """Serve the authenticated existing app, preserving FastMCP transport policy."""
+    """Serve the existing app/policy, installing Windows accept recovery first."""
     import fastmcp
     import uvicorn
     from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
     from fastmcp.utilities.logging import temporary_log_level
 
     from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
+
+    if sys.platform == "win32":
+        from .windows_accept import install_accept_retry
+        install_accept_retry(asyncio.get_running_loop())
 
     protection = fastmcp.settings.http_host_origin_protection
     resolved_hosts = _resolve_allowed_hosts_for_run(
