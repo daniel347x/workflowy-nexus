@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -255,7 +256,6 @@ class _RestartAttempt:
     warnings: tuple[IdentityWarning, ...] = ()
     result: dict[str, Any] | None = None
     failed_probes: set[str] = field(default_factory=set)
-    requested_stops: set[tuple[str, asyncio.Task[Any]]] = field(default_factory=set)
 
 
 async def _wait_event(event: asyncio.Event, seconds: float) -> None:
@@ -270,7 +270,7 @@ async def _wait_event(event: asyncio.Event, seconds: float) -> None:
 #   role=DaemonLifecycle: one full-server admission and non-cutting drain controller,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Emits immutable startup diagnostics and reserves retained bodies before awaiting; shielded work independent children and finalizer handoffs survive waiter loss without gaps; existing-authority probes decide safe exit or RUNNING restoration without cancelling work.,
+#   comment=Shares operator and shim drains at one synchronous admission cut; accepted whole bodies children and finalizers finish without boundary stops. Publishes the drained marker before exit and consumes it after one successor refresh before RUNNING; the existing bound abandons only the attempt.,
 # ]
 class DaemonLifecycle:
     """One startup diagnostic emission; STARTING → RUNNING → DRAINING → EXITING.
@@ -281,6 +281,7 @@ class DaemonLifecycle:
     def __init__(
         self, *, identity: InstalledIdentity | None = None, restart_path: str = "/mcp/_nexus/restart",
         exit_callback: Callable[[], None] | None = None,
+        drained_record_path: str | Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         waiter: Callable[[asyncio.Event, float], Awaitable[None]] = _wait_event,
     ):
@@ -292,6 +293,7 @@ class DaemonLifecycle:
             print(warning.message, file=sys.stderr)
         self._clock, self._waiter = clock, waiter
         self._exit_callback = exit_callback
+        self.drained_record_path = Path(drained_record_path) if drained_record_path is not None else None
         self._tokens: set[WorkToken] = set()
         self._background: dict[asyncio.Task[Any], str] = {}
         self._background_tokens: dict[asyncio.Task[Any], WorkToken] = {}
@@ -315,12 +317,25 @@ class DaemonLifecycle:
     def set_exit_callback(self, callback: Callable[[], None]) -> None:
         self._exit_callback = callback
 
+    async def start_after_drain(self, refresh: Callable[[], Awaitable[None]]) -> None:
+        """One successor refresh while admission stays closed; failure keeps warm start."""
+        try:
+            await refresh()
+        except Exception as exc:
+            print(f"WARNING: post-drain startup refresh failed; serving the warm-start cache: {exc}", file=sys.stderr)
+        finally:
+            try:
+                await asyncio.to_thread(self.drained_record_path.unlink, missing_ok=True)
+            except Exception as exc:
+                print(f"WARNING: could not consume the drained record: {exc}", file=sys.stderr)
+        self.start()
+
     def metadata(self) -> dict[str, Any]:
         identity = self.identity
         return {
             "protocol": IDENTITY_PROTOCOL, **identity.source_payload(),
             "identity_kind": identity.identity_kind, "platform": identity.platform,
-            "hostname": identity.hostname, "instance_id": identity.instance_id,
+            "hostname": identity.hostname, "instance_id": identity.instance_id, "pid": os.getpid(),
             "phase": self.phase,
             "drain_timeout_s": self._attempt.bound if self.phase in {"draining", "exiting"} and self._attempt else self.drain_timeout_s,
             "restart_path": self.restart_path,
@@ -472,7 +487,11 @@ class DaemonLifecycle:
     def register_job_boundary_stop(
         self, job_id: str, callback: Callable[[str | None], None], task: asyncio.Task[Any] | None = None,
     ) -> None:
-        """Request a non-killing boundary stop; None abandons an unobserved request."""
+        """Retain the registered job until terminalization; planned drains never stop it.
+
+        Keep the existing registration surface for job runtimes, but leave its
+        restart-only callback dormant. User cancellation belongs to the job.
+        """
         task = task if task is not None else asyncio.current_task()
         if task is None:
             raise RuntimeError("a job boundary stop requires its actual task lifetime")
@@ -482,21 +501,6 @@ class DaemonLifecycle:
             if self._job_stops.get(job_id) == (callback, done):
                 self._job_stops.pop(job_id, None)
         task.add_done_callback(terminalized)
-        if self.phase == "draining" and self._attempt is not None:
-            self._request_job_stop(job_id, callback, task, self._attempt)
-
-    def _request_job_stop(self, job_id, callback, task, attempt) -> None:
-        key = (job_id, task)
-        if not task.done() and key not in attempt.requested_stops:
-            attempt.requested_stops.add(key)
-            self._call_boundary_stop(callback, attempt.restart_id)
-
-    @staticmethod
-    def _call_boundary_stop(callback: Callable[[str | None], None], restart_id: str | None) -> None:
-        try:
-            callback(restart_id)
-        except Exception:
-            print("WARNING: a restart boundary-stop callback failed; waiting for the actual task to finish.", file=sys.stderr)
 
     def _busy(self, attempt: _RestartAttempt | None = None) -> bool:
         busy = bool(self._tokens) or any(not task.done() for task in self._background)
@@ -525,8 +529,8 @@ class DaemonLifecycle:
         if restart_id is not None and (attempt is None or attempt.restart_id != restart_id):
             return {"status": "restart_superseded", "restart_id": restart_id, "daemon": self.metadata()}
         public: dict[str, Any] = {
-            "status": "restarting" if self.phase in {"draining", "exiting"} else "not_required",
-            "phase": self.phase, "instance_id": self.identity.instance_id,
+            "status": "restarting" if self.phase in {"starting", "draining", "exiting"} else "not_required",
+            "phase": self.phase, "instance_id": self.identity.instance_id, "pid": os.getpid(),
             "restart_id": attempt.restart_id if attempt else None,
             "drain_timeout_s": attempt.bound if attempt else self.drain_timeout_s,
             "daemon": self.metadata(),
@@ -538,7 +542,7 @@ class DaemonLifecycle:
             public.update(target_identity=dict(attempt.target), warnings=[warning.payload() for warning in attempt.warnings])
             if attempt.result is not None:
                 public.update(attempt.result)
-        if self.phase in {"draining", "exiting"}:
+        if self.phase in {"starting", "draining", "exiting"}:
             public["retry_after"] = 1 if self.phase == "exiting" else 30
         return public
 
@@ -551,6 +555,12 @@ class DaemonLifecycle:
         expected, target, requester, requested, warnings = parsed
         if expected != self.identity.instance_id:
             return 409, {"status": "daemon_changed", "daemon": self.metadata()}
+        if self.phase in {"draining", "exiting"} and self._attempt is not None:
+            if (compare_install_identity(target, self.identity) == "local_newer"
+                    and (not self._attempt.target or compare_install_identity(target, self._attempt.target) == "local_newer")):
+                self._attempt.target = target
+                self._notify()
+            return 202, {**self.snapshot(), "accepted": False}
         relation = compare_install_identity(target, self.identity)
         warnings += comparison_warnings(target, self.identity)
         capable = can_replace_daemon(requester["platform"], requester["hostname"], requester["is_wsl"], self.metadata())
@@ -563,11 +573,23 @@ class DaemonLifecycle:
                 warnings += (attach_only_warning(self.identity.platform),)
             return 200, {"status": "not_required" if relation != "local_newer" else "attach_only",
                          "daemon": self.metadata(), "warnings": [warning.payload() for warning in warnings]}
+        return self._begin_drain(target, requested, warnings)
+
+    def request_drain(self, body: Any) -> tuple[int, dict[str, Any]]:
+        """Operator drain: the existing bearer and instance compare, no version test."""
+        parsed = _parse_drain_request(body)
+        if parsed is None:
+            return 400, {"status": "invalid_drain_request", "success": False,
+                         "error": {"code": "invalid_drain_request", "message": "Invalid daemon drain request."}}
+        expected, requested = parsed
+        if expected != self.identity.instance_id:
+            return 409, {"status": "daemon_changed", "daemon": self.metadata()}
         if self.phase in {"draining", "exiting"} and self._attempt is not None:
-            if compare_install_identity(target, self._attempt.target) == "local_newer":
-                self._attempt.target = target
-                self._notify()
             return 202, {**self.snapshot(), "accepted": False}
+        return self._begin_drain({}, requested, ())
+
+    def _begin_drain(self, target, requested, warnings) -> tuple[int, dict[str, Any]]:
+        """Shared synchronous cut, deadline and independent coordinator."""
         if self.phase != "running":
             return 200, {"status": "restart_failed", **RestartFailedError("control_failed").payload(), "daemon": self.metadata()}
         bound, adjustments = drain_bound(requested)
@@ -588,14 +610,21 @@ class DaemonLifecycle:
         return 202, {**self.snapshot(), "accepted": True}
 
     async def _coordinate_restart(self, attempt: _RestartAttempt) -> None:
-        for job_id, (callback, task) in list(self._job_stops.items()):
-            self._request_job_stop(job_id, callback, task, attempt)
         while True:
             event = self._changed
             if not self._busy(attempt):
                 if self._exit_callback is None:
                     self._fail_attempt(attempt, "control_failed")
                     return
+                if self.drained_record_path is not None:
+                    from .coherence.durable_io import atomic_write_json_durable
+                    try:
+                        await asyncio.to_thread(atomic_write_json_durable, self.drained_record_path, {
+                            "protocol": IDENTITY_PROTOCOL, "instance_id": self.identity.instance_id,
+                            "drained_at": time.time(),
+                        })
+                    except Exception as exc:
+                        print(f"WARNING: could not write the drained record; successor will use its warm start: {exc}", file=sys.stderr)
                 self.phase = "exiting"
                 self._notify()
                 try:
@@ -611,9 +640,6 @@ class DaemonLifecycle:
 
     def _fail_attempt(self, attempt: _RestartAttempt, reason: str) -> None:
         self.phase = "running"
-        for job_id, (callback, task) in list(self._job_stops.items()):
-            if not task.done() and (job_id, task) in attempt.requested_stops:
-                self._call_boundary_stop(callback, None)
         attempt.result = {"status": "restart_failed", **RestartFailedError(reason, drain_timeout_s=attempt.bound).payload()}
         self._notify()
 
@@ -625,6 +651,17 @@ class DaemonLifecycle:
                 return snapshot
             attempt = self._attempt
             await self._waiter(event, max(0.0, attempt.deadline - self._clock()))
+
+
+def _parse_drain_request(body: Any) -> tuple[str, Any] | None:
+    if not isinstance(body, dict) or type(body.get("protocol")) is not int or body["protocol"] != IDENTITY_PROTOCOL:
+        return None
+    expected = body.get("expected_instance_id")
+    if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{32}", expected) is None:
+        return None
+    if "drain_timeout_s" in body and type(body["drain_timeout_s"]) not in (int, float):
+        return None
+    return expected, body.get("drain_timeout_s")
 
 
 def _parse_restart_request(body: Any) -> tuple[str, dict[str, Any], dict[str, Any], Any, tuple[IdentityWarning, ...]] | None:
@@ -702,12 +739,14 @@ class DaemonLifecycleMiddleware(Middleware):
 
 # @beacon[
 #   id=daemon-lifecycle@control-routes,
-#   role=install_daemon_control_routes: authenticated same-origin restart and long-poll status,
+#   role=install_daemon_control_routes: authenticated operator drain and shim restart status,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Registers a control route on the same app before it is built; explicitly checks the existing bearer before parsing or changing state; only the controller accepts or joins one non-cutting restart.,
+#   comment=Registers drain and restart routes on the existing app and bearer; both expose PID and long-poll snapshots and join one whole-work drain. Operator POST needs only protocol and expected instance while the shim keeps its identity grammar.,
 # ]
 def install_daemon_control_routes(mcp: Any, token: str, path: str) -> None:
+    drain_path = path.rsplit("/", 1)[0] + "/drain"
+    @mcp.custom_route(drain_path, methods=["GET", "POST"])
     @mcp.custom_route(path, methods=["GET", "POST"])
     async def restart(request: Request) -> JSONResponse:
         provided = request.headers.get("authorization", "")
@@ -722,7 +761,8 @@ def install_daemon_control_routes(mcp: Any, token: str, path: str) -> None:
                 body = await request.json()
             except (ValueError, UnicodeError):
                 body = None
-            status, result = controller.request_restart(body)
+            status, result = (controller.request_drain(body) if request.url.path == drain_path
+                              else controller.request_restart(body))
             return JSONResponse(result, status_code=status)
         restart_id = request.query_params.get("restart_id")
         if request.query_params.get("wait") == "1" and restart_id is not None:

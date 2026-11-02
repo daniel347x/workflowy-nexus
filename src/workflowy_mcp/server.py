@@ -10148,10 +10148,10 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Refuses WSL and takes the lifetime writer guard before startup; after client construction a joined empty-Context data worker loads archives and composes the warm view's footprint before abandoned-task marking or job pumps. Records startup load time and logs failures for on-demand composition. Existing drain probes and upgrade teardown keep their ordering and joins.,
+#   comment=Takes the lifetime writer guard and prepares the warm archive view before job pumps. A drained marker keeps admission STARTING while one coalesced full refresh settles then is consumed even on failure; operator and shim exits retain existing work probes broker and client teardown ordering.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Guard startup, prepare archive data off-loop, and join safe upgrade work."""
+    """Guard startup, refresh once after a planned drain, and join accepted work."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
@@ -10240,11 +10240,17 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     from .coherence.operation_cache import create_isolated_context_task
 
     from .daemon import http_path
+    from .carto_job_governance import derive_account_scope_id, get_jobs_root
 
-    controller = daemon_lifecycle.DaemonLifecycle(restart_path=http_path().rstrip("/") + "/_nexus/restart")
+    scope = derive_account_scope_id(api_config.base_url, api_config.api_key.get_secret_value())
+    drained_record = Path(get_jobs_root()) / ".lifecycle" / scope / "drained.json"
+    controller = daemon_lifecycle.DaemonLifecycle(
+        restart_path=http_path().rstrip("/") + "/_nexus/restart", drained_record_path=drained_record,
+    )
     controller.register_drain_probe("node_locks", _node_locks_drain_busy)
     controller.register_drain_probe("daemon_tasks", lambda: any(_daemon_drain_snapshot().values()))
     daemon_lifecycle.set_active_lifecycle(controller)
+    startup_task = None
     try:
         _ws_server_task = create_isolated_context_task(connect_to_broker())
         log_event("WebSocket server task created", "LIFESPAN")
@@ -10252,13 +10258,30 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         # started bodies and independently scheduled continuations ARE counted.
         _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
         log_event("Detached CARTO job watcher task created", "LIFESPAN")
-        controller.start()
+        if await asyncio.to_thread(drained_record.is_file):
+            async def refresh_before_serving():
+                await _request_nodes_export_cache_refresh_async(
+                    "previous daemon drained", source="daemon-startup",
+                    refresh_kind="recovery", require_new_fetch=True,
+                )
+                await _await_nodes_export_cache_quiescent("post-drain startup")
+            # Yield the lifespan so HTTP initialize/discovery and control can
+            # answer while tools/resources/prompts still receive restarting.
+            startup_task = create_isolated_context_task(controller.start_after_drain(refresh_before_serving))
+        else:
+            controller.start()
         yield
     finally:
         try:
-            # Only automatic upgrade enters EXITING. No admitted task, refresh
-            # or finalizer is cancelled by that path; the ordinary cleanup
-            # below is retained for external/non-upgrade shutdowns.
+            if startup_task is not None:
+                if not startup_task.done():
+                    startup_task.cancel()  # External shutdown during startup, not admitted work.
+                try:
+                    await startup_task
+                except asyncio.CancelledError:
+                    pass
+            # Planned drains enter EXITING only after accepted whole work and
+            # its finalizers finish. External shutdown keeps its old cleanup.
             if controller.phase == "exiting":
                 await controller.join_work()
             log_event("Shutting down WorkFlowy MCP server", "LIFESPAN")

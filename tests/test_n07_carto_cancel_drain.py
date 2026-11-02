@@ -445,15 +445,19 @@ async def test_user_cancel_at_safe_points_never_interrupts_send(real_job_environ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("family", ["file", "folder", "bulk-groups", "markdown", "phase8"])
-@pytest.mark.parametrize("abandon", [False, True])
-async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_environment, monkeypatch, family, abandon):
-    """D03: real N06 registration, complete real work, no user sentinel/probe."""
+@pytest.mark.parametrize("origin", ["operator", "shim"])
+async def test_planned_drain_finishes_each_whole_job_kind(real_job_environment, monkeypatch, family, origin):
+    """D03: real admission/coordinator finishes all work, with no boundary cancel."""
     from j_counterfactual import install_j_counterfactual
     install_j_counterfactual(monkeypatch)
     import json
     import threading
     from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.daemon_identity import InstalledIdentity
     env = real_job_environment
+    env.controller.identity = InstalledIdentity("1.0.1", "a" * 40, 10, "git", "linux", "test-host", "a" * 32)
+    exits = []
+    env.controller.set_exit_callback(lambda: exits.append("exit"))
     entered, release = asyncio.Event(), asyncio.Event()
     disk_release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -476,40 +480,41 @@ async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_envir
         assert ack["success"], ack
         job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
         control = env.controls[job_id]
-        stop, registered = env.controller._job_stops[job_id]
+        _stop, registered = env.controller._job_stops[job_id]
         assert registered is task
         try:
             await wait_job_gate(env, entered, job_id=job_id)
-            stop("D03-restart")
-            assert control.restart_state["restart_id"] == "D03-restart" and not control.restart_state["observed"]
+            body = {"protocol": 1, "expected_instance_id": env.controller.identity.instance_id}
+            if origin == "shim":
+                body.update(target_identity={"package_version": "1.0.1", "commit": "b" * 40, "commit_time": 20},
+                            requester={"platform": "linux", "hostname": "test-host", "is_wsl": False})
+            status, attempt = (env.controller.request_drain(body) if origin == "operator"
+                               else env.controller.request_restart(body))
+            assert status == 202 and attempt["accepted"] is True
+            await asyncio.sleep(0)  # The independent coordinator inspects the real job.
+            assert control.restart_state["restart_id"] is None and not control.restart_state["observed"]
+            assert not task.done() and not exits
             assert control.user_cancel_requested() is False and not control.user_requested
             assert not list(env.jobs.glob(".cancel_requests/*.cancel")), "restart created a user sentinel"
-            if abandon:
-                stop(None)
-                assert control.restart_state["restart_id"] is None
         finally:
             release.set()
             disk_release.set()
             await task
+    await asyncio.wait_for(env.controller.wait_restart(attempt["restart_id"]), 10)
     terminal = control.terminal_result
-    expected = ({"completed_with_warnings"} if family == "folder" else {"completed", "completed_with_warnings"}) if abandon else {"cancelled"}
+    expected = {"completed_with_warnings"} if family == "folder" else {"completed", "completed_with_warnings"}
     assert terminal["status"] in expected, json.dumps(terminal, default=str)
-    assert control.restart_state["observed"] is (not abandon)
+    assert not control.restart_state["observed"] and control.restart_state["restart_id"] is None
+    assert exits == ["exit"]
     assert not control.user_requested and not control.user_observed and control.cpu_future is None
     assert not list(env.jobs.glob(".cancel_requests/*.cancel")) and not env.probe.violations
-    if family == "markdown":
-        assert not env.probe.sends if not abandon else bool(env.probe.sends)
-    else:
-        assert env.probe.sends and any(event["kind"] == "cache-after" for event in env.events)
+    assert env.probe.sends and any(event["kind"] == "cache-after" for event in env.events)
     if family in {"folder", "bulk-groups"}:
-        assert terminal["result_summary"]["files_refreshed"] == (1 if not abandon else (2 if family == "bulk-groups" else 3))
+        assert terminal["result_summary"]["files_refreshed"] == (2 if family == "bulk-groups" else 3)
     events = [event for event in env.events if event["job"] == job_id]
     assert events[-1]["kind"] == "grant-before-release" and events[-2]["kind"] == "finalizer-exit"
     assert all(event["held"] for event in events if event["kind"].startswith("finalizer"))
-    if not abandon:
-        assert terminal["result_summary"]["message"] == "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
-        stop(None)
-        assert control.restart_state["observed"] and task.done(), "abandonment resumed an observed stop"
+    assert "Re-run the job" not in json.dumps(terminal)
 
 
 @pytest.mark.asyncio

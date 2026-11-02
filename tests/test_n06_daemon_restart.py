@@ -431,7 +431,7 @@ def test_failed_coordinator_schedule_restores_service_without_leaking_coroutine(
     asyncio.run(run())
 
 
-def test_job_registered_before_coordinator_first_step_gets_one_stop_and_join_waits():
+def test_job_registered_during_drain_finishes_whole_and_join_waits_without_stop():
     async def run():
         requested, exits = [], []
         waiting, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -451,7 +451,7 @@ def test_job_registered_before_coordinator_first_step_gets_one_stop_and_join_wai
         ctl.register_job_boundary_stop("late-register", requested.append, task)
         join = asyncio.create_task(ctl.join_work())
         await bounded(waiting.wait())
-        assert requested == [result["restart_id"]] and not join.done() and not exits
+        assert requested == [] and not join.done() and not exits
         release.set()
         await bounded(task)
         await bounded(join)
@@ -530,7 +530,7 @@ def test_restart_stop_hook_never_clears_an_already_observed_boundary(monkeypatch
 
 
 @pytest.mark.parametrize("groups", [1, 2])
-def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_release(monkeypatch, isolated_controller_environment, groups):
+def test_real_bulk_task_finishes_all_groups_then_finalizes_before_claim_release(monkeypatch, isolated_controller_environment, groups):
     from pathlib import Path
 
     from coherence_harness import make_base_snapshot, make_boundary_capable
@@ -616,8 +616,6 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
         monkeypatch.setattr(server, "_bulk_apply_per_file_inner_loop", effects)
         actual_finalizer = server._finalize_carto_task
         async def finalizer(*args, **kwargs):
-            if not args[1].restart_state["observed"]:
-                return await actual_finalizer(*args, **kwargs)
             order.append("finalizer:start")
             finalizing.set()
             try:
@@ -646,28 +644,24 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
         await bounded(checked.wait())
         if cancel_checks != [False]:
             finish_finalization.set()
-        assert cancel_checks == [False], "restart leaked into the current group's cancellation callback"
-        if groups > 1:
-            await bounded(finalizing.wait())
-            assert order == ["write:file-0", "refresh:file-0", "finalizer:start"]
-            assert not exits and not task.done()
-            claim_files = [hold for hold in mutation_locks._governance_holds(jobs)
-                           if hold["job_id"] == launched["job_id"]]
-            assert len(claim_files) == 1 and claim_files[0]["finalized"] is False  # Region ownership survives terminalization wait.
-            payload = json.loads(Path(launched["carto_job_file"]).read_text())
-            assert payload["status"] == "cancelling" and payload["result_summary"]["node_updates"] == 1
-            finish_finalization.set()
+        await bounded(finalizing.wait())
+        assert cancel_checks == [False] * groups, "restart leaked into a group's cancellation callback"
+        assert order == [item for i in range(groups) for item in (f"write:file-{i}", f"refresh:file-{i}")] + ["finalizer:start"]
+        assert not exits and not task.done()
+        claim_files = [hold for hold in mutation_locks._governance_holds(jobs)
+                       if hold["job_id"] == launched["job_id"]]
+        assert len(claim_files) == 1 and claim_files[0]["finalized"] is False
+        finish_finalization.set()
         await bounded(task)
         await bounded(ctl.wait_restart(attempt["restart_id"]))
         payload = json.loads(Path(launched["carto_job_file"]).read_text())
-        assert payload["status"] == ("cancelled" if groups > 1 else "completed")
-        assert payload["result_summary"]["files_refreshed"] == 1 and payload["result_summary"]["node_updates"] == 1
+        assert payload["status"] == "completed"
+        assert payload["result_summary"]["files_refreshed"] == groups and payload["result_summary"]["node_updates"] == groups
         assert not [hold for hold in mutation_locks._governance_holds(jobs)
                     if hold["job_id"] == launched["job_id"]]
         assert order[-1] == "exit" and exits == [True]
         assert not server._carto_inprocess_tasks and not server._inprocess_restart_stops
-        if groups == 1:
-            assert order == ["write:file-0", "refresh:file-0", "exit"]  # Last group wins normally.
+        assert order[-3:] == ["finalizer:start", "finalizer:done", "exit"]
     asyncio.run(run())
 
 
@@ -846,16 +840,16 @@ def test_expiry_restores_running_keeps_work_and_one_deadline_for_twenty_joiners(
         assert all(code == 202 and not item["accepted"] and item["restart_id"] == first["restart_id"] for code, item in joins)
         assert ctl._attempt is initial and initial.deadline == deadline
         assert initial.target["commit"] == "c" * 40 and initial.bound == 3600
-        # Let the real coordinator issue its non-cancelling job request.
+        # Both the attempt and its abandonment leave accepted whole jobs alone.
         await asyncio.sleep(0)
-        assert stop_requests == [first["restart_id"]]
+        assert stop_requests == []
         clock.now = deadline
         ctl._notify()
         result = await bounded(ctl.wait_restart(first["restart_id"]))
         assert result["status"] == "restart_failed" and result["error"]["reason"] == "drain_timeout"
         assert result["error"]["outcome"] == "not_sent" and result["error"]["retry_after"] == 30
         assert ctl.phase == "running" and not exits and not token.task.done()
-        assert stop_requests == [first["restart_id"], None]
+        assert stop_requests == []
         next_token = ctl.admit_work("service-resumed")
         async def ordinary():
             return "ok"

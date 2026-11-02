@@ -44,9 +44,52 @@ deployment and resolving its unconstrained source anew reproduces those bytes.
 Keep the deployment directory for exact rollback. Install scratch/cache lives
 under this root too, separate from the ordinary uv cache and tool directory.
 
-## Start/restart the selected installation
+## Restart the selected installation
 
-After the old daemon **process** has exited:
+For a planned restart, including while programs are running:
+
+```powershell
+& .\scripts\Restart-WorkflowyNexusDaemon.ps1
+```
+
+The command reads the existing broker bearer and daemon snapshot, opens an OS
+handle on that daemon's own PID, then requests its drain with the observed
+instance ID. Accepted whole work finishes, including queued Cartographer jobs,
+children, final deliveries and refreshes. New work receives typed `restarting`
+with retry advice and is not dispatched. User cancellation is unchanged.
+
+Progress is printed while the old process drains. The command waits for that
+**process handle**, without a deadline: a dark listener or `phase: exiting` is
+not process exit. It then calls the start entry point below and waits for
+`running`. Exit 0 means the old process exited and a new instance is answering
+with the selected deployment's commit; a shim-started successor on another
+commit is reported as an error, not silently accepted. Nothing is killed and
+the broker, Chrome and MCP hosts are not restarted.
+
+N06's existing drain-attempt bound is 3600 seconds, lengthen-only via
+`-DrainTimeoutSeconds` (or `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S`). It never cuts
+work: an overlong attempt returns the daemon to `running` and the command exits
+1 naming the failure. Run the restart again when desired. No confirmation or
+new work-duration limit is added.
+
+After the joined work, the old daemon writes
+`<jobs_root>/.lifecycle/<account_scope>/drained.json` before requesting exit.
+The successor performs one full coalesced cache refresh before admitting work,
+so recently acknowledged nodes and AP-IDs resolve. Initialize/discovery remain
+available with `phase: starting`; work gets typed `restarting` meanwhile. The
+record is consumed after the attempt, including failure: a failed refresh is
+logged and the successor serves its ordinary warm-start cache, without a retry
+loop or launch refusal. A start without that record behaves as before.
+
+The command uses `WORKFLOWY_BROKER_TOKEN`, else the existing per-user
+`broker_token` file; it never creates a token. HTTP dial-host, port and path use
+`WORKFLOWY_MCP_HTTP_DIAL_HOST`, `WORKFLOWY_MCP_HTTP_PORT` and
+`WORKFLOWY_MCP_HTTP_PATH` (defaults `127.0.0.1`, `8766`, `/mcp`). Deployment and
+API/config parameters are passed to the start entry point.
+
+## Start when no daemon is running
+
+After the old daemon process has exited, or on first start:
 
 ```powershell
 & .\scripts\Start-WorkflowyNexusDaemon.ps1
@@ -67,10 +110,9 @@ does not claim that listener runs the selected SHA. `-DryRun` reports the
 selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
-**This is a start entry point, not the planned-drain restart command.** It does
-not stop/drain anything or decide whether in-flight work has finished. The
-operator restart coordinator owns draining and waiting for the old process to
-exit before calling it. Merely closing a window is not that protocol.
+**Start does not drain anything.** Use the restart command above for a planned
+replacement. Closing the console, Ctrl+C and forced termination are not the
+planned-drain protocol; MCP sessions/SSE state are not persisted across it.
 
 ## Read selection and roll back
 
