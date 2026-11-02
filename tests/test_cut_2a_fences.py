@@ -1304,7 +1304,7 @@ BASE_PINS = {
     "server:algorithm:_scan_carto_job_inventory_locked": "ce4fd2bc15b5e4a74989e333648f04bd6fe62c0f77f86325ed71ad9b47a431ca",
     # Restart-safe D4: UUID identities and runner-owned durable transitions;
     # re-pin the named algorithm, never exempt it or rehash the remainder.
-    "server:algorithm:_start_background_job": "97a5ef487aa4dacd983de5a2404b7c2420cd5194ba75c97b7638a359544ef4b9",
+    "server:algorithm:_start_background_job": "c09490a7a463df556c0c10bcb8c048ceb24c67c128c1a5eb2866770060d3d1ce",
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
     "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",

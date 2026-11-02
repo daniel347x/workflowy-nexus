@@ -10694,7 +10694,7 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 #   role=_start_background_job: durable generic job front and admitted task handoff,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
 #   kind=ast,
-#   comment=Assigns a globally unique id and joins the runner's initial record before the launch reply; the admitted child persists each state and its complete terminal answer before release while retaining live task authority cache/admission rechecks and honest user cancellation.,
+#   comment=Assigns a globally unique id and joins the runner's initial record before the launch reply; the admitted child persists every state including cancellation and joins terminal publication before release while retaining live task authority and cache/admission rechecks.,
 # ]
 async def _start_background_job(
     kind: str,
@@ -10764,6 +10764,13 @@ async def _start_background_job(
             _jobs[job_id]["status"] = "completed" if result.get("success", True) else "failed"
         except asyncio.CancelledError:
             # Explicit cancellation via mcp_cancel_job
+            _jobs[job_id]["status"] = "cancelling"
+            try:
+                await persist()
+            except asyncio.CancelledError:
+                # The joined writer finished; another user cancellation must
+                # not interrupt the runner's own terminalization.
+                pass
             _jobs[job_id]["error"] = "CancelledError: Job was cancelled by user request"
             _jobs[job_id]["status"] = "cancelled"
         except CoherenceBarrierActiveError as e:
@@ -10783,8 +10790,12 @@ async def _start_background_job(
             _jobs[job_id]["status"] = "failed"
         finally:
             _jobs[job_id]["finished_at"] = datetime.utcnow().isoformat()
-            await persist()  # still inside the admitted child, before release
-            launch_recorded.set()
+            try:
+                await persist()  # still inside the admitted child, before release
+            except asyncio.CancelledError:
+                pass  # joined durable write finished before cancellation surfaced
+            finally:
+                launch_recorded.set()
 
     from .coherence.operation_cache import create_isolated_context_task
 

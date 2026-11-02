@@ -112,6 +112,12 @@ def test_cancel_before_or_during_runner_records_cancelled(tmp_path, monkeypatch,
     async def run():
         began = asyncio.Event()
         called = []
+        states = []
+        original_write = jobs.GenericJobStore.write
+        async def observe(store, job):
+            states.append(job["status"])
+            return await original_write(store, job)
+        monkeypatch.setattr(jobs.GenericJobStore, "write", observe)
         async def work(jid):
             called.append(jid)
             began.set()
@@ -143,6 +149,7 @@ def test_cancel_before_or_during_runner_records_cancelled(tmp_path, monkeypatch,
         await server._jobs[jid]["_task"]
         stored = await jobs.generic_job_store().lookup(jid)
         assert stored["status"] == "cancelled" and stored["finished_at"]
+        assert states[-2:] == ["cancelling", "cancelled"]
         if early:
             assert not called
     asyncio.run(run())
