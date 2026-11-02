@@ -206,6 +206,7 @@ try {
     Assert ((Resolve-NexusRestartCommit -Revision $baseFull -Source 'https://example.invalid/repo.git') -eq $baseFull) 'a full SHA resolution touched the network'
     Assert ((Resolve-NexusRestartCommit -Revision 'main' -Source $resolveRepo) -eq $baseFull) 'main was not resolved through the local source'
     Assert ((Resolve-NexusRestartCommit -Revision $baseFull.Substring(0, 8) -Source $resolveRepo) -eq $baseFull) 'a unique short hash was not resolved to its full SHA'
+    Assert ((Resolve-NexusRestartCommit -Revision $baseFull.Substring(0, 1).ToUpperInvariant() -Source $resolveRepo) -eq $baseFull) 'a unique shorter prefix was given an unnecessary minimum or case restriction'
     Assert-Throws { Resolve-NexusRestartCommit -Revision 'deadbeefdead' -Source $resolveRepo } 'No commit matches' 'unknown short hash'
     # A four-hex prefix collision is certain enough within the cap; the test
     # proves Git's object database (not installed candidates) names the

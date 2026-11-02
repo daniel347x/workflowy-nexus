@@ -47,8 +47,8 @@
   restart or host restart. No daemon answering at (2) goes straight to (6);
   the start entry point's writer guard reports a live holder.
 .PARAMETER Revision
-  A commit to install/select before the drain: a short hash (at least 4 hex
-  characters) or the full 40-hex SHA, resolved once to the full SHA. Ambiguous
+  A commit to install/select before the drain: a short hash or the full 40-hex
+  SHA, resolved once to the full SHA. Ambiguous
   or unknown input exits non-zero naming the candidates. 'main' is the same as
   the default form. Cannot be combined with -SameVersion.
 .PARAMETER SameVersion
@@ -339,6 +339,7 @@ function Resolve-NexusRestartCommit {
     )
     $module = Get-NexusDeploymentModule
     $gitSource = & $module { param($Source, $DesktopConfigPath) Get-NexusGitSource $Source $DesktopConfigPath } $Source $DesktopConfigPath
+    $displaySource = & $module { param($Source) Protect-NexusSource $Source } $gitSource
     if ($Revision -match '^[0-9a-fA-F]{40}$') { return $Revision.ToLowerInvariant() }
     # Run git from a neutral directory: the source argument decides the
     # repository, never the directory this command happens to be started from.
@@ -355,21 +356,26 @@ function Resolve-NexusRestartCommit {
             [Environment]::CurrentDirectory = $priorDirectory
         }
     }
-    if ($Revision -notmatch '^[0-9a-fA-F]{4,39}$') {
-        throw "Not a commit hash: '$Revision'. Pass a short prefix of at least 4 hex characters, the full 40-hex SHA, or 'main'."
+    if ($Revision -notmatch '^[0-9a-fA-F]{1,39}$') {
+        throw "Not a commit hash: '$Revision'. Pass a hex commit prefix, the full 40-hex SHA, or 'main'."
     }
+    $prefix = $Revision.ToLowerInvariant()
     $scratch = Join-Path $toolRoot ('nexus-resolve-' + [Guid]::NewGuid().ToString('N'))
     try {
         $null = & $module { param($GitSource, $Destination, $ToolRoot)
             Invoke-NexusTool 'git' @('-C', $ToolRoot, 'clone', '--filter=blob:none', '--no-checkout', '--quiet', $GitSource, $Destination)
         } $gitSource $scratch $toolRoot
         $objectText = & $module { param($Destination, $Prefix)
-            Invoke-NexusTool 'git' @('-C', $Destination, 'rev-parse', "--disambiguate=$Prefix")
-        } $scratch $Revision
+            # Git's --disambiguate has a four-character syntax floor. A shorter
+            # supplied prefix still gets a real commit-inventory decision, not
+            # a new user-facing minimum imposed by the restart command.
+            if ($Prefix.Length -lt 4) { Invoke-NexusTool 'git' @('-C', $Destination, 'rev-list', '--all') }
+            else { Invoke-NexusTool 'git' @('-C', $Destination, 'rev-parse', "--disambiguate=$Prefix") }
+        } $scratch $prefix
         $candidates = [System.Collections.Generic.List[string]]::new()
         foreach ($line in @($objectText -split "`n")) {
             $objectId = $line.Trim()
-            if (-not $objectId) { continue }
+            if (-not $objectId -or -not $objectId.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
             $kind = & $module { param($Destination, $ObjectId)
                 (Invoke-NexusTool 'git' @('-C', $Destination, 'cat-file', '-t', $ObjectId)).Trim()
             } $scratch $objectId
@@ -377,7 +383,7 @@ function Resolve-NexusRestartCommit {
         }
         if ($candidates.Count -eq 1) { return $candidates[0] }
         if ($candidates.Count -eq 0) {
-            throw "No commit matches '$Revision' in $gitSource."
+            throw "No commit matches '$Revision' in $displaySource. Candidates: none. Nothing was restarted."
         }
         $lines = foreach ($candidate in $candidates) {
             $subject = & $module { param($Destination, $ObjectId)
@@ -385,7 +391,7 @@ function Resolve-NexusRestartCommit {
             } $scratch $candidate
             "  $candidate $subject"
         }
-        throw ("Commit prefix '$Revision' is ambiguous in ${gitSource}: it matches $($candidates.Count) commits:`n" +
+        throw ("Commit prefix '$Revision' is ambiguous in ${displaySource}: it matches $($candidates.Count) commits:`n" +
             ($lines -join "`n") + "`nNothing was restarted.")
     } finally {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

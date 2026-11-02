@@ -76,8 +76,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'), '{}')
         & $NativePython -I -m venv --without-pip $venv
         Assert ($LASTEXITCODE -eq 0) 'private fixture venv creation failed'
+        $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
+        # pywin32's own .pth must run as well; a raw sys.path entry misses its
+        # DLL/import setup. Disable bytecode writes before borrowing packages.
         [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\d2-fixture.pth'),
-            "$overlay`n$(Join-Path $dependencies 'Lib\site-packages')`n")
+            "$overlay`nimport sys; sys.dont_write_bytecode=True; import site; site.addsitedir($dependencySite)`n")
         $bootstrap = @'
 import asyncio, json, os, sys
 from pathlib import Path
