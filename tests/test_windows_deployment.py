@@ -19,7 +19,7 @@ import pytest
 #   role=test_windows_deployment_contract: isolated Windows deployment regression entrypoint,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs the actual PowerShell deployment contract against scratch configs and mocked installs and starts; never touches live hosts.,
+#   comment=Runs the PowerShell deployment contract including atomic shared-Python publication and fixed-version reuse against scratch configs and mocked installs and starts; never touches live hosts.,
 # ]
 def test_windows_deployment_contract():
     powershell = shutil.which("pwsh.exe") or shutil.which("pwsh")

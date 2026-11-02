@@ -228,8 +228,67 @@ function Select-NexusDeployment($Deployment, [string]$DeploymentRoot, [string[]]
     return $Deployment
 }
 
+function Read-NexusPythonRuntime([string]$Directory) {
+    $recordPath = Join-Path $Directory 'runtime.json'
+    if (-not (Test-Path -LiteralPath $recordPath)) {
+        throw "Python runtime at $Directory has no completed runtime.json; it was not changed."
+    }
+    $record = Read-NexusJson $recordPath
+    return [pscustomobject]@{
+        path = $Directory; interpreter = (Join-Path $Directory $record.interpreter_relative_path)
+        version = $record.version; python_version = $record.python_version
+    }
+}
+
+function Get-NexusPythonRuntime([string]$DeploymentRoot, [string]$Version, [string]$UvPath) {
+    $store = Join-Path $DeploymentRoot 'python'
+    $directory = Join-Path $store $Version
+    # A published runtime is immutable, including while its image is running.
+    # In particular do not ask uv to install/find/upgrade an existing version.
+    if (Test-Path -LiteralPath $directory) { return Read-NexusPythonRuntime $directory }
+    $staging = Join-Path $store ('.install-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Force -Path $staging
+    $previous = [Environment]::GetEnvironmentVariable('UV_PYTHON_INSTALL_DIR', 'Process')
+    try {
+        Set-NexusProcessEnvironment 'UV_PYTHON_INSTALL_DIR' $staging
+        $null = Invoke-NexusTool $UvPath @('--no-config', 'python', 'install', '--no-bin', '--no-registry', '--compile-bytecode', '--install-dir', $staging, $Version)
+        $python = (Invoke-NexusTool $UvPath @('--no-config', 'python', 'find', '--managed-python', '--no-python-downloads', $Version)).Trim()
+        $probe = @'
+import json, os, sys
+print(json.dumps({"version": ".".join(map(str, sys.version_info[:3])), "python_version": sys.version, "home": os.path.realpath(sys.base_prefix), "executable": os.path.realpath(sys.executable)}))
+'@
+        $identity = (Invoke-NexusTool $python @('-I', '-B', '-c', $probe)) | ConvertFrom-Json
+        $directory = Join-Path $store $identity.version
+        if (-not (Test-Path -LiteralPath $directory)) {
+            $record = [pscustomobject]@{
+                schema_version = 1; version = $identity.version; python_version = $identity.python_version
+                interpreter_relative_path = [IO.Path]::GetRelativePath($identity.home, $identity.executable)
+            }
+            Write-NexusTextAtomically (Join-Path $identity.home 'runtime.json') (($record | ConvertTo-Json) + "`n")
+            # Move only the physical, relocatable Python installation, not uv's
+            # version aliases/junctions whose targets name the staging directory.
+            # The completion record lands in the SAME atomic directory rename.
+            try { [IO.Directory]::Move($identity.home, $directory) }
+            catch { if (-not (Test-Path -LiteralPath $directory)) { throw } }
+        }
+        return Read-NexusPythonRuntime $directory
+    } finally {
+        Set-NexusProcessEnvironment 'UV_PYTHON_INSTALL_DIR' $previous
+        if (Test-Path -LiteralPath $staging) {
+            # uv leaves version aliases behind. Remove reparse points LINK-ONLY,
+            # even when their old staging target has moved and is now dangling.
+            foreach ($item in Get-ChildItem -LiteralPath $staging -Force) {
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    Remove-Item -LiteralPath $item.FullName -Force
+                } else { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
+            }
+            Remove-Item -LiteralPath $staging -Force
+        }
+    }
+}
+
 function Install-NexusDeployment([string]$DeploymentRoot, [string]$Revision, [string]$Source,
-    [string]$PythonVersion = '3.13.7', [string]$UvPath = 'uv',
+    [string]$PythonVersion, [string]$UvPath = 'uv',
     [string]$DesktopConfigPath, [string[]]$ShimConfigPath) {
     $root = Get-NexusDeploymentRoot $DeploymentRoot
     # Full-SHA rollback/reselection needs neither git, uv, nor network.
@@ -248,13 +307,20 @@ function Install-NexusDeployment([string]$DeploymentRoot, [string]$Revision, [st
     } else {
         if (-not $gitSource) { $gitSource = Get-NexusGitSource $Source $DesktopConfigPath }
         $null = New-Item -ItemType Directory -Force -Path $directory
-        $runtime = Join-Path $directory 'python'
+        if (-not $PythonVersion) {
+            $selection = Join-Path $root 'selected.json'
+            if (Test-Path -LiteralPath $selection) {
+                $selectedVersion = Get-NexusProperty (Read-NexusJson $selection) 'python_version' ''
+                if ($selectedVersion -match '^(\d+\.\d+\.\d+)') { $PythonVersion = $Matches[1] }
+            }
+            if (-not $PythonVersion) { $PythonVersion = '3.13.7' }
+        }
         $environment = Join-Path $directory 'venv'
         $interpreter = Join-Path $environment 'Scripts\python.exe'
         $saved = @{}
         $overrides = @{
             UV_CACHE_DIR = (Join-Path $root 'install-cache'); UV_TOOL_DIR = (Join-Path $root 'install-tools')
-            UV_TOOL_BIN_DIR = (Join-Path $root 'install-bin'); UV_PYTHON_INSTALL_DIR = $runtime
+            UV_TOOL_BIN_DIR = (Join-Path $root 'install-bin'); UV_PYTHON_INSTALL_DIR = (Join-Path $root 'python')
             UV_PYTHON_BIN_DIR = (Join-Path $root 'install-bin'); UV_LINK_MODE = 'copy'
             TEMP = (Join-Path $root 'install-tmp'); TMP = (Join-Path $root 'install-tmp')
         }
@@ -265,12 +331,16 @@ function Install-NexusDeployment([string]$DeploymentRoot, [string]$Revision, [st
         try {
             $null = New-Item -ItemType Directory -Force -Path $overrides.TEMP
             Write-Host "Installing NEXUS $commit into $directory"
-            # Own the BASE interpreter too, not merely a venv pointing into uv's
-            # cache/global managed-Python store. Never register it or add to PATH.
-            $null = Invoke-NexusTool $UvPath @('--no-config', 'python', 'install', '--no-bin', '--no-registry', '--install-dir', $runtime, $PythonVersion)
-            $python = (Invoke-NexusTool $UvPath @('--no-config', 'python', 'find', '--managed-python', '--no-python-downloads', $PythonVersion)).Trim()
+            # One owned base image per fixed Python version, shared by commits:
+            # future updates keep the executable path and its existing Allow.
+            $runtime = Get-NexusPythonRuntime $root $PythonVersion $UvPath
+            $python = $runtime.interpreter
             $null = Invoke-NexusTool $UvPath @('--no-config', 'venv', '--no-project', '--allow-existing', '--python', $python, '--no-python-downloads', $environment)
-            $null = Invoke-NexusTool $UvPath @('--no-config', 'pip', 'install', '--python', $interpreter, '--link-mode', 'copy', '--compile-bytecode', "git+$gitSource@$commit")
+            try {
+                $null = Invoke-NexusTool $UvPath @('--no-config', 'pip', 'install', '--python', $interpreter, '--link-mode', 'copy', '--compile-bytecode', "git+$gitSource@$commit")
+            } catch {
+                throw "Could not install NEXUS $commit using pinned Python $($runtime.version). Python was not changed automatically; a different version requires an explicit -PythonVersion. $($_.Exception.Message)"
+            }
             # Export the ENTIRE installed set, including transitives. This is an
             # installation receipt, never re-resolved on start or reselection.
             $freeze = Invoke-NexusTool $UvPath @('--no-config', 'pip', 'freeze', '--python', $interpreter)

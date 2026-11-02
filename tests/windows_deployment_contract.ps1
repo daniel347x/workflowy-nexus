@@ -26,6 +26,7 @@ try {
             schema_version = 1; commit = $sha; environment_path = (Join-Path $directory 'venv')
             interpreter = (Join-Path $directory 'venv\Scripts\python.exe')
             shim_executable = (Join-Path $directory 'venv\Scripts\workflowy-mcp-shim.exe')
+            python_version = '3.13.7'; python_runtime_path = (Join-Path $root 'python\3.13.7')
             requirements_lock = (Join-Path $directory 'requirements.lock'); requirements_sha256 = 'frozen'
         }
         Write-NexusTextAtomically (Join-Path $directory 'deployment.json') ($manifest | ConvertTo-Json)
@@ -104,23 +105,47 @@ try {
         $null = Install-NexusDeployment -DeploymentRoot $root -Revision main -Source 'git+https://example.test/nexus.git' -DesktopConfigPath $desktop
         Assert ($script:queries -eq 1) 'main resolved more than once'
 
-        # New installations own both base Python and copied dependencies; no
-        # mutable main reference or ordinary uv cache is used after resolution.
+        # Each commit owns its venv/packages but shares an immutable base image.
+        # A new runtime is complete before its stable path can become visible.
         $sha2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
         $script:installCalls = [Collections.Generic.List[string]]::new()
+        $script:pythonInstalls = 0
+        $script:failPythonInstall = $false
+        $script:failPackageInstall = $false
         $oldCache = $env:UV_CACHE_DIR
         function Invoke-NexusTool($Executable, $Arguments) {
             $joined = $Arguments -join ' '
             $script:installCalls.Add($joined)
             Assert ($env:UV_CACHE_DIR -eq (Join-Path $root 'install-cache')) 'installer used ordinary uv cache'
-            Assert ($env:UV_PYTHON_INSTALL_DIR -eq (Join-Path $root "deploy\$sha2\python")) 'base Python not deployment-owned'
-            if ($joined -match 'python find') { return Join-Path $env:UV_PYTHON_INSTALL_DIR 'cpython\python.exe' }
-            if ($joined -match 'pip freeze') { return "fastmcp==4.1.5`nworkflowy-nexus-mcp-tools @ git+https://***@example.test/nexus.git@$sha2" }
+            if ($joined -match 'python install') {
+                $script:pythonInstalls++
+                $script:installVersion = $Arguments[-1]
+                Assert ($env:UV_PYTHON_INSTALL_DIR -like (Join-Path $root 'python\.install-*')) 'Python not staged outside commit directories'
+                Assert (-not (Test-Path (Join-Path $root "python\$script:installVersion"))) 'stable path exposed before installation'
+                $script:stagedHome = Join-Path $env:UV_PYTHON_INSTALL_DIR "cpython-$script:installVersion"
+                $null = New-Item -ItemType Directory -Force -Path $script:stagedHome
+                Write-NexusTextAtomically (Join-Path $script:stagedHome 'python.exe') "fake Python $script:installVersion"
+                $null = New-Item -ItemType Junction -Path (Join-Path $env:UV_PYTHON_INSTALL_DIR 'cpython-version-alias') -Target $script:stagedHome
+                if ($script:failPythonInstall) { throw 'interrupted Python download/install' }
+            }
+            if ($joined -match 'python find') { return Join-Path $script:stagedHome 'python.exe' }
+            if ($joined -match 'venv --no-project') {
+                $index = [array]::IndexOf($Arguments, '--python')
+                $script:base = Split-Path -Parent $Arguments[$index + 1]
+                Assert (Test-Path (Join-Path $script:base 'runtime.json')) 'venv saw an unpublished runtime'
+            }
+            if ($joined -match 'pip freeze') { return "fastmcp==4.1.5`nworkflowy-nexus-mcp-tools @ git+https://***@example.test/nexus.git@$script:installedCommit" }
             if ($joined -match 'pip install') {
-                Assert ($joined -match "--link-mode copy --compile-bytecode git\+https://example.test/nexus.git@$sha2$") 'install was not pinned/copied'
+                Assert ($joined -match '--link-mode copy --compile-bytecode git\+https://example.test/nexus.git@([a-f0-9]{40})$') 'install was not pinned/copied'
+                $script:installedCommit = $Matches[1]
+                if ($script:failPackageInstall) { throw 'requires Python >=9.9' }
+            }
+            if ($Arguments[0] -eq '-I' -and $Arguments[1] -eq '-B') {
+                return (@{ version = $script:installVersion; python_version = $script:installVersion
+                    home = $script:stagedHome; executable = (Join-Path $script:stagedHome 'python.exe') } | ConvertTo-Json)
             }
             if ($Arguments[0] -eq '-I' -and $Arguments[1] -eq '-c') {
-                return (@{ commit = $sha2; python_version = '3.13.7'; base_prefix = $env:UV_PYTHON_INSTALL_DIR } | ConvertTo-Json)
+                return (@{ commit = $script:installedCommit; python_version = (Split-Path -Leaf $script:base); base_prefix = $script:base } | ConvertTo-Json)
             }
             if ($joined -eq '--version') { return 'uv test-version' }
             return ''
@@ -130,7 +155,45 @@ try {
         $freeze = [IO.File]::ReadAllText($new.requirements_lock)
         Assert ($freeze -match 'fastmcp==4.1.5' -and $freeze -notmatch '\*\*\*|Using Python') 'invalid freeze export'
         Assert ($env:UV_CACHE_DIR -eq $oldCache) 'installer environment not restored'
-        Assert (@($script:installCalls | Where-Object { $_ -match 'python install --no-bin --no-registry --install-dir' }).Count -eq 1) 'private runtime install missing'
+        Assert ($new.python_runtime_path -eq (Join-Path $root 'python\3.13.7')) 'runtime remained commit-local'
+        Assert ($script:pythonInstalls -eq 1) 'private runtime install missing'
+        $runtimeRecord = [IO.File]::ReadAllText((Join-Path $new.python_runtime_path 'runtime.json'))
+        $image = Join-Path $new.python_runtime_path 'python.exe'
+        $imageStamp = [IO.File]::GetLastWriteTimeUtc($image)
+        $heldImage = [IO.File]::Open($image, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $next = Install-NexusDeployment -DeploymentRoot $root -Revision ('c' * 40) -Source 'https://example.test/nexus.git' -DesktopConfigPath $desktop
+        } finally { $heldImage.Dispose() }
+        Assert ($next.python_runtime_path -eq $new.python_runtime_path) 'two commits did not share the base'
+        Assert ($next.environment_path -ne $new.environment_path) 'commits shared a venv'
+        Assert ($script:pythonInstalls -eq 1) 'update reinstalled Python'
+        Assert ([IO.File]::ReadAllText((Join-Path $new.python_runtime_path 'runtime.json')) -eq $runtimeRecord -and [IO.File]::GetLastWriteTimeUtc($image) -eq $imageStamp) 'published runtime was touched'
+
+        $changedPython = Install-NexusDeployment -DeploymentRoot $root -Revision ('d' * 40) -PythonVersion '3.13.8' -Source 'https://example.test/nexus.git' -DesktopConfigPath $desktop
+        Assert ($changedPython.python_runtime_path -eq (Join-Path $root 'python\3.13.8')) 'explicit Python choice ignored'
+        $keptPython = Install-NexusDeployment -DeploymentRoot $root -Revision ('e' * 40) -Source 'https://example.test/nexus.git' -DesktopConfigPath $desktop
+        Assert ($keptPython.python_runtime_path -eq $changedPython.python_runtime_path -and $script:pythonInstalls -eq 2) 'later update floated/reverted the Python version'
+        $script:failPackageInstall = $true
+        $failed = $false
+        try { $null = Install-NexusDeployment -DeploymentRoot $root -Revision ('f' * 40) -Source 'https://example.test/nexus.git' -DesktopConfigPath $desktop }
+        catch { $failed = $_.Exception.Message -match 'pinned Python 3.13.8.*explicit -PythonVersion.*requires Python' }
+        $script:failPackageInstall = $false
+        Assert ($failed -and $script:pythonInstalls -eq 2) 'incompatible commit silently changed Python or gave an unclear error'
+
+        # A failed first install and a leftover interrupted stage cannot become
+        # a trusted stable runtime. Retry publishes a complete new directory.
+        $savedInstallerCache = $env:UV_CACHE_DIR
+        Set-NexusProcessEnvironment 'UV_CACHE_DIR' (Join-Path $root 'install-cache')
+        try {
+            $script:failPythonInstall = $true
+            $failed = $false
+            try { $null = Get-NexusPythonRuntime $root '3.13.9' 'uv' } catch { $failed = $true }
+            Assert ($failed -and -not (Test-Path (Join-Path $root 'python\3.13.9'))) 'failed install exposed a partial stable runtime'
+            $script:failPythonInstall = $false
+            $null = New-Item -ItemType Directory -Force -Path (Join-Path $root 'python\.install-interrupted')
+            $retry = Get-NexusPythonRuntime $root '3.13.9' 'uv'
+            Assert ((Test-Path (Join-Path $retry.path 'runtime.json')) -and (Test-Path $retry.interpreter)) 'retry trusted incomplete staging data'
+        } finally { Set-NexusProcessEnvironment 'UV_CACHE_DIR' $savedInstallerCache }
         function Invoke-NexusTool { throw 'Rollback unexpectedly invoked git/uv' }
         $null = Install-NexusDeployment -DeploymentRoot $root -Revision $sha -DesktopConfigPath $desktop
         function Invoke-NexusTool { throw 'Start unexpectedly invoked git/uv' }

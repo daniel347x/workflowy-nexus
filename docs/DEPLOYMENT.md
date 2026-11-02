@@ -3,7 +3,8 @@
 Cold start, install-only selection and planned replacement have distinct entry
 points. **Restart updates to newest main by default**; `-SameVersion` is the
 offline warm restart. The commands below run from PowerShell 7, not as
-administrator. No command prompts or restarts an MCP host.
+administrator. The scripts add no confirmation prompt and restart no MCP host;
+the first Windows Allow prompt is described below.
 
 ## First adoption and explicit updates
 
@@ -25,13 +26,12 @@ revision. Private-source credentials formerly in Desktop's args are kept in
 that entry's `env.WORKFLOWY_NEXUS_SOURCE`, not in the selected record.
 
 The default deployment root is `%LOCALAPPDATA%\workflowy-nexus`; override it
-with `-DeploymentRoot` or `WORKFLOWY_NEXUS_DEPLOYMENT_ROOT`. Each
-`deploy\<sha>\` holds:
+with `-DeploymentRoot` or `WORKFLOWY_NEXUS_DEPLOYMENT_ROOT`. The shared base
+interpreter lives at `python\<exact-version>\python.exe`, outside all commit
+directories and outside uv's cache. Each `deploy\<sha>\` holds:
 
-- `python\`: its **own base Python**, installed without global PATH/registry
-  changes (default 3.13.7; `-PythonVersion` chooses for a new installation).
 - `venv\`: installed NEXUS and all dependencies, copied rather than linked to
-  uv's cache. The interpreter's base also stays inside this deployment.
+  uv's cache. Every commit using the same Python version shares that owned base.
 - `requirements.lock`: the complete installed `uv pip freeze` export, including
   transitive versions and NEXUS's full Git SHA; `deployment.json` records its
   SHA-256, the Python version, source identity and executable paths.
@@ -44,6 +44,30 @@ The export is a receipt of this installed set, not a promise that deleting the
 deployment and resolving its unconstrained source anew reproduces those bytes.
 Keep the deployment directory for exact rollback. Install scratch/cache lives
 under this root too, separate from the ordinary uv cache and tool directory.
+
+Python starts at **3.13.7**. Later updates keep the selected installation's exact
+Python version; they do not float to a newer patch. A new commit that requires
+another Python fails with the dependency installer's explanation rather than
+changing Python automatically. To choose a different base deliberately, pass
+`-PythonVersion <version>` to `Update-WorkflowyNexus.ps1` for a new installation.
+That choice is recorded and subsequent updates keep it. Reselecting a completed
+commit always retains its already-installed Python and packages, including on
+rollback.
+
+The first Python install is built and bytecode-warmed in a staging directory,
+then published with its completion record by one atomic directory rename. A
+failed or interrupted install cannot expose a half-installed shared runtime.
+Once published, updates reuse it directly: no Python install/find/download,
+rewrite or removal, including while a daemon runs from it. Only new commit
+venvs/packages are built; `selected.json` stays schema v1 and its
+`python_runtime_path` names the shared base.
+
+**First activation must be attended:** Windows firewall rules name executable
+paths. The first daemon start from this stable path raises one Allow prompt, so
+Dan must be at the desktop for that cold activation. Later commit updates keep
+the same listening image path and raise none. A deliberate Python version
+change means a new path and one new Allow. These commands do not inspect,
+create, change or remove firewall rules.
 
 ## Update and warm-restart, in one command
 
