@@ -1285,7 +1285,7 @@ BASE_PINS = {
     "server:algorithm:_project_carto_job_status": "875682deda705919a7e8af04914deb0385f145788e1419fa5eaf09bf03f96d0e",
     # Restart-safe D4: the exact-id persisted generic branch only; the same
     # independent damage cell still protects the entire current algorithm.
-    "server:algorithm:_system_job_status_impl": "810680ea563ce3de657bcf81cd93a29a1aa4ba48738ff633fc15a45796cff665",
+    "server:algorithm:_system_job_status_impl": "245b2ae327f126a6a7333943c30d552b969e3130e837d1aaea56b476e35277ca",
     # JR2 current algorithms: the readers, the poll, the GC, the one-job
     # detail handler, the legacy front, and (G4 C1) the one exit door plus the
     # strict saved-record read. Measured at each program's own tree; each keeps
@@ -1304,7 +1304,7 @@ BASE_PINS = {
     "server:algorithm:_scan_carto_job_inventory_locked": "ce4fd2bc15b5e4a74989e333648f04bd6fe62c0f77f86325ed71ad9b47a431ca",
     # Restart-safe D4: UUID identities and runner-owned durable transitions;
     # re-pin the named algorithm, never exempt it or rehash the remainder.
-    "server:algorithm:_start_background_job": "6b74dee881e5b5ddba5a1bf24fd14d89575e149e5a1a2a2ea7008a36b442ac62",
+    "server:algorithm:_start_background_job": "6ac3a4e6ac99fd30c102a8229ea1939e82080a4bfa8bddb21199f07aecb76904",
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
     "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",

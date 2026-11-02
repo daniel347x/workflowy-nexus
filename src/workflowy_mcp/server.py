@@ -10706,6 +10706,7 @@ async def _start_background_job(
 
     job_id = generic_jobs.new_generic_job_id(kind)
     store = generic_jobs.generic_job_store(_get_carto_jobs_base_dir())
+    invocation_id = current_invocation_id()
 
     _jobs[job_id] = {
         "job_id": job_id,
@@ -10716,7 +10717,7 @@ async def _start_background_job(
         "error": None,
         "started_at": datetime.utcnow().isoformat(),
         "finished_at": None,
-        "invocation_id": current_invocation_id(),
+        **({"invocation_id": invocation_id} if invocation_id is not None else {}),
         "_task": None,  # internal field, not exposed in status
         "_started": False,
         "_cancel_requested": False,

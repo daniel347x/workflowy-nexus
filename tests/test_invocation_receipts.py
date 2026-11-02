@@ -212,6 +212,18 @@ def test_concurrent_first_arrivals_and_identical_arguments_different_keys(tmp_pa
     asyncio.run(run())
 
 
+def test_recover_miss_while_running_has_zero_effect(tmp_path):
+    async def run():
+        controller()
+        app, effects, lookup = app_for(inv.InvocationStore(tmp_path, "account", "one"))
+        invocation = key()
+        result = await app.call_tool("anchor", args("point.capture", {"name": "must not exist"}, invocation=invocation, intent="recover"))
+        assert effects["nodes"] == [] and effects["calls"] == []
+        assert result.structured_content["error"]["code"] == "upstream_outcome_unknown"
+        assert invocation not in lookup._invocations and not lookup.store.path(invocation).exists()
+    asyncio.run(run())
+
+
 def test_read_safe_reexecutes_including_recover_without_storage(tmp_path):
     async def run():
         ctl = controller()
@@ -230,6 +242,11 @@ def test_read_safe_reexecutes_including_recover_without_storage(tmp_path):
 
 
 def test_registry_effects_not_family_names_decide_retention():
+    from workflowy_mcp import server
+    from workflowy_mcp.beacon_text import BeaconFindingsTextMiddleware
+    assert [type(item) for item in server.mcp.middleware] == [
+        inv.InvocationLookupMiddleware, lifecycle.DaemonLifecycleMiddleware,
+        inv.InvocationRetentionMiddleware, BeaconFindingsTextMiddleware]
     assert inv.is_read_safe("node", {"verb": "read"})
     assert inv.is_read_safe("anchor", {"verb": "dock.peek"})
     assert inv.is_read_safe("system", {"verb": "job.status"})

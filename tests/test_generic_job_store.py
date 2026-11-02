@@ -6,6 +6,7 @@ import json
 import os
 import re
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
 import pytest
 
@@ -194,7 +195,7 @@ def test_keyed_async_launch_replays_one_job_and_retains_origin(tmp_path):
                 calls.append(jid)
                 return {"success": True, "created": "one"}
             return await server._start_background_job("etch", {}, work)
-        invocation = "nxi1-" + str(__import__("uuid").uuid4())
+        invocation = "nxi1-" + str(uuid4())
         arguments = {"verb": "etch", "params": {"_nexus": {"protocol": 1, "invocation_id": invocation, "intent": "invoke"}}}
         first = await app.call_tool("node", arguments)
         jid = first.structured_content["job_id"]

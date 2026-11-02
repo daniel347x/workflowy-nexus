@@ -176,8 +176,8 @@ def test_clean_job_result_shape_unchanged(monkeypatch, tmp_path):
     assert job["status"] == "completed"
     assert job["result"] == {"success": True, "echo": 1}
     assert job["error"] is None
-    # P4 adds only the invocation origin and internal runner-start/cancel
-    # bookkeeping. The result and existing public fields remain unchanged.
+    # P4 adds only internal runner-start/cancel bookkeeping on this unkeyed
+    # path. The result and existing public fields remain unchanged.
     assert set(job) == {
         "job_id",
         "kind",
@@ -188,7 +188,6 @@ def test_clean_job_result_shape_unchanged(monkeypatch, tmp_path):
         "started_at",
         "finished_at",
         "_task",
-        "invocation_id",
         "_started",
         "_cancel_requested",
     }
