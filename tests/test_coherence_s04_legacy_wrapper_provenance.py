@@ -46,7 +46,6 @@ from coherence_harness import (
     s04_raise_barrier,
 )
 
-import workflowy_mcp.coherence.operation_cache as _opc
 from workflowy_mcp import server
 from workflowy_mcp.cache_render_spec import RenderProjectionSpec
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
@@ -350,8 +349,10 @@ def test_legacy_cache_derived_modal_read_clean_unchanged(tmp_path, monkeypatch):
 
 
 def test_optional_async_front_retains_internal_runner_recheck(tmp_path, monkeypatch):
+    """Hold after launch publication, before the independent barrier recheck."""
     _barrier_paths(tmp_path, monkeypatch, raise_barrier=False)
     _patch_client(monkeypatch, None)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: tmp_path / "jobs")
     server._jobs.clear()
     impl_calls: list = []
 
@@ -364,16 +365,17 @@ def test_optional_async_front_retains_internal_runner_recheck(tmp_path, monkeypa
 
     async def _scenario():
         release = asyncio.Event()
-        real_spawn = _opc.create_isolated_context_task
+        real_write = server.generic_jobs.GenericJobStore.write
 
-        def _holding_spawn(coro, *, name=None):
-            async def _held():
+        async def _holding_write(store, job):
+            await real_write(store, job)
+            if job["status"] == "running":
+                # Launch joins the runner's initial pending record. Holding
+                # the entire runner deadlocks launch against release below.
+                # The next state is still before the independent recheck.
                 await release.wait()
-                return await coro
 
-            return real_spawn(_held(), name=name)
-
-        _opc.create_isolated_context_task = _holding_spawn
+        monkeypatch.setattr(server.generic_jobs.GenericJobStore, "write", _holding_write)
         try:
             ack = await dispatch_operation(
                 registry,
@@ -399,9 +401,11 @@ def test_optional_async_front_retains_internal_runner_recheck(tmp_path, monkeypa
             await server._jobs[job_id]["_task"]
             return job_id
         finally:
-            _opc.create_isolated_context_task = real_spawn
+            release.set()
+            monkeypatch.setattr(server.generic_jobs.GenericJobStore, "write", real_write)
 
-    job_id = asyncio.run(_scenario())
+    # A broken fixture must fail locally rather than strand an xdist worker.
+    job_id = asyncio.run(asyncio.wait_for(_scenario(), timeout=10))
     assert impl_calls == []  # zero mutations through the optional-async front
     job = server._jobs[job_id]
     assert job["status"] == "failed"
