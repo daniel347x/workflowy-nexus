@@ -1,8 +1,9 @@
 # Windows NEXUS installation, start and update
 
-Restarting an installation and choosing new code are separate operations. The
-commands below live in this repository's `scripts` directory and run from
-PowerShell 7, not as administrator. No command prompts or restarts an MCP host.
+Cold start, install-only selection and planned replacement have distinct entry
+points. **Restart updates to newest main by default**; `-SameVersion` is the
+offline warm restart. The commands below run from PowerShell 7, not as
+administrator. No command prompts or restarts an MCP host.
 
 ## First adoption and explicit updates
 
@@ -44,13 +45,40 @@ deployment and resolving its unconstrained source anew reproduces those bytes.
 Keep the deployment directory for exact rollback. Install scratch/cache lives
 under this root too, separate from the ordinary uv cache and tool directory.
 
-## Restart the selected installation
+## Update and warm-restart, in one command
 
-For a planned restart, including while programs are running:
+To update to newest `main` and warm-restart, including while programs run:
 
 ```powershell
 & .\scripts\Restart-WorkflowyNexusDaemon.ps1
 ```
+
+To choose a commit (including rollback), or to restart the running version:
+
+```powershell
+& .\scripts\Restart-WorkflowyNexusDaemon.ps1 -Revision <short-or-full-commit-sha>
+& .\scripts\Restart-WorkflowyNexusDaemon.ps1 -SameVersion
+```
+
+The three forms are:
+
+- **No flags:** resolve newest `main` once and install/select it while the old
+  daemon still serves. An install/network failure restarts nothing; the error
+  names `-SameVersion` for an offline restart.
+- **`-Revision <commit>`:** resolve a short hash or full 40-hex SHA once, then
+  install/select that commit. Ambiguous or unknown prefixes fail with candidates
+  before any drain. An already-installed commit is reselected without
+  reinstalling; use this same form to roll back.
+- **`-SameVersion`:** restart the commit the answering daemon reports, even if a
+  later install-only update changed the selection. This reselects that installed
+  commit with **no installation or network**. If no daemon answers, use the
+  selected version. It works with GitHub unreachable.
+
+The script prints the from-commit and to-commit before draining. Every form then
+drains, waits and verifies the daemon against **that exact target commit**, under
+a new instance ID. Exit 0 is that guarantee, not just an open port.
+`-Revision` together with `-SameVersion` is an error and restarts nothing.
+There is no `-Update` flag. No form clears uv's cache.
 
 The command reads the existing broker bearer and daemon snapshot, opens an OS
 handle on that daemon's own PID, then requests its drain with the observed
@@ -86,6 +114,52 @@ The command uses `WORKFLOWY_BROKER_TOKEN`, else the existing per-user
 `WORKFLOWY_MCP_HTTP_DIAL_HOST`, `WORKFLOWY_MCP_HTTP_PORT` and
 `WORKFLOWY_MCP_HTTP_PATH` (defaults `127.0.0.1`, `8766`, `/mcp`). Deployment and
 API/config parameters are passed to the start entry point.
+
+### From an agent in WSL: detach, then read the files
+
+Do not pipe the long Windows restart command's output back into WSL. Use a
+short launcher that starts a separate PowerShell process with both output
+streams redirected to files. The wrapper records the command's exit status;
+the launcher PID is not the daemon PID and is not the success result.
+
+From WSL (adjust the repository path if installed elsewhere):
+
+```bash
+mkdir -p /mnt/c/tmp/nexus-restart
+rm -f /mnt/c/tmp/nexus-restart/exit-code.txt
+cat > /mnt/c/tmp/nexus-restart/run.ps1 <<'PS'
+$ErrorActionPreference = 'Stop'
+$code = 1
+try {
+    & 'E:\__daniel347x\__Dan_Root\__repos\workflowy-nexus-mcp-tools\scripts\Restart-WorkflowyNexusDaemon.ps1'
+    $code = $LASTEXITCODE
+} catch { Write-Output $_.Exception.Message }
+[IO.File]::WriteAllText('C:\tmp\nexus-restart\exit-code.txt', [string]$code)
+exit $code
+PS
+pwsh.exe -NoProfile -NonInteractive -Command \
+  '$p=Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -ArgumentList @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","C:\tmp\nexus-restart\run.ps1") -WindowStyle Hidden -RedirectStandardOutput "C:\tmp\nexus-restart\stdout.log" -RedirectStandardError "C:\tmp\nexus-restart\stderr.log" -PassThru; $p.Id'
+```
+
+That launcher returns immediately. To warm-restart without updating, add
+`-SameVersion` to the command in the wrapper. To pin or roll back, add
+`-Revision <short-or-full-commit-sha>`. Read progress and, after the command
+finishes, its status:
+
+```bash
+cat /mnt/c/tmp/nexus-restart/stdout.log
+cat /mnt/c/tmp/nexus-restart/stderr.log
+cat /mnt/c/tmp/nexus-restart/exit-code.txt
+```
+
+An absent `exit-code.txt` means the command has not reported completion. `0`
+means the old process exited and the reported new instance serves exactly the
+chosen commit; `1` means failure, explained in the logs. Do not infer completion
+from a dark port, a launcher exit or `phase: exiting`. Use a different run
+directory for concurrent invocations so their logs/status do not overwrite one
+another. The detached form is exercised by
+`tests/test_windows_restart_real.py` with private native Windows daemons,
+including accepted work and an idle GET/SSE stream.
 
 ## Start when no daemon is running
 
