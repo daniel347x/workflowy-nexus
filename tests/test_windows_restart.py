@@ -43,6 +43,9 @@ def test_windows_restart_contract():
         environment["NEXUS_RESTART_TEST_SCRATCH"] = subprocess.check_output(
             ["wslpath", "-w", scratch], text=True, timeout=10,
         ).strip()
+    if environment.get("NEXUS_RESTART_TEST_SCRATCH"):
+        environment["TEMP"] = environment["NEXUS_RESTART_TEST_SCRATCH"]
+        environment["TMP"] = environment["NEXUS_RESTART_TEST_SCRATCH"]
     result = subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness_path],
         capture_output=True, text=True, timeout=240, env=environment,

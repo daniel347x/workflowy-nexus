@@ -37,6 +37,9 @@ try {
     foreach ($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME')) {
         [Environment]::SetEnvironmentVariable($name, (Join-Path $Scratch $name), 'Process')
     }
+    $env:TEMP = Join-Path $Scratch 'temp'
+    $env:TMP = $env:TEMP
+    $null = New-Item -ItemType Directory -Force -Path $env:TEMP
     $env:WORKFLOWY_MCP_TEST_RUNTIME_DIR = Join-Path $Scratch 'runtime'
     $env:WORKFLOWY_LOG_DIR = Join-Path $Scratch 'logs'
     $env:WORKFLOWY_API_KEY = 'd2-native-fixture-never-connect'
