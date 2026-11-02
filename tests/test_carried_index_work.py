@@ -1,4 +1,4 @@
-"""Permanent carried-index work contract: I1-I4 phases, fenced by I5.
+"""Permanent carried-index work contract: I1-I4 and I6 phases, fenced by I5.
 
 All units use one instrumented reading of the published payload
 (``tests/carried_index_harness.py``): the CF-A01 frozen containers count the
@@ -28,7 +28,9 @@ search and depth-zero SCRY, including warm reads and exact/prefix/AP handles.
 The real M20 archive partition is separately attributed to I4, never stubbed.
 I3-T3 measures changed-only symbol extraction and the real snippet fronts;
 I4-T8 doubles the fallback footer/peek scenario, and I4-M20 compares both first
-and warm resolution plus archive patches. Every ordinary endpoint diff stays
+and warm resolution plus archive patches. I6 adds archive-including carries
+after writes, source-rank growth and a real archived read-write-read witness.
+Every ordinary endpoint diff stays
 pointer-only and is paid at most once per base/view pair; cache-hit accessor
 calls are not miscounted as fresh diffs. Times are recorded, never product caps.
 The complementary S03 construction rule and CF-189's three neutralizable
@@ -1190,6 +1192,295 @@ def test_wo1_real_snapshot_archived_point_read_record(
         with capsys.disabled():
             print("WO-1 real-data record: " + json.dumps(evidence, sort_keys=True))
         _wo1_assert_augmented_workers(evidence)
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
+# --- I6: archive-including carries, stable decoration and real-data witness ---
+def _i6_observe_overlay_work(monkeypatch, store):
+    """Bracket existing loop work; no production timing hook or alternate path.
+
+    The spread interval runs from the existing property's entry to the
+    constructor's post-init entry: both shallow spreads plus constructor
+    entry, excluding the test-only deep freeze. Times are recorded, not gated.
+    """
+    import time
+    from workflowy_mcp import archive_store as archives
+
+    record = {"decorated": 0, "overlay_for_ms": [], "spread_interval_ms": [],
+              "worker_waits_ms": [], "augmented_views": [], "overlay": None}
+    marked_name, overlay_for = archives._archive_marked_name, store.overlay_for
+    augmented = archives.ArchiveOverlay.augmented_view.fget
+    post_init, worker = cv.CacheView.__post_init__, ci._data_worker
+    constructing = []
+
+    def decorated(*args):
+        record["decorated"] += 1
+        return marked_name(*args)
+
+    def overlay(view):
+        started = time.perf_counter()
+        try:
+            result = overlay_for(view)
+            record["overlay"] = result
+            return result
+        finally:
+            record["overlay_for_ms"].append((time.perf_counter() - started) * 1000)
+
+    def compose(self):
+        cold = not self._augmented_holder
+        if cold:
+            constructing.append(time.perf_counter())
+        try:
+            view = augmented(self)
+            if cold:
+                record["augmented_views"].append(view)
+            return view
+        finally:
+            if cold:
+                constructing.pop()
+
+    def constructed(self):
+        if constructing:
+            record["spread_interval_ms"].append((time.perf_counter() - constructing[-1]) * 1000)
+        return post_init(self)
+
+    async def awaited(*args):
+        started = time.perf_counter()
+        try:
+            return await worker(*args)
+        finally:
+            record["worker_waits_ms"].append((time.perf_counter() - started) * 1000)
+
+    monkeypatch.setattr(archives, "_archive_marked_name", decorated)
+    monkeypatch.setattr(store, "overlay_for", overlay)
+    monkeypatch.setattr(archives.ArchiveOverlay, "augmented_view", property(compose))
+    monkeypatch.setattr(cv.CacheView, "__post_init__", constructed)
+    monkeypatch.setattr(ci, "_data_worker", awaited)
+    return record
+
+
+@pytest.mark.timing
+def test_i6_t6_archive_including_phases_and_rank_growth(
+    monkeypatch, isolated_registry, tmp_path, capsys,
+):
+    """E4: fixed archive corpus at doubled live size; CF-207 is recorded only."""
+    from carried_index_harness import I2_ROOT, i2_read_verb_rows
+    from test_archive_carried_index import ROOT as ARCHIVED_ROOT
+    from test_archive_store import _archive_bytes, _rec
+    from workflowy_mcp import archive_store as archives, server
+
+    (tmp_path / "fixed.json").write_bytes(_archive_bytes([
+        _rec(ARCHIVED_ROOT, "[ap:I6ARCH] Fixed archive", I2_ROOT),
+        *(_rec(f"a6a60000-0000-4000-8000-{index:012x}", "Archived child", ARCHIVED_ROOT)
+          for index in range(64)),
+    ], node_id=ARCHIVED_ROOT))
+    records = []
+    try:
+        for leaves in (30_000, 60_000):
+            reset_carried_baseline()
+            ci._ENTRIES.clear()
+            store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+            archives.set_archive_store_for_tests(store)
+            gauge = Meter()
+            with monkeypatch.context() as mp, gauge.active(mp):
+                current = [make_view(i2_read_verb_rows(leaves))]
+                live_note = server._read_live_node_note
+                _i2_read_environment(mp, gauge, current)
+                mp.setattr(server, "_read_live_node_note", live_note)
+                work = _wo1_observe_family_work(mp)
+                observed = _i6_observe_overlay_work(mp, store)
+
+                async def reads():
+                    include = await server.anchor(verb="dock.peek", params={
+                        "dock_handle": I2_ROOT, "include_archives": True, "detail": "full",
+                    })
+                    point = await server.anchor(verb="point.read", params={"node_handle": ARCHIVED_ROOT})
+                    assert include["success"] and isinstance(point, str) and "📦" in point
+                    return include, point
+
+                async def scenario():
+                    first = await reads()
+                    seeded = ci.counters_snapshot()
+                    current[0] = successor(current[0], {leaf_id(0): {"note": "I6 unrelated live write"}})
+                    gauge.reset()
+                    work["calls"].clear()
+                    work["sync_reads"].clear()
+                    observed["decorated"] = 0
+                    for key in ("overlay_for_ms", "spread_interval_ms", "worker_waits_ms", "augmented_views"):
+                        observed[key].clear()
+                    assert await reads() == first
+                    state = _assert_no_fresh_rebuilds(gauge, seeded)
+                    _wo1_assert_augmented_workers(work)
+                    assert observed["decorated"] == 0
+                    paid = _assert_pointer_only_diffs(gauge)
+                    augmented_ids = {id(view) for view in observed["augmented_views"]}
+                    paid_augmented = {pair for pair in paid if pair[1] in augmented_ids}
+                    assert len(paid_augmented) == len(augmented_ids) >= 1
+                    patch = gauge.phase_counts("patch")
+                    assert patch["row_iter"] == patch["map_iter"] == patch["account_copies"] == 0
+                    for name, counts in seeded.items():
+                        if counts.get("augmented_compositions"):
+                            assert state[name]["augmented_compositions"] == counts["augmented_compositions"] == 1
+                    return {"leaves": leaves, "patch": patch, "records_decorated": observed["decorated"],
+                            "paid_augmented_diffs": len(paid_augmented),
+                            "overlay_for_ms": observed["overlay_for_ms"],
+                            "two_spreads_to_post_init_ms": observed["spread_interval_ms"],
+                            "families": state}
+
+                records.append(asyncio.run(scenario()))
+        assert records[0]["patch"] == records[1]["patch"]
+
+        # O6: the same augmented lineage after 1,000 actual live creates.
+        # A small account isolates rank history from the doubling measurement;
+        # the fixed corpus is unchanged, labels are never reset or capped.
+        reset_carried_baseline()
+        ci._ENTRIES.clear()
+        store = archives.ArchiveStore(folder_provider=lambda: str(tmp_path))
+        archives.set_archive_store_for_tests(store)
+
+        async def rank_history():
+            live = make_view(i2_read_verb_rows(8))
+            await ci.index_facts_async(live, "archive")
+            target = store.overlay_for(live).augmented_view
+            await ci.index_facts_async(target, ci.TOPOLOGY)
+            for index in range(1_000):
+                live = make_view([*live.nodes_export["nodes"],
+                                  _rec(f"rank-add-{index}", "Created", f"rank-parent-{index}")])
+                await ci.index_facts_async(live, "archive")
+                target = store.overlay_for(live).augmented_view
+                facts = await ci.index_facts_async(target, ci.TOPOLOGY)
+            bits = max(max(abs(label.numerator).bit_length(), label.denominator.bit_length())
+                       for label in facts.source_ranks.values())
+            assert ci._FAMILIES[ci.TOPOLOGY].counters["augmented_compositions"] == 1
+            return {"augmented_carries": 1_000, "largest_source_rank_label_bits": bits,
+                    "ledger": "[ap:USEC6S]/CF-207", "limits_or_resets_added": False}
+
+        ranks = asyncio.run(rank_history())
+        with capsys.disabled():
+            print("I6-T6 archive phase record: " + json.dumps({"doubling": records, "rank_history": ranks}, sort_keys=True))
+    finally:
+        archives.set_archive_store_for_tests(None)
+
+
+@pytest.mark.timing
+def test_i6_t7_real_snapshot_read_write_read_witness(
+    monkeypatch, isolated_registry, capsys,
+):
+    """Git-frozen substitution uses this same cell, including the two old halves."""
+    import hashlib
+    import inspect
+    from pathlib import Path
+    import time
+    from workflowy_mcp import archive_store as archives, server
+
+    snapshot = Path("/mnt/c/tmp/mci-087/i2/snapshot.json")
+    corpus = Path("/mnt/c/tmp/mci-100/i4/corpus")
+    if not snapshot.is_file() or not corpus.is_dir():
+        pytest.skip("I6 read-only real snapshot/corpus evidence fixtures are not installed")
+    raw = snapshot.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == "8dc942e2e8a2f82cf130866d593b66425a66451430743109df284e3cd69150da"
+    data = json.loads(raw)
+    archived = "f3e0fb3b-af40-4853-9349-2a2e580d75d4"
+    store = archives.ArchiveStore(folder_provider=lambda: str(corpus))
+    archives.set_archive_store_for_tests(store)
+    try:
+        # When only the pre-I6 registry file is git-substituted, adapt its old
+        # registration signature in THIS witness, not production. Ignore the
+        # new lineage hint so the old live-base carry is actually measured,
+        # rather than stopping at an unrelated unexpected-keyword TypeError.
+        signature_adapter = "augmented" not in inspect.signature(ci.note_derived_view).parameters
+        if signature_adapter:
+            old_note = ci.note_derived_view
+
+            def note(view, *, base, augmented=False):
+                return old_note(view, base=base)
+
+            monkeypatch.setattr(ci, "note_derived_view", note)
+
+        payload = data["nodes_export"]
+        before = cv.CacheView.build(nodes_export=payload, epoch_number=data["epoch_number"],
+            epoch_id=data["epoch_id"], adopted_sequence=data.get("incorporated_through_seq") or 0,
+            account_scope_id=data.get("account_scope_id"), ownership="transferred")
+        ci.install_lineage_seed(payload, before, None)
+        archives.load_archive_facts(before)
+        current = [before]
+        live_note = server._read_live_node_note
+        _i2_read_environment(monkeypatch, Meter(), current)
+        monkeypatch.setattr(server, "_read_live_node_note", live_note)
+        work = _wo1_observe_family_work(monkeypatch)
+        observed = _i6_observe_overlay_work(monkeypatch, store)
+        changes_record = []
+        diff = ci.identity_order_diff
+
+        def observed_diff(base, target):
+            result = diff(base, target)
+            if ci._ENTRIES[id(target)].derived:
+                changes_record.append({"base": id(base), "target": id(target), "size": len(result),
+                    "adds": list(result.adds), "removes": list(result.removes),
+                    "replaced": list(result.replaced), "reordered": list(result.reordered)})
+            return result
+
+        monkeypatch.setattr(ci, "identity_order_diff", observed_diff)
+
+        async def read():
+            started = time.perf_counter()
+            answer = await server.anchor(verb="point.read", params={"node_handle": archived})
+            return answer, (time.perf_counter() - started) * 1000
+
+        async def scenario():
+            first, first_ms = await read()
+            first_overlay = observed["overlay"]
+            first_augmented = first_overlay.augmented_view
+            written = next(iter(before.nodes_by_id))
+            current[0] = successor(before, {written: {"note": "I6 ordinary unrelated live write"}})
+            work["calls"].clear()
+            work["sync_reads"].clear()
+            changes_record.clear()
+            observed["decorated"] = 0
+            for key in ("overlay_for_ms", "spread_interval_ms", "worker_waits_ms", "augmented_views"):
+                observed[key].clear()
+            second, elapsed_ms = await read()
+            overlay = observed["overlay"]
+            augmented = overlay.augmented_view
+            metrics = ci.installed_facts(augmented, "sizes")[archived].metrics()
+            expected = {"child_count": 10, "descendant_count": 6961,
+                        "self_bytes": 66, "subtree_bytes": 119402283}
+            assert metrics == expected
+            assert isinstance(second, str) and "📦" in second and " ▸10 · desc:6961 · self:66B · tree:113.9MiB" in second
+            calls, loop = work["calls"], work["loop_thread"]
+            evidence = {"snapshot_sha256": digest, "live_nodes": len(before.nodes_by_id),
+                "overlay_records": len(overlay.records), "target_metrics": metrics,
+                "first_read_ms": first_ms, "second_read_ms": elapsed_ms,
+                "overlay_for_ms": sum(observed["overlay_for_ms"]),
+                "two_spreads_to_post_init_ms": observed["spread_interval_ms"],
+                "augmented_callbacks_ms_workers": sum(call["ms"] for call in calls if call["augmented"] and call["thread"] != loop),
+                "augmented_callbacks_ms_loop": sum(call["ms"] for call in calls if call["augmented"] and call["thread"] == loop),
+                "residual_loop_ms": elapsed_ms - sum(observed["worker_waits_ms"]),
+                "records_decorated": observed["decorated"], "change_sets": changes_record,
+                "reply_bytes_equal": second.encode("utf-8") == first.encode("utf-8"),
+                "reply_sha256": hashlib.sha256(second.encode("utf-8")).hexdigest(),
+                "old_signature_adapter": signature_adapter,
+                "beside": {"commit": "86ab19b", "overlay_for_ms": 108.51,
+                    "augmented_callbacks_ms_workers": 8166.56, "augmented_callbacks_ms_loop": 0,
+                    "residual_loop_ms": 214.11, "R-A1_base_ms": 410}}
+            # Print BEFORE the structural assertions so each intended red
+            # substitution still records the same measurement and its cause.
+            with capsys.disabled():
+                print("I6-T7 real-data record: " + json.dumps(evidence, sort_keys=True))
+            assert evidence["reply_bytes_equal"]
+            assert observed["decorated"] == 0
+            assert changes_record
+            for changes in changes_record:
+                assert changes["base"] == id(first_augmented)
+                assert changes["target"] == id(augmented)
+                assert changes["size"] == 1 and changes["replaced"] == [written]
+                assert not changes["adds"] and not changes["removes"] and not changes["reordered"]
+            _wo1_assert_augmented_workers(work)
+            assert evidence["augmented_callbacks_ms_loop"] == 0
+
+        asyncio.run(scenario())
     finally:
         archives.set_archive_store_for_tests(None)
 
