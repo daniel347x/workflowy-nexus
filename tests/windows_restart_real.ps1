@@ -123,6 +123,8 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     # An update-only selection can differ from the actual running installation.
     # SameVersion must put A back without installing or contacting a source.
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'), ($records['b'] | ConvertTo-Json))
+    $versions = (& $records['a'].interpreter -I -c 'import importlib.metadata,json; print(json.dumps({p:importlib.metadata.version(p) for p in ("fastmcp","mcp","uvicorn","sse-starlette")}))') | ConvertFrom-Json
+    Assert ($LASTEXITCODE -eq 0) 'native framework inventory failed'
     $starter = Start-Process -FilePath $records['a'].interpreter -ArgumentList @('-I','-m','workflowy_mcp','--transport','http') `
         -WorkingDirectory $Scratch -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Scratch 'old.stdout.log') `
         -RedirectStandardError (Join-Path $Scratch 'old.stderr.log') -PassThru
@@ -176,7 +178,7 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     $null = $successorProcess.Handle
     Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq ('b'*40)) 'guaranteed update did not serve the selected commit'
     Assert ($after.instance_id -ne $before.instance_id) 'the answering instance is not new'
-    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; same_version_exited=$sameProcess.HasExited } | ConvertTo-Json -Depth 20))
+    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; same_version_exited=$sameProcess.HasExited; framework_versions=$versions } | ConvertTo-Json -Depth 20))
     Write-Output 'native detached restart: PASS'
     $exitCode = 0
 } catch {
