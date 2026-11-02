@@ -306,6 +306,10 @@ def test_i4_irrelevant_write_and_queries_flat_at_account_doubling(corpus, monkey
         for family in ci._FAMILIES.values():
             family.base = None
             family.augmented_base = None
+        # I6 carries decoration across live views too. Reset the ONE holder
+        # with the registry so both account sizes measure the same cold query,
+        # not a cold 30k composition against a warm 60k composition.
+        store._overlay_slot = None
         gauge = Meter()
         with monkeypatch.context() as mp, gauge.active(mp):
             before = make_view([*account_rows(leaves), _rec("parent")])
