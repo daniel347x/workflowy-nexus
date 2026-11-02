@@ -101,8 +101,9 @@ skips the writer guard. `workflowy-mcp` with no transport selector runs the stdi
 
 A newly installed, replacement-capable native shim compares installed identity
 in the existing attach negotiation and automatically drains/replaces an older
-daemon from that shim's own installation. Admitted work finishes; long bulk
-jobs stop only at a safe file-group boundary. The drain bound is at least an
+daemon from that shim's own installation. Admitted whole jobs finish, including
+long bulk jobs, finalizers and deliveries; there is no restart-induced boundary
+stop. The drain bound is at least an
 hour and can only be lengthened: expiry cancels the restart attempt, not work,
 and the old daemon resumes serving. Older or unorderable shims warn and attach.
 An editable/dirty source identity cannot order same-version source releases.

@@ -355,7 +355,9 @@ def test_scripts_and_guard_environment_contract():
 
 
 def test_documentation_describes_delivered_n06_guard_and_handshake():
+    """Keep the guard/handshake and managed finish-whole/cache-repair docs current."""
     readme = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    prose = " ".join(readme.split())
     config = (ROOT / "CONFIG_REFERENCE.md").read_text(encoding="utf-8")
     assert "<jobs_root>/.coherence/<32-hex account>/writer.lock" in readme
     assert "FATAL: another Workflowy full server already holds '{lock_path}'." in readme
@@ -365,7 +367,11 @@ def test_documentation_describes_delivered_n06_guard_and_handshake():
     assert "running old shim never fetches" in readme
     assert "upstream_outcome_unknown" in readme and "not retryable" in readme
     assert "Linux-process WSL shim" in readme and "Windows-side shim" in readme
-    assert "separate maintenance" in readme and "without a cache clear" in readme
+    assert "Admitted whole jobs finish" in prose
+    assert "no restart-induced boundary stop" in prose
+    assert "Cache clearing is separate old-archive repair" in prose
+    assert "without uv/Git/network resolution" in prose
+    assert "[deployment](DEPLOYMENT.md)" in readme
     assert "WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1" in config
     assert "exact value `1`" in config and "never the writer guard" in config
     assert "whole account coherence artifact set" in config
