@@ -275,6 +275,8 @@ def _job_capability_offenders(sources):
     Thin Python/data callees of those workers are traversed as well. Dynamic
     process selection is independently rejected by X01; C06 supplies the
     substantive per-entry empty-Context/real-work witness for all table rows.
+    Only the exact durable generic-job cancellation branch is exempt from
+    CARTO's cooperative-stop policy, never another branch or the whole owner.
     """
     import ast
     from collections import defaultdict
@@ -357,16 +359,20 @@ def _job_capability_offenders(sources):
             continue
         noncarto_calls = set()
         if key[0] == "src/workflowy_mcp/server.py" and key[2] == "_system_job_cancel_impl":
-            # Precisely the unchanged non-CARTO registry branch is outside the
-            # cooperative CARTO policy. No whole-function cancel exemption.
+            # P4's exact non-CARTO branch lets an unstarted runner enter its
+            # own terminalizer; it still has no CARTO cancellation authority.
+            # No whole-function cancel exemption.
             expected = ast.parse('''if job is not None:
     task = job.get("_task")
     if task is None:
         return {"success": False, "error": "Job has no associated task (cannot cancel)."}
-    if task.done():
+    if task.done() or job.get("finished_at") is not None:
         return {"success": False, "error": "Job already completed."}
     job["status"] = "cancelling"
-    task.cancel()
+    if job.get("_started", True):
+        task.cancel()
+    else:
+        job["_cancel_requested"] = True
     return {"success": True, "job_id": job_id, "status": "cancelling"}
 ''').body[0]
             for branch in function.body:
@@ -473,6 +479,33 @@ def test_job_capability_fence_rejects_each_forbidden_edge(body):
     body = "\n".join("    " + line if index == 0 else line for index, line in enumerate(body.splitlines()))
     source = "async def refresh_file_node_beacons(client, task, publisher, view):\n" + body + "\n"
     assert _job_capability_offenders({"src/workflowy_mcp/client/api_client_nexus.py": source}), "forbidden job capability escaped the fence"
+
+
+@pytest.mark.parametrize("fault", [None, "other_owner", "extra_cancel", "changed_branch"])
+def test_generic_cancel_exception_stays_exact_and_owner_scoped(fault):
+    """The P4 branch passes; unrelated or broadened raw cancellation does not."""
+    import ast
+    import textwrap
+
+    relative = "src/workflowy_mcp/server.py"
+    tree = ast.parse((scanner.REPO / relative).read_text(encoding="utf-8"))
+    owner = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                 and node.name == "_system_job_cancel_impl")
+    branch = next(node for node in owner.body if isinstance(node, ast.If)
+                  and ast.unparse(node.test) == "job is not None")
+    source = ("async def _system_job_cancel_impl(job_id):\n"
+              + textwrap.indent(ast.unparse(branch), "    ") + "\n")
+    if fault == "other_owner":
+        source = source.replace("_system_job_cancel_impl", "_run_carto_job")
+    elif fault == "extra_cancel":
+        source += "    task.cancel()\n"
+    elif fault == "changed_branch":
+        source = source.replace("if job.get('_started', True):", "if True:")
+    offenders = _job_capability_offenders({relative: source})
+    if fault is None:
+        assert offenders == []
+    else:
+        assert any("noncooperative job stop" in row[2] for row in offenders), offenders
 
 
 _MEMORY_FINALIZERS = {
