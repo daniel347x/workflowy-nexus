@@ -346,25 +346,22 @@ def test_async_job_recheck_terminates_with_zero_mutations(monkeypatch, tmp_path)
     server._jobs.clear()
     mutated: list[str] = []
 
-    import workflowy_mcp.coherence.operation_cache as _opc
-
     release: asyncio.Event
 
     async def _scenario():
         nonlocal release
         release = asyncio.Event()
 
-        real_spawn = _opc.create_isolated_context_task
+        real_write = server.generic_jobs.GenericJobStore.write
 
-        def _holding_spawn(coro, *, name=None):
-            async def _held():
+        async def _holding_write(store, job):
+            await real_write(store, job)
+            if job["status"] == "running":
                 await release.wait()
-                return await coro
 
-            return real_spawn(_held(), name=name)
-
-        # Hold the dispatched runner until the barrier is durably raised.
-        _opc.create_isolated_context_task = _holding_spawn
+        # P4 joins the initial pending record before the launch reply. Hold
+        # its next state before the body/admission recheck, not before entry.
+        server.generic_jobs.GenericJobStore.write = _holding_write
         try:
             ack = await server._start_background_job("etch", {}, _factory)
             # Enqueue-clean, then dirty BEFORE the dispatched operation runs.
@@ -372,7 +369,7 @@ def test_async_job_recheck_terminates_with_zero_mutations(monkeypatch, tmp_path)
             release.set()
             await server._jobs[ack["job_id"]]["_task"]
         finally:
-            _opc.create_isolated_context_task = real_spawn
+            server.generic_jobs.GenericJobStore.write = real_write
         return ack
 
     async def _factory(_job_id):

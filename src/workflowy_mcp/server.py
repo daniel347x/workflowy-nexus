@@ -10694,7 +10694,7 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 #   role=_start_background_job: durable generic job front and admitted task handoff,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
 #   kind=ast,
-#   comment=Assigns a globally unique id and keeps live task authority in the existing registry; the admitted runner persists each state and its complete terminal answer before release while retaining cache/admission rechecks and honest user cancellation.,
+#   comment=Assigns a globally unique id and joins the runner's initial record before the launch reply; the admitted child persists each state and its complete terminal answer before release while retaining live task authority cache/admission rechecks and honest user cancellation.,
 # ]
 async def _start_background_job(
     kind: str,
@@ -10707,6 +10707,7 @@ async def _start_background_job(
     job_id = generic_jobs.new_generic_job_id(kind)
     store = generic_jobs.generic_job_store(_get_carto_jobs_base_dir())
     invocation_id = current_invocation_id()
+    launch_recorded = asyncio.Event()
 
     _jobs[job_id] = {
         "job_id": job_id,
@@ -10739,6 +10740,7 @@ async def _start_background_job(
             if _jobs[job_id]["_cancel_requested"]:
                 raise asyncio.CancelledError
             await persist()  # pending, written by the runner, never a payload
+            launch_recorded.set()
             _jobs[job_id]["status"] = "running"
             await persist()
             # S03 §7.1: an async job is a NEW operation — it establishes its
@@ -10782,6 +10784,7 @@ async def _start_background_job(
         finally:
             _jobs[job_id]["finished_at"] = datetime.utcnow().isoformat()
             await persist()  # still inside the admitted child, before release
+            launch_recorded.set()
 
     from .coherence.operation_cache import create_isolated_context_task
 
@@ -10792,6 +10795,7 @@ async def _start_background_job(
     if controller is not None:
         controller.track_background_task(task, f"job:{kind}")
 
+    await launch_recorded.wait()
     return {
         "success": True,
         "job_id": job_id,

@@ -67,6 +67,8 @@ def test_runner_persists_each_state_and_full_terminal_answer(tmp_path, monkeypat
             return {"success": True, "ledger": [{"handle": "created"}], "job_id": job_id}
         launch = await server._start_background_job(kind, {"private": "never persist"}, work)
         jid = launch["job_id"]
+        # The initial record is already on disk when the launch is answered.
+        assert (tmp_path / ".generic-jobs" / f"{jid}.json").exists()
         await server._jobs[jid]["_task"]
         await ctl.join_work()
         assert states == ["pending", "running", "completed"]
@@ -106,7 +108,7 @@ def test_foreign_nonterminal_projection_is_lazy_no_rewrite_or_resume(tmp_path):
 
 
 @pytest.mark.parametrize("early", [True, False])
-def test_cancel_before_or_during_runner_records_cancelled(tmp_path, early):
+def test_cancel_before_or_during_runner_records_cancelled(tmp_path, monkeypatch, early):
     async def run():
         began = asyncio.Event()
         called = []
@@ -114,12 +116,30 @@ def test_cancel_before_or_during_runner_records_cancelled(tmp_path, early):
             called.append(jid)
             began.set()
             await asyncio.Event().wait()
-        ack = await server._start_background_job("etch", {}, work)
-        jid = ack["job_id"]
-        if not early:
+        if early:
+            from workflowy_mcp.coherence import operation_cache
+            release, scheduled = asyncio.Event(), asyncio.Event()
+            real_spawn = operation_cache.create_isolated_context_task
+            def held(coro, *, name=None):
+                async def body():
+                    await release.wait()
+                    return await coro
+                task = real_spawn(body(), name=name)
+                scheduled.set()
+                return task
+            monkeypatch.setattr(operation_cache, "create_isolated_context_task", held)
+            launch = asyncio.create_task(server._start_background_job("etch", {}, work))
+            await asyncio.wait_for(scheduled.wait(), 15)
+            jid = next(iter(server._jobs))
+        else:
+            ack = await server._start_background_job("etch", {}, work)
+            jid = ack["job_id"]
             await asyncio.wait_for(began.wait(), 15)
         result = await server._system_job_cancel_impl(jid)
         assert result["status"] == "cancelling"
+        if early:
+            release.set()
+            assert (await asyncio.wait_for(launch, 15))["job_id"] == jid
         await server._jobs[jid]["_task"]
         stored = await jobs.generic_job_store().lookup(jid)
         assert stored["status"] == "cancelled" and stored["finished_at"]

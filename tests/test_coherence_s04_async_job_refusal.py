@@ -27,7 +27,6 @@ from coherence_harness import (
     s04_raise_barrier,
 )
 
-import workflowy_mcp.coherence.operation_cache as _opc
 from workflowy_mcp import server
 
 _SECOND_ACTOR_BARRIER_DRIVER = r"""
@@ -71,16 +70,17 @@ def _run_interrupted_job(monkeypatch, tmp_path, *, second_actor_subprocess: bool
 
     async def _scenario():
         release = asyncio.Event()
-        real_spawn = _opc.create_isolated_context_task
+        real_write = server.generic_jobs.GenericJobStore.write
 
-        def _holding_spawn(coro, *, name=None):
-            async def _held():
+        async def _holding_write(store, job):
+            await real_write(store, job)
+            if job["status"] == "running":
+                # Launch now joins the runner's initial pending record.
+                # Hold the next runner state, before the admission recheck,
+                # rather than preventing the runner from entering at all.
                 await release.wait()
-                return await coro
 
-            return real_spawn(_held(), name=name)
-
-        _opc.create_isolated_context_task = _holding_spawn
+        server.generic_jobs.GenericJobStore.write = _holding_write
         try:
             ack = await server._start_background_job("etch", {}, _factory)
             if second_actor_subprocess:
@@ -99,7 +99,7 @@ def _run_interrupted_job(monkeypatch, tmp_path, *, second_actor_subprocess: bool
             release.set()
             await server._jobs[ack["job_id"]]["_task"]
         finally:
-            _opc.create_isolated_context_task = real_spawn
+            server.generic_jobs.GenericJobStore.write = real_write
         return ack
 
     ack = asyncio.run(_scenario())

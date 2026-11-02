@@ -244,9 +244,10 @@ def test_read_safe_reexecutes_including_recover_without_storage(tmp_path):
 def test_registry_effects_not_family_names_decide_retention():
     from workflowy_mcp import server
     from workflowy_mcp.beacon_text import BeaconFindingsTextMiddleware
+    from fastmcp.server.middleware.dereference import DereferenceRefsMiddleware
     assert [type(item) for item in server.mcp.middleware] == [
         inv.InvocationLookupMiddleware, lifecycle.DaemonLifecycleMiddleware,
-        inv.InvocationRetentionMiddleware, BeaconFindingsTextMiddleware]
+        inv.InvocationRetentionMiddleware, BeaconFindingsTextMiddleware, DereferenceRefsMiddleware]
     assert inv.is_read_safe("node", {"verb": "read"})
     assert inv.is_read_safe("anchor", {"verb": "dock.peek"})
     assert inv.is_read_safe("system", {"verb": "job.status"})

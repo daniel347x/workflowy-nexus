@@ -693,7 +693,8 @@ completion or region release**; the daemon's live hold/task state remains author
 Generic async jobs (etch, purge and merge) use `<kind>-<uuid4.hex>` ids, never
 a per-process counter. Their runner persists status and complete result/error
 records in `<jobs_root>/.generic-jobs/<job_id>.json`, including the originating
-invocation id when keyed, but never the payload, task or locks. Terminal writes
+invocation id when keyed, but never the payload, task or locks. The launch joins
+the runner's initial record write before returning its id. Terminal writes
 finish inside the admitted child. Polling an old id reads its own record after
 restart. An unfinished record from another daemon instance is reported lazily
 as `failed`, `error_kind:"daemon_restarted"`, `outcome:"unknown"`,
