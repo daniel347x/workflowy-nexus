@@ -10258,7 +10258,12 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         # started bodies and independently scheduled continuations ARE counted.
         _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
         log_event("Detached CARTO job watcher task created", "LIFESPAN")
-        if await asyncio.to_thread(drained_record.is_file):
+        try:
+            after_drain = await asyncio.to_thread(drained_record.is_file)
+        except OSError as exc:
+            log_event(f"Cannot inspect drained record; serving the warm-start cache: {exc}", "WARN")
+            after_drain = False
+        if after_drain:
             async def refresh_before_serving():
                 await _request_nodes_export_cache_refresh_async(
                     "previous daemon drained", source="daemon-startup",

@@ -1401,6 +1401,14 @@ def test_real_old_daemon_to_new_shim_overlay_drains_write_exits_and_respawns(mon
                 upgraded = await new_hosts.enter_async_context(Client(transport, mode="legacy", timeout=0, init_timeout=SETUP_WAIT))
                 public = upgraded.initialize_result.meta[DAEMON_META_KEY]
                 assert public["commit"] == "b" * 40 and public["identity_kind"] == "git"
+                # Initialize remains available while a planned successor refreshes.
+                # Await RUNNING rather than treating a listening STARTING peer as
+                # permission to dispatch work (which correctly gets not_sent).
+                async with httpx.AsyncClient(headers={"Authorization": "Bearer n06-fake-broker-token"}) as progress:
+                    deadline = asyncio.get_running_loop().time() + SETUP_WAIT
+                    while (await progress.get(url + "/_nexus/drain")).json()["phase"] == "starting":
+                        assert asyncio.get_running_loop().time() < deadline
+                        await asyncio.sleep(0.02)
                 result = await upgraded.call_tool_mcp("n06_test_write", {"value": f"next-{index}"})
                 assert not result.is_error and result.structured_content == {"value": f"next-{index}", "commit": "b" * 40}
                 return public

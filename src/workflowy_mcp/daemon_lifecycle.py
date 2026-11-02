@@ -317,6 +317,12 @@ class DaemonLifecycle:
     def set_exit_callback(self, callback: Callable[[], None]) -> None:
         self._exit_callback = callback
 
+    # @beacon[
+    #   id=daemon-lifecycle@successor-start,
+    #   slice_labels=nexus-loading-flow,nexus--daemon,
+    #   kind=ast,
+    #   comment=Keeps successor admission STARTING through its one refresh and marker consumption; a failed refresh logs and admits the ordinary warm cache without retry or refusal.,
+    # ]
     async def start_after_drain(self, refresh: Callable[[], Awaitable[None]]) -> None:
         """One successor refresh while admission stays closed; failure keeps warm start."""
         try:
@@ -325,7 +331,8 @@ class DaemonLifecycle:
             print(f"WARNING: post-drain startup refresh failed; serving the warm-start cache: {exc}", file=sys.stderr)
         finally:
             try:
-                await asyncio.to_thread(self.drained_record_path.unlink, missing_ok=True)
+                if self.drained_record_path is not None:
+                    await asyncio.to_thread(self.drained_record_path.unlink, missing_ok=True)
             except Exception as exc:
                 print(f"WARNING: could not consume the drained record: {exc}", file=sys.stderr)
         self.start()
@@ -335,7 +342,7 @@ class DaemonLifecycle:
         return {
             "protocol": IDENTITY_PROTOCOL, **identity.source_payload(),
             "identity_kind": identity.identity_kind, "platform": identity.platform,
-            "hostname": identity.hostname, "instance_id": identity.instance_id, "pid": os.getpid(),
+            "hostname": identity.hostname, "instance_id": identity.instance_id,
             "phase": self.phase,
             "drain_timeout_s": self._attempt.bound if self.phase in {"draining", "exiting"} and self._attempt else self.drain_timeout_s,
             "restart_path": self.restart_path,
@@ -575,6 +582,12 @@ class DaemonLifecycle:
                          "daemon": self.metadata(), "warnings": [warning.payload() for warning in warnings]}
         return self._begin_drain(target, requested, warnings)
 
+    # @beacon[
+    #   id=daemon-lifecycle@operator-drain,
+    #   slice_labels=nexus-loading-flow,nexus--daemon,
+    #   kind=ast,
+    #   comment=Accepts an operator drain under the expected-instance compare and shares the shim attempt cut coordinator and deadline; no newer-version condition or work cancellation.,
+    # ]
     def request_drain(self, body: Any) -> tuple[int, dict[str, Any]]:
         """Operator drain: the existing bearer and instance compare, no version test."""
         parsed = _parse_drain_request(body)

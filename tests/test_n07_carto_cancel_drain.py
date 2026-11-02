@@ -456,6 +456,13 @@ async def test_planned_drain_finishes_each_whole_job_kind(real_job_environment, 
     from workflowy_mcp.daemon_identity import InstalledIdentity
     env = real_job_environment
     env.controller.identity = InstalledIdentity("1.0.1", "a" * 40, 10, "git", "linux", "test-host", "a" * 32)
+    if os.environ.get("D2_TEST_MUTATION") == "boundary-stop":
+        coordinate = type(env.controller)._coordinate_restart
+        async def boundary_stop(ctl, attempt):
+            for callback, _task in list(ctl._job_stops.values()):
+                callback(attempt.restart_id)
+            return await coordinate(ctl, attempt)
+        monkeypatch.setattr(type(env.controller), "_coordinate_restart", boundary_stop)
     exits = []
     env.controller.set_exit_callback(lambda: exits.append("exit"))
     entered, release = asyncio.Event(), asyncio.Event()
