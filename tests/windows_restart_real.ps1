@@ -5,6 +5,7 @@ param([string]$SourceRoot, [string]$NativePython, [string]$Scratch)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $null = New-Item -ItemType Directory -Force -Path $Scratch
+[IO.File]::WriteAllText((Join-Path $Scratch 'controller-pid.txt'), [string]$PID)
 $exitCode = 1
 $oldProcess = $null
 $successorProcess = $null

@@ -118,8 +118,8 @@ API/config parameters are passed to the start entry point.
 ### From an agent in WSL: detach, then read the files
 
 Do not pipe the long Windows restart command's output back into WSL. Use a
-short launcher that starts a separate PowerShell process with both output
-streams redirected to files. The wrapper records the command's exit status;
+short CIM launcher that starts a separate Windows process with all three
+standard streams redirected to files. The wrapper records the command's exit status;
 the launcher PID is not the daemon PID and is not the success result.
 
 From WSL (adjust the repository path if installed elsewhere):
@@ -138,11 +138,20 @@ try {
 [IO.File]::WriteAllText('C:\tmp\nexus-restart\exit-code.txt', [string]$code)
 exit $code
 PS
-pwsh.exe -NoProfile -NonInteractive -Command \
-  '$p=Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -ArgumentList @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","C:\tmp\nexus-restart\run.ps1") -WindowStyle Hidden -RedirectStandardOutput "C:\tmp\nexus-restart\stdout.log" -RedirectStandardError "C:\tmp\nexus-restart\stderr.log" -RedirectStandardInput "C:\tmp\nexus-restart\stdin.txt" -PassThru; $p.Id' < /dev/null
+pwsh.exe -NoProfile -NonInteractive -Command '
+$run="C:\tmp\nexus-restart"
+$exe=Join-Path $PSHOME "pwsh.exe"
+$line="{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}" -f [char]34,$env:ComSpec,$exe,"$run\run.ps1","$run\stdout.log","$run\stderr.log","$run\stdin.txt"
+$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$line}
+if($r.ReturnValue -ne 0){throw "Process creation failed: $($r.ReturnValue)"}
+$r.ProcessId
+' < /dev/null
 ```
 
-That launcher returns immediately. To warm-restart without updating, add
+That launcher returns immediately; it uses Windows' existing process-creation
+interface, not a new service. `Start-Process` with redirected streams kept its
+calling PowerShell alive in the WSL qualification, so it is not the documented
+detachment form. To warm-restart without updating, add
 `-SameVersion` to the command in the wrapper. To pin or roll back, add
 `-Revision <short-or-full-commit-sha>`. Read progress and, after the command
 finishes, its status:

@@ -1,4 +1,4 @@
-"""Run the documented short WSL launcher against real isolated Windows daemons."""
+"""Run the documented detached CIM launcher against real Windows daemons."""
 from __future__ import annotations
 
 import json
@@ -21,7 +21,7 @@ def _windows(path: Path) -> str:
 #   role=test_windows_detached_restart_update_real_daemon: native detached command proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Executes the documented short Start-Process launcher with file-only long output against private native Windows old and successor daemons; verifies update identity actual process exit and an accepted job with idle SSE.,
+#   comment=Executes the documented short CIM launcher with file-only long output against private native Windows old and successor daemons; verifies update identity actual process exit and an accepted job with idle SSE.,
 # ]
 def test_windows_detached_restart_update_real_daemon():
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
@@ -34,20 +34,23 @@ def test_windows_detached_restart_update_real_daemon():
         pytest.skip("PowerShell 7 Windows executable unavailable")
     scratch = Path(base) / ("native-detached-" + uuid4().hex)
     scratch.mkdir(parents=True)
-    script = _windows(Path(__file__).with_name("windows_restart_real.ps1"))
+    shutil.copy2(Path(__file__).with_name("windows_restart_real.ps1"), scratch / "run.ps1")
+    script = _windows(scratch / "run.ps1")
     target = _windows(scratch)
     (scratch / "stdin.txt").write_text("")
     quote = lambda value: "'" + value.replace("'", "''") + "'"
-    # Start-Process returns immediately; only its PID is returned to WSL.
-    # The long Windows command owns log files, never WSL stdout/stderr pipes.
+    # CIM creates the process outside the WSL launcher's handle tree. cmd owns
+    # the three file redirections; no parent PowerShell reader/pump stays alive.
     arguments = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
                  "-SourceRoot", source, "-NativePython", native, "-Scratch", target]
-    array = ",".join(quote('"' + arg + '"') for arg in arguments)
-    command = (f"$p=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @({array}) "
-               f"-WindowStyle Hidden -RedirectStandardOutput {quote(target + '/stdout.log')} "
-               f"-RedirectStandardError {quote(target + '/stderr.log')} "
-               f"-RedirectStandardInput {quote(target + '/stdin.txt')} -PassThru; "
-               f"[IO.File]::WriteAllText({quote(target + '/launcher-pid.txt')},[string]$p.Id); $p.Id")
+    argument_line = " ".join('"' + arg + '"' for arg in arguments)
+    command = ("$exe=Join-Path $PSHOME 'pwsh.exe'; "
+               "$line='\"'+$env:ComSpec+'\" /d /s /c \"\"'+$exe+'\" '+"
+               f"{quote(argument_line)}+' >\"'+{quote(target + '/stdout.log')}+'\" 2>\"'+"
+               f"{quote(target + '/stderr.log')}+'\" <\"'+{quote(target + '/stdin.txt')}+'\"\"'; "
+               "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$line}; "
+               "if($r.ReturnValue -ne 0){throw \"Process creation failed: $($r.ReturnValue)\"}; "
+               f"[IO.File]::WriteAllText({quote(target + '/launcher-pid.txt')},[string]$r.ProcessId); $r.ProcessId")
     try:
         launched = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", command],
                                   stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20)
@@ -76,6 +79,7 @@ def test_windows_detached_restart_update_real_daemon():
                        "$t=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()/1000.0; "
                        "if($p.Path -in @($r.executable,$r.base_executable) -and [Math]::Abs($t-$r.created_at) -lt 1)"
                        "{Stop-Process -Id $p.Id -Force}}catch{}}}; "
+                       f"$c={quote(target + '/controller-pid.txt')}; if(Test-Path $c){{Stop-Process -Id ([int](Get-Content $c)) -Force -ErrorAction SilentlyContinue}}; "
                        f"Stop-Process -Id {int(launched.stdout.strip())} -Force -ErrorAction SilentlyContinue")
             subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", cleanup],
                            text=True, capture_output=True, timeout=20)
