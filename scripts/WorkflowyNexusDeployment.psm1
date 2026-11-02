@@ -380,6 +380,53 @@ function Test-NexusListener([string]$DialHost, [int]$Port) {
     finally { $client.Dispose() }
 }
 
+function Read-NexusFirewallEvidence([int]$Port) {
+    # Isolate potentially slow CIM/NetSecurity reads. Eight seconds bounds only
+    # this optional observation, never daemon startup/work or its result.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = Join-Path $PSHOME 'pwsh.exe'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            (Join-Path $PSScriptRoot 'Read-WorkflowyNexusFirewall.ps1'), '-Port', [string]$Port)) {
+        $info.ArgumentList.Add($argument)
+    }
+    $reader = [Diagnostics.Process]::new()
+    $reader.StartInfo = $info
+    try {
+        $null = $reader.Start()
+        $stdout = $reader.StandardOutput.ReadToEndAsync()
+        $stderr = $reader.StandardError.ReadToEndAsync()
+        if (-not $reader.WaitForExit(8000)) {
+            # Only the exact owned read-only child, never the daemon or broker.
+            try { $reader.Kill() } catch { }
+            return [pscustomobject]@{ state = 'unknown' }
+        }
+        if ($reader.ExitCode -ne 0) { return [pscustomobject]@{ state = 'unknown' } }
+        return ($stdout.GetAwaiter().GetResult() | ConvertFrom-Json)
+    } catch { return [pscustomobject]@{ state = 'unknown' } }
+    finally { $reader.Dispose() }
+}
+
+function Write-NexusWslAccessNotice([int]$Port) {
+    try {
+        $evidence = Read-NexusFirewallEvidence $Port
+        if ($evidence.state -in @('allowed', 'loopback')) { return }
+        $line = if ($evidence.state -eq 'blocked') {
+            "NEXUS: Windows Firewall may be blocking WSL agents; on the Windows desktop, click Allow on Python's network prompt."
+        } else {
+            "NEXUS: WSL access is unknown (no standing Allow or firewall evidence unavailable); check the Windows desktop for Python's network prompt and click Allow."
+        }
+    } catch {
+        $line = "NEXUS: WSL access is unknown (firewall evidence unavailable); check the Windows desktop for Python's network prompt and click Allow."
+    }
+    # Host output reaches the existing detached stdout log; success-pipeline
+    # output would be swallowed by the start entry point's $null assignment.
+    Write-Host $line
+}
+
 function Start-NexusSelectedDeployment([string]$DeploymentRoot, [string]$ApiKey,
     [string]$NexusConfig, [string]$DesktopConfigPath, [switch]$DryRun) {
     $deployment = Get-NexusSelectedDeployment $DeploymentRoot
@@ -393,6 +440,7 @@ function Start-NexusSelectedDeployment([string]$DeploymentRoot, [string]$ApiKey,
     if ($DryRun) { Write-Host '(dry run: nothing started)'; return $deployment }
     if (Test-NexusListener $dialHost $port) {
         Write-Host "A listener already answers on ${dialHost}:$port. Nothing started; no version change requested."
+        Write-NexusWslAccessNotice $port
         return $deployment
     }
     $saved = @{}
@@ -415,6 +463,7 @@ function Start-NexusSelectedDeployment([string]$DeploymentRoot, [string]$ApiKey,
         Start-Sleep -Milliseconds 250
     }
     Write-Host "NEXUS listener ready on ${dialHost}:$port (started pid $($child.Id))."
+    Write-NexusWslAccessNotice $port
     return $deployment
 }
 

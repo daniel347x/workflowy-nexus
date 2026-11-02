@@ -18,6 +18,8 @@ try {
     & $module {
         param($scratch)
         function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+        $script:firewallReads = 0
+        function Read-NexusFirewallEvidence { $script:firewallReads++; return [pscustomobject]@{ state = 'allowed' } }
         $sha = 'e7615123aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         $root = Join-Path $scratch 'deployment root'
         $directory = Join-Path $root "deploy\$sha"
@@ -199,6 +201,7 @@ try {
         function Invoke-NexusTool { throw 'Start unexpectedly invoked git/uv' }
 
         # Start calls the selected interpreter directly and never uses source.
+        Assert ($script:firewallReads -eq 0) 'install/get/offline reselection read firewall rules'
         $script:probes = 0
         $script:spawned = 0
         function Test-NexusListener { $script:probes++; return ($script:probes -ge 3) }

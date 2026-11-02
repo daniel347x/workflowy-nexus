@@ -66,8 +66,31 @@ venvs/packages are built; `selected.json` stays schema v1 and its
 paths. The first daemon start from this stable path raises one Allow prompt, so
 Dan must be at the desktop for that cold activation. Later commit updates keep
 the same listening image path and raise none. A deliberate Python version
-change means a new path and one new Allow. These commands do not inspect,
-create, change or remove firewall rules.
+change means a new path and one new Allow. Start (including the start step of
+Restart) makes one read-only, bounded observation of the actual listening image
+and its enabled inbound Public-profile TCP rules. It creates, changes and
+removes no firewall rule.
+
+**Symptom:** WSL calls can time out while the start says the listener is ready,
+because Windows does not filter loopback. Look on the Windows desktop for
+Python's Allow prompt, possibly behind other windows, and click **Allow**. A
+start with image-level Block evidence prints one plain line saying WSL agents
+may be blocked and naming that action. Unreadable/slow evidence or no standing
+Allow prints one line saying access is **unknown**; a standing broad Allow or
+loopback-only listener prints nothing extra. This is application-rule evidence,
+not an end-to-end WSL connectivity proof. It does not gate startup, change exit
+codes, retry, or wait for a click.
+
+Windows can add its Query User Block about two seconds after bind. The notice
+does not depend on that rule appearing: a new image with no standing Allow is
+already unknown, so it reports then, without a sleep or repeated check. The
+same one-shot check runs when start leaves an existing listener alone, using
+that listener's actual image rather than the selected installation's path.
+Dry-run, Update, Get and offline reselection perform no firewall observation.
+The optional read is bounded at eight seconds and failure only changes that
+informational line; it adds no timeout to daemon work or the restart protocol.
+In the detached CIM form below, the line is in `stdout.log`, not just a visible
+console window.
 
 ## Update and warm-restart, in one command
 
