@@ -14,6 +14,13 @@ import subprocess
 import pytest
 
 
+# @beacon[
+#   id=deployment@test-windows-contract,
+#   role=test_windows_deployment_contract: isolated Windows deployment regression entrypoint,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
+#   kind=ast,
+#   comment=Runs the actual PowerShell deployment contract against scratch configs and mocked installs and starts; never touches live hosts.,
+# ]
 def test_windows_deployment_contract():
     powershell = shutil.which("pwsh.exe") or shutil.which("pwsh")
     if not powershell:
