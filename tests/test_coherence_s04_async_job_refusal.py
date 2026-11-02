@@ -176,7 +176,8 @@ def test_clean_job_result_shape_unchanged(monkeypatch, tmp_path):
     assert job["status"] == "completed"
     assert job["result"] == {"success": True, "echo": 1}
     assert job["error"] is None
-    # The exact pre-fix key set — nothing added on the success path.
+    # P4 adds only the invocation origin and internal runner-start/cancel
+    # bookkeeping. The result and existing public fields remain unchanged.
     assert set(job) == {
         "job_id",
         "kind",
@@ -187,6 +188,9 @@ def test_clean_job_result_shape_unchanged(monkeypatch, tmp_path):
         "started_at",
         "finished_at",
         "_task",
+        "invocation_id",
+        "_started",
+        "_cancel_requested",
     }
     status = asyncio.run(server._system_job_status_impl(job_id=ack["job_id"]))
     assert status["status"] == "completed"

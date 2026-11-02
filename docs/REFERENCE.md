@@ -130,6 +130,46 @@ If a connection ends after forwarding, `upstream_outcome_unknown` is not retryab
 the shim did not resend it. Read back the affected state before deciding whether
 to issue a new call."
 
+### Logical invocation receipts
+
+Initialize advertises `_meta["workflowy-nexus/invocation"] = {"protocol":1}`.
+Clients that see it can add this transport carrier inside a tool's `params`
+(an object or JSON-object string); the tool never receives `_nexus`:
+
+```json
+{"verb":"append_note","params":{"node_handle":"…","text":"once","_nexus":{"protocol":1,"invocation_id":"nxi1-550e8400-e29b-41d4-a716-446655440000","intent":"invoke"}}}
+```
+
+Mint a UUIDv4 once for each intentional invocation. Keep that key for a
+transport retry; identical intentional calls use different keys. `invoke`
+starts a missing invocation; `recover` only looks it up. A completed call
+returns its original full answer, including failures, partial ledgers, handles
+and job ids. A running duplicate joins that call. Lookups and joins work during
+a drain, without admitting another body. Replays never reread input files.
+The result's `_meta["workflowy-nexus/invocation"]` carries `protocol`,
+`invocation_id`, `state:"completed"`, `replayed` and `retained`.
+
+Retention is per verb's declared effects: read-safe verbs (pure reads, renders,
+modal pushes and artifact writes) execute on every arrival, even `recover`, and
+have no retained receipt. Other keyed calls retain their full MCP answer at
+`<jobs_root>/.invocations/<account_scope>/<invocation_id>.json`, durably before
+their admitted work releases. Reads use that exact path, with no startup load
+or scan. Retention is indefinite; job-history clearing does not remove it.
+
+`restarting` means `outcome:"not_sent"`, includes the key, and leaves it free
+for an `invoke` retry. A conflicting call under an existing key gets
+`invocation_key_conflict`, `outcome:"not_sent"`; the original is unchanged.
+A missing/corrupt recovery receipt gets `upstream_outcome_unknown`,
+`outcome:"unknown"`, `retryable:false`, `recovery:"read_back_before_retry"`:
+reconcile rather than blindly execute again. A failed receipt write preserves
+the first reply with `retained:false`; later recovery is unknown. This is
+terminal-answer retention, not crash-time upstream intent or replay.
+
+Unkeyed calls keep their existing behavior. Key only toward an advertising
+daemon. A rollback daemon's `forbidden_parameter` on `_nexus` precedes handler
+execution: stop keying it and resend unkeyed. JSON-RPC and session ids are not
+invocation ids.
+
 ## Claude Code large tool results
 
 Every published tool in both registration profiles declares
@@ -649,6 +689,19 @@ values available whole in the detail view. Unknown view values are served with
 archives/deletes history, refreshes caches, edits claims or changes the
 lifecycle. **Terminal status does not prove actual task
 completion or region release**; the daemon's live hold/task state remains authoritative.
+
+Generic async jobs (etch, purge and merge) use `<kind>-<uuid4.hex>` ids, never
+a per-process counter. Their runner persists status and complete result/error
+records in `<jobs_root>/.generic-jobs/<job_id>.json`, including the originating
+invocation id when keyed, but never the payload, task or locks. Terminal writes
+finish inside the admitted child. Polling an old id reads its own record after
+restart. An unfinished record from another daemon instance is reported lazily
+as `failed`, `error_kind:"daemon_restarted"`, `outcome:"unknown"`,
+`recovery:"reconcile"`; it is not resumed or rewritten. The default inventory
+still lists active live work, not disk-only generic history; saved generic ids
+remain directly readable indefinitely. Cancellation keeps live-task authority
+and the runner records `cancelled`. Cartographer history cleanup does not
+remove generic records or invocation receipts.
 
 `system(verb="job.clear_history", params={})` runs the same cleanup core as
 the widget's **Clear job history** button, with no options or age window.

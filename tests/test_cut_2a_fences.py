@@ -1283,7 +1283,9 @@ BASE_PINS = {
     "server:algorithm:_execute_carto_job": "7a0bf477f780fe6d7019f1bb342c2f4060eb076fbd04581d8a9cddcb32efb10a",
     # JR1 current algorithms: exact detail assembly admissions, not exemptions.
     "server:algorithm:_project_carto_job_status": "875682deda705919a7e8af04914deb0385f145788e1419fa5eaf09bf03f96d0e",
-    "server:algorithm:_system_job_status_impl": "70febb1b9845b6c1c3a40f1cd03a15c901449a6bf248a86df8a9c35b781b98d5",
+    # Restart-safe D4: the exact-id persisted generic branch only; the same
+    # independent damage cell still protects the entire current algorithm.
+    "server:algorithm:_system_job_status_impl": "810680ea563ce3de657bcf81cd93a29a1aa4ba48738ff633fc15a45796cff665",
     # JR2 current algorithms: the readers, the poll, the GC, the one-job
     # detail handler, the legacy front, and (G4 C1) the one exit door plus the
     # strict saved-record read. Measured at each program's own tree; each keeps
@@ -1300,7 +1302,9 @@ BASE_PINS = {
     "server:algorithm:_scan_carto_job_files": "25f4fc2fbf4c008d8b6cd6e9f3ab65b539ca60fd9a26919e74bc044ded36465e",
     "server:algorithm:_scan_carto_job_files_async": "b7d6f640052fa0371f339f4212693237a57096421e3c478f6e0e225ab8421f52",
     "server:algorithm:_scan_carto_job_inventory_locked": "ce4fd2bc15b5e4a74989e333648f04bd6fe62c0f77f86325ed71ad9b47a431ca",
-    "server:algorithm:_start_background_job": "d52221d289417fe0f135cc38336137289266b43cb4491ee461b1a575f415ee91",
+    # Restart-safe D4: UUID identities and runner-owned durable transitions;
+    # re-pin the named algorithm, never exempt it or rehash the remainder.
+    "server:algorithm:_start_background_job": "6b74dee881e5b5ddba5a1bf24fd14d89575e149e5a1a2a2ea7008a36b442ac62",
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
     "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",

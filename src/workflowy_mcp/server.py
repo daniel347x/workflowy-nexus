@@ -117,6 +117,8 @@ from .config import (
     setup_logging,
 )
 from . import server_bootstrap, daemon_lifecycle
+from . import generic_jobs
+from .invocations import InvocationLookupMiddleware, InvocationRetentionMiddleware, current_invocation_id
 from .carto_job_runtime import (
     CartoJobContext, CartoJobControl, CartoJobSpec, CartoFinalObligation, carto_job_scope,
     current_carto_job_context, run_carto_cpu,
@@ -10340,7 +10342,7 @@ mcp = FastMCP(
     version="1.0.1",
     instructions=_SERVER_INSTRUCTIONS,
     lifespan=lifespan,
-    middleware=[daemon_lifecycle.DaemonLifecycleMiddleware(), BeaconFindingsTextMiddleware()],
+    middleware=[InvocationLookupMiddleware(), daemon_lifecycle.DaemonLifecycleMiddleware(), InvocationRetentionMiddleware(), BeaconFindingsTextMiddleware()],
 )
 
 
@@ -10689,22 +10691,21 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
 # @beacon[
 #   id=daemon-lifecycle@background-job,
-#   role=_start_background_job: existing in-memory job front and admitted task handoff,
+#   role=_start_background_job: durable generic job front and admitted task handoff,
 #   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
 #   kind=ast,
-#   comment=Keeps the existing generic job registry and cache/admission recheck; an independent admitted child retains result/finalization through drain, and user CancelledError is recorded cancelled rather than failed.,
+#   comment=Assigns a globally unique id and keeps live task authority in the existing registry; the admitted runner persists each state and its complete terminal answer before release while retaining cache/admission rechecks and honest user cancellation.,
 # ]
 async def _start_background_job(
     kind: str,
     payload: dict[str, Any],
     coro_factory: Callable[[str], Awaitable[dict]],
 ) -> dict:
-    """Launch an existing generic job, retaining task/finally and honest cancellation."""
-    global _job_counter, _jobs
+    """Launch a UUID generic job; its admitted runner owns durable terminalization."""
+    global _jobs
 
-    async with _job_lock:
-        _job_counter += 1
-        job_id = f"{kind}-{_job_counter}"
+    job_id = generic_jobs.new_generic_job_id(kind)
+    store = generic_jobs.generic_job_store(_get_carto_jobs_base_dir())
 
     _jobs[job_id] = {
         "job_id": job_id,
@@ -10715,14 +10716,30 @@ async def _start_background_job(
         "error": None,
         "started_at": datetime.utcnow().isoformat(),
         "finished_at": None,
+        "invocation_id": current_invocation_id(),
         "_task": None,  # internal field, not exposed in status
+        "_started": False,
+        "_cancel_requested": False,
     }
+
+    async def persist() -> None:
+        try:
+            await store.write(_jobs[job_id])
+        except Exception as exc:
+            # Presentation storage failure must not discard accepted work or
+            # replace its real result. The live task/record remains authority.
+            log_event(f"Cannot persist generic job {job_id}: {type(exc).__name__}: {exc}", "JOBS")
 
     async def runner() -> None:
         from .coherence.errors import CoherenceBarrierActiveError
 
         try:
+            _jobs[job_id]["_started"] = True
+            if _jobs[job_id]["_cancel_requested"]:
+                raise asyncio.CancelledError
+            await persist()  # pending, written by the runner, never a payload
             _jobs[job_id]["status"] = "running"
+            await persist()
             # S03 §7.1: an async job is a NEW operation — it establishes its
             # own adoption boundary (never inherits the spawner's pinned
             # generation; the spawn below runs through the isolated-context
@@ -10763,6 +10780,7 @@ async def _start_background_job(
             _jobs[job_id]["status"] = "failed"
         finally:
             _jobs[job_id]["finished_at"] = datetime.utcnow().isoformat()
+            await persist()  # still inside the admitted child, before release
 
     from .coherence.operation_cache import create_isolated_context_task
 
@@ -13858,7 +13876,7 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=Lists cached heads with bounded annotations or reads only one job off-loop; summary is the default and explicit evidence views page under 512 KiB. Only its own proof is captured, including failed terminal writes.,
+#   comment=Lists active live jobs and cached Cartographer heads or reads one job off-loop; generic UUID records survive restart and lazily expose abandoned outcomes while existing summary/detail paging and final proofs stay intact.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
@@ -13897,9 +13915,15 @@ async def _system_job_status_impl(
     job = _jobs.get(job_id)
     if job:
         # Do not expose internal task handle
-        snapshot = MappingProxyType({k: v for k, v in job.items() if k not in ("payload", "_task")})
+        snapshot = MappingProxyType({k: v for k, v in job.items() if k != "payload" and not k.startswith("_")})
         return await run_carto_cpu("job-status-memory", _project_carto_job_status,
                                   (snapshot,), (), job_id=job_id, options=options)
+
+    # Exact-id generic receipts precede Cartographer history, without a sweep.
+    stored = await generic_jobs.lookup_generic_job(carto_jobs_base, job_id)
+    if stored is not None:
+        return await run_carto_cpu("job-status-generic", _project_carto_job_status,
+                                  (MappingProxyType(stored),), (), job_id=job_id, options=options)
 
     # Check CARTO_REFRESH jobs (JSON-based)
     # Capture before the scan's first await: its own loop projection observes
@@ -13914,7 +13938,7 @@ async def _system_job_status_impl(
 #   role=⚡ mcp_cancel_job(job_id: str),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Registered task/control is stop authority even with missing or forged JSON. Historical/startup-abandoned rows are not live tasks; pending cancellation is explicit and no PID is signalled.,
+#   comment=Registered task/control remains stop authority and generic cancellation is terminalized durably by its runner; disk-only generic or Cartographer records are history rather than live tasks and no PID is signalled.,
 # ]
 async def _system_job_cancel_impl(
     job_id: str,
@@ -13956,11 +13980,22 @@ async def _system_job_cancel_impl(
         task = job.get("_task")
         if task is None:
             return {"success": False, "error": "Job has no associated task (cannot cancel)."}
-        if task.done():
+        if task.done() or job.get("finished_at") is not None:
             return {"success": False, "error": "Job already completed."}
         job["status"] = "cancelling"
-        task.cancel()
+        if job.get("_started", True):
+            task.cancel()
+        else:
+            # A cancellation before the coroutine's first turn must still
+            # enter its own finally and durably record cancelled.
+            job["_cancel_requested"] = True
         return {"success": True, "job_id": job_id, "status": "cancelling"}
+
+    stored = await generic_jobs.lookup_generic_job(base_dir, job_id)
+    if stored is not None:
+        return {"success": False, "job_id": job_id, "error": "Job already completed.",
+                "status": stored["status"], **{key: stored[key] for key in
+                ("error_kind", "outcome", "recovery") if key in stored}}
 
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
 

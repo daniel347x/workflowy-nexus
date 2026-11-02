@@ -199,6 +199,22 @@ def test_memory_detail_keeps_original_redaction_and_does_not_scan(monkeypatch):
     scan.assert_not_called()
 
 
+def test_persisted_generic_id_precedes_carto_and_projects_restart_lazily(tmp_path, monkeypatch):
+    from workflowy_mcp import generic_jobs
+    scan, _ = setup(monkeypatch, directory=str(tmp_path))
+    monkeypatch.setattr(generic_jobs, "storage_identity", lambda: (tmp_path, "account", "new"))
+    store = generic_jobs.GenericJobStore(tmp_path, "account", "old")
+    jid = generic_jobs.new_generic_job_id("etch")
+    asyncio.run(store.write({"job_id": jid, "kind": "etch", "status": "running", "result": {"partial": ["keep"]}}))
+    before = store.path(jid).read_bytes()
+    result = dispatch({"job_id": jid, "view": "detail"})
+    assert result["job_id"] == jid and result["status"] == "failed"
+    assert result["error_kind"] == "daemon_restarted" and result["outcome"] == "unknown"
+    assert result["recovery"] == "reconcile" and result["result"] == {"partial": ["keep"]}
+    scan.assert_not_called()
+    assert store.path(jid).read_bytes() == before
+
+
 def test_unknown_id_retains_existing_failure(monkeypatch):
     setup(monkeypatch)
     result = dispatch({"job_id": "unknown"})

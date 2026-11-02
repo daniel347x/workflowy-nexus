@@ -279,6 +279,44 @@ def test_real_proxy_negotiation_and_steady_calls_add_no_identity_request_or_comp
     asyncio.run(run())
 
 
+def test_invocation_carrier_and_receipt_pass_through_real_shim(monkeypatch, isolated_environment, tmp_path):
+    from uuid import uuid4
+    from workflowy_mcp import invocations as inv
+    async def run():
+        value = state(isolated_environment)
+        ctl = lifecycle.DaemonLifecycle(identity=identity())
+        ctl.start()
+        lifecycle.set_active_lifecycle(ctl)
+        store = inv.InvocationStore(tmp_path, "account", "old")
+        upstream = FastMCP("keyed", middleware=[inv.InvocationLookupMiddleware(store, read_safe=lambda *a: False),
+                                                lifecycle.DaemonLifecycleMiddleware(), inv.InvocationRetentionMiddleware()])
+        effects = []
+        @upstream.tool
+        async def anchor(verb: str, params: dict) -> dict:
+            assert "_nexus" not in params
+            effects.append(params["name"])
+            return {"handle": "created-once", "ledger": [{"acknowledged": True}]}
+        async def reachable(**kwargs):
+            pass
+        monkeypatch.setattr(value, "ensure_reachable", reachable)
+        proxy = FastMCPProxy(client_factory=lambda: shim.HandshakingProxyClient(upstream, attach_state=value, timeout=0),
+                             identity="upstream", middleware=[shim.ShimOutcomeMiddleware(value)], provider_error_strategy="raise")
+        invocation = "nxi1-" + str(uuid4())
+        arguments = {"verb": "point.capture", "params": {"name": "once", "_nexus": {
+            "protocol": 1, "invocation_id": invocation, "intent": "invoke"}}}
+        async with Client(proxy, mode="legacy") as downstream:
+            assert downstream.initialize_result.meta[inv.INVOCATION_META_KEY] == {"protocol": 1}
+            first = await downstream.call_tool_mcp("anchor", arguments)
+            ctl.phase = "draining"
+            arguments["params"]["_nexus"]["intent"] = "recover"
+            replay = await downstream.call_tool_mcp("anchor", arguments)
+            assert first.structured_content == replay.structured_content
+            assert first.content == replay.content and effects == ["once"]
+            assert replay.meta[inv.INVOCATION_META_KEY]["replayed"] is True
+            assert replay.meta[inv.INVOCATION_META_KEY]["invocation_id"] == invocation
+    asyncio.run(run())
+
+
 def test_outcome_middleware_preserves_pre_forward_and_unknown_fields(isolated_environment):
     async def run():
         value = state(isolated_environment)
