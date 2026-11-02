@@ -109,7 +109,13 @@ An editable/dirty source identity cannot order same-version source releases.
 A Linux-process WSL shim, or a shim with different/missing host/OS affinity,
 warns and keeps forwarding; it never stops or locally spawns that peer. Use the
 Windows-side shim to upgrade a Windows daemon. A running old shim never fetches
-latest. There is no in-process full-server fallback and no forwarded-call replay.
+latest. For the managed Windows deployment, choose code explicitly with
+`scripts\Update-WorkflowyNexus.ps1 -Revision <full-sha|main>`; it installs/warms
+and selects without restarting. `scripts\Start-WorkflowyNexusDaemon.ps1` then
+starts that fixed interpreter directly after the old process exits, without
+uv/Git/network resolution. Host launch entries are aligned during update; see
+[deployment](DEPLOYMENT.md), including the separate legacy TypingMind saved
+entry. There is no in-process full-server fallback and no forwarded-call replay.
 
 During a pause, new calls get typed `restarting`, `outcome:not_sent`, and
 `retry_after` (30 seconds while draining, 1 while exiting), with zero handler
@@ -135,10 +141,11 @@ execution, results, or the server's existing read guards. Claude Code's native
 larger reads need explicit windows or artifacts.
 
 Deployment requires the pushed daemon code and a fresh client tool catalog.
-Install/start the new native shim; N06 drains and replaces an older daemon
-automatically. The first pre-handshake activation is coordinated on Windows with
-Dan, upgrading shim and daemon together without a cache clear. Cache clearing is
-separate maintenance and still requires all users of that archive to have exited.
+Install/select the chosen native environment explicitly, then start it through
+the operator restart routine. Selection alone stops nothing. Native shims retain
+their install-aware N06 negotiation; merely opening a host must not resolve a
+different unpinned installation. Cache clearing is separate old-archive repair
+and still requires all users of that archive to have exited.
 Because `tools/list`
 changes, refresh/restart catalog-caching clients (including OpenCode when idle)
 and use a new Claude process. Verify every listed tool's serialized `_meta`,

@@ -25,10 +25,16 @@
 #        marker. Reparse points are removed LINK-ONLY, never recursively --
 #        recursing through a junction can destroy the TARGET's contents.
 #
-# Usage:
-#   1. Fully stop every MCP host and detached Workflowy/CARTO worker.
-#   2. Run this script.
-#   3. Restart the MCP host(s).
+# Optional repair of OLD uvx cache entries only; NOT an update or restart step.
+# Selected deployments live at %LOCALAPPDATA%\workflowy-nexus\deploy\<sha> and
+# are outside this sweep. Start-WorkflowyNexusDaemon.ps1 runs that installation
+# directly; Update-WorkflowyNexus.ps1 -Revision <SHA|main> selects an update
+# without restarting. See docs/DEPLOYMENT.md.
+#
+# Usage for old-cache repair:
+#   1. Let archive users finish, then stop the hosts/daemon/broker using it.
+#   2. Run this script only if that cached build needs repair.
+#   3. Use Start-WorkflowyNexusDaemon.ps1 for the selected deployment.
 #
 # Safe when nothing is found: prints a yellow notice and exits 0.
 

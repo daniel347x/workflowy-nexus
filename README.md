@@ -269,21 +269,29 @@ NEXUS for Workflowy 3.54.0 runs in Chrome (Manifest V3).
 
 **You need** Python 3.10 or newer, [uv](https://docs.astral.sh/uv/), Chrome, and a Workflowy account with its API key.
 
-**1 · The MCP server.** For hosts that launch stdio servers, the entry looks like this:
+**1 · The MCP server.** On Windows, install a chosen commit once from PowerShell:
+
+```powershell
+& .\scripts\Update-WorkflowyNexus.ps1 -Revision main
+```
+
+`main` is resolved once to its full SHA. This installs and selects a private Python/dependency environment; it **does not restart** a running daemon. Existing Claude Desktop and Windows Claude Code stdio entries are pointed at that environment. A first installation uses the same command. For a new stdio host, use the selected `shim_executable` from `scripts\Get-WorkflowyNexusDeployment.ps1 -AsJson`, for example:
 
 ```json
 {
   "mcpServers": {
     "workflowy": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git", "workflowy-mcp"],
+      "command": "C:\\Users\\<you>\\AppData\\Local\\workflowy-nexus\\deploy\\<full-sha>\\venv\\Scripts\\workflowy-mcp-shim.exe",
+      "args": [],
       "env": { "WORKFLOWY_API_KEY": "<your Workflowy API key>" }
     }
   }
 }
 ```
 
-`workflowy-mcp` starts the NEXUS daemon on first use and attaches every later session to it. Hosts that speak HTTP connect to `http://127.0.0.1:8766/mcp` instead, presenting the shared token from step 2 as a bearer token. Ready-made setup lines for Claude Code, OpenCode and Claude Desktop are planned.
+The shim starts its installed daemon on first use and attaches every later session to it. Hosts that speak HTTP connect to `http://127.0.0.1:8766/mcp` instead, presenting the shared token from step 2 as a bearer token. Native macOS/Linux installations can use `uvx --from git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git@<full-sha> workflowy-mcp`; that pins NEXUS, but a fresh uv resolution does not freeze all dependencies like the Windows deployment does.
+
+**Restart versus update.** Once the old daemon process has exited, `scripts\Start-WorkflowyNexusDaemon.ps1` starts the selected interpreter directly and returns when its listener answers. It never runs uv/git or fetches code; clearing uv's cache does not affect the installation. To update, run `Update-WorkflowyNexus.ps1 -Revision <full-sha>` (or `main`); to roll back, run it with a previously installed SHA. Both select the installation for the next start without stopping anything. These launcher commands do not themselves drain accepted work. See [deployment details](docs/DEPLOYMENT.md), including legacy TypingMind launch sources.
 
 **2 · The extension.** In Chrome, open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose the repository's `workflowy-glimpse-cache/` folder. Then paste the shared token on the extension's Options page. The daemon creates the token on first start, at `%LOCALAPPDATA%\workflowy-mcp\broker_token` on Windows and `~/.config/workflowy-mcp/broker_token` elsewhere (or under `$XDG_CONFIG_HOME`); or set `WORKFLOWY_BROKER_TOKEN` yourself. Open Workflowy: the rail appears at the right edge, and its dot lights up when it is linked to the daemon.
 
