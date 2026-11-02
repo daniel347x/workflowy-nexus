@@ -127,6 +127,7 @@ From WSL (adjust the repository path if installed elsewhere):
 ```bash
 mkdir -p /mnt/c/tmp/nexus-restart
 rm -f /mnt/c/tmp/nexus-restart/exit-code.txt
+: > /mnt/c/tmp/nexus-restart/stdin.txt
 cat > /mnt/c/tmp/nexus-restart/run.ps1 <<'PS'
 $ErrorActionPreference = 'Stop'
 $code = 1
@@ -138,7 +139,7 @@ try {
 exit $code
 PS
 pwsh.exe -NoProfile -NonInteractive -Command \
-  '$p=Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -ArgumentList @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","C:\tmp\nexus-restart\run.ps1") -WindowStyle Hidden -RedirectStandardOutput "C:\tmp\nexus-restart\stdout.log" -RedirectStandardError "C:\tmp\nexus-restart\stderr.log" -PassThru; $p.Id'
+  '$p=Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -ArgumentList @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","C:\tmp\nexus-restart\run.ps1") -WindowStyle Hidden -RedirectStandardOutput "C:\tmp\nexus-restart\stdout.log" -RedirectStandardError "C:\tmp\nexus-restart\stderr.log" -RedirectStandardInput "C:\tmp\nexus-restart\stdin.txt" -PassThru; $p.Id' < /dev/null
 ```
 
 That launcher returns immediately. To warm-restart without updating, add

@@ -37,9 +37,15 @@ def test_windows_restart_contract():
         ).strip()
     else:
         harness_path = str(harness)
+    environment = os.environ.copy()
+    scratch = environment.get("NEXUS_RESTART_TEST_SCRATCH", "")
+    if os.name != "nt" and scratch.startswith("/"):
+        environment["NEXUS_RESTART_TEST_SCRATCH"] = subprocess.check_output(
+            ["wslpath", "-w", scratch], text=True, timeout=10,
+        ).strip()
     result = subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness_path],
-        capture_output=True, text=True, timeout=240,
+        capture_output=True, text=True, timeout=240, env=environment,
     )
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     assert "restart contract: PASS" in result.stdout

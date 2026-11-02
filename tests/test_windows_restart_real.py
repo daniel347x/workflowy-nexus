@@ -36,6 +36,7 @@ def test_windows_detached_restart_update_real_daemon():
     scratch.mkdir(parents=True)
     script = _windows(Path(__file__).with_name("windows_restart_real.ps1"))
     target = _windows(scratch)
+    (scratch / "stdin.txt").write_text("")
     quote = lambda value: "'" + value.replace("'", "''") + "'"
     # Start-Process returns immediately; only its PID is returned to WSL.
     # The long Windows command owns log files, never WSL stdout/stderr pipes.
@@ -44,9 +45,15 @@ def test_windows_detached_restart_update_real_daemon():
     array = ",".join(quote('"' + arg + '"') for arg in arguments)
     command = (f"$p=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @({array}) "
                f"-WindowStyle Hidden -RedirectStandardOutput {quote(target + '/stdout.log')} "
-               f"-RedirectStandardError {quote(target + '/stderr.log')} -PassThru; $p.Id")
-    launched = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", command],
-                              text=True, capture_output=True, timeout=20)
+               f"-RedirectStandardError {quote(target + '/stderr.log')} "
+               f"-RedirectStandardInput {quote(target + '/stdin.txt')} -PassThru; "
+               f"[IO.File]::WriteAllText({quote(target + '/launcher-pid.txt')},[string]$p.Id); $p.Id")
+    try:
+        launched = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", command],
+                                  stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        (scratch / "release-job").write_text("release")
+        raise
     assert launched.returncode == 0 and launched.stdout.strip().isdigit(), launched.stderr
     # Keep the fixture's admitted long job held until the operator drain is
     # actually underway. Its progress is in the daemon's control state, not a
