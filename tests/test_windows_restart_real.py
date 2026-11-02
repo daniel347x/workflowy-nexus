@@ -18,6 +18,7 @@ def _windows(path: Path) -> str:
 
 # @beacon[
 #   id=restart-safe@windows-detached-proof,
+#   role=test_windows_detached_restart_update_real_daemon: native detached command proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
 #   comment=Executes the documented short Start-Process launcher with file-only long output against private native Windows old and successor daemons; verifies update identity actual process exit and an accepted job with idle SSE.,

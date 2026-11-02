@@ -319,6 +319,7 @@ class DaemonLifecycle:
 
     # @beacon[
     #   id=daemon-lifecycle@successor-start,
+    #   role=DaemonLifecycle.start_after_drain: one successor refresh before admission,
     #   slice_labels=nexus-loading-flow,nexus--daemon,
     #   kind=ast,
     #   comment=Keeps successor admission STARTING through its one refresh and marker consumption; a failed refresh logs and admits the ordinary warm cache without retry or refusal.,
@@ -584,6 +585,7 @@ class DaemonLifecycle:
 
     # @beacon[
     #   id=daemon-lifecycle@operator-drain,
+    #   role=DaemonLifecycle.request_drain: operator admission cut and shared drain attempt,
     #   slice_labels=nexus-loading-flow,nexus--daemon,
     #   kind=ast,
     #   comment=Accepts an operator drain under the expected-instance compare and shares the shim attempt cut coordinator and deadline; no newer-version condition or work cancellation.,

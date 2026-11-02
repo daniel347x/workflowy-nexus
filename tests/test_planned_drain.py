@@ -310,6 +310,7 @@ if '--transport' in sys.argv and 'http' in sys.argv:
 
 # @beacon[
 #   id=restart-safe@real-idle-sse-exit-proof,
+#   role=test_real_daemon_operator_drain_finishes_job_and_exits_with_idle_get_sse: process-death witness,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
 #   comment=Real package and Uvicorn process keeps a stateful idle GET SSE open while an accepted async job drains; requires whole completion durable marker then actual process exit without closing the client first.,
