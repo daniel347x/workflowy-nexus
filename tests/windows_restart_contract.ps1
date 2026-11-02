@@ -478,6 +478,17 @@ try {
     Add-HttpResponse 200 (New-Snapshot -Instance 'wrong-legacy' -DaemonPid $null -Commit 'wrong-target')
     Assert-Throws { Invoke-NexusRestart } 'not the target commit' 'legacy successor wrong commit'
 
+    # 2d. TCP can answer while the completed-drain refresh is still starting.
+    # Wait for running instead of sending a drain N06 cannot yet accept.
+    Reset-Scenario
+    Add-HttpResponse 200 (New-Snapshot -Instance 'starting-old' -DaemonPid 4242 -Phase 'starting')
+    Add-HttpResponse 200 (New-Snapshot -Instance 'starting-old' -DaemonPid 4242)
+    $script:process = New-TestProcess -Id 4242 -ExitAfter 1
+    Add-HttpResponse 202 ([pscustomobject]@{ status = 'restarting'; phase = 'draining'; instance_id = 'starting-old'; accepted = $true })
+    Add-HttpResponse 200 (New-Snapshot -Instance 'ready-successor' -DaemonPid 888 -Commit $script:selectedCommit)
+    Invoke-NexusRestart
+    Assert ($script:httpCalls[0].Method -eq 'GET' -and $script:httpCalls[1].Method -eq 'GET' -and $script:httpCalls[2].Method -eq 'POST') 'drain was requested before startup completed'
+
     # 3. The attempt bound ends the attempt: report the phase/identity, never
     #    start, never retry.
     Reset-Scenario
@@ -639,7 +650,8 @@ try {
     Reset-Scenario
     Add-HttpFailure 'connection refused'
     Add-HttpResponse 404 ([pscustomobject]@{ status = 'not_found' })
-    Assert-Throws { Invoke-NexusRestart } 'answered HTTP 404' 'successor 404'
+    Add-HttpResponse 404 ([pscustomobject]@{ status = 'not_found' })
+    Assert-Throws { Invoke-NexusRestart } 'answered HTTP 404' 'successor 404 on both control routes'
     Reset-Scenario
 
     # -----------------------------------------------------------------------

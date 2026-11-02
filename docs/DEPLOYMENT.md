@@ -152,6 +152,9 @@ work: an overlong attempt returns the daemon to `running` and the command exits
 1 naming the failure. Run the restart again when desired. No confirmation or
 new work-duration limit is added.
 
+If TCP is already listening while the daemon is still performing its startup
+refresh, the command waits for that refresh before requesting the next drain.
+
 After the joined work, the old daemon writes
 `<jobs_root>/.lifecycle/<account_scope>/drained.json` before requesting exit.
 The successor performs one full coalesced cache refresh before admitting work,
