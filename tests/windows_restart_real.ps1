@@ -2,7 +2,7 @@
    Only dependency packages are borrowed read-only. Every runtime, installation,
    config, process and listener belongs to this isolated test directory. #>
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
-    [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus)
+    [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -17,6 +17,8 @@ $idle = $null
 $url = $null
 $headers = @{}
 $starter = $null
+$outputObservation=$null
+$outputDesktop=[IntPtr]::Zero
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Free-Port {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -42,6 +44,11 @@ try {
     Assert (Test-Path -LiteralPath $NativePython) 'isolated experiment needs a native Windows dependency interpreter'
     $env:PYTHONDONTWRITEBYTECODE = '1'
     if($OutputCensus){$env:D2_OUTPUT_CENSUS='1'}else{$env:D2_OUTPUT_CENSUS=$null}
+    $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
+    if($OutputQualification){
+        . (Join-Path $SourceRoot 'tests/windows_output_console_fixture.ps1')
+        Write-FixtureState 'output-qualification.json' @{mode='accepting-retaining';production_entrypoint=$true}
+    }
     foreach ($entry in @(Get-ChildItem Env:WORKFLOWY_*)) { Remove-Item -LiteralPath "Env:$($entry.Name)" }
     foreach ($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')) {
         [Environment]::SetEnvironmentVariable($name, (Join-Path $Scratch $name), 'Process')
@@ -99,14 +106,14 @@ try {
         $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
         # pywin32's own .pth must run as well; a raw sys.path entry misses its
         # DLL/import setup. Disable bytecode writes before borrowing packages.
-        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py')) {
+        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py')) {
             Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
         }
         $overlayJson = $overlay | ConvertTo-Json -Compress
         [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth'),
             "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$overlayJson); import windows_fixture_runtime; windows_fixture_runtime.install()`nimport site; site.addsitedir($dependencySite)`n")
         Write-NexusFixtureArtifact (Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth') "bootstrap-$letter"
-        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','workflowy_mcp\_build_identity.py')) {
+        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','workflowy_mcp\_build_identity.py')) {
             Write-NexusFixtureArtifact (Join-Path $overlay $artifact) "overlay-$letter"
         }
         $python = Join-Path $venv 'Scripts\python.exe'
@@ -148,8 +155,16 @@ try {
     }
     $oldStarted=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
     $script:fixtureLaunchers = [Collections.Generic.List[object]]::new()
+    $outputArguments=@{}
+    if($OutputQualification){
+        $desktopName='nexus-http-output-'+[Guid]::NewGuid().ToString('N')
+        $outputDesktop=[NexusFixtureNative]::CreateDesktop($desktopName,[IntPtr]::Zero,[IntPtr]::Zero,0,0x10000000,[IntPtr]::Zero)
+        Assert ($outputDesktop -ne [IntPtr]::Zero) 'private output desktop unavailable'
+        $outputArguments=@{Desktop=('winsta0\'+$desktopName);ConsoleOutput=$true}
+    }
     $starter = Start-NexusHiddenFixtureProcess -Executable $records['a'].interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
-        -WorkingDirectory $records['a'].environment_path -Scratch $Scratch -Phase 'old' -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
+        -WorkingDirectory $records['a'].environment_path -Scratch $Scratch -Phase 'old' -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT) @outputArguments
+    if($OutputQualification){$outputObservation=Start-NexusOutputObservation $Scratch}
     $script:fixtureLaunchers.Add($starter)
     $url = "http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp"
     [IO.File]::WriteAllText((Join-Path $Scratch 'control.json'),(@{url=$url}|ConvertTo-Json))
@@ -196,6 +211,9 @@ try {
         $previous = $script:fixtureLaunchers[$script:fixtureLaunchers.Count-1]
         Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$previous.pid],5000) -eq 0) 'old venv launcher did not exit after its interpreter'
         $deployment = Get-NexusSelectedDeployment $DeploymentRoot
+        # Only the old process is this accepting-console oracle. Successors
+        # retain the existing file-handle lane, with independent identity reads.
+        $env:D2_OUTPUT_QUALIFICATION=$null
         $phase = if ($script:fixtureLaunchers.Count -eq 1) { 'same-version' } else { 'successor' }
         $child = Start-NexusHiddenFixtureProcess -Executable $deployment.interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
             -WorkingDirectory $deployment.environment_path -Scratch $Scratch -Phase $phase -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
@@ -210,6 +228,7 @@ try {
     $restartExit = 0
     Assert ($restartExit -eq 0) "restart command exited $restartExit"
     Assert $oldProcess.HasExited 'success claimed while old daemon is still alive'
+    if($outputObservation){Complete-NexusOutputObservation $outputObservation $Scratch}
     Assert (Test-Path -LiteralPath (Join-Path $Scratch 'job-completed')) 'accepted whole job did not finish'
     Assert ([IO.File]::GetLastWriteTimeUtc((Join-Path $Scratch 'job-completed')) -le $oldProcess.ExitTime.ToUniversalTime()) 'accepted job finished after interpreter exit'
     $same = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
@@ -264,6 +283,8 @@ try {
     } catch { }
     if ($idle) { $idle.Dispose() }
     if ($http) { $http.Dispose() }
+    if($outputObservation){$null=[NexusFixtureNative]::CloseHandle($outputObservation.handle);$null=[NexusOutputConsole]::FreeConsole()}
+    if($outputDesktop -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseDesktop($outputDesktop)}
     foreach ($process in @($oldProcess,$sameProcess,$successorProcess)) {
         if ($null -ne $process) {
             $process.Dispose()

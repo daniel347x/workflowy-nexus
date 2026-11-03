@@ -443,9 +443,10 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Mixes equal real-adapter batches isolated OpenCode catalogs and the real small seal command beside a retained old SSE; labels natural/reset witnesses and uses WSL monotonic readiness plus native QPC receipt bounds while the shared coordinator proves exit.,
+#   comment=Mixes equal real-adapter batches catalogs and seal calls beside retained SSE with optional native output producers and 130000 file records; samples real cache.counters during load and after replacement while the shared coordinator proves exit and native QPC bounds.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
+    """Run the real clients, optionally qualifying output without a model turn."""
     manifest = client_manifest(companion)
     opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
     sys.path.insert(0, str(companion / "scripts"))
@@ -453,12 +454,27 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     samples, batches, successors, catalogs, seals = [], [], [], [], []
     old = json.loads((scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))
     old_instance = old["identity"]["instance_id"]
+    output_qualification = (scratch / "output-qualification.json").exists()
+    counter_samples, output_samples = [], []
+
+    async def output_call(records=0):
+        async with WorkflowyHTTP() as output_client:
+            return rpc_value(await output_client._rpc("tools/call", {"name": "d2_output_qualify", "arguments": {"records": records}}))
+
+    async def counters(stage):
+        sample = await client_read("http", companion, verb="cache.counters")
+        assert sample["value"]["pid"] > 0 and sample["value"]["instance_id"]
+        counter_samples.append({"stage": stage, **sample})
+        return sample
     raw = None
     try:
       catalogs.append(await opencode.catalog("old"))
       async with WorkflowyHTTP() as long_client:
         first = decode_call(await long_client.call("system", "ping", {}))
         assert first["daemon"]["instance_id"] == old_instance
+        if output_qualification:
+            output_samples.append(await output_call())
+            await counters("before-load")
         parsed = urlsplit(url)
         raw = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
         headers = {**long_client._headers, "Host": f"{parsed.hostname}:{parsed.port}", "Accept": "text/event-stream", "X-D2-Long-Stream": "1"}
@@ -472,8 +488,14 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             samples.append(await fixture_metrics(companion))
             assert samples[0]["cache_node_count"] >= 50000, "full real-size cache was not loaded"
             for number in range(3):
+                stress = asyncio.create_task(output_call(130000)) if output_qualification and number == 0 else None
+                counter = asyncio.create_task(counters(f"during-load-{number}")) if output_qualification else None
                 batch, seal = await asyncio.gather(mixed_batch(python, companion, url, scratch / f"batch-{number}"),
                                                    seal_command(companion, url, scratch, number))
+                if stress is not None:
+                    output_samples.append(await stress)
+                if counter is not None:
+                    await counter
                 seals.append(seal)
                 for row in batch["results"]:
                     if row["kind"] != "probe":
@@ -516,6 +538,10 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 ready = json.loads((scratch / f"wsl-{stage}.json").read_text(encoding="utf-8-sig"))
                 assert answer["value"]["daemon"]["instance_id"] == ready["identity"]["instance_id"]
                 assert answer["value"]["daemon"]["instance_id"] != old_instance
+                if output_qualification:
+                    counter = await counters(f"after-restart-{stage}")
+                    assert counter["value"]["pid"] == ready["identity"]["pid"]
+                    assert counter["value"]["instance_id"] == ready["identity"]["instance_id"]
                 metrics = await fixture_metrics(companion)
                 final = json.loads((scratch / f"native-final-{previous['pid']}.json").read_text())
                 # Windows QPC is common across the pinned native processes.
@@ -545,6 +571,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "typed_draining": typed, "successors": successors,
             "real": ["WorkflowyHTTP", "SealClient", "Workflowy-SDK", "Workflowy-FastMCP", "Claude-host-probe", "isolated-OpenCode-catalog", "oc.sh-seal-four-fixture-roots"],
             "opencode_catalogs": catalogs, "seal_commands": seals,
+            "output_qualification": output_samples, "counter_samples": counter_samples,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 hundreds-scale seal load/quieting", "U02 stalled-output/held-console qualification"]}
 

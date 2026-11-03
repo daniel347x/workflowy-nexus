@@ -151,11 +151,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses native hidden ownership with real WSL adapters OpenCode catalogs seal command and saved data; retains old SSE through reset before cut and measures identity/read recovery with optional owned-process module/output-handle census observations.,
+#   comment=Reuses hidden ownership with real WSL adapters catalogs seal and saved data; optionally retains the actual HTTP console for full native mirror replay attribution alongside exact file markers daily-scale output and identity-scoped WSL counters through restart.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise the real WSL lane, optionally observing output reachability."""
+    """Exercise real WSL traffic and optional independent console attribution."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -201,6 +201,8 @@ def test_windows_daemon_fixes_real_wsl():
                      "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot))]
         if os.environ.get("D2_OUTPUT_CENSUS"):
             arguments.append("-OutputCensus")
+        if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+            arguments.append("-OutputQualification")
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
                        budget=600, on_tick=tick)
@@ -216,6 +218,32 @@ def test_windows_daemon_fixes_real_wsl():
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
         assert result["deliberate_reset_witness"]["counts"]["long_sse_actual_detach"] == 1
         assert len(result["opencode_catalogs"]) == 3 and len(result["seal_commands"]) == 3
+        if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+            oracle = json.loads((scratch / "output-oracle.json").read_text(encoding="utf-8-sig"))
+            assert oracle["attributed"] and oracle["pre_capture_nonblank"] == 0
+            assert oracle["accepted_utf16_units"] > 0 and oracle["no_scrollback_overflow"]
+            assert oracle["counted_characters"] == oracle["width"] * oracle["height"]
+            boundary = json.loads((scratch / f"output-boundary-{oracle['pid']}.json").read_text())
+            assert not boundary["server_imported_at_capture"] and not boundary["capture_errors"]
+            assert set(boundary["retained_streams"].values()) == {"_WindowsConsoleIO"}
+            data = (scratch / "logs" / f"workflowy-mcp-server-{oracle['pid']}.log").read_bytes()
+            import re
+            indexes = [int(value) for value in re.findall(rb"U02-STRESS-(\d{6})", data)]
+            assert indexes == list(range(130000)), "canonical stress records lost duplicated or reordered"
+            for marker in ("U02-SERVER-EVENT", "U02-CLIENT-EVENT", "U02-SERVER-WRAPPER", "U02-CLIENT-WRAPPER",
+                           "U02-ROOT", "U02-RETAINED-HANDLER", "U02-LAST-RESORT", "U02-UVICORN-ERROR", "/U02-ACCESS",
+                           "U02-ASYNCIO", "U02-WARNING", "U02-PYTHON-OUT", "U02-PYTHON-ERR", "U02-DUNDER-OUT", "U02-DUNDER-ERR",
+                           "U02-INITIAL-stdout", "U02-INITIAL-stderr", "U02-INITIAL-__stdout__", "U02-INITIAL-__stderr__",
+                           "U02-CRT-OUT", "U02-CRT-ERR", "U02-SLOT-OUT", "U02-SLOT-ERR",
+                           "U02-THREAD-EXCEPTION", "U02-UNRAISABLE", "U02-FAULT-DUMP-BEGIN", "U02-FAULT-DUMP-END", "U02-AFTER-FILE-WORKER-FAULT"):
+                assert data.count(marker.encode()) == 1, marker
+            assert data.count(b"U02-INVALID:\xff\x00\xfe\n") == 1
+            assert data.count(b"daemon output file worker failure:") == 1
+            for label in ("SERVER", "CLIENT"):
+                for method in ("info", "warning", "error", "debug", "exception"):
+                    assert data.count(f"U02-{label}-TYPED-{method}=雪".encode()) == 1
+            assert len(result["counter_samples"]) == 6
+            assert len({row["value"]["instance_id"] for row in result["counter_samples"]}) == 3
         # Same checkpoints after equal loads; no magic total handle count.
         stable = [sample["handles"] for sample in result["samples"][1:]]
         assert max(stable) - min(stable) <= 4, "quiescent handle growth exceeds the two control-connection pairs"

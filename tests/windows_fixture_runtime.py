@@ -220,6 +220,9 @@ def _install():
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(target)
+    if os.environ.get("D2_OUTPUT_QUALIFICATION") and "http" in sys.argv:
+        from windows_output_qualification import bootstrap
+        bootstrap(scratch)
     if os.environ.get("D2_NATIVE_LANE") and "http" in sys.argv:
         # Install AFTER the normal server import finishes, never pre-import it.
         # U02 must see the actual production __main__ startup/capture ordering.
@@ -241,7 +244,11 @@ def _install():
 
                     def observed_install():
                         native_output_inventory("pre-capture")
-                        owner = original()
+                        if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+                            from windows_output_qualification import observe_install
+                            owner = observe_install(module, scratch, original)
+                        else:
+                            owner = original()
                         native_output_inventory("post-capture")
                         return owner
 
@@ -256,7 +263,7 @@ def _install():
         class FixtureFinder:
             def find_spec(self, fullname, path=None, target=None):
                 if fullname != "workflowy_mcp.server" and not (
-                    fullname == "workflowy_mcp.daemon_output" and os.environ.get("D2_OUTPUT_CENSUS")):
+                    fullname == "workflowy_mcp.daemon_output" and (os.environ.get("D2_OUTPUT_CENSUS") or os.environ.get("D2_OUTPUT_QUALIFICATION"))):
                     return None
                 spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
                 spec.loader = FixtureLoader(spec.loader, fullname)

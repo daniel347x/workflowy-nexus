@@ -21,6 +21,10 @@ def configure(server, lane):
     else:
         server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
 
+    if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+        from windows_output_qualification import configure as configure_output
+        configure_output(server, lane)
+
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:
         ctl = server.daemon_lifecycle.active_lifecycle()
