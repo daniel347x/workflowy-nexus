@@ -59,7 +59,7 @@ def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror(console_ou
     run_controller(Path(__file__).with_name("windows_output_owner_probe.ps1"), scratch, arguments, budget=120)
     assert (scratch / "exit-code.txt").read_text().strip() == "0", str(scratch)
     row = json.loads((scratch / "owner-state.json").read_text())
-    assert "3.13.7" in row["python"] and row["capture_errors"] == []
+    assert "3.13.7" in row["python"] and row["capture_errors"] == [] and row["dont_write_bytecode"]
     assert row["mirror_alive"] and row["file_finalized"] and row["worker_stderr_routed"]
     expected_stream = "_WindowsConsoleIO" if console_output else "FileIO"
     assert row["initial_streams"] == {"stdout": expected_stream, "stderr": expected_stream}

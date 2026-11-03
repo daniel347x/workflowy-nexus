@@ -345,6 +345,11 @@ function Get-NexusFixtureJobRecords([string]$Scratch) {
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
         [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null, [switch]$ConsoleOutput)
+    # -I ignores PYTHONDONTWRITEBYTECODE. Enforce read-only borrowed runtime
+    # code with the command-line flag before Python can process any .pth file.
+    if([IO.Path]::GetFileName($Executable) -match '^python(?:w)?\.exe$' -and '-B' -notin $Arguments) {
+        $Arguments=@('-B')+$Arguments
+    }
     $line = ((@($Executable) + $Arguments | ForEach-Object { ConvertTo-NexusFixtureArgument $_ }) -join ' ')
     $ledger = Join-Path $Scratch 'owned-processes.jsonl'
     $previousPhase=$env:NEXUS_FIXTURE_PHASE

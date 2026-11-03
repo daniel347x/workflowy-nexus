@@ -236,8 +236,10 @@ must be the already-allowed Windows Python image; never approve a firewall
 prompt for a test. No production port or real API/broker credentials are used.
 
 Shared support is `tests/windows_fixture.py` / `windows_hidden_fixture.ps1`.
-Processes start suspended with hidden console attributes and file-only output;
-ownership is persisted before resume and each venv interpreter records itself
+Processes start suspended with hidden console attributes and file-only output by default.
+Python fixture children receive `-B` before their first `.pth` executes, because
+`-I` ignores the equivalent environment setting when borrowing dependencies.
+Ownership is persisted before resume and each venv interpreter records itself
 before server imports. Every exit path requests an ordinary fixture drain where
 possible, then sweeps only matching creation-time/image identities using OS
 handles. Native creation atomically assigns an unlimited test-only Windows job;
