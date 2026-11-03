@@ -13,6 +13,162 @@ from pathlib import Path
 import sys
 
 
+def _census_stream(stream):
+    """Describe a retained Python standard stream without writing to it."""
+    if stream is None:
+        return None
+    record = {"object_id": id(stream), "type": type(stream).__module__ + "." + type(stream).__name__}
+    for name in ("fileno", "isatty"):
+        try:
+            record[name] = getattr(stream, name)()
+        except Exception as error:
+            record[name + "_error"] = type(error).__name__
+    for name in ("buffer", "raw"):
+        child = getattr(stream, name, None)
+        if child is not None and child is not stream:
+            record[name] = _census_stream(child)
+    return record
+
+
+# @beacon[
+#   id=windows-fixture@output-reachability-census,
+#   role=native_output_inventory: test-only native modules and retained-output evidence,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Records this owned interpreter's loaded image paths and SHA-256s plus its Python streams CRT descriptors standard handles and native handle snapshot without opening or writing any console; pre-server and running/drain observations do not install capture or import the server early.,
+# ]
+def native_output_inventory(stage, *, lifecycle=None, traffic=None):
+    """Pin native loaded images/retained handles in an owned fixture process.
+
+    This observer does not capture output. In particular its pre-server-import
+    sample is NOT a claim that the production capture call has been installed.
+    Every path read is an already-loaded image or the fixture's own scratch.
+    """
+    import hashlib
+    import time
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    current = kernel.GetCurrentProcess
+    current.restype = wintypes.HANDLE
+    process = current()
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.restype = wintypes.DWORD
+    kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetConsoleMode.restype = wintypes.BOOL
+    kernel.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    kernel.GetModuleFileNameW.restype = wintypes.DWORD
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    psapi.EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE),
+                                          wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    psapi.EnumProcessModulesEx.restype = wintypes.BOOL
+    capacity = 256
+    while True:
+        modules = (wintypes.HMODULE * capacity)()
+        required = wintypes.DWORD()
+        if not psapi.EnumProcessModulesEx(process, modules, ctypes.sizeof(modules), ctypes.byref(required), 3):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if required.value <= ctypes.sizeof(modules):
+            break
+        capacity = required.value // ctypes.sizeof(wintypes.HMODULE) + 16
+
+    images = []
+    for handle in modules[:required.value // ctypes.sizeof(wintypes.HMODULE)]:
+        name = ctypes.create_unicode_buffer(32768)
+        if not kernel.GetModuleFileNameW(handle, name, len(name)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        path = Path(name.value)
+        info = path.stat()
+        key = (str(path).casefold(), info.st_size, info.st_mtime_ns)
+        hashes = getattr(native_output_inventory, "_hashes", None)
+        if hashes is None:
+            hashes = native_output_inventory._hashes = {}
+        if key not in hashes:
+            digest = hashlib.sha256()
+            with path.open("rb") as source:
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(block)
+            hashes[key] = digest.hexdigest()
+        images.append({"path": str(path), "size": info.st_size, "sha256": hashes[key]})
+
+    def describe_handle(value):
+        mode = wintypes.DWORD()
+        return {"value": value, "file_type": kernel.GetFileType(value),
+                "console_mode": mode.value if kernel.GetConsoleMode(value, ctypes.byref(mode)) else None}
+
+    std_handles = {name: describe_handle(kernel.GetStdHandle(number & 0xffffffff))
+                   for name, number in (("stdin", -10), ("stdout", -11), ("stderr", -12))}
+    import msvcrt
+    # CPython uses the dynamic UCRT. Read its maximum and table; this is not a
+    # claim that an extension with a private static CRT shares that table.
+    ucrt = ctypes.CDLL("ucrtbase")
+    ucrt._getmaxstdio.restype = ctypes.c_int
+    max_stdio = ucrt._getmaxstdio()
+    descriptors = []
+    for fd in range(max_stdio):
+        try:
+            value = msvcrt.get_osfhandle(fd)
+        except OSError:
+            continue
+        descriptors.append({"fd": fd, **describe_handle(value)})
+
+    # ProcessHandleInformation describes THIS process's handle table. No
+    # foreign process handle is opened, and no potentially blocking object-
+    # name query is attempted on a pipe/socket.
+    class HandleEntry(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_size_t) for name in ("handle", "handle_count", "pointer_count")] + [
+            (name, wintypes.ULONG) for name in ("granted_access", "object_type_index", "handle_attributes", "reserved")]
+
+    ntdll = ctypes.WinDLL("ntdll")
+    query = ntdll.NtQueryInformationProcess
+    query.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    query.restype = wintypes.LONG
+    size = 65536
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        required_bytes = wintypes.ULONG()
+        status = query(process, 51, buffer, size, ctypes.byref(required_bytes))
+        if status >= 0:
+            break
+        if status & 0xffffffff not in (0xc0000004, 0x80000005):
+            raise OSError(f"NtQueryInformationProcess(ProcessHandleInformation): {status & 0xffffffff:#x}")
+        size = max(size * 2, required_bytes.value)
+    count = ctypes.c_size_t.from_buffer(buffer).value
+    offset = 2 * ctypes.sizeof(ctypes.c_size_t)
+    if offset + count * ctypes.sizeof(HandleEntry) > size:
+        raise AssertionError("native handle inventory exceeds returned allocation")
+    handles = []
+    for i in range(count):
+        item = HandleEntry.from_buffer_copy(buffer, offset + i * ctypes.sizeof(HandleEntry))
+        handles.append({name: getattr(item, name) for name, _ in HandleEntry._fields_})
+
+    record = {"schema": 1, "stage": stage, "pid": os.getpid(), "sampled": time.time(),
+              "python": sys.version, "executable": sys.executable, "base_executable": sys._base_executable,
+              "argv": sys.argv, "sys_path": sys.path, "lifecycle": lifecycle, "traffic": traffic,
+              "observer_only_no_capture": True, "modules": sorted(images, key=lambda item: item["path"].casefold()),
+              "streams": {name: _census_stream(getattr(sys, name)) for name in
+                          ("stdin", "stdout", "stderr", "__stdin__", "__stdout__", "__stderr__")},
+              "std_handles": std_handles, "ucrt_max_stdio": max_stdio, "ucrt_descriptors": descriptors,
+              "process_handles": handles, "native_handle_snapshot_count": count,
+              "handle_names_not_queried": "avoid blocking pipe/socket name queries"}
+    import threading
+    record["python_threads"] = [{"name": item.name, "ident": item.ident, "daemon": item.daemon,
+                                 "retained_stderr": _census_stream(getattr(item, "_stderr", None))}
+                                for item in threading.enumerate()]
+    click = sys.modules.get("click._winconsole")
+    record["click_cached_std_handles"] = ({name: getattr(click, name, None)
+                                           for name in ("STDIN_HANDLE", "STDOUT_HANDLE", "STDERR_HANDLE")}
+                                          if click is not None else None)
+    record["pyrepl_console_imported"] = "_pyrepl.windows_console" in sys.modules
+    scratch = Path(os.environ["NEXUS_FIXTURE_SCRATCH"])
+    sequence = getattr(native_output_inventory, "_sequence", 0)
+    native_output_inventory._sequence = sequence + 1
+    target = scratch / f"output-census-{os.getpid()}-{sequence:03}-{stage}.json"
+    target.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    return target.name
+
+
 def install():
     try:
         _install()
@@ -71,24 +227,41 @@ def _install():
         import importlib.machinery
 
         class FixtureLoader:
-            def __init__(self, wrapped):
+            def __init__(self, wrapped, fullname):
                 self.wrapped = wrapped
+                self.fullname = fullname
 
             def create_module(self, spec):
                 return self.wrapped.create_module(spec)
 
             def exec_module(self, module):
+                if self.fullname == "workflowy_mcp.daemon_output":
+                    self.wrapped.exec_module(module)
+                    original = module.install_daemon_output
+
+                    def observed_install():
+                        native_output_inventory("pre-capture")
+                        owner = original()
+                        native_output_inventory("post-capture")
+                        return owner
+
+                    module.install_daemon_output = observed_install
+                    return
+                if os.environ.get("D2_OUTPUT_CENSUS"):
+                    native_output_inventory("pre-server-import")
                 self.wrapped.exec_module(module)
                 from windows_fixture_hooks import configure
                 configure(module, scratch)
 
         class FixtureFinder:
             def find_spec(self, fullname, path=None, target=None):
-                if fullname != "workflowy_mcp.server":
+                if fullname != "workflowy_mcp.server" and not (
+                    fullname == "workflowy_mcp.daemon_output" and os.environ.get("D2_OUTPUT_CENSUS")):
                     return None
                 spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-                spec.loader = FixtureLoader(spec.loader)
-                sys.meta_path.remove(self)
+                spec.loader = FixtureLoader(spec.loader, fullname)
+                if fullname == "workflowy_mcp.server":
+                    sys.meta_path.remove(self)
                 return spec
 
         sys.meta_path.insert(0, FixtureFinder())

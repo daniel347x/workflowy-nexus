@@ -151,10 +151,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses real native restart/hidden ownership with 96 fresh WSL adapters isolated OpenCode catalogs and a four-root real seal command beside full-size saved data/archives; retains an old SSE through reset before cut and measures new-instance reads with same-clock witnesses.,
+#   comment=Reuses native hidden ownership with real WSL adapters OpenCode catalogs seal command and saved data; retains old SSE through reset before cut and measures identity/read recovery with optional owned-process module/output-handle census observations.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
+    """Exercise the real WSL lane, optionally observing output reachability."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -196,9 +197,12 @@ def test_windows_daemon_fixes_real_wsl():
             raise AssertionError(f"real WSL observer failed: {path}")
 
     try:
+        arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
+                     "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot))]
+        if os.environ.get("D2_OUTPUT_CENSUS"):
+            arguments.append("-OutputCensus")
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
-                       ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
-                        "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot))],
+                       arguments,
                        budget=600, on_tick=tick)
         assert observer is not None, f"native fixture never exposed its WSL peer: {scratch}"
         assert select.select([observer_fd], [], [], 30)[0], f"WSL observer did not finish: {scratch}"

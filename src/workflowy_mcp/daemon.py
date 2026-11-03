@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=One guarded HTTP execution domain with an owned non-cutting uvicorn runner; shims use their unchanged local installation and retry only an own guard-busy child within the spawn budget.,
+#   comment=One guarded HTTP execution domain with an owned non-cutting uvicorn runner and the entrypoint-established output owner; shims retain their local installation and guard-busy retry semantics while normal output drains never await the lossy console mirror.,
 # ]
 """Single-daemon HTTP transport for the Workflowy MCP server.
 
@@ -296,38 +296,44 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Keeps shared-token acquisition and bearer auth at the existing entry then runs the same FastMCP app through the sole owned HTTP runner; no legacy mcp.run(http) path remains.,
+#   comment=Keeps token/auth at the existing pre-lifespan entry and reuses the already-installed output owner around the sole owned HTTP runner; admitted canonical output drains on normal or exceptional return without installing capture or waiting on the mirror.,
 # ]
 def run_http_daemon(mcp: Any) -> None:
     """Run ``mcp`` (the server's FastMCP instance) as the HTTP daemon.
 
-    Keep token acquisition at its unchanged pre-lifespan site. The owned
-    async runner retains the existing app and reference-counted lifespan,
-    while automatic restart can exit only after the controller drains work.
+    Reuse output installed by __main__ before the app import. Token acquisition
+    stays pre-lifespan; whole-work exit and canonical draining never join the
+    console mirror. Direct runners install their own capture fixture explicitly.
     """
-    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+    from .daemon_output import current_output_owner
+    output_owner = current_output_owner()
+    try:
+        from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
-    token = shared_token()
-    mcp.auth = StaticTokenVerifier(
-        tokens={token: {"client_id": "workflowy-mcp-local-mesh", "scopes": []}},
-    )
+        token = shared_token()
+        mcp.auth = StaticTokenVerifier(
+            tokens={token: {"client_id": "workflowy-mcp-local-mesh", "scopes": []}},
+        )
 
-    run_kwargs: dict[str, Any] = {
-        "host": http_bind_host(),
-        "port": http_port(),
-        "path": http_path(),
-    }
-    allowed_raw = os.getenv(HTTP_ALLOWED_HOSTS_ENV_VAR)
-    if allowed_raw and allowed_raw.strip():
-        run_kwargs["allowed_hosts"] = [h.strip() for h in allowed_raw.split(",") if h.strip()]
-    if _truthy(os.getenv(HTTP_STATELESS_ENV_VAR)):
-        run_kwargs["stateless_http"] = True
+        run_kwargs: dict[str, Any] = {
+            "host": http_bind_host(),
+            "port": http_port(),
+            "path": http_path(),
+        }
+        allowed_raw = os.getenv(HTTP_ALLOWED_HOSTS_ENV_VAR)
+        if allowed_raw and allowed_raw.strip():
+            run_kwargs["allowed_hosts"] = [h.strip() for h in allowed_raw.split(",") if h.strip()]
+        if _truthy(os.getenv(HTTP_STATELESS_ENV_VAR)):
+            run_kwargs["stateless_http"] = True
 
-    _log(
-        f"starting Streamable-HTTP daemon on {run_kwargs['host']}:{run_kwargs['port']}"
-        f"{run_kwargs['path']} (clients dial {daemon_url()}; bearer token required)"
-    )
-    asyncio.run(run_http_daemon_async(mcp, token=token, **run_kwargs))
+        _log(
+            f"starting Streamable-HTTP daemon on {run_kwargs['host']}:{run_kwargs['port']}"
+            f"{run_kwargs['path']} (clients dial {daemon_url()}; bearer token required)"
+        )
+        asyncio.run(run_http_daemon_async(mcp, token=token, **run_kwargs))
+    finally:
+        if output_owner is not None:
+            output_owner.drain()
 
 
 # @beacon[
@@ -335,47 +341,53 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Installs loop-local Windows accept reset recovery before app startup then preserves FastMCP Host/Origin and lifespan around uvicorn.serve; no shutdown timer cut and only the drained coordinator requests should_exit.,
+#   comment=Preserves loop-local Windows repairs Host/Origin lifespan and non-cutting uvicorn serve while reusing the entrypoint output owner; canonical bytes drain off-loop on return and the mirror is never joined or flushed.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
     allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
 ) -> None:
-    """Serve the existing app/policy, installing Windows accept recovery first."""
+    """Serve unchanged app/drain policy and drain the existing output off-loop."""
     import fastmcp
     import uvicorn
     from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
     from fastmcp.utilities.logging import temporary_log_level
 
     from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
+    from .daemon_output import current_output_owner
+    output_owner = current_output_owner()
 
     if sys.platform == "win32":
         from .windows_accept import install_accept_retry
         install_accept_retry(asyncio.get_running_loop())
 
-    protection = fastmcp.settings.http_host_origin_protection
-    resolved_hosts = _resolve_allowed_hosts_for_run(
-        host=host, host_origin_protection=protection, allowed_hosts=allowed_hosts,
-        configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
-    )
-    install_daemon_control_routes(mcp, token, path.rstrip("/") + "/_nexus/restart")
-    app = mcp.http_app(
-        path=path, transport="http", stateless_http=stateless_http,
-        host_origin_protection=protection, allowed_hosts=resolved_hosts,
-    )
-    with temporary_log_level(None):
-        async with mcp._lifespan_manager():
-            config = uvicorn.Config(
-                app, host=host, port=port, log_level=fastmcp.settings.log_level.lower(),
-                lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
-            )
-            server = uvicorn.Server(config)
-            controller = active_lifecycle()
-            if controller is not None:
-                def request_exit() -> None:
-                    server.should_exit = True
-                controller.set_exit_callback(request_exit)
-            await server.serve()
+    try:
+        protection = fastmcp.settings.http_host_origin_protection
+        resolved_hosts = _resolve_allowed_hosts_for_run(
+            host=host, host_origin_protection=protection, allowed_hosts=allowed_hosts,
+            configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
+        )
+        install_daemon_control_routes(mcp, token, path.rstrip("/") + "/_nexus/restart")
+        app = mcp.http_app(
+            path=path, transport="http", stateless_http=stateless_http,
+            host_origin_protection=protection, allowed_hosts=resolved_hosts,
+        )
+        with temporary_log_level(None):
+            async with mcp._lifespan_manager():
+                config = uvicorn.Config(
+                    app, host=host, port=port, log_level=fastmcp.settings.log_level.lower(),
+                    lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
+                )
+                server = uvicorn.Server(config)
+                controller = active_lifecycle()
+                if controller is not None:
+                    def request_exit() -> None:
+                        server.should_exit = True
+                    controller.set_exit_callback(request_exit)
+                await server.serve()
+    finally:
+        if output_owner is not None:
+            await asyncio.to_thread(output_owner.drain)
 # @beacon-close[
 #   id=daemon@module,
 # ]

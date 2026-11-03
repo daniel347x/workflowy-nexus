@@ -1,0 +1,69 @@
+param([string]$SourceRoot,[string]$NativePython,[string]$Scratch)
+$ErrorActionPreference='Stop'
+$env:NEXUS_FIXTURE_SCRATCH=$Scratch
+$env:NEXUS_RESTART_SOURCE_ROOT=$SourceRoot
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:WORKFLOWY_LOG_DIR=Join-Path $Scratch 'canonical'
+$env:WORKFLOWY_FILE_LOGGING='0'
+. (Join-Path $SourceRoot 'tests/windows_hidden_fixture.ps1')
+$code=1
+try {
+    $runtime=(Join-Path $SourceRoot 'tests/windows_fixture_runtime.py')|ConvertTo-Json -Compress
+    $source=(Join-Path $SourceRoot 'src')|ConvertTo-Json -Compress
+    $child=@"
+import runpy
+n=runpy.run_path($runtime)
+n['install']()
+import sys,os,json,threading,ctypes,msvcrt,warnings,logging,hashlib
+from ctypes import wintypes as w
+from pathlib import Path
+sys.path.insert(0,$source)
+from workflowy_mcp import daemon_output as output
+blocked=threading.Event()
+output._ConsoleMirror._native_write=lambda self,channel,data: blocked.wait()
+owner=output.install_daemon_output()
+assert output.install_daemon_output() is owner
+print('native-python-out')
+print('native-python-err',file=sys.stderr)
+sys.__stdout__.buffer.write(b'native-dunder-out\n')
+sys.__stderr__.write('native-dunder-err\n')
+os.write(1,b'native-fd-out\n')
+os.write(2,b'native-fd-err\n')
+sys.stderr.write('native-unicode-雪\n')
+os.write(1,b'NATIVE_BINARY:\xff\x00\xfe\n')
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+k.GetStdHandle.argtypes=[w.DWORD];k.GetStdHandle.restype=w.HANDLE
+k.GetFileType.argtypes=[w.HANDLE];k.GetFileType.restype=w.DWORD
+k.WriteFile.argtypes=[w.HANDLE,ctypes.c_void_p,w.DWORD,ctypes.POINTER(w.DWORD),ctypes.c_void_p]
+for channel,tag in ((1,b'native-slot-out\n'),(2,b'native-slot-err\n')):
+    size=w.DWORD()
+    assert k.WriteFile(k.GetStdHandle((-10-channel)&0xffffffff),tag,len(tag),ctypes.byref(size),None)
+    assert size.value==len(tag)
+before={str(channel):{'slot':k.GetStdHandle((-10-channel)&0xffffffff),'crt':msvcrt.get_osfhandle(channel),'type':k.GetFileType(k.GetStdHandle((-10-channel)&0xffffffff))} for channel in (1,2)}
+logging.basicConfig(stream=sys.stderr,level=logging.INFO)
+logging.error('native-stdlib-record')
+tag='native-warning-record'
+warnings.warn(tag)
+owner.drain()
+assert not owner.capture_errors,owner.capture_errors
+owner.finalize()
+after={str(channel):{'slot':k.GetStdHandle((-10-channel)&0xffffffff),'crt':msvcrt.get_osfhandle(channel),'type':k.GetFileType(k.GetStdHandle((-10-channel)&0xffffffff))} for channel in (1,2)}
+Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'before':before,'after':after,'capture_errors':owner.capture_errors,'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
+class Late:
+    def __del__(self,write=os.write,stream=sys.stderr):
+        stream.write('native-late-python\n')
+        write(2,b'native-late-row\n'*10000)
+late=Late()
+"@
+    $path=Join-Path $Scratch 'owner-child.py'
+    [IO.File]::WriteAllText($path,$child)
+    Write-NexusFixtureArtifact $path 'owner-child-source'
+    $null=Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I',$path) -Scratch $Scratch -Phase 'owner-child'
+    $code=0
+} catch {[IO.File]::WriteAllText((Join-Path $Scratch 'failure.txt'),[string]$_)}
+finally {
+    try {Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID)}
+    catch {$code=1;[IO.File]::WriteAllText((Join-Path $Scratch 'cleanup-failure.txt'),[string]$_)}
+    [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'),[string]$code)
+}
+exit $code

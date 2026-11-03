@@ -905,15 +905,17 @@ def get_server_config_meta() -> dict[str, Any]:
 #   role=setup_logging,
 #   slice_labels=nexus--config,nexus-loading-flow,
 #   kind=ast,
-#   comment=Startup logging helper that lazily loads the resolved config when no config is supplied,
+#   comment=Loads the resolved level and binds one root handler to the existing HTTP output owner without a parallel LOG_FILE sink; standalone and full stdio retain the optional rotating file behavior and the lifespan call stays in place.,
 # ]
 def setup_logging(config: ServerConfig | None = None) -> None:
-    """Setup logging configuration.
+    """Configure logging, reusing HTTP capture rather than another file sink.
 
     Args:
         config: Optional resolved server configuration. If not provided,
             will attempt to load from the standard loader.
     """
+    from .daemon_output import current_output_owner
+    output_owner = current_output_owner()
     if config is None:
         try:
             config = get_server_config()
@@ -948,12 +950,12 @@ def setup_logging(config: ServerConfig | None = None) -> None:
         "%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
     )
 
-    console_handler = logging.StreamHandler()
+    console_handler = logging.StreamHandler(output_owner.stderr_stream if output_owner is not None else None)
     console_handler.setLevel(log_level)
     console_handler.setFormatter(formatter)
     root_logger.addHandler(console_handler)
 
-    if log_file:
+    if log_file and output_owner is None:
         try:
             log_path = Path(log_file)
             log_path.parent.mkdir(parents=True, exist_ok=True)

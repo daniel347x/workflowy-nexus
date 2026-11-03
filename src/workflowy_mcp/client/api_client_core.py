@@ -524,12 +524,12 @@ def _leading_ap_id_link_refusal(name: str) -> str | None:
 #   role=log_event,
 #   slice_labels=ra-logging,
 #   kind=ast,
+#   comment=Submits a timestamped client component/severity record to the shared HTTP canonical owner without synchronous output; client records are file-only there while standalone clients retain their stderr behavior.,
 # ]
-def log_event(message: str, component: str = "CLIENT") -> None:
-    """Log an event to stderr with timestamp and consistent formatting."""
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # 🗡️ prefix makes it easy to grep/spot in the console
-    print(f"[{timestamp}] 🗡️ [{component}] {message}", file=sys.stderr, flush=True)
+def log_event(message: str, component: str = "CLIENT", *, severity: str = "INFO") -> None:
+    """Submit once to the shared output owner, retaining standalone stderr."""
+    from workflowy_mcp.daemon_output import emit_event
+    emit_event(message, component, severity=severity)
 
 
 # @beacon[
@@ -549,39 +549,38 @@ def _log(message: str, component: str = "CLIENT") -> None:
     log_event(message, component)
 
 
+# @beacon[
+#   id=core-log@typed-client-logger,
+#   role=_ClientLogger: compatible typed client logging owner,
+#   slice_labels=ra-logging,
+#   kind=ast,
+#   comment=Formats positional mapping tuple and unicode percent arguments once at the owner before the existing level prefix then submits component/severity to the shared sink; literal percents survive and malformed formats are diagnostic without failing a Workflowy call.,
+# ]
 class _ClientLogger:
-    """Lightweight logger that delegates to _log / log_event.
-
-    This replaces logger.info/logger.warning/logger.error in this file
-    without relying on Python's logging module (which is swallowed by
-    FastMCP). Methods accept arbitrary *args/**kwargs for compatibility
-    but only the first message argument is used.
-    """
+    """Format compatible log calls once and retain component/severity routing."""
 
     def __init__(self, component: str = "CLIENT") -> None:
         self._component = component
 
-    def _msg(self, msg: object) -> str:
-        try:
-            return str(msg)
-        except Exception:
-            return repr(msg)
+    def _msg(self, msg: object, args: tuple = ()) -> str:
+        from workflowy_mcp.daemon_output import format_message
+        return format_message(msg, args)
 
     def info(self, msg: object, *args: object, **kwargs: object) -> None:  # noqa: D401
-        """Info-level log (no explicit level tag; message already descriptive)."""
-        _log(self._msg(msg), self._component)
+        """Format info arguments once, without an added level prefix."""
+        log_event(self._msg(msg, args), self._component, severity="INFO")
 
     def warning(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"WARNING: {self._msg(msg)}", self._component)
+        log_event(f"WARNING: {self._msg(msg, args)}", self._component, severity="WARNING")
 
     def error(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"ERROR: {self._msg(msg)}", self._component)
+        log_event(f"ERROR: {self._msg(msg, args)}", self._component, severity="ERROR")
 
     def debug(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"DEBUG: {self._msg(msg)}", self._component)
+        log_event(f"DEBUG: {self._msg(msg, args)}", self._component, severity="DEBUG")
 
     def exception(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"EXCEPTION: {self._msg(msg)}", self._component)
+        log_event(f"EXCEPTION: {self._msg(msg, args)}", self._component, severity="ERROR")
 
 
 def _assert_lineage_identity_compatible(current: CacheView, offered: CacheView) -> None:

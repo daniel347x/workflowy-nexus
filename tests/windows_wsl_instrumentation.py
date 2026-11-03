@@ -45,9 +45,10 @@ def native_sample() -> dict:
 #   role=install: test-only native socket and saved-cache witnesses,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Observes the real installed factory cleanup/detach and ASGI/QPC replies; retains one tagged SSE transport to defeat GC luck and samples handles/memory while the unchanged refresh owner consumes saved real data plus private archive fixtures.,
+#   comment=Observes the real installed factory cleanup/detach and ASGI/QPC replies; retains tagged SSE transports and optionally pins native loaded images and output handles before server import during real WSL traffic and at drained exit while the unchanged refresh owner consumes saved private fixtures.,
 # ]
 def install(server, lane: Path, snapshot: Path | None):
+    """Observe private native traffic and optional output reachability inventories."""
     from workflowy_mcp import windows_accept
 
     counts = Counter()
@@ -135,6 +136,17 @@ def install(server, lane: Path, snapshot: Path | None):
         return result
 
     windows_accept.install_accept_retry = instrument_loop
+    if os.environ.get("D2_OUTPUT_CENSUS"):
+        original_callback = server.daemon_lifecycle.DaemonLifecycle.set_exit_callback
+
+        def measured_callback(controller, callback):
+            def observe_drained_exit():
+                from windows_fixture_runtime import native_output_inventory
+                native_output_inventory("late-drain", lifecycle=controller.snapshot(), traffic=dict(counts))
+                callback()
+            return original_callback(controller, observe_drained_exit)
+
+        server.daemon_lifecycle.DaemonLifecycle.set_exit_callback = measured_callback
     original_app = server.mcp.http_app
 
     class MeasuredApp:
@@ -209,6 +221,11 @@ def install(server, lane: Path, snapshot: Path | None):
     @server.mcp.tool(name="d2_native_metrics")
     async def fixture_metrics() -> dict:
         result = metrics()
+        if os.environ.get("D2_OUTPUT_CENSUS"):
+            from windows_fixture_runtime import native_output_inventory
+            controller = server.daemon_lifecycle.active_lifecycle()
+            result["output_census"] = native_output_inventory(
+                "running", lifecycle=controller.snapshot(), traffic=result["counts"])
         path = lane / f"native-metrics-{os.getpid()}.json"
         path.write_text(json.dumps(result, indent=2))
         return result

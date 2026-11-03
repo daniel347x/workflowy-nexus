@@ -2,7 +2,7 @@
    Only dependency packages are borrowed read-only. Every runtime, installation,
    config, process and listener belongs to this isolated test directory. #>
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
-    [string]$WslAddress, [string]$CacheSnapshot)
+    [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -40,6 +40,8 @@ function Write-FixtureState([string]$Name,$Value) {
 }
 try {
     Assert (Test-Path -LiteralPath $NativePython) 'isolated experiment needs a native Windows dependency interpreter'
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    if($OutputCensus){$env:D2_OUTPUT_CENSUS='1'}else{$env:D2_OUTPUT_CENSUS=$null}
     foreach ($entry in @(Get-ChildItem Env:WORKFLOWY_*)) { Remove-Item -LiteralPath "Env:$($entry.Name)" }
     foreach ($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')) {
         [Environment]::SetEnvironmentVariable($name, (Join-Path $Scratch $name), 'Process')

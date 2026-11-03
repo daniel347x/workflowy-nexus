@@ -345,37 +345,37 @@ _TOOL_PATH_HOST_RULE = (
 )
 
 
+# @beacon[
+#   id=server@typed-client-logger,
+#   role=_ClientLogger: compatible typed logging owner,
+#   slice_labels=ra-logging,
+#   kind=ast,
+#   comment=Formats positional or mapping percent arguments once before the existing level prefix and submits component plus severity to the shared output owner; bad formats are diagnostic rather than failures of the calling tool.,
+# ]
 class _ClientLogger:
-    """Lightweight logger that delegates to _log / log_event.
-
-    Used in place of logging.getLogger(...) so existing logger.info /
-    logger.warning / logger.error calls feed into the DAGGER logger
-    instead of Python's logging module.
-    """
+    """Format compatible logging calls once and submit to the shared sink."""
 
     def __init__(self, component: str = "SERVER") -> None:
         self._component = component
 
-    def _msg(self, msg: object) -> str:
-        try:
-            return str(msg)
-        except Exception:
-            return repr(msg)
+    def _msg(self, msg: object, args: tuple = ()) -> str:
+        from workflowy_mcp.daemon_output import format_message
+        return format_message(msg, args)
 
     def info(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(self._msg(msg), self._component)
+        log_event(self._msg(msg, args), self._component, severity="INFO")
 
     def warning(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"WARNING: {self._msg(msg)}", self._component)
+        log_event(f"WARNING: {self._msg(msg, args)}", self._component, severity="WARNING")
 
     def error(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"ERROR: {self._msg(msg)}", self._component)
+        log_event(f"ERROR: {self._msg(msg, args)}", self._component, severity="ERROR")
 
     def debug(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"DEBUG: {self._msg(msg)}", self._component)
+        log_event(f"DEBUG: {self._msg(msg, args)}", self._component, severity="DEBUG")
 
     def exception(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"EXCEPTION: {self._msg(msg)}", self._component)
+        log_event(f"EXCEPTION: {self._msg(msg, args)}", self._component, severity="ERROR")
 
 
 logger = _ClientLogger("SERVER")
@@ -2335,36 +2335,12 @@ def _result_indicates_workflowy_mutation(result: dict[str, Any] | None) -> bool:
 #   role=ƒ log_event(message: str, component: str),
 #   slice_labels=ra-logging,
 #   kind=ast,
-#   comment=Primary server logger: writes each line to stderr (visible under TypingMind, swallowed under Claude Code) AND appends to a per-PID file under the shared per-user log dir (broker_protocol.server_log_file), so any single MCP server stays observable regardless of host. File sink is on by default, best-effort, never raises; disable via WORKFLOWY_FILE_LOGGING=0.,
+#   comment=Submits one timestamped component/severity record to the sole HTTP canonical owner with no print or independent file append; standalone full stdio retains its legacy best-effort stderr/file behavior through that shared logging entry.,
 # ]
-def log_event(message: str, component: str = "SERVER") -> None:
-    """Log an event to stderr AND (by default) a per-process log file.
-
-    Stderr is the historical sink. It is visible under hosts that surface a
-    child process's stderr (e.g. TypingMind's PowerShell window) but is
-    SWALLOWED by many embedded hosts (e.g. Claude Code), where it is the only
-    sink and therefore the server runs effectively blind. To make any single
-    MCP server observable regardless of host, we ALSO append each line to a
-    per-PID log file under a shared per-user directory (on by default; see
-    broker_protocol.server_log_file / WORKFLOWY_LOG_DIR / WORKFLOWY_FILE_LOGGING).
-
-    Per-PID (not shared) so concurrent MCP servers — several Claude Code
-    sessions plus TypingMind — never interleave into one file. Console
-    behavior is unchanged, so a visible host loses nothing. File logging is
-    best-effort and never raises: logging must not be able to crash the server.
-    """
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # 🗡️ prefix makes it easy to grep/spot in the console
-    line = f"[{timestamp}] 🗡️ [{component}] {message}"
-    print(line, file=sys.stderr, flush=True)
-    try:
-        from workflowy_mcp.broker_protocol import ensure_log_dir, server_log_file
-        if ensure_log_dir() is not None:
-            with open(server_log_file(), "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-    except Exception:
-        # Never let a logging failure affect server operation.
-        pass
+def log_event(message: str, component: str = "SERVER", *, severity: str = "INFO") -> None:
+    """Submit one event to the established HTTP owner or legacy stdio sink."""
+    from workflowy_mcp.daemon_output import emit_event
+    emit_event(message, component, severity=severity, legacy_file=True)
 
 
 # @beacon[
@@ -2372,14 +2348,10 @@ def log_event(message: str, component: str = "SERVER") -> None:
 #   role=_log,
 #   slice_labels=ra-logging,
 #   kind=ast,
+#   comment=Compatibility delegate to log_event and the same sole HTTP output owner; no separate console or file write.,
 # ]
 def _log(message: str, component: str = "SERVER") -> None:
-    """Unified log wrapper used throughout this server.
-
-    Ensures all logging uses the DAGGER+DATETIME+TAG prefix and plain
-    print(..., file=sys.stderr), which reliably surfaces in the MCP
-    connector console (FastMCP tends to swallow standard logging output).
-    """
+    """Compatibility wrapper; log_event owns the one formatted sink route."""
     log_event(message, component)
 
 
