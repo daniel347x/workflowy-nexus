@@ -132,4 +132,6 @@ def test_native_observer_failure_closes_create_before_ledger_descendant():
     assert summary and summary[-1]["remaining_owned_pids"] == []
     audit = [json.loads(line) for line in (scratch / "final-owned-identity-audit.jsonl").read_text().splitlines()]
     assert audit and audit[-1]["matched_live_or_unverified"] == [] and audit[-1]["read_only"]
+    adoption = [json.loads(line) for line in (scratch / "cim-adoption-checks.jsonl").read_text().splitlines()]
+    assert adoption and adoption[-1]["unrelated_pid_rejected"] and adoption[-1]["process_still_running"]
     assert "TerminateJobObject" not in Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()

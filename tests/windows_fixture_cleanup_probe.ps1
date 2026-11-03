@@ -3,6 +3,15 @@
 param([string]$Scratch)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
+$rejected=$false
+try { $null=Register-NexusFixtureCimProcess -ProcessId $PID -Scratch $Scratch -Phase 'not-a-CIM-child' -ParentRecordBudgetMs 1 }
+catch {
+    if($_.Exception.Message -notmatch 'CIM ownership not established') {throw}
+    $rejected=$true
+}
+if(-not $rejected) {throw 'an unrelated current PID was adopted as a CIM child'}
+Write-NexusFixtureRecord (Join-Path $Scratch 'cim-adoption-checks.jsonl') @{
+    unrelated_pid_rejected=$rejected;process_still_running=$true;pid=$PID}
 $exe=Join-Path $PSHOME 'pwsh.exe'
 $line=(ConvertTo-NexusFixtureArgument $exe)+' -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 300"'
 $job=Get-NexusFixtureJobName $Scratch

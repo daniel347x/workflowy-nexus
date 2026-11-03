@@ -219,13 +219,35 @@ function Wait-NexusHiddenFixtureProcess($Record,[string]$Scratch,[int]$BudgetMs=
         Error=[IO.File]::ReadAllText((Join-Path $Scratch "$($Record.phase).stderr.log")) }
 }
 
-function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[string]$Phase) {
+function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[string]$Phase,[int]$ParentRecordBudgetMs=10000) {
     $handle=[NexusFixtureNative]::OpenProcess(0x101901,$false,$ProcessId)
     if ($handle -eq [IntPtr]::Zero) { throw 'cannot open own CIM process' }
-    $record=@{schema=1;lane_id=(Split-Path $Scratch -Leaf);phase=$Phase;pid=$ProcessId;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").ParentProcessId;spawn_owner_pid=$PID;
-        creation_filetime=[NexusFixtureNative]::Created($handle);executable=[NexusFixtureNative]::Image($handle);
-        base_executable=$null;spawn_kind='CIM-hidden-startup';port=0;before_resume=$false}
+    $verified=$false
     try {
+        $created=[NexusFixtureNative]::Created($handle)
+        $image=[NexusFixtureNative]::Image($handle)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        # WMI returns a PID, not a process handle. Never adopt whichever process
+        # happens to occupy it: the known wrapper's first-statement parent record
+        # must agree with THIS handle before job assignment, a ledger or signal.
+        while(-not $verified) {
+            foreach($file in @(Get-ChildItem -LiteralPath (Join-Path $Scratch 'process-records') -Filter "$ProcessId-*.json" -File)) {
+                try {
+                    $parent=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json
+                    $verified=($parent.spawn_kind -eq 'CIM-hidden-cmd-recorded-by-first-wrapper-statement' -and
+                        [int]$parent.pid -eq $ProcessId -and [long]$parent.creation_filetime -eq $created -and
+                        [string]$parent.executable -ieq $image)
+                } catch { $verified=$false } # An atomic/short first write may still be completing.
+                if($verified) {break}
+            }
+            if($verified) {break}
+            if($watch.ElapsedMilliseconds -ge $ParentRecordBudgetMs) {throw 'CIM ownership not established by first wrapper statement; not adopted or signalled'}
+            Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 20
+        }
+        $record=@{schema=1;lane_id=(Split-Path $Scratch -Leaf);phase=$Phase;pid=$ProcessId;
+            parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").ParentProcessId;spawn_owner_pid=$PID;
+            creation_filetime=$created;executable=$image;base_executable=$null;
+            spawn_kind='CIM-hidden-startup-parent-record-verified';port=0;before_resume=$false}
         Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
         $job=Get-NexusFixtureJobName $Scratch
         [NexusFixtureNative]::AssignJob($handle,$job)
@@ -234,8 +256,10 @@ function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[strin
         $global:NexusFixtureOwnedHandles[$ProcessId]=$handle
         return $record
     } catch {
-        $null=[NexusFixtureNative]::TerminateProcess($handle,1)
-        $null=[NexusFixtureNative]::WaitForSingleObject($handle,10000)
+        if($verified) {
+            $null=[NexusFixtureNative]::TerminateProcess($handle,1)
+            $null=[NexusFixtureNative]::WaitForSingleObject($handle,10000)
+        }
         $null=[NexusFixtureNative]::CloseHandle($handle)
         throw
     }
