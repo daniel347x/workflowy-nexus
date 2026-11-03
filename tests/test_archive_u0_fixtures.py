@@ -85,3 +85,17 @@ def test_cycle_projection_terminates_without_repairing_records():
                {"id": "c", "parent_id": "b"}]
     assert f.descendants(["a"], f.children_index(records)) == {"a", "b", "c"}
     assert records[0]["parent_id"] == "b"
+
+
+def test_mutation_tripwire_kills_bypassed_byte_verification(tmp_path, monkeypatch):
+    """Execute the negative hash cell with an intentionally defective loader."""
+    monkeypatch.setattr(f, "verified_bytes", lambda root, pin: (root / pin["path"]).read_bytes())
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_selected_bad_fixture_fails_loudly(tmp_path, "hash")
+
+
+def test_mutation_tripwire_kills_lost_descendants(monkeypatch):
+    """The cycle/projection cell must fail if a walk silently omits children."""
+    monkeypatch.setattr(f, "descendants", lambda roots, children: set(roots))
+    with pytest.raises(AssertionError):
+        test_cycle_projection_terminates_without_repairing_records()

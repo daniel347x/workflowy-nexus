@@ -287,16 +287,19 @@ def adopt_copies(root: Path) -> dict:
             root, path, provenance="regenerated", reason="verbatim real-record projection from adopted F3′; not old F3 bytes")],
             "reason": "extracted from frozen successor; original record values preserved"}
     for fixture_id, reason in {
-        "F6": "real-density growth-series generator not yet adopted/built",
-        "F7": "partition/log layouts not yet built",
-        "F8": "cadence-replay generator not yet adopted/built",
+        "F6": "kept recon generator only; maintained healthy generator and outputs pending AP-collision disposition",
+        "F7": "kept recon partition/log generator only; outputs not kept or rebuilt",
+        "F8": "replay recipe only; maintained cadence-replay generator and outputs not yet built",
         "F10": "prior WSL reference only; native B1 waits for daemon-fixes U01 stage 2",
     }.items():
-        entries[fixture_id] = {"availability": "unavailable", "files": [], "path": None,
+        availability = "unavailable" if fixture_id == "F10" else "generator-only"
+        entries[fixture_id] = {"availability": availability, "files": [], "path": None,
                               "bytes": None, "sha256": None, "nodes": None,
-                              "provenance": "unavailable", "reason": reason}
+                              "provenance": availability, "reason": reason}
     entries["F5"]["seg_daily_14"] = {"availability": "generator-only", "reason": "historical data file not kept; regenerate with new hashes"}
     result = {"schema": "archive-u0-fixtures/1", "storage": "WSL DrvFs /mnt/e",
+              "snapshot_envelope": {key: value for key, value in snapshot.document.items() if key != "nodes_export"},
+              "chronology_correction": "Filename 03:41:24 is not UTC: the pinned envelope is 08:41:24.035073Z; v1084 is already frozen in these bytes.",
               "fixtures": entries, "snapshot_facts": facts}
     (root / "fixture-manifest.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     snapshot.recheck()
