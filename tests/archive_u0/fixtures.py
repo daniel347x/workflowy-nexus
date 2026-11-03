@@ -286,9 +286,11 @@ def adopt_copies(root: Path) -> dict:
         path = f"fixtures/projections/{key}.json"
         raw = (json.dumps({"nodes": projections[key]}, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         destination = root / path
-        if destination.exists() and destination.read_bytes() != raw:
-            raise FixtureError(f"adoption would overwrite different projection bytes: {path}")
-        destination.write_bytes(raw)
+        if destination.exists():
+            if destination.read_bytes() != raw:
+                raise FixtureError(f"adoption would overwrite different projection bytes: {path}")
+        else:
+            destination.write_bytes(raw)
         entries[fixture_id] = {"availability": "present", "files": [describe_file(
             root, path, provenance="regenerated", reason="verbatim real-record projection from adopted F3′; not old F3 bytes")],
             "reason": "extracted from frozen successor; original record values preserved"}
