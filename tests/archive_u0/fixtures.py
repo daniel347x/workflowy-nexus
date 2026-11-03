@@ -237,17 +237,22 @@ def snapshot_facts(records: list[dict]) -> tuple[dict, dict[str, list[dict]]]:
     return facts, projections
 
 
+def describe_loaded(fixture: FrozenFixture, *, provenance: str, reason: str, archive=False) -> dict:
+    """Describe already verified bytes without parsing the large snapshot again."""
+    pin = {"path": fixture.pin["path"], "bytes": fixture.pin["bytes"], "sha256": fixture.pin["sha256"], "nodes": len(fixture.records),
+           "provenance": provenance, "reason": reason}
+    if archive:
+        pin["nodes_sha256"] = nodes_sha256(fixture.records)
+        if pin["nodes_sha256"] != fixture.document["archive"]["nodes_sha256"]:
+            raise FixtureError(f"archive canonical hash mismatch: {fixture.pin['path']}")
+    return pin
+
+
 def describe_file(root: Path, path: str, *, provenance: str, reason: str, archive=False) -> dict:
     raw = fixture_path(root, path).read_bytes()
     document = json.loads(raw)
-    records = records_from(document)
-    pin = {"path": path, "bytes": len(raw), "sha256": digest(raw), "nodes": len(records),
-           "provenance": provenance, "reason": reason}
-    if archive:
-        pin["nodes_sha256"] = nodes_sha256(records)
-        if pin["nodes_sha256"] != document["archive"]["nodes_sha256"]:
-            raise FixtureError(f"archive canonical hash mismatch: {path}")
-    return pin
+    fixture = FrozenFixture(root, {"path": path, "bytes": len(raw), "sha256": digest(raw)}, document, records_from(document))
+    return describe_loaded(fixture, provenance=provenance, reason=reason, archive=archive)
 
 
 def adopt_copies(root: Path) -> dict:
@@ -258,8 +263,9 @@ def adopt_copies(root: Path) -> dict:
     for path, expected in pins.items():
         pin = {"path": path, **expected}
         fixture = load_pinned(root, pin)
-        files[path] = describe_file(root, path, provenance="successor" if path.startswith("fixtures/F3-") else "real copy",
-                                    reason="adopted frozen copy; original bytes unchanged", archive="archive" in fixture.document)
+        files[path] = describe_loaded(fixture, provenance="successor" if path.startswith("fixtures/F3-") else "real copy",
+                                     reason="adopted frozen copy; original bytes unchanged", archive="archive" in fixture.document)
+        fixture.recheck()
         if path.startswith("fixtures/F3-"):
             snapshot = fixture
     if snapshot is None:

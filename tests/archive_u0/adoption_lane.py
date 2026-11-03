@@ -32,6 +32,8 @@ def test_adopted_real_corpus():
     assert_frozen_shapes(manifest)
     assert sum(row["bytes"] for row in manifest["fixtures"]["F2"]["files"]) == 153206511
     assert sum(row["nodes"] for row in manifest["fixtures"]["F2"]["files"]) == 15481
-    for fixture_id in ("F1", "F2", "F3", "F4", "F5", "F9"):
+    # Adoption already loaded and hash-checked every F1/F2/F3 input. Do not
+    # parse the 212 MB snapshot a second time in the same process.
+    for fixture_id in ("F4", "F5", "F9"):
         for fixture in load_fixture(root, fixture_id):
             fixture.recheck()

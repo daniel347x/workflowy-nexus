@@ -99,3 +99,16 @@ def test_mutation_tripwire_kills_lost_descendants(monkeypatch):
     monkeypatch.setattr(f, "descendants", lambda roots, children: set(roots))
     with pytest.raises(AssertionError):
         test_cycle_projection_terminates_without_repairing_records()
+
+
+def test_describe_loaded_does_not_parse_or_change_frozen_input(tmp_path, monkeypatch):
+    pin = _pin(tmp_path)
+    fixture = f.load_pinned(tmp_path, pin)
+
+    def forbidden_parse(*args, **kwargs):
+        raise AssertionError("a loaded fixture must not be parsed again")
+
+    monkeypatch.setattr(f.json, "loads", forbidden_parse)
+    description = f.describe_loaded(fixture, provenance="real copy", reason="cell")
+    assert {key: description[key] for key in pin} == pin
+    assert fixture.records == [{"id": "a", "note": "🌱"}]
