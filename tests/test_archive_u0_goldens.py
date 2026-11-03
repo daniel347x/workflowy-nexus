@@ -52,5 +52,7 @@ def test_failed_query_can_never_be_frozen_as_green(tmp_path):
 
 
 def test_json_encoding_is_stable_without_normalizing_content():
+    assert g.payload_bytes("🌱&amp;\n") == "🌱&amp;\n".encode("utf-8")
+    assert g.payload_bytes({"b": "🌱", "a": 1}) == '{\n  "a": 1,\n  "b": "🌱"\n}\n'.encode("utf-8")
     assert g.payload_bytes({"b": "🌱", "a": 1}) == g.payload_bytes({"a": 1, "b": "🌱"})
     assert g.payload_bytes("&amp;\n") != g.payload_bytes("&\n")
