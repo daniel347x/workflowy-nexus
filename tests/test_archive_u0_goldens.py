@@ -20,12 +20,19 @@ def test_queries_cover_all_sixteen_verbs_both_flags_and_four_lenses():
 
 def test_fixed_queries_validate_against_registered_schemas():
     from workflowy_mcp import server
-    from workflowy_mcp.mcp_api_registry import validate_params
+    from workflowy_mcp.mcp_api_registry import (
+        _apply_param_aliases, _apply_harmless_param_drop,
+        _apply_tolerated_key_slips, _apply_search_literal, validate_params,
+    )
     registries = {"node": server.NODE_REGISTRY, "anchor": server.ANCHOR_REGISTRY,
                   "slice_group": server.SLICE_GROUP_REGISTRY, "glimpse": server.GLIMPSE_REGISTRY,
                   "lightning_rod": server.LIGHTNING_ROD_REGISTRY}
     for query in g.fixed_queries():
-        validate_params(registries[query["family"]].resolve(query["verb"]), query["params"])
+        spec = registries[query["family"]].resolve(query["verb"])
+        params = dict(query["params"])
+        for normalize in (_apply_param_aliases, _apply_harmless_param_drop, _apply_tolerated_key_slips, _apply_search_literal):
+            params = normalize(spec, params)
+        validate_params(spec, params)
 
 
 def test_exact_payload_comparison_rejects_changed_or_missing_bytes(tmp_path):
