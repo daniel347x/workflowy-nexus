@@ -1,4 +1,4 @@
-param([string]$SourceRoot,[string]$NativePython,[string]$Scratch)
+param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[switch]$ConsoleOutput)
 $ErrorActionPreference='Stop'
 $env:NEXUS_FIXTURE_SCRATCH=$Scratch
 $env:NEXUS_RESTART_SOURCE_ROOT=$SourceRoot
@@ -7,6 +7,7 @@ $env:WORKFLOWY_LOG_DIR=Join-Path $Scratch 'canonical'
 $env:WORKFLOWY_FILE_LOGGING='0'
 . (Join-Path $SourceRoot 'tests/windows_hidden_fixture.ps1')
 $code=1
+$desktop=[IntPtr]::Zero
 try {
     $runtime=(Join-Path $SourceRoot 'tests/windows_fixture_runtime.py')|ConvertTo-Json -Compress
     $source=(Join-Path $SourceRoot 'src')|ConvertTo-Json -Compress
@@ -19,6 +20,7 @@ from ctypes import wintypes as w
 from pathlib import Path
 sys.path.insert(0,$source)
 from workflowy_mcp import daemon_output as output
+initial_streams={name:type(getattr(getattr(sys,name),'buffer',None).raw).__name__ for name in ('stdout','stderr')}
 block_namespace={'blocked':threading.Event()}
 exec('def block(self,channel,data): blocked.wait()',block_namespace)
 output._ConsoleMirror._native_write=block_namespace['block']
@@ -49,7 +51,7 @@ owner.drain()
 assert not owner.capture_errors,owner.capture_errors
 owner.finalize()
 after={str(channel):{'slot':k.GetStdHandle((-10-channel)&0xffffffff),'crt':msvcrt.get_osfhandle(channel),'type':k.GetFileType(k.GetStdHandle((-10-channel)&0xffffffff))} for channel in (1,2)}
-Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'before':before,'after':after,'capture_errors':owner.capture_errors,'worker_stderr_routed':all(getattr(t,'_stderr',None) is owner.stderr_stream for t in [owner.file_thread,owner._mirror.thread]+[r.thread for r in owner.readers]),'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
+Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'initial_streams':initial_streams,'before':before,'after':after,'capture_errors':owner.capture_errors,'worker_stderr_routed':all(getattr(t,'_stderr',None) is owner.stderr_stream for t in [owner.file_thread,owner._mirror.thread]+[r.thread for r in owner.readers]),'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
 class Late:
     def __del__(self,write=os.write,stream=sys.stderr,marker=os.open(Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'late-entered'),os.O_CREAT|os.O_WRONLY|os.O_BINARY,0o600)):
         write(marker,b'entered\n')
@@ -60,12 +62,23 @@ late=Late()
     $path=Join-Path $Scratch 'owner-child.py'
     [IO.File]::WriteAllText($path,$child)
     Write-NexusFixtureArtifact $path 'owner-child-source'
-    $null=Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I',$path) -Scratch $Scratch -Phase 'owner-child'
+    if($ConsoleOutput) {
+        $name='nexus-owner-console-'+[Guid]::NewGuid().ToString('N')
+        $desktop=[NexusFixtureNative]::CreateDesktop($name,[IntPtr]::Zero,[IntPtr]::Zero,0,0x10000000,[IntPtr]::Zero)
+        if($desktop -eq [IntPtr]::Zero){throw 'private desktop unavailable'}
+        $record=Start-NexusHiddenFixtureProcess -Executable $NativePython -Arguments @('-I',$path) `
+            -WorkingDirectory $Scratch -Scratch $Scratch -Phase 'owner-child' -Desktop ('winsta0\'+$name) -ConsoleOutput
+        $wait=Wait-NexusHiddenFixtureProcess $record $Scratch 60000
+        if($wait.ExitCode -ne 0){throw "console owner child failed: $($wait.ExitCode)"}
+    } else {
+        $null=Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I',$path) -Scratch $Scratch -Phase 'owner-child'
+    }
     $code=0
 } catch {[IO.File]::WriteAllText((Join-Path $Scratch 'failure.txt'),[string]$_)}
 finally {
     try {Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID)}
     catch {$code=1;[IO.File]::WriteAllText((Join-Path $Scratch 'cleanup-failure.txt'),[string]$_)}
+    if($desktop -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseDesktop($desktop)}
     [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'),[string]$code)
 }
 exit $code

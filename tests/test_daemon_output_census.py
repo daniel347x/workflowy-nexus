@@ -1,6 +1,7 @@
 """Targeted native observation infrastructure; not capture acceptance."""
 import json
 import os
+import pytest
 from pathlib import Path
 from uuid import uuid4
 
@@ -47,16 +48,21 @@ def test_native_console_readback_uses_returned_count_not_null_termination():
     assert "".join(content.split()) == "READBACK_SENTINEL"
 
 
-def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror():
+@pytest.mark.parametrize("console_output", [False, True], ids=["file-std-handles", "private-console-std-handles"])
+def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror(console_output):
     source = os.environ["NEXUS_RESTART_SOURCE_ROOT"]
     native = os.environ["NEXUS_RESTART_NATIVE_PYTHON"]
     scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("owner-smoke-" + uuid4().hex)
-    run_controller(Path(__file__).with_name("windows_output_owner_probe.ps1"), scratch,
-                   ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch)], budget=120)
+    arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch)]
+    if console_output:
+        arguments.append("-ConsoleOutput")
+    run_controller(Path(__file__).with_name("windows_output_owner_probe.ps1"), scratch, arguments, budget=120)
     assert (scratch / "exit-code.txt").read_text().strip() == "0", str(scratch)
     row = json.loads((scratch / "owner-state.json").read_text())
     assert "3.13.7" in row["python"] and row["capture_errors"] == []
     assert row["mirror_alive"] and row["file_finalized"] and row["worker_stderr_routed"]
+    expected_stream = "_WindowsConsoleIO" if console_output else "FileIO"
+    assert row["initial_streams"] == {"stdout": expected_stream, "stderr": expected_stream}
     assert all(item["slot"] == item["crt"] and item["type"] == 3 for item in row["before"].values())
     assert all(item["slot"] == item["crt"] and item["type"] == 1 for item in row["after"].values())
     paths = list((scratch / "canonical").glob("workflowy-mcp-server-*.log"))

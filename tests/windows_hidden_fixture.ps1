@@ -1,7 +1,8 @@
 <# Shared TEST-ONLY Windows process owner. Never dot-source from production.
    CREATE_SUSPENDED lets the parent persist identity before the first child
    instruction; STARTF_USESHOWWINDOW/SW_HIDE applies before console creation.
-   All standard handles are files, not long-lived WSL pipes. #>
+   Default standard handles are files, never WSL pipes. Output qualification
+   can explicitly request this creator's real private-desktop console handles. #>
 $global:NexusFixtureOwnedHandles = @{}
 if (-not ('NexusFixtureNative' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -62,8 +63,11 @@ public static class NexusFixtureNative {
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindow callback, IntPtr arg);
     public delegate bool EnumWindow(IntPtr hwnd, IntPtr arg);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    public static extern IntPtr CreateDesktop(string name,IntPtr device,IntPtr mode,uint flags,uint access,IntPtr security);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
-    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName) {
+    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName, bool consoleOutput=false) {
         Security sa = new Security { length=Marshal.SizeOf<Security>(), inherit=1 };
         IntPtr input=IntPtr.Zero, output=IntPtr.Zero, error=IntPtr.Zero, attributes=IntPtr.Zero, handles=IntPtr.Zero, jobList=IntPtr.Zero;
         try {
@@ -72,8 +76,11 @@ public static class NexusFixtureNative {
             error=CreateFile(stderr, 0x40000000, 3, ref sa, 2, 0x80, IntPtr.Zero);
             if(input==new IntPtr(-1)||output==new IntPtr(-1)||error==new IntPtr(-1))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+            // With consoleOutput only SW_HIDE is set: Windows initializes real
+            // console std handles. The default remains exactly the file lane.
             Startup si=new Startup { cb=Marshal.SizeOf<StartupEx>(), flags=0x101, show=0,
                 input=input, output=output, error=error, desktop=desktop };
+            if(consoleOutput) si.flags=1;
             // Inherit ONLY these three file handles. Otherwise an unrelated
             // inheritable WSL interop pipe can keep the short bootstrap alive
             // until its long-running controller/daemon exits.
@@ -337,7 +344,7 @@ function Get-NexusFixtureJobRecords([string]$Scratch) {
 
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
-        [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null)
+        [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null, [switch]$ConsoleOutput)
     $line = ((@($Executable) + $Arguments | ForEach-Object { ConvertTo-NexusFixtureArgument $_ }) -join ' ')
     $ledger = Join-Path $Scratch 'owned-processes.jsonl'
     $previousPhase=$env:NEXUS_FIXTURE_PHASE
@@ -347,7 +354,7 @@ function Start-NexusHiddenFixtureProcess {
         $env:NEXUS_FIXTURE_PHASE=$Phase
         $env:NEXUS_FIXTURE_JOB_NAME=$job
         $native = [NexusFixtureNative]::Start($Executable,$line,$WorkingDirectory,
-            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop,$job)
+            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop,$job,[bool]$ConsoleOutput)
     } finally { $env:NEXUS_FIXTURE_PHASE=$previousPhase; $env:NEXUS_FIXTURE_JOB_NAME=$previousJob }
     try {
         $record = [ordered]@{ schema=1; lane_id=(Split-Path $Scratch -Leaf); phase=$Phase;
@@ -355,7 +362,8 @@ function Start-NexusHiddenFixtureProcess {
             executable=[NexusFixtureNative]::Image($native.process); base_executable=$null;
             source_root=$env:NEXUS_RESTART_SOURCE_ROOT; port=$Port; spawn_kind='CreateProcessW-suspended-hidden-console';
             job_name=$job;
-            startup_show_window=0; startup_flags=257; desktop=$Desktop; before_resume=$true }
+            startup_show_window=0; startup_flags=$(if($ConsoleOutput){1}else{257});
+            stdout_policy=$(if($ConsoleOutput){'private-console'}else{'file'}); desktop=$Desktop; before_resume=$true }
         Write-NexusFixtureRecord $ledger $record
         $global:NexusFixtureOwnedHandles[$native.pid] = $native.process
         if ([NexusFixtureNative]::ResumeThread($native.thread) -eq [uint32]::MaxValue) { throw 'ResumeThread failed' }
