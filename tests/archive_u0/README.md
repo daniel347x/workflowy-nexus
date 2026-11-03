@@ -38,3 +38,30 @@ token. For a duplicated source core, citations select earliest `createdAt`,
 then lexicographic UUID, per ruling 5ARU0P; the two definitions themselves both
 remain with distinct new cores. Real fixtures stay unrepaired. All generated
 outputs are new hashes, never historical segment byte-identity claims.
+
+## RT-0 frozen method and observation lane (Leg 2)
+
+Prepare external `baseline/nexus-source.json` from the candidate's git commit,
+full tree, `HEAD:src` and exact package-file hashes. Extract the companion's
+`scripts/` from b6a33fb (not its changing checkout). Select `method_lane.py`
+first; it writes and hash-freezes `baseline/rt0-method.json`. Only afterwards
+select `rt0_lane.py`. Three new-process samples per group, no warm-up, record
+phase timings, load average, owned PID/creation identity, payloads and RSS.
+The 300-second whole-child observation bound is **test censoring only**, never
+a product timeout. A censored phase has no invented finite median or range.
+
+The adapter uses registered NEXUS handlers, serialization and the cut's exact
+`read_program`/`plan_cut`. Its fixture `get_node` substitutes for upstream GET;
+the supplied Dock vocabulary substitutes for the tab settings read. The exact
+pinned YAML parser is extracted verbatim into the authorized `oc_view` stub
+to avoid client construction and cross-tree module-path contamination. There
+is no MCP transport, recovery loop, daemon process or Windows qualification.
+
+Run no generator/helper/other lane during sampling. Each sample's exact owned
+child is joined (or killed at the frozen bound); only its owned runtime tree
+is removed, while progress, logs and exports remain outside the repository.
+Later runs use unchanged harness bytes and method, supply
+`NEXUS_ARCHIVE_CUT_SOURCE` and a distinct `NEXUS_ARCHIVE_RT0_LABEL`, and update
+the external source-provenance record to the actual candidate. The baseline
+receipt is never overwritten. Candidate comparisons must use the frozen
+finite/censored envelope rule, not a threshold chosen after seeing a result.

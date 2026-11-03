@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from zoneinfo import ZoneInfo
 
 from workflowy_mcp.node_archive import nodes_sha256
@@ -102,8 +103,12 @@ class FrozenFixture:
             raise FixtureError(f"fixture changed during the run: {self.pin['path']}")
 
 
-def load_pinned(root: Path, pin: dict) -> FrozenFixture:
-    document = json.loads(verified_bytes(root, pin))
+def load_pinned(root: Path, pin: dict, *, timings: dict | None = None) -> FrozenFixture:
+    started = time.perf_counter()
+    raw = verified_bytes(root, pin)
+    verified = time.perf_counter()
+    document = json.loads(raw)
+    parsed = time.perf_counter()
     records = records_from(document)
     if pin.get("nodes") is not None and len(records) != pin["nodes"]:
         raise FixtureError(f"fixture node-count mismatch: {pin['path']}")
@@ -111,6 +116,9 @@ def load_pinned(root: Path, pin: dict) -> FrozenFixture:
         actual = nodes_sha256(records)
         if actual != pin["nodes_sha256"] or document["archive"]["nodes_sha256"] != actual:
             raise FixtureError(f"fixture canonical nodes_sha256 mismatch: {pin['path']}")
+    if timings is not None:
+        timings[pin["path"]] = {"read_hash_s": verified - started, "json_parse_s": parsed - verified,
+                                "record_validation_s": time.perf_counter() - parsed}
     return FrozenFixture(root, dict(pin), document, records)
 
 
@@ -126,7 +134,7 @@ def load_manifest(root: Path) -> dict:
     return manifest
 
 
-def load_fixture(root: Path, fixture_id: str) -> list[FrozenFixture]:
+def load_fixture(root: Path, fixture_id: str, *, timings: dict | None = None) -> list[FrozenFixture]:
     """Require every member, with committed pins for the real adopted inputs."""
     manifest = load_manifest(root)
     entry = manifest["fixtures"].get(fixture_id)
@@ -139,7 +147,7 @@ def load_fixture(root: Path, fixture_id: str) -> list[FrozenFixture]:
             for key, expected in pins[member["path"]].items():
                 if member.get(key) != expected:
                     raise FixtureError(f"manifest disagrees with committed {key} pin: {member['path']}")
-        loaded.append(load_pinned(root, member))
+        loaded.append(load_pinned(root, member, timings=timings))
     if not loaded:
         raise FixtureError(f"{fixture_id} declares no input files")
     return loaded
