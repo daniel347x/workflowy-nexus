@@ -56,7 +56,7 @@ def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror():
     assert (scratch / "exit-code.txt").read_text().strip() == "0", str(scratch)
     row = json.loads((scratch / "owner-state.json").read_text())
     assert "3.13.7" in row["python"] and row["capture_errors"] == []
-    assert row["mirror_alive"] and row["file_finalized"]
+    assert row["mirror_alive"] and row["file_finalized"] and row["worker_stderr_routed"]
     assert all(item["slot"] == item["crt"] and item["type"] == 3 for item in row["before"].values())
     assert all(item["slot"] == item["crt"] and item["type"] == 1 for item in row["after"].values())
     paths = list((scratch / "canonical").glob("workflowy-mcp-server-*.log"))

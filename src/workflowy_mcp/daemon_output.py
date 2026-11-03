@@ -175,6 +175,11 @@ class _ConsoleMirror:
         self.stopped = threading.Event()
         self.write = write or self._native_write
         self.dropped = 0
+        self.thread = None
+
+    def start(self):
+        if self.thread is not None:
+            return
         self.thread = threading.Thread(target=self._run, name="nexus-output-mirror", daemon=True)
         self.thread.start()
 
@@ -330,11 +335,11 @@ class _PipeReader:
 #   role=OutputOwner: sole canonical daemon output lifetime,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Owns one unbounded canonical ingress and per-PID append descriptor independently of the bounded lossy mirror; drains accepted output and exclusively hands the same descriptor to late finalization without restoring console producers or depending on Python worker lifetime.,
+#   comment=Owns one unbounded canonical ingress and per-PID append descriptor independently of the lossy mirror; HTTP workers are born with routed stderr and teardown exclusively hands the same append descriptor to late finalization without restoring console producers or depending on worker lifetime.,
 # ]
 class OutputOwner:
     """One canonical file lifetime; no mirror lock or queue can impede it."""
-    def __init__(self, path=None, *, destinations=None, mirror_capacity=256, mirror_write=None):
+    def __init__(self, path=None, *, destinations=None, mirror_capacity=256, mirror_write=None, _start=True):
         self.path = path
         self.ingress = queue.SimpleQueue()
         self._state_lock = threading.Lock()
@@ -351,6 +356,14 @@ class OutputOwner:
         self.stderr_stream = _RoutedText(self, 2)
         self.stdout_stream = _RoutedText(self, 1)
         self._mirror = _ConsoleMirror(self, destinations or {}, mirror_capacity, mirror_write)
+        self.file_thread = None
+        if _start:
+            self._start_workers()
+
+    def _start_workers(self):
+        if self.file_thread is not None:
+            return
+        self._mirror.start()
         self.file_thread = threading.Thread(target=self._file_worker, name="nexus-output-file", daemon=True)
         self.file_thread.start()
 
@@ -549,10 +562,10 @@ def _save_mirror_destinations():
 #   role=install_daemon_output: explicit HTTP-only pre-server capture,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Installs exactly once at the explicit HTTP entrypoint before server import; consistently rebinds Python and dunder streams captures both CRT descriptors and Windows standard slots and gives only the isolated mirror duplicates of original destinations; neither shim nor stdio imports install it.,
+#   comment=Installs once at the explicit HTTP entrypoint before server import; rebinds Python and dunder streams before constructing workers captures CRT descriptors and Windows standard slots and gives only the mirror original-destination duplicates so worker exception fallbacks never retain old console streams.,
 # ]
 def install_daemon_output():
-    """Establish the one HTTP owner; ordinary imports never install capture."""
+    """Install once, binding streams before workers; ordinary imports do not."""
     global _owner
     with _install_lock:
         if _owner is not None:
@@ -567,9 +580,13 @@ def install_daemon_output():
                 os.dup2(null, fd)
                 if null != fd:
                     os.close(null)
-        owner = _owner = OutputOwner(destinations=destinations)
+        owner = _owner = OutputOwner(destinations=destinations, _start=False)
         sys.stderr = sys.__stderr__ = owner.stderr_stream
         sys.stdout = sys.__stdout__ = owner.stdout_stream
+        # threading.Thread caches sys.stderr in its constructor. Construct our
+        # workers only AFTER rebinding, so even their exception fallback cannot
+        # retain an original console stream in the file owner or capture reader.
+        owner._start_workers()
         for channel in (1, 2):
             read = write = None
             try:

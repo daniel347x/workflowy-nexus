@@ -48,7 +48,7 @@ owner.drain()
 assert not owner.capture_errors,owner.capture_errors
 owner.finalize()
 after={str(channel):{'slot':k.GetStdHandle((-10-channel)&0xffffffff),'crt':msvcrt.get_osfhandle(channel),'type':k.GetFileType(k.GetStdHandle((-10-channel)&0xffffffff))} for channel in (1,2)}
-Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'before':before,'after':after,'capture_errors':owner.capture_errors,'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
+Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'before':before,'after':after,'capture_errors':owner.capture_errors,'worker_stderr_routed':all(getattr(t,'_stderr',None) is owner.stderr_stream for t in [owner.file_thread,owner._mirror.thread]+[r.thread for r in owner.readers]),'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
 class Late:
     def __del__(self,write=os.write,stream=sys.stderr):
         stream.write('native-late-python\n')
