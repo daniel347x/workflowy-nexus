@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $ownerScratch=$env:NEXUS_FIXTURE_SCRATCH
 $contractExit=1
 foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)) { Remove-Item -LiteralPath "Env:$($entry.Name)" }
-foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME')) {
+foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')) {
     [Environment]::SetEnvironmentVariable($name,(Join-Path $ownerScratch $name),'Process')
 }
 $env:TEMP=Join-Path $ownerScratch 'temp'; $env:TMP=$env:TEMP

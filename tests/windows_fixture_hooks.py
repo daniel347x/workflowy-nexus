@@ -1,5 +1,6 @@
 """Deferred inert upstream/admitted-job hooks for the shared native fixture."""
 import asyncio
+import os
 
 
 def configure(server, lane):
@@ -12,7 +13,13 @@ def configure(server, lane):
         await asyncio.sleep(0.05)
         return {"success": True}
 
-    server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
+    if os.environ.get("D2_NATIVE_WSL"):
+        from pathlib import Path
+        from windows_wsl_instrumentation import install
+        snapshot = os.environ.get("D2_NATIVE_SNAPSHOT")
+        install(server, lane, Path(snapshot) if snapshot else None)
+    else:
+        server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:

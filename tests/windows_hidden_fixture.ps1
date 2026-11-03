@@ -196,6 +196,12 @@ $p=[Diagnostics.Process]::GetProcessById($r.parent_pid); $r=@{schema=1;lane_id=(
         $command += "`n"
     }
     if($ConsoleWitness) {
+        $command += @'
+foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)){Remove-Item -LiteralPath "Env:$($entry.Name)"}
+foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_CONFIG_HOME','XDG_STATE_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')){[Environment]::SetEnvironmentVariable($name,(Join-Path $env:NEXUS_FIXTURE_SCRATCH $name),'Process')}
+$env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp';$env:TMP=$env:TEMP;$null=[IO.Directory]::CreateDirectory($env:TEMP)
+'@
+        $command += "`n"
         $command += ". '" + $PSCommandPath.Replace("'","''") + "'`n"
     }
     return $command

@@ -39,10 +39,13 @@ def scratch_root(variable: str) -> Path:
 def source_manifest(source: str, script: Path) -> dict:
     root = Path(source) if os.name == "nt" else Path(subprocess.check_output(["wslpath", "-u", source], text=True, timeout=10).strip())
     support = ["windows_hidden_fixture.ps1", "windows_fixture.py", "windows_fixture_runtime.py",
-               "windows_fixture_hooks.py", script.name]
+               "windows_fixture_hooks.py", "windows_fixture_cache.py", "windows_wsl_instrumentation.py",
+               "windows_wsl_clients.py", script.name]
     paths = sorted((root / "src/workflowy_mcp").rglob("*.py"))
     paths += sorted(root.glob("*.py"))
     paths += [root / "tests" / name for name in support]
+    paths += [root / "scripts" / name for name in ("Restart-WorkflowyNexusDaemon.ps1",
+              "Start-WorkflowyNexusDaemon.ps1", "WorkflowyNexusDeployment.psm1", "Read-WorkflowyNexusFirewall.ps1")]
     hashes = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
               for path in paths if "__pycache__" not in path.parts}
     # The runner's copied tree and the native overlay must be the same source,
@@ -76,7 +79,12 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
         "executable=$p.MainModule.FileName;base_executable=$null;port=0;spawn_kind='WSL-interop-piped-hidden'}; "
         "$d=" + ps_quote(target + "\\process-records") + "; [IO.Directory]::CreateDirectory($d)|Out-Null; "
         "[IO.File]::WriteAllText((Join-Path $d \"$PID-$($r.creation_filetime).json\"),($r|ConvertTo-Json)); "
-        "$env:NEXUS_FIXTURE_SCRATCH=" + ps_quote(target) + "; . " + ps_quote(helper) + "; "
+        "$env:NEXUS_FIXTURE_SCRATCH=" + ps_quote(target) + "; "
+        "foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)){Remove-Item -LiteralPath \"Env:$($entry.Name)\"}; "
+        "foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_CONFIG_HOME','XDG_STATE_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')){"
+        "[Environment]::SetEnvironmentVariable($name,(Join-Path $env:NEXUS_FIXTURE_SCRATCH $name),'Process')}; "
+        "$env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp';$env:TMP=$env:TEMP;"
+        "$null=[IO.Directory]::CreateDirectory($env:TEMP); . " + ps_quote(helper) + "; "
     )
     kwargs = {}
     if os.name == "nt":
@@ -108,7 +116,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source/support bytes and retains a native job custodian while hidden controllers run; every exit sweeps exact-owned identities including before-ledger descendants then audits and releases custody; reusable by later units and C6.,
+#   comment=Pins source/support bytes and isolates every native bootstrap before retaining its job custodian; every exit sweeps exact-owned identities including before-ledger descendants then audits and releases custody; reusable by later units and C6.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
                    on_tick=None) -> None:

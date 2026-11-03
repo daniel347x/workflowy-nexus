@@ -17,7 +17,7 @@ from windows_fixture import run_controller, windows_path, scratch_root
 #   role=test_windows_detached_restart_update_real_daemon: hidden owned native restart proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs the real restart coordinator with a shared hidden start seam and pre-import interpreter ownership; verifies accepted work and both interpreter and launcher exit before same-version and synthetic-revision successors; sweeps exact owned handles on every path.,
+#   comment=Runs the real coordinator's Windows-loopback neighbor behind the same hidden owner used by the WSL/reset lane; proves accepted work and interpreter/launcher exit before synthetic successors without presenting polite loopback closes as reset acceptance.,
 # ]
 def test_windows_detached_restart_update_real_daemon():
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")

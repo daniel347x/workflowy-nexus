@@ -258,6 +258,41 @@ under its scratch. Synthetic `a…` / `b…` deployment identities
 are labeled separately from the actual source commit/tree. This loopback lane
 alone is not evidence of natural WSL resets or full-size cold-cache readiness.
 
+`tests/test_windows_daemon_fixes_real.py::test_windows_daemon_fixes_real_wsl`
+reuses that same native controller with a WSL-reachable bind, real companion
+HTTP/SDK/FastMCP/SealClient/probe processes, isolated headless OpenCode catalogs,
+the real four-root `oc.sh seal` path, an old stateful session and SSE,
+and a deliberately reset WSL socket immediately before the planned cut. Supply
+the native inputs above plus `NEXUS_DAEMON_FIXES_SNAPSHOT` (a WSL path to a
+read-only saved full-size snapshot copy); run this timing cell alone with
+`--serial`. Optional `NEXUS_WSL_COMPANION_ROOT` and `NEXUS_WSL_CLIENT_PYTHON`
+select the unchanged companion checkout and its WSL interpreter;
+`NEXUS_WSL_OPENCODE_BINARY` selects the installed headless binary. The fixture
+checks the existing inbound Allow for the verified base before non-loopback
+bind; it never changes rules. Saved node values are bootstrapped into private
+fake-account lineage; successor refresh uses the unchanged refresh owner with
+an offline saved-payload fetch, not a live API refresh. The private dataset adds
+220 synthetic live program roots and 20 two-node archives using the normal
+archive format/reader. Original saved node values remain unchanged and never
+appear in receipts.
+
+Its `wsl-result.json` distinguishes natural reset counts from explicit reset
+replay, records equal-size batches and quiescent native handle/detach/GC/memory
+samples, then fresh successor identity/read timings. Per-PID `native-final-*.json`
+and the native result retain actual exit/accepted-work facts. Readiness latency
+uses one WSL monotonic clock; drain-to-call bounds use the native processes'
+common QPC plus the measured client-call duration, never a Windows-minus-WSL
+wall-clock subtraction. One tagged long transport is retained in the fixture
+so GC cannot hide missing close/detach. WSL children are
+owned by birth/image and pidfds; failed-observer before-ledger children are
+discovered through its private, un-reaped process-group anchor and individually
+signalled, never group-killed. OpenCode performs catalog-only GETs in fresh
+locations, no model/executor turn. The default seal sample is four synthetic
+roots (two live/two archived), not U04's load acceptance;
+`NEXUS_WSL_SEAL_SWEEP_SIZE=240` exposes that prepared hundreds-scale dataset for
+its owner. U02's held-console/stalled-output qualification remains its focused
+extension of these shared start/ownership/evidence interfaces.
+
 ## Start when no daemon is running
 
 After the old daemon process has exited, or on first start:
