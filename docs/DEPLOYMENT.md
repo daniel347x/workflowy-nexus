@@ -240,9 +240,21 @@ Processes start suspended with hidden console attributes and file-only output;
 ownership is persisted before resume and each venv interpreter records itself
 before server imports. Every exit path requests an ordinary fixture drain where
 possible, then sweeps only matching creation-time/image identities using OS
-handles. Each run retains source/support SHA-256s, `result.json`,
+handles. Native creation atomically assigns an unlimited test-only Windows job;
+a separate hidden custodian holds its handle until cleanup and audit finish.
+This covers children created before the ledger, including suspended children.
+Cleanup stops failed creators, records and individually checks each descendant,
+and never terminates a job as a group. A missing job is a lost-custody failure,
+not process-exit evidence. The detached-notice contract retains real hidden CIM
+starts through the actual short WSL-side CIM issuer, outside the controller
+job: explicit scratch injection and first-statement wrapper/reader records
+cover those out-of-parent-tree processes, with a final exact-identity audit.
+That record-first CIM path retains a short creation-to-first-record race; unlike
+the native creator, WMI cannot atomically join this job at creation.
+Each run retains source/support SHA-256s, `result.json`,
 `owned-processes.jsonl`, interpreter `process-records/`, console/window witnesses
-and `cleanup.jsonl` under its scratch. Synthetic `a…` / `b…` deployment identities
+and `cleanup.jsonl`, job cleanup summaries and a final read-only identity audit
+under its scratch. Synthetic `a…` / `b…` deployment identities
 are labeled separately from the actual source commit/tree. This loopback lane
 alone is not evidence of natural WSL resets or full-size cold-cache readiness.
 

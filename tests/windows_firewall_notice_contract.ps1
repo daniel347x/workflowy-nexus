@@ -134,7 +134,7 @@ try {
         $fakeReader = if ($state -eq 'slow') { 'Start-Sleep -Seconds 30' }
             elseif ($state -eq 'failed') { 'exit 7' }
             else { "'{`"state`":`"$state`"}'" }
-        $fakeReader = (Get-NexusFixtureRegistrationCommand "firewall-reader-$scenario") + $fakeReader
+        $fakeReader = (Get-NexusFixtureRegistrationCommand "firewall-reader-$scenario" -ConsoleWitness) + $fakeReader
         [IO.File]::WriteAllText((Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1'), $fakeReader)
         Write-NexusFixtureArtifact (Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1') "reader-$scenario"
         $run = Join-Path $scratch $scenario
@@ -173,15 +173,23 @@ finally {
 exit $code
 '@
         $wrapper = $wrapper.Replace('__RUN__', $run).Replace('__COPY__', $copy).Replace('__ROOT__', $root).Replace('__SCENARIO__', $scenario)
-        $wrapper = (Get-NexusFixtureRegistrationCommand "firewall-wrapper-$scenario") + $wrapper
+        # WMI does not inherit our process environment. The literal scratch in
+        # this first-statement hook owns both wrapper and cmd before work; only
+        # then establish the private environment for its reader descendants.
+        $isolate = @'
+foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)) {Remove-Item -LiteralPath "Env:$($entry.Name)"}
+foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME')) {
+    [Environment]::SetEnvironmentVariable($name,(Join-Path $env:NEXUS_FIXTURE_SCRATCH $name),'Process')
+}
+$env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp'; $env:TMP=$env:TEMP
+'@
+        $wrapper = (Get-NexusFixtureRegistrationCommand "firewall-wrapper-$scenario" -RecordParent -ConsoleWitness) + $isolate + "`n" + $wrapper
         [IO.File]::WriteAllText((Join-Path $run 'run.ps1'), $wrapper)
         Write-NexusFixtureArtifact (Join-Path $run 'run.ps1') "wrapper-$scenario"
         $exe = Join-Path $PSHOME 'pwsh.exe'
         $line = '{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,$exe,"$run\run.ps1","$run\stdout.log","$run\stderr.log","$run\stdin.txt"
-        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0;CreateFlags=[uint32]0x08000004}
-        $launched = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line; ProcessStartupInformation=$startup }
-        Assert ($launched.ReturnValue -eq 0) 'CIM fixture did not detach'
-        $owned = Register-NexusFixtureCimProcess -ProcessId $launched.ProcessId -Scratch $env:NEXUS_FIXTURE_SCRATCH -Phase "firewall-cmd-$scenario"
+        $launched = Invoke-NexusFixtureCimCreate -CommandLine $line -Phase "firewall-cmd-$scenario"
+        Assert ($launched.ReturnValue -eq 0) "CIM fixture did not detach (ReturnValue=$($launched.ReturnValue))"
         $wrapperProcess = Get-Process -Id $launched.ProcessId -ErrorAction SilentlyContinue
         $deadline = [DateTime]::UtcNow.AddSeconds(25)
         while (-not (Test-Path -LiteralPath (Join-Path $run 'exit.txt'))) {
@@ -199,6 +207,13 @@ exit $code
             if ($state -ne 'blocked') { Assert ($log -match 'WSL access is unknown') 'failed/slow read was not unknown' }
         }
         if ($scenario -eq 'restart') { Assert ($log -match 'NEXUS is running: commit=') 'Restart did not retain its own success output' }
+        $identities=@(Get-NexusFixtureRecordedProcesses $env:NEXUS_FIXTURE_SCRATCH -WithoutJob)
+        Assert (@($identities|Where-Object {$_.phase -eq "firewall-wrapper-$scenario"}).Count -eq 1) 'CIM wrapper first-statement identity missing'
+        Assert (@($identities|Where-Object {$_.phase -eq "firewall-reader-$scenario"}).Count -eq 1) 'CIM reader first-statement identity missing'
+        Assert (@($identities|Where-Object {$_.pid -eq $launched.ProcessId}).Count -eq 1) 'CIM cmd parent identity missing'
+        Write-NexusFixtureRecord (Join-Path $env:NEXUS_FIXTURE_SCRATCH 'cim-coverage.jsonl') @{
+            scenario=$scenario;creator='real-Win32_Process.Create';hidden_startup=$true;
+            explicit_scratch=$true;wrapper_recorded=$true;reader_recorded=$true;cmd_pid=$launched.ProcessId}
         if ($env:NEXUS_DEPLOYMENT_TEST_EVIDENCE) {
             $destination = Join-Path $env:NEXUS_DEPLOYMENT_TEST_EVIDENCE $scenario
             $null = New-Item -ItemType Directory -Force -Path $destination

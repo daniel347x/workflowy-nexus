@@ -45,7 +45,7 @@ def test_windows_deployment_contract():
 #   role=test_windows_firewall_notice_contract: report-only WSL shut-out notice regressions,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Checks blocked allowed and unknown evidence through real Start and Restart with faked data and explicitly hidden suspended CIM wrappers; persists wrapper and reader identities and sweeps owned handles on every path.,
+#   comment=Checks blocked allowed and unknown evidence through real Start and Restart with faked data and real hidden CIM wrappers; verifies explicit-environment first-statement wrapper/reader ownership and final exact-identity cleanup.,
 # ]
 def test_windows_firewall_notice_contract():
     _run_native_contract("windows_firewall_notice_contract.ps1", "firewall notice contract: PASS")

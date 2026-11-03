@@ -10,6 +10,10 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class NexusFixtureNative {
+    // Test ownership only: no limits, KILL_ON_JOB_CLOSE or group termination.
+    // The WSL observer's native custodian retains this handle through the
+    // final audit, even if a creator dies before writing its child ledger.
+    static readonly System.Collections.Generic.Dictionary<string,IntPtr> jobs = new();
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     public struct Startup {
         public int cb; public string reserved, desktop, title;
@@ -45,13 +49,23 @@ public static class NexusFixtureNative {
     [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int kind, IntPtr data, uint size, out uint returned);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindow callback, IntPtr arg);
     public delegate bool EnumWindow(IntPtr hwnd, IntPtr arg);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
-    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop) {
+    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName) {
         Security sa = new Security { length=Marshal.SizeOf<Security>(), inherit=1 };
-        IntPtr input=IntPtr.Zero, output=IntPtr.Zero, error=IntPtr.Zero, attributes=IntPtr.Zero, handles=IntPtr.Zero;
+        IntPtr input=IntPtr.Zero, output=IntPtr.Zero, error=IntPtr.Zero, attributes=IntPtr.Zero, handles=IntPtr.Zero, jobList=IntPtr.Zero;
         try {
             input=CreateFile("NUL", 0x80000000, 3, ref sa, 3, 0x80, IntPtr.Zero);
             output=CreateFile(stdout, 0x40000000, 3, ref sa, 2, 0x80, IntPtr.Zero);
@@ -64,15 +78,22 @@ public static class NexusFixtureNative {
             // inheritable WSL interop pipe can keep the short bootstrap alive
             // until its long-running controller/daemon exits.
             IntPtr size=IntPtr.Zero;
-            InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);
+            InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);
             attributes=Marshal.AllocHGlobal(size);
-            if(!InitializeProcThreadAttributeList(attributes,1,0,ref size))
+            if(!InitializeProcThreadAttributeList(attributes,2,0,ref size))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             handles=Marshal.AllocHGlobal(3*IntPtr.Size);
             Marshal.WriteIntPtr(handles,0,input); Marshal.WriteIntPtr(handles,IntPtr.Size,output);
             Marshal.WriteIntPtr(handles,2*IntPtr.Size,error);
             if(!UpdateProcThreadAttribute(attributes,0,new IntPtr(0x20002),handles,
                 new IntPtr(3*IntPtr.Size),IntPtr.Zero,IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            jobList=Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(jobList,HoldJob(jobName));
+            // PROC_THREAD_ATTRIBUTE_JOB_LIST: assignment is part of creation,
+            // not a vulnerable CreateProcess -> AssignProcessToJobObject gap.
+            if(!UpdateProcThreadAttribute(attributes,0,new IntPtr(0x2000D),jobList,
+                new IntPtr(IntPtr.Size),IntPtr.Zero,IntPtr.Zero))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             StartupEx sx=new StartupEx {basic=si,attributes=attributes};
             Info info;
@@ -85,6 +106,7 @@ public static class NexusFixtureNative {
         } finally {
             if(attributes!=IntPtr.Zero) {DeleteProcThreadAttributeList(attributes);Marshal.FreeHGlobal(attributes);}
             if(handles!=IntPtr.Zero) Marshal.FreeHGlobal(handles);
+            if(jobList!=IntPtr.Zero) Marshal.FreeHGlobal(jobList);
             foreach(IntPtr h in new[]{input,output,error})
                 if(h!=IntPtr.Zero && h!=new IntPtr(-1)) CloseHandle(h);
         }
@@ -105,15 +127,78 @@ public static class NexusFixtureNative {
             if(Array.IndexOf(ids,pid)>=0 && IsWindowVisible(h)) result.Add(pid);return true;},IntPtr.Zero);
         return result.ToArray();
     }
+    public static IntPtr HoldJob(string name) {
+        if(jobs.TryGetValue(name,out IntPtr held)) return held;
+        IntPtr job=CreateJobObject(IntPtr.Zero,name);
+        if(job==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        jobs.Add(name,job);
+        return job;
+    }
+    public static bool JobExists(string name) {
+        IntPtr job=OpenJobObject(4,false,name);
+        if(job!=IntPtr.Zero) {CloseHandle(job);return true;}
+        int error=Marshal.GetLastWin32Error();
+        if(error==2) return false;
+        throw new Win32Exception(error);
+    }
+    public static void AssignJob(IntPtr process, string name) {
+        IntPtr job=HoldJob(name);
+        bool member;
+        if(!IsProcessInJob(process,job,out member)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(!member && !AssignProcessToJobObject(job,process)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    public static bool InJob(IntPtr process, string name) {
+        IntPtr job=OpenJobObject(4,false,name);
+        if(job==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            bool member;
+            if(!IsProcessInJob(process,job,out member)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return member;
+        } finally {CloseHandle(job);}
+    }
+    public static int[] JobMembers(string name) {
+        IntPtr job=OpenJobObject(4,false,name);
+        if(job==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            uint size=256;
+            while(true) {
+                IntPtr data=Marshal.AllocHGlobal((int)size);
+                try {
+                    uint returned;
+                    if(QueryInformationJobObject(job,3,data,size,out returned)) {
+                        int count=Marshal.ReadInt32(data,4);
+                        int[] result=new int[count];
+                        for(int i=0;i<count;i++) result[i]=Marshal.ReadIntPtr(data,8+i*IntPtr.Size).ToInt32();
+                        return result;
+                    }
+                    int error=Marshal.GetLastWin32Error();
+                    if(error!=234) throw new Win32Exception(error);
+                } finally {Marshal.FreeHGlobal(data);}
+                size*=2;
+            }
+        } finally {CloseHandle(job);}
+    }
 }
 '@
 }
 
-function Get-NexusFixtureRegistrationCommand([string]$Phase) {
+function Get-NexusFixtureRegistrationCommand([string]$Phase, [switch]$RecordParent, [switch]$ConsoleWitness) {
     $phaseText = $Phase.Replace("'","''")
-    return @"
+    $scratchText = $env:NEXUS_FIXTURE_SCRATCH.Replace("'","''")
+    $command = @"
+`$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$scratchText';
 `$p=[Diagnostics.Process]::GetCurrentProcess(); `$d=Join-Path `$env:NEXUS_FIXTURE_SCRATCH 'process-records'; [IO.Directory]::CreateDirectory(`$d)|Out-Null; `$r=@{schema=1;lane_id=(Split-Path `$env:NEXUS_FIXTURE_SCRATCH -Leaf);phase='$phaseText';pid=`$PID;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId;creation_filetime=`$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$p.MainModule.FileName;base_executable=`$null;spawn_kind='hidden-inherited-native-child';port=0}; [IO.File]::WriteAllText((Join-Path `$d "`$PID-`$(`$r.creation_filetime).json"),(`$r|ConvertTo-Json));
 "@
+    if($RecordParent) {
+        $command += @'
+$p=[Diagnostics.Process]::GetProcessById($r.parent_pid); $r=@{schema=1;lane_id=(Split-Path $env:NEXUS_FIXTURE_SCRATCH -Leaf);phase='CIM-cmd-parent';pid=$p.Id;parent_pid=$null;creation_filetime=$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=$p.MainModule.FileName;base_executable=$null;spawn_kind='CIM-hidden-cmd-recorded-by-first-wrapper-statement';port=0}; [IO.File]::WriteAllText((Join-Path $d "$($r.pid)-$($r.creation_filetime).json"),($r|ConvertTo-Json));
+'@
+        $command += "`n"
+    }
+    if($ConsoleWitness) {
+        $command += ". '" + $PSCommandPath.Replace("'","''") + "'`n"
+    }
+    return $command
 }
 
 function Wait-NexusHiddenFixtureProcess($Record,[string]$Scratch,[int]$BudgetMs=60000) {
@@ -129,17 +214,42 @@ function Wait-NexusHiddenFixtureProcess($Record,[string]$Scratch,[int]$BudgetMs=
 }
 
 function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[string]$Phase) {
-    $handle=[NexusFixtureNative]::OpenProcess(0x101801,$false,$ProcessId)
-    if ($handle -eq [IntPtr]::Zero) { throw 'cannot open own suspended CIM process' }
+    $handle=[NexusFixtureNative]::OpenProcess(0x101901,$false,$ProcessId)
+    if ($handle -eq [IntPtr]::Zero) { throw 'cannot open own CIM process' }
     $record=@{schema=1;lane_id=(Split-Path $Scratch -Leaf);phase=$Phase;pid=$ProcessId;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").ParentProcessId;spawn_owner_pid=$PID;
         creation_filetime=[NexusFixtureNative]::Created($handle);executable=[NexusFixtureNative]::Image($handle);
-        base_executable=$null;spawn_kind='CIM-suspended-CREATE_NO_WINDOW';port=0;before_resume=$true}
+        base_executable=$null;spawn_kind='CIM-hidden-startup';port=0;before_resume=$false}
     try {
         Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+        $job=Get-NexusFixtureJobName $Scratch
+        [NexusFixtureNative]::AssignJob($handle,$job)
+        $record.job_name=$job
+        Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
         $global:NexusFixtureOwnedHandles[$ProcessId]=$handle
-        if ([NexusFixtureNative]::NtResumeProcess($handle) -ne 0) { throw 'cannot resume own CIM process' }
         return $record
-    } catch { $null=[NexusFixtureNative]::TerminateProcess($handle,1); throw }
+    } catch {
+        $null=[NexusFixtureNative]::TerminateProcess($handle,1)
+        $null=[NexusFixtureNative]::WaitForSingleObject($handle,10000)
+        $null=[NexusFixtureNative]::CloseHandle($handle)
+        throw
+    }
+}
+
+function Invoke-NexusFixtureCimCreate([string]$CommandLine,[string]$Phase) {
+    # The real documented WSL -> short CIM issuer is deliberately outside the
+    # controller job, retaining the actual documented creator boundary.
+    $requests=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'cim-requests'
+    $null=[IO.Directory]::CreateDirectory($requests)
+    $request=Join-Path $requests ([Guid]::NewGuid().ToString('N')+'.json')
+    [IO.File]::WriteAllText(($request+'.tmp'),(@{command_line=$CommandLine;phase=$Phase}|ConvertTo-Json))
+    [IO.File]::Move(($request+'.tmp'),$request)
+    $response=[IO.Path]::ChangeExtension($request,'.response')
+    $budget=[Diagnostics.Stopwatch]::StartNew()
+    while(-not (Test-Path -LiteralPath $response)) {
+        if($budget.Elapsed.TotalSeconds -gt 30) {throw 'hidden CIM issuer observation budget exceeded'}
+        Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 50
+    }
+    Get-Content -LiteralPath $response -Raw|ConvertFrom-Json
 }
 
 function ConvertTo-NexusFixtureArgument([string]$Value) {
@@ -159,22 +269,62 @@ function Write-NexusFixtureArtifact([string]$Path,[string]$Phase,[string]$Scratc
         phase=$Phase;path=$Path;sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 }
 
+function Get-NexusFixtureJobName([string]$Scratch) {
+    $file=Join-Path $Scratch 'fixture-job.txt'
+    if (-not (Test-Path -LiteralPath $file)) {
+        $temporary=$file+'.'+[Guid]::NewGuid().ToString('N')
+        [IO.File]::WriteAllText($temporary,('Local\nexus-fixture-'+[Guid]::NewGuid().ToString('N')))
+        try {[IO.File]::Move($temporary,$file)} catch {Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue}
+    }
+    return [IO.File]::ReadAllText($file)
+}
+
+function Get-NexusFixtureJobRecords([string]$Scratch) {
+    $file=Join-Path $Scratch 'fixture-job.txt'
+    if (-not (Test-Path -LiteralPath $file)) {return}
+    $job=[IO.File]::ReadAllText($file)
+    foreach($processId in [NexusFixtureNative]::JobMembers($job)) {
+        $h=[NexusFixtureNative]::OpenProcess(0x101001,$false,$processId)
+        if($h -eq [IntPtr]::Zero) {
+            if($processId -in [NexusFixtureNative]::JobMembers($job)) {throw "cannot inspect owned job member $processId"}
+            continue
+        }
+        try {
+            # Membership is checked on THIS handle, not a possibly reused PID.
+            if(-not [NexusFixtureNative]::InJob($h,$job)) {continue}
+            if([NexusFixtureNative]::WaitForSingleObject($h,0) -eq 0) {continue}
+            $record=@{schema=1;lane_id=(Split-Path $Scratch -Leaf);phase='kernel-job-owned-descendant';
+                pid=$processId;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$processId").ParentProcessId;
+                creation_filetime=[NexusFixtureNative]::Created($h);executable=[NexusFixtureNative]::Image($h);
+                base_executable=$null;job_name=$job;port=0;spawn_kind='verified-kernel-job-member'}
+            Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+            $record
+        } catch {
+            if([NexusFixtureNative]::WaitForSingleObject($h,0) -ne 0) {throw}
+        } finally {$null=[NexusFixtureNative]::CloseHandle($h)}
+    }
+}
+
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
         [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null)
     $line = ((@($Executable) + $Arguments | ForEach-Object { ConvertTo-NexusFixtureArgument $_ }) -join ' ')
     $ledger = Join-Path $Scratch 'owned-processes.jsonl'
     $previousPhase=$env:NEXUS_FIXTURE_PHASE
+    $previousJob=$env:NEXUS_FIXTURE_JOB_NAME
+    $job=Get-NexusFixtureJobName $Scratch
     try {
         $env:NEXUS_FIXTURE_PHASE=$Phase
+        $env:NEXUS_FIXTURE_JOB_NAME=$job
         $native = [NexusFixtureNative]::Start($Executable,$line,$WorkingDirectory,
-            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop)
-    } finally { $env:NEXUS_FIXTURE_PHASE=$previousPhase }
+            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop,$job)
+    } finally { $env:NEXUS_FIXTURE_PHASE=$previousPhase; $env:NEXUS_FIXTURE_JOB_NAME=$previousJob }
     try {
         $record = [ordered]@{ schema=1; lane_id=(Split-Path $Scratch -Leaf); phase=$Phase;
             pid=$native.pid; parent_pid=$PID; creation_filetime=[NexusFixtureNative]::Created($native.process);
             executable=[NexusFixtureNative]::Image($native.process); base_executable=$null;
             source_root=$env:NEXUS_RESTART_SOURCE_ROOT; port=$Port; spawn_kind='CreateProcessW-suspended-hidden-console';
+            job_name=$job;
             startup_show_window=0; startup_flags=257; desktop=$Desktop; before_resume=$true }
         Write-NexusFixtureRecord $ledger $record
         $global:NexusFixtureOwnedHandles[$native.pid] = $native.process
@@ -261,39 +411,85 @@ function Test-NexusFixtureOwnershipRecord([string]$Scratch) {
         pid=$PID;creation_mismatch=$status;image_mismatch=$imageStatus;controller_still_running=$true}
 }
 
-function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@()) {
+function Get-NexusFixtureRecordedProcesses([string]$Scratch, [switch]$WithoutJob) {
     $ledger = Join-Path $Scratch 'owned-processes.jsonl'
-    if (-not (Test-Path -LiteralPath $ledger)) { return }
-    $rows = @(Get-Content -LiteralPath $ledger | ForEach-Object { $_ | ConvertFrom-Json })
+    $rows = @()
+    if (Test-Path -LiteralPath $ledger) { $rows = @(Get-Content -LiteralPath $ledger | ForEach-Object { $_ | ConvertFrom-Json }) }
     $records = Join-Path $Scratch 'process-records'
     if (Test-Path -LiteralPath $records) {
         $rows += @(Get-ChildItem -LiteralPath $records -Filter '*.json' -File |
             ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
     }
-    $control=Join-Path $Scratch 'control.json'
-    if (Test-Path -LiteralPath $control) {
-        [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'),'release')
-        try {
-            $url=(Get-Content -LiteralPath $control -Raw|ConvertFrom-Json).url
-            $headers=@{Authorization='Bearer d2-native-fixture-bearer'}
-            $current=Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers -TimeoutSec 2
-            $record=$rows|Where-Object {$_.pid -eq $current.pid}|Select-Object -First 1
-            if ($record) {
-                $h=Open-NexusFixtureOwnedHandle $record
-                if ($h -ne [IntPtr]::Zero) {
-                    try {
-                        $null=Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
-                            -Body (@{protocol=1;expected_instance_id=$current.instance_id}|ConvertTo-Json) -TimeoutSec 2
-                        $null=[NexusFixtureNative]::WaitForSingleObject($h,15000)
-                    } finally {$null=[NexusFixtureNative]::CloseHandle($h)}
-                }
-            }
-        } catch {} # An observer failure still sweeps only verified owned handles.
+    # The kernel membership closes the create-before-ledger and venv-child
+    # windows, including descendants born while an observer is failing. This
+    # job has NO limits and is NEVER terminated as a group: each discovered
+    # member is recorded and individually validated before any signal.
+    $jobFile=Join-Path $Scratch 'fixture-job.txt'
+    $job=$null
+    if(-not $WithoutJob -and (Test-Path -LiteralPath $jobFile)) {
+        $job=[IO.File]::ReadAllText($jobFile)
+        # A missing name is NOT evidence of process exit. The custodian holds
+        # the original job until this sweep and its final audit have finished.
+        if(-not [NexusFixtureNative]::JobExists($job)) {throw 'fixture custody lost: original job cannot be opened'}
+        $null=[NexusFixtureNative]::HoldJob($job)
+        $rows += @(Get-NexusFixtureJobRecords $Scratch)
     }
+    $rows|Group-Object -Property pid,creation_filetime|ForEach-Object {$_.Group[0]}
+}
+
+function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@()) {
+    $rows=@(Get-NexusFixtureRecordedProcesses $Scratch)
+    $Exclude += @($rows|Where-Object {$_.phase -eq 'custody-bootstrap'}|ForEach-Object {[int]$_.pid})
+    $failures=[Collections.Generic.List[string]]::new()
+    $requestDrain = {
+        param($ownedRows)
+        $control=Join-Path $Scratch 'control.json'
+        if (Test-Path -LiteralPath $control) {
+            [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'),'release')
+            try {
+                $url=(Get-Content -LiteralPath $control -Raw|ConvertFrom-Json).url
+                $headers=@{Authorization='Bearer d2-native-fixture-bearer'}
+                $current=Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers -TimeoutSec 2
+                $record=$ownedRows|Where-Object {$_.pid -eq $current.pid}|Select-Object -First 1
+                if ($record) {
+                    $h=Open-NexusFixtureOwnedHandle $record
+                    if ($h -ne [IntPtr]::Zero) {
+                        try {
+                            $null=Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
+                                -Body (@{protocol=1;expected_instance_id=$current.instance_id}|ConvertTo-Json) -TimeoutSec 2
+                            $null=[NexusFixtureNative]::WaitForSingleObject($h,15000)
+                        } finally {$null=[NexusFixtureNative]::CloseHandle($h)}
+                    }
+                }
+            } catch {} # Failed observer cleanup, never a product exit policy.
+        }
+    }
+    & $requestDrain $rows
+    $stoppedCreator=$false
+    foreach($record in @($rows|Where-Object {$_.phase -in @('controller','launch-bootstrap') -and [int]$_.pid -notin $Exclude})) {
+        $h=Open-NexusFixtureOwnedHandle $record
+        if($h -eq [IntPtr]::Zero) {continue}
+        try {
+            if(Test-Path -LiteralPath (Join-Path $Scratch 'exit-code.txt')) { $null=[NexusFixtureNative]::WaitForSingleObject($h,5000) }
+            if([NexusFixtureNative]::WaitForSingleObject($h,0) -eq 258) {
+                $null=[NexusFixtureNative]::TerminateProcess($h,1)
+                $null=[NexusFixtureNative]::WaitForSingleObject($h,10000)
+                $failures.Add("forced cleanup controller $($record.pid)")
+                $stoppedCreator=$true
+            }
+        } finally {$null=[NexusFixtureNative]::CloseHandle($h)}
+    }
+    # Only after the orchestration owner has stopped can its successor set be
+    # treated as closed. Drain any successor it created during the first wait.
+    $rows += @(Get-NexusFixtureJobRecords $Scratch)
+    $rows += @(Get-NexusFixtureRecordedProcesses $Scratch)
+    if($stoppedCreator) { & $requestDrain $rows }
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
     Write-NexusFixtureRecord (Join-Path $Scratch 'window-witnesses.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o'); owned_pids=@($rows.pid); visible_owned_pids=$visible }
-    $failures=[Collections.Generic.List[string]]::new()
+    $cleanupBudget=[Diagnostics.Stopwatch]::StartNew()
+    $auditRows=@($rows)
+    do {
     foreach ($record in $rows) {
         if ([int]$record.pid -in $Exclude) { continue }
         $outcome=''
@@ -315,10 +511,52 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
             pid=$record.pid; creation_filetime=$record.creation_filetime; phase=$record.phase; outcome=$outcome }
         if ($outcome -like 'unverified-*') { $failures.Add("pid $($record.pid): $outcome") }
     }
+    $rows=@(Get-NexusFixtureJobRecords $Scratch|Where-Object {[int]$_.pid -notin $Exclude})
+    $auditRows += @($rows)
+    if($rows.Count -and $cleanupBudget.Elapsed.TotalSeconds -gt 60) {
+        $failures.Add('owned job members remain beyond test cleanup observation budget'); break
+    }
+    } while($rows.Count)
+    $remaining=@(Get-NexusFixtureJobRecords $Scratch|Where-Object {[int]$_.pid -notin $Exclude})
+    # A second exact-identity audit also covers record-first CIM processes that
+    # are outside our native job/parent tree. No membership shortcut here.
+    $audit=@()
+    $auditRows += @(Get-NexusFixtureRecordedProcesses $Scratch)
+    foreach($record in @($auditRows|Sort-Object -Property pid,creation_filetime -Unique)) {
+        if([int]$record.pid -in $Exclude) {continue}
+        $state=''
+        $h=Open-NexusFixtureOwnedHandle $record ([ref]$state)
+        if($h -ne [IntPtr]::Zero) {$null=[NexusFixtureNative]::CloseHandle($h);$failures.Add("audit matched-live pid $($record.pid)")}
+        if($state -like 'unverified-*') {$failures.Add("audit pid $($record.pid): $state")}
+        $audit += @{pid=$record.pid;creation_filetime=$record.creation_filetime;outcome=$state}
+    }
+    Write-NexusFixtureRecord (Join-Path $Scratch 'owned-identity-audit.jsonl') @{observer_pid=$PID;records=$audit;remaining_job_pids=@($remaining|ForEach-Object {$_.pid})}
+    Write-NexusFixtureRecord (Join-Path $Scratch 'cleanup-summary.jsonl') @{
+        observer_pid=$PID;remaining_owned_pids=@($remaining|ForEach-Object {$_.pid});forced_or_unverified=@($failures.ToArray())}
+    if($remaining.Count) {$failures.Add('owned descendants remain')}
     foreach ($handle in @($global:NexusFixtureOwnedHandles.Values)) { $null = [NexusFixtureNative]::CloseHandle($handle) }
     $global:NexusFixtureOwnedHandles.Clear()
     if ($visible.Count) { throw "owned visible Windows window detected: $visible" }
     if ($failures.Count) { throw ($failures -join '; ') }
+}
+
+function Test-NexusFixtureFinalAudit([string]$Scratch) {
+    # After custody is released, never recreate/reopen a vanished job as an
+    # exit witness. Inspect every persisted creation/image identity directly,
+    # including the custodian and all earlier cleanup/bootstrap processes.
+    $failures=@()
+    $audit=@()
+    foreach($record in @(Get-NexusFixtureRecordedProcesses $Scratch -WithoutJob)) {
+        if([int]$record.pid -eq $PID) {continue}
+        $state=''
+        $h=Open-NexusFixtureOwnedHandle $record ([ref]$state)
+        if($h -ne [IntPtr]::Zero) {$null=[NexusFixtureNative]::CloseHandle($h)}
+        $audit += @{pid=$record.pid;creation_filetime=$record.creation_filetime;outcome=$state}
+        if($state -eq 'matched-live' -or $state -like 'unverified-*') {$failures += "$($record.pid): $state"}
+    }
+    Write-NexusFixtureRecord (Join-Path $Scratch 'final-owned-identity-audit.jsonl') @{
+        observer_pid=$PID;records=$audit;matched_live_or_unverified=$failures;read_only=$true}
+    if($failures.Count) {throw "final owned-identity audit: $($failures -join '; ')"}
 }
 
 # Witness the hidden controller/bootstrap's actual native console, including a

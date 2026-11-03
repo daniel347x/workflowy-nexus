@@ -24,7 +24,7 @@ from windows_fixture import run_contract, scratch_root
 #   role=test_windows_restart_contract: isolated operator drain-and-restart regression entrypoint,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs the real restart contract with local-Git disambiguation and fake private HTTP behind the shared hidden controller and exact-owned process sweep; never touches the live daemon or configs.,
+#   comment=Runs the real restart contract with local-Git disambiguation and fake private HTTP behind the shared hidden controller/job custodian and exact-owned sweep; its observation budget includes over a thousand individually owned Git starts.,
 # ]
 def test_windows_restart_contract():
     powershell = shutil.which("pwsh.exe") or shutil.which("pwsh")
@@ -34,6 +34,6 @@ def test_windows_restart_contract():
         pytest.skip("This restart contract is Windows-specific")
     harness = Path(__file__).with_name("windows_restart_contract.ps1")
     base = scratch_root("NEXUS_RESTART_TEST_SCRATCH")
-    result = run_contract(harness, base / ("restart-" + uuid4().hex), budget=240)
+    result = run_contract(harness, base / ("restart-" + uuid4().hex), budget=360)
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     assert "restart contract: PASS" in result.stdout

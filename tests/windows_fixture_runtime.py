@@ -51,6 +51,7 @@ def _install():
         "source_root": os.environ.get("NEXUS_RESTART_SOURCE_ROOT"),
         "port": int(os.environ.get("WORKFLOWY_MCP_HTTP_PORT", "0")),
         "spawn_kind": "venv-interpreter-before-heavy-imports", "before_server_import": True,
+        "job_name": os.environ.get("NEXUS_FIXTURE_JOB_NAME"),
         "console_hwnd": console or 0, "console_owner_pid": console_owner.value,
         "console_visible": bool(console and user.IsWindowVisible(console)),
     }

@@ -60,7 +60,7 @@ def source_manifest(source: str, script: Path) -> dict:
             "sha256": hashes, "controller_script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
 
 
-def bootstrap(scratch: Path, command: str, *, phase: str) -> subprocess.CompletedProcess:
+def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = False):
     pwsh = shutil.which("pwsh.exe")
     if not pwsh:
         raise RuntimeError("native PowerShell 7 unavailable")
@@ -89,9 +89,17 @@ def bootstrap(scratch: Path, command: str, *, phase: str) -> subprocess.Complete
         "command_sha256": hashlib.sha256((prefix + command).encode()).hexdigest(),
         "helper_sha256": hashlib.sha256(Path(__file__).with_name("windows_hidden_fixture.ps1").read_bytes()).hexdigest(),
     }, indent=2))
+    argv = [pwsh, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", prefix + command]
+    if persistent:
+        # Keep the named job's OS handle alive outside its creators. Files,
+        # never a long-lived WSL pipe; the normal finally releases custody only
+        # AFTER exact-owned cleanup and its final read-only identity audit.
+        with (scratch / f"{phase}.stdout.log").open("w") as out, (scratch / f"{phase}.stderr.log").open("w") as err:
+            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, **kwargs)
     return subprocess.run(
-        [pwsh, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", prefix + command],
-        stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30, **kwargs,
+        argv,
+        stdin=subprocess.DEVNULL, text=True, capture_output=True,
+        timeout=90 if phase == "cleanup-bootstrap" else 30, **kwargs,
     )
 
 
@@ -100,7 +108,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str) -> subprocess.Complete
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source and support bytes then starts a suspended hidden Windows controller with file output; every exit sweeps exact creation/image-owned handles and verifies native console witnesses; reusable by later daemon units and C6.,
+#   comment=Pins source/support bytes and retains a native job custodian while hidden controllers run; every exit sweeps exact-owned identities including before-ledger descendants then audits and releases custody; reusable by later units and C6.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
                    on_tick=None) -> None:
@@ -112,21 +120,36 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
     source = windows_path(script)
     target = windows_path(scratch)
     args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", source, *arguments]
+    custody_command = (
+        f"$job=Get-NexusFixtureJobName {ps_quote(target)}; "
+        "$null=[NexusFixtureNative]::HoldJob($job); "
+        f"[IO.File]::WriteAllText({ps_quote(target + '/custody-ready.json')},(@{{pid=$PID;job_name=$job}}|ConvertTo-Json)); "
+        f"while(-not (Test-Path -LiteralPath {ps_quote(target + '/release-custody')})) {{Start-Sleep -Milliseconds 100}}"
+    )
     command = (
         "$exe=Join-Path $PSHOME 'pwsh.exe'; "
         f"Start-NexusHiddenFixtureProcess -Executable $exe -Arguments @({','.join(map(ps_quote,args))}) "
-        f"-WorkingDirectory {ps_quote(target)} -Scratch {ps_quote(target)} -Phase 'controller' | ConvertTo-Json -Compress"
+        f"-WorkingDirectory {ps_quote(target)} -Scratch {ps_quote(target)} -Phase 'controller' | "
+        f"ConvertTo-Json -Compress | Set-Content -LiteralPath {ps_quote(target + '/controller-record.json')}"
     )
+    custodian = None
     try:
+        custodian = bootstrap(scratch, custody_command, phase="custody-bootstrap", persistent=True)
+        custody_deadline = time.monotonic() + 30
+        while not (scratch / "custody-ready.json").exists():
+            if custodian.poll() is not None or time.monotonic() >= custody_deadline:
+                raise AssertionError(f"native job custody failed to start: {scratch}")
+            time.sleep(0.05)
         launched = bootstrap(scratch, command, phase="launch-bootstrap")
         (scratch / "launch-bootstrap.stdout.log").write_text(launched.stdout)
         (scratch / "launch-bootstrap.stderr.log").write_text(launched.stderr)
         if launched.returncode:
             raise AssertionError(f"hidden controller launch failed: {launched.stderr}; {scratch}")
-        record = json.loads(launched.stdout)
-        (scratch / "controller-record.json").write_text(json.dumps(record, indent=2))
         deadline = time.monotonic() + budget
         while not (scratch / "exit-code.txt").exists():
+            if custodian.poll() is not None:
+                raise AssertionError(f"native job custodian exited before release: {scratch}")
+            service_cim_requests(scratch)
             if on_tick:
                 on_tick(scratch)
             if time.monotonic() >= deadline:
@@ -136,12 +159,23 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
         (scratch / "release-job").write_text("release")
         # The controller's finally first requests ordinary drain. On a failed
         # observer, allow it that opportunity before exact-handle test cleanup.
-        cleanup = bootstrap(
-            scratch,
-            "Start-Sleep -Milliseconds 250; "
-            f"Complete-NexusFixtureOwnedProcesses -Scratch {ps_quote(target)} -Exclude @($PID)",
-            phase="cleanup-bootstrap",
-        )
+        try:
+            cleanup = bootstrap(
+                scratch,
+                "Start-Sleep -Milliseconds 250; "
+                f"Complete-NexusFixtureOwnedProcesses -Scratch {ps_quote(target)} -Exclude @($PID)",
+                phase="cleanup-bootstrap",
+            )
+        finally:
+            (scratch / "release-custody").write_text("release")
+            if custodian is not None:
+                custodian.wait(timeout=30)
+            audit = bootstrap(scratch, f"Test-NexusFixtureFinalAudit -Scratch {ps_quote(target)}",
+                              phase="audit-bootstrap")
+            (scratch / "audit-bootstrap.stdout.log").write_text(audit.stdout)
+            (scratch / "audit-bootstrap.stderr.log").write_text(audit.stderr)
+            if audit.returncode:
+                raise AssertionError(f"final owned-identity audit failed: {audit.stderr}; {scratch}")
         (scratch / "cleanup-bootstrap.stdout.log").write_text(cleanup.stdout)
         (scratch / "cleanup-bootstrap.stderr.log").write_text(cleanup.stderr)
         if cleanup.returncode:
@@ -157,6 +191,45 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
             if after != manifest:
                 (scratch / "source-manifest-after.json").write_text(json.dumps(after, indent=2))
                 raise AssertionError(f"native source changed during qualification: {scratch}")
+
+
+# @beacon[
+#   id=windows-fixture@cim-issuer,
+#   role=service_cim_requests: real detached CIM qualification boundary,
+#   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
+#   kind=ast,
+#   comment=Services one pinned scratch request through the actual short hidden WSL-to-CIM launcher outside the controller job; persists exact cmd ownership and returns its real creation result without replaying the creator.,
+# ]
+def service_cim_requests(scratch: Path) -> None:
+    """Issue real WMI creation from the short WSL form, outside the native job.
+
+    Exercise the actual documented boundary: a short WSL-side CIM launcher,
+    not a native-creator replay, with explicit hidden startup/ownership.
+    """
+    for request in (scratch / "cim-requests").glob("*.json"):
+        response = request.with_suffix(".response")
+        if response.exists():
+            continue
+        row = json.loads(request.read_text(encoding="utf-8-sig"))
+        command = (
+            "$startup=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
+            "-Property @{ShowWindow=[uint16]0}; "
+            "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{CommandLine={ps_quote(row['command_line'])};CurrentDirectory={ps_quote(windows_path(scratch))};ProcessStartupInformation=$startup}}; "
+            "if($r.ReturnValue -eq 0) {"
+            f"$null=Register-NexusFixtureCimProcess -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
+            f"-Phase {ps_quote(row['phase'])}" + "}; "
+            "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress"
+        )
+        result = bootstrap(scratch, command, phase=row["phase"] + "-issuer")
+        (scratch / (row["phase"] + "-issuer.stdout.log")).write_text(result.stdout)
+        (scratch / (row["phase"] + "-issuer.stderr.log")).write_text(result.stderr)
+        if result.returncode:
+            raise AssertionError(f"real hidden CIM launcher failed: {result.stderr}; {scratch}")
+        parsed = json.loads(result.stdout)
+        temporary = response.with_suffix(".tmp-response")
+        temporary.write_text(json.dumps(parsed))
+        temporary.replace(response)
 
 
 def run_contract(harness: Path, scratch: Path, *, budget: float):

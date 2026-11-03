@@ -1,7 +1,9 @@
-"""Observer failures always enter the shared owner sweep; no native starts."""
+"""Shared owner model cells plus a hidden native failure-before-ledger probe."""
 import json
 from pathlib import Path
 import subprocess
+import shutil
+from uuid import uuid4
 
 import pytest
 
@@ -12,16 +14,32 @@ import windows_fixture as fixture
 def test_controller_sweeps_on_success_and_every_observer_exit(monkeypatch, tmp_path, fault):
     phases = []
 
-    def bootstrap(scratch, command, *, phase):
+    class Custodian:
+        def poll(self):
+            return None
+
+        def wait(self, timeout):
+            assert (tmp_path / "run/release-custody").exists()
+
+    def bootstrap(scratch, command, *, phase, persistent=False):
         phases.append(phase)
         records = scratch / "process-records"
         records.mkdir(exist_ok=True)
         (records / "1.json").write_text(json.dumps({"pid": 1, "console_visible": False}))
         (scratch / "console-witnesses.jsonl").write_text('{"pid":1,"visible":false}\n')
+        if phase == "custody-bootstrap":
+            assert persistent and "HoldJob" in command and "release-custody" in command
+            (scratch / "custody-ready.json").write_text("{}")
+            return Custodian()
         if phase == "launch-bootstrap":
+            if fault == "launch":
+                raise AssertionError("synthetic launch failure")
             if fault in ("none", "cleanup"):
                 (scratch / "exit-code.txt").write_text("0")
-            return subprocess.CompletedProcess([], int(fault == "launch"), '{"pid":1}', "synthetic")
+            return subprocess.CompletedProcess([], 0, "", "")
+        if phase == "audit-bootstrap":
+            assert "Test-NexusFixtureFinalAudit" in command
+            return subprocess.CompletedProcess([], 0, "", "")
         assert "Complete-NexusFixtureOwnedProcesses" in command and "-Exclude @($PID)" in command
         return subprocess.CompletedProcess([], int(fault == "cleanup"), "", "synthetic")
 
@@ -37,7 +55,7 @@ def test_controller_sweeps_on_success_and_every_observer_exit(monkeypatch, tmp_p
         with pytest.raises((AssertionError, RuntimeError)):
             fixture.run_controller(*arguments, budget=0,
                                    on_tick=callback if fault == "callback" else None)
-    assert phases == ["launch-bootstrap", "cleanup-bootstrap"]
+    assert phases == ["custody-bootstrap", "launch-bootstrap", "cleanup-bootstrap", "audit-bootstrap"]
     assert (tmp_path / "run/release-job").read_text() == "release"
 
 
@@ -52,6 +70,10 @@ def test_hidden_creation_and_handle_identity_precede_resume_and_signal():
     assert "Stop-Process" not in source and "TerminateProcess($handle" in source
     assert "unverified-open-error" in opened and "observed-exited-same-creation" in opened
     assert '$failures.Add("forced cleanup' in source
+    assert "new IntPtr(0x2000D)" in source and "Get-NexusFixtureJobRecords" in source
+    assert "AssignJob(info.process,jobName)" not in source
+    assert "observed-exited-job-membership-ended" not in source
+    assert "if(error==2) return Array.Empty<int>()" not in source
 
 
 def test_ownership_write_failure_cannot_continue_into_server_import(monkeypatch):
@@ -63,3 +85,51 @@ def test_ownership_write_failure_cannot_continue_into_server_import(monkeypatch)
     monkeypatch.setattr(runtime, "_install", fail)
     with pytest.raises(SystemExit, match="ownership/bootstrap failed"):
         runtime.install()
+
+
+def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, tmp_path):
+    requests = tmp_path / "cim-requests"
+    requests.mkdir()
+    request = requests / "one.json"
+    request.write_text(json.dumps({"command_line": "cmd /d /s /c synthetic", "phase": "cim-one"}))
+    commands = []
+
+    def bootstrap(scratch, command, *, phase):
+        commands.append(command)
+        assert phase == "cim-one-issuer"
+        assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in command
+        assert "ShowWindow=[uint16]0" in command and "CreateFlags=" not in command
+        assert "CurrentDirectory=" in command
+        assert "Register-NexusFixtureCimProcess" in command
+        return subprocess.CompletedProcess([], 0, '{"ReturnValue":0,"ProcessId":123}', "")
+
+    monkeypatch.setattr(fixture, "bootstrap", bootstrap)
+    monkeypatch.setattr(fixture, "windows_path", str)
+    fixture.service_cim_requests(tmp_path)
+    fixture.service_cim_requests(tmp_path)
+    assert len(commands) == 1
+    assert json.loads(request.with_suffix(".response").read_text()) == {"ReturnValue": 0, "ProcessId": 123}
+
+
+def test_native_observer_failure_closes_create_before_ledger_descendant():
+    if not shutil.which("pwsh.exe"):
+        pytest.skip("native PowerShell unavailable")
+    scratch = fixture.scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("cleanup-race-" + uuid4().hex)
+
+    def fail_after_creation(path):
+        if (path / "pending-child-ready.json").exists():
+            raise RuntimeError("synthetic observer failure after child creation")
+
+    with pytest.raises((AssertionError, RuntimeError), match="synthetic observer|owned cleanup"):
+        fixture.run_controller(Path(__file__).with_name("windows_fixture_cleanup_probe.ps1"), scratch,
+                               ["-Scratch", fixture.windows_path(scratch)], budget=60,
+                               on_tick=fail_after_creation)
+    child = json.loads((scratch / "pending-child-ready.json").read_text(encoding="utf-8-sig"))
+    rows = [json.loads(line) for line in (scratch / "cleanup.jsonl").read_text().splitlines()]
+    assert any(row["pid"] == child["pid"] and row["creation_filetime"] == child["creation_filetime"]
+               and row["outcome"] == "terminated-exact-owned-handle-test-cleanup" for row in rows)
+    summary = [json.loads(line) for line in (scratch / "cleanup-summary.jsonl").read_text().splitlines()]
+    assert summary and summary[-1]["remaining_owned_pids"] == []
+    audit = [json.loads(line) for line in (scratch / "final-owned-identity-audit.jsonl").read_text().splitlines()]
+    assert audit and audit[-1]["matched_live_or_unverified"] == [] and audit[-1]["read_only"]
+    assert "TerminateJobObject" not in Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
