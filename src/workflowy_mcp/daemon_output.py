@@ -125,6 +125,7 @@ class _RoutedBytes:
 
 
 class _RoutedText:
+    """Unbuffered canonical UTF-8 adapter, including library reconfiguration."""
     encoding = "utf-8"
     errors = "backslashreplace"
     closed = False
@@ -146,6 +147,16 @@ class _RoutedText:
 
     def flush(self):
         # No producer buffer, console/file I/O, queue acknowledgement or wait.
+        return None
+
+    def reconfigure(self, *, encoding=None, errors=None, newline=None,
+                    line_buffering=None, write_through=None):
+        """Keep canonical UTF-8 routing when libraries configure console text.
+
+        There is no text buffer or console codec here to reconfigure. Native
+        bytes stay verbatim; Python text retains the sink's UTF-8/backslash
+        policy rather than changing a process-wide file's encoding midstream.
+        """
         return None
 
     def fileno(self):

@@ -134,6 +134,17 @@ def test_partial_binary_unicode_multiline_and_long_records_are_exact(owner_facto
         assert stream.fileno() in (1, 2) and stream.buffer.fileno() == stream.fileno()
 
 
+def test_library_reconfigure_keeps_canonical_utf8_without_io(owner_factory):
+    owner = owner_factory()
+    for stream in (owner.stdout_stream, owner.stderr_stream):
+        assert stream.reconfigure(encoding="utf-8", errors="replace", newline=None,
+                                  line_buffering=True, write_through=True) is None
+        stream.write("library-reconfigured-雪-\udcff\n")
+        assert stream.encoding == "utf-8" and stream.errors == "backslashreplace"
+    owner.drain()
+    assert Path(owner.path).read_bytes() == "library-reconfigured-雪-\\udcff\n".encode() * 2
+
+
 def test_partial_file_writes_retain_the_tail(owner_factory, monkeypatch):
     original = os.write
     calls = []
