@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $module = Import-Module (Join-Path $PSScriptRoot '..\scripts\WorkflowyNexusDeployment.psm1') -Force -PassThru
@@ -15,8 +16,9 @@ $env:APPDATA = $scratch
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 try {
+    $registration = Get-NexusFixtureRegistrationCommand 'deployment-stdio-probe'
     & $module {
-        param($scratch)
+        param($scratch,$registration)
         function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
         $script:firewallReads = 0
         function Read-NexusFirewallEvidence { $script:firewallReads++; return [pscustomobject]@{ state = 'allowed' } }
@@ -49,7 +51,7 @@ try {
         Write-NexusTextAtomically $desktop ($desktopDoc | ConvertTo-Json -Depth 20)
         $initialOther = [IO.File]::ReadAllText($other)
 
-        $toolOutput = Invoke-NexusTool (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile', '-NonInteractive', '-Command', "[Console]::Out.Write('machine-readable'); [Console]::Error.Write('diagnostic-only')")
+        $toolOutput = Invoke-NexusTool (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile', '-NonInteractive', '-Command', ($registration + "[Console]::Out.Write('machine-readable'); [Console]::Error.Write('diagnostic-only')"))
         Assert ($toolOutput -eq 'machine-readable') 'native stderr contaminated machine-readable output'
 
         # Existing full-SHA selection is offline and must never invoke a tool.
@@ -237,9 +239,12 @@ try {
         $failed = $false
         try { $null = Resolve-NexusRevision 'source' 'shortsha' } catch { $failed = $true }
         Assert $failed 'ambiguous short SHA accepted'
-    } $scratch
+    } $scratch $registration
     Write-Output 'deployment contract: PASS'
+    $contractExit=0
 } finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process') }
     Remove-Item -LiteralPath $scratch -Recurse -Force
+    Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID)
+    [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

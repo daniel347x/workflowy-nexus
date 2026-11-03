@@ -12,9 +12,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
-import subprocess
+from uuid import uuid4
 
 import pytest
+
+from windows_fixture import run_contract, scratch_root
 
 
 # @beacon[
@@ -22,33 +24,16 @@ import pytest
 #   role=test_windows_restart_contract: isolated operator drain-and-restart regression entrypoint,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs the actual PowerShell restart command in its default-main, -Revision and -SameVersion forms, with real local-Git hash disambiguation, real HTTP and P1 entrypoint paths, against scratch ports and a fake daemon; never touches the live daemon or configs.,
+#   comment=Runs the real restart contract with local-Git disambiguation and fake private HTTP behind the shared hidden controller and exact-owned process sweep; never touches the live daemon or configs.,
 # ]
 def test_windows_restart_contract():
     powershell = shutil.which("pwsh.exe") or shutil.which("pwsh")
     if not powershell:
         pytest.skip("Windows PowerShell 7 is unavailable")
+    if os.name != "nt" and not powershell.endswith(".exe"):
+        pytest.skip("This restart contract is Windows-specific")
     harness = Path(__file__).with_name("windows_restart_contract.ps1")
-    if os.name != "nt":
-        if not powershell.endswith(".exe"):
-            pytest.skip("This restart contract is Windows-specific")
-        harness_path = subprocess.check_output(
-            ["wslpath", "-w", str(harness)], text=True, timeout=10
-        ).strip()
-    else:
-        harness_path = str(harness)
-    environment = os.environ.copy()
-    scratch = environment.get("NEXUS_RESTART_TEST_SCRATCH", "")
-    if os.name != "nt" and scratch.startswith("/"):
-        environment["NEXUS_RESTART_TEST_SCRATCH"] = subprocess.check_output(
-            ["wslpath", "-w", scratch], text=True, timeout=10,
-        ).strip()
-    if environment.get("NEXUS_RESTART_TEST_SCRATCH"):
-        environment["TEMP"] = environment["NEXUS_RESTART_TEST_SCRATCH"]
-        environment["TMP"] = environment["NEXUS_RESTART_TEST_SCRATCH"]
-    result = subprocess.run(
-        [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness_path],
-        capture_output=True, text=True, timeout=240, env=environment,
-    )
+    base = scratch_root("NEXUS_RESTART_TEST_SCRATCH")
+    result = run_contract(harness, base / ("restart-" + uuid4().hex), budget=240)
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     assert "restart contract: PASS" in result.stdout

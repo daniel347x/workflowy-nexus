@@ -226,6 +226,26 @@ another. The detached form is exercised by
 `tests/test_windows_restart_real.py` with private native Windows daemons,
 including accepted work and an idle GET/SSE stream.
 
+The native qualification uses a **test-only hidden start seam**, not the
+production launch policy: it dot-sources the real restart coordinator and
+substitutes `Invoke-NexusStartStep`. Set `NEXUS_RESTART_NATIVE_PYTHON` to a native
+dependency interpreter, `NEXUS_RESTART_SOURCE_ROOT` to the exact Windows source
+tree and `NEXUS_RESTART_TEST_SCRATCH` to a private WSL scratch directory, then run
+that file through `scripts/run_tests.py --files`. Its borrowed base interpreter
+must be the already-allowed Windows Python image; never approve a firewall
+prompt for a test. No production port or real API/broker credentials are used.
+
+Shared support is `tests/windows_fixture.py` / `windows_hidden_fixture.ps1`.
+Processes start suspended with hidden console attributes and file-only output;
+ownership is persisted before resume and each venv interpreter records itself
+before server imports. Every exit path requests an ordinary fixture drain where
+possible, then sweeps only matching creation-time/image identities using OS
+handles. Each run retains source/support SHA-256s, `result.json`,
+`owned-processes.jsonl`, interpreter `process-records/`, console/window witnesses
+and `cleanup.jsonl` under its scratch. Synthetic `a…` / `b…` deployment identities
+are labeled separately from the actual source commit/tree. This loopback lane
+alone is not evidence of natural WSL resets or full-size cold-cache readiness.
+
 ## Start when no daemon is running
 
 After the old daemon process has exited, or on first start:

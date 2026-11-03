@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = $env:NEXUS_DEPLOYMENT_TEST_SCRATCH
@@ -132,6 +133,7 @@ try {
         $fakeReader = if ($state -eq 'slow') { 'Start-Sleep -Seconds 30' }
             elseif ($state -eq 'failed') { 'exit 7' }
             else { "'{`"state`":`"$state`"}'" }
+        $fakeReader = (Get-NexusFixtureRegistrationCommand "firewall-reader-$scenario") + $fakeReader
         [IO.File]::WriteAllText((Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1'), $fakeReader)
         $run = Join-Path $scratch $scenario
         $null = New-Item -ItemType Directory -Force -Path $run
@@ -169,11 +171,14 @@ finally {
 exit $code
 '@
         $wrapper = $wrapper.Replace('__RUN__', $run).Replace('__COPY__', $copy).Replace('__ROOT__', $root).Replace('__SCENARIO__', $scenario)
+        $wrapper = (Get-NexusFixtureRegistrationCommand "firewall-wrapper-$scenario") + $wrapper
         [IO.File]::WriteAllText((Join-Path $run 'run.ps1'), $wrapper)
         $exe = Join-Path $PSHOME 'pwsh.exe'
         $line = '{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,$exe,"$run\run.ps1","$run\stdout.log","$run\stderr.log","$run\stdin.txt"
-        $launched = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line }
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0;CreateFlags=[uint32]0x08000004}
+        $launched = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line; ProcessStartupInformation=$startup }
         Assert ($launched.ReturnValue -eq 0) 'CIM fixture did not detach'
+        $owned = Register-NexusFixtureCimProcess -ProcessId $launched.ProcessId -Scratch $env:NEXUS_FIXTURE_SCRATCH -Phase "firewall-cmd-$scenario"
         $wrapperProcess = Get-Process -Id $launched.ProcessId -ErrorAction SilentlyContinue
         $deadline = [DateTime]::UtcNow.AddSeconds(25)
         while (-not (Test-Path -LiteralPath (Join-Path $run 'exit.txt'))) {
@@ -198,7 +203,10 @@ exit $code
         }
     }
     Write-Output 'firewall notice contract: PASS'
+    $contractExit=0
 } finally {
     Remove-Variable -Name NexusFirewallNoticeFixture -Scope Global -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $scratch -Recurse -Force
+    Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID)
+    [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

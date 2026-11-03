@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\scripts\Restart-WorkflowyNexusDaemon.ps1')
@@ -844,26 +845,27 @@ try {
     # -----------------------------------------------------------------------
     function Invoke-ChildRestart {
         param([string[]]$Arguments, [int]$TimeoutMs = 60000)
-        $info = [Diagnostics.ProcessStartInfo]::new()
-        $info.FileName = Join-Path $PSHOME 'pwsh.exe'
-        foreach ($argument in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-                (Join-Path $PSScriptRoot '..\scripts\Restart-WorkflowyNexusDaemon.ps1')) + $Arguments) {
-            $info.ArgumentList.Add($argument)
+        $copy = Join-Path $scratch 'child-real-scripts'
+        $null = New-Item -ItemType Directory -Force -Path $copy
+        foreach ($name in @('WorkflowyNexusDeployment.psm1','Restart-WorkflowyNexusDaemon.ps1',
+                'Start-WorkflowyNexusDaemon.ps1','Get-WorkflowyNexusDeployment.ps1','Read-WorkflowyNexusFirewall.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\scripts\$name") -Destination $copy -Force
         }
-        $info.UseShellExecute = $false
-        $info.RedirectStandardOutput = $true
-        $info.RedirectStandardError = $true
-        $process = [Diagnostics.Process]::new()
-        $process.StartInfo = $info
-        $null = $process.Start()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutMs)) {
-            $process.Kill($true)
-            throw "child restart did not exit within $TimeoutMs ms"
-        }
-        return @{ ExitCode = $process.ExitCode
-            Output = $stdout.GetAwaiter().GetResult(); Error = $stderr.GetAwaiter().GetResult() }
+        # Keep the real reader and real orchestration; only the scratch reader
+        # receives a first-statement ownership witness (after its param block).
+        $reader = Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1'
+        $text = [IO.File]::ReadAllText($reader)
+        $text = $text.Replace('Set-StrictMode -Version Latest',
+            ((Get-NexusFixtureRegistrationCommand 'restart-firewall-reader') + 'Set-StrictMode -Version Latest'))
+        [IO.File]::WriteAllText($reader,$text)
+        $wrapper = Join-Path $scratch 'child-owned.ps1'
+        $registration = Get-NexusFixtureRegistrationCommand 'restart-command-child'
+        [IO.File]::WriteAllText($wrapper,($registration + " & '" + (Join-Path $copy 'Restart-WorkflowyNexusDaemon.ps1').Replace("'","''") + "' @args; exit `$LASTEXITCODE"))
+        $phase = 'restart-child-' + [Guid]::NewGuid().ToString('N')
+        $child = Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') `
+            -Arguments (@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$wrapper) + $Arguments) `
+            -WorkingDirectory $scratch -Scratch $env:NEXUS_FIXTURE_SCRATCH -Phase $phase
+        return Wait-NexusHiddenFixtureProcess $child $env:NEXUS_FIXTURE_SCRATCH $TimeoutMs
     }
 
     function Start-FakeDaemon {
@@ -922,6 +924,7 @@ try {
     $childDeployment = Join-Path $scratch 'child-deployment'
     $null = New-Item -ItemType Directory -Force -Path $childDeployment
     [IO.File]::WriteAllText((Join-Path $childDeployment 'selected.json'), (($record | ConvertTo-Json -Depth 10) + "`n"))
+    Assert (-not (Test-Path -LiteralPath $record.interpreter)) 'contract fixture unexpectedly contains a real daemon interpreter'
     $child = Invoke-ChildRestart -Arguments @('-SameVersion', '-DeploymentRoot', $childDeployment, '-ApiKey', 'fake-key')
     Stop-FakeDaemon $fake
     $childText = $child.Output + "`n" + $child.Error
@@ -945,7 +948,10 @@ try {
     } finally { $probe.Dispose() }
 
     Write-Output 'restart contract: PASS'
+    $contractExit=0
 } finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process') }
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID)
+    [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

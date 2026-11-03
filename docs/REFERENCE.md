@@ -131,6 +131,16 @@ If a connection ends after forwarding, `upstream_outcome_unknown` is not retryab
 the shim did not resend it. Read back the affected state before deciding whether
 to issue a new call."
 
+On Windows, the HTTP runner installs two independent, loop-local repairs before
+app startup: WinError-64 accept retry and exception-safe plaintext socket
+connection-lost cleanup. On the supported CPython 3.13.7 proactor, a peer reset
+cannot skip socket close or server detach; close waiters wake without relying on
+garbage collection. Protocol notification is at most once, including re-entry.
+Other loops and the installed Python classes are not patched. An unfamiliar
+private interface warns and keeps its existing behavior rather than refusing
+startup. There is no shutdown deadline, abort sweep or forced exit. The repair
+activates in a new daemon process, not by updating files under a running one.
+
 ### Logical invocation receipts
 
 Initialize advertises `_meta["workflowy-nexus/invocation"] = {"protocol":1}`.

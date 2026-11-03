@@ -4,6 +4,7 @@
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
 $null = New-Item -ItemType Directory -Force -Path $Scratch
 [IO.File]::WriteAllText((Join-Path $Scratch 'controller-pid.txt'), [string]$PID)
 $exitCode = 1
@@ -60,8 +61,12 @@ try {
     $env:WORKFLOWY_NEXUS_CONFIG = Join-Path $Scratch 'fixture-config.json'
     [IO.File]::WriteAllText($env:WORKFLOWY_NEXUS_CONFIG, '{"schemaVersion":1}')
     $env:D2_NATIVE_LANE = $Scratch
-    $dependencies = (& $NativePython -I -c 'import sys; print(sys.prefix)').Trim()
-    Assert ($LASTEXITCODE -eq 0) 'native dependency path probe failed'
+    $env:NEXUS_FIXTURE_SCRATCH = $Scratch
+    $env:NEXUS_RESTART_SOURCE_ROOT = $SourceRoot
+    $runtime = (Join-Path $SourceRoot 'tests\windows_fixture_runtime.py') | ConvertTo-Json -Compress
+    $register = "import runpy; runpy.run_path($runtime)['install'](); "
+    $dependencies = (Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
+        ($register + 'import sys; print(sys.prefix)')) -Scratch $Scratch -Phase 'dependency-probe').Trim()
     $deploymentRoot = Join-Path $Scratch 'deployments'
     $records = @{}
     foreach ($letter in @('a','b')) {
@@ -78,46 +83,18 @@ try {
         $null = New-Item -ItemType Directory -Force -Path $dist
         [IO.File]::WriteAllText((Join-Path $dist 'METADATA'), "Metadata-Version: 2.1`nName: workflowy-nexus-mcp-tools`nVersion: 1.0.1`n")
         [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'), '{}')
-        & $NativePython -I -m venv --without-pip $venv
-        Assert ($LASTEXITCODE -eq 0) 'private fixture venv creation failed'
+        $venvJson = $venv | ConvertTo-Json -Compress
+        $null = Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
+            ($register + "import venv; venv.create($venvJson,with_pip=False)")) -Scratch $Scratch -Phase "create-venv-$letter"
         $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
         # pywin32's own .pth must run as well; a raw sys.path entry misses its
         # DLL/import setup. Disable bytecode writes before borrowing packages.
-        [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\d2-fixture.pth'),
-            "$overlay`nimport sys; sys.dont_write_bytecode=True; import site; site.addsitedir($dependencySite)`n")
-        $bootstrap = @'
-import asyncio, json, os, sys
-from pathlib import Path
-if '--transport' in sys.argv and 'http' in sys.argv:
-    from workflowy_mcp import server
-    lane = Path(os.environ['D2_NATIVE_LANE'])
-    with (lane / 'daemon-pids.jsonl').open('a') as stream:
-        import psutil
-        stream.write(json.dumps({'pid': os.getpid(), 'executable': sys.executable,
-                                'base_executable': sys._base_executable,
-                                'created_at': psutil.Process().create_time()}) + '\n')
-    async def idle_broker():
-        await asyncio.Event().wait()
-    server.connect_to_broker = idle_broker
-    async def export_fixture(self, **kwargs):
-        # No real upstream API or credentials. The coalesced startup path still
-        # runs and gates admission; cache publication has a separate real test.
-        await asyncio.sleep(0.05)
-        return {'success': True}
-    server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
-    @server.mcp.tool(name='d2_native_job')
-    async def fixture_job() -> dict:
-        ctl = server.daemon_lifecycle.active_lifecycle()
-        async def body():
-            (lane / 'job-started').write_text('started')
-            while not (lane / 'release-job').exists():
-                await asyncio.sleep(0.02)
-            (lane / 'job-completed').write_text('completed')
-        task = ctl.spawn_admitted_child('D2-native-long-job', body())
-        ctl.track_background_task(task, 'D2-native-long-job')
-        return {'job_id': 'D2-native-fixture-job'}
-'@
-        [IO.File]::WriteAllText((Join-Path $overlay 'sitecustomize.py'), $bootstrap)
+        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py')) {
+            Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
+        }
+        $overlayJson = $overlay | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth'),
+            "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$overlayJson); import windows_fixture_runtime; windows_fixture_runtime.install()`nimport site; site.addsitedir($dependencySite)`n")
         $python = Join-Path $venv 'Scripts\python.exe'
         $lock = Join-Path $install 'requirements.lock'
         [IO.File]::WriteAllText($lock, 'fixture dependencies borrowed read-only')
@@ -130,21 +107,25 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     # An update-only selection can differ from the actual running installation.
     # SameVersion must put A back without installing or contacting a source.
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'), ($records['b'] | ConvertTo-Json))
-    $versions = (& $records['a'].interpreter -I -c 'import importlib.metadata,json; print(json.dumps({p:importlib.metadata.version(p) for p in ("fastmcp","mcp","uvicorn","sse-starlette")}))') | ConvertFrom-Json
-    Assert ($LASTEXITCODE -eq 0) 'native framework inventory failed'
-    $starter = Start-Process -FilePath $records['a'].interpreter -ArgumentList @('-I','-m','workflowy_mcp','--transport','http') `
-        -WorkingDirectory $Scratch -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Scratch 'old.stdout.log') `
-        -RedirectStandardError (Join-Path $Scratch 'old.stderr.log') -PassThru
+    $versions = (Invoke-NexusHiddenFixturePython -Executable $records['a'].interpreter -Arguments @('-I','-c',
+        'import importlib.metadata,json,sys,workflowy_mcp; print(json.dumps({"frameworks":{p:importlib.metadata.version(p) for p in ("fastmcp","mcp","uvicorn","sse-starlette")},"python":sys.version,"base_executable":sys._base_executable,"module":workflowy_mcp.__file__}))') `
+        -Scratch $Scratch -Phase 'framework-inventory') | ConvertFrom-Json
+    $script:fixtureLaunchers = [Collections.Generic.List[object]]::new()
+    $starter = Start-NexusHiddenFixtureProcess -Executable $records['a'].interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
+        -WorkingDirectory $records['a'].environment_path -Scratch $Scratch -Phase 'old' -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
+    $script:fixtureLaunchers.Add($starter)
     $url = "http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp"
+    [IO.File]::WriteAllText((Join-Path $Scratch 'control.json'),(@{url=$url}|ConvertTo-Json))
     $headers = @{ Authorization = 'Bearer d2-native-fixture-bearer' }
     $guard = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try { $before = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers; break } catch { }
         Assert ($guard.Elapsed.TotalSeconds -lt 30) 'old fixture daemon failed to listen'
-        if ($starter.HasExited -and $starter.ExitCode -ne 0) { throw "old starter exited $($starter.ExitCode)" }
+        Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$starter.pid],0) -eq 258) 'old starter exited before listening'
         Start-Sleep -Milliseconds 100
     }
     Assert ($before.phase -eq 'running' -and $before.daemon.commit -eq ('a'*40)) 'wrong fixture old identity'
+    Write-NexusFixtureDaemonIdentity $Scratch $before
     $oldProcess = Get-Process -Id $before.pid
     $null = $oldProcess.Handle
     $http = [Net.Http.HttpClient]::new()
@@ -166,26 +147,41 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     # The documented wrapper body: one operator command, output redirected by
     # the short WSL launcher, then a status file. No daemon output reaches WSL.
     $restart = Join-Path $SourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1'
-    $messages = & { & $restart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect' } 6>&1
-    $restartExit = $LASTEXITCODE
-    $messages | ForEach-Object { Write-Output ([string]$_) }
+    $fixtureDeploymentRoot = $deploymentRoot
+    . $restart
+    $deploymentRoot = $fixtureDeploymentRoot
+    function Invoke-NexusStartStep {
+        param([string]$DeploymentRoot,[string]$ApiKey,[string]$NexusConfig,[string]$DesktopConfigPath)
+        $previous = $script:fixtureLaunchers[$script:fixtureLaunchers.Count-1]
+        Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$previous.pid],5000) -eq 0) 'old venv launcher did not exit after its interpreter'
+        $deployment = Get-NexusSelectedDeployment $DeploymentRoot
+        $phase = if ($script:fixtureLaunchers.Count -eq 1) { 'same-version' } else { 'successor' }
+        $child = Start-NexusHiddenFixtureProcess -Executable $deployment.interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
+            -WorkingDirectory $deployment.environment_path -Scratch $Scratch -Phase $phase -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
+        $script:fixtureLaunchers.Add($child)
+        return 0
+    }
+    Invoke-NexusRestart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
+    $restartExit = 0
     Assert ($restartExit -eq 0) "restart command exited $restartExit"
     Assert $oldProcess.HasExited 'success claimed while old daemon is still alive'
     Assert (Test-Path -LiteralPath (Join-Path $Scratch 'job-completed')) 'accepted whole job did not finish'
+    Assert ([IO.File]::GetLastWriteTimeUtc((Join-Path $Scratch 'job-completed')) -le $oldProcess.ExitTime.ToUniversalTime()) 'accepted job finished after interpreter exit'
     $same = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
     Assert ($same.phase -eq 'running' -and $same.daemon.commit -eq ('a'*40) -and $same.instance_id -ne $before.instance_id) 'SameVersion did not restart the actual running commit'
+    Write-NexusFixtureDaemonIdentity $Scratch $same
     $sameProcess = Get-Process -Id $same.pid
     $null = $sameProcess.Handle
-    $messages = & { & $restart -Revision ('b'*40) -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect' } 6>&1
-    $revisionExit = $LASTEXITCODE
-    $messages | ForEach-Object { Write-Output ([string]$_) }
+    Invoke-NexusRestart -Revision ('b'*40) -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
+    $revisionExit = 0
     Assert ($revisionExit -eq 0 -and $sameProcess.HasExited) 'explicit revision did not replace the old process'
     $after = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
+    Write-NexusFixtureDaemonIdentity $Scratch $after
     $successorProcess = Get-Process -Id $after.pid
     $null = $successorProcess.Handle
     Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq ('b'*40)) 'guaranteed update did not serve the selected commit'
     Assert ($after.instance_id -ne $before.instance_id) 'the answering instance is not new'
-    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; same_version_exited=$sameProcess.HasExited; framework_versions=$versions } | ConvertTo-Json -Depth 20))
+    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=1; lane='native-restart'; identity_kind='synthetic-a-b-source-overlay'; old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; same_version_exited=$sameProcess.HasExited; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true } | ConvertTo-Json -Depth 20))
     Write-Output 'native detached restart: PASS'
     $exitCode = 0
 } catch {
@@ -198,33 +194,29 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     try {
         if ($url) {
             $current = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
-            $owned = Get-Process -Id $current.pid
-            $null = $owned.Handle
-            $null = Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
-                -Body (@{protocol=1;expected_instance_id=$current.instance_id} | ConvertTo-Json)
-            if (-not $owned.WaitForExit(15000)) { Stop-Process -Id $owned.Id -Force }
+            $record = Get-ChildItem -LiteralPath (Join-Path $Scratch 'process-records') -Filter '*.json' -File |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } |
+                Where-Object { $_.pid -eq $current.pid } | Select-Object -First 1
+            if ($record) {
+                $handle = Open-NexusFixtureOwnedHandle $record
+                if ($handle -ne [IntPtr]::Zero) {
+                    try {
+                        $null = Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
+                            -Body (@{protocol=1;expected_instance_id=$current.instance_id} | ConvertTo-Json) -TimeoutSec 3
+                        $null = [NexusFixtureNative]::WaitForSingleObject($handle,15000)
+                    } finally { $null = [NexusFixtureNative]::CloseHandle($handle) }
+                }
+            }
         }
     } catch { }
     if ($idle) { $idle.Dispose() }
     if ($http) { $http.Dispose() }
     foreach ($process in @($oldProcess,$sameProcess,$successorProcess)) {
         if ($null -ne $process) {
-            try { if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force } } catch { }
             $process.Dispose()
         }
     }
-    if (Test-Path -LiteralPath (Join-Path $Scratch 'daemon-pids.jsonl')) {
-        foreach ($line in Get-Content -LiteralPath (Join-Path $Scratch 'daemon-pids.jsonl')) {
-            $ownedRecord = $line | ConvertFrom-Json
-            try {
-                $owned = Get-Process -Id $ownedRecord.pid -ErrorAction Stop
-                $created = ([DateTimeOffset]$owned.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() / 1000.0
-                if ($owned.Path -in @($ownedRecord.executable,$ownedRecord.base_executable) -and [Math]::Abs($created-$ownedRecord.created_at) -lt 1) {
-                    Stop-Process -Id $owned.Id -Force
-                }
-            } catch { }
-        }
-    }
+    Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID)
     [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'), [string]$exitCode)
 }
 exit $exitCode

@@ -1,0 +1,31 @@
+"""Deferred inert upstream/admitted-job hooks for the shared native fixture."""
+import asyncio
+
+
+def configure(server, lane):
+    async def idle_broker():
+        await asyncio.Event().wait()
+
+    server.connect_to_broker = idle_broker
+
+    async def export_fixture(self, **kwargs):
+        await asyncio.sleep(0.05)
+        return {"success": True}
+
+    server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
+
+    @server.mcp.tool(name="d2_native_job")
+    async def fixture_job() -> dict:
+        ctl = server.daemon_lifecycle.active_lifecycle()
+
+        async def body():
+            (lane / "job-started").write_text("started")
+            while not (lane / "release-job").exists():
+                if ctl.snapshot()["phase"] == "draining":
+                    (lane / "drain-observed").write_text("draining")
+                await asyncio.sleep(0.02)
+            (lane / "job-completed").write_text("completed")
+
+        task = ctl.spawn_admitted_child("D2-native-long-job", body())
+        ctl.track_background_task(task, "D2-native-long-job")
+        return {"job_id": "D2-native-fixture-job"}
