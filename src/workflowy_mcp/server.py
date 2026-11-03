@@ -17955,7 +17955,7 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public system family; job.clear_history awaits the widget's existing cleanup core and returns counts only. job.cancel retains cooperative task and inline phase8 semantics with no PID signalling.,
+#   comment=Assembles system health jobs config and the pure cache.counters closure; counters copies the existing families once with PID instance and UTC sample time without a cache boundary refresh traversal or I/O while job cleanup/cancellation retain their shared owners.,
 # ]
 def build_system_registry() -> OperationRegistry:
     """Build the public ``system`` family registry.
@@ -17963,6 +17963,8 @@ def build_system_registry() -> OperationRegistry:
     Cartographer cancellation documentation describes the actual cooperative
     task lifetime, the additive pending marker and parent-owned inline phase8.
     History cleanup awaits the widget's shared core on the daemon loop.
+    Counter samples copy existing cumulative families without cache demand or
+    I/O; PID and instance identify the lifetime to which their deltas belong.
     """
 
     registry = OperationRegistry(
@@ -17980,6 +17982,26 @@ def build_system_registry() -> OperationRegistry:
 
     async def _cache_refresh(_params: dict[str, Any]) -> dict:
         return await _system_cache_refresh_impl()
+
+    # @beacon[
+    #   id=mcp-api@cache-counters,
+    #   role=_cache_counters: copied cumulative counters with process identity,
+    #   slice_labels=nexus--mcp-api,ra-workflowy-cache,
+    #   kind=ast,
+    #   comment=Calls the existing locked counters_snapshot exactly once and returns every family and integer field plus PID instance and UTC sample time; no client cache view refresh warm traversal disk read or counter reset.,
+    # ]
+    async def _cache_counters(_params: dict[str, Any]) -> dict:
+        """Copy cumulative counters once; a restart starts a different interval."""
+        from datetime import datetime, timezone
+        from .cache_index import counters_snapshot
+        from .daemon_lifecycle import active_lifecycle
+
+        counters = counters_snapshot()
+        controller = active_lifecycle()
+        return {"pid": os.getpid(),
+                "instance_id": controller.identity.instance_id if controller is not None else None,
+                "sampled_at": datetime.now(timezone.utc).isoformat(),
+                "counters": counters}
 
     async def _config_get(params: dict[str, Any]) -> dict:
         return await _system_config_get_impl(params.get("target_tab"))
@@ -18035,7 +18057,7 @@ def build_system_registry() -> OperationRegistry:
             params_schema=empty_schema,
             returns={"type": "object", "description": "Package/process health record."},
             examples=({"call": {"verb": "ping", "params": {}}, "note": "No-op health check."},),
-            related=("system.broker.status",),
+            related=("system.broker.status", "system.cache.counters"),
             handler=_ping,
         )
     )
@@ -18067,6 +18089,22 @@ def build_system_registry() -> OperationRegistry:
             examples=({"call": {"verb": "cache.refresh", "params": {}}, "note": "Rewrites only server-local cache state."},),
             related=("system.job.status",),
             handler=_cache_refresh,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="cache.counters",
+            cache_backed=False,
+            summary="Read every cumulative cache-counter family with PID, instance identity and a UTC sample time; no refresh or cache demand.",
+            describe_suffix=" Sample before and after an interval for deltas. Do not combine samples across different PIDs or instance IDs; counters are never reset by this read.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema=empty_schema,
+            returns={"type": "object", "description": "pid, instance_id (null only outside a daemon), sampled_at (UTC ISO-8601), and counters containing every copied family/field with original integer values."},
+            examples=({"call": {"verb": "cache.counters", "params": {}}, "note": "Take two samples from the same PID/instance to compute an interval delta."},),
+            related=("system.ping", "system.cache.refresh"),
+            handler=_cache_counters,
         )
     )
     registry.register(

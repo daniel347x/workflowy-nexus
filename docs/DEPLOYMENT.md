@@ -291,7 +291,27 @@ locations, no model/executor turn. The default seal sample is four synthetic
 roots (two live/two archived), not U04's load acceptance;
 `NEXUS_WSL_SEAL_SWEEP_SIZE=240` exposes that prepared hundreds-scale dataset for
 its owner. U02's held-console/stalled-output qualification remains its focused
-extension of these shared start/ownership/evidence interfaces.
+extension of these shared start/ownership/evidence interfaces. For output-route
+reconnaissance, `D2_OUTPUT_CENSUS=1` adds test-only loaded-image path/SHA-256 and
+stream/CRT/native-handle snapshots at the explicit capture boundary, during
+the real WSL batches and at drained exit. These observers neither install
+capture early nor pre-import the server. File-standard-handle observations
+are not held-console escape-oracle acceptance. The focused owner smoke in
+`tests/test_daemon_output_census.py` uses the same native creator and validates
+Windows descriptor/standard-handle capture and late output with an isolated
+blocked mirror; its counted-console-readback cell uses a private never-switched
+desktop and Win32's returned character count, not NUL-terminated marshalling.
+
+The HTTP daemon's canonical output is one
+`workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
+`%LOCALAPPDATA%\workflowy-mcp\logs`). Its console mirror may drop display lines;
+grep the file for complete output and the refresh-counter line. `LOG_FILE`
+does not create a parallel HTTP sink. `WORKFLOWY_FILE_LOGGING=0` does not disable
+HTTP capture, but still skips the unchanged startup log-retention sweep.
+`system(verb='cache.counters', params={})` reads cumulative counters with PID,
+instance and UTC sample time without refreshing; compare only one process
+lifetime. Shim and explicit stdio protocol stdout remain uncaptured. Output
+changes activate only in a new daemon process, never by editing a running one.
 
 ## Start when no daemon is running
 

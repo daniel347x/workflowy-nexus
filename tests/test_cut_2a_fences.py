@@ -563,6 +563,12 @@ JR2_SERVER_EVOLUTION = {
     "_finalize_carto_task", "_read_carto_job_payload",
 }
 
+# U02: exact logging-owner admissions, each with a current algorithm pin.
+# Re-derive only the enlarged historical remainder from merged pre-J 481c27e;
+# the candidate remainder must independently equal it. No new top-level server
+# definition is authorized by this set.
+DAEMON_FIXES_SERVER_EVOLUTION = {"log_event", "_ClientLogger"}
+
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
 # narrower ones measured from `git show
@@ -994,7 +1000,7 @@ def _preservation_parts(sources):
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
         | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
-        | LEDGER_FIXES_SERVER_EVOLUTION
+        | LEDGER_FIXES_SERVER_EVOLUTION | DAEMON_FIXES_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1009,6 +1015,8 @@ def _preservation_parts(sources):
     for name in sorted(CARRIED_INDEX_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(LEDGER_FIXES_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(DAEMON_FIXES_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1190,12 +1198,12 @@ BASE_PINS = {
     "cpu:region:phase5-delete": "c59e928db85cbb0b0a6a4653cd428a448d950c4b38e1511aadef55f9f5567dd7",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
-    "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
+    "file:__main__.py": "b2c24b7ea84a9746ed349646158a0d7a9d17356541dbce6ec397c8ba5f88b2ef",
     "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
-    "file:daemon.py": "f84730dbfb59194e6b3f80a78569c013401274b7296e7dabd1d0231580e122c9",
+    "file:daemon.py": "4017325d7ebf75f51c98e40afabde78018228f2c24a00810fcee4b46f1fd7717",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
@@ -1232,13 +1240,18 @@ BASE_PINS = {
     "server:algorithm:_acquire_single_beacon_q3_lease": "ed81b252255792c2038a908047d88b00732a118a686799ee656cc61662975f4b",
     # I4: reproduce 7f84f53b from 481c27e before admitting exactly its three
     # definitions; the same historical blob yields this new remainder.
-    # Ledger review items 1, 2, 3: re-derived from 481c27e with LEDGER_FIXES_SERVER_EVOLUTION also
-    # excluded (the same historical blob reproduces the previous 31b927ca… exactly).
-    "server:other definitions": "f45d90ea8ecaa82985ca666965fd656079aaa65da4f14e36e1af20565a2c1851",
+    # U02 moved-main reconciliation: independently re-derived from 481c27e
+    # with both LEDGER_FIXES_SERVER_EVOLUTION and DAEMON_FIXES_SERVER_EVOLUTION
+    # excluded. The historical blob reproduces 31b927ca… without either,
+    # f45d90ea… with Ledger only and 62027d91… with daemon only; the full
+    # merged exclusion union must independently equal the current remainder.
+    "server:other definitions": "3f5d52ed2dc46f9001b3c7284ee38116b676a08cc57fcfa9de135f61f7edb31c",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
     "server:algorithm:_node_etch_sync_impl": "84cb4a539d14e183ec00296a51fe96d7a88e99e8c10de3ce5afa97c214d01716",
+    "server:algorithm:log_event": "ba98f0fbc0e8eac249f95373f43fe0947734854102d115fc8e01a1cb0ffdb202",
+    "server:algorithm:_ClientLogger": "0b4fc4a1d4b44c5543ac02094ea7042d72743c06f959a358748bf38d046703ee",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
     "server:algorithm:_mcp_archive_operation_invoker": "61f8a5166a86cb493009ff2a82bfb0804b384328a1e764ca3c342e2c908a9ad0",
@@ -1818,6 +1831,25 @@ def test_carried_index_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(DAEMON_FIXES_SERVER_EVOLUTION))
+def test_u02_daemon_fixes_algorithm_pins_reject_source_copy_damage(name):
+    """Exact-name logging admission retains its independent algorithm fence."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("qualified", (
+    "_ClientLogger._msg", "_ClientLogger.info", "_ClientLogger.warning",
+    "_ClientLogger.error", "_ClientLogger.debug", "_ClientLogger.exception",
+))
+def test_u02_client_logger_method_bodies_stay_behind_the_class_pin(qualified):
+    """A method-body change must name the admitted class as an offender."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], qualified, "pass")
+    assert "server:algorithm:_ClientLogger" in _preservation_offenders(sources)
 
 
 @pytest.mark.parametrize("name", ("atomic_write_text", "_replace_with_retry"))

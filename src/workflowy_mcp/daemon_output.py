@@ -272,7 +272,7 @@ class _PipeReader:
             if self.finished.is_set():
                 request.done.set()
             else:
-                self.requests.put(request)
+                self.requests.put_nowait(request)
         self.wake.set()
         return request
 
@@ -372,7 +372,7 @@ class OutputOwner:
             return
         with self._state_lock:
             if not self._finalized:
-                self.ingress.put((data, channel, mirror, component, severity))
+                self.ingress.put_nowait((data, channel, mirror, component, severity))
                 return
             fd = self._late_fd
         # Only interpreter teardown reaches this exclusive handoff phase;
@@ -466,7 +466,7 @@ class OutputOwner:
             for reader in self.readers:
                 reader.fence().done.wait()
             fence = _Fence()
-            self.ingress.put(fence)
+            self.ingress.put_nowait(fence)
             if self.file_thread.is_alive():
                 fence.done.wait()
 
@@ -488,7 +488,7 @@ class OutputOwner:
             if self._finalized:
                 return
             stop = _Fence(stop=True)
-            self.ingress.put(stop)
+            self.ingress.put_nowait(stop)
             if self.file_thread.is_alive():
                 stop.done.wait()
             self._late_fd = self._file_fd

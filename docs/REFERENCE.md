@@ -141,6 +141,39 @@ private interface warns and keeps its existing behavior rather than refusing
 startup. There is no shutdown deadline, abort sweep or forced exit. The repair
 activates in a new daemon process, not by updating files under a running one.
 
+### HTTP daemon output and cumulative cache counters
+
+The HTTP entrypoint captures stdout and stderr before importing the server.
+One background owner appends to
+`%LOCALAPPDATA%\workflowy-mcp\logs\workflowy-mcp-server-<pid>.log` on Windows;
+`WORKFLOWY_LOG_DIR` chooses another directory. Python text is UTF-8; native
+bytes are retained verbatim, including invalid UTF-8. There is no total order
+between simultaneous stdout/stderr producers. Search this per-PID file rather
+than relying on console scrollback, including for `Refreshed /nodes-export cache`.
+
+The console is a bounded, lossy display, independent of canonical file ingress.
+CLIENT/CLIENT_DEBUG at every severity and all stdout/access traffic are
+file-only; server operational messages and stderr warnings/errors remain
+eligible for best-effort display. No console flush or mirror-thread join is
+part of shutdown. Normal teardown drains the canonical owner; late interpreter
+output retains its same file destination, never the original console.
+Storage failure stays best-effort and never switches back to blocking console
+output or refuses startup.
+
+HTTP canonical capture remains enabled with `WORKFLOWY_FILE_LOGGING=0`; that
+legacy setting still makes `gc_logs` return early, so the existing startup
+retention sweep is skipped. `LOG_FILE` does not add a second HTTP rotating sink.
+Full stdio and standalone-client legacy file behavior is unchanged; neither
+full stdio nor the shim captures its protocol stdout.
+
+`system(verb='cache.counters', params={})` returns every existing cumulative
+counter family and integer field, plus `pid`, `instance_id` and `sampled_at`
+(UTC ISO-8601). It copies the existing counter snapshot exactly once: no tab,
+API call, disk read, refresh, cache warm, family demand or reset. Take before
+and after samples from the **same PID and instance** to calculate deltas;
+restart starts a different interval. `instance_id` is null only outside a
+daemon fixture. `system.ping` retains its no-cache-read behavior.
+
 ### Logical invocation receipts
 
 Initialize advertises `_meta["workflowy-nexus/invocation"] = {"protocol":1}`.
