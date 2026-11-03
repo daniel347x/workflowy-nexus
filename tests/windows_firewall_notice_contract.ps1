@@ -125,6 +125,7 @@ try {
     $null = New-Item -ItemType Directory -Force -Path $copy, $root
     foreach ($name in @('WorkflowyNexusDeployment.psm1', 'Start-WorkflowyNexusDaemon.ps1', 'Get-WorkflowyNexusDeployment.ps1', 'Restart-WorkflowyNexusDaemon.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\scripts\$name") -Destination $copy
+        Write-NexusFixtureArtifact (Join-Path $copy $name) 'firewall-source'
     }
     $record = @{ schema_version = 1; commit = ('a' * 40); interpreter = 'never-spawned'; environment_path = $root }
     [IO.File]::WriteAllText((Join-Path $root 'selected.json'), ($record | ConvertTo-Json))
@@ -135,6 +136,7 @@ try {
             else { "'{`"state`":`"$state`"}'" }
         $fakeReader = (Get-NexusFixtureRegistrationCommand "firewall-reader-$scenario") + $fakeReader
         [IO.File]::WriteAllText((Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1'), $fakeReader)
+        Write-NexusFixtureArtifact (Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1') "reader-$scenario"
         $run = Join-Path $scratch $scenario
         $null = New-Item -ItemType Directory -Force -Path $run
         [IO.File]::WriteAllText((Join-Path $run 'stdin.txt'), '')
@@ -173,6 +175,7 @@ exit $code
         $wrapper = $wrapper.Replace('__RUN__', $run).Replace('__COPY__', $copy).Replace('__ROOT__', $root).Replace('__SCENARIO__', $scenario)
         $wrapper = (Get-NexusFixtureRegistrationCommand "firewall-wrapper-$scenario") + $wrapper
         [IO.File]::WriteAllText((Join-Path $run 'run.ps1'), $wrapper)
+        Write-NexusFixtureArtifact (Join-Path $run 'run.ps1') "wrapper-$scenario"
         $exe = Join-Path $PSHOME 'pwsh.exe'
         $line = '{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,$exe,"$run\run.ps1","$run\stdout.log","$run\stderr.log","$run\stdin.txt"
         $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0;CreateFlags=[uint32]0x08000004}
@@ -207,6 +210,7 @@ exit $code
 } finally {
     Remove-Variable -Name NexusFirewallNoticeFixture -Scope Global -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $scratch -Recurse -Force
-    Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID)
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID) }
+    catch { Write-Output $_; $contractExit=1 }
     [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

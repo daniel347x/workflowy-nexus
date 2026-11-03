@@ -50,3 +50,16 @@ def test_hidden_creation_and_handle_identity_precede_resume_and_signal():
     assert "Created($handle)" in opened and "Image($handle)" in opened
     assert "creation_filetime" in opened and "return [IntPtr]::Zero" in opened
     assert "Stop-Process" not in source and "TerminateProcess($handle" in source
+    assert "unverified-open-error" in opened and "observed-exited-same-creation" in opened
+    assert '$failures.Add("forced cleanup' in source
+
+
+def test_ownership_write_failure_cannot_continue_into_server_import(monkeypatch):
+    import windows_fixture_runtime as runtime
+
+    def fail():
+        raise OSError("synthetic ownership write failure")
+
+    monkeypatch.setattr(runtime, "_install", fail)
+    with pytest.raises(SystemExit, match="ownership/bootstrap failed"):
+        runtime.install()

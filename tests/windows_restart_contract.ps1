@@ -850,6 +850,7 @@ try {
         foreach ($name in @('WorkflowyNexusDeployment.psm1','Restart-WorkflowyNexusDaemon.ps1',
                 'Start-WorkflowyNexusDaemon.ps1','Get-WorkflowyNexusDeployment.ps1','Read-WorkflowyNexusFirewall.ps1')) {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\scripts\$name") -Destination $copy -Force
+            Write-NexusFixtureArtifact (Join-Path $copy $name) 'restart-child-source'
         }
         # Keep the real reader and real orchestration; only the scratch reader
         # receives a first-statement ownership witness (after its param block).
@@ -858,9 +859,11 @@ try {
         $text = $text.Replace('Set-StrictMode -Version Latest',
             ((Get-NexusFixtureRegistrationCommand 'restart-firewall-reader') + 'Set-StrictMode -Version Latest'))
         [IO.File]::WriteAllText($reader,$text)
+        Write-NexusFixtureArtifact $reader 'restart-reader-instrumented'
         $wrapper = Join-Path $scratch 'child-owned.ps1'
         $registration = Get-NexusFixtureRegistrationCommand 'restart-command-child'
         [IO.File]::WriteAllText($wrapper,($registration + " & '" + (Join-Path $copy 'Restart-WorkflowyNexusDaemon.ps1').Replace("'","''") + "' @args; exit `$LASTEXITCODE"))
+        Write-NexusFixtureArtifact $wrapper 'restart-child-wrapper'
         $phase = 'restart-child-' + [Guid]::NewGuid().ToString('N')
         $child = Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') `
             -Arguments (@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$wrapper) + $Arguments) `
@@ -952,6 +955,7 @@ try {
 } finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process') }
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
-    Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID)
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID) }
+    catch { Write-Output $_; $contractExit=1 }
     [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

@@ -387,7 +387,7 @@ def test_accept_preflight_failure_cannot_suppress_cleanup(monkeypatch, caplog):
         loop.close()
 
 
-@pytest.mark.parametrize("shape", ["not-proactor", "factory", "constructor", "read-only"])
+@pytest.mark.parametrize("shape", ["not-proactor", "factory", "constructor", "constructor-keyword-only", "read-only"])
 def test_unfamiliar_cleanup_seam_warns_without_changing_factory(monkeypatch, caplog, shape):
     loop = HarnessLoop() if shape != "not-proactor" else SimpleNamespace()
     try:
@@ -395,6 +395,9 @@ def test_unfamiliar_cleanup_seam_warns_without_changing_factory(monkeypatch, cap
             loop._make_socket_transport = lambda sock: None
         elif shape == "constructor":
             monkeypatch.setattr(proactor_events, "_ProactorSocketTransport", lambda sock: None)
+        elif shape == "constructor-keyword-only":
+            monkeypatch.setattr(proactor_events, "_ProactorSocketTransport",
+                                lambda loop, sock, protocol, *, waiter=None, extra=None, server=None: None)
         elif shape == "read-only":
             class ReadOnlyLoop(HarnessLoop):
                 def __setattr__(self, name, value):

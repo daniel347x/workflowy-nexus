@@ -48,7 +48,8 @@ finally {
         Copy-Item -LiteralPath (Join-Path $SourceRoot 'tests\.last_run.json') -Destination (Join-Path $Scratch 'runner-receipt.json') -Force
         Copy-Item -LiteralPath (Join-Path $SourceRoot 'tests\.last_run.log') -Destination (Join-Path $Scratch 'runner-output.log') -Force
     }
-    Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID)
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID) }
+    catch { Write-Output $_; $exitCode=1 }
     [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'),[string]$exitCode)
 }
 exit $exitCode

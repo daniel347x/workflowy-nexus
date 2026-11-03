@@ -95,6 +95,10 @@ try {
         $overlayJson = $overlay | ConvertTo-Json -Compress
         [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth'),
             "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$overlayJson); import windows_fixture_runtime; windows_fixture_runtime.install()`nimport site; site.addsitedir($dependencySite)`n")
+        Write-NexusFixtureArtifact (Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth') "bootstrap-$letter"
+        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','workflowy_mcp\_build_identity.py')) {
+            Write-NexusFixtureArtifact (Join-Path $overlay $artifact) "overlay-$letter"
+        }
         $python = Join-Path $venv 'Scripts\python.exe'
         $lock = Join-Path $install 'requirements.lock'
         [IO.File]::WriteAllText($lock, 'fixture dependencies borrowed read-only')
@@ -216,7 +220,8 @@ try {
             $process.Dispose()
         }
     }
-    Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID)
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID) }
+    catch { Write-Output $_; $exitCode=1 }
     [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'), [string]$exitCode)
 }
 exit $exitCode

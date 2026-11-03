@@ -14,6 +14,15 @@ import sys
 
 
 def install():
+    try:
+        _install()
+    except Exception as error:
+        # site.addpackage catches Exception and otherwise continues startup.
+        # A fixture must not serve unowned if its first ownership write fails.
+        raise SystemExit("native fixture ownership/bootstrap failed") from error
+
+
+def _install():
     scratch = Path(os.environ["NEXUS_FIXTURE_SCRATCH"])
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetCurrentProcess.restype = wintypes.HANDLE

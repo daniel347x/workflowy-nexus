@@ -84,6 +84,11 @@ def bootstrap(scratch: Path, command: str, *, phase: str) -> subprocess.Complete
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
         kwargs = {"startupinfo": startup, "creationflags": subprocess.CREATE_NO_WINDOW}
+    (scratch / f"{phase}-command-pin.json").write_text(json.dumps({
+        "schema": 1, "phase": phase,
+        "command_sha256": hashlib.sha256((prefix + command).encode()).hexdigest(),
+        "helper_sha256": hashlib.sha256(Path(__file__).with_name("windows_hidden_fixture.ps1").read_bytes()).hexdigest(),
+    }, indent=2))
     return subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", prefix + command],
         stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30, **kwargs,

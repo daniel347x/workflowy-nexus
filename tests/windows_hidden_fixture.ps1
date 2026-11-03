@@ -154,6 +154,11 @@ function Write-NexusFixtureRecord([string]$Ledger, $Record) {
     finally { $stream.Dispose() }
 }
 
+function Write-NexusFixtureArtifact([string]$Path,[string]$Phase,[string]$Scratch=$env:NEXUS_FIXTURE_SCRATCH) {
+    Write-NexusFixtureRecord (Join-Path $Scratch 'fixture-artifacts.jsonl') @{
+        phase=$Phase;path=$Path;sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+}
+
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
         [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null)
@@ -193,19 +198,36 @@ function Write-NexusFixtureDaemonIdentity([string]$Scratch,$Snapshot) {
     Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
 }
 
-function Open-NexusFixtureOwnedHandle($Record) {
+function Open-NexusFixtureOwnedHandle($Record,[ref]$Lookup) {
     # Open first, then validate via THAT handle: PID reuse cannot redirect kill.
     $handle = [NexusFixtureNative]::OpenProcess(0x100001 -bor 0x1000,$false,[int]$Record.pid)
-    if ($handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    if ($handle -eq [IntPtr]::Zero) {
+        $errorCode=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($null -ne $Lookup) { $Lookup.Value=if($errorCode -eq 87){'observed-exited-no-pid'}else{"unverified-open-error-$errorCode"} }
+        return [IntPtr]::Zero
+    }
+    $state='unverified-query'
     try {
-        if ([NexusFixtureNative]::Created($handle) -ne [long]$Record.creation_filetime -or
-            [NexusFixtureNative]::Image($handle) -ine [string]$Record.executable) { return [IntPtr]::Zero }
+        if ([NexusFixtureNative]::Created($handle) -ne [long]$Record.creation_filetime) {
+            $state='stale-creation-not-signalled'; return [IntPtr]::Zero
+        }
+        if ([NexusFixtureNative]::WaitForSingleObject($handle,0) -eq 0) {
+            $state='observed-exited-same-creation'; return [IntPtr]::Zero
+        }
+        if ([NexusFixtureNative]::Image($handle) -ine [string]$Record.executable) {
+            $state='stale-image-not-signalled'; return [IntPtr]::Zero
+        }
+        $state='matched-live'
         $answer = $handle; $handle = [IntPtr]::Zero; return $answer
     } catch {
         # A process can exit between opening and querying its image. No match
         # is no authority to signal; never turn an unavailable witness into kill.
+        if ([NexusFixtureNative]::WaitForSingleObject($handle,0) -eq 0) { $state='observed-exited-during-query' }
         return [IntPtr]::Zero
-    } finally { if ($handle -ne [IntPtr]::Zero) { $null = [NexusFixtureNative]::CloseHandle($handle) } }
+    } finally {
+        if ($null -ne $Lookup) { $Lookup.Value=$state }
+        if ($handle -ne [IntPtr]::Zero) { $null = [NexusFixtureNative]::CloseHandle($handle) }
+    }
 }
 
 function Invoke-NexusHiddenFixturePython {
@@ -221,6 +243,22 @@ function Invoke-NexusHiddenFixturePython {
     $null = [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$code)
     if ($code -ne 0) { throw "native fixture $Phase exited $code (see $Scratch)" }
     return Get-Content -LiteralPath (Join-Path $Scratch "$Phase.stdout.log") -Raw
+}
+
+function Test-NexusFixtureOwnershipRecord([string]$Scratch) {
+    $process=[Diagnostics.Process]::GetCurrentProcess()
+    $record=[pscustomobject]@{pid=$PID;creation_filetime=$process.StartTime.ToUniversalTime().ToFileTimeUtc();executable=$process.MainModule.FileName}
+    $record.creation_filetime++
+    $status=''
+    $h=Open-NexusFixtureOwnedHandle $record ([ref]$status)
+    if ($h -ne [IntPtr]::Zero -or $status -ne 'stale-creation-not-signalled') {throw 'stale creation record was accepted'}
+    $record.creation_filetime--
+    $record.executable+='-not-this-image'
+    $imageStatus=''
+    $h=Open-NexusFixtureOwnedHandle $record ([ref]$imageStatus)
+    if ($h -ne [IntPtr]::Zero -or $imageStatus -ne 'stale-image-not-signalled') {throw 'stale image record was accepted'}
+    Write-NexusFixtureRecord (Join-Path $Scratch 'ownership-checks.jsonl') @{
+        pid=$PID;creation_mismatch=$status;image_mismatch=$imageStatus;controller_still_running=$true}
 }
 
 function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@()) {
@@ -255,30 +293,38 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
     Write-NexusFixtureRecord (Join-Path $Scratch 'window-witnesses.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o'); owned_pids=@($rows.pid); visible_owned_pids=$visible }
+    $failures=[Collections.Generic.List[string]]::new()
     foreach ($record in $rows) {
         if ([int]$record.pid -in $Exclude) { continue }
-        $handle = Open-NexusFixtureOwnedHandle $record
-        $outcome = 'exited-or-stale-not-signalled'
+        $outcome=''
+        $handle = Open-NexusFixtureOwnedHandle $record ([ref]$outcome)
         if ($handle -ne [IntPtr]::Zero) {
             try {
                 if ([NexusFixtureNative]::WaitForSingleObject($handle,0) -eq 258) {
-                    $null = [NexusFixtureNative]::TerminateProcess($handle,1)
-                    $null = [NexusFixtureNative]::WaitForSingleObject($handle,10000)
-                    $outcome = 'terminated-exact-owned-handle-test-cleanup'
-                } else { $outcome = 'already-exited' }
+                    if ([NexusFixtureNative]::TerminateProcess($handle,1) -and
+                        [NexusFixtureNative]::WaitForSingleObject($handle,10000) -eq 0) {
+                        $outcome = 'terminated-exact-owned-handle-test-cleanup'
+                    } else { $outcome='unverified-termination-failed' }
+                    # A forced test cleanup is useful evidence, NEVER a passing
+                    # planned exit, even if every preceding assertion passed.
+                    $failures.Add("forced cleanup pid $($record.pid): $outcome")
+                } else { $outcome = 'observed-exited-before-cleanup' }
             } finally { $null = [NexusFixtureNative]::CloseHandle($handle) }
         }
         Write-NexusFixtureRecord (Join-Path $Scratch 'cleanup.jsonl') @{
             pid=$record.pid; creation_filetime=$record.creation_filetime; phase=$record.phase; outcome=$outcome }
+        if ($outcome -like 'unverified-*') { $failures.Add("pid $($record.pid): $outcome") }
     }
     foreach ($handle in @($global:NexusFixtureOwnedHandles.Values)) { $null = [NexusFixtureNative]::CloseHandle($handle) }
     $global:NexusFixtureOwnedHandles.Clear()
     if ($visible.Count) { throw "owned visible Windows window detected: $visible" }
+    if ($failures.Count) { throw ($failures -join '; ') }
 }
 
 # Witness the hidden controller/bootstrap's actual native console, including a
 # conhost-owned HWND that EnumWindows-by-daemon-PID alone would otherwise miss.
 if ($env:NEXUS_FIXTURE_SCRATCH -and (Test-Path -LiteralPath $env:NEXUS_FIXTURE_SCRATCH)) {
+    Test-NexusFixtureOwnershipRecord $env:NEXUS_FIXTURE_SCRATCH
     $console=[NexusFixtureNative]::GetConsoleWindow()
     [int]$consoleOwner=0
     if ($console -ne [IntPtr]::Zero) { $null=[NexusFixtureNative]::GetWindowThreadProcessId($console,[ref]$consoleOwner) }

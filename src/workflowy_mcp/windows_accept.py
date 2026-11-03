@@ -16,10 +16,10 @@ from types import MethodType
 #   role=install_connection_lost_cleanup: loop-local socket cleanup repair,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Replaces only this proactor loop's plaintext socket factory; connection loss notifies once and always closes and detaches despite reset or callback failures so server close waiters wake without GC.,
+#   comment=Validates call binding before replacing only this loop's plaintext socket factory; connection loss notifies once and always closes and detaches despite reset or callback failures so server close waiters wake without GC.,
 # ]
 def install_connection_lost_cleanup(loop) -> None:
-    """Install exception-safe socket cleanup on one compatible proactor loop.
+    """Validate this loop's call seams and install exception-safe socket cleanup.
 
     No runtime class is patched. Unfamiliar private seams warn and keep their
     existing behavior; installation failure never refuses daemon startup.
@@ -44,6 +44,8 @@ def install_connection_lost_cleanup(loop) -> None:
             "loop", "sock", "protocol", "waiter", "extra", "server",
         ):
             raise TypeError("unfamiliar socket transport signature")
+        inspect.signature(factory).bind(None, None, None, None, None)
+        inspect.signature(base).bind(loop, None, None, None, None, None)
         # Older count-based Server versions use _detach() with no transport.
         # They are a different seam, not a version-number refusal at startup.
         if tuple(inspect.signature(base_events.Server._detach).parameters) != ("self", "transport"):
