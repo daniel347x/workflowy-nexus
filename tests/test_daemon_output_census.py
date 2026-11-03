@@ -65,6 +65,7 @@ def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror():
     text = data.decode("utf-8", "backslashreplace")
     assert row["module"].lower().startswith(source.lower() + "\\src\\")
     assert not row["production_entrypoint"]
+    assert (scratch / "late-entered").read_bytes() == b"entered\n"
     for marker in ("native-python-out", "native-python-err", "native-dunder-out", "native-dunder-err",
                    "native-fd-out", "native-fd-err", "native-slot-out", "native-slot-err",
                    "native-stdlib-record", "native-warning-record", "native-unicode-雪", "native-late-python"):

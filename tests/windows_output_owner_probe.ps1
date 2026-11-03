@@ -19,8 +19,9 @@ from ctypes import wintypes as w
 from pathlib import Path
 sys.path.insert(0,$source)
 from workflowy_mcp import daemon_output as output
-blocked=threading.Event()
-output._ConsoleMirror._native_write=lambda self,channel,data: blocked.wait()
+block_namespace={'blocked':threading.Event()}
+exec('def block(self,channel,data): blocked.wait()',block_namespace)
+output._ConsoleMirror._native_write=block_namespace['block']
 owner=output.install_daemon_output()
 assert output.install_daemon_output() is owner
 print('native-python-out')
@@ -50,7 +51,8 @@ owner.finalize()
 after={str(channel):{'slot':k.GetStdHandle((-10-channel)&0xffffffff),'crt':msvcrt.get_osfhandle(channel),'type':k.GetFileType(k.GetStdHandle((-10-channel)&0xffffffff))} for channel in (1,2)}
 Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'owner-state.json').write_text(json.dumps({'pid':os.getpid(),'python':sys.version,'base_executable':sys._base_executable,'module':output.__file__,'module_sha256':hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest(),'production_entrypoint':False,'before':before,'after':after,'capture_errors':owner.capture_errors,'worker_stderr_routed':all(getattr(t,'_stderr',None) is owner.stderr_stream for t in [owner.file_thread,owner._mirror.thread]+[r.thread for r in owner.readers]),'mirror_alive':owner._mirror.thread.is_alive(),'file_finalized':owner._finalized,'path':str(owner.path)}))
 class Late:
-    def __del__(self,write=os.write,stream=sys.stderr):
+    def __del__(self,write=os.write,stream=sys.stderr,marker=os.open(Path(os.environ['NEXUS_FIXTURE_SCRATCH'],'late-entered'),os.O_CREAT|os.O_WRONLY|os.O_BINARY,0o600)):
+        write(marker,b'entered\n')
         stream.write('native-late-python\n')
         write(2,b'native-late-row\n'*10000)
 late=Late()
