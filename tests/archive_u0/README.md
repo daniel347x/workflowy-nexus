@@ -65,3 +65,21 @@ Later runs use unchanged harness bytes and method, supply
 the external source-provenance record to the actual candidate. The baseline
 receipt is never overwritten. Candidate comparisons must use the frozen
 finite/censored envelope rule, not a threshold chosen after seeing a result.
+
+## RT-1 before-append goldens
+
+`golden_lane.py` uses the real nine-file store and F3′ as its live view. Capture
+B0 with `NEXUS_ARCHIVE_GOLDEN_MODE=freeze`; the default mode re-checks existing
+goldens and fails if any expected file/hash is missing or wrong. Prepare
+`goldens/nexus-source.json` with the committed candidate's provenance first.
+Outputs stay under the external `goldens/` directory: inventory/state/parent
+rows, nine file-root reads, three archived-AP reads, 16 verbs with both include
+flags, and render/sift queries for the four supplied Manager lens definitions.
+The lenses are explicit inline equivalents; no live persisted config is read.
+
+Payloads are exact UTF-8 strings or stable-key JSON of returned structures,
+with no content normalization. Existing grep/scry windows and headings-only
+render choices are fixed query definitions, not product limits or whole-history
+completeness claims. Appends are not exercised here: later units reuse these
+queries and retained bytes, and must disposition intentional new-unit output
+changes rather than silently repin a golden.
