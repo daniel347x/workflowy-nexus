@@ -194,7 +194,15 @@ def test_windows_daemon_fixes_real_wsl():
             observer_identity = clients.pid_identity(observer.pid)
             clients.write_json(path / "wsl-observer-owner.json", observer_identity)
         if observer is not None and clients.process_exited(observer_fd) and not (path / "wsl-result.json").exists():
-            raise AssertionError(f"real WSL observer failed: {path}")
+            if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+                # Preserve the independent console readback even on a failed
+                # injected producer. Let the existing coordinator drain owned
+                # work/exit before reporting the observer's red; never kill the
+                # console owner first and lose the evidence.
+                for name in ("wsl-start-restart", "release-job", "wsl-same-checked", "wsl-complete"):
+                    (path / name).write_text("failed observer: ordinary owned cleanup")
+            else:
+                raise AssertionError(f"real WSL observer failed: {path}")
 
     try:
         arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
@@ -209,6 +217,7 @@ def test_windows_daemon_fixes_real_wsl():
         assert observer is not None, f"native fixture never exposed its WSL peer: {scratch}"
         assert select.select([observer_fd], [], [], 30)[0], f"WSL observer did not finish: {scratch}"
         assert (scratch / "exit-code.txt").read_text().strip() == "0", f"native restart failed: {scratch}"
+        assert (scratch / "wsl-result.json").exists(), f"real WSL observer failed; native console preserved: {scratch}"
         result = json.loads((scratch / "wsl-result.json").read_text())
         native_result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
         assert native_result["old_exited"] and native_result["old_launchers_exited"]
@@ -233,12 +242,14 @@ def test_windows_daemon_fixes_real_wsl():
             for marker in ("U02-SERVER-EVENT", "U02-CLIENT-EVENT", "U02-SERVER-WRAPPER", "U02-CLIENT-WRAPPER",
                            "U02-ROOT", "U02-RETAINED-HANDLER", "U02-LAST-RESORT", "U02-UVICORN-ERROR", "/U02-ACCESS",
                            "U02-ASYNCIO", "U02-WARNING", "U02-PYTHON-OUT", "U02-PYTHON-ERR", "U02-DUNDER-OUT", "U02-DUNDER-ERR",
-                           "U02-INITIAL-stdout", "U02-INITIAL-stderr", "U02-INITIAL-__stdout__", "U02-INITIAL-__stderr__",
                            "U02-CRT-OUT", "U02-CRT-ERR", "U02-SLOT-OUT", "U02-SLOT-ERR",
                            "U02-THREAD-EXCEPTION", "U02-UNRAISABLE", "U02-FAULT-DUMP-BEGIN", "U02-FAULT-DUMP-END", "U02-AFTER-FILE-WORKER-FAULT"):
                 assert data.count(marker.encode()) == 1, marker
             assert data.count(b"U02-INVALID:\xff\x00\xfe\n") == 1
             assert data.count(b"daemon output file worker failure:") == 1
+            obsolete = result["output_qualification"][0]["obsolete_initial_stream_attempts"]
+            assert len(obsolete) == 4 and all(row["result"] == "native-write-rejected" and row["winerror"] == 1 for row in obsolete)
+            assert b"U02-OBSOLETE-" not in data, "obsolete ConsoleIO attempts are NOT captured markers"
             for label in ("SERVER", "CLIENT"):
                 for method in ("info", "warning", "error", "debug", "exception"):
                     assert data.count(f"U02-{label}-TYPED-{method}=雪".encode()) == 1

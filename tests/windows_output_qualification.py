@@ -79,20 +79,17 @@ class ObservedCtypes:
 #   role=observe_install: test-only actual capture boundary observer,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Retains the initial streams and one ordinary handler before the real HTTP capture call then records actual native mirror acceptance through a ctypes facade; never installs a fixture capture or pre-imports server and gates only the external private-console readback.,
+#   comment=Records initial streams before the real HTTP capture call and actual native mirror acceptance through a ctypes facade; obsolete initial ConsoleIO objects are tested separately from post-capture retained library handlers without fixture capture or early server import.,
 # ]
 def observe_install(module, lane, original):
     """Observe the production call, preserving its native function and ordering."""
-    import logging
     retained = {name: getattr(sys, name) for name in ("stdout", "stderr", "__stdout__", "__stderr__")}
-    retained_handler = logging.StreamHandler(retained["stderr"])
     descriptor = os.open(lane / f"mirror-{os.getpid()}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY, 0o600)
     module.ctypes = ObservedCtypes(descriptor)
     (lane / f"output-pre-capture-{os.getpid()}.ready").write_text("actual main-branch call")
     await_observer(lane / f"output-capture-{os.getpid()}.go")
     owner = original()
     observe_install.retained = retained
-    observe_install.retained_handler = retained_handler
     observe_install.owner = owner
     (lane / f"output-boundary-{os.getpid()}.json").write_text(json.dumps({
         "pid": os.getpid(), "capture_errors": owner.capture_errors,
@@ -147,7 +144,8 @@ def configure(server, lane):
             for method in ("info", "warning", "error", "debug", "exception"):
                 getattr(logger, method)("U02-%s-TYPED-%s=%s", label, method, "雪")
         logging.warning("U02-ROOT")
-        observe_install.retained_handler.handle(logging.LogRecord("retained", logging.WARNING, "", 1, "U02-RETAINED-HANDLER", (), None))
+        retained_handler = logging.StreamHandler(sys.stderr)
+        retained_handler.handle(logging.LogRecord("retained", logging.WARNING, "", 1, "U02-RETAINED-HANDLER", (), None))
         orphan = logging.getLogger("u02-orphan")
         orphan.propagate = False
         orphan.warning("U02-LAST-RESORT")
@@ -160,10 +158,19 @@ def configure(server, lane):
         print("U02-PYTHON-ERR", file=sys.stderr)
         sys.__stdout__.buffer.write(b"U02-DUNDER-OUT\n")
         sys.__stderr__.write("U02-DUNDER-ERR\n")
+        obsolete_stream_attempts = []
         for name in ("stdout", "stderr", "__stdout__", "__stderr__"):
             stream = observe_install.retained[name]
-            stream.write(f"U02-INITIAL-{name}\n")
-            stream.flush()
+            try:
+                stream.buffer.raw.write(f"U02-OBSOLETE-{name}\n".encode())
+                obsolete_stream_attempts.append({"name": name, "result": "wrote"})
+            except OSError as error:
+                # Deliberately retained by THIS FIXTURE, not a production
+                # reference. ConsoleIO calls WriteConsoleW on the now-pipe fd,
+                # which Windows rejects. Record the failed attempt explicitly;
+                # it is not a captured marker or an exemption for a library.
+                obsolete_stream_attempts.append({"name": name, "result": "native-write-rejected",
+                                                 "error": str(error), "winerror": error.winerror})
         os.write(1, b"U02-CRT-OUT\n")
         os.write(2, b"U02-CRT-ERR\n")
         os.write(1, b"U02-INVALID:\xff\x00\xfe\n")
@@ -196,6 +203,7 @@ def configure(server, lane):
         await asyncio.to_thread(owner.drain)
         result = {"pid": os.getpid(), "capture_errors": owner.capture_errors,
                   "file_error": owner.file_error, "path": str(owner.path),
+                  "obsolete_initial_stream_attempts": obsolete_stream_attempts,
                   "worker_stderr_routed": all(getattr(t, "_stderr", None) is owner.stderr_stream for t in
                                              [owner.file_thread, owner._mirror.thread] + [r.thread for r in owner.readers])}
         (lane / f"output-producers-{os.getpid()}.json").write_text(json.dumps(result))
