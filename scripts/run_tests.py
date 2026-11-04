@@ -521,10 +521,14 @@ def acquire_clone_lock(clone: Path):
 def ensure_clone_venv(clone: Path) -> Path:
     """Ensure the clone has a venv; return its python. `uv sync` is cheap when
     unchanged. `UV_PROJECT_ENVIRONMENT` is pinned so a globally exported value
-    (the WSL `.venv-wsl` fix) cannot redirect the clone's venv."""
+    (the WSL `.venv-wsl` fix) cannot redirect the clone's venv. The interpreter
+    defaults to 3.12: with only `requires-python >=3.10`, uv prefers its managed
+    3.11 for a NEW clone, and the AST-hash fences (pinned on 3.12) then fail
+    spuriously. An exported `UV_PYTHON` still wins."""
     py = clone / ".venv" / "bin" / "python"
     env = os.environ.copy()
     env["UV_PROJECT_ENVIRONMENT"] = ".venv"
+    env.setdefault("UV_PYTHON", "3.12")
     subprocess.run(
         ["uv", "sync", "--extra", "dev"],
         cwd=str(clone), env=env, check=True,
