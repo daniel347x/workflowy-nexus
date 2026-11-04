@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=One guarded HTTP execution domain with an owned non-cutting uvicorn runner and the entrypoint-established output owner; shims retain their local installation and guard-busy retry semantics while normal output drains never await the lossy console mirror.,
+#   comment=One guarded HTTP execution domain with a non-cutting uvicorn runner and an inherited-file managed owner; Windows shims launch the detached real interpreter in their own installation and retain guard-busy retry semantics without a capture host pipe reader or console mirror.,
 # ]
 """Single-daemon HTTP transport for the Workflowy MCP server.
 
@@ -302,14 +302,14 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Keeps token/auth at the existing pre-lifespan entry and reuses the already-installed output owner around the sole owned HTTP runner; admitted canonical output drains on normal or exceptional return without installing capture or waiting on the mirror.,
+#   comment=Keeps token/auth at the existing pre-lifespan entry and reuses the adopted file owner around the sole owned HTTP runner; queued managed output drains on normal or exceptional return while raw output remains on inherited append handles with no reader or mirror.,
 # ]
 def run_http_daemon(mcp: Any) -> None:
     """Run ``mcp`` (the server's FastMCP instance) as the HTTP daemon.
 
-    Reuse output installed by __main__ before the app import. Token acquisition
-    stays pre-lifespan; whole-work exit and canonical draining never join the
-    console mirror. Direct runners install their own capture fixture explicitly.
+    Reuse output adopted by __main__ before the app import. Token acquisition
+    stays pre-lifespan; whole-work exit and managed draining have no capture
+    reader or mirror. Direct-runner fixtures adopt explicit inherited files.
     """
     from .daemon_output import current_output_owner
     output_owner = current_output_owner()
@@ -347,7 +347,7 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Preserves loop-local Windows repairs Host/Origin lifespan and non-cutting uvicorn serve while reusing the entrypoint output owner; canonical bytes drain off-loop on return and the mirror is never joined or flushed.,
+#   comment=Preserves loop-local Windows repairs Host/Origin lifespan and non-cutting uvicorn serve while reusing the adopted file owner; managed bytes drain off-loop on return and native output has no facade queue or capture-thread dependency.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,

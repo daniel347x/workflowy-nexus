@@ -4,18 +4,8 @@ import sys
 import os
 from datetime import datetime
 
-# Also log to file to debug deployment/environment
-try:
-    startup_base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    if startup_base:
-        startup_log_dir = os.path.join(startup_base, "workflowy-mcp", "logs")
-        os.makedirs(startup_log_dir, exist_ok=True)
-        startup_log_path = os.path.join(startup_log_dir, "reconcile_debug.log")
-        from .debug_log_rotation import append_debug_line
-        append_debug_line(startup_log_path,
-            f"[{datetime.now().isoformat()}] DEBUG: Workflowy MCP Server loaded from {__file__}")
-except Exception:
-    pass
+# HTTP startup output already has the launcher's inherited file destination.
+# Do not create a second global reconcile debug log during module import.
 print("DEBUG: Workflowy MCP Server loaded from " + __file__, file=sys.stderr)
 
 import asyncio

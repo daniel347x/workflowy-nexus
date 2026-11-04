@@ -205,7 +205,8 @@ def test_native_create_abi_flags_exact_handle_list_environment_and_cleanup():
         def DeleteProcThreadAttributeList(self, pointer):
             seen['deleted'] = True
         def CreateProcessW(self, base, command, process_security, thread_security, inherit, flags, env, cwd, startup, process):
-            si = ctypes.cast(startup, ctypes.POINTER(launch._StartupInfoEx)).contents
+            si = launch._StartupInfoEx.from_buffer_copy(
+                ctypes.cast(startup, ctypes.POINTER(launch._StartupInfoEx)).contents)
             seen['create'] = base, command.value, inherit, flags, ''.join(env), cwd, si
             result = ctypes.cast(process, ctypes.POINTER(launch._ProcessInformation)).contents
             result.pid, result.process, result.thread = 123, 10, 11

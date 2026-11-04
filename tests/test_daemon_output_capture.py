@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import ctypes
 from datetime import datetime
 import json
 import logging
@@ -27,15 +29,16 @@ def owner_factory(tmp_path, monkeypatch):
     owners = []
 
     def make(**kwargs):
-        owner = output.OutputOwner(tmp_path / f"canonical-{len(owners)}.bin", **kwargs)
-        owners.append(owner)
+        path = tmp_path / f"canonical-{len(owners)}.bin"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        owner = output.OutputOwner(fd, path=str(path), **kwargs)
+        owners.append((owner, fd))
         return owner
 
     yield make
-    for owner in owners:
+    for owner, fd in owners:
         owner.finalize()
-        if owner._late_fd is not None:
-            os.close(owner._late_fd)
+        os.close(fd)
 
 
 def logger_owners(relative):
@@ -92,28 +95,35 @@ def test_both_events_submit_component_and_severity_once(monkeypatch):
     assert len(records) == 2
     assert [item[2]["component"] for item in records] == ["SERVER", "CLIENT"]
     assert all(item[1] == 2 and item[2]["severity"] == "WARNING" and item[0].count(b"metadata-record") == 1 for item in records)
-    assert [item[2]["mirror"] for item in records] == [True, False]
+    assert all("mirror" not in item[2] for item in records)
 
 
-def test_file_ingress_never_waits_for_permanently_blocked_full_mirror(owner_factory):
+def test_native_file_progress_and_unbounded_ingress_while_managed_writer_is_paused(owner_factory):
     entered, release = threading.Event(), threading.Event()
-    def block(*args):
+    original = output._write_all
+    def block(fd, data):
         entered.set()
         release.wait()
-    owner = owner_factory(mirror_capacity=1, mirror_write=block)
+        original(fd, data)
+    owner = owner_factory()
+    owner._write = block
     try:
-        owner.submit(b"first-mirror\n")
-        owner.drain()
+        owner.submit(b"managed-paused\n")
         assert entered.wait(2)
+        os.write(owner._late_fd, b"native-direct-progress\n")
+        assert Path(owner.path).read_bytes() == b"native-direct-progress\n"
         for index in range(1000):
-            owner.submit(f"blocked-{index}\n".encode())
+            owner.submit(f"queued-{index}\n".encode())
+        assert owner.ingress.qsize() == 1000
+        release.set()
         owner.drain()
         data = Path(owner.path).read_bytes()
-        assert all(data.count(f"blocked-{index}\n".encode()) == 1 for index in range(1000))
-        assert owner._mirror.dropped > 0
-        owner.finalize()  # Returns while the one mirror thread is still blocked.
-        assert owner._mirror.thread.is_alive()
-        assert not owner.file_thread.is_alive() or owner._finalized
+        assert all(data.count(f"queued-{index}\n".encode()) == 1 for index in range(1000))
+        assert data.count(b"managed-paused\n") == 1
+        owner.finalize()
+        assert not owner.file_thread.is_alive()
+        owner.submit(b"late-managed\n")
+        assert Path(owner.path).read_bytes().endswith(b"late-managed\n")
         owner.finalize()
     finally:
         release.set()
@@ -174,9 +184,8 @@ def test_file_worker_fault_records_traceback_and_resumes_same_thread(owner_facto
     assert "TypeError" in data and data.count("after-worker-fault\n") == 1
 
 
-def test_client_and_stdout_are_file_only_without_filtering_server_payloads(owner_factory, monkeypatch):
-    mirrored = []
-    owner = owner_factory(mirror_write=lambda channel, data: mirrored.append(data))
+def test_no_component_or_rendered_payload_filter_and_no_mirror(owner_factory, monkeypatch):
+    owner = owner_factory()
     monkeypatch.setattr(output, "_owner", owner)
     output.emit_event("client-error", "CLIENT", severity="ERROR")
     output.emit_event("client-debug-warning", "CLIENT_DEBUG", severity="WARNING")
@@ -184,25 +193,59 @@ def test_client_and_stdout_are_file_only_without_filtering_server_payloads(owner
     output.emit_event("server payload mentions [CLIENT] and [ap:ABCDEF]", "SERVER")
     owner.stderr_stream.write("[2026-11-03 12:00:00] 🗡️ [CLIENT] partial-client")
     owner.drain()
-    deadline = time.monotonic() + 2
-    while not mirrored and time.monotonic() < deadline:
-        time.sleep(.01)
     data = Path(owner.path).read_text()
     assert all(data.count(marker) == 1 for marker in ("client-error", "client-debug-warning", "stdout-access", "partial-client"))
-    display = b"".join(mirrored).decode()
-    assert "server payload mentions [CLIENT] and [ap:ABCDEF]" in display
-    assert not any(marker in display for marker in ("client-error", "client-debug-warning", "stdout-access", "partial-client"))
+    assert data.count("server payload mentions [CLIENT] and [ap:ABCDEF]") == 1
+    assert not hasattr(owner, '_mirror') and not hasattr(owner, 'readers')
 
 
-def test_file_error_and_unavailable_console_never_refuse_or_wait(owner_factory, tmp_path):
-    path = tmp_path / "not-a-directory"
-    path.write_text("file blocks parent")
-    bad = output.OutputOwner(path / "log.bin", destinations={1: None, 2: None})
+def test_failed_append_is_handled_once_and_cannot_strand_drain_or_retirement(owner_factory):
+    calls = []
+    bad = owner_factory()
+    def failed(fd, data):
+        calls.append(bytes(data))
+        raise OSError("fixture disk full")
+    bad._write = failed
     bad.submit(b"file-unavailable\n")
     bad.drain()
     assert bad.file_error is not None
+    assert calls == [b"file-unavailable\n"] and bad.write_failures == 1
     bad.finalize()
     bad.finalize()
+
+
+def test_http_module_has_no_pipe_reader_mirror_dup2_or_path_write_open():
+    source = Path(output.__file__).read_text(encoding='utf-8')
+    tree = ast.parse(source)
+    assert not any(isinstance(node, ast.ClassDef) and node.name in {'_PipeReader','_ConsoleMirror'} for node in tree.body)
+    assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and isinstance(node.func.value, ast.Name) and node.func.value.id == 'os'
+                   and node.func.attr in {'pipe','dup2'} for node in ast.walk(tree))
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'OutputOwner')
+    assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'open'
+                   for node in ast.walk(owner))
+
+
+@pytest.mark.parametrize('console_cp', [0, 437])
+def test_markdown_import_console_codepage_is_in_process_and_keeps_reconfigure(console_cp):
+    tree = ast.parse((ROOT / 'markdown_roundtrip.py').read_text(encoding='utf-8'))
+    branch = next(node for node in tree.body if isinstance(node, ast.If))
+    calls = []
+    api = types.SimpleNamespace(GetConsoleCP=lambda: console_cp,
+        SetConsoleCP=lambda cp: calls.append(('input',cp)),
+        SetConsoleOutputCP=lambda cp: calls.append(('output',cp)))
+    fake = types.SimpleNamespace(WinDLL=lambda *args,**kwargs:api, c_uint32=ctypes.c_uint32)
+    original_import = builtins.__import__
+    def imported(name, *args, **kwargs):
+        return fake if name == 'ctypes' else original_import(name,*args,**kwargs)
+    namespace={'sys':types.SimpleNamespace(platform='win32',
+        stdout=types.SimpleNamespace(reconfigure=lambda **kw:calls.append(('stdout',kw))),
+        stderr=types.SimpleNamespace(reconfigure=lambda **kw:calls.append(('stderr',kw)))),
+        '__builtins__':{**vars(builtins),'__import__':imported}}
+    exec(compile(ast.Module(body=[branch],type_ignores=[]),'markdown-console-init','exec'),namespace)
+    assert [item for item in calls if item[0] in {'input','output'}] == (
+        [('input',65001),('output',65001)] if console_cp else [])
+    assert [item[0] for item in calls][-2:] == ['stdout','stderr']
 
 
 def test_repeated_logging_setup_uses_one_owner_and_no_log_file(owner_factory, monkeypatch, tmp_path):
@@ -264,7 +307,12 @@ def test_logger_owners_have_no_independent_print_or_file_open():
 def run_child(tmp_path, code):
     env = os.environ.copy()
     env.update(WORKFLOWY_LOG_DIR=str(tmp_path), WORKFLOWY_FILE_LOGGING="0", PYTHONDONTWRITEBYTECODE="1")
-    return subprocess.run([sys.executable, "-c", code], capture_output=True, env=env, timeout=20)
+    path = tmp_path / 'inherited.log'
+    with path.open('ab',buffering=0) as inherited:
+        result = subprocess.run([sys.executable, "-c", code], stdout=inherited, stderr=inherited, env=env, timeout=20)
+    result.log_path = path
+    result.stderr = path.read_text(encoding='utf-8',errors='replace')
+    return result
 
 
 @pytest.mark.skipif(os.name == "nt", reason="native subprocesses run only through shared hidden owned fixture")
@@ -274,6 +322,8 @@ import asyncio,logging,os,sys,warnings,threading
 from workflowy_mcp.daemon_output import install_daemon_output
 owner=install_daemon_output()
 assert install_daemon_output() is owner
+from workflowy_mcp.diagnostic_policy import record_event
+record_event('direct-policy-once',source_id='fixture.direct',component='SERVER')
 print("python-out")
 print("python-err",file=sys.stderr)
 sys.__stdout__.buffer.write(b"dunder-out\\n")
@@ -307,12 +357,11 @@ late=Late()
 '''
     child = run_child(tmp_path, code)
     assert child.returncode == 0, child.stderr
-    paths = list(tmp_path.glob("workflowy-mcp-server-*.log"))
-    assert len(paths) == 1
-    text = paths[0].read_text()
+    assert not list(tmp_path.glob("workflowy-mcp-server-*.log")), 'adoption must not open a second file'
+    text = child.log_path.read_text()
     for marker in ("python-out", "python-err", "dunder-out", "dunder-err", "native-out", "native-err",
                    "stdlib-record", "last-resort-record", "retained-record", "warning-record", "asyncio-record",
-                   "uvicorn-error-record", "/access-record", "thread-record", "late-python"):
+                   "uvicorn-error-record", "/access-record", "thread-record", "late-python", "direct-policy-once"):
         assert text.count(marker) == 1, (marker, text[:2000])
     assert text.count("late-native-row\n") == 10000
 
@@ -321,5 +370,5 @@ late=Late()
 def test_uncaught_exception_before_run_hooks_is_canonical_and_preserves_exit(tmp_path):
     child = run_child(tmp_path, 'from workflowy_mcp.daemon_output import install_daemon_output; install_daemon_output(); raise RuntimeError("uncaught-record")')
     assert child.returncode == 1
-    text = next(tmp_path.glob("workflowy-mcp-server-*.log")).read_text()
+    text = child.log_path.read_text()
     assert text.count("RuntimeError: uncaught-record") == 1

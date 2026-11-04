@@ -1198,12 +1198,12 @@ BASE_PINS = {
     "cpu:region:phase5-delete": "c59e928db85cbb0b0a6a4653cd428a448d950c4b38e1511aadef55f9f5567dd7",
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
-    "file:__main__.py": "b2c24b7ea84a9746ed349646158a0d7a9d17356541dbce6ec397c8ba5f88b2ef",
+    "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
     "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
-    "file:daemon.py": "a81e2b9ea497d895c12455af483574e5210f405e9a9a1cebea756fd6e28ae759",
+    "file:daemon.py": "e141f48d50864bd623fe392c71a5a083035d3597d41919f6d6dd92b593361dc4",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.

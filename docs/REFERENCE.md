@@ -143,22 +143,33 @@ activates in a new daemon process, not by updating files under a running one.
 
 ### HTTP daemon output and cumulative cache counters
 
-The HTTP entrypoint captures stdout and stderr before importing the server.
-One background owner appends to
+Fixed Start/Restart and native-Windows shim launches create the real base
+interpreter DETACHED, with stdout and stderr on one append-only regular file
+before Python executes. The HTTP entrypoint adopts those handles before
+importing the server. One off-loop managed owner appends to that same file,
 `%LOCALAPPDATA%\workflowy-mcp\logs\workflowy-mcp-server-<pid>.log` on Windows;
 `WORKFLOWY_LOG_DIR` chooses another directory. Python text is UTF-8; native
 bytes are retained verbatim, including invalid UTF-8. There is no total order
 between simultaneous stdout/stderr producers. Search this per-PID file rather
 than relying on console scrollback, including for `Refreshed /nodes-export cache`.
 
-The console is a bounded, lossy display, independent of canonical file ingress.
-CLIENT/CLIENT_DEBUG at every severity and all stdout/access traffic are
-file-only; server operational messages and stderr warnings/errors remain
-eligible for best-effort display. No console flush or mirror-thread join is
-part of shutdown. Normal teardown drains the canonical owner; late interpreter
-output retains its same file destination, never the original console.
-Storage failure stays best-effort and never switches back to blocking console
-output or refuses startup.
+There is no daemon console, capture host, native-output pipe, reader or mirror.
+Native/CRT/faulthandler and retained initial streams append directly, independent
+of the managed writer/GIL. Managed buffers use one unbounded ingress; teardown
+fences submitted managed writes, retires that writer and leaves the original
+file descriptors valid for late output through actual process exit. A failed
+append is handled once, not retried forever. Storage failure stays best-effort
+with its actual path/error reported; it never refuses startup or restores a
+console. A stalled disk can stall a writer. Simultaneous raw and managed writes
+have no total inter-route order.
+
+The launcher binds the same open file from a unique pending name to the actual
+serving PID before resume; a PID-name collision preserves the old file under a
+unique `.closed-<UTC>-<nonce>.log` name. It holds a noninherited data-read lifetime
+handle so the live file remains readable but cannot be unlinked. `__PYVENV_LAUNCHER__`
+is set only in the child's environment to preserve the selected venv identity.
+An arbitrary shell-created developer HTTP process or an old shim does not gain
+a retroactive pre-interpreter/no-console guarantee; adoption never installs pipes.
 
 HTTP canonical capture remains enabled with `WORKFLOWY_FILE_LOGGING=0`; that
 legacy setting still makes `gc_logs` return early, so the existing startup

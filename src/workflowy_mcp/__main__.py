@@ -43,10 +43,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 #   role=main,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Delegates once to the shim or enters the guarded full app after WSL refusal; explicitly installs output capture only for HTTP before server import and leaves both stdio protocol branches unchanged.,
+#   comment=Delegates once to the shim or enters the guarded full app after WSL refusal; HTTP explicitly adopts the launcher's already-file-bound outputs before server import while both stdio protocol branches remain untouched.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Dispatch once; HTTP captures before app import, neither stdio path does."""
+    """Dispatch once; HTTP adopts launcher-bound files before the app import."""
     import os
 
     from workflowy_mcp import daemon as _daemon

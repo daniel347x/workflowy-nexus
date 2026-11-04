@@ -292,22 +292,26 @@ signalled, never group-killed. OpenCode performs catalog-only GETs in fresh
 locations, no model/executor turn. The default seal sample is four synthetic
 roots (two live/two archived), not U04's load acceptance;
 `NEXUS_WSL_SEAL_SWEEP_SIZE=240` exposes that prepared hundreds-scale dataset for
-its owner. U02's held-console/stalled-output qualification remains its focused
+its owner. U02's no-console/direct-file qualification remains its focused
 extension of these shared start/ownership/evidence interfaces. For output-route
 reconnaissance, `D2_OUTPUT_CENSUS=1` adds test-only loaded-image path/SHA-256 and
 stream/CRT/native-handle snapshots at the explicit capture boundary, during
 the real WSL batches and at drained exit. These observers neither install
 capture early nor pre-import the server. File-standard-handle observations
-are not held-console escape-oracle acceptance. The focused owner smoke in
-`tests/test_daemon_output_census.py` uses the same native creator and validates
-Windows descriptor/standard-handle capture and late output with an isolated
-blocked mirror; its counted-console-readback cell uses a private never-switched
-desktop and Win32's returned character count, not NUL-terminated marshalling.
+are not no-console/descendant acceptance. Qualify the actual Start/native-shim/CIM
+route with both exact file-byte counts and independent console-association,
+fresh-CONOUT$ and descendant/window oracles. Every console-capable qualification
+tree belongs on the admitted non-visible station with an own record-first
+desktop and pre-resume station flags. No mirror or capture-reader proof
+substitutes for this production route.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
-`%LOCALAPPDATA%\workflowy-mcp\logs`). Its console mirror may drop display lines;
-grep the file for complete output and the refresh-counter line. `LOG_FILE`
+`%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console
+or mirror: native output appends directly and the managed facade uses one
+off-loop writer to the same inherited file. Grep that file for output and the
+refresh-counter line. Storage failure reports the actual path/error and remains
+best-effort, never a start refusal. `LOG_FILE`
 does not create a parallel HTTP sink. `WORKFLOWY_FILE_LOGGING=0` does not disable
 HTTP capture, but still skips the unchanged startup log-retention sweep.
 `system(verb='cache.counters', params={})` reads cumulative counters with PID,
@@ -323,8 +327,12 @@ After the old daemon process has exited, or on first start:
 & .\scripts\Start-WorkflowyNexusDaemon.ps1
 ```
 
-This invokes the selected `venv\Scripts\python.exe -I -m workflowy_mcp
---transport http`, in a separate Windows console. It uses neither uv nor Git,
+This creates the shared base `python.exe` DETACHED, with logical argv
+`venv\Scripts\python.exe -I -m workflowy_mcp --transport http`. A child-only
+`__PYVENV_LAUNCHER__` preserves the selected venv/package identity. Both outputs
+append straight to one file named for the actual interpreter PID before it is
+resumed, with no console or capture process. Start prints that PID, actual log
+path and selected commit. It uses neither uv nor Git,
 and works without Git on PATH or GitHub reachable. Python isolated mode keeps
 the calling directory, user site and `PYTHONPATH` out of the installation.
 API-key/config precedence remains parameter (`-ApiKey`, `-NexusConfig`),
@@ -339,7 +347,7 @@ selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
 **Start does not drain anything.** Use the restart command above for a planned
-replacement. Closing the console, Ctrl+C and forced termination are not the
+replacement. Ctrl+C in a controller, a crash and forced termination are not the
 planned-drain protocol; MCP sessions/SSE state are not persisted across it.
 
 ## Read selection and roll back

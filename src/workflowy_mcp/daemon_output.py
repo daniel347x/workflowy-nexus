@@ -1,33 +1,34 @@
-"""HTTP-only canonical output owner; the console is a disposable display.
+"""HTTP managed-output facade over the launcher's inherited append handles.
 
-Installation is explicit in __main__, never a side effect of importing this
-module. Python text is UTF-8 (unencodable surrogates use backslash escapes);
-native bytes are preserved verbatim. The canonical ingress is unbounded. Only
-the isolated daemon mirror thread touches saved original output handles.
+The launcher captures before the interpreter runs. Explicit HTTP installation
+only ADOPTS its file descriptors: no pipe, drainer, console mirror, saved caller
+handle, path-based write open or dup2. One unbounded ingress feeds one off-loop
+managed writer. Native/CRT/faulthandler and retained initial streams write
+directly to the same file and never depend on this thread or the Python GIL.
 
-At interpreter exit the SAME owner drains and retires its file worker, then
-hands its already-open append descriptor to fd 1/2 and the routed streams.
-Late finalization therefore needs neither a Python reader nor a live GIL-owning
-writer thread. This exclusive teardown handoff never restores a console.
+Normal drain fences only already-submitted managed buffers, including handled
+failed appends. At interpreter teardown the file worker retires; routed late
+writes use the unchanged inherited descriptor. Raw fd/StdHandle destinations
+remain valid until actual OS exit. File metadata failure is diagnostic only;
+no second canonical file, console fallback, launch refusal or timer is added.
 """
 from __future__ import annotations
 
 import atexit
+from collections.abc import Mapping
 import ctypes
 from datetime import datetime
 import os
 from pathlib import Path
 import queue
-import re
+import stat
 import sys
 import threading
 import traceback
-from collections.abc import Mapping
 
 
 _owner = None
 _install_lock = threading.Lock()
-_client_line = re.compile(rb"^\[[^\]\r\n]+\] \S+ \[(?:CLIENT|CLIENT_DEBUG)\](?: |$)")
 
 
 def format_message(message, args=()):
@@ -56,17 +57,25 @@ def current_output_owner():
     return _owner
 
 
+def _render_event(message, component):
+    return f"[{datetime.now():%Y-%m-%d %H:%M:%S}] 🗡️ [{component}] {message}\n"
+
+
+def _submit_policy_record(record):
+    """P0 sink callback: already decided/formatted, never call the policy back."""
+    _owner.submit(_render_event(record.message, record.component).encode("utf-8", "backslashreplace"),
+                  2, component=record.component, severity=record.severity,
+                  source_id=record.source_id, template_id=record.template_id)
+
+
 def emit_event(message, component="SERVER", *, severity="INFO", legacy_file=False):
-    """Submit one formatted event, retaining standalone/stdio legacy behavior."""
-    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] 🗡️ [{component}] {message}\n"
+    """Submit once to the adopted HTTP owner or unchanged standalone route."""
+    line = _render_event(message, component)
     owner = current_output_owner()
     if owner is not None:
         owner.submit(line.encode("utf-8", "backslashreplace"), 2,
-                     mirror=component not in {"CLIENT", "CLIENT_DEBUG"},
                      component=component, severity=severity)
         return
-    # Neither importing this module nor using a standalone client installs
-    # HTTP capture. MCP stdio stdout remains exclusively the protocol stream.
     print(line, end="", file=sys.stderr, flush=True)
     if legacy_file:
         try:
@@ -79,7 +88,7 @@ def emit_event(message, component="SERVER", *, severity="INFO", legacy_file=Fals
 
 
 def _write_all(fd, data, write=os.write):
-    """Complete partial canonical writes; no decoding or newline conversion."""
+    """Complete partial writes without decoding or newline conversion."""
     view = memoryview(data)
     while view:
         try:
@@ -120,7 +129,6 @@ class _RoutedBytes:
         return True
 
     def close(self):
-        # Process-standard streams stay available to late interpreter output.
         self.flush()
 
 
@@ -146,17 +154,11 @@ class _RoutedText:
             self.write(line)
 
     def flush(self):
-        # No producer buffer, console/file I/O, queue acknowledgement or wait.
         return None
 
     def reconfigure(self, *, encoding=None, errors=None, newline=None,
                     line_buffering=None, write_through=None):
-        """Keep canonical UTF-8 routing when libraries configure console text.
-
-        There is no text buffer or console codec here to reconfigure. Native
-        bytes stay verbatim; Python text retains the sink's UTF-8/backslash
-        policy rather than changing a process-wide file's encoding midstream.
-        """
+        """Keep UTF-8/backslash routing; no producer buffer or console codec."""
         return None
 
     def fileno(self):
@@ -178,459 +180,258 @@ class _RoutedText:
         self.flush()
 
 
-class _ConsoleMirror:
-    def __init__(self, owner, destinations, capacity, write=None):
-        self.owner = owner
-        self.destinations = destinations
-        self.queue = queue.Queue(maxsize=capacity)
-        self.stopped = threading.Event()
-        self.write = write or self._native_write
-        self.dropped = 0
-        self.thread = None
-
-    def start(self):
-        if self.thread is not None:
-            return
-        self.thread = threading.Thread(target=self._run, name="nexus-output-mirror", daemon=True)
-        self.thread.start()
-
-    def offer(self, channel, data):
-        if self.stopped.is_set():
-            self.dropped += 1
-            return
-        try:
-            self.queue.put_nowait((channel, data))
-        except queue.Full:
-            self.dropped += 1
-
-    def stop(self):
-        self.stopped.set()
-        try:
-            self.queue.put_nowait(None)
-        except queue.Full:
-            pass
-        # NEVER join, flush, cancel a blocked write, or await an acknowledgement.
-
-    def _native_write(self, channel, data):
-        target = self.destinations.get(channel)
-        if target is None:
-            return
-        if os.name != "nt":
-            os.write(target, data)  # One best-effort write; a partial is display loss.
-            return
-        from ctypes import wintypes as w
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.GetConsoleMode.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
-        kernel.WriteConsoleW.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD,
-                                        ctypes.POINTER(w.DWORD), ctypes.c_void_p]
-        kernel.WriteFile.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD,
-                                     ctypes.POINTER(w.DWORD), ctypes.c_void_p]
-        mode, written = w.DWORD(), w.DWORD()
-        if kernel.GetConsoleMode(target, ctypes.byref(mode)):
-            encoded = data.decode("utf-8", "backslashreplace").encode("utf-16-le")
-            buffer = ctypes.create_string_buffer(encoded)
-            kernel.WriteConsoleW(target, buffer, len(encoded) // 2, ctypes.byref(written), None)
-        else:
-            kernel.WriteFile(target, data, len(data), ctypes.byref(written), None)
-
-    # @beacon[
-    #   id=daemon-output@mirror-worker,
-    #   role=_run: sole best-effort original-console writer,
-    #   slice_labels=ra-logging,nexus-loading-flow,
-    #   kind=ast,
-    #   comment=Consumes only a bounded nonblocking display queue and owns saved original handles; a permanently blocked native write is isolated in this daemon thread and is never joined or flushed at exit.,
-    # ]
-    def _run(self):
-        """Own original handles, never canonical ingress/file locks or work."""
-        try:
-            while not self.stopped.is_set():
-                item = self.queue.get()
-                if item is None:
-                    break
-                self.write(*item)
-        except BaseException:
-            self.owner.diagnostic("mirror", traceback.format_exc())
-        finally:
-            # A blocked worker never reaches here; OS exit releases its handles.
-            for handle in self.destinations.values():
-                if handle is not None:
-                    try:
-                        if os.name == "nt":
-                            from ctypes import wintypes
-                            close = ctypes.WinDLL("kernel32").CloseHandle
-                            close.argtypes = [wintypes.HANDLE]
-                            close(handle)
-                        else:
-                            os.close(handle)
-                    except Exception:
-                        pass
-
-
-class _PipeReader:
-    def __init__(self, owner, channel, fd):
-        self.owner, self.channel, self.fd = owner, channel, fd
-        self.requests = queue.SimpleQueue()
-        self.wake = threading.Event()
-        self.stopped = threading.Event()
-        self.finished = threading.Event()
-        self.request_lock = threading.Lock()
-        self.thread = threading.Thread(target=self._run, name=f"nexus-output-reader-{channel}", daemon=True)
-        self.thread.start()
-
-    def fence(self):
-        request = _Fence()
-        with self.request_lock:
-            if self.finished.is_set():
-                request.done.set()
-            else:
-                self.requests.put_nowait(request)
-        self.wake.set()
-        return request
-
-    # @beacon[
-    #   id=daemon-output@native-reader,
-    #   role=_run: native stdout or stderr capture reader,
-    #   slice_labels=ra-logging,nexus-loading-flow,
-    #   kind=ast,
-    #   comment=Drains nonblocking pipe reads into unbounded canonical ingress without a mirror dependency and acknowledges fences only after a subsequent empty read; no in-band marker can consume native producer bytes.,
-    # ]
-    def _run(self):
-        pending = []
-        try:
-            while True:
-                # Only requests already observed BEFORE this read can be
-                # acknowledged by its empty result. A request arriving just
-                # after EAGAIN must force another read, not miss pending bytes.
-                while True:
-                    try:
-                        pending.append(self.requests.get_nowait())
-                    except queue.Empty:
-                        break
-                try:
-                    data = os.read(self.fd, 65536)
-                except BlockingIOError:
-                    # The SAME reader acknowledges only after every completed
-                    # read has entered canonical ingress. No in-band sentinel
-                    # can collide with or remove a producer's native bytes.
-                    for request in pending:
-                        request.done.set()
-                    pending.clear()
-                    if self.stopped.is_set():
-                        return
-                    self.wake.wait(0.01)
-                    self.wake.clear()
-                    continue
-                if not data:
-                    return
-                self.owner.submit(data, self.channel)
-        except BaseException:
-            self.owner.diagnostic(f"reader-{self.channel}", traceback.format_exc())
-        finally:
-            with self.request_lock:
-                self.finished.set()
-                for request in pending:
-                    request.done.set()
-                while True:
-                    try:
-                        self.requests.get_nowait().done.set()
-                    except queue.Empty:
-                        break
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-
-
 # @beacon[
 #   id=daemon-output@canonical-owner,
-#   role=OutputOwner: sole canonical daemon output lifetime,
+#   role=OutputOwner: sole managed append and queue lifetime,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Owns one unbounded canonical ingress and per-PID append descriptor independently of the lossy mirror; HTTP workers are born with routed stderr and teardown exclusively hands the same append descriptor to late finalization without restoring console producers or depending on worker lifetime.,
+#   comment=Duplicates an inherited append descriptor for one unbounded ingress and off-loop writer; raw native producers bypass the facade on their unchanged file handles and normal teardown retires only this managed worker before direct late writes.,
 # ]
 class OutputOwner:
-    """One canonical file lifetime; no mirror lock or queue can impede it."""
-    def __init__(self, path=None, *, destinations=None, mirror_capacity=256, mirror_write=None, _start=True):
+    """One managed writer over an existing append file, never a capture pump."""
+    def __init__(self, append_fd, *, path=None, _start=True):
         self.path = path
         self.ingress = queue.SimpleQueue()
         self._state_lock = threading.Lock()
         self._drain_lock = threading.RLock()
         self._finalized = False
-        self._late_fd = None
+        self._late_fd = append_fd
         self._file_fd = None
-        self._crt_flush = None
+        self._owns_fd = False
         self._write = _write_all
-        self.readers = []
         self.capture_errors = []
         self.file_error = None
         self.written_bytes = 0
+        self.write_failures = 0
+        self.file_thread = None
         self.stderr_stream = _RoutedText(self, 2)
         self.stdout_stream = _RoutedText(self, 1)
-        self._mirror = _ConsoleMirror(self, destinations or {}, mirror_capacity, mirror_write)
-        self.file_thread = None
+        if append_fd is not None:
+            try:
+                self._file_fd = os.dup(append_fd)
+                self._owns_fd = True
+                os.set_inheritable(self._file_fd, False)
+            except OSError as error:
+                # Existing append handle remains usable if duplication fails.
+                if self._file_fd is None:
+                    self._file_fd = append_fd
+                self.capture_errors.append(f"managed handle: {error}")
+        else:
+            self.file_error = "no inherited regular-file output destination"
         if _start:
             self._start_workers()
 
     def _start_workers(self):
-        if self.file_thread is not None:
-            return
-        self._mirror.start()
-        self.file_thread = threading.Thread(target=self._file_worker, name="nexus-output-file", daemon=True)
-        self.file_thread.start()
+        if self.file_thread is None:
+            self.file_thread = threading.Thread(target=self._file_worker, name="nexus-output-file", daemon=True)
+            self.file_thread.start()
 
-    def submit(self, data, channel=2, *, mirror=None, component=None, severity=None):
+    def submit(self, data, channel=2, *, component=None, severity=None, source_id=None, template_id=None):
         if not data:
             return
         with self._state_lock:
             if not self._finalized:
-                self.ingress.put_nowait((data, channel, mirror, component, severity))
+                self.ingress.put_nowait((bytes(data), channel, component, severity, source_id, template_id))
                 return
             fd = self._late_fd
-        # Only interpreter teardown reaches this exclusive handoff phase;
-        # there is no Workflowy event loop or second file worker to wait for.
         if fd is not None:
             try:
                 self._write(fd, data)
-            except OSError:
-                pass
+            except OSError as error:
+                self.file_error = f"late append: {error}"
+                self.write_failures += 1
 
     def diagnostic(self, source, detail):
         self.submit(f"daemon output {source} failure:\n{detail}\n".encode("utf-8", "backslashreplace"))
 
-    def _open_file(self):
-        if self.path is None:
-            from .broker_protocol import server_log_file
-            self.path = server_log_file()
-        path = Path(self.path)
-        # HTTP canonical capture deliberately does NOT call ensure_log_dir:
-        # its legacy WORKFLOWY_FILE_LOGGING=0 check is not an HTTP escape hatch.
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
-
     # @beacon[
     #   id=daemon-output@file-worker,
-    #   role=_file_worker: sole normal-running canonical writer,
+    #   role=_file_worker: sole off-loop managed appender,
     #   slice_labels=ra-logging,nexus-loading-flow,
     #   kind=ast,
-    #   comment=Supervises the sole byte-serializing append loop on one thread; an unexpected worker exception is recorded through its already-owned descriptor then the same thread resumes while storage failure stays best-effort and mirror offers never block canonical progress.,
+    #   comment=Writes queued whole buffers through the adopted append handle and reports its own faults directly there rather than into its own queue; failed appends are handled once and never prevent later fences from completing.,
     # ]
     def _file_worker(self):
-        """Keep worker diagnostics on its own descriptor, not its own queue."""
-        while True:
-            try:
-                self._file_loop()
-                return
-            except BaseException:
-                data = ("daemon output file worker failure:\n" + traceback.format_exc()).encode("utf-8", "backslashreplace")
-                if self._file_fd is not None:
+        """Supervise one writer; emergency diagnostics never use its own queue."""
+        try:
+            while True:
+                try:
+                    self._file_loop()
+                    return
+                except BaseException:
+                    data = ("daemon output file worker failure:\n" + traceback.format_exc()).encode("utf-8", "backslashreplace")
                     try:
-                        self._write(self._file_fd, data)
-                        self.written_bytes += len(data)
-                    except OSError:
-                        pass
-                self._mirror.offer(2, data)
+                        if self._file_fd is not None:
+                            self._write(self._file_fd, data)
+                            self.written_bytes += len(data)
+                    except BaseException as error:
+                        self.file_error = f"{type(error).__name__}: {error}"
+                        self.write_failures += 1
+        finally:
+            if self._owns_fd and self._file_fd is not None:
+                try:
+                    os.close(self._file_fd)
+                except OSError as error:
+                    self.file_error = f"managed handle close: {error}"
+            self._file_fd = None
 
     def _file_loop(self):
-        """Write canonical bytes first; mirror progress is never acknowledged."""
-        pending = bytearray()
-        try:
-            if self._file_fd is None:
-                self._file_fd = self._open_file()
-        except Exception as error:
-            self.file_error = f"{type(error).__name__}: {error}"
+        """Only managed buffers/fences; never read or wait for native output."""
         while True:
             item = self.ingress.get()
             if isinstance(item, _Fence):
-                if pending and not _client_line.match(pending):
-                    self._mirror.offer(2, bytes(pending))
-                pending.clear()
                 item.done.set()
                 if item.stop:
                     return
                 continue
-            data, channel, eligible, component, severity = item
+            data, _channel, _component, _severity, _source, _template = item
             try:
                 if self._file_fd is None:
-                    self._file_fd = self._open_file()
+                    raise OSError("append destination unavailable")
                 self._write(self._file_fd, data)
                 self.written_bytes += len(data)
             except BaseException as error:
                 self.file_error = f"{type(error).__name__}: {error}"
-                # Storage itself is best-effort. Never refuse startup, wait on
-                # console, or bound/drop ingress because display is stopped.
-            if channel == 2 and eligible is not False:
-                pending.extend(data)
-                while b"\n" in pending:
-                    end = pending.index(10) + 1
-                    line = bytes(pending[:end])
-                    del pending[:end]
-                    if eligible is True or not _client_line.match(line):
-                        self._mirror.offer(2, line)
+                self.write_failures += 1
 
     def drain(self):
-        """Drain native-reader ingress then the file worker, never the mirror."""
+        """Fence the FIFO's already-submitted managed writes; no native fence."""
         with self._drain_lock:
-            if self._finalized:
-                return
-            if self._crt_flush is not None:
-                self._crt_flush(None)
-            for reader in self.readers:
-                reader.fence().done.wait()
-            fence = _Fence()
-            self.ingress.put_nowait(fence)
-            if self.file_thread.is_alive():
-                fence.done.wait()
+            with self._state_lock:
+                if self._finalized:
+                    return
+                fence = _Fence()
+                self.ingress.put_nowait(fence)
+            fence.done.wait()
 
     # @beacon[
     #   id=daemon-output@finalize,
-    #   role=finalize: exclusive canonical finalization handoff,
+    #   role=finalize: managed retirement without descriptor handoff,
     #   slice_labels=ra-logging,nexus-loading-flow,
     #   kind=ast,
-    #   comment=Drains and retires the normal file worker then hands its same append descriptor to native standard slots and routed streams for late interpreter output; never restores joins or flushes the console mirror and adds no shutdown timer.,
+    #   comment=At interpreter teardown retires the sole managed worker after its FIFO fence and leaves fd 1/2 and native standard handles untouched; late adapters append directly to their already-valid inherited destination without pipe EOF mirror or timer dependencies.,
     # ]
     def finalize(self):
-        """Retire normal workers and retain canonical coverage after the GIL."""
+        """Teardown-only exclusive retirement; never replace raw descriptors."""
         with self._drain_lock:
             self._finalize_owned()
 
     def _finalize_owned(self):
-        self.drain()
         with self._state_lock:
             if self._finalized:
                 return
             stop = _Fence(stop=True)
             self.ingress.put_nowait(stop)
-            if self.file_thread.is_alive():
-                stop.done.wait()
-            self._late_fd = self._file_fd
-            if self.readers:
-                target = self._late_fd
-                temporary = None
-                if target is None:
-                    # Storage failed: no synchronous-console fallback, even
-                    # during finalization. Python event records remain best-effort.
-                    temporary = target = os.open(os.devnull, os.O_WRONLY)
-                for channel in (1, 2):
-                    os.dup2(target, channel)
-                    try:
-                        _set_native_standard_handle(channel)
-                    except Exception as error:
-                        self.capture_errors.append(f"late fd {channel}: {type(error).__name__}: {error}")
-                if temporary is not None and temporary not in (1, 2):
-                    os.close(temporary)
+            # No event loop remains at interpreter teardown. Serialize late
+            # adapters behind prior managed submissions, never behind raw I/O.
+            stop.done.wait()
+            self.file_thread.join()
             self._finalized = True
-        for reader in self.readers:
-            reader.stopped.set()
-            reader.wake.set()
-        self._mirror.stop()
-        # No reader/mirror join or buffered-original-stream flush. The file
-        # worker has acknowledged its retirement and no longer writes this fd.
 
 
-def _set_native_standard_handle(channel):
-    if os.name == "nt":
-        import msvcrt
-        from ctypes import wintypes as w
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.SetStdHandle.argtypes = [w.DWORD, w.HANDLE]
-        kernel.SetStdHandle.restype = w.BOOL
-        msvcrt.setmode(channel, os.O_BINARY)
-        if not kernel.SetStdHandle((-10 - channel) & 0xffffffff, msvcrt.get_osfhandle(channel)):
-            raise ctypes.WinError(ctypes.get_last_error())
-
-
-def _save_mirror_destinations():
-    result = {}
+def _inherited_path(fd):
     if os.name != "nt":
-        for fd in (1, 2):
-            try:
-                result[fd] = os.dup(fd)
-            except OSError:
-                result[fd] = None
-        return result
-    from ctypes import wintypes as w
+        return os.readlink(f"/proc/self/fd/{fd}")
+    import msvcrt
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = w.HANDLE
-    kernel.GetStdHandle.argtypes = [w.DWORD]
-    kernel.GetStdHandle.restype = w.HANDLE
-    kernel.DuplicateHandle.argtypes = [w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD]
-    kernel.DuplicateHandle.restype = w.BOOL
-    process = kernel.GetCurrentProcess()
-    for fd in (1, 2):
-        copy = w.HANDLE()
-        original = kernel.GetStdHandle((-10 - fd) & 0xffffffff)
-        if original in (None, 0, ctypes.c_void_p(-1).value):
-            result[fd] = None
-        elif kernel.DuplicateHandle(process, original, process, ctypes.byref(copy), 0, False, 2):
-            result[fd] = copy.value
-        else:
-            result[fd] = None
-    return result
+    get_path = kernel.GetFinalPathNameByHandleW
+    get_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    get_path.restype = ctypes.c_uint32
+    handle = msvcrt.get_osfhandle(fd)
+    size = get_path(handle, None, 0, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size + 1)
+    if not get_path(handle, buffer, len(buffer), 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    path = buffer.value
+    if path.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + path[8:]
+    return path[4:] if path.startswith('\\\\?\\') else path
+
+
+def _clear_native_inheritance():
+    if os.name != "nt":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetStdHandle.argtypes = [ctypes.c_uint32]
+    kernel.GetStdHandle.restype = ctypes.c_void_p
+    kernel.SetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel.SetHandleInformation.restype = ctypes.c_int32
+    for which in (-10, -11, -12):
+        handle = kernel.GetStdHandle(which & 0xFFFFFFFF)
+        if handle not in (None, ctypes.c_void_p(-1).value):
+            if not kernel.SetHandleInformation(handle, 1, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
 
 
 # @beacon[
 #   id=daemon-output@install,
-#   role=install_daemon_output: explicit HTTP-only pre-server capture,
+#   role=install_daemon_output: explicit HTTP inherited-file adoption,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Installs once at the explicit HTTP entrypoint before server import; rebinds Python and dunder streams before constructing workers captures CRT descriptors and Windows standard slots and gives only the mirror original-destination duplicates so worker exception fallbacks never retain old console streams.,
+#   comment=Flushes initial file buffers and adopts the inherited append destination once before server import; binds Python dunder streams and the P0 sink before starting the sole writer clears inheritance and checks file identity/path without opening another canonical file or replacing native descriptors.,
 # ]
 def install_daemon_output():
-    """Install once, binding streams before workers; ordinary imports do not."""
+    """Adopt once; the launcher, not this Python call, already captured output."""
     global _owner
     with _install_lock:
         if _owner is not None:
             return _owner
-        destinations = _save_mirror_destinations()
-        # Reserve missing CRT descriptors BEFORE a file worker can reuse 1/2.
+        errors, path, append_fd = [], None, None
+        for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+            try:
+                stream.flush()
+            except Exception as error:
+                errors.append(f"initial flush: {error}")
+        try:
+            info = os.fstat(2)
+            if stat.S_ISREG(info.st_mode):
+                append_fd = 2
+                try:
+                    path = _inherited_path(2)
+                    from .broker_protocol import server_log_file
+                    expected = os.path.abspath(server_log_file())
+                    if os.path.normcase(os.path.abspath(path)) != os.path.normcase(expected):
+                        errors.append("inherited path differs from server_log_file")
+                    other = os.fstat(1)
+                    if (other.st_dev, other.st_ino) != (info.st_dev, info.st_ino):
+                        errors.append("stdout/stderr file identity differs")
+                    try:
+                        expected_info = os.stat(expected)
+                        if (expected_info.st_dev, expected_info.st_ino) != (info.st_dev, info.st_ino):
+                            errors.append("inherited file identity differs from server_log_file")
+                    except OSError as error:
+                        errors.append(f"canonical file identity unavailable: {error}")
+                except Exception as error:
+                    errors.append(f"file metadata unavailable: {error}")
+            else:
+                errors.append("no inherited regular-file output destination")
+        except OSError as error:
+            errors.append(f"inherited output unavailable: {error}")
+        if append_fd is None:
+            try:
+                append_fd = os.open(os.devnull, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+            except OSError as error:
+                errors.append(f"NUL output unavailable: {error}")
+        owner = _owner = OutputOwner(append_fd, path=path, _start=False)
+        owner.capture_errors.extend(errors)
         for fd in (1, 2):
             try:
-                os.fstat(fd)
-            except OSError:
-                null = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(null, fd)
-                if null != fd:
-                    os.close(null)
-        owner = _owner = OutputOwner(destinations=destinations, _start=False)
+                os.set_inheritable(fd, False)
+            except OSError as error:
+                owner.capture_errors.append(f"fd {fd} inheritance: {error}")
+        try:
+            _clear_native_inheritance()
+        except Exception as error:
+            owner.capture_errors.append(f"native inheritance: {error}")
         sys.stderr = sys.__stderr__ = owner.stderr_stream
         sys.stdout = sys.__stdout__ = owner.stdout_stream
-        # threading.Thread caches sys.stderr in its constructor. Construct our
-        # workers only AFTER rebinding, so even their exception fallback cannot
-        # retain an original console stream in the file owner or capture reader.
+        from .diagnostic_policy import bind_event_sink
+        bind_event_sink(_submit_policy_record)
+        # Thread caches stderr at construction: construct only after routing.
         owner._start_workers()
-        for channel in (1, 2):
-            read = write = None
-            try:
-                read, write = os.pipe()
-                os.set_blocking(read, False)
-                os.dup2(write, channel)
-                _set_native_standard_handle(channel)
-                os.close(write)
-                write = None
-                owner.readers.append(_PipeReader(owner, channel, read))
-                read = None
-            except Exception as error:
-                owner.capture_errors.append(f"fd {channel}: {type(error).__name__}: {error}")
-                null = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(null, channel)
-                try:
-                    _set_native_standard_handle(channel)
-                except Exception as fallback_error:
-                    owner.capture_errors.append(f"fd {channel} native slot: {type(fallback_error).__name__}: {fallback_error}")
-                if null != channel:
-                    os.close(null)
-            finally:
-                for fd in (read, write):
-                    if fd is not None:
-                        os.close(fd)
-        try:
-            crt = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
-            owner._crt_flush = crt.fflush
-            owner._crt_flush.argtypes = [ctypes.c_void_p]
-            owner._crt_flush.restype = ctypes.c_int
-        except Exception as error:
-            owner.capture_errors.append(f"CRT flush: {type(error).__name__}: {error}")
         for error in owner.capture_errors:
-            owner.diagnostic("installation", error)
+            owner.diagnostic("adoption", error)
         atexit.register(owner.finalize)
         return owner
