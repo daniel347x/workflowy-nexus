@@ -101,7 +101,7 @@ def test_per_job_destination_never_rotates(tmp_path: Path, monkeypatch) -> None:
 # every writer goes through the gate
 # --------------------------------------------------------------------------
 
-def test_etch_log_helper_rotates_its_global_destination(tmp_path: Path, monkeypatch) -> None:
+def test_etch_log_helper_retires_its_global_destination(tmp_path: Path, monkeypatch, capsys) -> None:
     from workflowy_mcp.client import api_client_etch
 
     logs = _daemon_dir(tmp_path)
@@ -110,8 +110,9 @@ def test_etch_log_helper_rotates_its_global_destination(tmp_path: Path, monkeypa
     for index in range(16):
         api_client_etch._log_to_file_helper(f"etch-{index}", "etch")
 
-    assert (logs / "etch_debug.log.1").exists()
-    assert not (logs / "etch_debug.log.6").exists()
+    # U07: unknown legacy ETCH diagnostics KEEP once, never in a side file.
+    assert list(logs.iterdir()) == []
+    assert capsys.readouterr().err.count("etch-") == 16
 
 
 def test_file_refresh_destination_never_rotates(tmp_path: Path, monkeypatch) -> None:

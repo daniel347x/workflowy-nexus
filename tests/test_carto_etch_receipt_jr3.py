@@ -30,6 +30,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from workflowy_mcp.client.api_client_etch import (  # noqa: E402
     WorkFlowyClientEtch,
 )
+from workflowy_mcp.client import api_client_etch as etch_mod  # noqa: E402
+from workflowy_mcp.diagnostic_policy import record_event as policy_record_event  # noqa: E402
 from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
 
 _PARENT = "11111111-2222-3333-4444-555555555555"
@@ -40,12 +42,12 @@ _PARENT = "11111111-2222-3333-4444-555555555555"
 _CATCH_RECEIPT_FIELDS = {"success", "nodes_created", "root_node_ids", "errors"}
 
 
-def _make_client(*, raise_on: str | None = None):
+def _make_client(monkeypatch, *, raise_on: str | None = None):
     """Real WorkFlowyClientEtch via __new__, create_node stubbed to real ids.
 
-    ``raise_on`` makes ``_log_to_file`` raise whenever the log message contains
-    that marker, which is how the branch-4 failure is produced: the forest is
-    fully created and THEN the completion log explodes.
+    ``raise_on`` makes the policy submission raise at that authored template,
+    retaining the same pre/post-create catch witnesses after U07 retires the
+    obsolete ETCH file sink. Other submissions call the real policy.
     """
     client = WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)
     created: list[str] = []
@@ -56,21 +58,24 @@ def _make_client(*, raise_on: str | None = None):
         created.append(node_id)
         return WorkFlowyNode(id=node_id, name=request.name, note=request.note)
 
-    def _log_to_file(message, *args, **kwargs):
-        logs.append(message)
-        if raise_on is not None and raise_on in message:
-            raise RuntimeError(f"debug-log sink exploded: {message}")
+    original = getattr(etch_mod, "record_event", policy_record_event)
+
+    def record_event(message, **kwargs):
+        logs.append(str(message))
+        if raise_on is not None and kwargs.get("template_id") == raise_on:
+            raise RuntimeError(f"diagnostic submission exploded: {message}")
+        return original(message, **kwargs)
 
     client.create_node = _fake_create_node  # type: ignore[assignment]
-    client._log_to_file = _log_to_file  # type: ignore[assignment]
+    monkeypatch.setattr(etch_mod, "record_event", record_event, raising=False)
     client._mark_nodes_export_dirty = lambda ids: None  # type: ignore[assignment]
     return client, created, logs
 
 
-def test_etch_outer_catch_reports_created_roots_after_completion_log_raises():
+def test_etch_outer_catch_reports_created_roots_after_completion_log_raises(monkeypatch):
     """The branch-4 defect: roots land, the completion log raises, and the
     failure receipt used to have no ``root_node_ids`` at all."""
-    client, created, logs = _make_client(raise_on="ETCH complete")
+    client, created, logs = _make_client(monkeypatch, raise_on="complete")
     forest = [
         {"name": "Root A", "children": [{"name": "A.1"}]},
         {"name": "Root B"},
@@ -91,13 +96,13 @@ def test_etch_outer_catch_reports_created_roots_after_completion_log_raises():
     assert receipt["root_node_ids"] == ["stub-node-1", "stub-node-3"]
     assert len(receipt["errors"]) == 1
     assert "ETCH failed:" in receipt["errors"][0]
-    assert "debug-log sink exploded" in receipt["errors"][0]
+    assert "diagnostic submission exploded" in receipt["errors"][0]
 
 
-def test_etch_outer_catch_reports_empty_roots_when_raise_precedes_any_create():
+def test_etch_outer_catch_reports_empty_roots_when_raise_precedes_any_create(monkeypatch):
     """The initialisation half: a raise before any create must report ``[]``,
     not omit the field and not raise UnboundLocalError out of the catch."""
-    client, created, _logs = _make_client(raise_on="ETCH start")
+    client, created, _logs = _make_client(monkeypatch, raise_on="start")
 
     receipt = asyncio.run(client.workflowy_etch(_PARENT, [{"name": "Root"}]))
 
@@ -107,4 +112,3 @@ def test_etch_outer_catch_reports_empty_roots_when_raise_precedes_any_create():
     assert receipt["nodes_created"] == 0
     assert receipt["root_node_ids"] == []
     assert "ETCH failed:" in receipt["errors"][0]
-
