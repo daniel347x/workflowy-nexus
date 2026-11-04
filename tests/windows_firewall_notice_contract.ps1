@@ -90,10 +90,15 @@ try {
         function Get-NexusSelectedDeployment { [pscustomobject]@{ commit = 'selected'; interpreter = 'selected-python'; environment_path = $scratch } }
         function Get-NexusLaunchSettings { @{ WORKFLOWY_API_KEY = 'fake-only' } }
         function Test-NexusListener { $script:listenerProbes++; return $script:listenerProbes -gt 1 }
-        function Start-Process {
+        function Start-Process { throw 'Start must use the in-process native binding' }
+        function Start-NexusNativeDaemon([object]$Deployment) {
             $script:spawns++
-            $child = [pscustomobject]@{ Id = 123; HasExited = $false; ExitCode = 0 }
+            $child = [pscustomobject]@{
+                Id = 123; HasExited = $false; ExitCode = 0
+                LogPath = (Join-Path $scratch 'workflowy-mcp-server-123.log'); LoggingError = $null
+            }
             $child | Add-Member ScriptMethod Refresh { }
+            $child | Add-Member ScriptMethod Dispose { }
             $child
         }
         $script:listenerProbes = 0

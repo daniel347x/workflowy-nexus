@@ -192,7 +192,7 @@ def _log(msg: str) -> None:
 #   role=ensure_daemon_running(): probe-or-spawn the detached singleton daemon (the broker pattern applied to the server),
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Spawns with the SAME interpreter argv env and console/session flags; retains only its own child and retries exit 75 with bounded 0.5-to-5-second backoff while probing for the winning listener; other exits are not relaunched.,
+#   comment=Windows spawn creates the actual base interpreter detached with direct append-file handles bound to its PID before resume while retaining this shim installation argv env and existing budget; observes only its own process and retries exit 75 with the unchanged 0.5-to-5-second backoff.,
 # ]
 def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) -> bool:
     """Make sure the single HTTP daemon is up; spawn it detached if not.
@@ -201,6 +201,10 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
     already did). Returns False on spawn/other child-start failure, or if no
     listener answered within ``timeout_s`` (default 90 s -- a cold start loads
     the nodes cache and dials the broker).
+
+    Windows uses the in-process no-host binding: the real base interpreter
+    starts detached in this shim's venv context, with direct append handles
+    and actual-PID log naming before resume. No caller output is inherited.
 
     Racing starts are decided by the lifetime writer guard before bootstrap.
     A closed old port does not prove that guard has been released: observe
@@ -219,20 +223,14 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
     env = dict(os.environ)
     env[TRANSPORT_ENV_VAR] = "http"
 
-    def spawn() -> subprocess.Popen | None:
+    def spawn() -> Any:
         # Reopen the same POSIX log destination for each own-child retry.
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "env": env,
             "close_fds": True,
         }
-        if sys.platform == "win32":
-            # Own console + process group; host Ctrl+C never reaches daemon.
-            popen_kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            )
-        else:
+        if sys.platform != "win32":
             popen_kwargs["start_new_session"] = True
             out: Any = subprocess.DEVNULL
             try:
@@ -247,6 +245,14 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 
         _log(f"no daemon on {http_dial_host()}:{http_port()} -- spawning: {' '.join(cmd)}")
         try:
+            if sys.platform == "win32":
+                from .daemon_launch import launch_daemon
+                child = launch_daemon(getattr(sys, "_base_executable", sys.executable),
+                                      sys.executable, cmd, env=env)
+                _log(f"started interpreter pid {child.pid}; log: {child.log_path or 'NUL'}")
+                if child.logging_error:
+                    _log(f"WARNING: best-effort daemon logging: {child.logging_error}")
+                return child
             return subprocess.Popen(cmd, **popen_kwargs)
         except Exception as exc:  # noqa: BLE001
             _log(f"could not spawn daemon ({type(exc).__name__})")

@@ -1203,7 +1203,7 @@ BASE_PINS = {
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
-    "file:daemon.py": "4017325d7ebf75f51c98e40afabde78018228f2c24a00810fcee4b46f1fd7717",
+    "file:daemon.py": "a81e2b9ea497d895c12455af483574e5210f405e9a9a1cebea756fd6e28ae759",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.

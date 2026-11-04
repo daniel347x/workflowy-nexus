@@ -718,16 +718,18 @@ def test_probe_alone_blocks_exit_until_authority_reports_clear():
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_own_busy_child_retries_same_argv_env_flags_within_existing_budget(monkeypatch, platform):
-    from workflowy_mcp import daemon, broker_protocol
+    from workflowy_mcp import daemon, broker_protocol, daemon_launch
 
     clock, starts, observations = Clock(), [], []
     monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=clock, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
-    monkeypatch.setattr(daemon, "sys", SimpleNamespace(platform=platform, executable=sys.executable, stderr=sys.stderr))
+    monkeypatch.setattr(daemon, "sys", SimpleNamespace(platform=platform, executable=sys.executable,
+                                                     _base_executable="allowed-base.exe", stderr=sys.stderr))
     monkeypatch.setattr(broker_protocol, "ensure_log_dir", lambda: None)
     monkeypatch.setattr(daemon, "is_daemon_listening", lambda: len(starts) >= 2 and clock.now >= 101)
     class Child:
         def __init__(self, index):
             self.index = index
+            self.pid, self.log_path, self.logging_error = 1000 + index, "fixture.log", None
         def poll(self):
             observations.append((self.index, clock.now))
             return 75 if self.index == 0 else None
@@ -735,15 +737,21 @@ def test_own_busy_child_retries_same_argv_env_flags_within_existing_budget(monke
         starts.append((list(argv), kwargs, clock.now))
         return Child(len(starts) - 1)
     monkeypatch.setattr(daemon.subprocess, "Popen", popen)
+    def native(base, venv, argv, **kwargs):
+        assert base == "allowed-base.exe" and venv == sys.executable
+        assert set(kwargs) == {"env"}, "shim must keep its existing cwd and environment"
+        starts.append((list(argv), kwargs, clock.now))
+        return Child(len(starts) - 1)
+    monkeypatch.setattr(daemon_launch, "launch_daemon", native)
     assert daemon.ensure_daemon_running(timeout_s=10)
     assert len(starts) == 2 and starts[1][2] - starts[0][2] == 0.5
     for argv, kwargs, _ in starts:
         assert argv == [sys.executable, "-m", "workflowy_mcp", "--transport", "http"]
-        assert kwargs["close_fds"] is True and kwargs["env"]["WORKFLOWY_MCP_TRANSPORT"] == "http"
-        assert kwargs["stdin"] == daemon.subprocess.DEVNULL
+        assert kwargs["env"]["WORKFLOWY_MCP_TRANSPORT"] == "http"
         if platform == "win32":
-            assert "creationflags" in kwargs and "start_new_session" not in kwargs and "stdout" not in kwargs
+            assert set(kwargs) == {"env"}, "native binding owns exact detached handles/flags"
         else:
+            assert kwargs["close_fds"] is True and kwargs["stdin"] == daemon.subprocess.DEVNULL
             assert kwargs["start_new_session"] is True and kwargs["stdout"] == daemon.subprocess.DEVNULL
     assert observations[0] == (0, 100.0)
 
