@@ -4538,12 +4538,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             move_lock = self._move_serial_lock = asyncio.Lock()
         async with move_lock:
-            # The publisher's CURRENT view, not the operation's pinned one: it
-            # already carries every earlier move's cache patch.
-            publisher = getattr(self, "_cache_view_publisher", None)
-            view = publisher.capture() if publisher is not None else None
+            # The CURRENT view through the sanctioned welded read, not the
+            # operation's pinned one: it already carries every earlier move's
+            # cache patch.
+            view, _dirty = self._capture_view_and_dirty()
             refusal = _move_cycle_refusal(
-                {} if view is None or is_unpopulated_view(view) else view.nodes_by_id,
+                {} if is_unpopulated_view(view) else view.nodes_by_id,
                 node_id, parent_id,
             )
             if refusal:

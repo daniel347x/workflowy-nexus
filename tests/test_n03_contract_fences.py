@@ -232,4 +232,6 @@ def test_existing_neighbor_preservation_pin_still_rejects_damage(monkeypatch):
     assert cut2a._preservation_offenders(sources) == []
     damaged = dict(sources)
     damaged[cut2a.CLIENT] = cut2a._insert_in_function(damaged[cut2a.CLIENT], "WorkFlowyClientCore.create_node", "pass")
-    assert "client:other methods" in cut2a._preservation_offenders(damaged)
+    # Ledger item 1 moved create_node out of the historical aggregate into its own
+    # docstring-free AST pin (the same sensitivity it had there as a prose-only method).
+    assert "client:algorithm:create_node" in cut2a._preservation_offenders(damaged)

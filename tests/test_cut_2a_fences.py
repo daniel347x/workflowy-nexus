@@ -1136,7 +1136,8 @@ BASE_PINS = {
     "client:algorithm:create_node": "58dc08917793b9e4356ff93e0f69e2d14a85ae6851ecaa98259d24501caa26db",
     "client:algorithm:complete_node": "74eb30d2eac888ab15b02c47050626f8267beffa978b97fe7b8f793f5c1860ed",
     "client:algorithm:uncomplete_node": "fff73c2323ab964f7e5bf470921673e20ca068c18196853c11113bf252660ff3",
-    "client:algorithm:move_node": "caa8a0e66904a53f445ef45bc90267f5d5b6800027aaeb713dd0e5a026ad803e",
+    # Re-measured: the cycle check reads the current view through _capture_view_and_dirty (S03 fence).
+    "client:algorithm:move_node": "bdab18729fb38e598f7ef4eff694f2942175dceace3f6c1815e9ae6a546f6556",
     "client:algorithm:_validate_name": "4d5e3c72752a827aaa33c76d4c86182aa91b1f511bd3d7976bbf9503915a8f4c",
     # Fresh N03 algorithms, each independently mutation-sensitive.
     "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
