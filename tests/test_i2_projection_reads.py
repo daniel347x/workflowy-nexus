@@ -547,13 +547,16 @@ def test_i2_known_set_keeps_full_bucket_order_seals_and_private_maps(
         assert ci.pinned_view(private) is None
 
 
-def test_i2_known_set_preserves_root_cycle_error_and_explicit_worker(monkeypatch, isolated_registry):
+def test_i2_known_set_ends_root_cycle_and_explicit_worker(monkeypatch, isolated_registry):
     cycle = make_view([{"id": "root", "parent_id": "child"},
                        {"id": "child", "parent_id": "root"}])
     ci.index_facts(cycle, policy.SELECTION_TOPOLOGY)
-    with pinned(cycle), pytest.raises(RecursionError):
-        policy.build_selected_subtree_from_cache(cycle.nodes_by_id, "root", lambda n: True,
+    with pinned(cycle):
+        # CF-73: the collector's visited set ends a root cycle instead of
+        # recursing until RecursionError.
+        tree = policy.build_selected_subtree_from_cache(cycle.nodes_by_id, "root", lambda n: True,
             known_member_ids={"root"})
+        assert tree is not None and tree["id"] == "root"
     current = make_view(account_rows(80))
     ci.index_facts(current, policy.SELECTION_TOPOLOGY)
     monkeypatch.setattr(policy, "pinned_view", lambda *a: pytest.fail("worker Context proof"))

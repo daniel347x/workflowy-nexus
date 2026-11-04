@@ -532,6 +532,15 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     # I4: footprint footer and its awaited invoker; own pins and damage cells.
     "_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker",
 }
+# Ledger review items 1, 2, 3, 7 ([ap:123G01]): the CF-67 rerun-flag clear in
+# the refresh worker and its recovery, CF-135's fail-closed cycle answer, and
+# CF-75's created-node counts in the sync ETCH front. Admit exactly these four
+# by name, pin each current docstring-free AST below, and re-derive the
+# aggregate from historical 481c27e with them excluded.
+LEDGER_FIXES_SERVER_EVOLUTION = {
+    "_nodes_export_cache_refresh_worker", "_recover_nodes_export_refresh_task",
+    "_promote_is_within", "_node_etch_sync_impl",
+}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -667,14 +676,19 @@ CPU_DISPOSED_REGIONS = {
 # The module stays data-only: no client, publisher, registry or task import.
 CPU_IMPORT_ROOTS = {"__future__", "collections", "dataclasses", "datetime", "pathlib", "typing"}
 I1_CLIENT_EVOLUTION = {"_publish_lineage_view", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
-CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic"} | I1_CLIENT_EVOLUTION | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION
+# Ledger review items 1, 3, 7 ([ap:123G01]): create/complete/uncomplete retry
+# only the POST and read back once without re-sending; move_node takes the one
+# move lock and refuses a move into its own subtree; _validate_name refuses a
+# name that would eat its leading AP-ID. Each gets its own current pin below;
+# the remainder is re-derived from historical b1c6f35b with them excluded.
+LEDGER_FIXES_CLIENT_EVOLUTION = {"create_node", "complete_node", "uncomplete_node", "move_node", "_validate_name"}
+CLIENT_MODIFIED = {"_adopt_coherence_head", "_gc_nodes_export_snapshots_diagnostic"} | I1_CLIENT_EVOLUTION | N02_CLIENT_EVOLUTION | N03_CLIENT_EVOLUTION | LEDGER_FIXES_CLIENT_EVOLUTION
 # §14.3 CF-47/53: only these seven method docstrings lose false worker
 # consumers. Preserve their complete executable AST from the recorded BASE;
 # every other method retains its existing byte pin.
 CLIENT_PROSE_ONLY = frozenset({
     "set_operation_cancel_callback", "update_cached_node_note",
-    "create_node", "complete_node", "uncomplete_node",
-})
+}) - LEDGER_FIXES_CLIENT_EVOLUTION  # create/complete/uncomplete now carry own pins
 CUT2B_GOVERNANCE_DELETIONS = {
     "SpawnRollbackResult", "finalize_cancelled_job_claim", "_merge_job_identity",
     "_transition_to_spawning", "_find_spawn_claim_locked", "_detached_worker_owns_claim",
@@ -980,6 +994,7 @@ def _preservation_parts(sources):
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
         | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
+        | LEDGER_FIXES_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -992,6 +1007,8 @@ def _preservation_parts(sources):
     for name in sorted(I0_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(CARRIED_INDEX_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(LEDGER_FIXES_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1102,7 +1119,9 @@ BASE_PINS = {
     # Fresh N03 G3 sender: G1 redirect behavior plus XVBN0E's one dispatch fact.
     "client:algorithm:_send_workflowy_write": "1eeff49917000642d8f14b41a43e75195f96fcd550464762550376edf9f6c12e",
     # G2 preserves incomplete-observation field presence, including aliases.
-    "client:algorithm:update_node": "9be289a26cd489223b987db43f682948c0e3db3a2063b2c1df6bdfb1b961c9ac",
+    # Ledger review item 1: the POST alone is retried; the committed update is read back once, never re-sent
+    # (a 404 on that read stays the ordinary NodeNotFoundError).
+    "client:algorithm:update_node": "945051429f3e675a05b7f593b0eef094960af27a9e907e8c9db0a8bbf1b07071",
     "client:algorithm:_apply_update_to_nodes_export_cache": "8821179dc891b6deaefec1bc899ddb1e2012bbcecb3a6aeeb89815a3942be3ca",
     # Fresh N02 G2 algorithms for the three activated live-basis primitives.
     "client:algorithm:workflowy_add_tag": "e5d53604d72fb2bc55a1a9df8b86de6caba268b66a09d127f670fa2645e516c6",
@@ -1111,7 +1130,14 @@ BASE_PINS = {
     # Historical b1c6f35b remainder with six N02 and two N03 exclusions. The sixth is the
     # existing patcher: N02-only presence filtering must preserve absent aliases
     # without changing legacy/Cartographer defaults or adding a publish site.
-    "client:other methods": "a2f3556c0710c34acaa1fc970bb5be0e532d4f888076f7c2b0aec7f2bcacf66a",
+    # Ledger review items 1, 3, 7: re-derived from b1c6f35b with LEDGER_FIXES_CLIENT_EVOLUTION also
+    # excluded (the same historical blob reproduces the previous a2f3556c… exactly).
+    "client:other methods": "e29a3817b07db1dea407803cebc6dbef357c7b8ade98a0da519d653f22411d2a",
+    "client:algorithm:create_node": "58dc08917793b9e4356ff93e0f69e2d14a85ae6851ecaa98259d24501caa26db",
+    "client:algorithm:complete_node": "74eb30d2eac888ab15b02c47050626f8267beffa978b97fe7b8f793f5c1860ed",
+    "client:algorithm:uncomplete_node": "fff73c2323ab964f7e5bf470921673e20ca068c18196853c11113bf252660ff3",
+    "client:algorithm:move_node": "caa8a0e66904a53f445ef45bc90267f5d5b6800027aaeb713dd0e5a026ad803e",
+    "client:algorithm:_validate_name": "4d5e3c72752a827aaa33c76d4c86182aa91b1f511bd3d7976bbf9503915a8f4c",
     # Fresh N03 algorithms, each independently mutation-sensitive.
     "client:algorithm:__init__": "74a693d12b74f788880e535796fac2586582704880601c91a6d284210de9de63",
     "client:algorithm:list_nodes": "9f26b2a8413248fd7b805837cae467541108c4d16dc1e911a87c436ac51a1b4e",
@@ -1205,7 +1231,13 @@ BASE_PINS = {
     "server:algorithm:_acquire_single_beacon_q3_lease": "ed81b252255792c2038a908047d88b00732a118a686799ee656cc61662975f4b",
     # I4: reproduce 7f84f53b from 481c27e before admitting exactly its three
     # definitions; the same historical blob yields this new remainder.
-    "server:other definitions": "31b927ca8f489c5dc0a9a039ea05d1701eca3f735c13b7af666a1e175cb4f13d",
+    # Ledger review items 1, 2, 3: re-derived from 481c27e with LEDGER_FIXES_SERVER_EVOLUTION also
+    # excluded (the same historical blob reproduces the previous 31b927ca… exactly).
+    "server:other definitions": "f45d90ea8ecaa82985ca666965fd656079aaa65da4f14e36e1af20565a2c1851",
+    "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
+    "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
+    "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
+    "server:algorithm:_node_etch_sync_impl": "84cb4a539d14e183ec00296a51fe96d7a88e99e8c10de3ce5afa97c214d01716",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
     "server:algorithm:_mcp_archive_operation_invoker": "61f8a5166a86cb493009ff2a82bfb0804b384328a1e764ca3c342e2c908a9ad0",
@@ -1761,6 +1793,22 @@ def test_i0_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(LEDGER_FIXES_SERVER_EVOLUTION))
+def test_ledger_fixes_server_algorithm_pins_reject_source_copy_damage(name):
+    """Each Ledger-fix server admission keeps its own content pin."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("method", sorted(LEDGER_FIXES_CLIENT_EVOLUTION))
+def test_ledger_fixes_client_algorithm_pins_reject_source_copy_damage(method):
+    """Each Ledger-fix client method keeps its own content pin."""
+    sources = _sources()
+    sources[CLIENT] = _insert_in_function(sources[CLIENT], "WorkFlowyClientCore." + method, "pass")
+    assert "client:algorithm:" + method in _preservation_offenders(sources)
 
 
 @pytest.mark.parametrize("name", sorted(CARRIED_INDEX_SERVER_EVOLUTION))

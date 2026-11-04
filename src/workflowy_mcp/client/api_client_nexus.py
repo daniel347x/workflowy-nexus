@@ -14882,7 +14882,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture borrows the loop-proved export map for parent resolution and its ancestor-only placement guard; directory-consuming handles await heavy identity while an exact live key does not suspend. Private raw-id computation XOR naming provenance ETCH fresh-root holds tags mapped warnings and replies stay unchanged; no account-map copy for a pinned export.,
+    #   comment=Guarded capture borrows the loop-proved export map for parent resolution and its ancestor-only placement guard; directory-consuming handles await heavy identity while an exact live key does not suspend. Private raw-id computation XOR naming provenance ETCH fresh-root holds tags mapped warnings and replies stay unchanged; no account-map copy for a pinned export. A tag write that fails after ETCH created the roots returns success=false with those roots kept in the reply, never a bare error.,
     # ]
     async def add_to_anchor(
         self,
@@ -15174,7 +15174,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 else:
                     root_tags = list(want_tags)
                     expanded = False
-                add_res = await self.workflowy_add_tag(rid, root_tags)
+                try:
+                    add_res = await self.workflowy_add_tag(rid, root_tags)
+                except Exception as tag_exc:  # noqa: BLE001 -- the roots exist: say so (CF-75)
+                    message = (
+                        f"Created {result.get('nodes_created', 0)} node(s) (roots {root_ids}), "
+                        f"but adding tags {root_tags} to {rid} failed: "
+                        f"{type(tag_exc).__name__}: {tag_exc}. The nodes exist: do not capture "
+                        "again; add the missing tags with tag.add."
+                    )
+                    result["success"] = False
+                    result["error"] = message
+                    result.setdefault("errors", []).append(message)
+                    if getattr(tag_exc, "code", None):
+                        result["error_code"] = tag_exc.code
+                    break
                 tags_applied.append({
                     "node_id": rid,
                     "requested": root_tags,

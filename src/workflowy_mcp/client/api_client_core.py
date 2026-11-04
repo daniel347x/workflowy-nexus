@@ -46,6 +46,7 @@ from ..models import (
     OperationCancelledError,
     RateLimitError,
     TimeoutError,
+    ValidationError,
     WorkFlowyNode,
     parse_retry_after_header,
 )
@@ -162,7 +163,7 @@ def _resolve_split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 #   id=core-crud@_semantic_name_for_tag_merge,
 #   slice_labels=nexus-core-v1,nexus--tags,
 #   kind=ast,
-#   comment=Wire->semantic NAME normalizer for the add/remove/rename_tag merge path (the '&' -> stored '&amp;amp;' double-encode fix). Decodes EXACTLY ONE layer of &amp;/&lt;/&gt; from the raw GET /nodes/{id} name form via a non-cascading single pass -- the output is never re-scanned, so '&amp;lt;' -> '&lt;' (a user-visible literal entity stays a literal entity), NEVER '<'. Scope: the tag tools are the ONLY name-writers that read a raw wire-form name (live GET) and rewrite it; every other name-writer sources semantic text (caller-supplied, the dewhitened /nodes-export cache, disk content, or a synthesized constant). Do NOT substitute _dewhiten_text here: its chained str.replace calls cascade ('&amp;lt;' -> '&lt;' -> '<'), decoding two layers. The inverse of this helper is exactly encode_for_workflowy_api(field='name'), whose plain-text alphabet is only these three entities.,
+#   comment=Wire->semantic NAME normalizer for the add/remove/rename_tag merge path (the '&' -> stored '&amp;amp;' double-encode fix). Unwraps Workflowy auto-links (label == href, or href == http(s):// + label for a GUI bare domain) to their label first, so a rewrite never escapes link markup into visible text. Decodes EXACTLY ONE layer of &amp;/&lt;/&gt; from the raw GET /nodes/{id} name form via a non-cascading single pass -- the output is never re-scanned, so '&amp;lt;' -> '&lt;' (a user-visible literal entity stays a literal entity), NEVER '<'. Scope: the tag tools are the ONLY name-writers that read a raw wire-form name (live GET) and rewrite it; every other name-writer sources semantic text (caller-supplied, the dewhitened /nodes-export cache, disk content, or a synthesized constant). Do NOT substitute _dewhiten_text here: its chained str.replace calls cascade ('&amp;lt;' -> '&lt;' -> '<'), decoding two layers. The inverse of this helper is exactly encode_for_workflowy_api(field='name'), whose plain-text alphabet is only these three entities.,
 # ]
 def _semantic_name_for_tag_merge(raw_name: str) -> str:
     """Decode the raw wire-form NAME from ``GET /nodes/{id}`` to semantic text.
@@ -176,7 +177,9 @@ def _semantic_name_for_tag_merge(raw_name: str) -> str:
     ``encode_for_workflowy_api(field='name')``; every other ``&`` sequence
     (``&nbsp;``, numeric entities, a bare ``&``) passes through untouched,
     as does literal whitelisted markup (``<b>``/``<i>``/``<s>``/``<code>``/
-    colored spans carry no entities).
+    colored spans carry no entities). A Workflowy auto-link wrapper is
+    unwrapped to its label first (CF-107/CF-110), so the encoder never
+    re-sends it as visible markup text.
 
     Used ONLY by the add/remove/rename_tag merge path (and to normalize its
     post-update response). Do not use it as a general read-side decode --
@@ -359,6 +362,161 @@ def _canonical_update_value(field: str, wire_value: str | None) -> tuple:
         if not tokens[0]:
             tokens.pop()
     return tuple(tokens)
+
+
+# @beacon[
+#   id=core-crud@_read_back_committed_write,
+#   slice_labels=nexus-core-v1,node-ops,
+#   kind=ast,
+#   comment=The one GET after a committed create/update/complete; it never re-sends the write. Waits on the GET without cancelling it (a still-waiting warning every 10 s); any read failure returns None so the caller reports what it already knows instead of failing a write that landed.,
+# ]
+async def _read_back_committed_write(
+    client: Any, node_id: str, *, operation: str, context: str = "",
+    passthrough: tuple[type[BaseException], ...] = (),
+) -> WorkFlowyNode | None:
+    """GET ``/nodes/{node_id}`` once after a committed write; None when the read fails.
+
+    The write has already landed (Workflowy returned its id or ``status: ok``),
+    so nothing here may send it again: a 429, a dropped connection, a timeout
+    or a malformed answer on this read returns None and the caller falls back
+    to the id and values it already holds. ``asyncio.wait`` never cancels the
+    GET, so a slow read is waited out rather than turned into a cancellation
+    after the commit. Cancellation of the caller still propagates, and so do
+    the ``passthrough`` errors (update/complete keep "the node is gone" as
+    their ordinary NodeNotFoundError).
+    """
+    import asyncio
+    import time
+
+    logger = _ClientLogger()
+    started = time.monotonic()
+    get_task = asyncio.create_task(client.client.get(f"/nodes/{node_id}"))
+    try:
+        while True:
+            done, _pending = await asyncio.wait({get_task}, timeout=10.0)
+            if done:
+                break
+            logger.warning(
+                f"{operation}[GET]: still waiting "
+                f"elapsed={time.monotonic() - started:.1f}s id={node_id!r}{context}"
+            )
+        response = get_task.result()
+        elapsed = time.monotonic() - started
+        if elapsed >= 1.0:
+            logger.warning(
+                f"{operation}[GET]: completed elapsed={elapsed:.2f}s "
+                f"status={getattr(response, 'status_code', None)} id={node_id!r}{context}"
+            )
+        node_data = await client._handle_response(response)
+        return WorkFlowyNode(**node_data["node"])
+    except Exception as exc:  # noqa: BLE001 -- the write landed; never re-send it
+        if passthrough and isinstance(exc, passthrough):
+            raise
+        logger.warning(
+            f"{operation}[GET]: read-back failed after the committed write "
+            f"({type(exc).__name__}: {exc}); id={node_id!r} is reported as written "
+            f"and the write is not re-sent{context}"
+        )
+        return None
+    finally:
+        if not get_task.done():
+            get_task.cancel()
+
+
+async def _finish_completion_write(
+    client: Any, node_id: str, data: Any, *, completed: bool,
+) -> WorkFlowyNode:
+    """The shared tail of complete_node/uncomplete_node after the POST committed.
+
+    ``{"status": "ok"}`` is followed by one read-back; when it fails, the
+    known completion state is reported and the node marked dirty (a partial
+    node must not overwrite the cached record). Never re-sends the write.
+    """
+    operation = "complete_node" if completed else "uncomplete_node"
+    if isinstance(data, dict) and data.get("status") == "ok":
+        node = await _read_back_committed_write(
+            client, node_id, operation=operation, passthrough=(NodeNotFoundError,),
+        )
+        if node is None:
+            try:
+                client._mark_nodes_export_dirty([node_id])
+            except Exception:
+                pass
+            return WorkFlowyNode(id=node_id, completed_flag=completed)
+    else:
+        # Fallback for unexpected format
+        node = WorkFlowyNode(**data)
+
+    # Best-effort: eagerly patch completion state into /nodes-export cache.
+    try:
+        if client._cache_populated():
+            client._apply_update_to_nodes_export_cache(node)
+        else:
+            client._mark_nodes_export_dirty([node_id])
+    except Exception:
+        try:
+            client._mark_nodes_export_dirty([node_id])
+        except Exception:
+            pass
+    return node
+
+
+def _move_cycle_refusal(
+    nodes_by_id: Mapping[str, Any], node_id: str, parent_id: str | None,
+) -> str | None:
+    """Why moving ``node_id`` under ``parent_id`` would nest it under itself, else None.
+
+    Workflowy accepts such a move and the whole subtree drops out of the
+    outline. Walks the target's ancestry with the one F3 walk
+    (``walk_ancestor_chain``: visited set, 512-hop cap). A chain that loops
+    back on itself is refused too: the target is already detached, and a
+    move under it would detach the moved node as well. A target the map does
+    not know (root, Inbox, an uncached node) is never refused here.
+    """
+    if parent_id is None or str(parent_id).strip().lower() in ("", "inbox"):
+        return None
+    node_key, parent_key = str(node_id), str(parent_id)
+    if parent_key == node_key:
+        return "the target parent is the node itself"
+    from ..ancestor_path import walk_ancestor_chain
+
+    chain = walk_ancestor_chain(parent_key, nodes_by_id)
+    chain_ids = {str(entry["id"]) for entry in chain}
+    if node_key in chain_ids:
+        return f"the target parent {parent_key} lies inside the moved node's own subtree"
+    top_parent = chain[0].get("parent_id") if chain else None
+    if top_parent and str(top_parent) in chain_ids:
+        return f"the target parent {parent_key} sits in a parent chain that loops back on itself"
+    return None
+
+
+# A Markdown link in a node name: ']' immediately followed by '(' ... ')'.
+_NAME_MARKDOWN_LINK_RE = re.compile(r"\]\([^)]*\)")
+
+
+def _leading_ap_id_link_refusal(name: str) -> str | None:
+    """Refuse a name Workflowy would turn into a link that eats its leading AP-ID.
+
+    Workflowy parses ``[…](…)`` in a NAME as a Markdown link starting at the
+    FIRST '['. With a leading ``[ap:CORE]`` that '[' is the AP-ID's own, so
+    ``[ap:A] … SELECT [ap:B](subtree)`` is stored as
+    ``<a href="subtree">ap:A] … SELECT [ap:B</a>`` and [ap:A] stops resolving
+    (MCI CF-87/CF-89). Names without a leading AP-ID are left alone.
+    """
+    if not isinstance(name, str) or not _NAME_MARKDOWN_LINK_RE.search(name):
+        return None
+    from .api_client_nexus import _split_leading_ap_handle
+
+    token = _split_leading_ap_handle(name)["token"]
+    if not token:
+        return None
+    return (
+        f"Name refused: Workflowy turns '[…](…)' in a node name into a link, and this "
+        f"one would start at the leading AP-ID {token}, swallow its '[' and leave the "
+        "AP-ID unresolvable. Write the name without ']' directly followed by '(': put "
+        "a space between them (e.g. 'SELECT [ap:LEAF] (subtree)'), or move the bracketed "
+        "handle into the note. No write was made."
+    )
 
 
 # @beacon[
@@ -1387,6 +1545,9 @@ class WorkFlowyClientCore:
         """Pure validation for Workflowy NAME field. No encoding.
 
         Returns (ok, error_message). When ok=True, error_message is None.
+        Every name write (create, ETCH preflight, update) passes here, so a
+        name Workflowy would parse into a link that eats its leading AP-ID
+        is refused before any write (``_leading_ap_id_link_refusal``).
         """
         if name is None:
             return (True, None)
@@ -1394,6 +1555,9 @@ class WorkFlowyClientCore:
             return (False, f"Name must be a string, got {type(name).__name__}")
         if not name.strip():
             return (False, "Name must be a non-empty string")
+        refusal = _leading_ap_id_link_refusal(name)
+        if refusal:
+            return (False, refusal)
         return (True, None)
 
     @staticmethod
@@ -2772,6 +2936,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.create_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,node-ops,
     #   kind=ast,
+    #   comment=Validate and encode once, then retry only the POST until Workflowy returns the new id; after that the create is never re-sent. One read-back GET (waited out, never cancelled) or, when it fails, the known id; then the cache insert.,
     # ]
     async def create_node(
         self,
@@ -2789,15 +2954,16 @@ class WorkFlowyClientCore:
             _internal_call: Internal flag - bypasses single-node forcing function (not exposed to MCP)
             max_retries: Maximum retry attempts (default 10)
 
+        Retries cover the POST only. Once Workflowy has returned the new id
+        the create is never sent again: a failed or slow read-back returns
+        the known id instead of failing (or duplicating) the create.
+
         Cache semantics:
             This method eagerly updates the /nodes-export cache **for this
             WorkFlowyClientCore instance only**. A daemon task using the shared
             publisher sees the updated view; independently constructed clients
             retain their own publishers.
         """
-        import asyncio
-        import time
-
         logger = _ClientLogger()
 
         # Check for single-node override token (skip if internal call)
@@ -2892,12 +3058,15 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         retry_count = 0
         base_delay = 1.0
+        name_for_log = getattr(request, "name", None)
+        parent_for_log = getattr(request, "parent_id", None)
+        item_id = None
 
-        while retry_count < max_retries:
+        # Only the POST is retried. Once Workflowy has returned the new id the
+        # create has committed, and nothing after this loop may send it again
+        # (a failed or slow read-back used to re-enter it and POST a duplicate).
+        while item_id is None and retry_count < max_retries:
             try:
-                name_for_log = getattr(request, "name", None)
-                parent_for_log = getattr(request, "parent_id", None)
-
                 response = await self._send_workflowy_write(
                     "POST",
                     "/nodes/",
@@ -2909,98 +3078,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 data = await self._handle_response(response)
                 # Create endpoint returns just {"item_id": "..."}
-                item_id = data.get("item_id")
-                if not item_id:
+                returned_id = data.get("item_id")
+                if not returned_id:
                     raise NetworkError(f"Invalid response from create endpoint: {data}")
-
-                # Optional GET /nodes/{id}
-                #
-                # For many bulk create paths (F12/WEAVE) we don't *need* a round-trip
-                # to fetch the canonical node, and doing so doubles API calls and can
-                # create the appearance of a hang if Workflowy stalls a single request.
-                if fetch_created_node:
-                    t0_get = time.monotonic()
-                    get_task = asyncio.create_task(self.client.get(f"/nodes/{item_id}"))
-                    while True:
-                        try:
-                            get_response = await asyncio.wait_for(get_task, timeout=10.0)
-                            break
-                        except asyncio.TimeoutError:
-                            elapsed = time.monotonic() - t0_get
-                            logger.warning(
-                                "create_node[GET]: still waiting "
-                                f"elapsed={elapsed:.1f}s id={item_id!r} name={name_for_log!r}"
-                            )
-
-                    get_dt = time.monotonic() - t0_get
-                    if get_dt >= 1.0:
-                        logger.warning(
-                            "create_node[GET]: completed "
-                            f"elapsed={get_dt:.2f}s status={getattr(get_response, 'status_code', None)} "
-                            f"id={item_id!r} name={name_for_log!r}"
-                        )
-
-                    node_data = await self._handle_response(get_response)
-                    node = WorkFlowyNode(**node_data["node"])
-                else:
-                    # Best-effort local node reconstruction (sufficient for cache patching).
-                    node = WorkFlowyNode(
-                        id=str(item_id),
-                        name=getattr(request, "name", None),
-                        note=getattr(request, "note", None),
-                        parent_id=getattr(request, "parent_id", None),
-                        data={"layoutMode": getattr(request, "layoutMode", None)}
-                        if getattr(request, "layoutMode", None)
-                        else None,
-                    )
-
-                # Best-effort: eagerly maintain the /nodes-export cache when present.
-                try:
-                    if self._cache_populated():
-                        try:
-                            # Insert the newly created node into the cached /nodes-export snapshot,
-                            # explicitly wiring its parent_id/parentId from the creation request so
-                            # that subtree exports (export_nodes_impl) see it under the correct
-                            # folder/file parent.  S03 §6.2: ONE COW successor via the bridge.
-                            self._apply_create_to_nodes_export_cache(
-                                node, parent_id=request.parent_id
-                            )
-
-                            msg = (
-                                f"create_node: cache insert success id={node.id} "
-                                f"name={getattr(node, 'nm', None) or getattr(node, 'name', None)!r} "
-                                f"parent={request.parent_id!r}"
-                            )
-                            logger.info(msg)
-                        except Exception as cache_exc:  # noqa: BLE001
-                            err_msg = (
-                                "create_node: cache maintenance failure for "
-                                f"id={node.id}: {cache_exc}"
-                            )
-                            logger.warning(err_msg)
-                            # Fall back to marking this node id as dirty so a future
-                            # explicit cache refresh can repair the snapshot.
-                            self._mark_nodes_export_dirty([node.id])
-                    else:
-                        msg = (
-                            "create_node: no nodes-export cache present; marking dirty for "
-                            f"id={node.id}"
-                        )
-                        logger.info(msg)
-                        self._mark_nodes_export_dirty([node.id])
-                except Exception as exc:  # noqa: BLE001
-                    # Cache maintenance must never affect API behavior; fall back to dirty flag.
-                    outer_msg = (
-                        "create_node: cache maintenance outer failure for "
-                        f"id={node.id}: {exc}"
-                    )
-                    logger.warning(outer_msg)
-                    try:
-                        self._mark_nodes_export_dirty([node.id])
-                    except Exception:
-                        pass
-
-                return node
+                item_id = returned_id
 
             except RateLimitError as e:
                 retry_count += 1
@@ -3055,14 +3136,83 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         raise TimeoutError("create_node") from err
                     raise
 
-        raise NetworkError("create_node failed after maximum retries")
+        if item_id is None:
+            raise NetworkError("create_node failed after maximum retries")
+
+        # Optional GET /nodes/{id}: bulk create paths (F12/WEAVE) skip it, since
+        # it doubles API calls. A failed or slow read-back never fails the
+        # committed create: the caller gets the known id either way.
+        node = None
+        if fetch_created_node:
+            node = await _read_back_committed_write(
+                self, str(item_id), operation="create_node", context=f" name={name_for_log!r}",
+            )
+        if node is None:
+            # Best-effort local node reconstruction (sufficient for cache patching).
+            node = WorkFlowyNode(
+                id=str(item_id),
+                name=getattr(request, "name", None),
+                note=getattr(request, "note", None),
+                parent_id=getattr(request, "parent_id", None),
+                data={"layoutMode": getattr(request, "layoutMode", None)}
+                if getattr(request, "layoutMode", None)
+                else None,
+            )
+
+        # Best-effort: eagerly maintain the /nodes-export cache when present.
+        try:
+            if self._cache_populated():
+                try:
+                    # Insert the newly created node into the cached /nodes-export snapshot,
+                    # explicitly wiring its parent_id/parentId from the creation request so
+                    # that subtree exports (export_nodes_impl) see it under the correct
+                    # folder/file parent.  S03 §6.2: ONE COW successor via the bridge.
+                    self._apply_create_to_nodes_export_cache(
+                        node, parent_id=request.parent_id
+                    )
+
+                    msg = (
+                        f"create_node: cache insert success id={node.id} "
+                        f"name={getattr(node, 'nm', None) or getattr(node, 'name', None)!r} "
+                        f"parent={request.parent_id!r}"
+                    )
+                    logger.info(msg)
+                except Exception as cache_exc:  # noqa: BLE001
+                    err_msg = (
+                        "create_node: cache maintenance failure for "
+                        f"id={node.id}: {cache_exc}"
+                    )
+                    logger.warning(err_msg)
+                    # Fall back to marking this node id as dirty so a future
+                    # explicit cache refresh can repair the snapshot.
+                    self._mark_nodes_export_dirty([node.id])
+            else:
+                msg = (
+                    "create_node: no nodes-export cache present; marking dirty for "
+                    f"id={node.id}"
+                )
+                logger.info(msg)
+                self._mark_nodes_export_dirty([node.id])
+        except Exception as exc:  # noqa: BLE001
+            # Cache maintenance must never affect API behavior; fall back to dirty flag.
+            outer_msg = (
+                "create_node: cache maintenance outer failure for "
+                f"id={node.id}: {exc}"
+            )
+            logger.warning(outer_msg)
+            try:
+                self._mark_nodes_export_dirty([node.id])
+            except Exception:
+                pass
+
+        return node
 
     # @beacon[
     #   id=core-crud@update_node,
     #   role=WorkFlowyClientCore.update_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,node-ops,
     #   kind=ast,
-    #   comment=Encode once and update through the governed sender; optional raw live basis checks observed final/returned written fields, never fabricates missing text, publishes observations before typed conflicts, and accommodates only whole prior-attempt vectors in the inherited retry loop.,
+    #   comment=Encode once and update through the governed sender, retrying only the POST; once it commits the update is never re-sent, and a failed read-back reports the sent values unobserved. Optional raw live basis checks observed final/returned written fields, never fabricates missing text, publishes observations before typed conflicts, and accommodates only whole prior-attempt vectors in the inherited retry loop.,
     # ]
     async def update_node(
         self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10,
@@ -3078,6 +3228,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 None retains the transitional unchecked caller path. A checked
                 send makes one direct final GET after its ticket; detected
                 changes publish observed values and propagate without retry.
+
+        Retries cover the POST only. Once it commits, the read-back GET runs
+        once and never re-sends the update; if that GET fails, the sent values
+        are returned unobserved and the node is marked dirty.
 
         Cache semantics:
             Best-effort patch of the /nodes-export cache **for this
@@ -3175,8 +3329,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         retry_count = 0
         base_delay = 1.0
+        committed = False
+        data: Any = None
 
-        while retry_count < max_retries:
+        # Only the POST is retried; the read-back below runs once the update
+        # has committed and never sends it again.
+        while not committed and retry_count < max_retries:
             try:
                 response = await self._send_workflowy_write(
                     "POST",
@@ -3186,25 +3344,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     before_send=before_send,
                 )
                 data = await self._handle_response(response)
-                # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get("status") == "ok":
-                    get_response = await self.client.get(f"/nodes/{node_id}")
-                    node_data = await self._handle_response(get_response)
-                    node = WorkFlowyNode(**node_data["node"])
-                else:
-                    # Fallback for unexpected format
-                    node = WorkFlowyNode(**data)
-
-                post_differences = _different_fields(node, sent_values) if before_send is not None else []
-                _publish_observed(node)
-                if post_differences:
-                    raise ConcurrentEditDetectedError(
-                        node_id=node_id, fields=post_differences,
-                        live={field: getattr(node, field) for field in post_differences},
-                        expected=sent_values, detected_at="postflight",
-                    )
-
-                return node
+                committed = True
 
             except RateLimitError as e:
                 retry_count += 1
@@ -3261,7 +3401,37 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         raise TimeoutError("update_node") from err
                     raise
 
-        raise NetworkError("update_node failed after maximum retries")
+        if not committed:
+            raise NetworkError("update_node failed after maximum retries")
+
+        # API returns {"status": "ok"} - fetch updated node
+        if isinstance(data, dict) and data.get("status") == "ok":
+            node = await _read_back_committed_write(
+                self, node_id, operation="update_node", passthrough=(NodeNotFoundError,),
+            )
+            if node is None:
+                # The update landed but could not be observed: report what was
+                # written (no postflight comparison was possible) and let the
+                # next refresh repair the cache.
+                try:
+                    self._mark_nodes_export_dirty([node_id])
+                except Exception:
+                    pass
+                return WorkFlowyNode(id=node_id, **sent_values)
+        else:
+            # Fallback for unexpected format
+            node = WorkFlowyNode(**data)
+
+        post_differences = _different_fields(node, sent_values) if before_send is not None else []
+        _publish_observed(node)
+        if post_differences:
+            raise ConcurrentEditDetectedError(
+                node_id=node_id, fields=post_differences,
+                live={field: getattr(node, field) for field in post_differences},
+                expected=sent_values, detected_at="postflight",
+            )
+
+        return node
 
     # @beacon[
     #   id=core-crud@_normalize_tag,
@@ -4160,8 +4330,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
+        committed = False
+        data: Any = None
 
-        while retry_count < max_retries:
+        # Only the POST is retried; once it commits it is never re-sent.
+        while not committed and retry_count < max_retries:
             try:
                 response = await self._send_workflowy_write(
                     "POST",
@@ -4169,28 +4342,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     operation="complete_node",
                 )
                 data = await self._handle_response(response)
-                # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get("status") == "ok":
-                    get_response = await self.client.get(f"/nodes/{node_id}")
-                    node_data = await self._handle_response(get_response)
-                    node = WorkFlowyNode(**node_data["node"])
-                else:
-                    # Fallback for unexpected format
-                    node = WorkFlowyNode(**data)
-
-                # Best-effort: eagerly patch completion state into /nodes-export cache.
-                try:
-                    if self._cache_populated():
-                        self._apply_update_to_nodes_export_cache(node)
-                    else:
-                        self._mark_nodes_export_dirty([node_id])
-                except Exception:
-                    try:
-                        self._mark_nodes_export_dirty([node_id])
-                    except Exception:
-                        pass
-
-                return node
+                committed = True
 
             except RateLimitError as e:
                 retry_count += 1
@@ -4245,7 +4397,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         raise TimeoutError("complete_node") from err
                     raise
 
-        raise NetworkError("complete_node failed after maximum retries")
+        if not committed:
+            raise NetworkError("complete_node failed after maximum retries")
+        return await _finish_completion_write(self, node_id, data, completed=True)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.uncomplete_node-z1ah,
@@ -4265,8 +4419,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
+        committed = False
+        data: Any = None
 
-        while retry_count < max_retries:
+        # Only the POST is retried; once it commits it is never re-sent.
+        while not committed and retry_count < max_retries:
             try:
                 response = await self._send_workflowy_write(
                     "POST",
@@ -4274,28 +4431,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     operation="uncomplete_node",
                 )
                 data = await self._handle_response(response)
-                # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get("status") == "ok":
-                    get_response = await self.client.get(f"/nodes/{node_id}")
-                    node_data = await self._handle_response(get_response)
-                    node = WorkFlowyNode(**node_data["node"])
-                else:
-                    # Fallback for unexpected format
-                    node = WorkFlowyNode(**data)
-
-                # Best-effort: eagerly patch completion state into /nodes-export cache.
-                try:
-                    if self._cache_populated():
-                        self._apply_update_to_nodes_export_cache(node)
-                    else:
-                        self._mark_nodes_export_dirty([node_id])
-                except Exception:
-                    try:
-                        self._mark_nodes_export_dirty([node_id])
-                    except Exception:
-                        pass
-
-                return node
+                committed = True
 
             except RateLimitError as e:
                 retry_count += 1
@@ -4350,13 +4486,16 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         raise TimeoutError("uncomplete_node") from err
                     raise
 
-        raise NetworkError("uncomplete_node failed after maximum retries")
+        if not committed:
+            raise NetworkError("uncomplete_node failed after maximum retries")
+        return await _finish_completion_write(self, node_id, data, completed=False)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.move_node-a4k4,
     #   role=WorkFlowyClientCore.move_node,
     #   slice_labels=node-ops,
     #   kind=ast,
+    #   comment=The one move primitive (node.move, promote, Cartographer reconcile). Under one lock that every move takes, refuses a target that is the node itself or inside its subtree (checked on the current cache view), then POSTs and patches the cache.,
     # ]
     async def move_node(
         self,
@@ -4376,6 +4515,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         Returns:
             True if move was successful
 
+        Raises:
+            ValidationError: the target parent is the node itself or lies
+                inside its subtree (Workflowy would accept it and the subtree
+                would drop out of the outline). Nothing is sent.
+
         Cache semantics:
             Attempts to update parent/position in the /nodes-export cache
             **for this WorkFlowyClientCore instance only**. Other processes
@@ -4385,97 +4529,122 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         retry_count = 0
         base_delay = 1.0
 
-        while retry_count < max_retries:
-            try:
-                payload = {"position": position}
-                if parent_id is not None:
-                    payload["parent_id"] = parent_id
+        # One lock that every move takes, held across the cycle check, the
+        # POST and the cache patch: two crossed moves (X under Y while Y under
+        # X) hold disjoint region locks, so without it both checks could pass.
+        move_lock = self.__dict__.get("_move_serial_lock")
+        if move_lock is None:
+            import asyncio
 
-                response = await self._send_workflowy_write(
-                    "POST",
-                    f"/nodes/{node_id}/move",
-                    json=payload,
-                    operation="move_node",
+            move_lock = self._move_serial_lock = asyncio.Lock()
+        async with move_lock:
+            # The publisher's CURRENT view, not the operation's pinned one: it
+            # already carries every earlier move's cache patch.
+            publisher = getattr(self, "_cache_view_publisher", None)
+            view = publisher.capture() if publisher is not None else None
+            refusal = _move_cycle_refusal(
+                {} if view is None or is_unpopulated_view(view) else view.nodes_by_id,
+                node_id, parent_id,
+            )
+            if refusal:
+                raise ValidationError(
+                    f"Refusing to move {node_id} under {parent_id}: {refusal}. Workflowy "
+                    "would accept it and the whole subtree would drop out of the outline. "
+                    "No write was made.",
+                    field="parent_id",
                 )
-                data = await self._handle_response(response)
-                # API returns {"status": "ok"}
-                success = data.get("status") == "ok"
 
-                if success:
-                    # Best-effort: eagerly maintain the /nodes-export cache when possible.
-                    try:
-                        if self._cache_populated():
-                            self._apply_move_to_nodes_export_cache(node_id, parent_id)
-                        else:
-                            ids: list[str] = [node_id]
-                            if parent_id is not None:
-                                ids.append(parent_id)
-                            self._mark_nodes_export_dirty(ids)
-                    except Exception:
-                        # Cache maintenance must never affect API behavior; fall back to dirty flags.
+            while retry_count < max_retries:
+                try:
+                    payload = {"position": position}
+                    if parent_id is not None:
+                        payload["parent_id"] = parent_id
+
+                    response = await self._send_workflowy_write(
+                        "POST",
+                        f"/nodes/{node_id}/move",
+                        json=payload,
+                        operation="move_node",
+                    )
+                    data = await self._handle_response(response)
+                    # API returns {"status": "ok"}
+                    success = data.get("status") == "ok"
+
+                    if success:
+                        # Best-effort: eagerly maintain the /nodes-export cache when possible.
                         try:
-                            ids = [node_id]
-                            if parent_id is not None:
-                                ids.append(parent_id)
-                            self._mark_nodes_export_dirty(ids)
+                            if self._cache_populated():
+                                self._apply_move_to_nodes_export_cache(node_id, parent_id)
+                            else:
+                                ids: list[str] = [node_id]
+                                if parent_id is not None:
+                                    ids.append(parent_id)
+                                self._mark_nodes_export_dirty(ids)
                         except Exception:
-                            pass
+                            # Cache maintenance must never affect API behavior; fall back to dirty flags.
+                            try:
+                                ids = [node_id]
+                                if parent_id is not None:
+                                    ids.append(parent_id)
+                                self._mark_nodes_export_dirty(ids)
+                            except Exception:
+                                pass
 
-                return success
+                    return success
 
-            except RateLimitError as e:
-                retry_count += 1
-                retry_after = self._bounded_rate_limit_retry_delay(
-                    e,
-                    base_delay * (2 ** retry_count),
-                    "Workflowy CRUD retry",
-                )
-                logger.warning(
-                    f"Rate limited on move_node. Retry after {retry_after}s. "
-                    f"Attempt {retry_count}/{max_retries}"
-                )
-
-                if retry_count < max_retries:
-                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
-                else:
-                    raise
-
-            except NetworkError as e:
-                retry_count += 1
-                logger.warning(
-                    f"Network error on move_node: {e}. Retry {retry_count}/{max_retries}"
-                )
-
-                if retry_count < max_retries:
-                    await self._sleep_with_operation_cancel(
+                except RateLimitError as e:
+                    retry_count += 1
+                    retry_after = self._bounded_rate_limit_retry_delay(
+                        e,
                         base_delay * (2 ** retry_count),
-                        "Workflowy API retry",
+                        "Workflowy CRUD retry",
                     )
-                else:
-                    raise
-
-            # httpx.TransportError covers timeouts (a subclass) AND dropped
-            # connections (RemoteProtocolError "Server disconnected without
-            # sending a response", ConnectError, ReadError, WriteError).  Before
-            # Manager-Session-129 only timeouts were retried, so a single dropped
-            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
-            # (Axiom 6) later replaces this blind retry with classified outcomes.
-            except httpx.TransportError as err:
-                retry_count += 1
-
-                logger.warning(
-                    f"Transport error ({type(err).__name__}): {err}. "
-                    f"Retry {retry_count}/{max_retries}"
-                )
-
-                if retry_count < max_retries:
-                    await self._sleep_with_operation_cancel(
-                        base_delay * (2 ** retry_count),
-                        "Workflowy API retry",
+                    logger.warning(
+                        f"Rate limited on move_node. Retry after {retry_after}s. "
+                        f"Attempt {retry_count}/{max_retries}"
                     )
-                else:
-                    if isinstance(err, httpx.TimeoutException):
-                        raise TimeoutError("move_node") from err
-                    raise
 
-        raise NetworkError("move_node failed after maximum retries")
+                    if retry_count < max_retries:
+                        await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
+                    else:
+                        raise
+
+                except NetworkError as e:
+                    retry_count += 1
+                    logger.warning(
+                        f"Network error on move_node: {e}. Retry {retry_count}/{max_retries}"
+                    )
+
+                    if retry_count < max_retries:
+                        await self._sleep_with_operation_cancel(
+                            base_delay * (2 ** retry_count),
+                            "Workflowy API retry",
+                        )
+                    else:
+                        raise
+
+                # httpx.TransportError covers timeouts (a subclass) AND dropped
+                # connections (RemoteProtocolError "Server disconnected without
+                # sending a response", ConnectError, ReadError, WriteError).  Before
+                # Manager-Session-129 only timeouts were retried, so a single dropped
+                # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+                # (Axiom 6) later replaces this blind retry with classified outcomes.
+                except httpx.TransportError as err:
+                    retry_count += 1
+
+                    logger.warning(
+                        f"Transport error ({type(err).__name__}): {err}. "
+                        f"Retry {retry_count}/{max_retries}"
+                    )
+
+                    if retry_count < max_retries:
+                        await self._sleep_with_operation_cancel(
+                            base_delay * (2 ** retry_count),
+                            "Workflowy API retry",
+                        )
+                    else:
+                        if isinstance(err, httpx.TimeoutException):
+                            raise TimeoutError("move_node") from err
+                        raise
+
+            raise NetworkError("move_node failed after maximum retries")

@@ -1077,9 +1077,10 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             created_ids = []
             
             for node_data in nodes:
+                created_id = None
                 try:
                     node_name = node_data['name']
-                    
+
                     request = NodeCreateRequest(
                         name=node_name,
                         parent_id=parent_id,
@@ -1092,6 +1093,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     node = await self.create_node(request, _internal_call=True)
                     
                     if node:
+                        created_id = node.id
                         created_ids.append(node.id)
                         stats["nodes_created"] += 1
                         self._log_to_file(f"  Created: {node_name} ({node.id})", "etch")
@@ -1105,7 +1107,14 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                                 await create_tree(node.id, node_data['children'], top_level=False)
                 
                 except Exception as e:
-                    error_msg = f"Failed to create '{node_data.get('name', 'unknown')}': {str(e)}"
+                    if created_id is not None:
+                        # CF-75: the node exists; only what came after it failed.
+                        error_msg = (
+                            f"Created '{node_data.get('name', 'unknown')}' ({created_id}), "
+                            f"but its children were not all created: {str(e)}"
+                        )
+                    else:
+                        error_msg = f"Failed to create '{node_data.get('name', 'unknown')}': {str(e)}"
                     logger.error(error_msg)
                     stats["errors"].append(error_msg)
                     continue

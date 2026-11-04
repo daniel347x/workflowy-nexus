@@ -186,7 +186,7 @@ def collect_effective_slice_leaf_ids(
 #   id=merge@compute-merge-full-cover,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A2 bottom-up merge coverage reads requested carried SNAKE raw buckets with merge's unchanged truthy record-id admission. Every visible terminal leaf must be merged; child-only suppression/completion seals and root exemptions remain. Private maps retain their own kernel and workers pass a view.,
+#   comment=A2 bottom-up merge coverage reads requested carried SNAKE raw buckets with merge's unchanged truthy record-id admission. Every visible terminal leaf must be merged; child-only suppression/completion seals and root exemptions remain. Private maps retain their own kernel and workers pass a view. Each node is entered once, so a parent cycle cannot recurse.,
 # ]
 def compute_merge_full_cover(
     cache_by_id: dict[str, dict[str, Any]],
@@ -225,9 +225,15 @@ def compute_merge_full_cover(
         return result
 
     cover_set: set[str] = set()
+    entered: set[str] = set()
 
     def _cover(nid: str) -> bool:
         """True iff every visible terminal leaf under nid is in merged_leaf_ids."""
+        if nid in entered:
+            # CF-73: a parent cycle in the cache ends here (a node met again
+            # covers only if its first visit already proved it).
+            return nid in cover_set
+        entered.add(nid)
         children = _visible_children(nid)
         if not children:
             # Terminal leaf (in the visible sense): covers iff it's wanted.

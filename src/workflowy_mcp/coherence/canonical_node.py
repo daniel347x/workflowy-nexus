@@ -21,7 +21,9 @@ both are hard-won, working, and LOCKED:
   semantics.  Substituting ``_dewhiten_text`` into any live-GET/merge seam
   is FORBIDDEN, and neither decoder's implementation may be 'corrected'
   inside this program, except for Unit N02′ / CF-101's bare-ampersand
-  protection in the live note decoder (entity decode depth stays unchanged).
+  protection in the live note decoder (entity decode depth stays unchanged)
+  and the auto-link unwrap Dan ruled for CF-110/CF-107 (bare-domain links,
+  in notes and names).
 """
 
 from __future__ import annotations
@@ -64,10 +66,17 @@ def _semantic_name_non_cascading(raw_name: str) -> str:
     ``&amp;lt;`` -> ``&lt;``, never ``<``.  Only ``&amp;`` / ``&lt;`` /
     ``&gt;`` are decoded (the exact inverse alphabet of the name encoder);
     every other ``&`` sequence passes through untouched.
+
+    Workflowy AUTO-LINK wrappers in the wire name (a GUI-typed URL or bare
+    domain, CF-107/CF-110) are presentation: they are unwrapped to their
+    label first, by the same fingerprint the note decoder uses, so a name
+    writer re-sends the label instead of escaping the markup into text.
     """
 
     if not raw_name:
         return ""
+    if "<a" in raw_name:
+        raw_name = _AUTOLINK_RE.sub(_unwrap_name_autolink, raw_name)
     out: list[str] = []
     i = 0
     n = len(raw_name)
@@ -94,6 +103,28 @@ def _semantic_name_non_cascading(raw_name: str) -> str:
 _AUTOLINK_RE = re.compile(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>')
 
 
+def _is_bare_domain_autolink(href: str, label: str) -> bool:
+    """Workflowy's auto-link of a bare domain typed in the GUI (CF-110).
+
+    The auto-linker adds a scheme (and sometimes a trailing slash) to the
+    href but keeps the label as typed: ``<a href="http://gitlab.com">gitlab.com</a>``.
+    Both arguments are already one-layer decoded. Case is compared exactly
+    (the stored label and href keep the typed case, e.g. ``Box.com``).
+    """
+    if not label:
+        return False
+    return any(href in (scheme + label, scheme + label + "/") for scheme in ("http://", "https://"))
+
+
+def _unwrap_name_autolink(m: re.Match[str]) -> str:
+    """Name-side auto-link unwrap: the raw wire label, decoded later with the name."""
+    href = _semantic_name_non_cascading(m.group(1))
+    label = _semantic_name_non_cascading(m.group(2))
+    if label == href or _is_bare_domain_autolink(href, label):
+        return m.group(2)
+    return m.group(0)  # named link: preserve
+
+
 # Shared with the UPDATE comparator; only semicolon-terminated entities decode.
 _BARE_UPDATE_AMPERSAND_RE = re.compile(
     r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)"
@@ -111,7 +142,10 @@ def _note_wire_to_semantic(note: str) -> str:
     1. Unwrap Workflowy AUTO-LINK wrappers in the WIRE form (literal
        ``<a href="URL">`` tags; entity-encoded source is invisible to the
        literal-tag regex).  Fingerprint: one-layer-decoded anchor text ==
-       one-layer-decoded href.  NAMED links are preserved.
+       one-layer-decoded href, or the href is ``http(s)://`` + the anchor
+       text (optional trailing slash): Workflowy's auto-link of a bare
+       domain typed in the GUI (CF-110), unwrapped to its label as typed.
+       NAMED links are preserved.
     2. ONE layer of entity decoding (single-pass: ``&amp;lt;`` ->
        ``&lt;`` and ``&lt;`` -> ``<`` — the GUI's decode depth).
        Protect bare ampersands before EVERY unescape, including the anchor
@@ -123,6 +157,10 @@ def _note_wire_to_semantic(note: str) -> str:
         anchor_text = m.group(2)
         if _unescape_note_entities(anchor_text) == _unescape_note_entities(href):
             return _unescape_note_entities(href)  # bare URL
+        if _is_bare_domain_autolink(
+            _unescape_note_entities(href), _unescape_note_entities(anchor_text)
+        ):
+            return anchor_text  # bare domain: the wire label, decoded once below
         return m.group(0)  # named link — preserve
 
     text = _AUTOLINK_RE.sub(_unwrap_autolink, note)

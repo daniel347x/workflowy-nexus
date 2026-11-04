@@ -1013,6 +1013,9 @@ async def _nodes_export_cache_refresh_worker() -> None:
             _nodes_export_refresh_pending_reasons.clear()
             _nodes_export_refresh_pending_kinds.clear()
             _nodes_export_refresh_pending_new_fetch = False
+            # CF-67: a surviving rerun flag with no task would spin
+            # _await_nodes_export_cache_quiescent on its already-set event.
+            _nodes_export_refresh_rerun_requested = False
             _nodes_export_refresh_state = "idle"
             _nodes_export_refresh_task = None
             _nodes_export_refresh_idle_event.set()
@@ -1060,7 +1063,7 @@ def _nodes_export_refresh_task_done(task):
 # ]
 async def _recover_nodes_export_refresh_task(task):
     global _nodes_export_refresh_task, _nodes_export_refresh_state
-    global _nodes_export_refresh_pending_new_fetch
+    global _nodes_export_refresh_pending_new_fetch, _nodes_export_refresh_rerun_requested
     async with _nodes_export_refresh_lock:
         if _nodes_export_refresh_task is not task:
             return
@@ -1069,6 +1072,7 @@ async def _recover_nodes_export_refresh_task(task):
         _nodes_export_refresh_pending_reasons.clear()
         _nodes_export_refresh_pending_kinds.clear()
         _nodes_export_refresh_pending_new_fetch = False
+        _nodes_export_refresh_rerun_requested = False  # CF-67, as in the worker
         _nodes_export_refresh_task = None
         _nodes_export_refresh_state = "idle"
         _nodes_export_refresh_idle_event.set()
@@ -31095,6 +31099,7 @@ async def _node_etch_sync_impl(
             *(build_region_ap_core(core) for core in explicit_cores),
         ),
     ):
+        result = None
         try:
             result = await client.workflowy_etch(
                 parent_id, payload_nodes,
@@ -31112,15 +31117,17 @@ async def _node_etch_sync_impl(
                     result["path_record"] = path_resolution.as_dict()
             return result
         except Exception as e:
-            # Top-level exception capture
+            # Top-level exception capture. A raise after ETCH returned keeps
+            # its created-node counts (CF-75): those nodes exist.
+            landed = result if isinstance(result, dict) else {}
             return {
                 "success": False,
-                "nodes_created": 0,
-                "root_node_ids": [],
+                "nodes_created": int(landed.get("nodes_created") or 0),
+                "root_node_ids": list(landed.get("root_node_ids") or []),
                 "api_calls": 0,
                 "retries": 0,
                 "rate_limit_hits": 0,
-                "errors": [f"An unexpected error occurred: {str(e)}"]
+                "errors": [*(landed.get("errors") or []), f"An unexpected error occurred: {str(e)}"]
             }
 
 
@@ -37786,12 +37793,19 @@ def _promote_mapped_metadata_reason(note_wire: Any) -> str | None:
 
 
 def _promote_is_within(nodes_by_id: Mapping[str, Any], node_id: str, ancestor_id: str) -> bool:
-    """Pure: is ``node_id`` equal to or beneath ``ancestor_id`` (cycle check)?"""
+    """Pure: is ``node_id`` equal to or beneath ``ancestor_id`` (cycle check)?
+
+    Fails closed (CF-135): a parent chain that loops back on itself, or runs
+    past 512 hops, answers True, so promote refuses to move or copy anything
+    under a node whose ancestry is broken rather than calling it "not within".
+    """
     cur: str | None = node_id
     visited: set[str] = set()
     hops = 0
-    while cur and cur not in visited and hops < 512:
+    while cur:
         if cur == ancestor_id:
+            return True
+        if cur in visited or hops >= 512:
             return True
         visited.add(cur)
         cur = _promote_node_parent(nodes_by_id.get(cur))

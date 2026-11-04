@@ -1364,10 +1364,12 @@ class ArchiveStore:
             # the file's emission IS preorder, so this reproduces it exactly.
             subtree: "list[dict[str, Any]]" = []
             stack = [str(uuid)]
+            seen: "set[str]" = set()  # CF-73: a cyclic file can never hang the loop
             while stack:
                 rid = stack.pop()
-                if rid not in visible:
+                if rid not in visible or rid in seen:
                     continue
+                seen.add(rid)
                 subtree.append(dict(by_id[rid]))
                 kids = children.get(rid, ())
                 for kid in reversed(kids):

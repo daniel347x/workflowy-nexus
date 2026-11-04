@@ -50,6 +50,7 @@ class WireState:
         self.final_change = None
         self.after_change = None
         self.get_errors = {}
+        self.post_errors = {}
         self.get_omit = {}
         self.full_response = False
 
@@ -75,6 +76,9 @@ class WireState:
         self.node.update({key: value for key, value in body.items() if key in ("name", "note")})
         if self.after_change:
             self.node.update(self.after_change)
+        if self.post_errors.get(len(self.posts)) == "network":
+            # The write landed, then its reply was lost: an uncertain outcome.
+            return httpx.Response(503, json={"error": "unavailable"})
         return httpx.Response(200, json=dict(self.node) if self.full_response else {"status": "ok"})
 
 
@@ -365,24 +369,41 @@ def test_conflict_keeps_typed_error_and_dirty_fallback(engine, monkeypatch, faul
 
 
 @pytest.mark.parametrize("failure", [429, "network"])
-def test_inherited_retry_accepts_own_sent_whole_vector(engine, failure):
+def test_postflight_read_failure_never_resends_the_committed_update(engine, failure):
+    # Ledger review item 1 (CF-68): the POST committed, so a failed postflight
+    # read reports the sent values unobserved; it never re-enters the POST loop.
     async def run():
         state = WireState()
         state.get_errors[2] = failure
         client = engine(state)
+        node = await client.update_node(NODE, NodeUpdateRequest(name="New", note="new note"), max_retries=2,
+                                        basis={"name": "Old", "note": "before"})
+        assert state.posts == [{"name": "New", "note": "new note"}]
+        assert state.gets == 2 and not client.test_sleeps
+        assert state.history == ["acquire", "GET", "recheck", "POST", "GET"]
+        assert (node.name, node.note) == ("New", "new note")
+        assert NODE in client._nodes_export_dirty_ids
+    asyncio.run(run())
+
+
+def test_inherited_retry_accepts_own_sent_whole_vector(engine):
+    async def run():
+        state = WireState()
+        state.post_errors[1] = "network"  # the first POST lands, then its reply is lost
+        client = engine(state)
         await client.update_node(NODE, NodeUpdateRequest(name="New", note="new note"), max_retries=2,
                                  basis={"name": "Old", "note": "before"})
         assert state.posts == [{"name": "New", "note": "new note"}] * 2
-        assert state.gets == 4 and len(client.test_sleeps) == 1
-        assert state.history == ["acquire", "GET", "recheck", "POST", "GET"] * 2
+        assert state.gets == 3 and len(client.test_sleeps) == 1
+        assert state.history == ["acquire", "GET", "recheck", "POST"] + ["acquire", "GET", "recheck", "POST", "GET"]
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_inherited_429_retry_third_vector_suppresses_next_post(engine, mixed):
+def test_inherited_retry_third_vector_suppresses_next_post(engine, mixed):
     async def run():
         state = WireState()
-        state.get_errors[2] = 429
+        state.post_errors[1] = "network"  # the first POST lands, then its reply is lost
         client = engine(state)
         async def retry_sleep(seconds, operation):
             client.test_sleeps.append((seconds, operation))
@@ -395,7 +416,7 @@ def test_inherited_429_retry_third_vector_suppresses_next_post(engine, mixed):
         assert error.detected_at == "preflight"
         assert error.previously_sent == {"name": "New", "note": "new note"}
         assert "earlier attempt" in str(error)
-        assert len(state.posts) == 1 and state.gets == 3
+        assert len(state.posts) == 1 and state.gets == 2
         assert client._cache_view_publisher.capture().nodes_by_id[NODE]["note"] == "new note"
     asyncio.run(run())
 

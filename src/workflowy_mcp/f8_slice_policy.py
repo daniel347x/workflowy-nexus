@@ -2463,7 +2463,7 @@ def _known_selection_children(cache_by_id, root_uuid, member_ids, topology):
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=The canonical Stage-1 predicate selector reads carried SNAKE zero-default stable child buckets. An exhaustive known_member_ids operand restricts pinned traversal to connective paths using carried sibling ranks even beneath a wide LCA; private maps keep their pure computation. The same collector and materializer enforce root-exempt completed boundary and depth policies and return owned shadow nodes.,
+#   comment=The canonical Stage-1 predicate selector reads carried SNAKE zero-default stable child buckets. An exhaustive known_member_ids operand restricts pinned traversal to connective paths using carried sibling ranks even beneath a wide LCA; private maps keep their pure computation. The same collector and materializer enforce root-exempt completed boundary and depth policies and return owned shadow nodes; each node is collected and materialized once, so a parent cycle cannot recurse.,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2578,11 +2578,15 @@ def build_selected_subtree_from_cache(
     # otherwise have been kept as an independent member. Empty when no
     # boundary_predicate is supplied.
     boundary_ids: set[str] = set()
+    # CF-73: each node is collected and materialized at most once, so a
+    # parent cycle in the cache can never recurse without end.
+    collected: set[str] = set()
 
     def collect(nid: str, depth: int = 0) -> None:
         node = cache_by_id.get(nid)
-        if node is None:
+        if node is None or nid in collected:
             return
+        collected.add(nid)
         visited_order.append(nid)
         if member_predicate(node):
             member_ids.add(nid)
@@ -2646,10 +2650,13 @@ def build_selected_subtree_from_cache(
     keep.add(root_uuid)  # root always kept as the connective anchor
 
     # 3. Materialize the pruned nested subtree (only kept nodes).
+    materialized: set[str] = set()
+
     def materialize(nid: str, depth: int = 0) -> dict[str, Any] | None:
         node = cache_by_id.get(nid)
-        if node is None or nid not in keep:
+        if node is None or nid not in keep or nid in materialized:
             return None
+        materialized.add(nid)
         out: dict[str, Any] = {
             "id": nid,
             "name": node.get("name"),
