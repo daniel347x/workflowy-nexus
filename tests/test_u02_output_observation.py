@@ -151,6 +151,13 @@ def test_unreconciled_or_failed_sampling_is_unknown_not_zero_and_fences_still_fi
         assert snapshot["file_observation"]["bytes"] is None
         assert snapshot["file_observation"]["coverage_fraction"] is None
         assert snapshot["file_observation"]["stale"] is True
+        if failure == "truncated":
+            # Regrowth cannot revive erased prefix/LF facts. Managed output
+            # keeps working; only physical attribution remains unavailable.
+            owner.submit(b"regrown-different-prefix\n" * 20)
+            owner.drain()
+            regrown = policy.output_snapshot()["file_observation"]
+            assert regrown["status"] == "unavailable" and regrown["bytes"] is None
     owner.finalize()
     assert not owner.file_thread.is_alive()
 

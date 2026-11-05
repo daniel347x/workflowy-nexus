@@ -385,6 +385,7 @@ class OutputOwner:
         self._attributed_bytes = self._attributed_lfs = 0
         self._read_fd = None
         self._file_identity = None
+        self._observation_lost = False
         self._observed_offset = self._observed_lfs = 0
         self._last_sample = 0.0
         self._observation = None
@@ -459,10 +460,10 @@ class OutputOwner:
     #   role=_sample_output: worker-only incremental physical observation,
     #   slice_labels=ra-logging,
     #   kind=ast,
-    #   comment=The existing facade worker reads only the next fixed regular-file prefix and pairs it with completed attribution before another managed write; publishes cached local copies unknown/stale on failure without gating raw producers or adding a reader thread.,
+    #   comment=The existing worker reads only the next fixed prefix and pairs it with completed attribution; a lost identity or truncated prefix stays unknown rather than falsely recovering after regrowth with old LF counts; no raw producer gate or extra reader thread.,
     # ]
     def _sample_output(self, *, retired=False):
-        """Observe a fixed prefix after completed writes; no guessed native source."""
+        """Observe fixed prefixes; an erased/unreconciled prefix cannot be guessed."""
         from .diagnostic_policy import _publish_output_state
         import copy
 
@@ -474,6 +475,8 @@ class OutputOwner:
                        "unattributed_lfs": None, "file_identity": None,
                        "write_failures": self.write_failures, "error": None}
         try:
+            if self._observation_lost:
+                raise OSError("previous regular-file prefix no longer reconciles")
             if self._read_fd is None:
                 if self.path is None or self._file_fd is None:
                     raise OSError("regular-file observation destination unavailable")
@@ -485,6 +488,7 @@ class OutputOwner:
             if (not stat.S_ISREG(info.st_mode) or identity != (writer.st_dev, writer.st_ino)
                     or (self._file_identity is not None and identity != self._file_identity)
                     or info.st_size < self._observed_offset):
+                self._observation_lost = True
                 raise OSError("regular-file observation identity/offset no longer reconciles")
             self._file_identity = identity
             end = info.st_size
@@ -497,10 +501,12 @@ class OutputOwner:
             while self._observed_offset < end:
                 data = os.read(self._read_fd, min(65536, end - self._observed_offset))
                 if not data:
+                    self._observation_lost = True
                     raise OSError("regular-file observation ended before the fixed prefix")
                 self._observed_offset += len(data)
                 self._observed_lfs += data.count(b"\n")
             if attributed_bytes > end or attributed_lfs > self._observed_lfs:
+                self._observation_lost = True
                 raise OSError("completed attribution does not reconcile with observed prefix")
             observation.update(status="retired" if retired else "available", bytes=end,
                 lf_count=self._observed_lfs, observed_through=end,
