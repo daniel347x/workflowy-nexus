@@ -48,6 +48,7 @@
       "src/workflowy_mcp/beacon_refresh_support.py",
       "src/workflowy_mcp/carto_job_governance.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/client/carto_reconcile_cpu.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py"
     ],
@@ -60,7 +61,8 @@
       "src/workflowy_mcp/client/api_client.py",
       "src/workflowy_mcp/client/api_client_core.py",
       "src/workflowy_mcp/client/api_client_etch.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/client/carto_reconcile_cpu.py"
     ],
     "resolve_cartographer_path_from_node": [
       "src/workflowy_mcp/beacon_fix.py",
@@ -91,6 +93,7 @@
     ],
     "reconcile_tree": [
       "nexus_map_codebase.py",
+      "src/workflowy_mcp/client/api_client_etch.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/client/carto_reconcile_cpu.py",
       "src/workflowy_mcp/client/workflowy_move_reconcile.py",
