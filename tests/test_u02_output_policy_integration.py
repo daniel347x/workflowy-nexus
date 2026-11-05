@@ -79,6 +79,28 @@ def test_unknown_components_and_shared_emit_keep_without_a_component_blacklist(e
                for event in events)
 
 
+@pytest.mark.parametrize("method", ["warning", "error", "exception"])
+@pytest.mark.parametrize("module", [server, core])
+def test_typed_failure_methods_cannot_be_cut_by_forwarded_info_severity(module, method, events):
+    getattr(module._ClientLogger(), method)("typed diagnostic", severity="INFO", disposition="cut", exc_info=False)
+    assert len(events) == 1
+    assert events[0].severity == "INFO" and events[0].semantic_failure
+    assert "typed diagnostic" in events[0].message
+    assert policy.output_snapshot()["totals"] == {"seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
+
+
+@pytest.mark.parametrize("severity", ["debug", 10])
+def test_shared_emit_normalizes_debug_severity_without_a_new_level_knob(severity, events):
+    output.emit_event("genuine debug", severity=severity)
+    assert events == []
+    assert policy.output_snapshot()["totals"] == {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}
+
+
+def test_shared_emit_unknown_unhashable_severity_keeps_a_diagnostic(events):
+    output.emit_event("unknown severity", severity={"future": "level"})
+    assert len(events) == 1 and events[0].message == "unknown severity"
+
+
 def test_actual_protected_refresh_complete_counter_bypasses_unchanged_debug_wrapper(monkeypatch, events):
     from workflowy_mcp.coherence import refresh_authority
     from workflowy_mcp import cache_index

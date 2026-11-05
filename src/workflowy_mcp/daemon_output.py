@@ -106,6 +106,10 @@ def emit_logger_call(message, args, component, level, metadata, *, legacy_file=F
     values = dict(metadata)
     values.setdefault("severity", "ERROR" if level == "EXCEPTION" else level)
     values.setdefault("exc_info", level == "EXCEPTION")
+    # A typed warning/error remains a diagnostic even when forwarded metadata
+    # describes its severity as INFO or explicitly disables traceback details.
+    if level in {"WARNING", "ERROR", "EXCEPTION"}:
+        values["semantic_failure"] = True
     # Standard component routes stay P0's; retain the old stderr-only route for
     # specialized display components authored by the core client as well.
     values.setdefault("legacy_file", legacy_file)
@@ -133,7 +137,8 @@ def emit_event(message, component="SERVER", *, severity="INFO", legacy_file=Fals
     if protected:
         disposition = "keep"
     elif disposition is None:
-        disposition = "debug" if severity in {"DEBUG", 10} else "keep"
+        is_debug = severity.upper() == "DEBUG" if isinstance(severity, str) else isinstance(severity, (int, float)) and severity == 10
+        disposition = "debug" if is_debug else "keep"
     exception = bool(exc_info) or isinstance(message, BaseException)
     if isinstance(message, DiagnosticMessage):
         exception |= message.exception
