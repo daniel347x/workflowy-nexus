@@ -29,6 +29,8 @@ def test_controller_sweeps_on_success_and_every_observer_exit(monkeypatch, tmp_p
         (scratch / "console-witnesses.jsonl").write_text('{"pid":1,"visible":false}\n')
         if phase == "custody-bootstrap":
             assert persistent and "HoldJob" in command and "release-custody" in command
+            assert "Open-NexusFixtureContainedDesktop" in command and "-Create" in command
+            assert "finally {Close-NexusFixtureContainedDesktop}" in command
             (scratch / "custody-ready.json").write_text("{}")
             return Custodian()
         if phase == "launch-bootstrap":
@@ -99,6 +101,8 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
         assert phase == "cim-one-issuer"
         assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in command
         assert "ShowWindow=[uint16]0" in command and "CreateFlags=" not in command
+        assert "WinstationDesktop=$placement.record.qualified" in command
+        assert command.index("Write-NexusFixtureStationPrecheck") < command.index("Invoke-CimMethod")
         assert "CurrentDirectory=" in command
         assert "Register-NexusFixtureCimProcess" in command
         return subprocess.CompletedProcess([], 0, '{"ReturnValue":0,"ProcessId":123}', "")
@@ -109,6 +113,37 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
     fixture.service_cim_requests(tmp_path)
     assert len(commands) == 1
     assert json.loads(request.with_suffix(".response").read_text()) == {"ReturnValue": 0, "ProcessId": 123}
+
+
+def test_station_desktop_intent_and_fresh_flags_precede_every_fixture_resume():
+    source = Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
+    opened = source[source.index("function Open-NexusFixtureContainedDesktop"):source.index("function Close-NexusFixtureContainedDesktop")]
+    assert "CreateWindowStation($null,0,0xF037F" in opened
+    assert "Service-0x" not in opened and "WinSta0\\" not in opened
+    assert opened.index("desktop-intent.jsonl") < opened.index("CreateDesktopWithDacl($name")
+    assert "SetProcessWindowStation($original)" in opened
+    start = source[source.index("function Start-NexusHiddenFixtureProcess"):source.index("function Write-NexusFixtureDaemonIdentity")]
+    assert "$Desktop=$placement.record.qualified" in start
+    assert start.index("Write-NexusFixtureStationPrecheck") < start.index("ResumeThread")
+    check = source[source.index("function Write-NexusFixtureStationPrecheck"):source.index("function Write-NexusFixtureCurrentPlacement")]
+    assert "StationFlags($placement.station_handle)" in check and "$flags -band 1" in check
+    assert "station-prechecks.jsonl" in check and "before_resume=(-not $BeforeCreation)" in check
+    wait = source[source.index("function Wait-NexusHiddenFixtureProcess"):source.index("function Register-NexusFixtureCimProcess")]
+    assert "if(-not [NexusFixtureNative]::GetExitCodeProcess" in wait
+    assert "ExitCodeValidated=$true" in wait
+    assert "AllDesktopWindows" in source and "includes_invisible=$true" in source
+
+
+def test_native_runtime_records_two_independent_console_oracles_and_actual_placement():
+    source = Path(fixture.__file__).with_name("windows_fixture_runtime.py").read_text()
+    assert "def native_console_placement():" in source
+    assert 'kernel.GetConsoleProcessList(process_ids' in source
+    assert 'kernel.CreateFileW("CONOUT$"' in source
+    assert '"fresh_conout_error": fresh_error' in source
+    assert '"get_console_process_list_error": list_error' in source
+    assert 'record.update(native_console_placement())' in source
+    assert 'record["station"] != expected["station"]' in source
+    assert "AllocConsole" not in source and "AttachConsole" not in source
 
 
 def test_native_observer_failure_closes_create_before_ledger_descendant():

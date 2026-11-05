@@ -236,7 +236,16 @@ must be the already-allowed Windows Python image; never approve a firewall
 prompt for a test. No production port or real API/broker credentials are used.
 
 Shared support is `tests/windows_fixture.py` / `windows_hidden_fixture.ps1`.
-Processes start suspended with hidden console attributes and file-only output by default.
+The custodian opens the existing non-visible per-logon station by NULL name,
+records its actual name and creates one fresh record-first owned desktop.
+Controllers start there suspended with hidden console attributes and file-only
+output by default; fresh station flags with WSF_VISIBLE clear are persisted
+before every resume. The real CIM creator explicitly requests that same
+desktop and records the first wrapper's actual inherited placement. Only owned
+desktop/handle/process custody is released, never another desktop or station.
+Containment is not the daemon no-console oracle: the runtime separately records
+GetConsoleProcessList and a fresh CONOUT$ open, and window inventories include
+invisible windows. Unrun cells supply no native placement/absence evidence.
 Python fixture children receive `-B` before their first `.pth` executes, because
 `-I` ignores the equivalent environment setting when borrowing dependencies.
 Ownership is persisted before resume and each venv interpreter records itself

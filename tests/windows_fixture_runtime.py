@@ -31,11 +31,65 @@ def _census_stream(stream):
 
 
 # @beacon[
+#   id=windows-fixture@console-placement-oracles,
+#   role=native_console_placement: independent owned-process console/location facts,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Reads actual station/desktop/flags and separately calls GetConsoleProcessList plus a fresh CONOUT$ open with exact error evidence; does not allocate attach hide or write a console and never calls an unknown failure no-console.,
+# ]
+def native_console_placement():
+    """Two real no-console oracles and actual placement, not HWND/flags alone."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel.GetCurrentThreadId.restype = wintypes.DWORD
+    user.GetProcessWindowStation.restype = wintypes.HANDLE
+    user.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    user.GetThreadDesktop.restype = wintypes.HANDLE
+    user.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                               wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    user.GetUserObjectInformationW.restype = wintypes.BOOL
+    def object_name(handle):
+        size = wintypes.DWORD()
+        buffer = ctypes.create_unicode_buffer(1024)
+        if not user.GetUserObjectInformationW(handle, 2, buffer, ctypes.sizeof(buffer), ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.value
+    station = user.GetProcessWindowStation()
+    desktop = user.GetThreadDesktop(kernel.GetCurrentThreadId())
+    flags, size = (wintypes.DWORD * 3)(), wintypes.DWORD()
+    if not user.GetUserObjectInformationW(station, 1, flags, ctypes.sizeof(flags), ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    kernel.GetConsoleProcessList.restype = wintypes.DWORD
+    process_ids = (wintypes.DWORD * 64)()
+    ctypes.set_last_error(0)
+    count = kernel.GetConsoleProcessList(process_ids, len(process_ids))
+    list_error = ctypes.get_last_error() if count == 0 else None
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    fresh = kernel.CreateFileW("CONOUT$", 0xc0000000, 3, None, 3, 0, None)
+    opened = fresh not in (None, ctypes.c_void_p(-1).value)
+    fresh_error = None if opened else ctypes.get_last_error()
+    if opened and not kernel.CloseHandle(fresh):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return {"station": object_name(station), "desktop": object_name(desktop), "uoi_flags": flags[2],
+            "console_oracles": {"get_console_process_list_count": count, "get_console_process_list_error": list_error,
+                "console_process_ids": list(process_ids[:min(count, len(process_ids))]),
+                "console_process_ids_complete": count <= len(process_ids),
+                "fresh_conout_opened": opened, "fresh_conout_error": fresh_error,
+                "no_console": count == 0 and list_error == 6 and not opened and fresh_error in {2, 6}}}
+
+
+# @beacon[
 #   id=windows-fixture@output-reachability-census,
 #   role=native_output_inventory: test-only native modules and retained-output evidence,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Records this owned interpreter's loaded image paths and SHA-256s plus its Python streams CRT descriptors standard handles and native handle snapshot without opening or writing any console; pre-server and running/drain observations do not install capture or import the server early.,
+#   comment=Records loaded-image hashes streams CRT/standard/file handles plus actual placement and both independent console oracles; its fresh CONOUT$ attempt never attaches allocates or writes and pre-server/running/drain observations do not install capture or import the server early.,
 # ]
 def native_output_inventory(stage, *, lifecycle=None, traffic=None):
     """Pin native loaded images/retained handles in an owned fixture process.
@@ -152,6 +206,7 @@ def native_output_inventory(stage, *, lifecycle=None, traffic=None):
               "std_handles": std_handles, "ucrt_max_stdio": max_stdio, "ucrt_descriptors": descriptors,
               "process_handles": handles, "native_handle_snapshot_count": count,
               "handle_names_not_queried": "avoid blocking pipe/socket name queries"}
+    record.update(native_console_placement())
     import threading
     record["python_threads"] = [{"name": item.name, "ident": item.ident, "daemon": item.daemon,
                                  "retained_stderr": _census_stream(getattr(item, "_stderr", None))}
@@ -211,6 +266,7 @@ def _install():
         "console_hwnd": console or 0, "console_owner_pid": console_owner.value,
         "console_visible": bool(console and user.IsWindowVisible(console)),
     }
+    record.update(native_console_placement())
     records = scratch / "process-records"
     records.mkdir(exist_ok=True)
     target = records / f"{record['pid']}-{record['creation_filetime']}.json"
@@ -220,6 +276,11 @@ def _install():
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(target)
+    expected_path = scratch / "contained-desktop.json"
+    expected = json.loads(expected_path.read_text(encoding="utf-8-sig"))
+    if (record["station"] != expected["station"] or record["desktop"] != expected["desktop"]
+            or record["uoi_flags"] & 1):
+        raise AssertionError("owned interpreter is outside the recorded non-visible station/desktop")
     if os.environ.get("D2_OUTPUT_QUALIFICATION") and "http" in sys.argv:
         from windows_output_qualification import bootstrap
         bootstrap(scratch)

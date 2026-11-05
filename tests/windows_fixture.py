@@ -1,8 +1,9 @@
 """Shared WSL controller for hidden, exact-owned native test processes.
 
-The short WSL interop bootstrap has piped standard handles, no new console,
-and requests Hidden. Every long native process is created suspended/hidden by
-windows_hidden_fixture.ps1 and gets file handles, never WSL output pipes.
+The short owned WSL interop bootstrap initializes the existing rig with file/
+piped handles and Hidden. Every created controller/tree uses its record-first
+desktop on the admitted existing non-visible per-logon station. Native creator
+resumes persist fresh station flags; real CIM requests specify that desktop.
 """
 from __future__ import annotations
 
@@ -80,6 +81,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
         "$d=" + ps_quote(target + "\\process-records") + "; [IO.Directory]::CreateDirectory($d)|Out-Null; "
         "[IO.File]::WriteAllText((Join-Path $d \"$PID-$($r.creation_filetime).json\"),($r|ConvertTo-Json)); "
         "$env:NEXUS_FIXTURE_SCRATCH=" + ps_quote(target) + "; "
+        "$env:NEXUS_FIXTURE_PHASE=" + ps_quote(phase) + "; "
         "foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)){Remove-Item -LiteralPath \"Env:$($entry.Name)\"}; "
         "foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_CONFIG_HOME','XDG_STATE_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')){"
         "[Environment]::SetEnvironmentVariable($name,(Join-Path $env:NEXUS_FIXTURE_SCRATCH $name),'Process')}; "
@@ -116,7 +118,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source/support bytes and isolates every native bootstrap before retaining its job custodian; every exit sweeps exact-owned identities including before-ledger descendants then audits and releases custody; reusable by later units and C6.,
+#   comment=Pins source/support bytes and retains a custodian for the admitted per-logon station's fresh record-first desktop plus job custody; all controller/native/CIM trees use that containment and every exit sweeps exact birth/image identities before releasing only owned handles; reusable by later units and C6.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
                    on_tick=None) -> None:
@@ -131,8 +133,11 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
     custody_command = (
         f"$job=Get-NexusFixtureJobName {ps_quote(target)}; "
         "$null=[NexusFixtureNative]::HoldJob($job); "
-        f"[IO.File]::WriteAllText({ps_quote(target + '/custody-ready.json')},(@{{pid=$PID;job_name=$job}}|ConvertTo-Json)); "
-        f"while(-not (Test-Path -LiteralPath {ps_quote(target + '/release-custody')})) {{Start-Sleep -Milliseconds 100}}"
+        f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(target)} -Create; "
+        "try { "
+        f"[IO.File]::WriteAllText({ps_quote(target + '/custody-ready.json')},(@{{pid=$PID;job_name=$job;placement=$placement.record}}|ConvertTo-Json -Depth 8)); "
+        f"while(-not (Test-Path -LiteralPath {ps_quote(target + '/release-custody')})) {{Start-Sleep -Milliseconds 100}} "
+        "} finally {Close-NexusFixtureContainedDesktop}"
     )
     command = (
         "$exe=Join-Path $PSHOME 'pwsh.exe'; "
@@ -206,7 +211,7 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
 #   role=service_cim_requests: real detached CIM qualification boundary,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Services one pinned scratch request through the actual short hidden WSL-to-CIM launcher outside the controller job; persists exact cmd ownership and returns its real creation result without replaying the creator.,
+#   comment=Services a real short WSL-to-CIM request on the recorded owned desktop after a persisted non-visible station precheck; exact first-wrapper birth/image plus inherited placement establish cmd custody and the real creation result is not replayed.,
 # ]
 def service_cim_requests(scratch: Path) -> None:
     """Issue real WMI creation from the short WSL form, outside the native job.
@@ -220,8 +225,11 @@ def service_cim_requests(scratch: Path) -> None:
             continue
         row = json.loads(request.read_text(encoding="utf-8-sig"))
         command = (
+            f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(windows_path(scratch))}; "
+            f"$null=Write-NexusFixtureStationPrecheck -Scratch {ps_quote(windows_path(scratch))} "
+            f"-Phase {ps_quote(row['phase'] + '-pre-CIM')} -BeforeCreation; "
             "$startup=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
-            "-Property @{ShowWindow=[uint16]0}; "
+            "-Property @{ShowWindow=[uint16]0;WinstationDesktop=$placement.record.qualified}; "
             "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
             f"-Arguments @{{CommandLine={ps_quote(row['command_line'])};CurrentDirectory={ps_quote(windows_path(scratch))};ProcessStartupInformation=$startup}}; "
             "if($r.ReturnValue -eq 0) {"

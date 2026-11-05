@@ -1,9 +1,11 @@
 <# Shared TEST-ONLY Windows process owner. Never dot-source from production.
    CREATE_SUSPENDED lets the parent persist identity before the first child
    instruction; STARTF_USESHOWWINDOW/SW_HIDE applies before console creation.
-   Default standard handles are files, never WSL pipes. Output qualification
-   can explicitly request this creator's real private-desktop console handles. #>
+   Default standard handles are files, never WSL pipes. Every created tree uses
+   the admitted existing non-visible per-logon station and one record-first own
+   desktop. Product launch flags/desktop parameters are never replaced. #>
 $global:NexusFixtureOwnedHandles = @{}
+if(-not (Get-Variable NexusFixturePlacement -Scope Script -ErrorAction SilentlyContinue)) {$script:NexusFixturePlacement = $null}
 if (-not ('NexusFixtureNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -47,7 +49,7 @@ public static class NexusFixtureNative {
     public static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder image, ref int size);
     [DllImport("kernel32.dll", SetLastError=true)] public static extern bool TerminateProcess(IntPtr h, uint code);
     [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -66,6 +68,60 @@ public static class NexusFixtureNative {
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     public static extern IntPtr CreateDesktop(string name,IntPtr device,IntPtr mode,uint flags,uint access,IntPtr security);
     [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    public static extern IntPtr CreateWindowStation(string name,uint flags,uint access,IntPtr security);
+    [DllImport("user32.dll",SetLastError=true)] public static extern bool SetProcessWindowStation(IntPtr station);
+    [DllImport("user32.dll")] public static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")] public static extern bool CloseWindowStation(IntPtr station);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint tid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern IntPtr OpenDesktop(string name,uint flags,bool inherit,uint access);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool GetUserObjectInformation(IntPtr handle,int kind,IntPtr data,uint size,out uint needed);
+    [DllImport("user32.dll",SetLastError=true)]
+    static extern bool EnumDesktopWindows(IntPtr desktop,EnumWindow callback,IntPtr arg);
+    public static string ObjectName(IntPtr handle) {
+        uint needed; GetUserObjectInformation(handle,2,IntPtr.Zero,0,out needed);
+        IntPtr data=Marshal.AllocHGlobal((int)needed);
+        try {
+            if(!GetUserObjectInformation(handle,2,data,needed,out needed)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return Marshal.PtrToStringUni(data);
+        } finally {Marshal.FreeHGlobal(data);}
+    }
+    public static uint StationFlags(IntPtr station) {
+        uint needed; IntPtr data=Marshal.AllocHGlobal(12);
+        try {
+            if(!GetUserObjectInformation(station,1,data,12,out needed)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return (uint)Marshal.ReadInt32(data,8);
+        } finally {Marshal.FreeHGlobal(data);}
+    }
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl,uint revision,out IntPtr sd,out uint size);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    public static IntPtr CreateDesktopWithDacl(string name,string sddl) {
+        IntPtr sd; uint size;
+        if(!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl,1,out sd,out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr security=Marshal.AllocHGlobal(Marshal.SizeOf<Security>());
+        try {
+            Marshal.StructureToPtr(new Security{length=Marshal.SizeOf<Security>(),descriptor=sd,inherit=0},security,false);
+            IntPtr desktop=CreateDesktop(name,IntPtr.Zero,IntPtr.Zero,0,0xF01FF,security);
+            if(desktop==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return desktop;
+        } finally {Marshal.FreeHGlobal(security);LocalFree(sd);}
+    }
+    public static IntPtr OpenOwnedDesktop(string name) {
+        IntPtr desktop=OpenDesktop(name,0,false,0xF01FF);
+        if(desktop==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return desktop;
+    }
+    public static object[] AllDesktopWindows(IntPtr desktop) {
+        var result=new System.Collections.Generic.List<object>();
+        if(!EnumDesktopWindows(desktop,(h,a)=>{int pid;GetWindowThreadProcessId(h,out pid);
+            result.Add(new {hwnd=h.ToInt64(),pid=pid,visible=IsWindowVisible(h)});return true;},IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return result.ToArray();
+    }
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName, bool consoleOutput=false) {
         Security sa = new Security { length=Marshal.SizeOf<Security>(), inherit=1 };
@@ -193,7 +249,7 @@ function Get-NexusFixtureRegistrationCommand([string]$Phase, [switch]$RecordPare
     $phaseText = $Phase.Replace("'","''")
     $scratchText = $env:NEXUS_FIXTURE_SCRATCH.Replace("'","''")
     $command = @"
-`$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$scratchText';
+`$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$scratchText'; `$env:NEXUS_FIXTURE_PHASE='$phaseText';
 `$p=[Diagnostics.Process]::GetCurrentProcess(); `$d=Join-Path `$env:NEXUS_FIXTURE_SCRATCH 'process-records'; [IO.Directory]::CreateDirectory(`$d)|Out-Null; `$r=@{schema=1;lane_id=(Split-Path `$env:NEXUS_FIXTURE_SCRATCH -Leaf);phase='$phaseText';pid=`$PID;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId;creation_filetime=`$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$p.MainModule.FileName;base_executable=`$null;spawn_kind='hidden-inherited-native-child';port=0}; [IO.File]::WriteAllText((Join-Path `$d "`$PID-`$(`$r.creation_filetime).json"),(`$r|ConvertTo-Json));
 "@
     if($RecordParent) {
@@ -216,12 +272,14 @@ $env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp';$env:TMP=$env:TEMP;$null=[
 
 function Wait-NexusHiddenFixtureProcess($Record,[string]$Scratch,[int]$BudgetMs=60000) {
     $handle=$global:NexusFixtureOwnedHandles[[int]$Record.pid]
-    if ([NexusFixtureNative]::WaitForSingleObject($handle,[uint32]$BudgetMs) -eq 258) {
+    $wait=[NexusFixtureNative]::WaitForSingleObject($handle,[uint32]$BudgetMs)
+    if ($wait -eq 258) {
         throw "test observation budget exceeded for $($Record.phase)"
     }
+    if($wait -ne 0) {throw "owned process wait failed for $($Record.phase): $wait"}
     [uint32]$code=0
-    $null=[NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$code)
-    return @{ ExitCode=[int]$code;
+    if(-not [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$code)) {throw "GetExitCodeProcess failed for owned pid $($Record.pid): $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"}
+    return @{ ExitCode=[long]$code; ExitCodeValidated=$true;
         Output=[IO.File]::ReadAllText((Join-Path $Scratch "$($Record.phase).stdout.log"));
         Error=[IO.File]::ReadAllText((Join-Path $Scratch "$($Record.phase).stderr.log")) }
 }
@@ -244,6 +302,18 @@ function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[strin
                     $verified=($parent.spawn_kind -eq 'CIM-hidden-cmd-recorded-by-first-wrapper-statement' -and
                         [int]$parent.pid -eq $ProcessId -and [long]$parent.creation_filetime -eq $created -and
                         [string]$parent.executable -ieq $image)
+                    if($verified) {
+                        $placement=Open-NexusFixtureContainedDesktop $Scratch
+                        $witnesses=Join-Path $Scratch 'placement-witnesses.jsonl'
+                        $verified=$false
+                        if(Test-Path -LiteralPath $witnesses) {
+                            foreach($line in Get-Content -LiteralPath $witnesses) {
+                                $w=$line|ConvertFrom-Json
+                                if($w.parent_pid -eq $ProcessId -and $w.station -ceq $placement.record.station -and
+                                   $w.desktop -ceq $placement.record.desktop -and -not ($w.uoi_flags -band 1)) {$verified=$true;break}
+                            }
+                        }
+                    }
                 } catch { $verified=$false } # An atomic/short first write may still be completing.
                 if($verified) {break}
             }
@@ -316,6 +386,92 @@ function Get-NexusFixtureJobName([string]$Scratch) {
     return [IO.File]::ReadAllText($file)
 }
 
+function Open-NexusFixtureContainedDesktop([string]$Scratch,[switch]$Create) {
+    # This is CNPKO6's admitted construction, not a new named station or an
+    # engine/token/elevation probe. NULL opens the existing per-logon station;
+    # only a fresh owned desktop and our own handles are created/closed.
+    if($script:NexusFixturePlacement) {return $script:NexusFixturePlacement}
+    $station=[NexusFixtureNative]::CreateWindowStation($null,0,0xF037F,[IntPtr]::Zero)
+    if($station -eq [IntPtr]::Zero) {throw 'cannot open admitted per-logon station'}
+    $desktop=[IntPtr]::Zero
+    try {
+        $stationName=[NexusFixtureNative]::ObjectName($station)
+        $flags=[NexusFixtureNative]::StationFlags($station)
+        if($flags -band 1) {throw 'admitted per-logon station is visible'}
+        $file=Join-Path $Scratch 'contained-desktop.json'
+        $self=[Diagnostics.Process]::GetCurrentProcess()
+        $owner=@{pid=$PID;creation_filetime=$self.StartTime.ToUniversalTime().ToFileTimeUtc();image=$self.MainModule.FileName}
+        if($Create) {
+            if(Test-Path -LiteralPath $file) {throw 'fixture desktop already recorded; not replacing another owner'}
+            $name='NexusU02-'+[Guid]::NewGuid().ToString('N')
+            Write-NexusFixtureRecord (Join-Path $Scratch 'desktop-intent.jsonl') @{
+                station=$stationName;uoi_flags=$flags;desktop=$name;before_creation=$true;owner=$owner;
+                origin='CNPKO6 admitted existing per-logon station; fresh fixture desktop'}
+        } else {
+            $saved=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
+            if($saved.station -cne $stationName) {throw 'fixture station identity changed'}
+            $name=$saved.desktop
+        }
+        $original=[NexusFixtureNative]::GetProcessWindowStation()
+        try {
+            if(-not [NexusFixtureNative]::SetProcessWindowStation($station)) {throw 'cannot select station for own desktop handle'}
+            $desktop=if($Create){[NexusFixtureNative]::CreateDesktopWithDacl($name,'D:(A;;GA;;;WD)(A;;GA;;;AC)')}else{[NexusFixtureNative]::OpenOwnedDesktop($name)}
+        } finally {if(-not [NexusFixtureNative]::SetProcessWindowStation($original)){throw 'cannot restore creator window station'}}
+        $record=@{station=$stationName;desktop=[NexusFixtureNative]::ObjectName($desktop);
+            qualified=($stationName+'\'+$name);uoi_flags=[NexusFixtureNative]::StationFlags($station);owner=$owner}
+        if($record.desktop -cne $name -or ($record.uoi_flags -band 1)) {throw 'owned desktop construction/flags mismatch'}
+        if($Create) {[IO.File]::WriteAllText($file,($record|ConvertTo-Json -Depth 8))}
+        $script:NexusFixturePlacement=@{station_handle=$station;desktop_handle=$desktop;record=$record}
+        return $script:NexusFixturePlacement
+    } catch {
+        if($desktop -ne [IntPtr]::Zero) {$null=[NexusFixtureNative]::CloseDesktop($desktop)}
+        $null=[NexusFixtureNative]::CloseWindowStation($station)
+        throw
+    }
+}
+
+function Close-NexusFixtureContainedDesktop {
+    if($script:NexusFixturePlacement) {
+        # Close only the handles THIS process opened, never another desktop or
+        # the shared station object. The custodian retains its own desktop
+        # handle until every native tree has been cleaned and audited.
+        $null=[NexusFixtureNative]::CloseDesktop($script:NexusFixturePlacement.desktop_handle)
+        $null=[NexusFixtureNative]::CloseWindowStation($script:NexusFixturePlacement.station_handle)
+        $script:NexusFixturePlacement=$null
+    }
+}
+
+function Write-NexusFixtureStationPrecheck([string]$Scratch,[string]$Phase,[int]$ProcessId=0,[long]$Created=0,[string]$Image='',[switch]$BeforeCreation) {
+    $placement=Open-NexusFixtureContainedDesktop $Scratch
+    $flags=[NexusFixtureNative]::StationFlags($placement.station_handle)
+    $name=[NexusFixtureNative]::ObjectName($placement.station_handle)
+    if(($flags -band 1) -or $name -cne $placement.record.station) {throw 'contained pre-resume station precheck failed'}
+    $record=@{station=$name;uoi_flags=$flags;wsf_visible=($flags -band 1);desktop=$placement.record.qualified;
+        station_origin='per-logon-existing (CNPKO6)';phase=$Phase;pid=$ProcessId;creation_filetime=$Created;image=$Image;
+        before_resume=(-not $BeforeCreation);before_creation=[bool]$BeforeCreation}
+    Write-NexusFixtureRecord (Join-Path $Scratch 'station-prechecks.jsonl') $record
+    return $record
+}
+
+function Write-NexusFixtureCurrentPlacement([string]$Scratch) {
+    $station=[NexusFixtureNative]::GetProcessWindowStation()
+    $desktop=[NexusFixtureNative]::GetThreadDesktop([NexusFixtureNative]::GetCurrentThreadId())
+    $self=[Diagnostics.Process]::GetCurrentProcess()
+    $record=@{pid=$PID;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId;
+        creation_filetime=$self.StartTime.ToUniversalTime().ToFileTimeUtc();image=$self.MainModule.FileName;
+        phase=$env:NEXUS_FIXTURE_PHASE;station=[NexusFixtureNative]::ObjectName($station);
+        desktop=[NexusFixtureNative]::ObjectName($desktop);uoi_flags=[NexusFixtureNative]::StationFlags($station)}
+    Write-NexusFixtureRecord (Join-Path $Scratch 'placement-witnesses.jsonl') $record
+    # The short file/piped bootstrap initializes the existing rig. Actual
+    # controllers/children must demonstrate the owned station, never WinSta0.
+    if($env:NEXUS_FIXTURE_PHASE -notmatch '(?:bootstrap|issuer)$') {
+        $expected=Get-Content -LiteralPath (Join-Path $Scratch 'contained-desktop.json') -Raw|ConvertFrom-Json
+        if($record.station -cne $expected.station -or $record.desktop -cne $expected.desktop -or ($record.uoi_flags -band 1)) {
+            throw 'actual fixture controller station/desktop placement mismatch'
+        }
+    }
+}
+
 function Get-NexusFixtureJobRecords([string]$Scratch) {
     $file=Join-Path $Scratch 'fixture-job.txt'
     if (-not (Test-Path -LiteralPath $file)) {return}
@@ -345,6 +501,9 @@ function Get-NexusFixtureJobRecords([string]$Scratch) {
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
         [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null, [switch]$ConsoleOutput)
+    $placement=Open-NexusFixtureContainedDesktop $Scratch
+    if($Desktop -and $Desktop -cne $placement.record.qualified) {throw 'fixture child requested a desktop outside its owned containment'}
+    $Desktop=$placement.record.qualified
     # -I ignores PYTHONDONTWRITEBYTECODE. Enforce read-only borrowed runtime
     # code with the command-line flag before Python can process any .pth file.
     if([IO.Path]::GetFileName($Executable) -match '^python(?:w)?\.exe$' -and '-B' -notin $Arguments) {
@@ -371,6 +530,8 @@ function Start-NexusHiddenFixtureProcess {
             stdout_policy=$(if($ConsoleOutput){'private-console'}else{'file'}); desktop=$Desktop; before_resume=$true }
         Write-NexusFixtureRecord $ledger $record
         $global:NexusFixtureOwnedHandles[$native.pid] = $native.process
+        $record.station_precheck=Write-NexusFixtureStationPrecheck $Scratch $Phase $native.pid $record.creation_filetime $record.executable
+        Write-NexusFixtureRecord $ledger $record
         if ([NexusFixtureNative]::ResumeThread($native.thread) -eq [uint32]::MaxValue) { throw 'ResumeThread failed' }
         return [pscustomobject]$record
     } catch {
@@ -429,11 +590,13 @@ function Invoke-NexusHiddenFixturePython {
     $record = Start-NexusHiddenFixtureProcess -Executable $Executable -Arguments $Arguments `
         -WorkingDirectory $Scratch -Scratch $Scratch -Phase $Phase
     $handle = $global:NexusFixtureOwnedHandles[[int]$record.pid]
-    if ([NexusFixtureNative]::WaitForSingleObject($handle,[uint32]($BudgetSeconds*1000)) -eq 258) {
+    $wait=[NexusFixtureNative]::WaitForSingleObject($handle,[uint32]($BudgetSeconds*1000))
+    if ($wait -eq 258) {
         throw "native fixture observation budget exceeded in $Phase"
     }
+    if($wait -ne 0) {throw "owned fixture Python wait failed: $wait"}
     [uint32]$code = 0
-    $null = [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$code)
+    if(-not [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$code)) {throw 'GetExitCodeProcess failed for owned fixture Python'}
     if ($code -ne 0) { throw "native fixture $Phase exited $code (see $Scratch)" }
     return Get-Content -LiteralPath (Join-Path $Scratch "$Phase.stdout.log") -Raw
 }
@@ -528,6 +691,11 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
     $rows += @(Get-NexusFixtureRecordedProcesses $Scratch)
     if($stoppedCreator) { & $requestDrain $rows }
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
+    $placement=Open-NexusFixtureContainedDesktop $Scratch
+    $allWindows=@([NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle))
+    Write-NexusFixtureRecord (Join-Path $Scratch 'contained-window-inventory.jsonl') @{
+        observed_utc=[DateTimeOffset]::UtcNow.ToString('o');desktop=$placement.record.qualified;
+        windows=$allWindows;includes_invisible=$true;ownership_classification='fixture/product disposition required by focused lane'}
     Write-NexusFixtureRecord (Join-Path $Scratch 'window-witnesses.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o'); owned_pids=@($rows.pid); visible_owned_pids=$visible }
     $cleanupBudget=[Diagnostics.Stopwatch]::StartNew()
@@ -613,4 +781,5 @@ if ($env:NEXUS_FIXTURE_SCRATCH -and (Test-Path -LiteralPath $env:NEXUS_FIXTURE_S
     Write-NexusFixtureRecord (Join-Path $env:NEXUS_FIXTURE_SCRATCH 'console-witnesses.jsonl') @{
         pid=$PID;console_hwnd=$console.ToInt64();console_owner_pid=$consoleOwner;visible=$consoleVisible}
     if ($consoleVisible) {throw 'test controller has a visible console'}
+    Write-NexusFixtureCurrentPlacement $env:NEXUS_FIXTURE_SCRATCH
 }
