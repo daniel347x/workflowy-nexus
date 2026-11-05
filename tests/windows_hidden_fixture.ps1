@@ -81,6 +81,12 @@ public static class NexusFixtureNative {
     static extern bool GetUserObjectInformation(IntPtr handle,int kind,IntPtr data,uint size,out uint needed);
     [DllImport("user32.dll",SetLastError=true)]
     static extern bool EnumDesktopWindows(IntPtr desktop,EnumWindow callback,IntPtr arg);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern IntPtr CreateWindowEx(uint extended,string windowClass,string title,uint style,
+        int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr data);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool DestroyWindow(IntPtr window);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
     public static string ObjectName(IntPtr handle) {
         uint needed; GetUserObjectInformation(handle,2,IntPtr.Zero,0,out needed);
         IntPtr data=Marshal.AllocHGlobal((int)needed);
@@ -115,15 +121,47 @@ public static class NexusFixtureNative {
         if(desktop==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         return desktop;
     }
-    public static object[] AllDesktopWindows(IntPtr desktop,IntPtr station) {
-        var result=new System.Collections.Generic.List<object>();
+    public static object AllDesktopWindows(IntPtr desktop,IntPtr station) {
+        // EnumDesktopWindows returned FALSE/error 0 on the now-empty owned
+        // desktop in the native before witness. Never call that zero windows.
+        // A private invisible sentinel makes every sample nonempty and proves
+        // that visibility is NOT a filter. It is included and identified in
+        // the inventory, then destroyed by its own creating thread only.
+        object sample=null; Exception failure=null;
         IntPtr previous=GetProcessWindowStation();
         if(!SetProcessWindowStation(station)) throw new Win32Exception(Marshal.GetLastWin32Error());
         try {
-            if(!EnumDesktopWindows(desktop,(h,a)=>{int pid;GetWindowThreadProcessId(h,out pid);
-                result.Add(new {hwnd=h.ToInt64(),pid=pid,visible=IsWindowVisible(h)});return true;},IntPtr.Zero))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            return result.ToArray();
+            if((StationFlags(station)&1)!=0) throw new Exception("fixture station became visible before window sample");
+            var thread=new System.Threading.Thread(()=>{
+                IntPtr sentinel=IntPtr.Zero;
+                try {
+                    if(!SetThreadDesktop(desktop)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    string actual=ObjectName(GetThreadDesktop(GetCurrentThreadId()));
+                    if(actual!=ObjectName(desktop)) throw new Exception("window witness thread outside own desktop");
+                    sentinel=CreateWindowEx(0,"STATIC","Nexus fixture invisible enumeration sentinel",0,
+                        0,0,1,1,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+                    if(sentinel==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    int owner;GetWindowThreadProcessId(sentinel,out owner);
+                    if(owner!=GetCurrentProcessId() || IsWindowVisible(sentinel)) throw new Exception("invalid owned invisible sentinel");
+                    bool found=false;
+                    var rows=new System.Collections.Generic.List<object>();
+                    if(!EnumDesktopWindows(desktop,(h,a)=>{int pid;GetWindowThreadProcessId(h,out pid);
+                        bool plant=h==sentinel;found|=plant;
+                        rows.Add(new {hwnd=h.ToInt64(),pid=pid,visible=IsWindowVisible(h),fixture_sentinel=plant});return true;},IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if(!found) throw new Exception("invisible window sensitivity sentinel was not enumerated");
+                    sample=new {windows=rows.ToArray(),enum_api_succeeded=true,includes_invisible=true,
+                        sentinel_hwnd=sentinel.ToInt64(),sentinel_pid=owner,sentinel_seen=found,
+                        sentinel_visible=false,actual_thread_desktop=actual};
+                } catch(Exception error) {failure=error;}
+                finally {
+                    if(sentinel!=IntPtr.Zero && !DestroyWindow(sentinel)) failure=new Win32Exception(Marshal.GetLastWin32Error());
+                }
+            });
+            thread.Name="nexus-fixture-window-sensitivity";
+            thread.Start();thread.Join();
+            if(failure!=null) throw failure;
+            return sample;
         } finally {
             if(!SetProcessWindowStation(previous)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
@@ -698,10 +736,12 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
     if($stoppedCreator) { & $requestDrain $rows }
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
     $placement=Open-NexusFixtureContainedDesktop $Scratch
-    $allWindows=@([NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle,$placement.station_handle))
+    $windowSample=[NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle,$placement.station_handle)
     Write-NexusFixtureRecord (Join-Path $Scratch 'contained-window-inventory.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o');desktop=$placement.record.qualified;
-        windows=$allWindows;includes_invisible=$true;ownership_classification='fixture/product disposition required by focused lane'}
+        windows=$windowSample.windows;includes_invisible=$true;sensitivity=$windowSample;
+        sentinel_disposition='private invisible fixture sensitivity window; included then destroyed by its own thread';
+        ownership_classification='fixture/product disposition required by focused lane'}
     Write-NexusFixtureRecord (Join-Path $Scratch 'window-witnesses.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o'); owned_pids=@($rows.pid); visible_owned_pids=$visible }
     $cleanupBudget=[Diagnostics.Stopwatch]::StartNew()
