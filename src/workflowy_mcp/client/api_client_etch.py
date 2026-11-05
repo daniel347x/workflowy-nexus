@@ -50,58 +50,50 @@ def weave_log_scope(json_file):
 #   role=_log_to_file_helper,
 #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=Unknown legacy ETCH diagnostics use one canonical policy event and no side file; reconcile compatibility traces keep their task-local destination or global fallback.,
+#   comment=Keeps legacy diagnostics through the exact source-verified adapter and the real policy, forwarding only the driver's operation-owned collision-copy ledger; ETCH has no side file and reconcile or nexus detail writes only at DEBUG to the explicit task-local source stem with no global fallback.,
 # ]
 def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
-    """Keep legacy ETCH diagnostics canonical, never in an ETCH side file.
+    """Best-effort canonical decisions and DEBUG-only source-stem traces.
 
-    Normal ETCH sites call the policy directly with authored dispositions.
-    This compatibility entry keeps an unknown ETCH diagnostic rather than
-    guessing from its text. Reconcile routing is unchanged here.
-
-    Args:
-        message: The message to log
-        log_type: "reconcile" -> reconcile_debug.log
-                    "etch"      -> canonical diagnostic only
-
-    The remaining global reconcile destination rotates at 10 MiB into five
-    generations; per-weave, per-file and per-job destinations retain their line bytes,
-    including the writer's original unconditional trailing newline.
-    
-    If the current task's weave JSON path is set, logs go to the same directory
-    as the JSON file (tag-specific). Otherwise, falls back to global temp/.
+    Legacy provenance comes from the actual caller (or the suspended reconcile
+    producer through the known driver), not message bytes. Unknown events KEEP.
+    The driver's same-source collision ledger is per reconcile, never global.
+    A weave scope supplies an explicit source JSON stem even outside the usual
+    refresh directory. With no stem, DEBUG detail is canonical-only. ETCH never
+    writes a trace at either level; its authored sites already call P0 directly.
     """
     try:
         if log_type == "etch":
             record_event(message, source_id="client.etch.compatibility",
                          component="CLIENT")
             return
-        filename = "reconcile_debug.log"
-        if log_type == "nexus":
-            filename = "nexus_debug.log"
-        
-        # Determine log directory (tag-specific if in WEAVE/F12 context)
+        import sys
+        from pathlib import Path
+        from .carto_reconcile_cpu import CartoDiagnosticSink, _reconcile_log_origin
+        caller = sys._getframe(1)
+        if (caller.f_code.co_name == "_log_to_file" and caller.f_globals.get("__name__") == __name__
+                and caller.f_back is not None):
+            caller = caller.f_back
+        code = caller.f_code
+        origin = (code.co_filename, code.co_qualname.replace(".<locals>", ""),
+                  caller.f_lineno - code.co_firstlineno)
+        seen = None
+        # The protected J callback forwards the generator's already-rendered
+        # event. Read its independently known suspended producer at this boundary.
+        frame = caller
+        while frame is not None:
+            if (frame.f_code.co_name == "reconcile_tree"
+                    and frame.f_globals.get("__name__") == "workflowy_mcp.client.workflowy_move_reconcile"):
+                origin = _reconcile_log_origin(frame.f_locals.get("steps"))
+                seen = frame.f_locals.get("diagnostic_seen")
+                break
+            frame = frame.f_back
+        del frame, caller
         json_file = _current_weave_context.get()
-        if json_file and os.path.exists(json_file):
-            # Tag-specific: for general WEAVE, keep a single reconcile_debug.log
-            # per JSON directory (as before). For F12 Cartographer per-file
-            # refreshes, where source_json files live under
-            # temp/cartographer_file_refresh, use a per-file debug log whose
-            # name is derived from the JSON basename.
-            base_dir = os.path.dirname(json_file)
-            base_name = os.path.basename(json_file)
-            if "cartographer_file_refresh" in os.path.normcase(base_dir):
-                stem, _ext = os.path.splitext(base_name)
-                log_path = os.path.join(base_dir, f"{stem}.{filename}")
-            else:
-                log_path = os.path.join(base_dir, filename)
-        else:
-            # Global fallback
-            log_path = os.path.join(str(get_runtime_subdir("logs")), filename)
-        
+        suffix = ".nexus_debug.log" if log_type == "nexus" else ".reconcile_debug.log"
+        log_path = Path(json_file).with_suffix(suffix) if json_file else None
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-        append_debug_line(log_path, f"[{ts}] {message}\n")
+        CartoDiagnosticSink(debug_path=log_path).append_batch((("log", message, ts),), origin=origin, seen=seen)
     except Exception:
         # Never let logging failures affect API behavior
         pass

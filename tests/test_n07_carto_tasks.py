@@ -9,12 +9,26 @@ import threading
 import json
 import os
 import textwrap
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 
 import pytest
 
 from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+@contextmanager
+def _debug_logging():
+    """Opt into the one existing DEBUG switch, restoring the real state after."""
+    from workflowy_mcp import diagnostic_policy
+
+    previous = diagnostic_policy.output_snapshot()["debug_enabled"]
+    diagnostic_policy._set_debug_from_log_level("DEBUG")
+    try:
+        yield
+    finally:
+        diagnostic_policy._set_debug_from_log_level("DEBUG" if previous else "INFO")
 
 
 def _probe(name: str) -> bool:
@@ -897,11 +911,11 @@ async def test_reconcile_path_sink_is_joined_and_journal_failure_stays_best_effo
     appends, writes = [], []
     original = CartoDiagnosticSink.append_batch
 
-    def append(sink, events):
+    def append(sink, events, *, origin=None, seen=None):
         assert threading.get_ident() != loop_thread, "diagnostic disk work ran on loop"
         assert runtime.current_carto_job_context() is None
         appends.extend(event[0] for event in events)
-        return original(sink, events)
+        return original(sink, events, origin=origin, seen=seen)
     async def export(parent):
         assert threading.get_ident() == loop_thread
         return {"nodes": []}
@@ -916,7 +930,7 @@ async def test_reconcile_path_sink_is_joined_and_journal_failure_stays_best_effo
         pytest.fail("job invoked an arbitrary legacy diagnostic callback")
 
     monkeypatch.setattr(CartoDiagnosticSink, "append_batch", append)
-    with runtime.carto_job_scope(context):
+    with runtime.carto_job_scope(context), _debug_logging():
         await driver.reconcile_tree(
             {"nodes": [{"name": "created", "note": "", "children": []}]}, "ROOT",
             forbidden, create, forbidden, forbidden, forbidden, export,
@@ -1029,22 +1043,29 @@ async def test_weave_log_scope_interleaves_paths_and_resets_after_failure(scrubb
             etch._log_to_file_helper("first-after")
         assert etch._current_weave_context.get() is None
 
-    task = asyncio.create_task(first())
-    await first_entered.wait()
-    try:
-        with pytest.raises(ValueError, match="scope failure"):
-            with etch.weave_log_scope(str(paths[1])):
-                etch._log_to_file_helper("second-before")
-                with etch.weave_log_scope(str(paths[0])):
-                    assert etch._current_weave_context.get() == str(paths[0])
-                assert etch._current_weave_context.get() == str(paths[1])
-                raise ValueError("scope failure")
-        assert etch._current_weave_context.get() is None
-    finally:
-        release_first.set()
-        await task
-    first_log = (paths[0].parent / "reconcile_debug.log").read_text(encoding="utf-8")
-    second_log = (paths[1].parent / "reconcile_debug.log").read_text(encoding="utf-8")
+    # DEBUG off is the real default: helper decisions write no per-weave trace.
+    with etch.weave_log_scope(str(paths[0])):
+        etch._log_to_file_helper("debug-off")
+    assert not list(scrubbed_runtime.rglob("*reconcile_debug.log"))
+
+    with _debug_logging():
+        task = asyncio.create_task(first())
+        await first_entered.wait()
+        try:
+            with pytest.raises(ValueError, match="scope failure"):
+                with etch.weave_log_scope(str(paths[1])):
+                    etch._log_to_file_helper("second-before")
+                    with etch.weave_log_scope(str(paths[0])):
+                        assert etch._current_weave_context.get() == str(paths[0])
+                    assert etch._current_weave_context.get() == str(paths[1])
+                    raise ValueError("scope failure")
+            assert etch._current_weave_context.get() is None
+        finally:
+            release_first.set()
+            await task
+        first_log = (paths[0].parent / "source.reconcile_debug.log").read_text(encoding="utf-8")
+        second_log = (paths[1].parent / "source.reconcile_debug.log").read_text(encoding="utf-8")
+        assert not list(scrubbed_runtime.rglob("reconcile_debug.log")), "helper used a shared fallback"
     assert "first-before" in first_log and "first-after" in first_log and "second-before" not in first_log
     assert "second-before" in second_log and "first-" not in second_log
 
@@ -1457,10 +1478,10 @@ async def test_file_artifacts_and_progress_are_joined_task_local_data(task_core_
             entered[name].set()
             assert released.wait(10), "test failed to release joined source writer"
         return original_artifact(kind, values)
-    def sink(self, events):
+    def sink(self, events, *, origin=None, seen=None):
         data_context()
         sink_threads.append(str(self.journal_path))
-        return original_sink(self, events)
+        return original_sink(self, events, origin=origin, seen=seen)
     monkeypatch.setattr(nexus, "_write_carto_file_artifact", artifact)
     monkeypatch.setattr(CartoDiagnosticSink, "_append_batch", sink)
     wrong = env.path / "wrong-environment-job.json"
@@ -1552,7 +1573,9 @@ async def test_job_debug_path_failure_keeps_original_best_effort_semantics(scrub
     from n07_job_harness import run_reconcile_oracle, reconcile_oracle_cases
     context = job_context(scrubbed_runtime, runtime.CartoJobControl(task=asyncio.current_task()))
     context.diagnostic_sink = CartoDiagnosticSink(debug_path=scrubbed_runtime / "missing" / "debug.log")
-    with runtime.carto_job_scope(context):
+    # DEBUG is required for the sink to attempt this deliberately bad path;
+    # the failed write must remain best-effort and never become job failure.
+    with runtime.carto_job_scope(context), _debug_logging():
         result = await run_reconcile_oracle(reconcile_oracle_cases()["normalized_noop"], monkeypatch)
     assert result["error"] is None
     assert context.job_control.cpu_failure is None, "best-effort debug failure latched as operational failure"
