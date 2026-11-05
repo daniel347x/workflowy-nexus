@@ -115,12 +115,18 @@ public static class NexusFixtureNative {
         if(desktop==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         return desktop;
     }
-    public static object[] AllDesktopWindows(IntPtr desktop) {
+    public static object[] AllDesktopWindows(IntPtr desktop,IntPtr station) {
         var result=new System.Collections.Generic.List<object>();
-        if(!EnumDesktopWindows(desktop,(h,a)=>{int pid;GetWindowThreadProcessId(h,out pid);
-            result.Add(new {hwnd=h.ToInt64(),pid=pid,visible=IsWindowVisible(h)});return true;},IntPtr.Zero))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        return result.ToArray();
+        IntPtr previous=GetProcessWindowStation();
+        if(!SetProcessWindowStation(station)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if(!EnumDesktopWindows(desktop,(h,a)=>{int pid;GetWindowThreadProcessId(h,out pid);
+                result.Add(new {hwnd=h.ToInt64(),pid=pid,visible=IsWindowVisible(h)});return true;},IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return result.ToArray();
+        } finally {
+            if(!SetProcessWindowStation(previous)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
     }
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName, bool consoleOutput=false) {
@@ -692,7 +698,7 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
     if($stoppedCreator) { & $requestDrain $rows }
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
     $placement=Open-NexusFixtureContainedDesktop $Scratch
-    $allWindows=@([NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle))
+    $allWindows=@([NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle,$placement.station_handle))
     Write-NexusFixtureRecord (Join-Path $Scratch 'contained-window-inventory.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o');desktop=$placement.record.qualified;
         windows=$allWindows;includes_invisible=$true;ownership_classification='fixture/product disposition required by focused lane'}
