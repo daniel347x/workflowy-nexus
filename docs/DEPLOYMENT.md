@@ -314,9 +314,15 @@ refresh-counter line. Storage failure reports the actual path/error and remains
 best-effort, never a start refusal. `LOG_FILE`
 does not create a parallel HTTP sink. `WORKFLOWY_FILE_LOGGING=0` does not disable
 HTTP capture, but still skips the unchanged startup log-retention sweep.
-`system(verb='cache.counters', params={})` reads cumulative counters with PID,
-instance and UTC sample time without refreshing; compare only one process
-lifetime. Shim and explicit stdio protocol stdout remain uncaptured. Output
+`system(verb='cache.counters', params={})` reads cumulative cache counters and a
+sibling `output` snapshot with process/build identity, source decisions,
+HTTP/tool traffic and cached physical-file coverage; compare only one PID and
+instance lifetime. It does no file I/O, refresh or writer fence. Known ordinary
+successes are counted silently; DEBUG details use the existing resolved log
+level, while failures and unknown/native output remain visible. Physical totals
+name the observed prefix/as-of and disclose stale/unavailable and unattributed
+bytes; independent post-exit readback establishes the final totals. Shim and
+explicit stdio protocol stdout remain uncaptured. Output
 changes activate only in a new daemon process, never by editing a running one.
 
 ## Start when no daemon is running

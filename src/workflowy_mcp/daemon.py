@@ -347,20 +347,20 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Preserves loop-local Windows repairs Host/Origin lifespan and non-cutting uvicorn serve while reusing the adopted file owner; managed bytes drain off-loop on return and native output has no facade queue or capture-thread dependency.,
+#   comment=Preserves loop-local repairs Host/Origin lifespan and non-cutting serve while giving uvicorn source-aware policy routes; successful structured access is counted DEBUG-only failures and unknowns KEEP and managed output drains off-loop without a native capture dependency.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
     allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
 ) -> None:
-    """Serve unchanged app/drain policy and drain the existing output off-loop."""
+    """Serve unchanged work/drain policy with source-aware transport logging."""
     import fastmcp
     import uvicorn
     from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
     from fastmcp.utilities.logging import temporary_log_level
 
     from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
-    from .daemon_output import current_output_owner
+    from .daemon_output import current_output_owner, uvicorn_log_config
     output_owner = current_output_owner()
 
     if sys.platform == "win32":
@@ -381,7 +381,7 @@ async def run_http_daemon_async(
         with temporary_log_level(None):
             async with mcp._lifespan_manager():
                 config = uvicorn.Config(
-                    app, host=host, port=port, log_level=fastmcp.settings.log_level.lower(),
+                    app, host=host, port=port, log_level="debug", log_config=uvicorn_log_config(),
                     lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
                 )
                 server = uvicorn.Server(config)

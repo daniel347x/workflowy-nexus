@@ -567,7 +567,10 @@ JR2_SERVER_EVOLUTION = {
 # Re-derive only the enlarged historical remainder from merged pre-J 481c27e;
 # the candidate remainder must independently equal it. No new top-level server
 # definition is authorized by this set.
-DAEMON_FIXES_SERVER_EVOLUTION = {"log_event", "_ClientLogger"}
+DAEMON_FIXES_SERVER_EVOLUTION = {
+    "log_event", "_ClientLogger", "_resolve_mutator_node_id", "_resolve_tag_node_id",
+    "_request_nodes_export_cache_refresh_async",
+}
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
@@ -1141,7 +1144,7 @@ BASE_PINS = {
     # Ledger review items 1, 3, 7: re-derived from b1c6f35b with LEDGER_FIXES_CLIENT_EVOLUTION also
     # excluded (the same historical blob reproduces the previous a2f3556c… exactly).
     "client:other methods": "e29a3817b07db1dea407803cebc6dbef357c7b8ade98a0da519d653f22411d2a",
-    "client:algorithm:create_node": "58dc08917793b9e4356ff93e0f69e2d14a85ae6851ecaa98259d24501caa26db",
+    "client:algorithm:create_node": "5c8937af4714ed9e06890c3d9f766a944fa66c28108e87f4e039453513f45c71",
     "client:algorithm:complete_node": "74eb30d2eac888ab15b02c47050626f8267beffa978b97fe7b8f793f5c1860ed",
     "client:algorithm:uncomplete_node": "fff73c2323ab964f7e5bf470921673e20ca068c18196853c11113bf252660ff3",
     # Re-measured: the cycle check reads the current view through _capture_view_and_dirty (S03 fence).
@@ -1203,7 +1206,7 @@ BASE_PINS = {
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
-    "file:daemon.py": "e141f48d50864bd623fe392c71a5a083035d3597d41919f6d6dd92b593361dc4",
+    "file:daemon.py": "ad7cbf330027b866ec7af41211ee6003bc2058dbdd0ef09860556210bce79f99",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
@@ -1245,16 +1248,21 @@ BASE_PINS = {
     # excluded. The historical blob reproduces 31b927ca… without either,
     # f45d90ea… with Ledger only and 62027d91… with daemon only; the full
     # merged exclusion union must independently equal the current remainder.
-    "server:other definitions": "3f5d52ed2dc46f9001b3c7284ee38116b676a08cc57fcfa9de135f61f7edb31c",
+    # U02 P1c: the three exact scheduler/tag/mutator admissions above are also
+    # excluded in the independent 481c27e derivation; current equality required.
+    "server:other definitions": "3e07269d6b9c4d235fcb849fcbfc4c599d70c6714649ec618198b8562dfef752",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
     "server:algorithm:_node_etch_sync_impl": "84cb4a539d14e183ec00296a51fe96d7a88e99e8c10de3ce5afa97c214d01716",
-    "server:algorithm:log_event": "ba98f0fbc0e8eac249f95373f43fe0947734854102d115fc8e01a1cb0ffdb202",
-    "server:algorithm:_ClientLogger": "0b4fc4a1d4b44c5543ac02094ea7042d72743c06f959a358748bf38d046703ee",
+    "server:algorithm:log_event": "e1bd88bab37af21bb6e0f81892c13739e869cec429dd1216ad9df3e129d42077",
+    "server:algorithm:_ClientLogger": "8627518fd35c567afc3c79dd26f300599251d152512ff9376a8bf9ed89c9e41b",
+    "server:algorithm:_request_nodes_export_cache_refresh_async": "d4a32bc80807ce8afcca8f340779a9cf0a04cc507f604636c512969f9b4fcf88",
+    "server:algorithm:_resolve_mutator_node_id": "692434a0b16da5d8ea7792fbff84210d8c6987d3c09f287ff11ff735e78886f0",
+    "server:algorithm:_resolve_tag_node_id": "8df04dd0d60889a8d2ed96bee96e65bf8714a5776fa2e097c76503c4667ed99b",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
-    "server:algorithm:_mcp_archive_operation_invoker": "61f8a5166a86cb493009ff2a82bfb0804b384328a1e764ca3c342e2c908a9ad0",
+    "server:algorithm:_mcp_archive_operation_invoker": "82b46d835b0129f08d3efaf72849e8060e92eab2f4195a8d218a5f79117bbd2c",
     "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
     "server:algorithm:_handle_materialize_markdown_file": "44e8839b842415d6d49bb6d34ee7f69704fb7164be2acf8161e31cdaf348737f",
@@ -1297,7 +1305,7 @@ BASE_PINS = {
     "server:algorithm:_merge_slice_groups": "e8176ef5c169c1b0d8c4e5f862f9bc74dc8a722d6335a4bba176fc9a6c9e3f95",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "9a89602d98859e61405679a9de5c8a910f4a26ffd3ea55edf034e080b0bc4c3a",
     "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",
-    "server:algorithm:_resolve_generic_node_handle_with_cache": "5e260520689fd03a83d80453ec484cd30c971df4d9839b421a6467cb8766600d",
+    "server:algorithm:_resolve_generic_node_handle_with_cache": "df537aa5c9d04bfbac91e0798392fe352061f02af0a164e6a9eada4009ea66ab",
     "server:algorithm:_system_archives_mount_impl": "4c37022452b686a6f3486f69507db4c7948ec559eeb9be28ac2746f3fbfc5411",
     "server:algorithm:build_lightning_rod_registry": "c1b9e0f24c5cf9f52278bda629d41d11e31356abc8a6c986eb5c541ac5854f59",
     "server:algorithm:build_slice_group_registry": "caf01c7f207ec3ee86784bed7804b8523e42847cf4f0ba6597b75995c9af0b22",

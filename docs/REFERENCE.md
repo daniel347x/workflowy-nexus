@@ -141,7 +141,7 @@ private interface warns and keeps its existing behavior rather than refusing
 startup. There is no shutdown deadline, abort sweep or forced exit. The repair
 activates in a new daemon process, not by updating files under a running one.
 
-### HTTP daemon output and cumulative cache counters
+### HTTP daemon output and cumulative counters
 
 Fixed Start/Restart and native-Windows shim launches create the real base
 interpreter DETACHED, with stdout and stderr on one append-only regular file
@@ -177,6 +177,20 @@ retention sweep is skipped. `LOG_FILE` does not add a second HTTP rotating sink.
 Full stdio and standalone-client legacy file behavior is unchanged; neither
 full stdio nor the shim captures its protocol stdout.
 
+Source-classified routine handle resolutions and create-cache acknowledgements
+are counted without output. Refresh scheduling, successful structured HTTP
+2xx/3xx access records and the verified normal MCP session create/terminate
+sites are DEBUG-only, using the existing resolved `log_level` / `LOG_LEVEL`.
+Both custom loggers and adopted stdlib/FastMCP handlers use that gate before
+rendering. Warnings, exceptions, semantic failures, malformed formats,
+corrections and unknown or moved library sites remain diagnostic. The complete
+refresh counter and protected initialization diagnostics remain KEEP even
+through their existing debug wrapper. No rendered-text or component blacklist
+is applied to native or unknown output. An identified deferred archive-miss
+notice becomes DEBUG-only only after the automatic rerun actually serves an
+archive and returns a successful final outcome; every unconfirmed/failed
+outcome retains the original warning.
+
 `system(verb='cache.counters', params={})` returns every existing cumulative
 counter family and integer field, plus `pid`, `instance_id` and `sampled_at`
 (UTC ISO-8601). It copies the existing counter snapshot exactly once: no tab,
@@ -184,6 +198,17 @@ API call, disk read, refresh, cache warm, family demand or reset. Take before
 and after samples from the **same PID and instance** to calculate deltas;
 restart starts a different interval. `instance_id` is null only outside a
 daemon fixture. `system.ping` retains its no-cache-read behavior.
+
+The sibling `output` contains process/build/policy identity, DEBUG state,
+source/template seen/emitted/debug-muted/cut counts and HTTP/tool traffic.
+These logical decisions are separate from rendered records, stream chunks and
+completed append bytes/LFs. The same off-loop writer incrementally observes a
+fixed regular-file prefix, publishing its offset, as-of, physical bytes/LFs,
+known attribution and unattributed remainder. Native output never waits for
+that observer. Unavailable, stale or unreconciled coverage is explicit, not
+zero or full coverage. This read only copies local state: no file I/O, writer
+fence, fresh-sample wait or broker round trip. Broker output is a separate
+process; final totals require independent file readback after interpreter exit.
 
 ### Logical invocation receipts
 

@@ -340,32 +340,32 @@ _TOOL_PATH_HOST_RULE = (
 #   role=_ClientLogger: compatible typed logging owner,
 #   slice_labels=ra-logging,
 #   kind=ast,
-#   comment=Formats positional or mapping percent arguments once before the existing level prefix and submits component plus severity to the shared output owner; bad formats are diagnostic rather than failures of the calling tool.,
+#   comment=Passes original messages and positional or mapping arguments plus caller/failure metadata to the single P0 decision; real DEBUG gates ordinary detail while warnings exceptions and malformed formats remain diagnostic.,
 # ]
 class _ClientLogger:
-    """Format compatible logging calls once and submit to the shared sink."""
+    """Preserve original arguments and metadata for one shared policy decision."""
 
     def __init__(self, component: str = "SERVER") -> None:
         self._component = component
 
-    def _msg(self, msg: object, args: tuple = ()) -> str:
-        from workflowy_mcp.daemon_output import format_message
-        return format_message(msg, args)
+    def _msg(self, msg: object, args: tuple = (), level: str = "INFO", **kwargs: object) -> None:
+        from workflowy_mcp.daemon_output import emit_logger_call
+        emit_logger_call(msg, args, self._component, level, kwargs, legacy_file=True)
 
     def info(self, msg: object, *args: object, **kwargs: object) -> None:
-        log_event(self._msg(msg, args), self._component, severity="INFO")
+        self._msg(msg, args, "INFO", **kwargs)
 
     def warning(self, msg: object, *args: object, **kwargs: object) -> None:
-        log_event(f"WARNING: {self._msg(msg, args)}", self._component, severity="WARNING")
+        self._msg(msg, args, "WARNING", **kwargs)
 
     def error(self, msg: object, *args: object, **kwargs: object) -> None:
-        log_event(f"ERROR: {self._msg(msg, args)}", self._component, severity="ERROR")
+        self._msg(msg, args, "ERROR", **kwargs)
 
     def debug(self, msg: object, *args: object, **kwargs: object) -> None:
-        log_event(f"DEBUG: {self._msg(msg, args)}", self._component, severity="DEBUG")
+        self._msg(msg, args, "DEBUG", **kwargs)
 
     def exception(self, msg: object, *args: object, **kwargs: object) -> None:
-        log_event(f"EXCEPTION: {self._msg(msg, args)}", self._component, severity="ERROR")
+        self._msg(msg, args, "EXCEPTION", **kwargs)
 
 
 logger = _ClientLogger("SERVER")
@@ -1075,7 +1075,7 @@ async def _recover_nodes_export_refresh_task(task):
 #   role=⚡ _request_nodes_export_cache_refresh_async(reason: str),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
-#   comment=Coalesce reasons fresh-fetch demand and fixed final obligations at one cutoff; retain the actual refresh and its recovery handoff for drain through publication/finalization; acknowledgment is not publication success.,
+#   comment=Coalesces the unchanged refresh obligations and lifetime handoff; scheduling bookkeeping is counted DEBUG-only while actual refresh lifecycle and the protected complete counter remain KEEP.,
 # ]
 async def _request_nodes_export_cache_refresh_async(
     reason: str,
@@ -1099,6 +1099,7 @@ async def _request_nodes_export_cache_refresh_async(
     The actual download/publish work is delegated to the account-scoped
     coherence refresh authority via the worker + client; this coordinator
     remains the event-loop scheduling/coalescing frontend only.
+    Scheduling diagnostics are counted DEBUG decisions, not refresh completion.
     An active daemon controller retains the actual worker through its final
     obligations; the done-callback recovery handoff is registered before that
     lifetime is released. No controller means the original scheduling path.
@@ -1118,6 +1119,7 @@ async def _request_nodes_export_cache_refresh_async(
             f"\U0001F6AB Skipping /nodes-export cache refresh (toggle ON, ~{remaining:.0f}s remaining; "
             f"reason={clean_reason}, source={source})",
             "CACHE_SYNC",
+            source_id="server.cache_refresh.schedule", template_id="cache_refresh.skipped", disposition="debug",
         )
         skipped_result = {
             "success": True,
@@ -1164,6 +1166,7 @@ async def _request_nodes_export_cache_refresh_async(
             log_event(
                 f"Queued coalesced /nodes-export cache refresh (reason={clean_reason}, source={source})",
                 "CACHE_SYNC",
+                source_id="server.cache_refresh.schedule", template_id="cache_refresh.coalesced", disposition="debug",
             )
             return {
                 "success": True,
@@ -1198,6 +1201,7 @@ async def _request_nodes_export_cache_refresh_async(
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
         "CACHE_SYNC",
+        source_id="server.cache_refresh.schedule", template_id="cache_refresh.scheduled", disposition="debug",
     )
     await _emit_nodes_export_cache_status(
         "queued",
@@ -2325,12 +2329,12 @@ def _result_indicates_workflowy_mutation(result: dict[str, Any] | None) -> bool:
 #   role=ƒ log_event(message: str, component: str),
 #   slice_labels=ra-logging,
 #   kind=ast,
-#   comment=Submits one timestamped component/severity record to the sole HTTP canonical owner with no print or independent file append; standalone full stdio retains its legacy best-effort stderr/file behavior through that shared logging entry.,
+#   comment=Forwards the original message arguments and authored or qualified-caller metadata to one P0 format/decision/submission; no independent print append or DEBUG bypass and standalone SERVER routing remains unbound.,
 # ]
-def log_event(message: str, component: str = "SERVER", *, severity: str = "INFO") -> None:
-    """Submit one event to the established HTTP owner or legacy stdio sink."""
+def log_event(message: str, component: str = "SERVER", *, severity: str = "INFO", **metadata: Any) -> None:
+    """Decide/count once through the established owner or unbound legacy route."""
     from workflowy_mcp.daemon_output import emit_event
-    emit_event(message, component, severity=severity, legacy_file=True)
+    emit_event(message, component, severity=severity, legacy_file=True, **metadata)
 
 
 # @beacon[
@@ -2338,10 +2342,10 @@ def log_event(message: str, component: str = "SERVER", *, severity: str = "INFO"
 #   role=_log,
 #   slice_labels=ra-logging,
 #   kind=ast,
-#   comment=Compatibility delegate to log_event and the same sole HTTP output owner; no separate console or file write.,
+#   comment=Compatibility delegate preserves original policy metadata and qualified callers through log_event; no separate console file write or formatting.,
 # ]
 def _log(message: str, component: str = "SERVER") -> None:
-    """Compatibility wrapper; log_event owns the one formatted sink route."""
+    """Compatibility wrapper; the shared decision derives its actual caller."""
     log_event(message, component)
 
 
@@ -16029,6 +16033,7 @@ async def _node_prepend_note_impl(
 #   role=resolve a tag tool's node_id (UUID passthrough, else symbol->UUID),
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
 #   kind=ast,
+#   comment=Keeps the same resolver awaits results and archive-aware misses; normal success narration is counted CUT while real UUID shaves and unknown resolution provenance remain diagnostic.,
 # ]
 async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]":
     """Resolve the ``node_id`` arg of a tag tool to a real Workflowy UUID.
@@ -16042,6 +16047,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
     ``read_text_snippet_by_symbol(..., return_candidates_only=True)``), so there
     is exactly ONE resolver in the codebase and no duplicated matching logic.
 
+    Normal resolution narration is counted silently; corrections remain visible.
     Returns a ``(resolved_uuid, early_return)`` tuple:
       - ``(uuid, None)``  -> proceed: a single concrete UUID to mutate. For a
         UUID-looking input this is the input verbatim (preserving the existing
@@ -16107,12 +16113,17 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 
     resolved = outcome.get("resolved_uuid")
     if resolved:
+        from .client.api_client_nexus import uuid_resolution_was_shave
         via = outcome.get("resolved_via")
         kind = outcome.get("input_kind")
+        ordinary = via in {"uuid", "anchor_point", "symbol"} and not uuid_resolution_was_shave(candidate, outcome)
         log_event(
             f"tag tool: node_id {candidate!r} resolved to UUID {resolved} "
             f"(via={via}, input_kind={kind})",
             "TAG",
+            source_id="server.handle.tag", template_id="handle.resolved" if ordinary else "handle.corrected_or_unknown",
+            disposition="cut" if ordinary else "keep",
+            semantic_failure=outcome.get("success") is False or "error" in outcome,
         )
         return resolved, None
 
@@ -16165,7 +16176,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 #   role=resolve a mutator tool's node handle via the universal resolver (prefer=uuid, symbol allowed),
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_edit_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.,
+#   comment=Shared mutator boundary preserves universal resolution awaits archive-aware misses required/optional semantics and errors; normal UUID/AP/symbol success is counted CUT while UUID shaves unknown provenance and optional AP-miss hints remain KEEP.,
 # ]
 async def _resolve_mutator_node_id(
     node_id: str, *, label: str, required: bool = True, role: str = "handle"
@@ -16178,6 +16189,7 @@ async def _resolve_mutator_node_id(
     friendly no-op dict), a mutator that cannot pin a REQUIRED target RAISES --
     silently mutating nothing while reporting success would be worse than a
     loud failure.
+    Normal success is counted CUT; genuine correction and miss diagnostics KEEP.
 
     ``required`` (default True): the semantics for the two mutator handle kinds.
       * required=True  -- the primary target (node_id). Must resolve to a
@@ -16231,13 +16243,17 @@ async def _resolve_mutator_node_id(
         raise
 
     if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
+        from .client.api_client_nexus import uuid_resolution_was_shave
         resolved = outcome["resolved_uuid"]
-        if resolved != candidate:
-            log_event(
-                f"{label}: node_id {candidate!r} resolved to {resolved} "
-                f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
-                "MUTATOR",
-            )
+        ordinary = outcome.get("resolved_via") in {"uuid", "anchor_point", "symbol"} and not uuid_resolution_was_shave(candidate, outcome)
+        log_event(
+            f"{label}: node_id {candidate!r} resolved to {resolved} "
+            f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
+            "MUTATOR", source_id="server.handle.mutator",
+            template_id="handle.resolved" if ordinary else "handle.corrected_or_unknown",
+            disposition="cut" if ordinary else "keep",
+            semantic_failure=outcome.get("success") is False or "error" in outcome,
+        )
         return resolved
 
     candidates = (outcome or {}).get("candidates") or [] if isinstance(outcome, dict) else []
@@ -16283,7 +16299,7 @@ async def _resolve_mutator_node_id(
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Generic non-symbol boundary keeps an exact live UUID hit suspension-free and awaits heavy identity only for directory-consuming resolution. UUID-first AP fallback ambiguity stops optional pass-through errors archive-aware misses limiter framing and the returned map are unchanged; no account copy or API refresh.,
+#   comment=Generic boundary keeps exact live hits suspension-free and the same resolver/map/miss semantics; normal UUID/AP success is counted CUT while true shaves unknown provenance optional AP hints and all failures remain diagnostic.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
     node_id: str,
@@ -16300,6 +16316,7 @@ async def _resolve_generic_node_handle_with_cache(
     returns ``(resolved_or_original, nodes_by_id)`` so a caller can weld the
     SAME cache snapshot into downstream classification instead of loading
     the cache a second time. The resolver echoes the map it actually used.
+    Normal success narration is counted CUT; corrections and failures KEEP.
 
     Archive Reads U2 (§4.7.2): ``role`` names the slot this handle fills
     (``handle`` | ``parent`` | ``destination``); on a total live miss the
@@ -16345,13 +16362,17 @@ async def _resolve_generic_node_handle_with_cache(
     ) or {}
 
     if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
+        from .client.api_client_nexus import uuid_resolution_was_shave
         resolved = str(outcome["resolved_uuid"])
-        if resolved != candidate:
-            log_event(
-                f"{label}: node handle {candidate!r} resolved to {resolved} "
-                f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
-                "NODE_HANDLE",
-            )
+        ordinary = outcome.get("resolved_via") in {"uuid", "anchor_point"} and not uuid_resolution_was_shave(candidate, outcome)
+        log_event(
+            f"{label}: node handle {candidate!r} resolved to {resolved} "
+            f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
+            "NODE_HANDLE", source_id="server.handle.generic",
+            template_id="handle.resolved" if ordinary else "handle.corrected_or_unknown",
+            disposition="cut" if ordinary else "keep",
+            semantic_failure=outcome.get("success") is False or "error" in outcome,
+        )
         return resolved, nodes_by_id
 
     candidates = (outcome or {}).get("candidates") or [] if isinstance(outcome, dict) else []
@@ -17945,7 +17966,7 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Assembles system health jobs config and the pure cache.counters closure; counters copies the existing families once with PID instance and UTC sample time without a cache boundary refresh traversal or I/O while job cleanup/cancellation retain their shared owners.,
+#   comment=Assembles health/jobs/config and cache.counters; one copied cache snapshot plus sibling local output decisions traffic and cached physical-prefix facts carry process/build identity without file I/O a fence or cache demand; other owners stay unchanged.,
 # ]
 def build_system_registry() -> OperationRegistry:
     """Build the public ``system`` family registry.
@@ -17954,7 +17975,8 @@ def build_system_registry() -> OperationRegistry:
     task lifetime, the additive pending marker and parent-owned inline phase8.
     History cleanup awaits the widget's shared core on the daemon loop.
     Counter samples copy existing cumulative families without cache demand or
-    I/O; PID and instance identify the lifetime to which their deltas belong.
+    I/O; sibling output decisions and cached worker prefixes do not sample disk.
+    PID and instance identify the lifetime to which their deltas belong.
     """
 
     registry = OperationRegistry(
@@ -17978,20 +18000,27 @@ def build_system_registry() -> OperationRegistry:
     #   role=_cache_counters: copied cumulative counters with process identity,
     #   slice_labels=nexus--mcp-api,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Calls the existing locked counters_snapshot exactly once and returns every family and integer field plus PID instance and UTC sample time; no client cache view refresh warm traversal disk read or counter reset.,
+    #   comment=Copies cache families exactly once and adds the local P0 output snapshot with cached worker bytes/LFs coverage and source/traffic counts; no file read writer fence cache demand broker/tab call or reset; PID instance and build identify the lifetime.,
     # ]
     async def _cache_counters(_params: dict[str, Any]) -> dict:
-        """Copy cumulative counters once; a restart starts a different interval."""
+        """Copy cache counters once and local output facts; never request sampling."""
         from datetime import datetime, timezone
         from .cache_index import counters_snapshot
         from .daemon_lifecycle import active_lifecycle
+        from .diagnostic_policy import output_snapshot
 
         counters = counters_snapshot()
         controller = active_lifecycle()
+        output = output_snapshot()
+        identity = controller.identity if controller is not None else None
+        output.update(instance_id=getattr(identity, "instance_id", None),
+                      build={"commit": getattr(identity, "commit", None),
+                             "package_version": getattr(identity, "package_version", None),
+                             "identity_kind": getattr(identity, "identity_kind", None)})
         return {"pid": os.getpid(),
                 "instance_id": controller.identity.instance_id if controller is not None else None,
                 "sampled_at": datetime.now(timezone.utc).isoformat(),
-                "counters": counters}
+                "counters": counters, "output": output}
 
     async def _config_get(params: dict[str, Any]) -> dict:
         return await _system_config_get_impl(params.get("target_tab"))
@@ -18086,12 +18115,12 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="cache.counters",
             cache_backed=False,
-            summary="Read every cumulative cache-counter family with PID, instance identity and a UTC sample time; no refresh or cache demand.",
-            describe_suffix=" Sample before and after an interval for deltas. Do not combine samples across different PIDs or instance IDs; counters are never reset by this read.",
+            summary="Read every cumulative cache-counter family and sibling output decisions/traffic/cached file coverage with PID, instance identity and UTC sample time; no refresh or cache demand.",
+            describe_suffix=" Sample before and after an interval for deltas. Do not combine samples across different PIDs or instance IDs; counters are never reset by this read. Output separates logical seen/emitted/debug-muted/cut records from rendered buffers and completed append bytes/LFs. Physical file totals describe only the observed-through prefix/as-of and disclose unattributed bytes, stale/unavailable coverage and write failures. This read does no file I/O or writer fence and never waits for a fresh sample; final totals require independent post-exit file readback. Broker counters are separate, not aggregated.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema=empty_schema,
-            returns={"type": "object", "description": "pid, instance_id (null only outside a daemon), sampled_at (UTC ISO-8601), and counters containing every copied family/field with original integer values."},
+            returns={"type": "object", "description": "pid, instance_id (null only outside a daemon), sampled_at (UTC ISO-8601), counters with every original copied integer family/field, and output with build/policy/DEBUG/sequence, source/template decisions, HTTP/tool traffic, rendered/appended bytes/LFs and cached fixed-prefix physical totals/coverage/unknowns."},
             examples=({"call": {"verb": "cache.counters", "params": {}}, "note": "Take two samples from the same PID/instance to compute an interval delta."},),
             related=("system.ping", "system.cache.refresh"),
             handler=_cache_counters,
@@ -45447,7 +45476,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE archive operation invoker: classifies and consumes the flag once after existing validation; include reads and the 16 fallback footer verbs await the heavy archive footprint for the pinned live view before the handler. Include and the ONE automatic fallback rerun prepare their derived augmented view as data; the synchronous gate hint and finalizer read installed facts. Flag refusals errors corrections and first-outcome discard keep their existing order and bytes.,
+#   comment=Keeps classification flag consumption first-attempt gate one automatic rerun and final result/effects unchanged; a logging-only D1 scope quiets identified notices only after a successful archive-served final outcome while failures missing overlays and unknown outcomes retain their warning.,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -45464,6 +45493,8 @@ async def _mcp_archive_operation_invoker(
     augmented, and returns only the second outcome (§4.5). Prepare heavy
     archive facts before their synchronous consumers, never for a verb that
     has no footer or include consumer; workers receive the exact view as data.
+    Only D1 diagnostic notices are scoped; successful automatic archive service
+    is confirmed after the final outcome, never inferred from fallback mode.
     """
     from .archive_context import (
         ARCHIVE_MODE_FALLBACK,
@@ -45479,113 +45510,122 @@ async def _mcp_archive_operation_invoker(
         current_operation_cache,
     )
 
-    if not getattr(spec, "cache_backed", False):
-        # No snapshot exists for a non-cache_backed spec: just invoke.
-        return await invoke()
+    from .diagnostic_policy import _ToolOutputScope
 
-    try:
-        mode, reason = _archive_mode_for(spec, normalized_params)
-    except _ArchiveFlagRefusal as exc:
-        # §5.9: the refused combination shapes the universal envelope and
-        # returns BEFORE any handler work (no boundary work, no handler,
-        # no finalizer — the refusal is a validation outcome).
-        return make_error(
-            family=spec.family,
-            operation=spec.canonical_name,
-            code="invalid_parameter_combination",
-            message=str(exc),
-            operation_spec=spec,
-        )
-    # The flag is consumed here; handlers never see it (Unit 3 adds it to
-    # the schemas).
-    normalized_params.pop("include_archives", None)
+    with _ToolOutputScope(spec.canonical_name) as output_scope:
+        if not getattr(spec, "cache_backed", False):
+            # No snapshot exists for a non-cache_backed spec: just invoke.
+            return output_scope.result(await invoke())
 
-    if mode == ARCHIVE_MODE_INCLUDE or (
-        mode == ARCHIVE_MODE_FALLBACK and spec.canonical_name in _ARCHIVE_FLAG_VERBS
-    ):
-        live_view = pinned_view()
-        get_archive_store().ensure_loaded()
-        await index_facts_async(live_view, "archive")
+        try:
+            mode, reason = _archive_mode_for(spec, normalized_params)
+        except _ArchiveFlagRefusal as exc:
+            # §5.9: the refused combination shapes the universal envelope and
+            # returns BEFORE any handler work (no boundary work, no handler,
+            # no finalizer — the refusal is a validation outcome).
+            return output_scope.result(make_error(
+                family=spec.family,
+                operation=spec.canonical_name,
+                code="invalid_parameter_combination",
+                message=str(exc),
+                operation_spec=spec,
+            ))
+        # The flag is consumed here; handlers never see it (Unit 3 adds it to
+        # the schemas).
+        normalized_params.pop("include_archives", None)
 
-    if mode == ARCHIVE_MODE_INCLUDE:
-        snapshot = current_operation_cache()
-        overlay = get_archive_store().overlay_for(snapshot.view)
-        if overlay is None:
-            # Nothing visible: run exactly as mode none/reason flag —
-            # byte-identical, no footer either (§4.3.3).
+        if mode == ARCHIVE_MODE_INCLUDE or (
+            mode == ARCHIVE_MODE_FALLBACK and spec.canonical_name in _ARCHIVE_FLAG_VERBS
+        ):
+            live_view = pinned_view()
+            get_archive_store().ensure_loaded()
+            await index_facts_async(live_view, "archive")
+
+        if mode == ARCHIVE_MODE_INCLUDE:
+            snapshot = current_operation_cache()
+            overlay = get_archive_store().overlay_for(snapshot.view)
+            if overlay is None:
+                # Nothing visible: run exactly as mode none/reason flag —
+                # byte-identical, no footer either (§4.3.3).
+                context = ArchiveOperationContext(
+                    mode=ARCHIVE_MODE_NONE,
+                    reason="flag",
+                    overlay=None,
+                    state=ArchiveOperationState(),
+                    operation=spec.canonical_name,
+                )
+                with archive_operation_scope(context):
+                    return output_scope.result(await invoke())
             context = ArchiveOperationContext(
-                mode=ARCHIVE_MODE_NONE,
+                mode=ARCHIVE_MODE_INCLUDE,
                 reason="flag",
-                overlay=None,
+                overlay=overlay,
                 state=ArchiveOperationState(),
                 operation=spec.canonical_name,
             )
-            with archive_operation_scope(context):
-                return await invoke()
-        context = ArchiveOperationContext(
-            mode=ARCHIVE_MODE_INCLUDE,
-            reason="flag",
-            overlay=overlay,
-            state=ArchiveOperationState(),
-            operation=spec.canonical_name,
-        )
-        augmented = overlay.augmented_view
-        await index_facts_async(augmented, "archive")
-        with archive_operation_scope(context, view=augmented):
-            return await invoke()
+            augmented = overlay.augmented_view
+            await index_facts_async(augmented, "archive")
+            with archive_operation_scope(context, view=augmented):
+                return output_scope.result(await invoke())
 
-    if mode == ARCHIVE_MODE_FALLBACK:
-        state = ArchiveOperationState()
+        if mode == ARCHIVE_MODE_FALLBACK:
+            from .diagnostic_policy import archive_notice_scope, _outcome_kind
+
+            with archive_notice_scope() as notice_scope:
+                state = ArchiveOperationState()
+                context = ArchiveOperationContext(
+                    mode=ARCHIVE_MODE_FALLBACK,
+                    reason=reason,
+                    overlay=None,
+                    state=state,
+                    operation=spec.canonical_name,
+                )
+                first_outcome: Any = None
+                first_error: "BaseException | None" = None
+                try:
+                    with archive_operation_scope(context):
+                        first_outcome = await invoke()
+                except Exception as exc:  # noqa: BLE001 - the re-run decision comes first
+                    first_error = exc
+                if not state.rerun_requested:
+                    if first_error is not None:
+                        raise first_error
+                    return output_scope.result(first_outcome)
+                snapshot = current_operation_cache()
+                overlay = get_archive_store().overlay_for(snapshot.view)
+                if overlay is None:
+                    # The archive vanished between the gate and now: the first
+                    # outcome stands unchanged (§4.5 step 1).
+                    if first_error is not None:
+                        raise first_error
+                    return output_scope.result(first_outcome)
+                from .handle_corrections import reset_handle_corrections
+
+                reset_handle_corrections()
+                rerun_context = ArchiveOperationContext(
+                    mode=ARCHIVE_MODE_INCLUDE,
+                    reason="automatic",
+                    overlay=overlay,
+                    state=ArchiveOperationState(),
+                    operation=spec.canonical_name,
+                )
+                augmented = overlay.augmented_view
+                await index_facts_async(augmented, "archive")
+                with archive_operation_scope(rerun_context, view=augmented):
+                    outcome = await invoke()
+                notice_scope.resolve(confirmed_successful_fallback=(
+                    bool(rerun_context.state.served) and _outcome_kind(outcome) == "success"))
+                return output_scope.result(outcome)
+
         context = ArchiveOperationContext(
-            mode=ARCHIVE_MODE_FALLBACK,
+            mode=ARCHIVE_MODE_NONE,
             reason=reason,
             overlay=None,
-            state=state,
-            operation=spec.canonical_name,
-        )
-        first_outcome: Any = None
-        first_error: "BaseException | None" = None
-        try:
-            with archive_operation_scope(context):
-                first_outcome = await invoke()
-        except Exception as exc:  # noqa: BLE001 - the re-run decision comes first
-            first_error = exc
-        if not state.rerun_requested:
-            if first_error is not None:
-                raise first_error
-            return first_outcome
-        snapshot = current_operation_cache()
-        overlay = get_archive_store().overlay_for(snapshot.view)
-        if overlay is None:
-            # The archive vanished between the gate and now: the first
-            # outcome stands unchanged (§4.5 step 1).
-            if first_error is not None:
-                raise first_error
-            return first_outcome
-        from .handle_corrections import reset_handle_corrections
-
-        reset_handle_corrections()
-        rerun_context = ArchiveOperationContext(
-            mode=ARCHIVE_MODE_INCLUDE,
-            reason="automatic",
-            overlay=overlay,
             state=ArchiveOperationState(),
             operation=spec.canonical_name,
         )
-        augmented = overlay.augmented_view
-        await index_facts_async(augmented, "archive")
-        with archive_operation_scope(rerun_context, view=augmented):
-            return await invoke()
-
-    context = ArchiveOperationContext(
-        mode=ARCHIVE_MODE_NONE,
-        reason=reason,
-        overlay=None,
-        state=ArchiveOperationState(),
-        operation=spec.canonical_name,
-    )
-    with archive_operation_scope(context):
-        return await invoke()
+        with archive_operation_scope(context):
+            return output_scope.result(await invoke())
 
 
 # @beacon[

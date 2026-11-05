@@ -39,12 +39,13 @@ in its parent's state. Concurrent/nested scopes cannot resolve each other.
 
 The lock protects decisions/counters/binding, never sink execution. No await,
 queue, rate limit or cap is used. Emitted counts mean emission decisions, not
-successful physical writes. File observation is explicitly unavailable until
-the existing facade worker supplies it in the later integration.
+successful physical writes. Only the existing facade worker publishes cached
+fixed-prefix file observations; public reads never sample a file or wait.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from datetime import datetime, timezone
 import os
 import sys
 import threading
+import time
 
 
 POLICY_VERSION = 1
@@ -61,6 +63,9 @@ _debug_enabled = False
 _sequence = 0
 _sample_sequence = 0
 _counts: dict[str, dict[str, dict[str, int]]] = {}
+_output_state = None
+_http_traffic: dict[str, dict[str, int]] = {}
+_tool_traffic: dict[str, dict[str, int]] = {}
 _archive_scope: ContextVar[_ArchiveNoticeScope | None] = ContextVar(
     "diagnostic_archive_notice_scope", default=None)
 _levels = {"NOTSET": 0, "DEBUG": 10, "INFO": 20, "WARNING": 30,
@@ -70,11 +75,13 @@ _levels = {"NOTSET": 0, "DEBUG": 10, "INFO": 20, "WARNING": 30,
 
 @dataclass(frozen=True)
 class DiagnosticMessage:
-    """Add failure metadata without expanding the frozen record_event API."""
+    """Failure metadata and an already-rendered traceback suffix, not new API args."""
 
     message: object
     exception: bool = False
     semantic_failure: bool = False
+    suffix: str = ""
+    legacy_file: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,7 @@ class DiagnosticRecord:
     semantic_failure: bool
     format_error: bool
     sequence: int
+    legacy_file: bool | None = None
 
 
 def _set_debug_from_log_level(log_level) -> None:
@@ -156,24 +164,77 @@ def _empty_counts():
     return {"seen": 0, "emitted": 0, "debug_muted": 0, "cut": 0}
 
 
+def _record_http_traffic(method, status):
+    """Count only verified structured access records; unknown is explicit."""
+    with _lock:
+        row = _http_traffic.setdefault(method or "unknown", {})
+        key = str(status) if status is not None else "unknown"
+        row[key] = row.get(key, 0) + 1
+
+
+def _outcome_kind(result):
+    """Use existing structured failure signals, never classify rendered text."""
+    if isinstance(result, dict):
+        if (result.get("success") is False or "error" in result
+                or result.get("isError") is True or result.get("resolved") is False):
+            return "error"
+        return "success"
+    if isinstance(result, str) and result:
+        return "success"
+    return "unknown"
+
+
+class _ToolOutputScope:
+    """Logging-only outcome counter; returns the exact original object."""
+    def __init__(self, operation):
+        self.operation, self.kind = operation, "unknown"
+
+    def __enter__(self):
+        return self
+
+    def result(self, value):
+        self.kind = _outcome_kind(value)
+        return value
+
+    def __exit__(self, exc_type, exc, tb):
+        with _lock:
+            row = _tool_traffic.setdefault(self.operation, {"seen": 0, "success": 0, "error": 0, "raised": 0, "unknown": 0})
+            row["seen"] += 1
+            row["raised" if exc_type is not None else self.kind] += 1
+        return False
+
+
+def _publish_output_state(state):
+    """Only the existing facade worker publishes its cached fixed-prefix facts."""
+    global _output_state
+    with _lock:
+        _output_state = copy.deepcopy(state)
+
+
 # @beacon[
 #   id=diagnostic-policy@record_event,
 #   role=source-authored diagnostic decision and counting entry point,
 #   slice_labels=ra-logging,
 #   kind=ast,
-#   comment=Counts every authored source/template decision once and preserves warnings exceptions semantic failures malformed formats and unknown events; submits once to the explicit owner or the unchanged legacy route without a facade dependency.,
+#   comment=Counts every authored source/template decision once formats original arguments once then adds any traceback suffix; warnings exceptions semantic failures malformed formats and unknowns always reach the explicit owner or unchanged unbound route.,
 # ]
 def record_event(message, *, source_id, template_id=None, severity='INFO',
                  disposition='keep', component='SERVER', args=()):
-    """Decide/count once; format once; never classify by rendered text."""
+    """Decide/count and format once; traceback suffixes cannot consume arguments."""
     global _sequence
     exception = isinstance(message, BaseException)
     semantic_failure = False
+    legacy_file = None
     if isinstance(message, DiagnosticMessage):
         exception = bool(message.exception) or isinstance(message.message, BaseException)
         semantic_failure = bool(message.semantic_failure)
+        suffix = message.suffix
+        legacy_file = message.legacy_file
         message = message.message
+    else:
+        suffix = ""
     text, format_error = _format_message(message, args)
+    text += suffix
     source_id = str(source_id) if source_id else "unattributed"
     template_id = str(template_id) if template_id else "unattributed"
     level = _levels.get(severity.upper()) if isinstance(severity, str) else severity
@@ -194,7 +255,7 @@ def record_event(message, *, source_id, template_id=None, severity='INFO',
     if decision == "emitted":
         record = DiagnosticRecord(text, source_id, template_id, severity, disposition,
                                   component, exception, semantic_failure,
-                                  format_error, sequence)
+                                  format_error, sequence, legacy_file)
         if sink is None:
             _emit_unbound(record)
         else:
@@ -209,7 +270,7 @@ def _emit_unbound(record: DiagnosticRecord) -> None:
     else:
         line = f"[{timestamp}] 🗡️ [{record.component}] {record.message}"
     print(line, file=sys.stderr, flush=True)
-    if record.component in {"CLIENT", "CLIENT_DEBUG"}:
+    if record.component in {"CLIENT", "CLIENT_DEBUG"} or record.legacy_file is False:
         return
     try:
         from .broker_protocol import ensure_log_dir, server_log_file, broker_log_file
@@ -223,8 +284,15 @@ def _emit_unbound(record: DiagnosticRecord) -> None:
         pass
 
 
+# @beacon[
+#   id=diagnostic-policy@output-snapshot,
+#   role=output_snapshot: local copied process output observability,
+#   slice_labels=ra-logging,nexus--mcp-api,
+#   kind=ast,
+#   comment=Copies source/template decisions traffic and the existing worker's fixed-prefix byte/LF attribution with explicit unknown stale and unavailable coverage; no sink file cache broker call or fresh-sampling wait.,
+# ]
 def output_snapshot():
-    """Copy local process counters only; never query a cache, file or sink."""
+    """Copy decisions/traffic and cached worker facts, never query a file or sink."""
     global _sample_sequence
     with _lock:
         sources = {source: {template: dict(row) for template, row in templates.items()}
@@ -237,7 +305,7 @@ def output_snapshot():
                     if template == "unattributed":
                         unattributed[key] += value
         _sample_sequence += 1
-        return {"pid": os.getpid(), "policy_version": POLICY_VERSION,
+        result = {"pid": os.getpid(), "policy_version": POLICY_VERSION,
                 "sampled_at": datetime.now(timezone.utc).isoformat(),
                 "sequence": _sequence, "sample_sequence": _sample_sequence,
                 "debug_enabled": _debug_enabled, "sources": sources,
@@ -246,8 +314,20 @@ def output_snapshot():
                                      "lf_count": None, "observed_through": None,
                                      "sampled_at": None, "coverage_fraction": None,
                                      "attributed_bytes": None, "attributed_lfs": None,
-                                     "unattributed_bytes": None, "unattributed_lfs": None,
-                                     "write_failures": None}}
+                                      "unattributed_bytes": None, "unattributed_lfs": None,
+                                      "write_failures": None}}
+        result["http_traffic"] = copy.deepcopy(_http_traffic)
+        result["tool_traffic"] = copy.deepcopy(_tool_traffic)
+        result["managed_output"] = None
+        result["broker"] = "separate process; not sampled"
+        if _output_state is not None:
+            state = copy.deepcopy(_output_state)
+            sampled = state.pop("monotonic_sample", None)
+            result.update(state)
+            observation = result["file_observation"]
+            observation["stale"] = (observation.get("status") != "available"
+                                    or sampled is None or time.monotonic() - sampled > 1.0)
+        return result
 
 
 def _execution_owner():

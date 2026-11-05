@@ -18,6 +18,7 @@ import types
 import pytest
 
 from workflowy_mcp import daemon_output as output
+from workflowy_mcp import diagnostic_policy as policy
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def owner_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKFLOWY_LOG_DIR", str(tmp_path / "legacy"))
     monkeypatch.setenv("WORKFLOWY_FILE_LOGGING", "0")
+    monkeypatch.setattr(policy, "_sink", output._submit_policy_record)
+    monkeypatch.setattr(policy, "_counts", {})
+    monkeypatch.setattr(policy, "_output_state", None)
     owners = []
 
     def make(**kwargs):
@@ -47,7 +51,8 @@ def logger_owners(relative):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names = {"log_event", "_log", "_ClientLogger"}
     nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    namespace = {"datetime": datetime, "sys": sys}
+    namespace = {"datetime": datetime, "sys": sys, "Any": object,
+                 "__name__": "workflowy_mcp.server" if "server.py" in relative else "workflowy_mcp.client.api_client_core"}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
@@ -56,6 +61,7 @@ def logger_owners(relative):
 @pytest.mark.parametrize("method,prefix", [("info", ""), ("warning", "WARNING: "), ("error", "ERROR: "),
                                           ("debug", "DEBUG: "), ("exception", "EXCEPTION: ")])
 def test_both_typed_loggers_format_arguments_once(relative, method, prefix, owner_factory, monkeypatch):
+    monkeypatch.setattr(policy, "_debug_enabled", True)
     owner = owner_factory()
     monkeypatch.setattr(output, "_owner", owner)
     namespace = logger_owners(relative)
@@ -84,6 +90,7 @@ def test_bad_message_string_and_repr_are_diagnostic_not_tool_errors():
 
 
 def test_both_events_submit_component_and_severity_once(monkeypatch):
+    monkeypatch.setattr(policy, "_sink", output._submit_policy_record)
     records = []
     class Ingress:
         def submit(self, data, channel, **metadata):
