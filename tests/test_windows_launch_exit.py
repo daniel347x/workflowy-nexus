@@ -122,6 +122,7 @@ def test_public_start_wrapper_restores_private_environment_after_registration():
     public = branch.index("scripts\\Start-WorkflowyNexusDaemon.ps1", readback)
     assert registration < restore < readback < public
     assert '8765,8766' in branch[readback:public]
+    assert 'exit `$LASTEXITCODE' in branch[public:]
 
 
 # @beacon[

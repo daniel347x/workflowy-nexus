@@ -128,6 +128,7 @@ foreach(`$name in `$values.Keys){`$observed[`$name]=[Environment]::GetEnvironmen
 [IO.File]::WriteAllText('$readback',(`$observed|ConvertTo-Json))
 if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private fixture endpoint was not restored before public Start'}
 & '$((Join-Path $SourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1').Replace("'","''"))' -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'
+exit `$LASTEXITCODE
 "@
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-Start-wrapper-before-execution'
         $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) -WorkingDirectory $venv -Scratch $Scratch -Phase 'start-caller'
@@ -165,6 +166,9 @@ if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private fixture
     # target handle and perform the same observation before releasing anything.
     if(-not $firstChecked) {throw 'caller completed before the actual busy-exit/held-descendant witness'}
     $callerCode=Read-ExitCode $callerHandle
+    [IO.File]::WriteAllText((Join-Path $Scratch 'caller-exit.json'),(@{
+        pid=$caller.pid;creation_filetime=$caller.creation_filetime;image=$caller.executable;
+        exit_code=$callerCode;actual_handle_observation=$true}|ConvertTo-Json))
     Assert ($callerCode -eq $(if($Mode -eq 'start'){1}else{0})) 'unexpected actual caller exit'
     $shimObserved=$false
     if($Mode -eq 'shim') {
