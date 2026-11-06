@@ -12,15 +12,19 @@ Startup loads the corpus in a joined data worker; ordinary discovery stays
 lazy and change-driven (Axiom 17): ``ensure_loaded`` lists the folder and
 stats each entry on every call, parses a file only when its
  ``(mtime_ns, size)`` changed or it is new, and drops vanished files.  No
-TTL, no background thread, no on-disk index.  The store holds everything in
-memory; it writes ONLY the daemon's ``archive_folder.json`` memory and —
-through the mount verb — the one sanctioned ``mount_parent_id`` edit, both
-never touching archive ``nodes``.
+TTL or reload timer. Its one derived SQLite catalog, beside
+``archive_folder.json`` in the runtime folder, keeps reduced unit facts and
+append-only AP-core memory. Only a missing or damaged catalog builds in a
+background data worker. The resident corpus remains until the load-by-unit
+migration. Only the mount verb makes the sanctioned ``mount_parent_id`` archive
+edit; the catalog never writes archive files or stores notes.
 """
 
 from __future__ import annotations
 
 import json
+import hashlib
+import logging
 import os
 import threading
 import time
@@ -421,8 +425,10 @@ def _archive_nest(flat_nodes: "list[dict[str, Any]]") -> "list[dict[str, Any]]":
 _ARCHIVE_NEST_ETCH: Any = None
 
 
-def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: str) -> dict:
+def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: str, sha256=None) -> dict:
     return {
+        "_catalog_fact": {"path": path, "name": name, "size": size, "mtime_ns": mtime_ns,
+                          "sha256": sha256, "state": "unreadable", "reason": reason},
         "path": path,
         "name": name,
         "mtime_ns": mtime_ns,
@@ -453,17 +459,20 @@ def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: s
 #   role=📦 ArchiveStore,
 #   slice_labels=nexus--archives,ra-workflowy-cache,
 #   kind=ast,
-#   comment=THE one archive store: discovers files on every access and parses changed files only through node_archive outside its install mutex. The carried archive family owns id-only visibility planting chains and lookup directories per view and corpus generation; the ONE overlay slot holds decorated records and its derived augmented view. Live-first/newest-export precedence planting and all-readable AP reservations stay unchanged. Inventory lists every file; only the existing mount writer changes archive bytes. No TTL background reload or second overlay cache.,
+#   comment=THE one archive store: its existing listing and format parser feed one lazy SQLite catalog with durable core memory and a memory-first background build. Resident facts and the ONE overlay slot retain live-first/newest-export planting and all-readable AP reservations until their migrations. Only the mount writer changes archive bytes; no TTL reload or second store.,
 # ]
 class ArchiveStore:
-    """One parsed corpus, carried footprints, and one decorated-overlay slot."""
+    """One parsed corpus, lazy derived catalog, and decorated-overlay slot."""
 
     def __init__(
         self,
         *,
         folder_provider: "Callable[[], str] | None" = None,
+        catalog_path: "str | os.PathLike | None" = None,
     ) -> None:
         self._folder_provider = folder_provider or read_remembered_archive_folder
+        self._catalog_path = catalog_path
+        self._catalog = None
         self._mutex = threading.Lock()
         # Parsed documents keyed by absolute path as listed.
         self._parsed: "dict[str, dict[str, Any]]" = {}
@@ -477,6 +486,38 @@ class ArchiveStore:
         # per-file decoration state). Every composition replaces it, even
         # when zero records need re-decoration; no predecessor is retained.
         self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None, dict] | None" = None
+
+    @property
+    def catalog(self):
+        """The ONE lazy catalog; tests can inject its path independently."""
+        with self._mutex:
+            if self._catalog is None:
+                from .archive_catalog import ArchiveCatalog
+
+                self._catalog = ArchiveCatalog(self, self._catalog_path)
+            return self._catalog
+
+    # @beacon[
+    #   id=archive-store@sync-catalog,
+    #   role=ArchiveStore.sync_catalog: startup catalog-only pass,
+    #   slice_labels=nexus--archives,
+    #   kind=ast,
+    #   comment=Opens the one lazy catalog and feeds its startup pass through the existing folder lister without loading resident records; startup schedules a missing/damaged build only after its old corpus load finishes.,
+    # ]
+    def sync_catalog(self):
+        """Startup's catalog-only pass, before the unchanged resident load.
+
+        Uses the same lister as ensure_loaded, without loading the corpus.
+        A new catalog publishes memory first; its build is scheduled by the
+        startup owner after load_archive_facts has finished.
+        """
+        catalog = self.catalog
+        catalog.open()
+        folder = str(self._folder_provider() or "").strip()
+        listed = self._list_folder(folder) if folder else {}
+        catalog.sync({} if isinstance(listed, str) else listed, folder=folder,
+                     reason=listed if isinstance(listed, str) else None)
+        return catalog
 
     # -- loading -----------------------------------------------------------
 
@@ -494,7 +535,9 @@ class ArchiveStore:
         or read makes the folder ``unreadable`` with the reason. Discovery,
         parsing and core composition are outside the mutex; only a complete
         generation is installed under it. Duplicate concurrent parses are
-        benign: the first installation wins.
+        benign: the first installation wins. The very same listing and only
+        parses performed in this call feed the derived catalog; cached resident
+        documents never substitute for E6/startup re-verification.
         """
         with self._mutex:
             generation = self._store_generation
@@ -507,6 +550,7 @@ class ArchiveStore:
         listed = self._list_folder(folder_value) if folder_value else {}
         reason = listed if isinstance(listed, str) else None
         parsed: "dict[str, dict[str, Any]]" = {}
+        catalog_facts = {}
         signature = None
         if folder_value and reason is None:
             signature = tuple(sorted(listed.keys()))
@@ -522,6 +566,9 @@ class ArchiveStore:
                     continue
                 changed = True
                 item = self._parse_file(path, name, mtime_ns, size)
+                fact = item.pop("_catalog_fact", None)
+                if fact is not None:
+                    catalog_facts[path] = fact
                 item["records_by_id"] = {
                     str(record.get("id")): record
                     for record in (item.get("document") or {}).get("nodes", ())
@@ -536,6 +583,9 @@ class ArchiveStore:
         else:
             changed = bool(previous)
         cores = self._rebuild_all_cores(parsed) if changed else None
+        if folder_value or self._catalog is not None:
+            self.catalog.sync({} if reason else listed, folder=folder_value,
+                              reused=catalog_facts, reason=reason)
         with self._mutex:
             if self._store_generation != generation:
                 return
@@ -593,7 +643,10 @@ class ArchiveStore:
         self, path: str, name: str, mtime_ns: int, size: int
     ) -> "dict[str, Any]":
         """Read one file's bytes at once and parse it through the ONE format
-        authority.  Any refusal makes the file ``unreadable`` (§4.1.1)."""
+        authority. Any refusal makes the file ``unreadable`` (§4.1.1).
+        Reduce catalog facts while the raw hash and full vault payload still
+        exist; the caller consumes that transient reduction in this call only.
+        """
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
@@ -608,7 +661,7 @@ class ArchiveStore:
             mount_parent_id = archive_mount_parent(block)
         except Exception as exc:  # noqa: BLE001 - any refusal is the unreadable state
             reason = str(exc) if isinstance(exc, ArchiveError) else f"{type(exc).__name__}: {exc}"
-            return _unreadable_parsed(path, name, mtime_ns, size, reason)
+            return _unreadable_parsed(path, name, mtime_ns, size, reason, hashlib.sha256(data).hexdigest())
         nodes = document["nodes"]
         source_parent_id = block.get("source_parent_id")
         if not isinstance(source_parent_id, str):
@@ -637,6 +690,12 @@ class ArchiveStore:
             "visible_ids": (),
             "visible_records": (),
         }
+        from .archive_catalog import reduce_document
+
+        parsed["_catalog_fact"] = reduce_document(
+            document, path=path, name=name, mtime_ns=mtime_ns, size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
         if scope == "vault":
             # Skipped files keep only their block and their cores; their
             # records are dropped from memory after classification (E23).
@@ -1176,8 +1235,9 @@ class ArchiveStore:
         in place, UNVERIFIED — §5.11).  Raises ``FileNotFoundError`` /
         ``OSError`` from the store's own parsed state when the file is gone
         or unwritable; refuses nothing else (the caller owns the §5.11
-        refusal checks).  The next ``ensure_loaded`` sees the changed
-        ``(mtime_ns, size)`` and re-parses.
+        refusal checks). After a verified write its already verified document
+        and read-back bytes update the catalog in one generation. The next
+        ``ensure_loaded`` still refreshes the resident corpus as before.
         """
         self.ensure_loaded()
         with self._mutex:
@@ -1206,6 +1266,12 @@ class ArchiveStore:
         atomic_write_text(path, serialized)
         with open(path, "rb") as handle:
             read_back = handle.read()
+        if read_back == serialized.encode("utf-8"):
+            try:
+                if not self.catalog.install_written_file(path, new_document, read_back, os.stat(path)):
+                    logging.getLogger(__name__).warning("Archive mount verified; catalog update deferred: %s", path)
+            except Exception as exc:  # the verified archive remains authoritative
+                logging.getLogger(__name__).warning("Archive mount verified; catalog update failed: %s", exc)
         return {
             "path": path,
             "mount_parent_id": parent_id,

@@ -198,7 +198,13 @@ ARCHIVES_LIST_SUMMARY = (
     "folder option, which the daemon remembers (reads need no tab). An "
     "archive is ACTIVE once its exported root is gone from Workflowy "
     "(deleted, and the cache has seen it); while the root still lives it is "
-    "DORMANT and never read; whole-vault exports are SKIPPED. Archives "
+    "DORMANT and never read; whole-vault exports are SKIPPED. "
+    "A catalog in the daemon's runtime folder (archive_catalog.sqlite3) indexes "
+    "every archive file: its units, every archived node with its parent and "
+    "AP-ID, and every AP-ID an archive has ever carried, which stays reserved "
+    "even after its file is moved, damaged or deleted. It is kept current from "
+    "the folder and rebuilt from the files whenever it is missing or damaged; "
+    "the file always wins, and archives.list shows its state. Archives "
     "answer two ways, both read-only: (1) automatically, any read whose "
     "handle (an AP-ID, a UUID or its 8-hex segment, every handle in a list) "
     "finds nothing in live Workflowy is answered from the active archives, "
@@ -222,7 +228,8 @@ ARCHIVES_LIST_SUMMARY = (
     "archives: beacon (symbols are live only), node.export, output_file, "
     "push_to_modal, the GUI. New AP-IDs never reuse an archived AP-ID. "
     "States: active · orphaned · dormant · superseded (shadowed by a newer "
-    "archive) · skipped (whole vault) · unreadable (with the reason)."
+    "archive) · skipped (whole vault) · unreadable (with the reason) "
+    "· missing (the file is gone; its AP-IDs stay reserved)."
 )
 
 
@@ -433,7 +440,8 @@ def archives_inventory_header(
     ``counts`` carries the six state counts (active, orphaned, dormant,
     superseded, skipped, unreadable); ``folder`` is the remembered folder
     value or "" (rendered ``(none configured)``); ``learned_at`` the memory
-    file's timestamp or None (rendered ``never``).
+    file's timestamp or None (rendered ``never``). Catalog and missing counts
+    are separate additions; they never change these six-state header bytes.
     """
 
     return (
@@ -447,3 +455,35 @@ def archives_inventory_header(
         f" · {int(counts.get('skipped', 0))} skipped"
         f" · {int(counts.get('unreadable', 0))} unreadable"
     )
+
+
+def archives_catalog_line(status):
+    """W1-U1's additive catalog line, gaps and most recent write failure."""
+    state = status["status"]
+    if state == "building":
+        progress = status.get("progress", {})
+        line = f"📇 Catalog: building ({progress.get('done', 0)} of {progress.get('total', 0)} files)"
+    elif state == "failed":
+        line = f"📇 Catalog: failed: {status.get('reason', '')}"
+    else:
+        counts = status["counts"]
+        memory = status["memory"]
+        line = (
+            f"📇 Catalog: {state} · generation {status['generation']}"
+            f" · {sum(counts['files'].values())} file(s) · {sum(counts['units'].values())} unit(s)"
+            f" · {counts['records']} record(s) · {counts['cores']} AP core(s) reserved"
+            f" · memory since {memory['memory_started_at']}{' (carried)' if memory['memory_carried'] else ''}"
+            f" · listed {status['listing']['listed_at'] or 'never'}"
+        )
+    memory = status.get("memory", {})
+    if memory.get("gaps"):
+        line += " · gaps: " + "; ".join(f"{gap['file']} ({gap['reason']})" for gap in memory["gaps"])
+    if memory and not memory.get("memory_carried"):
+        line += " · " + memory["report"]
+    failure = status.get("last_write_failed")
+    if failure:
+        line += f" · last write failed {failure['at']}: {failure['reason']}"
+    folder = status.get("folder_state", {})
+    if folder.get("reason"):
+        line += f" · folder: {folder['reason']}"
+    return line

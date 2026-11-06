@@ -10150,12 +10150,12 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 # @beacon[
 #   id=auto-beacon@lifespan-30n8,
 #   role=⚡ lifespan(_app: FastMCP),
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--archives,
 #   kind=ast,
-#   comment=Takes the lifetime writer guard and prepares the warm archive view before job pumps. A drained marker keeps admission STARTING while one coalesced full refresh settles then is consumed even on failure; operator and shim exits retain existing work probes broker and client teardown ordering.,
+#   comment=Takes the lifetime writer guard then opens/passes the catalog before the warm resident archive load and schedules any build afterward without blocking startup. A drained marker keeps admission STARTING through one coalesced refresh; existing work probes broker and client teardown ordering remain unchanged.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Guard startup, refresh once after a planned drain, and join accepted work."""
+    """Guard startup, prepare catalog/corpus, and preserve planned-drain joins."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
@@ -10224,10 +10224,14 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
 
     # One joined data step, not a spawned operation: capture on the loop and
     # hand the warm-started view to I1's empty-Context worker mechanism.
-    from .archive_store import load_archive_facts
+    from .archive_store import get_archive_store, load_archive_facts
     from .cache_index import _data_worker
     archive_started = time.perf_counter()
+    archive_catalog = None
     try:
+        # Catalog-only open/pass precedes the resident load. A missing catalog
+        # publishes memory generation 1 but must not parse beside that load.
+        archive_catalog = await _data_worker(get_archive_store().sync_catalog)
         archive_view, _archive_dirty = _client._capture_view_and_dirty()
         await _data_worker(load_archive_facts, archive_view)
     except Exception as exc:  # noqa: BLE001 - reads still compose on demand
@@ -10237,6 +10241,8 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
             f"Archive startup load and footprint composed in {(time.perf_counter() - archive_started) * 1000:.1f} ms",
             "LIFESPAN",
         )
+    if archive_catalog is not None:
+        archive_catalog.start_background_build()
 
     await _mark_abandoned_carto_tasks_at_startup()
 
@@ -17346,7 +17352,7 @@ async def _node_export_impl(
 #   id=server@write_node_export_archive,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=The output_file half of node.export: one pure cache read that builds the workflowy-nexus-archive document through the format authority, verifies it BEFORE the write (parse-back plus value-for-value comparison with the pinned view), writes it atomically through the ONE durable text writer, then reads the file back and demands byte identity. verified:true is Dan's signal that deleting the source is safe -- every refusal keeps the destination untouched, and a read-back mismatch reports the file UNVERIFIED (left in place, never trusted). No refresh, no Workflowy write, no cache/journal/epoch publication.,
+#   comment=The output_file half of node.export builds and pre-verifies through the format authority then atomically writes and demands byte-identical read-back. An admitted file attempts its catalog install from those verified bytes before the unchanged acknowledgment; catalog failure warns but never refuses the export. No refresh Workflowy write or cache/journal/epoch publication.,
 # ]
 def _write_node_export_archive(
     client,
@@ -17364,7 +17370,9 @@ def _write_node_export_archive(
     epoch publication, no mutation of anything the pinned view owns.  A
     failure before the write leaves the destination untouched; a post-write
     read-back mismatch reports the file UNVERIFIED (it stays in place and
-    is never grounds for deleting the source).
+    is never grounds for deleting the source). Admitted archive files attempt
+    their catalog install from the verified bytes before the unchanged ack;
+    catalog failure logs a warning, never an export refusal.
     """
     from datetime import timezone
 
@@ -17465,6 +17473,17 @@ def _write_node_export_archive(
         )
 
     # S16: the acknowledgement -- small, and never the nodes.
+    # The catalog is derived: no second parse and no new export refusal.
+    try:
+        from .archive_store import get_archive_store
+
+        installed = get_archive_store().catalog.install_written_file(
+            path_resolution.resolved, document, written, Path(path_resolution.resolved).stat(),
+        )
+        if installed is False:
+            log_event("Archive export verified; catalog install deferred to the next listing pass", "WARN")
+    except Exception as exc:  # noqa: BLE001 - export verification is unchanged
+        log_event(f"Archive export verified; catalog install failed: {exc}", "WARN")
     return {
         "success": True,
         "output_file": requested_output_file,
@@ -17693,17 +17712,17 @@ async def _archives_settings_pull_once() -> None:
 #   role=⚡ _system_archives_list_impl(detail),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=system.archives.list (§U3.2 D4, §5.12): EVERY *.json in the archive folder as one row with exactly one state and its reason — active / orphaned / dormant / superseded / skipped (whole vault) / unreadable — via the ONE store inventory (which classifies per live generation and lists everything even when nothing is visible, unlike the overlay). One zero-wait settings read when a tab is connected (remembering the reported folder), else the remembered value; it NEVER waits for a tab. detail=compact (default): §5.12's one header line + one line per file; detail=full: the folder/folder_source/learned_at/files dict. The summary is §5.7 — the canonical doctrine.,
+#   comment=system.archives.list retains the store's six-state inventory and exact header/rows plus one catalog status line and missing-file reservation rows. Full detail adds catalog and missing fields. One zero-wait settings read when connected else remembered folder; no tab wait and no reader migration.,
 # ]
 async def _system_archives_list_impl(detail: str = "compact") -> Any:
-    """The archive inventory (``system.archives.list``)."""
+    """The unchanged resident inventory plus catalog status and missing rows."""
 
     from .archive_store import (
         get_archive_store,
         read_remembered_archive_folder,
         remembered_archive_folder_learned_at,
     )
-    from .archive_texts import archives_inventory_header
+    from .archive_texts import archives_catalog_line, archives_inventory_header
 
     if detail not in ("compact", "full", None):
         return make_error(
@@ -17721,6 +17740,14 @@ async def _system_archives_list_impl(detail: str = "compact") -> Any:
         counts[entry.state] = counts.get(entry.state, 0) + 1
     folder = read_remembered_archive_folder()
     learned_at = remembered_archive_folder_learned_at()
+    from .archive_catalog import CatalogFailed, CatalogNotReady
+
+    try:
+        with store.catalog.read_decision() as decision:
+            catalog = decision.status()
+            missing = _archives_missing_rows(decision, catalog)
+    except (CatalogFailed, CatalogNotReady):
+        catalog, missing = store.catalog.status(), []
     if detail == "full":
         return {
             "success": True,
@@ -17728,11 +17755,31 @@ async def _system_archives_list_impl(detail: str = "compact") -> Any:
             "folder_source": "remembered (the GLIMPSE extension's Archive folder option)",
             "learned_at": learned_at,
             "files": [_archives_inventory_row_dict(entry) for entry in entries],
+            "catalog": catalog,
+            "missing": missing,
         }
-    lines = [archives_inventory_header(folder, learned_at, counts)]
+    lines = [archives_inventory_header(folder, learned_at, counts), archives_catalog_line(catalog)]
     for entry in entries:
         lines.append(_archives_inventory_row_text(entry))
+    for row in missing:
+        lines.append(f"{row['file']} · missing · last seen {row['last_seen_at']} · {row['reserved_core_count']} AP core(s) stay reserved")
     return "\n".join(lines)
+
+
+def _archives_missing_rows(catalog, status):
+    """Additional missing-file rows, not part of the resident six-state list."""
+    if status["status"] != "ready":
+        return []
+    from .archive_catalog import CatalogFailed, CatalogNotReady
+
+    try:
+        inventory = catalog.inventory()
+    except (CatalogNotReady, CatalogFailed):
+        return []
+    return [{"file": row["name"], "state": "missing",
+             "last_seen_at": row["verified_at"] or row["first_seen_at"],
+             "reserved_core_count": row["reserved_core_count"]}
+            for row in inventory["files"] if row["state"] == "missing"]
 
 
 def _archives_mount_error(message: str) -> dict:

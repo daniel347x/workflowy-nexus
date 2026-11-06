@@ -122,6 +122,58 @@ def _wire_server(monkeypatch, client):
     monkeypatch.setattr(server, "get_client", lambda: client)
 
 
+@async_test
+async def test_catalog_install_before_ack_no_second_parse_and_failure_ack_unchanged(tmp_path, monkeypatch):
+    """U1 T3/F5: export remains verified even when its derived install fails."""
+    from datetime import datetime, timezone
+    from workflowy_mcp.archive_store import ArchiveStore, set_archive_store_for_tests
+
+    nodes = [dict(row) for row in BASE_NODES]
+    nodes[0]["name"] = "[ap:EXPORT1] alpha"
+    client = _make_lineage_etch_client(tmp_path, monkeypatch, nodes=nodes)
+    _wire_server(monkeypatch, client)
+    folder = tmp_path / "archives"
+    folder.mkdir()
+    store = ArchiveStore(folder_provider=lambda: str(folder), catalog_path=tmp_path / "catalog" / "archive_catalog.sqlite3")
+    catalog = store.sync_catalog()
+    catalog.build_in_background()
+    set_archive_store_for_tests(store)
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(server, "datetime", FixedDatetime)
+    def no_parse(*args, **kwargs):
+        raise AssertionError("export install re-parsed its verified document")
+    monkeypatch.setattr(store, "_parse_file", no_parse)
+    destination = folder / "sub.json"
+    try:
+        async with cache_operation_boundary(client, "catalog-export"):
+            good = await server._node_export_impl("A", output_file=str(destination))
+            assert good["verified"]
+            assert catalog.by_core("EXPORT1")["reserved"]
+            assert catalog.inventory()["units"][0]["record_count"] == 4
+            install = catalog.install_written_file
+            def fail(*args, **kwargs):
+                raise OSError("F5 after verified export before install")
+            monkeypatch.setattr(catalog, "install_written_file", fail)
+            failed = await server._node_export_impl("A", output_file=str(destination))
+            assert failed == good
+            pending = folder / "pending.json"
+            assert (await server._node_export_impl("A", output_file=str(pending)))["verified"]
+            assert {row["name"] for row in catalog.inventory()["files"]} == {"sub.json"}
+            monkeypatch.setattr(catalog, "install_written_file", install)
+            outside = tmp_path / "outside.json"
+            assert (await server._node_export_impl("A", output_file=str(outside)))["verified"]
+            assert {row["name"] for row in catalog.inventory()["files"]} == {"sub.json"}
+        monkeypatch.undo()
+        store.sync_catalog()
+        assert {row["name"] for row in catalog.inventory()["files"]} == {"sub.json", "pending.json"}
+    finally:
+        catalog.close()
+        set_archive_store_for_tests(None)
+
+
 # ---------------------------------------------------------------------------
 # T16 · In-band unchanged (compatibility lock)
 # ---------------------------------------------------------------------------

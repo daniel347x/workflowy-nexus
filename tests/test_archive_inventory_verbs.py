@@ -120,7 +120,8 @@ def inv_env(tmp_path, monkeypatch):
     # unreadable: not an archive at all.
     (tmp_path / "arch-broken.json").write_text("{not json", encoding="utf-8")
 
-    store = ArchiveStore(folder_provider=lambda: str(tmp_path))
+    store = ArchiveStore(folder_provider=lambda: str(tmp_path),
+                         catalog_path=tmp_path / "catalog-runtime" / "archive_catalog.sqlite3")
     set_archive_store_for_tests(store)
     client = object.__new__(server.WorkFlowyClient)
     make_boundary_capable(
@@ -225,6 +226,29 @@ def test_list_full_shape(inv_env):
     assert row["scope"] == "subtree"
     assert row["planted_under"].startswith(LIVE_PARENT[:8])
     assert row["mount_parent_id"] is None
+
+
+def test_catalog_line_full_fields_and_missing_additions(inv_env):
+    """U1 T9 keeps the six-state header/rows, adding only catalog evidence."""
+    store = inv_env["store"]
+    cat = store.sync_catalog()
+    assert "📇 Catalog: building" in _run_system(inv_env, "archives.list", {})
+    cat.build_in_background()
+    before = _run_system(inv_env, "archives.list", {})
+    assert before.splitlines()[1].startswith("📇 Catalog: ready · generation 2")
+    before_full = _run_system(inv_env, "archives.list", {"detail": "full"})
+    assert before_full["catalog"]["status"] == "ready"
+    assert before_full["missing"] == []
+    (inv_env["tmp_path"] / "arch-active.json").unlink()
+    after = _run_system(inv_env, "archives.list", {})
+    assert "arch-active.json · missing · last seen" in after
+    assert "4 file(s):" in after.splitlines()[0]
+    full = _run_system(inv_env, "archives.list", {"detail": "full"})
+    assert full["missing"][0]["file"] == "arch-active.json"
+    unchanged_before = [line for line in before.splitlines()[2:] if not line.startswith("arch-active.json")]
+    unchanged_after = [line for line in after.splitlines()[2:] if " · missing · " not in line]
+    assert unchanged_after == unchanged_before
+    cat.close()
 
 
 def test_list_works_with_no_tab(inv_env):

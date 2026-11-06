@@ -168,10 +168,15 @@ def test_t15_atomic_write_json_delegates_and_one_loop_exists():
     # CUT-2B removed the quarantine/sentinel sites; JR1 now delegates config's
     # replacement to governance's existing primitive rather than adding a site.
     expected_owners = [
+        # U1's catalog/sidecar aside publication is not a durable text writer
+        # or another replace retry loop. Archive documents still use the one
+        # shared writer above; only the derived SQLite file is renamed here.
+        "workflowy_mcp/archive_catalog.py",
+        "workflowy_mcp/archive_catalog.py",
         "workflowy_mcp/carto_job_governance.py",
         "workflowy_mcp/coherence/journal_store.py",
         "workflowy_mcp/server.py",
     ]
     assert [owner for owner, _ in hits] == expected_owners, (
-        f"expected exactly three owned os.replace( sites, found {hits}"
+        f"expected the five owned os.replace( sites, found {hits}"
     )
