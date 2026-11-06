@@ -1,5 +1,43 @@
 <# TEST ONLY. Reuses the existing isolated deployment, station and custody.
    Product Start/shim and their child flags/argv/handles are never substituted. #>
+function Invoke-NexusGraphCallerRequest {
+    $request=Join-Path $Scratch 'graph-caller-request.json'
+    $created=Join-Path $Scratch 'graph-caller-created.json'
+    if((Test-Path -LiteralPath $request) -and -not (Test-Path -LiteralPath $created)) {
+        $r=Get-Content -LiteralPath $request -Raw|ConvertFrom-Json
+        $source=[NexusFixtureNative]::OpenProcess(0x1040,$false,[int]$r.owner.pid)
+        Assert ($source -ne [IntPtr]::Zero) 'cannot open exact fixture handle owner'
+        try {
+            Assert ([NexusFixtureNative]::Created($source) -eq [long]$r.owner.creation_filetime) 'fixture owner birth changed'
+            Assert ([NexusFixtureNative]::Image($source) -ieq $r.owner.executable) 'fixture owner image changed'
+            $placement=Open-NexusFixtureContainedDesktop $Scratch
+            [long[]]$copied=@()
+            $native=[NexusGraphCaller]::Create($source,[long[]]$r.handles,[string]$r.app,[string]$r.command,
+                [string]$r.environment,[string]$r.cwd,$placement.record.qualified,[ref]$copied)
+            $script:NexusGraphCallerPending=$native
+            $global:NexusFixtureOwnedHandles[[int]$native.pid]=$native.process
+            [long]$birth=0;[long]$exited=0;[long]$kernel=0;[long]$user=0
+            Assert ([NexusFixtureNative]::GetProcessTimes($native.process,[ref]$birth,[ref]$exited,[ref]$kernel,[ref]$user)) 'caller times unavailable'
+            Assert ($user -eq 0) 'fixture caller executed before custody'
+            $record=@{pid=$native.pid;creation_filetime=$birth;executable=[NexusFixtureNative]::Image($native.process);
+                parent_pid=$PID;phase='graph-caller';before_resume=$true;primary_thread_id=$native.tid;
+                user_cpu_100ns=$user;source_root=$SourceRoot;job_name=$env:NEXUS_FIXTURE_JOB_NAME;
+                inherited_handles=$copied;spawn_kind='test-only packaged caller from existing PowerShell controller'}
+            Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+            [IO.File]::WriteAllText(($created+'.tmp'),($record|ConvertTo-Json -Depth 10))
+            [IO.File]::Move(($created+'.tmp'),$created)
+        } finally {$null=[NexusFixtureNative]::CloseHandle($source)}
+    }
+    if((Get-Variable NexusGraphCallerPending -Scope Script -ErrorAction SilentlyContinue) -and
+        (Test-Path -LiteralPath (Join-Path $Scratch 'graph-caller-resume'))) {
+        $n=$script:NexusGraphCallerPending
+        $null=Write-NexusFixtureStationPrecheck $Scratch 'graph-caller' $n.pid ([NexusFixtureNative]::Created($n.process)) ([NexusFixtureNative]::Image($n.process))
+        Assert ([NexusFixtureNative]::ResumeThread($n.thread) -ne [uint32]::MaxValue) 'fixture caller resume failed'
+        $null=[NexusFixtureNative]::CloseHandle($n.thread)
+        Remove-Variable NexusGraphCallerPending -Scope Script
+    }
+}
+
 function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$GraphCase) {
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-guard'),'no contention in the new graph cells')
     $env:D2_GRAPH_CASE=$GraphCase
@@ -7,6 +45,9 @@ function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$Gr
     $env:D2_GRAPH_DEPLOYMENTS=$DeploymentRoot
     $env:D2_GRAPH_PWSH=Join-Path $PSHOME 'pwsh.exe'
     if($GraphCase -eq 'hold-start') {
+        $nativeSource=Join-Path $SourceRoot 'tests\windows_launch_graph_caller.cs'
+        Write-NexusFixtureArtifact $nativeSource 'graph-caller-CSharp-before-compilation'
+        Add-Type -Path $nativeSource
         $private=@{}
         foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
         $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
@@ -31,6 +72,7 @@ exit `$LASTEXITCODE
     $handle=$global:NexusFixtureOwnedHandles[[int]$driver.pid]
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while([NexusFixtureNative]::WaitForSingleObject($handle,0) -eq 258) {
+        if($GraphCase -eq 'hold-start'){Invoke-NexusGraphCallerRequest}
         Update-ExitTargets
         foreach($target in $targets) {
             if(Test-Path -LiteralPath (Join-Path $Scratch "target-$($target.pid).inspected")) {

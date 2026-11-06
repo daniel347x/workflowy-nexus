@@ -22,6 +22,8 @@ from windows_launch_exit_fixture import await_file, write_json
 PROGRESS = b'U02-GRAPH-NATIVE\x00\xff\n'
 MANAGED = b'U02-GRAPH-MANAGED\n'
 PLANT = b'U02-GRAPH-HEALTHY-FILE\n'
+DIAGNOSTICS = {name: ('U02-GRAPH-DIAGNOSTIC-' + name).encode() for name in
+    ('root', 'retained', 'last_resort', 'rich', 'warning', 'asyncio', 'thread', 'unraisable', 'policy_keep')}
 
 
 def private_environment():
@@ -104,9 +106,15 @@ def compare_objects(record, sentinels):
         assert actual['creation_filetime'] == record['creation_filetime']
         assert actual['executable'].casefold() == record['executable'].casefold()
         rows = process_handles(process)
+        local_types = {row['handle']: row['object_type_index'] for row in process_handles(kernel.GetCurrentProcess())}
+        sentinel_types = {name: local_types[handle] for name, handle in sentinels.items()}
         matches = {name: [] for name in sentinels}
         errors = []
+        different_types = []
         for row in rows:
+            if row['object_type_index'] not in sentinel_types.values():
+                different_types.append(row['handle'])
+                continue
             duplicate = w.HANDLE()
             if not kernel.DuplicateHandle(process, row['handle'], kernel.GetCurrentProcess(),
                                           ctypes.byref(duplicate), 0, False, 2):
@@ -119,6 +127,7 @@ def compare_objects(record, sentinels):
             finally:
                 kernel.CloseHandle(duplicate)
         return {'identity': actual, 'handles': rows, 'matches': matches, 'errors': errors,
+                'sentinel_types': sentinel_types, 'different_object_types': different_types,
                 'object_comparison': 'CompareObjectHandles; no pipe-name query', 'qpc': time.perf_counter()}
     finally:
         kernel.CloseHandle(process)
@@ -194,6 +203,27 @@ def wait_exit(handle, budget=120):
     return code.value
 
 
+def packaged_caller(command, environment, inherited):
+    """Ask the existing packaged controller to create only its test caller."""
+    import subprocess
+    from windows_launch_file_fixture import snapshot
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    owner = target_record(os.getpid())
+    block = '\0'.join(f'{key}={value}' for key, value in sorted(environment.items(), key=lambda item: item[0].upper())) + '\0\0'
+    line = subprocess.list2cmdline(command)
+    write_json(root / 'graph-caller-request.json', {'owner': owner, 'app': command[0], 'command': line,
+        'environment': block, 'cwd': os.getcwd(), 'handles': inherited, 'product_target': False})
+    await_file(root / 'graph-caller-created.json')
+    record = json.loads((root / 'graph-caller-created.json').read_text(encoding='utf-8-sig'))
+    observed = snapshot(record['pid'], record['creation_filetime'], record['executable'], root / 'graph-caller-initial.json')
+    assert observed['command'] == line and observed['environment_sha256'] == hashlib.sha256(block.encode('utf-16-le')).hexdigest()
+    assert observed['std_slots'] == dict(zip(('stdin', 'stdout', 'stderr'), record['inherited_handles'][:3]))
+    handle = api().OpenProcess(0x101000, False, record['pid'])
+    assert handle and identity(handle, record['pid'])['creation_filetime'] == record['creation_filetime']
+    (root / 'graph-caller-resume').write_text('complete initial command/environment/slots readback retained')
+    return handle, record
+
+
 def target_record(pid):
     root = Path(os.environ['D2_EXIT_CASE_ROOT'])
     paths = list((root / 'process-records').glob(f'{pid}-*.json'))
@@ -201,14 +231,23 @@ def target_record(pid):
     return json.loads(paths[0].read_text(encoding='utf-8-sig'))
 
 
+# @beacon[
+#   id=windows-launch-graph@diagnostic-routes,
+#   role=install: deferred real diagnostic route and policy observations,
+#   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
+#   kind=ast,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; actual root lastResort Rich warning asyncio thread unraisable and source-policy routes retain distinct byte markers and copied counters while blocked callers and a stopped viewer remain independent.,
+# ]
 def install():
-    """Add the isolated diagnostic tool only after the ordinary server import."""
+    """Observe selected real diagnostic routes, never replace a diagnostic hook."""
     if os.environ.get('D2_EXIT_MODE') != 'graph' or getattr(install, '_done', False):
         return
     install._done = True
     if 'http' not in sys.argv:
         return
     from windows_fixture_runtime import native_console_placement, native_output_inventory
+    import logging
+    retained = logging.StreamHandler(sys.stderr)
     import windows_fixture_hooks
     original = windows_fixture_hooks.configure
 
@@ -218,10 +257,43 @@ def install():
         @server.mcp.tool(name='d2_graph_progress')
         async def progress() -> dict:
             from workflowy_mcp.daemon_output import current_output_owner
+            from workflowy_mcp.diagnostic_policy import record_event, output_snapshot
+            import warnings
+            from rich.console import Console
             os.write(1, PROGRESS)
             owner = current_output_owner()
             owner.submit(MANAGED, source_id='fixture.graph', template_id='managed')
+            messages = {name: value.decode() for name, value in DIAGNOSTICS.items()}
+            logging.getLogger().warning(messages['root'])
+            retained.handle(logging.LogRecord('fixture.retained', logging.WARNING, __file__, 1, messages['retained'], (), None))
+            logging.lastResort.handle(logging.LogRecord('fixture.lastResort', logging.WARNING, __file__, 1, messages['last_resort'], (), None))
+            Console(file=sys.stderr, force_terminal=False, color_system=None).print(messages['rich'], markup=False, highlight=False)
+            with warnings.catch_warnings():
+                warnings.simplefilter('always')
+                warnings.warn(messages['warning'], UserWarning)
+            asyncio.get_running_loop().call_exception_handler({'message': messages['asyncio'], 'exception': RuntimeError('fixture asyncio detail')})
+
+            def failed_thread():
+                raise RuntimeError(messages['thread'])
+
+            thread = threading.Thread(target=failed_thread, name='u02-fixture-exception')
+            thread.start()
+            await asyncio.to_thread(thread.join)
+
+            class Unraisable:
+                def __del__(self):
+                    raise RuntimeError(messages['unraisable'])
+
+            unraisable = Unraisable()
+            del unraisable
+            record_event('U02-GRAPH-CUT', source_id='fixture.graph.policy', template_id='cut', disposition='cut')
+            record_event('U02-GRAPH-DEBUG', source_id='fixture.graph.policy', template_id='debug', disposition='debug')
+            record_event(messages['policy_keep'], source_id='fixture.graph.policy', template_id='keep', severity='WARNING')
             await asyncio.to_thread(owner.drain)
+            sample = output_snapshot()
+            write_json(lane / f'diagnostics-{os.getpid()}.json', {'sample': sample,
+                'expected_occurrences': {name: 1 for name in DIAGNOSTICS}, 'expected_cut_bytes': 0,
+                'expected_debug_bytes': 0, 'retained_handler_before_adoption': True})
             return {'pid': os.getpid(), 'placement': native_console_placement(),
                     'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
 
@@ -320,9 +392,13 @@ def hold_case(kind):
     threads, readers, caller_handle, viewer_handle = [], [], None, None
     fill_results = [{}, {}]
     try:
-        caller_handle, caller_record = owned_process(command, environment=environment, handles=list(sentinels.values()),
-            stdin=msvcrt.get_osfhandle(null), stdout=sentinels['caller_stdout'], stderr=sentinels['caller_stderr'],
-            flags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-caller')
+        if kind == 'hold-start':
+            caller_handle, caller_record = packaged_caller(command, environment,
+                [msvcrt.get_osfhandle(null), sentinels['caller_stdout'], sentinels['caller_stderr'], *sentinels.values()])
+        else:
+            caller_handle, caller_record = owned_process(command, environment=environment, handles=list(sentinels.values()),
+                stdin=msvcrt.get_osfhandle(null), stdout=sentinels['caller_stdout'], stderr=sentinels['caller_stderr'],
+                flags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-caller')
         deadline = time.monotonic() + 120
         while not list(root.glob('target-*.ready.json')):
             assert time.monotonic() < deadline
@@ -519,6 +595,8 @@ def verify_graph(root):
     excluded = json.loads((root / 'target-excluded-objects.json').read_text())
     expected = {'event', 'mutex', 'guard', 'extra_pipe', 'caller_stdout', 'caller_stderr'}
     assert set(inherited['matches']) == set(excluded['matches']) == expected
+    assert set(inherited['sentinel_types']) == set(excluded['sentinel_types']) == expected
+    assert inherited['sentinel_types'] == excluded['sentinel_types']
     assert all(inherited['matches'].values()) and not any(excluded['matches'].values()) and not excluded['errors']
     target = outcome['target']
     assert excluded['identity']['creation_filetime'] == target['creation_filetime']
@@ -535,9 +613,27 @@ def verify_graph(root):
                f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
     for marker in markers:
         assert data.count(marker) == 1
+    diagnostics = json.loads((root / f"diagnostics-{target['pid']}.json").read_text())
+    assert diagnostics['retained_handler_before_adoption']
+    assert set(diagnostics['expected_occurrences']) == set(DIAGNOSTICS)
+    diagnostic_rows = []
+    for name, marker in DIAGNOSTICS.items():
+        assert diagnostics['expected_occurrences'][name] == 1 and data.count(marker) == 1, (name, data.count(marker))
+        lines = [line for line in data.splitlines(keepends=True) if marker in line]
+        diagnostic_rows.append({'route': name, 'marker_hex': marker.hex(), 'expected': 1, 'actual': data.count(marker),
+            'matched_lines_hex': [line.hex() for line in lines], 'matched_line_bytes': sum(map(len, lines)),
+            'matched_physical_lfs': sum(line.count(b'\n') for line in lines),
+            'matched_lines_sha256': hashlib.sha256(b''.join(lines)).hexdigest()})
+    assert data.count(b'U02-GRAPH-CUT') == 0 and data.count(b'U02-GRAPH-DEBUG') == 0
+    sample = diagnostics['sample']
+    assert not sample['debug_enabled']
+    decisions = sample['sources']['fixture.graph.policy']
+    for template, decision in [('cut', 'cut'), ('debug', 'debug_muted'), ('keep', 'emitted')]:
+        assert decisions[template]['seen'] == 1 and decisions[template][decision] == 1
     return {'case': case, 'pid': target['pid'], 'actual_exit': 0, 'bytes': len(data),
         'lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
         'markers': [{'hex': marker.hex(), 'bytes': len(marker), 'lfs': marker.count(b'\n'),
                      'expected': 1, 'actual': data.count(marker)} for marker in markers],
         'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
+        'diagnostics': diagnostic_rows, 'policy': decisions, 'cached_prefix': sample['file_observation'],
         'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}

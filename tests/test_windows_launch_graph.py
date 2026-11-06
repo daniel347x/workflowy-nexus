@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_graph_fixture import MANAGED, PLANT, PROGRESS, no_console_oracle, verify_graph
+from windows_launch_graph_fixture import DIAGNOSTICS, MANAGED, PLANT, PROGRESS, no_console_oracle, verify_graph
 
 
 def synthetic_graph(root, case='hold-start'):
@@ -26,12 +26,17 @@ def synthetic_graph(root, case='hold-start'):
     names = ('event', 'mutex', 'guard', 'extra_pipe', 'caller_stdout', 'caller_stderr')
     for name, included in [('caller-inherited-objects', True), ('target-excluded-objects', False)]:
         (root / (name + '.json')).write_text(json.dumps({'identity': target, 'errors': [],
-            'matches': {name: [20] if included else [] for name in names}}))
+            'matches': {name: [20] if included else [] for name in names}, 'sentinel_types': {name: 42 for name in names}}))
     (root / 'target-10.ready.json').write_text(json.dumps({'console_oracles': oracle,
         'channels': {'stdout': {'file_id_hex': 'file'}, 'stderr': {'file_id_hex': 'file'}},
         'read_lifetime_handles': [3], 'delete_file_error': 32}))
     (root / 'late-10.json').write_text(json.dumps({'console_oracles': oracle, 'entered': True, 'managed_retired': True}))
-    (root / 'canonical-10.bin').write_bytes(PROGRESS + MANAGED + b'U02-EXIT-FIRST-OUT:10\nU02-EXIT-FIRST-ERR:10\nU02-EXIT-LATE:10\n')
+    (root / 'canonical-10.bin').write_bytes(PROGRESS + MANAGED + b'U02-EXIT-FIRST-OUT:10\nU02-EXIT-FIRST-ERR:10\nU02-EXIT-LATE:10\n'
+        + b'\n'.join(DIAGNOSTICS.values()) + b'\n')
+    (root / 'diagnostics-10.json').write_text(json.dumps({'retained_handler_before_adoption': True,
+        'expected_occurrences': {name: 1 for name in DIAGNOSTICS}, 'sample': {'debug_enabled': False, 'file_observation': {},
+        'sources': {'fixture.graph.policy': {name: {'seen': 1, decision: 1}
+            for name, decision in [('cut', 'cut'), ('debug', 'debug_muted'), ('keep', 'emitted')]}}}}))
 
 
 @pytest.mark.parametrize('case', ['hold-start', 'hold-shim'])
@@ -97,6 +102,23 @@ def test_graph_bootstrap_restores_private_environment_and_waits_for_inspection()
     assert registration < restore < public
     assert '8765,8766' in source[restore:public]
     assert '.inspected' in source and '.go' in source
+
+
+@pytest.mark.parametrize('fault', ['lost-rich', 'duplicate-last-resort', 'debug-leak', 'lost-warning', 'lost-counter'])
+def test_graph_diagnostic_oracle_rejects_missing_and_extra_routes(tmp_path, fault):
+    synthetic_graph(tmp_path)
+    if fault == 'lost-counter':
+        path = tmp_path / 'diagnostics-10.json'; row = json.loads(path.read_text())
+        row['sample']['sources']['fixture.graph.policy']['cut']['seen'] = 0
+        path.write_text(json.dumps(row))
+    else:
+        path = tmp_path / 'canonical-10.bin';data = path.read_bytes()
+        if fault == 'debug-leak': data += b'U02-GRAPH-DEBUG\n'
+        elif fault == 'duplicate-last-resort': data += DIAGNOSTICS['last_resort']
+        else: data = data.replace(DIAGNOSTICS['rich' if fault == 'lost-rich' else 'warning'], b'')
+        path.write_bytes(data)
+    with pytest.raises(AssertionError):
+        verify_graph(tmp_path)
 
 
 # @beacon[
