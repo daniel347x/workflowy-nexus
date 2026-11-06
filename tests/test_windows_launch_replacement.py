@@ -23,7 +23,7 @@ def synthetic_replacement(root):
         'old_venv': 'old', 'new_venv': 'new', 'old_overlay': 'old-source', 'new_overlay': 'new-source'})
     stdout = b'{"jsonrpc":"2.0"}\n' * 3
     (root / 'shim.stdout.bin').write_bytes(stdout)
-    save('protocol-result', {'shim_exit_code': 0, 'messages': 3, 'stdout_bytes': len(stdout),
+    save('protocol-result', {'shim_exit_code': 0, 'messages': 3, 'ping_replies': [{'result': {}}], 'stdout_bytes': len(stdout),
         'stdout_sha256': hashlib.sha256(stdout).hexdigest()})
     save('replacement-outcome', {'old_exit': 0, 'new_exit': 0, 'old_actual_handle': 42, 'new_actual_handle': 43,
         'old_snapshot': {'pid': 10, 'instance_id': 'old', 'daemon': {'commit': 'a' * 40}},
@@ -98,7 +98,7 @@ def test_replacement_constructor_keeps_own_install_and_stale_selection_distinct(
     assert "Start-NexusHiddenFixtureProcess -Executable $Python" in controller
     assert "[IO.File]::WriteAllText($selection,($oldRecord|ConvertTo-Json))" in controller
     assert "[old_python, '-m', 'workflowy_mcp', '--transport', 'http']" in driver
-    assert "shim_driver()" in driver
+    assert "shim_driver(retry_not_sent=True)" in driver
     assert "protocol(sys.executable)" in driver
     assert "replacement-body-draining" in driver and "replacement-finalizer-enter" in driver
     assert "old.poll() is None" in driver
@@ -125,6 +125,17 @@ def test_exited_identity_uses_retained_times_and_previously_observed_image(monke
     assert exited_identity(42, record) == {**record, 'exit_filetime': 200}
     with pytest.raises(AssertionError):
         exited_identity(42, {**record, 'creation_filetime': 101})
+
+
+@pytest.mark.parametrize('field,value', [(None, None), ('code', 'upstream_outcome_unknown'),
+    ('outcome', 'unknown'), ('retryable', False), ('isError', False)])
+def test_native_protocol_retry_requires_explicit_typed_not_sent(field, value):
+    from windows_launch_exit_fixture import is_not_sent_restarting
+    row = {'result': {'isError': True, 'structuredContent': {'error': {
+        'code': 'restarting', 'outcome': 'not_sent', 'retryable': True}}}}
+    if field == 'isError': row['result'][field] = value
+    elif field: row['result']['structuredContent']['error'][field] = value
+    assert is_not_sent_restarting(row) is (field is None)
 
 
 # @beacon[

@@ -327,9 +327,9 @@ def held_child():
 #   role=shim_driver: actual native shim or full-stdio protocol client,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Runs the actual own-venv shim or explicit full-stdio entry with private MCP pipes inside containment; preserves every stdout byte and requires initialize catalog and ping replies with no diagnostics; EOF ends full stdio normally while the shim's daemon is separately drained through its actual handle.,
+#   comment=Runs the actual own-venv shim or full-stdio entry with private protocol pipes and exact stdout; replacement callers may explicitly retry only typed restarting not-sent after observing real readiness while retaining every refused reply; EOF and actual daemon drain remain separate.,
 # ]
-def shim_driver(transport="shim"):
+def shim_driver(transport="shim", *, retry_not_sent=False):
     """A native protocol client, not an HTTP output capture or product starter."""
     import subprocess
     case = Path(os.environ["D2_EXIT_CASE_ROOT"])
@@ -376,10 +376,20 @@ def shim_driver(transport="shim"):
             request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             catalog = reply(2)
             assert catalog["result"]["tools"]
-            request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "system", "arguments": {"verb": "ping", "params": {}}}})
-            ping = reply(3)
-            assert not ping["result"].get("isError"), ping
+            ping_replies = []
+            while True:
+                call_id = 3 + len(ping_replies)
+                request({"jsonrpc": "2.0", "id": call_id, "method": "tools/call", "params": {
+                    "name": "system", "arguments": {"verb": "ping", "params": {}}}})
+                ping = reply(call_id)
+                ping_replies.append(ping)
+                if not ping["result"].get("isError"):
+                    break
+                assert retry_not_sent and is_not_sent_restarting(ping), ping
+                # This is the TEST client's explicit safe not-sent retry, not a
+                # shim replay, new product delay or suppression of the reply.
+                from windows_launch_graph_fixture import wait_ready
+                wait_ready()
         finally:
             child.stdin.close()
         remainder = child.stdout.read()
@@ -394,9 +404,17 @@ def shim_driver(transport="shim"):
             "shim_launcher_pid": child.pid if transport == 'shim' else None, "shim_exit_code": code,
             "protocol_target_pid": child.pid, "transport": transport,
             "initialized": initialized, "catalog_size": len(catalog["result"]["tools"]), "ping": ping,
+            "ping_replies": ping_replies, "safe_not_sent_retries": len(ping_replies) - 1,
             "stdout_bytes": len(output), "stdout_lfs": output.count(b"\n"),
             "stdout_sha256": hashlib.sha256(output).hexdigest(), "messages": len(messages),
         })
+
+
+def is_not_sent_restarting(reply):
+    result = reply.get('result', {})
+    error = result.get('structuredContent', {}).get('error', {})
+    return (result.get('isError') is True and error.get('code') == 'restarting'
+        and error.get('outcome') == 'not_sent' and error.get('retryable') is True)
 
 
 def verify_exit_case(root):

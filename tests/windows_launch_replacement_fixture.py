@@ -134,7 +134,7 @@ def protocol(python):
     """Use the existing native stdio client and unchanged actual shim entry."""
     from windows_launch_exit_fixture import shim_driver
     assert sys.executable.casefold() == python.casefold()
-    shim_driver()
+    shim_driver(retry_not_sent=True)
 
 
 def exited_identity(handle, recorded):
@@ -283,7 +283,10 @@ def verify_replacement(root):
             'sha256': hashlib.sha256(data).hexdigest(), 'markers': marker_rows})
     protocol_row = json.loads((root / 'protocol-result.json').read_text())
     stdout = (root / 'shim.stdout.bin').read_bytes()
-    assert protocol_row['shim_exit_code'] == 0 and protocol_row['messages'] == 3
+    from windows_launch_exit_fixture import is_not_sent_restarting
+    assert protocol_row['shim_exit_code'] == 0 and protocol_row['messages'] == 2 + len(protocol_row['ping_replies'])
+    assert all(is_not_sent_restarting(reply) for reply in protocol_row['ping_replies'][:-1])
+    assert not protocol_row['ping_replies'][-1]['result'].get('isError')
     assert len(stdout) == protocol_row['stdout_bytes'] and hashlib.sha256(stdout).hexdigest() == protocol_row['stdout_sha256']
     assert all(json.loads(line)['jsonrpc'] == '2.0' for line in stdout.splitlines())
     return {'canonical_files': rows, 'old_pid': old['pid'], 'new_pid': new['pid'],
