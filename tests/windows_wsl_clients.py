@@ -443,7 +443,7 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Mixes equal real-adapter batches catalogs and seal calls beside retained SSE with optional native output producers and 130000 file records; samples real cache.counters during load and after replacement while the shared coordinator proves exit and native QPC bounds.,
+#   comment=Mixes equal real-adapter batches catalogs and seal calls beside retained SSE with optional direct-file producers and 130000 explicitly emitted records; a fresh real WSL ping follows returned large faulthandler dumps before load whole drain and actual interpreter replacement with native QPC bounds.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
@@ -456,6 +456,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     old_instance = old["identity"]["instance_id"]
     output_qualification = (scratch / "output-qualification.json").exists()
     counter_samples, output_samples = [], []
+    after_faulthandler = None
 
     async def output_call(records=0):
         async with WorkflowyHTTP() as output_client:
@@ -474,6 +475,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
         assert first["daemon"]["instance_id"] == old_instance
         if output_qualification:
             output_samples.append(await output_call())
+            after_faulthandler = await client_read("http", companion)
+            assert after_faulthandler["value"]["daemon"]["instance_id"] == old_instance
             await counters("before-load")
         parsed = urlsplit(url)
         raw = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
@@ -572,8 +575,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "real": ["WorkflowyHTTP", "SealClient", "Workflowy-SDK", "Workflowy-FastMCP", "Claude-host-probe", "isolated-OpenCode-catalog", "oc.sh-seal-four-fixture-roots"],
             "opencode_catalogs": catalogs, "seal_commands": seals,
             "output_qualification": output_samples, "counter_samples": counter_samples,
+            "after_faulthandler": after_faulthandler,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
-            "later_unit_acceptance": ["U04 hundreds-scale seal load/quieting", "U02 stalled-output/held-console qualification"]}
+            "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
 
 
 def main() -> int:

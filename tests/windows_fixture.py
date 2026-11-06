@@ -42,7 +42,7 @@ def source_manifest(source: str, script: Path) -> dict:
     root = Path(source) if os.name == "nt" else Path(subprocess.check_output(["wslpath", "-u", source], text=True, timeout=10).strip())
     support = ["windows_hidden_fixture.ps1", "windows_wmi_fixture.cs", "windows_fixture.py", "windows_fixture_runtime.py",
                "windows_fixture_hooks.py", "windows_fixture_cache.py", "windows_wsl_instrumentation.py",
-               "windows_wsl_clients.py", "windows_output_qualification.py", "windows_output_console_fixture.ps1", script.name]
+               "windows_wsl_clients.py", "windows_output_qualification.py", script.name]
     paths = sorted((root / "src/workflowy_mcp").rglob("*.py"))
     paths += sorted(root.glob("*.py"))
     paths += [root / "tests" / name for name in support]
@@ -121,7 +121,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source/support/actual commands and retains the admitted station's own desktop plus job custody; WMI candidates must independently prove first placement and every exit sweeps exact birth/image identities before releasing only owned handles.,
+#   comment=Pins source/support/actual commands and retains the admitted station's own desktop plus job custody; acknowledges actual no-host interpreter checkpoints without console interception and requires real WMI placement plus exact birth/image cleanup on every path.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
                    on_tick=None) -> None:
@@ -174,6 +174,8 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
             if custodian.poll() is not None:
                 raise AssertionError(f"native job custodian exited before release: {scratch}")
             service_cim_requests(scratch)
+            from windows_output_qualification import service_checkpoints
+            service_checkpoints(scratch)
             if on_tick:
                 on_tick(scratch)
             if time.monotonic() >= deadline:

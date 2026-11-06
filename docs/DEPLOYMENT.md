@@ -226,9 +226,16 @@ another. The detached form is exercised by
 `tests/test_windows_restart_real.py` with private native Windows daemons,
 including accepted work and an idle GET/SSE stream.
 
-The native qualification uses a **test-only hidden start seam**, not the
-production launch policy: it dot-sources the real restart coordinator and
-substitutes `Invoke-NexusStartStep`. Set `NEXUS_RESTART_NATIVE_PYTHON` to a native
+The original U01 native qualification keeps its **test-only hidden start seam**:
+it dot-sources the real restart coordinator and substitutes
+`Invoke-NexusStartStep`. The separate
+`test_windows_restart_real.py::test_windows_production_start_restart_real_daemon`
+selects actual cold Start, real-WMI SameVersion Restart and selected-revision
+Start without that substitution. Its earliest interpreter checkpoint observes
+append rights, distinct same-file slots, the noninherited read-lifetime handle,
+ordinary live reads and DeleteFile sharing failure, alongside both independent
+no-console calls; it does not capture output or change product handles. Set
+`NEXUS_RESTART_NATIVE_PYTHON` to a native
 dependency interpreter, `NEXUS_RESTART_SOURCE_ROOT` to the exact Windows source
 tree and `NEXUS_RESTART_TEST_SCRATCH` to a private WSL scratch directory, then run
 that file through `scripts/run_tests.py --files`. Its borrowed base interpreter
@@ -278,7 +285,8 @@ alone is not evidence of natural WSL resets or full-size cold-cache readiness.
 
 `tests/test_windows_daemon_fixes_real.py::test_windows_daemon_fixes_real_wsl`
 reuses that same native controller with a WSL-reachable bind, real companion
-HTTP/SDK/FastMCP/SealClient/probe processes, isolated headless OpenCode catalogs,
+HTTP/SDK/FastMCP/SealClient/probe processes, actual production launch bindings,
+isolated headless OpenCode catalogs,
 the real four-root `oc.sh seal` path, an old stateful session and SSE,
 and a deliberately reset WSL socket immediately before the planned cut. Supply
 the native inputs above plus `NEXUS_DAEMON_FIXES_SNAPSHOT` (a WSL path to a
@@ -319,7 +327,13 @@ route with both exact file-byte counts and independent console-association,
 fresh-CONOUT$ and descendant/window oracles. Every console-capable qualification
 tree belongs on the admitted non-visible station with an own record-first
 desktop and pre-resume station flags. No mirror or capture-reader proof
-substitutes for this production route.
+substitutes for this production route. `D2_OUTPUT_QUALIFICATION=1` selects the
+inert output producers: default-off DEBUG and silent successes stay separate
+from 130,000 explicitly emitted stress records, while real GIL-held
+faulthandler dumps use both current and retained initial stderr. The independent
+post-exit file oracle records bytes, physical LFs, hashes and occurrences; no
+accepting-console observer or mirror replay remains. Unfilled A3, descendant,
+fault, exit or cold-cost rows remain unproved, even when this selection passes.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

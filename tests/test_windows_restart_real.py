@@ -51,3 +51,56 @@ def test_windows_detached_restart_update_real_daemon():
     windows = [json.loads(line) for line in (scratch / "window-witnesses.jsonl").read_text().splitlines()]
     assert windows and all(not row["visible_owned_pids"] for row in windows)
     print(f"D2 native hidden restart evidence: {scratch}")
+
+
+# @beacon[
+#   id=restart-safe@windows-production-launch-proof,
+#   role=test_windows_production_start_restart_real_daemon: actual no-host bindings,
+#   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
+#   kind=ast,
+#   comment=Runs actual cold Start real-WMI SameVersion Restart and selected-revision Start without the U01 starter substitution; independently checks earliest inherited file rights lifetime two console oracles and entered late output through actual normal interpreter exits on the owned non-visible station.,
+# ]
+def test_windows_production_start_restart_real_daemon():
+    """Loopback launch/file/exit proof, not the separate real WSL workload."""
+    native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
+    source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
+    if not (native and source and shutil.which("pwsh.exe")):
+        pytest.skip("explicit native Windows dependency/source inputs unavailable")
+    scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("production-launch-" + uuid4().hex)
+
+    def release_after_drain(path):
+        if (path / "drain-observed").exists():
+            (path / "release-job").write_text("ordinary accepted-work release")
+
+    run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
+        ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
+         "-ProductionLaunch", "-OutputQualification", "-OutputCensus"],
+        budget=600, on_tick=release_after_drain)
+    out = (scratch / "controller.stdout.log").read_text(encoding="utf-8-sig", errors="replace")
+    err = (scratch / "controller.stderr.log").read_text(encoding="utf-8-sig", errors="replace")
+    assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)
+    result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
+    assert result["production_launch"] and not result["substituted_start_step"]
+    assert result["old_exited"] and result["same_version_exited"] and result["accepted_work_completed"]
+    assert result["old_exit_code"] == result["same_version_exit_code"] == 0
+    exits = [json.loads(line) for line in (scratch / "actual-interpreter-exits.jsonl").read_text().splitlines()]
+    assert len(exits) == 3 and all(row["exited"] and row["exit_code"] == 0 for row in exits)
+    firsts = [json.loads(path.read_text()) for path in scratch.glob("output-bootstrap-*.ready")]
+    assert len(firsts) == 3
+    for row in firsts:
+        assert row["console_oracles"]["no_console"] and not row["server_imported"] and not row["output_imported"]
+        assert row["base_executable"].lower() == r"c:\users\danie\appdata\local\workflowy-nexus\python\3.13.7\python.exe"
+        assert row["executable"].lower().startswith(str(scratch).replace("/mnt/c/", "c:/").replace("/", "\\").lower())
+        assert row["read_lifetime_handles"] and row["delete_file_error"] == 32
+        boundary = json.loads((scratch / f"output-boundary-{row['pid']}.json").read_text())
+        assert not boundary["capture_errors"] and boundary["retired_attributes_absent"]
+        late = json.loads((scratch / f"output-late-{row['pid']}.completed.json").read_text())
+        assert late["managed_retired"] and late["console_oracles"]["no_console"]
+        data = (scratch / "logs" / f"workflowy-mcp-server-{row['pid']}.log").read_bytes()
+        for marker in (b"U02-PRE-ADOPTION-OUT\n", b"U02-PRE-ADOPTION-ERR\n", b"U02-LATE-ADAPTER\n",
+                       b"U02-LATE-RETAINED\n", b"U02-LATE-STDHANDLE\n"):
+            assert data.count(marker) == 1, (row["pid"], marker)
+        assert data.count(b"U02-LATE-CRT-ROW\n") == 10000
+    cim = json.loads((scratch / "production-cim-result.json").read_text(encoding="utf-8-sig"))
+    assert cim["method"] == "real Win32_Process.Create" and not cim["substituted_start_step"]
+    print(f"Actual production Start/CIM/Restart evidence: {scratch}")

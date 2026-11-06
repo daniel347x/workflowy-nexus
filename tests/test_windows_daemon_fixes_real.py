@@ -151,11 +151,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses hidden ownership with real WSL adapters catalogs seal and saved data; optionally retains the actual HTTP console for full native mirror replay attribution alongside exact file markers daily-scale output and identity-scoped WSL counters through restart.,
+#   comment=Reuses contained ownership and actual no-host Start/CIM/Restart with real WSL adapters catalogs seal and saved data; optional emitted-byte qualification proves retained file writers large real faulthandler stress source silence counters and natural interpreter exit without a console observer or substituted starter.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic and optional independent console attribution."""
+    """Exercise real WSL traffic and optional independent direct-file proof."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -195,10 +195,9 @@ def test_windows_daemon_fixes_real_wsl():
             clients.write_json(path / "wsl-observer-owner.json", observer_identity)
         if observer is not None and clients.process_exited(observer_fd) and not (path / "wsl-result.json").exists():
             if os.environ.get("D2_OUTPUT_QUALIFICATION"):
-                # Preserve the independent console readback even on a failed
-                # injected producer. Let the existing coordinator drain owned
-                # work/exit before reporting the observer's red; never kill the
-                # console owner first and lose the evidence.
+                # Preserve canonical files and let the existing coordinator
+                # drain owned work before reporting the observer's red. A
+                # failed-observer release is not a passed workload.
                 for name in ("wsl-start-restart", "release-job", "wsl-same-checked", "wsl-complete"):
                     (path / name).write_text("failed observer: ordinary owned cleanup")
             else:
@@ -206,14 +205,14 @@ def test_windows_daemon_fixes_real_wsl():
 
     try:
         arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
-                     "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot))]
+                     "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot)), "-ProductionLaunch"]
         if os.environ.get("D2_OUTPUT_CENSUS"):
             arguments.append("-OutputCensus")
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             arguments.append("-OutputQualification")
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
-                       budget=600, on_tick=tick)
+                        budget=1200, on_tick=tick)
         assert observer is not None, f"native fixture never exposed its WSL peer: {scratch}"
         assert select.select([observer_fd], [], [], 30)[0], f"WSL observer did not finish: {scratch}"
         assert (scratch / "exit-code.txt").read_text().strip() == "0", f"native restart failed: {scratch}"
@@ -222,37 +221,22 @@ def test_windows_daemon_fixes_real_wsl():
         native_result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
         assert native_result["old_exited"] and native_result["old_launchers_exited"]
         assert native_result["accepted_work_completed"] and native_result["same_version_exited"]
+        assert native_result["production_launch"] and not native_result["substituted_start_step"]
+        assert native_result["old_exit_code"] == native_result["same_version_exit_code"] == 0
         assert len(result["batches"]) == 3 and all(batch["fresh_processes"] == 32 for batch in result["batches"])
         assert all(sample["pending_dead_transports"] == 0 for sample in result["samples"])
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
         assert result["deliberate_reset_witness"]["counts"]["long_sse_actual_detach"] == 1
         assert len(result["opencode_catalogs"]) == 3 and len(result["seal_commands"]) == 3
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
-            oracle = json.loads((scratch / "output-oracle.json").read_text(encoding="utf-8-sig"))
-            assert oracle["attributed"] and oracle["pre_capture_nonblank"] == 0
-            assert oracle["accepted_utf16_units"] > 0 and oracle["no_scrollback_overflow"]
-            assert oracle["counted_characters"] == oracle["width"] * oracle["height"]
-            boundary = json.loads((scratch / f"output-boundary-{oracle['pid']}.json").read_text())
+            from windows_output_qualification import verify_file
+            pid = native_result["old"]["pid"]
+            verify_file(scratch, pid)
+            boundary = json.loads((scratch / f"output-boundary-{pid}.json").read_text())
             assert not boundary["server_imported_at_capture"] and not boundary["capture_errors"]
-            assert set(boundary["retained_streams"].values()) == {"_WindowsConsoleIO"}
-            data = (scratch / "logs" / f"workflowy-mcp-server-{oracle['pid']}.log").read_bytes()
-            import re
-            indexes = [int(value) for value in re.findall(rb"U02-STRESS-(\d{6})", data)]
-            assert indexes == list(range(130000)), "canonical stress records lost duplicated or reordered"
-            for marker in ("U02-SERVER-EVENT", "U02-CLIENT-EVENT", "U02-SERVER-WRAPPER", "U02-CLIENT-WRAPPER",
-                           "U02-ROOT", "U02-RETAINED-HANDLER", "U02-LAST-RESORT", "U02-UVICORN-ERROR", "/U02-ACCESS",
-                           "U02-ASYNCIO", "U02-WARNING", "U02-PYTHON-OUT", "U02-PYTHON-ERR", "U02-DUNDER-OUT", "U02-DUNDER-ERR",
-                           "U02-CRT-OUT", "U02-CRT-ERR", "U02-SLOT-OUT", "U02-SLOT-ERR",
-                           "U02-THREAD-EXCEPTION", "U02-UNRAISABLE", "U02-FAULT-DUMP-BEGIN", "U02-FAULT-DUMP-END", "U02-AFTER-FILE-WORKER-FAULT"):
-                assert data.count(marker.encode()) == 1, marker
-            assert data.count(b"U02-INVALID:\xff\x00\xfe\n") == 1
-            assert data.count(b"daemon output file worker failure:") == 1
-            obsolete = result["output_qualification"][0]["obsolete_initial_stream_attempts"]
-            assert len(obsolete) == 4 and all(row["result"] == "native-write-rejected" and row["winerror"] == 1 for row in obsolete)
-            assert b"U02-OBSOLETE-" not in data, "obsolete ConsoleIO attempts are NOT captured markers"
-            for label in ("SERVER", "CLIENT"):
-                for method in ("info", "warning", "error", "debug", "exception"):
-                    assert data.count(f"U02-{label}-TYPED-{method}=雪".encode()) == 1
+            assert set(boundary["retained_streams"].values()) == {"FileIO"}
+            assert boundary["retired_attributes_absent"] and boundary["console_oracles"]["no_console"]
+            assert result["after_faulthandler"]["value"]["daemon"]["instance_id"] == native_result["old"]["instance_id"]
             assert len(result["counter_samples"]) == 6
             assert len({row["value"]["instance_id"] for row in result["counter_samples"]}) == 3
         # Same checkpoints after equal loads; no magic total handle count.

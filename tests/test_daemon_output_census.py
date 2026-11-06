@@ -48,33 +48,7 @@ def test_native_console_readback_uses_returned_count_not_null_termination():
     assert "".join(content.split()) == "READBACK_SENTINEL"
 
 
-@pytest.mark.parametrize("console_output", [False, True], ids=["file-std-handles", "private-console-std-handles"])
-def test_native_capture_owner_smoke_and_late_exit_with_blocked_mirror(console_output):
-    source = os.environ["NEXUS_RESTART_SOURCE_ROOT"]
-    native = os.environ["NEXUS_RESTART_NATIVE_PYTHON"]
-    scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("owner-smoke-" + uuid4().hex)
-    arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch)]
-    if console_output:
-        arguments.append("-ConsoleOutput")
-    run_controller(Path(__file__).with_name("windows_output_owner_probe.ps1"), scratch, arguments, budget=120)
-    assert (scratch / "exit-code.txt").read_text().strip() == "0", str(scratch)
-    row = json.loads((scratch / "owner-state.json").read_text())
-    assert "3.13.7" in row["python"] and row["capture_errors"] == [] and row["dont_write_bytecode"]
-    assert row["mirror_alive"] and row["file_finalized"] and row["worker_stderr_routed"]
-    expected_stream = "_WindowsConsoleIO" if console_output else "FileIO"
-    assert row["initial_streams"] == {"stdout": expected_stream, "stderr": expected_stream}
-    assert all(item["slot"] == item["crt"] and item["type"] == 3 for item in row["before"].values())
-    assert all(item["slot"] == item["crt"] and item["type"] == 1 for item in row["after"].values())
-    paths = list((scratch / "canonical").glob("workflowy-mcp-server-*.log"))
-    assert len(paths) == 1 and paths[0].name == f"workflowy-mcp-server-{row['pid']}.log"
-    data = paths[0].read_bytes()
-    text = data.decode("utf-8", "backslashreplace")
-    assert row["module"].lower().startswith(source.lower() + "\\src\\")
-    assert not row["production_entrypoint"]
-    assert (scratch / "late-entered").read_bytes() == b"entered\n"
-    for marker in ("native-python-out", "native-python-err", "native-dunder-out", "native-dunder-err",
-                   "native-fd-out", "native-fd-err", "native-slot-out", "native-slot-err",
-                   "native-stdlib-record", "native-warning-record", "native-unicode-雪", "native-late-python"):
-        assert text.count(marker) == 1, marker
-    assert data.count(b"NATIVE_BINARY:\xff\x00\xfe\n") == 1
-    assert data.count(b"native-late-row\n") == 10000
+# The old two accepting-console/mirror-owner cells are retired, not weakened
+# into hidden-HWND passes. Actual launch/adoption/late file evidence now belongs
+# to test_windows_restart_real::test_windows_production_start_restart_real_daemon;
+# emitted producer/WSL evidence belongs to the separately selected realistic lane.
