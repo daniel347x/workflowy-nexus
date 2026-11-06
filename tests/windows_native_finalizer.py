@@ -25,6 +25,9 @@ FIELDS = ('version', 'phase', 'reason', 'termination', 'pid', 'console_count', '
     'conout_opened', 'conout_error', 'write_ok_mask', 'stdout_written', 'stderr_written',
     'stdout_error', 'stderr_error', 'file_info_ok_mask', 'handle_info_ok_mask',
     'qpc', 'filetime', 'initial_out', 'initial_err', 'current_out', 'current_err', 'retained_out', 'retained_err')
+APIS = ('GetStdHandle', 'WriteFile', 'GetConsoleProcessList', 'CreateFileW', 'CloseHandle',
+    'SetLastError', 'GetLastError', 'GetCurrentProcessId', 'QueryPerformanceCounter',
+    'GetSystemTimeAsFileTime', 'GetFileInformationByHandleEx', 'GetHandleInformation')
 _dll = None
 _retained = []
 
@@ -117,7 +120,7 @@ def build(root):
 #   id=windows-native-finalizer@load,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Loads only the pinned private native DLL in the already contained actual daemon and passes existing Win32 addresses plus noninherited same-file duplicate handles; execution and OS process-detach records use no Python callback or second destination.,
+#   comment=Loads the pinned private DLL in the contained actual daemon and records the full configuration bytes Win32 addresses owning modules offsets and same-file duplicate handles before configuration; execution and OS process-detach use no Python callback or second destination.,
 # ]
 def load():
     global _dll
@@ -128,9 +131,7 @@ def load():
     root = Path(os.environ['D2_EXIT_CASE_ROOT'])
     path = root / 'NativeFinalizer.dll'
     kernel = native_api()
-    functions = ('GetStdHandle', 'WriteFile', 'GetConsoleProcessList', 'CreateFileW', 'CloseHandle',
-        'SetLastError', 'GetLastError', 'GetCurrentProcessId', 'QueryPerformanceCounter',
-        'GetSystemTimeAsFileTime', 'GetFileInformationByHandleEx', 'GetHandleInformation')
+    functions = APIS
     originals = [kernel.GetStdHandle(number & 0xffffffff) for number in (-11, -12)]
     for handle in originals:
         retained = w.HANDLE()
@@ -142,6 +143,29 @@ def load():
     _dll = ctypes.WinDLL(str(path))
     _dll.Configure.argtypes, _dll.Configure.restype = [ctypes.c_void_p], None
     _dll.Execute.argtypes, _dll.Execute.restype = [w.DWORD], None
+    kernel.GetModuleHandleExW.argtypes = [w.DWORD, ctypes.c_void_p, ctypes.POINTER(w.HMODULE)]
+    kernel.GetModuleHandleExW.restype = w.BOOL
+    kernel.GetModuleFileNameW.argtypes = [w.HMODULE, w.LPWSTR, w.DWORD]
+    kernel.GetModuleFileNameW.restype = w.DWORD
+    apis, modules = [], {}
+    for name, address in zip(functions, config):
+        module = w.HMODULE()
+        assert kernel.GetModuleHandleExW(6, address, ctypes.byref(module))
+        filename = ctypes.create_unicode_buffer(32768)
+        assert kernel.GetModuleFileNameW(module, filename, len(filename))
+        if filename.value not in modules:
+            module_bytes = Path(filename.value).read_bytes()
+            modules[filename.value] = {'bytes': len(module_bytes), 'sha256': hashlib.sha256(module_bytes).hexdigest()}
+        apis.append({'name': name, 'address': address, 'module': filename.value,
+            'module_base': module.value, 'module_offset': address - module.value})
+    ticks, frequency = ctypes.c_uint64(), ctypes.c_uint64()
+    assert kernel.QueryPerformanceCounter(ctypes.byref(ticks))
+    assert kernel.QueryPerformanceFrequency(ctypes.byref(frequency))
+    raw_config = ctypes.string_at(config, ctypes.sizeof(config))
+    write_json(root / f'dll-config-{os.getpid()}.json', {'pid': os.getpid(), 'before_configure': True,
+        'qpc_ticks': ticks.value, 'qpc_frequency': frequency.value,
+        'config_hex': raw_config.hex(), 'config_sha256': hashlib.sha256(raw_config).hexdigest(),
+        'apis': apis, 'modules': modules, 'original_handles': originals, 'retained_handles': _retained})
     _dll.Configure(config)
     owner = current_output_owner()
     write_json(root / f'dll-load-{os.getpid()}.json', {'pid': os.getpid(), 'module_handle': _dll._handle,
@@ -182,7 +206,7 @@ def records(data):
 #   id=windows-native-finalizer@verify,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Independently joins exact native execution post-retirement and OS process-detach bytes file identities both console primitives termination-reserved fact and actual interpreter exit; corruption controls cannot replace entered native finalization.,
+#   comment=Joins pre-configuration native parameter bytes and API provenance with exact execution post-retirement and OS process-detach bytes file identities both console primitives and actual interpreter exit; corruption controls cannot replace entered native finalization.,
 # ]
 def verify(root, target, early, data):
     from windows_launch_graph_fixture import no_console_oracle
@@ -196,10 +220,22 @@ def verify(root, target, early, data):
     construction = json.loads((root / 'dll-native-construction.json').read_text())
     assert construction['file_sha256'] == loaded['sha256']
     assert all(construction[key] for key in ('module_handle', 'configure', 'execute', 'controller_pid'))
+    config = json.loads((root / f"dll-config-{target['pid']}.json").read_text())
+    assert config['pid'] == target['pid'] and config['before_configure'] and config['qpc_frequency'] > 0
+    addresses = [api['address'] for api in config['apis']]
+    assert len(addresses) == 12 and all(addresses)
+    assert tuple(api['name'] for api in config['apis']) == APIS
+    assert config['original_handles'] == loaded['original_handles'] and config['retained_handles'] == loaded['retained_handles']
+    raw_config = struct.pack('<16Q', *addresses, *loaded['original_handles'], *loaded['retained_handles'])
+    assert raw_config.hex() == config['config_hex'] and hashlib.sha256(raw_config).hexdigest() == config['config_sha256']
+    for api in config['apis']:
+        assert api['module_offset'] == api['address'] - api['module_base'] >= 0
+        assert config['modules'][api['module']]['sha256'] and config['modules'][api['module']]['bytes'] > 0
     identity = early['channels']['stdout']['file_id_hex']
     assert all(item['file_id_hex'] == identity for item in loaded['retained_files'])
     rows = records(data)
     assert [row['phase'] for row in rows] == [1, 2, 3]
+    assert config['qpc_ticks'] < rows[0]['qpc']
     markers = []
     for row in rows:
         assert row['version'] == 1 and row['pid'] == target['pid']
@@ -225,4 +261,5 @@ def verify(root, target, early, data):
     assert data.index(f"U02-EXIT-LATE:{target['pid']}\n".encode()) < data.index(payload(3, 1))
     return {'records': rows, 'payloads': markers, 'native_dll_finalizer_entered': True,
         'scope': 'private import-free DLL, not private/static CRT or every extension',
-        'record_bytes': RECORD.size, 'record_physical_lfs': sum(bytes.fromhex(row['hex']).count(b'\n') for row in rows)}
+        'record_bytes': RECORD.size, 'record_physical_lfs': sum(bytes.fromhex(row['hex']).count(b'\n') for row in rows),
+        'native_config': config}

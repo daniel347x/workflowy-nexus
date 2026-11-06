@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_native_finalizer import MAGIC, PAYLOAD_BYTES, RECORD, build, payload, records, verify
+from windows_native_finalizer import APIS, MAGIC, PAYLOAD_BYTES, RECORD, build, payload, records, verify
 
 
 def test_native_dll_constructor_is_import_free_and_retains_its_actual_inputs(tmp_path):
@@ -33,6 +33,15 @@ def synthetic(root):
     (root / 'dll-load-10.json').write_text(json.dumps(loaded))
     (root / 'dll-native-construction.json').write_text(json.dumps({'file_sha256': loaded['sha256'],
         'controller_pid': 1, 'module_handle': 2, 'configure': 3, 'execute': 4}))
+    import struct
+    addresses = list(range(1000, 1012))
+    config_bytes = struct.pack('<16Q', *addresses, *loaded['original_handles'], *loaded['retained_handles'])
+    (root / 'dll-config-10.json').write_text(json.dumps({'pid': 10, 'before_configure': True,
+        'qpc_ticks': 5, 'qpc_frequency': 10, 'config_hex': config_bytes.hex(),
+        'config_sha256': hashlib.sha256(config_bytes).hexdigest(), 'original_handles': loaded['original_handles'],
+        'retained_handles': loaded['retained_handles'], 'modules': {'model.dll': {'bytes': 1, 'sha256': 'model'}},
+        'apis': [{'name': APIS[index], 'address': address, 'module': 'model.dll', 'module_base': 900,
+            'module_offset': address - 900} for index, address in enumerate(addresses)]}))
     (root / 'dll-python-late-10.json').write_text(json.dumps({'pid': 10, 'managed_retired': True, 'worker_alive': False, **oracle}))
     data = bytearray()
     for phase in (1, 2, 3):
@@ -49,7 +58,7 @@ def synthetic(root):
 
 @pytest.mark.parametrize('fault', [None, 'missing-detach', 'dynamic-unload', 'termination-false', 'console-list',
     'fresh-conout', 'wrong-file', 'inherited-handle', 'short-write', 'missing-payload', 'duplicate-record',
-    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement', 'construction-drift'])
+    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement', 'construction-drift', 'config-pointer'])
 def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
     target, early, data = synthetic(tmp_path)
     row = records(data)[-1]
@@ -73,6 +82,9 @@ def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
     elif fault == 'construction-drift':
         path = tmp_path / 'dll-native-construction.json';value = json.loads(path.read_text())
         value['file_sha256'] = 'unrelated DLL';path.write_text(json.dumps(value))
+    elif fault == 'config-pointer':
+        path = tmp_path / 'dll-config-10.json';value = json.loads(path.read_text())
+        value['apis'][0]['address'] += 1;path.write_text(json.dumps(value))
     elif fault in {'late-worker', 'late-before-retirement'}:
         path = tmp_path / 'dll-python-late-10.json';value = json.loads(path.read_text())
         value['worker_alive' if fault == 'late-worker' else 'managed_retired'] = fault == 'late-worker'
