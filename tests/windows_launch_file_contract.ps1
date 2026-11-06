@@ -5,18 +5,20 @@
 
 function Invoke-NexusLaunchFileCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
     $source=& $Module {$script:NexusNativeLaunchSource}
+    $originalPath=Join-Path $Root 'original-current-binding.cs'
+    [IO.File]::WriteAllText($originalPath,$source);Write-NexusFixtureArtifact $originalPath 'original-binding-before-observation'
     $observed=$source.Replace('namespace WorkflowyNexus.Native','namespace WorkflowyNexus.FileObserved')
     $seams=@(
-        @('deletePendingOnFailure = true;'+"`n"+'                        }',
-          'deletePendingOnFailure = true;'+"`n"+'                            NexusLaunchFileProbe.Report("opened", 0, IntPtr.Zero, IntPtr.Zero, logPath);'+"`n"+'                        }'),
-        @('deletePendingOnFailure = false;'+"`n"+"`n"+'                if (logHandle != IntPtr.Zero)',
-          'deletePendingOnFailure = false;'+"`n"+'                NexusLaunchFileProbe.Report("created", processInfo.dwProcessId, processHandle, threadHandle, logPath);'+"`n"+"`n"+'                if (logHandle != IntPtr.Zero)'),
+        @('logPath = pendingPath;',
+          'logPath = pendingPath; NexusLaunchFileProbe.Report("opened", 0, IntPtr.Zero, IntPtr.Zero, logPath);'),
+        @('ownedHandles.Add(threadHandle);',
+          'ownedHandles.Add(threadHandle); NexusLaunchFileProbe.Report("created", processInfo.dwProcessId, processHandle, threadHandle, logPath);'),
         @('IntPtr lifetime = NativeMethods.CreateFileW(logPath,',
           'NexusLaunchFileProbe.Report("lifetime", processInfo.dwProcessId, processHandle, threadHandle, logPath);'+"`n"+'                    IntPtr lifetime = NativeMethods.CreateFileW(logPath,'),
         @('uint resumeResult = NativeMethods.ResumeThread(threadHandle);',
           'NexusLaunchFileProbe.Report("resume", processInfo.dwProcessId, processHandle, threadHandle, logPath);'+"`n"+'                uint resumeResult = NativeMethods.ResumeThread(threadHandle);'))
     foreach($seam in $seams) {
-        Assert ([regex]::Matches($observed,[regex]::Escape($seam[0])).Count -eq 1) 'exact native observation seam is unavailable'
+        Assert ([regex]::Matches($observed,[regex]::Escape($seam[0])).Count -eq 1) ('exact native observation seam is unavailable: '+$seam[0])
         $observed=$observed.Replace($seam[0],$seam[1])
     }
     $reconstructed=$observed
