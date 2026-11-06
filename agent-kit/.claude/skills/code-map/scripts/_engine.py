@@ -3492,6 +3492,19 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
                         break
 
 
+class _PythonOutline(list):
+
+    def __init__(self, nodes, snapshot, decorator_ranges_by_definition):
+        super().__init__(nodes)
+        self._snapshot_key = (snapshot.sha256, snapshot.canonical_path, "python")
+        self._decorator_ranges_by_definition = decorator_ranges_by_definition
+
+    def _decorator_ranges_for(self, snapshot):
+        if self._snapshot_key == (snapshot.sha256, snapshot.canonical_path, "python"):
+            return self._decorator_ranges_by_definition
+        return None
+
+
 def parse_file_outline_core(
     file_path: str, *, snapshot: SourceSnapshot | None = None,
 ) -> tuple[List[Dict[str, Any]], List[str]]:
@@ -3714,7 +3727,7 @@ def parse_file_outline_core(
                     results.extend(walk_body(nested_body, qual_prefix=qual_prefix))
         return results
 
-    outline_nodes = walk_body(tree.body)
+    outline_nodes = _PythonOutline(walk_body(tree.body), snapshot, decorator_ranges_by_definition)
     _dedupe_python_const_ast_qualnames(outline_nodes)
     apply_python_beacons(
         file_path, lines, outline_nodes,
@@ -5519,6 +5532,8 @@ def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], struc
     decorators = structures.get("decorator_ranges_by_definition")
     js_syntax = {}
     if language == "python":
+        if decorators is None and isinstance(outline, _PythonOutline):
+            decorators = outline._decorator_ranges_for(snapshot)
         if decorators is None:
             decorators = _python_decorator_ranges_by_definition(lines)
     elif language in {"js_ts", "vue"}:

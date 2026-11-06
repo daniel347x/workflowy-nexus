@@ -49,10 +49,10 @@ def _walk(node: Mapping[str, Any]):
 #   id=beacon-check@_snapshot_analysis_inputs,
 #   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
-#   comment=Supplies the daemon snapshot map and sentinel diagnostics to the portable input projection shared with the kit; no scanner attachment witness duplicate or planner projection is duplicated here.,
+#   comment=Supplies the daemon snapshot map including its empty list-compatible syntax-fact carrier and sentinel diagnostics to the portable projection; shared attachment reuses same-byte facts without a second scanner planner or analysis authority.,
 # ]
 def _snapshot_analysis_inputs(snapshot, language, source, repo_root=None):
-    """Build the daemon map view, then delegate all shared input projection."""
+    """Delegate the map view without discarding an empty syntax-fact carrier."""
     mapper_errors = []
     try:
         tree = source.map_source_snapshot(snapshot, repo_root=repo_root)
@@ -64,8 +64,9 @@ def _snapshot_analysis_inputs(snapshot, language, source, repo_root=None):
         if _is_cartographer_parse_error_sentinel(name):
             mapper_errors.append({"name": name, "note": str(node.get("note") or ""),
                                   "section": "VUE" in name})
+    outline = tree.get("children")
     return beacon_snapshot_analysis_inputs(
-        snapshot, language, source, outline=tree.get("children") or [], mapped_roots=[tree],
+        snapshot, language, source, outline=outline if outline is not None else [], mapped_roots=[tree],
         parse_note=parse_cartographer_note_for_preview, mapper_errors=mapper_errors)
 
 

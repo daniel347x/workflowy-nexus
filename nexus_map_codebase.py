@@ -4555,10 +4555,37 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
                         break
 
 # @beacon[
+#   id=carto-python@outline-syntax-facts,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Private list-compatible transport for the Python outline authority's same-snapshot decorator facts; retains empty versus absent results and carries no AST parser attachment policy or additional cache.,
+# ]
+class _PythonOutline(list):
+    """Carry existing syntax facts without changing the outline's list payload.
+
+    The key has the selection owner's content/path/language identity. Facts
+    are private in-memory attributes, not emitted nodes or serialized fields;
+    a different observation receives no facts and keeps the old fallback.
+    """
+
+    def __init__(self, nodes, snapshot, decorator_ranges_by_definition):
+        """Retain the syntax authority's result, including a computed empty dict."""
+        super().__init__(nodes)
+        self._snapshot_key = (snapshot.sha256, snapshot.canonical_path, "python")
+        self._decorator_ranges_by_definition = decorator_ranges_by_definition
+
+    def _decorator_ranges_for(self, snapshot):
+        """Return facts only for the identical observation; None means absent."""
+        if self._snapshot_key == (snapshot.sha256, snapshot.canonical_path, "python"):
+            return self._decorator_ranges_by_definition
+        return None
+
+
+# @beacon[
 #   id=agent-kit@parse_file_outline_core,
 #   slice_labels=agent-kit-vendor,
 #   kind=ast,
-#   comment=Ungrouped Python outline from a snapshot or one binary read: BOM-free normalized AST input, physical rows and recorded metadata context drive beacon attachment; errors propagate to the public wrapper.,
+#   comment=Ungrouped Python outline from one snapshot or binary read; the existing AST supplies decorator facts retained in its private list carrier for later same-byte attachment without reparsing; errors propagate to the public wrapper.,
 # ]
 def parse_file_outline_core(
     file_path: str, *, snapshot: SourceSnapshot | None = None,
@@ -4566,7 +4593,9 @@ def parse_file_outline_core(
     """Ungrouped AST walk and beacon attachment from one immutable observation.
 
     A supplied snapshot performs no IO; the path-only call reads once. Returns
-    ``(outline_nodes, physical_lines)``. Errors propagate to the wrapper.
+    ``(outline_nodes, physical_lines)``. The list-compatible outline retains
+    the decorator authority's result for this exact observation, without an
+    extra parse or serialized metadata. Errors propagate to the wrapper.
     """
     snapshot = snapshot if snapshot is not None else read_source_snapshot(file_path)
     tree = ast.parse(snapshot.normalized_text, filename=file_path)
@@ -4848,7 +4877,7 @@ def parse_file_outline_core(
                     results.extend(walk_body(nested_body, qual_prefix=qual_prefix))
         return results
 
-    outline_nodes = walk_body(tree.body)
+    outline_nodes = _PythonOutline(walk_body(tree.body), snapshot, decorator_ranges_by_definition)
     _dedupe_python_const_ast_qualnames(outline_nodes)
     apply_python_beacons(
         file_path, lines, outline_nodes,
@@ -4875,7 +4904,7 @@ def parse_file_outline_core(
 #   role=parse_file_outline,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Public Python snapshot/path wrapper: one ungrouped parse plus virtual grouping; preserves a distinguishable Parse Error sentinel and optional outline-error data instead of an authoritative empty outline.,
+#   comment=Python snapshot/path wrapper preserves the core outline's same-observation decorator facts through virtual grouping; parse failures remain a distinguishable sentinel with optional outline-error data rather than an authoritative empty outline.,
 # ]
 def parse_file_outline(
     file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
@@ -4884,6 +4913,8 @@ def parse_file_outline(
 
     Steps (V1 Beacon-aware):
     A supplied snapshot is never reopened. Parse failures retain a sentinel.
+    Virtual grouping preserves the core's private syntax-fact carrier; it
+    adds no syntax interpretation or public output fields.
 
     1. Parse the file with `ast.parse` and build an AST-backed outline tree that
        records `ast_type`, `ast_name`, `ast_qualname`, `file_path`, and
@@ -4899,12 +4930,15 @@ def parse_file_outline(
     """
     try:
         outline_nodes, lines = parse_file_outline_core(file_path, snapshot=snapshot)
-        return group_outline_by_carto_markers(
+        grouped = group_outline_by_carto_markers(
             lines=lines,
             outline_nodes=outline_nodes,
             language="python",
             comment_style="python",
         )
+        if grouped is not outline_nodes:
+            outline_nodes[:] = grouped
+        return outline_nodes
     except Exception as e:
         if diagnostics is not None:
             diagnostics.append({"record": "outline_error", "file": file_path, "language": "python", "exception": str(e)})
@@ -8710,14 +8744,17 @@ def _js_owned_decorator_syntax(snapshot: SourceSnapshot, language: str, sections
 #   id=beacon-writeback@beacon_attachment_index,
 #   slice_labels=beacon-writeback,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=One pure per-language attachment authority over a supplied snapshot outline and structural records; returns physical anchors effective kinds and gap evidence without writes or id-spelling decisions and never adopts explicit or paired spans as AST.,
+#   comment=One pure per-language attachment authority reuses supplied decorator facts or the same-snapshot Python outline carrier before the existing absent-facts fallback; physical anchors kinds gaps and explicit or paired span semantics remain unchanged.,
 # ]
 def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], structures: dict) -> dict:
     """Index every opener's physical AST/heading attachment and gap evidence.
 
     ``structures`` is a bundle with ``language`` and the scanner's ``records``;
     optional ``beacons`` and ``decorator_ranges_by_definition`` reuse projections
-    already computed from these bytes. Lines in the result are 1-based; block
+    already computed from these bytes. A Python outline's private carrier can
+    also supply those facts, but only for its exact content/path/language key.
+    Empty facts are authoritative; missing facts retain the syntax fallback.
+    Lines in the result are 1-based; block
     keys are original opener byte offsets. ``anchor`` is an outline descriptor
     (with its node for rendering), not proof that an id belongs to a symbol.
     Explicit spans and paired implicit spans never attach as AST. Markdown
@@ -8739,6 +8776,8 @@ def beacon_attachment_index(snapshot: SourceSnapshot, outline: list[dict], struc
     decorators = structures.get("decorator_ranges_by_definition")
     js_syntax = {}
     if language == "python":
+        if decorators is None and isinstance(outline, _PythonOutline):
+            decorators = outline._decorator_ranges_for(snapshot)
         if decorators is None:
             decorators = _python_decorator_ranges_by_definition(lines)
     elif language in {"js_ts", "vue"}:
@@ -8837,7 +8876,7 @@ _BEACON_SELECTION_LOCK = threading.RLock()
 #   id=beacon-writeback@_beacon_selection_structures,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Collects selection inputs once per resident content/path/language key in a locked four-entry LRU; every implicit-outline caller gets one whole-dict deep copy while explicit outlines keep their supplied-observation behavior.,
+#   comment=Retains the existing outline authority's same-snapshot decorator facts in selection structures; the locked four-entry content/path/language LRU and one whole-dict deep copy preserve ownership while explicit outlines still bypass the memo.,
 # ]
 def _beacon_selection_structures(snapshot: SourceSnapshot, language: str, *, outline=None) -> dict:
     """Reuse four same-observation selections, with caller-owned whole-dict copies.
@@ -8847,13 +8886,21 @@ def _beacon_selection_structures(snapshot: SourceSnapshot, language: str, *, out
     unchanged bytes without skipping either check. Copy the whole dict once,
     including on the first return, to preserve intra-structure references.
     A supplied outline bypasses the memo and retains its original ownership.
+    Carry existing Python syntax facts, including empty results, without a
+    second analysis or another memo; ordinary supplied lists keep fallback.
     """
     def collect():
-        """Build the complete selection from this snapshot and optional outline."""
+        """Collect this observation and transport its existing outline facts."""
         lines, beacons = _parse_snapshot_beacons_for_language(snapshot, language)
-        return {"language": language, "records": _beacon_edit_records(snapshot, language),
-                "beacons": beacons, "outline": outline if outline is not None else
-                _beacon_attachment_outline(snapshot, language)}
+        structures = {"language": language, "records": _beacon_edit_records(snapshot, language),
+                      "beacons": beacons, "outline": outline if outline is not None else
+                      _beacon_attachment_outline(snapshot, language)}
+        selected_outline = structures["outline"]
+        if language == "python" and isinstance(selected_outline, _PythonOutline):
+            decorators = selected_outline._decorator_ranges_for(snapshot)
+            if decorators is not None:
+                structures["decorator_ranges_by_definition"] = decorators
+        return structures
 
     if outline is not None:
         return collect()
