@@ -227,10 +227,39 @@ ARCHIVES_LIST_SUMMARY = (
     "anchor.point.promote with mode='derivative'. Never served from "
     "archives: beacon (symbols are live only), node.export, output_file, "
     "push_to_modal, the GUI. New AP-IDs never reuse an archived AP-ID. "
+    "Duplicates from Workflowy typing/copying, disk-mirrored headings or the "
+    "tolerated lost-reply transport retry are reported on archives.list's last "
+    "line, and detail='full' lists bounded holder facts without loading archive "
+    "payloads for the report. Repeated exports of one node are one identity; "
+    "identity-less holders are unverifiable, and unavailable catalog coverage "
+    "is stated, not a clean bill. "
     "States: active · orphaned · dormant · superseded (shadowed by a newer "
     "archive) · skipped (whole vault) · unreadable (with the reason) "
     "· missing (the file is gone; its AP-IDs stay reserved)."
 )
+
+
+def ap_duplicates_line(report: dict) -> str:
+    """U3b's compact last line, with coverage suffixes in contract order."""
+    counts, checked, as_of = report["counts"], report["checked"], report["as_of"]
+    duplicates = counts["live_live"] + counts["live_archived"]
+    archived = checked["archived_cores"]
+    coverage = f"checked {checked['live_cores']} live against {archived if archived is not None else 'unknown'} archived"
+    if duplicates:
+        line = (f"AP-ID duplicates: {duplicates} AP-ID(s) on {counts['nodes']} nodes "
+                f"({counts['live_live']} live·live, {counts['live_archived']} live·archived) · "
+                f"{coverage} · detail='full' lists them")
+    else:
+        line = f"AP-ID duplicates: none · {coverage}"
+    if counts["unverifiable"]:
+        line += f" · {counts['unverifiable']} unverifiable"
+    if checked["gap_files"]:
+        line += f" · {checked['gap_files']} archive file(s) never read, their AP-IDs unknown"
+    if not as_of["archived_holders_available"]:
+        line += f" · archived AP-IDs unavailable: catalog {as_of['catalog_status']}"
+    if not as_of["live_available"]:
+        line += " · live cache unavailable"
+    return line
 
 
 # ---------------------------------------------------------------------------

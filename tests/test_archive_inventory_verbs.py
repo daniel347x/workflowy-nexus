@@ -151,6 +151,7 @@ def inv_env(tmp_path, monkeypatch):
     )
     yield {"store": store, "tmp_path": tmp_path, "client": client}
     set_archive_store_for_tests(None)
+    store.catalog.close()
 
 
 def _run_system(inv_env, verb, params):
@@ -217,6 +218,7 @@ def test_list_full_shape(inv_env):
     states = sorted(row["state"] for row in result["files"])
     assert states == ["active", "dormant", "orphaned", "skipped", "unreadable"]
     row = next(r for r in result["files"] if r["file"] == "arch-active.json")
+    assert result["duplicates"]["as_of"]["catalog_generation"] == result["catalog"]["generation"]
     for field in (
         "file", "state", "reason", "archive_name", "exported_at", "scope",
         "root", "node_count", "visible_count", "planted_under",
@@ -245,8 +247,11 @@ def test_catalog_line_full_fields_and_missing_additions(inv_env):
     assert "4 file(s):" in after.splitlines()[0]
     full = _run_system(inv_env, "archives.list", {"detail": "full"})
     assert full["missing"][0]["file"] == "arch-active.json"
-    unchanged_before = [line for line in before.splitlines()[2:] if not line.startswith("arch-active.json")]
-    unchanged_after = [line for line in after.splitlines()[2:] if " · missing · " not in line]
+    assert before.splitlines()[-1].startswith("AP-ID duplicates:")
+    assert after.splitlines()[-1].startswith("AP-ID duplicates:")
+    assert full["duplicates"]["as_of"]["catalog_generation"] == full["catalog"]["generation"]
+    unchanged_before = [line for line in before.splitlines()[2:-1] if not line.startswith("arch-active.json")]
+    unchanged_after = [line for line in after.splitlines()[2:-1] if " · missing · " not in line]
     assert unchanged_after == unchanged_before
     cat.close()
 
@@ -256,6 +261,39 @@ def test_list_works_with_no_tab(inv_env):
     the remembered value, no error, no wait."""
     text = _run_system(inv_env, "archives.list", {})
     assert "(none configured)" in text
+
+
+@pytest.mark.parametrize("status", ["ready", "building", "failed"])
+def test_duplicate_report_through_real_registry_without_wait(inv_env, monkeypatch, status):
+    from workflowy_mcp.archive_catalog import CatalogRead
+
+    store = inv_env["store"]
+    make_boundary_capable(inv_env["client"], nodes=[
+        _rec(LIVE_PARENT, name="[ap:DUPE01] first"),
+        _rec(LIVE_OTHER, name="[ap:DUPE01] second")])
+    cat = store.sync_catalog()
+    if status == "ready":
+        cat.build_in_background()
+    else:
+        monkeypatch.setattr(CatalogRead, "holder_source", lambda *a, **k: pytest.fail("unavailable projection"))
+    if status == "failed":
+        inventory = store.inventory
+        def failed_after_pass():
+            rows = inventory()
+            cat._failure(OSError("isolated failed catalog"))
+            return rows
+        monkeypatch.setattr(store, "inventory", failed_after_pass)
+    monkeypatch.setattr(cat, "start_background_build", lambda *a, **k: pytest.fail("list added a build/wait"))
+    full = _run_system(inv_env, "archives.list", {"detail": "full"})
+    assert full["success"] is True
+    assert full["duplicates"]["as_of"]["catalog_status"] == full["catalog"]["status"] == status
+    assert full["duplicates"]["as_of"]["catalog_id"] == full["catalog"]["catalog_id"]
+    assert full["duplicates"]["counts"]["live_live"] == 1
+    assert full["duplicates"]["as_of"]["archived_holders_available"] is (status == "ready")
+    text = _run_system(inv_env, "archives.list", {})
+    assert text.splitlines()[-1].startswith("AP-ID duplicates: 1 AP-ID(s) on 2 nodes")
+    if status != "ready":
+        assert text.endswith(f"archived AP-IDs unavailable: catalog {status}")
 
 
 def test_list_rejects_a_bad_detail(inv_env):

@@ -17708,21 +17708,141 @@ async def _archives_settings_pull_once() -> None:
 
 
 # @beacon[
+#   id=nexus-archives@ap-duplicate-report,
+#   slice_labels=nexus--archives,
+#   kind=ast,
+#   comment=Reports normalized live/live and live/archived AP identities from the pinned identity posting and one catalog decision. Exact available counts precede capped holder source projection; unavailable archive coverage stays explicit with no archive payload reads.,
+# ]
+def _archives_ap_duplicate_report(nodes_by_id, *, catalog_read, max_cores=50, max_holders=10) -> dict:
+    """Bounded duplicate facts, not a resolver, reservation check or archive load.
+
+    A failed/unpublished decision passes its existing S1 dict instead of a
+    reader; this preserves status without inventing an empty archived set.
+    Only an operation-pinned view supplies live facts, never a private-map scan.
+    """
+    from .archive_context import is_archive_record
+    from .cache_index import index_facts, pinned_view
+    from .client.api_client_nexus import _classify_node_map_state
+    from .coherence.cache_view import is_unpopulated_view
+
+    catalog = catalog_read if isinstance(catalog_read, dict) else catalog_read.status()
+    view = pinned_view(nodes_by_id) if nodes_by_id is not None else None
+    live_available = view is not None and not is_unpopulated_view(view)
+    holders_available = not isinstance(catalog_read, dict) and catalog["status"] in ("ready", "rebuilding")
+    report = {
+        "as_of": {"live_epoch": view.epoch_number if live_available else None,
+                  "catalog_id": catalog.get("catalog_id"), "catalog_generation": catalog.get("generation"),
+                  "catalog_status": catalog["status"], "archived_holders_available": holders_available,
+                  "live_available": live_available},
+        "checked": {"live_cores": 0, "archived_cores": catalog.get("counts", {}).get("cores"),
+                    "gap_files": len(catalog.get("memory", {}).get("gaps", []))},
+        "counts": {"live_live": 0, "live_archived": 0, "unverifiable": 0, "nodes": 0},
+        "cores": [], "truncated": 0,
+    }
+    if not live_available:
+        return report
+
+    def normalized(uid):
+        return str(uid).replace("-", "").lower()
+
+    def name80(name):
+        text = str(name or "")
+        return text if len(text) <= 80 else text[:79] + "…"
+
+    duplicate_nodes = set()
+    sources = {}
+    for core, ids in index_facts(view, "identity").ap_cores.items():
+        # A posting can belong to an augmented view: the record marker, not
+        # the index's name or its origin, is the live partition authority.
+        live = {}
+        for uid in sorted(ids, key=lambda uid: (normalized(uid), uid)):
+            if not is_archive_record(nodes_by_id[uid]):
+                live.setdefault(normalized(uid), uid)
+        if not live:
+            continue
+        report["checked"]["live_cores"] += 1
+        archived, unknown, core_memory = {}, [], {}
+        if not isinstance(catalog_read, dict):
+            answer = catalog_read.by_core(core)
+            holders = answer["holders"]
+            if not answer.get("holders_available", holders is not None) or holders is None:
+                report["as_of"]["archived_holders_available"] = False
+            else:
+                core_memory = answer["memory"] or {}
+                for record in holders["records"]:
+                    identity = normalized(record["id"])
+                    previous = archived.get(identity)
+                    if previous is None or record["unit"]["unit_key"] < previous["unit"]["unit_key"]:
+                        archived[identity] = record
+                unknown = [{"unit": unit, "why": "whole-vault export"} for unit in holders["vaults"]]
+                if not archived and not unknown and answer["memory"] is not None:
+                    unknown = [{"unit": None, "why": "record no longer catalogued", "memory": answer["memory"]}]
+        identities = set(live) | set(archived)
+        if len(live) >= 2:
+            kind = "live_live"
+        elif len(identities) >= 2:
+            kind = "live_archived"
+        elif unknown:
+            kind = "unverifiable"
+        else:
+            continue
+        report["counts"][kind] += 1
+        if kind != "unverifiable":
+            duplicate_nodes.update(identities)
+        if len(report["cores"]) >= max_cores:
+            report["truncated"] += 1
+            continue
+        # Select identities before constructing names/map markers or asking
+        # the provider for source facts. Repeated exports are one holder.
+        selected = [("live", uid) for _, uid in sorted(live.items())]
+        selected += [("record", record) for identity, record in sorted(archived.items()) if identity not in live]
+        selected += [("unknown", holder) for holder in sorted(unknown, key=lambda holder: (
+            holder["unit"]["unit_key"] if holder["unit"] else "",
+            holder.get("memory", {}).get("first_seen_file") or ""))]
+        emitted = []
+        for place, value in selected[:max_holders]:
+            if place == "live":
+                mapped = _classify_node_map_state(value, nodes_by_id)
+                emitted.append({"place": "live", "uuid": value,
+                                "name": name80(nodes_by_id[value].get("name") or nodes_by_id[value].get("nm")),
+                                "mapped": mapped["file_path"] if mapped["state"] in ("file", "inside_file") else None})
+                continue
+            unit = value["unit"]
+            memory = value.get("memory", core_memory)
+            unit_key = unit["unit_key"] if unit else None
+            source_key = (unit_key, memory.get("first_seen_file"))
+            if source_key not in sources:
+                sources[source_key] = catalog_read.holder_source(unit_key, first_seen_file=memory.get("first_seen_file"))["source"]
+            holder = {"place": "archived", "uuid": value["id"] if place == "record" else None,
+                      "name": name80(value["name"]) if place == "record" else None,
+                      "unit_key": unit_key, "unit_state": unit["stored_state"] if unit else None,
+                      **(sources[source_key] or dict.fromkeys(("file", "path", "file_state", "reason", "location_state", "location_reason")))}
+            if place == "unknown":
+                holder["why"] = value["why"]
+            if memory and (unit is None or not sources[source_key] or sources[source_key]["location_state"] is None):
+                holder.update({key: memory[key] for key in ("first_seen_file", "first_seen_at")})
+            emitted.append(holder)
+        report["cores"].append({"core": core, "kind": kind, "holders": emitted})
+    report["counts"]["nodes"] = len(duplicate_nodes)
+    return report
+
+
+# @beacon[
 #   id=nexus-archives@system-archives-list,
 #   role=⚡ _system_archives_list_impl(detail),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=system.archives.list retains the store's six-state inventory and exact header/rows plus one catalog status line and missing-file reservation rows. Full detail adds catalog and missing fields. One zero-wait settings read when connected else remembered folder; no tab wait and no reader migration.,
+#   comment=system.archives.list retains the six-state header/rows and catalog/missing facts adding a bounded duplicate last line or full duplicates key in the same catalog decision. Pinned live identities and capped holder sources need no report archive load; settings remain zero-wait with remembered fallback.,
 # ]
 async def _system_archives_list_impl(detail: str = "compact") -> Any:
-    """The unchanged resident inventory plus catalog status and missing rows."""
+    """Existing inventory and catalog facts plus one bounded duplicate account."""
 
     from .archive_store import (
         get_archive_store,
         read_remembered_archive_folder,
         remembered_archive_folder_learned_at,
     )
-    from .archive_texts import archives_catalog_line, archives_inventory_header
+    from .archive_texts import ap_duplicates_line, archives_catalog_line, archives_inventory_header
 
     if detail not in ("compact", "full", None):
         return make_error(
@@ -17743,11 +17863,17 @@ async def _system_archives_list_impl(detail: str = "compact") -> Any:
     from .archive_catalog import CatalogFailed, CatalogNotReady
 
     try:
+        nodes_by_id = _anchor_cache_by_id()
+    except RuntimeError:
+        nodes_by_id = None
+    try:
         with store.catalog.read_decision() as decision:
             catalog = decision.status()
             missing = _archives_missing_rows(decision, catalog)
+            duplicates = _archives_ap_duplicate_report(nodes_by_id, catalog_read=decision)
     except (CatalogFailed, CatalogNotReady):
         catalog, missing = store.catalog.status(), []
+        duplicates = _archives_ap_duplicate_report(nodes_by_id, catalog_read=catalog)
     if detail == "full":
         return {
             "success": True,
@@ -17757,12 +17883,14 @@ async def _system_archives_list_impl(detail: str = "compact") -> Any:
             "files": [_archives_inventory_row_dict(entry) for entry in entries],
             "catalog": catalog,
             "missing": missing,
+            "duplicates": duplicates,
         }
     lines = [archives_inventory_header(folder, learned_at, counts), archives_catalog_line(catalog)]
     for entry in entries:
         lines.append(_archives_inventory_row_text(entry))
     for row in missing:
         lines.append(f"{row['file']} · missing · last seen {row['last_seen_at']} · {row['reserved_core_count']} AP core(s) stay reserved")
+    lines.append(ap_duplicates_line(duplicates))
     return "\n".join(lines)
 
 

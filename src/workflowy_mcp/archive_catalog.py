@@ -906,7 +906,10 @@ class ArchiveCatalog:
 
 
 class CatalogRead:
-    """S1-S8 on one pinned connection; no file opens or live-state policy."""
+    """S1-S8 and holder-source facts on one snapshot, without archive opens.
+
+    Holder explanations reuse location/file conversion, never S5 records.
+    """
 
     def __init__(self, owner, conn, meta):
         self.owner, self.conn, self.meta = owner, conn, meta
@@ -1003,6 +1006,35 @@ class CatalogRead:
                 vaults.append(self._summary(row))
         return self._answer(reserved=memory is not None, memory=dict(memory) if memory else None,
                             holders={"records": rows, "vaults": vaults}, holders_available=True)
+
+    # @beacon[
+    #   id=archive-catalog@holder-source,
+    #   slice_labels=nexus--archives,
+    #   kind=ast,
+    #   comment=Projects one holder's existing file and location facts in the held generation: verified-first then file/offset order or first-seen file fallback. Complete facts only; no S5 records or archive read.,
+    # ]
+    def holder_source(self, unit_key: str | None, *, first_seen_file: str | None = None) -> dict:
+        """Explain a selected holder, not a read plan or proof of readability.
+
+        File and location states remain distinct. A lost unit/location can
+        explain only its first-seen file row, or no source when that is gone.
+        """
+        self._ready()
+        row = self.conn.execute("SELECT * FROM unit WHERE unit_key=?", (unit_key,)).fetchone() if unit_key else None
+        locations = self._unit(row)["locations"] if row else []
+        location = next((loc for loc in locations if loc["state"] == "verified"), None)
+        if location is None and locations:
+            location = locations[0]
+        if location is not None:
+            file = location["file_row"]
+        else:
+            file = self.conn.execute("SELECT * FROM file WHERE name=?", (first_seen_file,)).fetchone() if first_seen_file else None
+        source = None if file is None else {
+            "file": file["name"], "path": file["path"], "file_state": file["state"], "reason": file["reason"],
+            "location_state": location["state"] if location else None,
+            "location_reason": location["reason"] if location else None,
+        }
+        return self._answer(source=source)
 
     def unit(self, unit_key):
         self._ready()

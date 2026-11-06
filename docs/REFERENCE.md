@@ -757,6 +757,13 @@ parent exists nowhere is **orphaned**: it sits at the top level, reachable
 by its own handles, and `system.archives.mount` re-roots it under a live
 parent.
 
+AP-ID duplicates from Workflowy typing/copying, disk-mirrored headings or
+the tolerated lost-reply transport retry are reported, not repaired or
+prevented by this report. One node in repeated exports remains one identity;
+whole-vault and memory-only holders are unverifiable. The report uses the
+pinned live identities and catalog facts, without loading archive payloads,
+and states unavailable catalog coverage rather than implying a clean bill.
+
 **Writes never touch archives.** A write aimed at an archived node refuses
 with the file and the export date (batches skip the item and carry on).
 To copy archived material into Workflowy, read it and capture it — or use
@@ -774,6 +781,8 @@ shadows it), `skipped` (a whole-vault export), `orphaned`, `unreadable` —
 with the reason, and works with no tab connected. Its describe text is the
 one canonical rulebook:
 `system(verb='describe', params={'of': 'archives.list', 'detail': 'full'})`.
+Its last line reports AP-ID duplicates; `detail='full'` adds exact available
+counts and at most 50 core rows with 10 holders each and 80-character names.
 
 **First try:** set **Archive folder** in the GLIMPSE options (then reload
 the extension), export a small subtree into it with

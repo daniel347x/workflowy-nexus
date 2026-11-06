@@ -156,6 +156,19 @@ def test_archives_list_rules_live_in_describe():
     assert ARCHIVES_LIST_SUMMARY in document["summary"]
 
 
+def test_duplicate_report_documented_without_undelivered_prevention():
+    """U3b changes only report doctrine; registry parameters stay untouched."""
+    spec = server.SYSTEM_REGISTRY.resolve("archives.list")
+    document = server.SYSTEM_REGISTRY.describe_full("archives.list")
+    assert "archives.list's last line" in document["summary"]
+    assert "detail='full' lists bounded holder facts" in document["summary"]
+    assert "without loading archive payloads" in document["summary"]
+    assert "unavailable catalog coverage" in document["summary"]
+    assert "caller-authored leading AP-IDs" not in document["summary"]
+    assert set(spec.params_schema["properties"]) == {"detail"}
+    assert tuple(spec.params_schema["properties"]["detail"]["enum"]) == ("compact", "full", None)
+
+
 def test_the_property_description_is_defined_exactly_once():
     """The §5.8 description string exists ONLY in archive_texts.py — every
     schema embeds the constant by reference (the §U3.3 grep postcondition)."""

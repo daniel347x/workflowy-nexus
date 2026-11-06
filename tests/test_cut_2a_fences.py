@@ -544,9 +544,11 @@ LEDGER_FIXES_SERVER_EVOLUTION = {
 # W1-U1 catalog rev 4: only these startup/export/list definitions evolve or
 # are added. Each gets its own algorithm pin and source-copy damage cell;
 # the aggregate is independently re-derived from historical 481c27e bytes.
+# W1-U3b adds only the duplicate helper and re-pins list integration;
+# historical remainder and every unrelated algorithm pin stay unchanged.
 ARCHIVE_CATALOG_SERVER_EVOLUTION = {
     "lifespan", "_write_node_export_archive", "_system_archives_list_impl",
-    "_archives_missing_rows",
+    "_archives_missing_rows", "_archives_ap_duplicate_report",
 }
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
@@ -1247,7 +1249,8 @@ BASE_PINS = {
     # admissions and d94fcfdf afterward; the candidate remainder agrees.
     "server:other definitions": "d94fcfdf8a59079aa6eb21b400bca9514647e4cf4bae6ffac3ae65ca575755ff",
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
-    "server:algorithm:_system_archives_list_impl": "9e16431f2f7368583abb6118e1cae77f24bd49ffc3b577c6f2f2375aab204fa6",
+    "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
+    "server:algorithm:_system_archives_list_impl": "1cd5bf1277e70a4d75ee33c079037982b33a31e670db321325f12cd942bfb505",
     "server:algorithm:_write_node_export_archive": "7783331b3418951570caad3ab3d45286519f8ec7b6fa92a55b15d607abae7ccc",
     "server:algorithm:lifespan": "f764fe2f519566e970cc24e424682bf92b4c617769d88ba6bc29c24dd059da52",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",

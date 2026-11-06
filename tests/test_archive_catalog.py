@@ -259,8 +259,9 @@ def test_build_memory_only_snapshot_lock_and_nonblocking_pass_t6_k10(env, monkey
                 assert decision.by_core("PLANV2")["holders"] is None
                 assert decision.by_core("PLANV2")["holders_available"] is False
                 for call in (lambda: decision.by_id(ROOT), lambda: decision.by_prefix("f", 1),
-                             lambda: decision.unit("key"), lambda: decision.read_plan("key"),
-                             lambda: decision.parts_of(ROOT), decision.inventory):
+                              lambda: decision.unit("key"), lambda: decision.read_plan("key"),
+                              lambda: decision.parts_of(ROOT), decision.inventory,
+                              lambda: decision.holder_source("key", first_seen_file="a.json")):
                     with pytest.raises(CatalogNotReady):
                         call()
                 release.set()
@@ -271,6 +272,66 @@ def test_build_memory_only_snapshot_lock_and_nonblocking_pass_t6_k10(env, monkey
             release.set()
     assert cat.status()["generation"] == 2
     assert cat.by_core("PLANV2")["holders_available"]
+
+
+@pytest.mark.parametrize("state", ["unreadable", "missing", "retired"])
+def test_holder_source_verified_first_then_nonverified_file_and_offset(env, monkeypatch, state):
+    """U3 projection reuses file/location conversion, not S5 records/read plans."""
+    from workflowy_mcp.archive_catalog import CatalogRead
+
+    folder, store, path = env
+    a = _write(folder, "a.json")
+    (folder / "z.json").write_bytes(a.read_bytes())
+    cat = _build(store)
+    key = _key(cat)
+    # Future pack-like fixture: one verified file with an unreadable location.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE location SET state=?, reason='location damaged' WHERE file='a.json'", (state,))
+    monkeypatch.setattr(CatalogRead, "unit", lambda *a, **k: pytest.fail("S5 records reconstructed"))
+    with cat.read_decision() as read:
+        source = read.holder_source(key)
+        assert set(source) == {"catalog_id", "generation", "status", "source"}
+        assert source["source"] == {"file": "z.json", "path": str(folder / "z.json"),
+                                    "file_state": "verified", "reason": "",
+                                    "location_state": "verified", "location_reason": ""}
+    # No verified location: explanation uses a.json but does NOT call it
+    # readable, nor relabel the verified pack file with its location's state.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE location SET state=?, reason='later location' WHERE file='z.json'", (state,))
+        conn.execute("INSERT INTO location SELECT unit_id, file, container, 7, byte_length, bytes_sha256, mount_parent_id, state, 'later offset' FROM location WHERE file='a.json'")
+    with cat.read_decision() as read:
+        source = read.holder_source(key)["source"]
+        assert source == {"file": "a.json", "path": str(folder / "a.json"), "file_state": "verified", "reason": "",
+                          "location_state": state, "location_reason": "location damaged"}
+        assert read.read_plan(key)["plan"] is None
+
+
+@pytest.mark.parametrize("state", ["unreadable", "missing", "retired"])
+def test_holder_source_memory_file_fallback_and_absent_row(env, monkeypatch, state):
+    from workflowy_mcp.archive_catalog import CatalogRead
+
+    folder, store, path = env
+    _write(folder)
+    cat = _build(store)
+    key = _key(cat)
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM location")
+        conn.execute("DELETE FROM record")
+        conn.execute("DELETE FROM unit")
+        conn.execute("UPDATE file SET state=?, reason='file reason'", (state,))
+    monkeypatch.setattr(CatalogRead, "unit", lambda *a, **k: pytest.fail("S5 records reconstructed"))
+    with cat.read_decision() as read:
+        assert read.holder_source(key)["source"] is None
+        source = read.holder_source(key, first_seen_file="a.json")
+        assert source["source"] == {"file": "a.json", "path": str(folder / "a.json"),
+                                    "file_state": state, "reason": "file reason",
+                                    "location_state": None, "location_reason": None}
+        assert source["generation"] == read.by_core("PLANV2")["generation"] == read.status()["generation"]
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM file")
+    with cat.read_decision() as read:
+        assert read.holder_source(None, first_seen_file="a.json")["source"] is None
+        assert read.by_core("PLANV2")["reserved"]
 
 
 def test_background_schedule_uses_empty_context_returns_before_build_t6(env, monkeypatch):
