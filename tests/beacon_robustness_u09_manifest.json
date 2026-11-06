@@ -1646,8 +1646,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          4550,
-          4554
+          4563,
+          4567
         ],
         "sha256": "e9e7fc099b7681b065e369939c8a5352498eed190ed7663b7f55995d70dc6c19"
       },
@@ -3832,12 +3832,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          5490,
-          5574
+          5523,
+          5609
         ],
-        "sha256": "caeff471ba17072062cc9aac1458a9c84a9f719c59c6ea834095335ae5490f42",
-        "body_sha256": "83d6cea6f56282b5cc1a4594bee0e5a412462ec593b01d79f03e804790183791",
-        "ast_sha256": "32c39d0b4201edec47cd41c66e0b860926a752eb80895a8a6656282704523b5d"
+        "sha256": "5685ed22e470d7db58dc387deffc3df518a181ef4c782e9c23c849e1f6c8e381",
+        "body_sha256": "6e97fb2f6d9122c681697a01a7e6dfda3539740405597d67adb388c3a9c3b37b",
+        "ast_sha256": "dc0d06f99d9774362a20e69f86cdabf0b82f75987440c025c34dcf2939423696"
       },
       "disposition": "added"
     },
@@ -4213,12 +4213,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          3493,
-          3721
+          3508,
+          3736
         ],
-        "sha256": "4ce90e3337393da6c83b73fbc0fcbb4b092480b594af497279da435a05216ecf",
-        "body_sha256": "9c48709653d4751d7f6d485347defcaf0b832f17775fcdf448afa7d8e1844625",
-        "ast_sha256": "4a660a20879f0768267aef65823c8aa99a1ed89a4694839a7736516e392d2b0f"
+        "sha256": "400cac36543be4991b49b029aea6eea21aa4eee469f392676c4fadd5e4544653",
+        "body_sha256": "b89238e0dd281d1ac4e7f93a0807b0f1be5518b58b4b7994b4855153e027d8d2",
+        "ast_sha256": "1abe87b623bb0be684c257b570b1d35f65a28aae4f7d95f3617c79e6b480f102"
       },
       "disposition": "changed"
     },
@@ -9787,8 +9787,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6896,
-          6906
+          6930,
+          6940
         ],
         "sha256": "a6a494ee6566df2bc8314a03272ac5b18919318736adcb3349f3363cd6b76406"
       },
@@ -9804,8 +9804,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6550,
-          6554
+          6584,
+          6588
         ],
         "sha256": "e9e7fc099b7681b065e369939c8a5352498eed190ed7663b7f55995d70dc6c19"
       },
@@ -10048,12 +10048,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          8812,
-          8840
+          8881,
+          8917
         ],
-        "sha256": "d35bbf21c2f38af8bd24d90f20a16b4d641872edc2335ad2b44a7cad8ef6ffd5",
-        "body_sha256": "e75c1f55d68576967626c2ab5da9263317f68a635a10ff992956223f22970def",
-        "ast_sha256": "80feb5aabc92fcc541b0778bb46dba53ce5f8a35c80505bbb408bf7eb3064dda"
+        "sha256": "1847efaabdf33f3c3c76ca818787a3261cb9721302973e8b60a5885da5018e88",
+        "body_sha256": "e0d210976c1eeeecf53f5c48d2d4f462a475122a9a257141522baf5b6e340a45",
+        "ast_sha256": "30a30644b370fc014cbf1b49a7f836f45dda559e31dbeeb95e89d42cc4dea8d7"
       },
       "disposition": "added"
     },
@@ -12034,12 +12034,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          8685,
-          8785
+          8749,
+          8854
         ],
-        "sha256": "fc5f23a5c1669ce747edfcd957c4b60982a2cb53549924eaf5ab8350126a714c",
-        "body_sha256": "04156e7ac62d4d3d964b7e4b38f5bf2ac0122e4854dcccfde5c3f54276c1ef37",
-        "ast_sha256": "f0520c33cc4765fa57e295b27f45acce948fb340a31a2a041881ea6165643c8a"
+        "sha256": "2a9edd5fb0f634a42ffd79ca20bb1d3d5115d27685ad47c100e44f7f76339c27",
+        "body_sha256": "531fefbe0c7008d5834d3faace937d31c8ff6fcad1f147e531825b969415ac3c",
+        "ast_sha256": "19e40994df8a85c00e67d14172a07187a5d875477fecda0f34ae518783c3e3d8"
       },
       "disposition": "added"
     },
@@ -12424,12 +12424,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          4880,
-          4915
+          4909,
+          4949
         ],
-        "sha256": "50a4e65a4850630c47acc0aa5201f6b3f6a8dd7ecf65d9149e253b41583a1fa4",
-        "body_sha256": "bf01543bf2d7bcb8f9e88af8812641d17c850af6415c7fd980014ff7494ed04b",
-        "ast_sha256": "e748ff4a06c91a16eae9831e192f9408c961de09441d7ae06d4688b7018fe4a2"
+        "sha256": "390709d7687db94b3da88fdef1861385f639db99561d35c29a35e228bcbac235",
+        "body_sha256": "5bf566808ca7c8fb187dd7ebf291c6b483c06d04027dde4ec79b80934ec63c1a",
+        "ast_sha256": "6ca8b3905815526cdda552915726667926a3e113c82e78e40d820487da980319"
       },
       "disposition": "changed"
     },
@@ -12452,12 +12452,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          4563,
-          4857
+          4590,
+          4886
         ],
-        "sha256": "78a22e2bdbd14eb9f1a99bbd99b9622d83657dfaaa2e9a4b7933426ec7685ba4",
-        "body_sha256": "b45fc20ef72e3ee608e7384a63bd0e9e3e4243a920cea818676ea19c6787ff21",
-        "ast_sha256": "a5d0f3f2ef8626baa4fffbde3f6ac274e8f34a2368128aa9f476ec27c989ff64"
+        "sha256": "0d4db642a05ce4ca1e92d37f03eec0654de1d3d192a9f36bd89fe3d40006c373",
+        "body_sha256": "4f99d865f9bde6f0c8c6d39166b444721b8b4e2955f8ff67b5d724de79232ea1",
+        "ast_sha256": "496064c88c79ebcd869b4c2510289ef03ef5937363d74e1edfc1b90bdf22460b"
       },
       "disposition": "changed"
     },
@@ -14738,11 +14738,11 @@
         "kind": "FunctionDef",
         "range": [
           54,
-          69
+          70
         ],
-        "sha256": "369d5d14f3a0fb0d11c2c2920351048357f8be3d814091d3b0e71cbb0e290376",
-        "body_sha256": "718a6174a5101ba7967134bd69d5d8ea213f9af1df828f085c62c3c4e715a51d",
-        "ast_sha256": "64c7d0a092a73208366b53441df8ea155961ff4b28d5881851fc3d877de23a69"
+        "sha256": "b01772dcb7891599ad31f742005912bd9cafc3a125862fe446e2d4153f589cbd",
+        "body_sha256": "35807e4eb9b4ad24d213c186de0a34514097d8481871bc1c2284b7fe5b3e64d5",
+        "ast_sha256": "9b0b6860ed42938ff703784aa85975ff918341dedf202962c82bad89e6171526"
       },
       "disposition": "added"
     },
@@ -16531,12 +16531,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          8821,
-          8826
+          8892,
+          8903
         ],
-        "sha256": "6171213bf0a333c4094336bac1628548d41e761c217d99973bef1ad117f23e1b",
-        "body_sha256": "3717992333eb52e8d2e01e178587147084d1b1ceb7a5a4dbddb6f864d5b1a3e7",
-        "ast_sha256": "4b88cb9b0585cd0955aea6e65507bd9a2ae111d46a1c4a12071c4d6128eb673b"
+        "sha256": "9a203e920b5e81ecb93baa890c3ad323a0adbfdd8b3705bae83a65869b2f8fd0",
+        "body_sha256": "027dd1b2e74d4b7113ad4cf9b034b9e3d2eed7e66fdddd5c4cafbb714e23954f",
+        "ast_sha256": "36cfe3c945bc54a6b47fd9b36b138f03cb3f0364d9b1d9afc8dd78faa6c7132c"
       },
       "disposition": "added"
     }
