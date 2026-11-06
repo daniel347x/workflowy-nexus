@@ -224,6 +224,8 @@ def test_windows_daemon_fixes_real_wsl():
         assert native_result["production_launch"] and not native_result["substituted_start_step"]
         assert native_result["framework_versions"]["frameworks"]["uvicorn"] == "0.54.0"
         assert native_result["old_exit_code"] == native_result["same_version_exit_code"] == 0
+        assert result["cold"]["first_wsl_tool_call"]["value"]["pid"] == native_result["old"]["pid"]
+        assert result["cold"]["launch_to_first_wsl_call_s_bounds"][0] > 0
         assert len(result["batches"]) == 3 and all(batch["fresh_processes"] == 32 for batch in result["batches"])
         assert all(sample["pending_dead_transports"] == 0 for sample in result["samples"])
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.

@@ -448,9 +448,20 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
     manifest = client_manifest(companion)
-    opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
     sys.path.insert(0, str(companion / "scripts"))
     from oc_common import WorkflowyHTTP
+    # The one native QPC clock starts before actual Start's binding/compilation,
+    # file/PID/resume and startup. No Windows-minus-WSL wall-clock subtraction.
+    cold_start = json.loads((scratch / "cold-launch-start.json").read_text(encoding="utf-8-sig"))
+    cold_first = await client_read("http", companion, phase_tag="cold-first")
+    cold_metrics = await fixture_metrics(companion)
+    cold_sent = max(row["monotonic"] for row in cold_metrics["tagged_post_replies"] if row["tag"] == "cold-first")
+    cold = {"native_start": cold_start, "first_wsl_tool_call": cold_first, "metrics": cold_metrics,
+            "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
+                cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
+            "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
+            "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
+    opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
     samples, batches, successors, catalogs, seals = [], [], [], [], []
     old = json.loads((scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))
     old_instance = old["identity"]["instance_id"]
@@ -576,6 +587,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "opencode_catalogs": catalogs, "seal_commands": seals,
             "output_qualification": output_samples, "counter_samples": counter_samples,
             "after_faulthandler": after_faulthandler,
+            "cold": cold,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
 

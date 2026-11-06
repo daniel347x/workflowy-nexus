@@ -27,6 +27,33 @@ try {
         Write-NexusFixtureArtifact $path 'rename-native-source-copy-before-compile'
         Add-Type -TypeDefinition $entry.text -Language CSharp
     }
+    $bridge=@'
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.InteropServices;
+public static class NexusRenameControl {
+    public static Dictionary<string,object> Run(Type launcher,string initial,string final) {
+        BindingFlags flags=BindingFlags.Static|BindingFlags.NonPublic;
+        Type native=launcher.Assembly.GetType(launcher.Namespace+".NativeMethods");
+        Type securityType=native.GetNestedType("SECURITY_ATTRIBUTES",BindingFlags.NonPublic);
+        object security=Activator.CreateInstance(securityType);
+        securityType.GetField("nLength").SetValue(security,Marshal.SizeOf(security));
+        object[] open=new object[]{initial,(uint)0x110080,(uint)7,security,(uint)3,(uint)0x80,IntPtr.Zero};
+        IntPtr handle=(IntPtr)native.GetMethod("CreateFileW",flags).Invoke(null,open);
+        if(handle==new IntPtr(-1)) throw new Exception("own native DELETE/read-attributes open failed");
+        try {
+            object[] arguments=new object[]{handle,final,0};
+            bool renamed=(bool)launcher.GetMethod("RenameFileHandle",flags).Invoke(null,arguments);
+            return new Dictionary<string,object>{{"renamed",renamed},{"error",arguments[2]}};
+        } finally {native.GetMethod("CloseHandle",flags).Invoke(null,new object[]{handle});}
+    }
+}
+'@
+    $bridgePath=Join-Path $Scratch 'rename-reflection-control.cs'
+    [IO.File]::WriteAllText($bridgePath,$bridge)
+    Write-NexusFixtureArtifact $bridgePath 'native-reflection-control-before-compile'
+    Add-Type -TypeDefinition $bridge -Language CSharp
     $rows=@{}
     foreach($entry in @(@{name='missing_terminator';type='WorkflowyNexus.MissingTerminator.NativeMethods';launcher='WorkflowyNexus.MissingTerminator.NexusNativeLauncher'},
                        @{name='terminated';type='WorkflowyNexus.Terminated.NativeMethods';launcher='WorkflowyNexus.Terminated.NexusNativeLauncher'})) {
@@ -34,20 +61,11 @@ try {
         $final=Join-Path $Scratch ($entry.name+'-after.log')
         $bytes=[Text.Encoding]::UTF8.GetBytes('retained native rename bytes')
         [IO.File]::WriteAllBytes($initial,$bytes)
-        $flags=[Reflection.BindingFlags]'Static,NonPublic'
-        $native=($entry.launcher -as [type]).Assembly.GetType($entry.type)
-        $securityType=$native.GetNestedType('SECURITY_ATTRIBUTES',[Reflection.BindingFlags]'NonPublic')
-        $security=[Activator]::CreateInstance($securityType)
-        $security.nLength=[Runtime.InteropServices.Marshal]::SizeOf($security)
-        $openArgs=[object[]]@($initial,[uint32]0x110080,[uint32]7,$security,[uint32]3,[uint32]0x80,[IntPtr]::Zero)
-        $handle=$native.GetMethod('CreateFileW',$flags).Invoke($null,$openArgs)
-        if($handle -eq [IntPtr](-1)){throw 'own native DELETE/read-attributes file open failed'}
-        try {
-            $arguments=[object[]]@($handle,$final,0)
-            $renamed=($entry.launcher -as [type]).GetMethod('RenameFileHandle',$flags).Invoke($null,$arguments)
-            $rows[$entry.name]=@{renamed=$renamed;error=$arguments[2];source_copy=$true;tail_poison_outside_api_size=$true}
-        } finally {$null=$native.GetMethod('CloseHandle',$flags).Invoke($null,@($handle))}
-        if($renamed) {$rows[$entry.name].exact_bytes=([Convert]::ToHexString([IO.File]::ReadAllBytes($final)) -ceq [Convert]::ToHexString($bytes))}
+        $row=[NexusRenameControl]::Run(($entry.launcher -as [type]),[string]$initial,[string]$final)
+        $renamed=$row['renamed']
+        $row['source_copy']=$true;$row['tail_poison_outside_api_size']=$true
+        $rows[$entry.name]=$row
+        if($renamed) {$rows[$entry.name]['exact_bytes']=([Convert]::ToHexString([IO.File]::ReadAllBytes($final)) -ceq [Convert]::ToHexString($bytes))}
     }
     [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'),($rows|ConvertTo-Json -Depth 8))
     if($rows.missing_terminator.renamed -or $rows.missing_terminator.error -ne 123) {throw 'native before sensitivity did not expose missing terminator'}
