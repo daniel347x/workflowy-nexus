@@ -408,6 +408,13 @@ console oracles remain separate. Its two pinned source overlays and borrowed
 dependencies are not a real installed-release proof, semantic Cartographer
 workload, real WSL client run or integrated cold/GC measurement.
 
+`tests/test_windows_launch_gui.py::test_windows_requested_gui_stub` exercises the
+unchanged requested-editor owner with configured-first private GUI-subsystem
+stubs for `-g file:line` and `-r file`. The requested windows are allowed only
+on the fixture's non-visible station; console primitives, complete child handle
+tables and canonical/guard exclusions remain independent requirements. It never
+launches an installed editor or changes the handler, product flags or settings.
+
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
 `%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console
