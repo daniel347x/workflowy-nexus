@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_file_fixture import SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases
+from windows_launch_file_fixture import SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -158,3 +158,77 @@ def test_windows_native_launch_file_graph():
     oracle = verify_file_cases(scratch)
     (scratch / 'independent-file-graph-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Observed native file-graph evidence: {scratch}')
+
+
+def synthetic_faults(root):
+    oracle = {'no_console': True, 'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+        'fresh_conout_opened': False, 'fresh_conout_error': 6}
+    rows = []
+    for pid, mode in enumerate(('disk-full-injected', 'io-injected', 'read-only'), 100):
+        case = root / ('fault-' + mode);case.mkdir()
+        failed = [b'U02-FAILED-FIRST\n', b'U02-FAILED-SECOND\n', b'U02-FAILED-RETIRE\n']
+        value = {'mode': mode, 'drained': {'attempts': 2, 'write_failures': 2, 'error': 'owned append failure'},
+            'retired': {'attempts': 3, 'write_failures': 3, 'finalized': True, 'worker_alive': False, 'error': 'owned append failure'},
+            'attempted': [{'hex': data.hex(), 'bytes': len(data)} for data in failed], 'capture_errors': [],
+            'managed': {'sources': {'fixture.fault': {'failed': {'write_failures': 2}, 'retire': {'write_failures': 1}}}},
+            'condition': 'actual read-only OS handle' if mode == 'read-only' else 'injected writer dependency, not a full disk',
+            'console_oracles': oracle}
+        (case / 'fault-result.json').write_text(json.dumps(value))
+        (case / 'target.ready.json').write_text(json.dumps({'pid': pid, 'console_oracles': oracle}))
+        (case / 'late.json').write_text(json.dumps({'entered': True, 'managed_retired': True,
+            'worker_alive': False, 'console_oracles': oracle}))
+        (case / 'canonical.bin').write_bytes(b'U02-AFTER-FAILED-FENCE\nU02-RAW-AFTER-FAILED-RETIRE\n' + LATE)
+        rows.append({'mode': mode, 'pid': pid, 'exit_code': 0, 'actual_handle_observation': True,
+            'post_exit_file_released': True, 'logging_error': None})
+    (root / 'fault-results.json').write_text(json.dumps(rows))
+
+
+@pytest.mark.parametrize('fault', [None, 'retry', 'lost-failure', 'live-worker', 'forced-exit', 'lost-late', 'future-raw-before-fence'])
+def test_managed_fault_oracle_keeps_handled_failures_and_later_raw_bytes_distinct(tmp_path, fault):
+    synthetic_faults(tmp_path)
+    case = tmp_path / 'fault-disk-full-injected'
+    if fault in {'retry', 'lost-failure', 'live-worker'}:
+        path = case / 'fault-result.json';value = json.loads(path.read_text())
+        if fault == 'retry':
+            value['retired']['attempts'] = 4
+        elif fault == 'lost-failure':
+            value['drained']['write_failures'] = 1
+        else:
+            value['retired']['worker_alive'] = True
+        path.write_text(json.dumps(value))
+    elif fault == 'forced-exit':
+        path = tmp_path / 'fault-results.json';value = json.loads(path.read_text())
+        value[0]['exit_code'] = 1;path.write_text(json.dumps(value))
+    elif fault in {'lost-late', 'future-raw-before-fence'}:
+        path = case / 'canonical.bin';data = path.read_bytes()
+        path.write_bytes(data.replace(LATE, b'') if fault == 'lost-late' else
+            b'U02-RAW-AFTER-FAILED-RETIRE\nU02-AFTER-FAILED-FENCE\n' + LATE)
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_fault_cases(tmp_path)
+    else:
+        assert len(verify_fault_cases(tmp_path)['cases']) == 3
+
+
+# @beacon[
+#   id=windows-launch-file@native-managed-faults,
+#   role=test_windows_native_managed_append_fault_liveness: actual native FIFO and retirement,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs the real Windows facade through two labelled injected errno cases and actual read-only-handle append failures; exact failed-buffer attempts counters pre-fence handling retirement later raw bytes actual interpreter exit and file release remain separate from full-disk or real HTTP workload claims.,
+# ]
+def test_windows_native_managed_append_fault_liveness():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('managed-fault-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'fault'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_fault_cases(scratch)
+    (scratch / 'independent-managed-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Native managed-append fault evidence: {scratch}')

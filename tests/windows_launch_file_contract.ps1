@@ -158,3 +158,37 @@ function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$Targ
     Write-NexusFixtureArtifact $script 'read-only-owned-snapshot-before-execution'
     $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I',$script) -Scratch $Scratch -Phase $Phase
 }
+
+function Invoke-NexusOutputFaultCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
+    & $Module {Initialize-NexusNativeLaunch}
+    $rows=[Collections.Generic.List[object]]::new()
+    foreach($mode in @('disk-full-injected','io-injected','read-only')) {
+        $case=Join-Path $Root ('fault-'+$mode);$null=New-Item -ItemType Directory -Path $case
+        $directory=Join-Path $case 'logs'
+        $env:D2_FILE_CASE_ROOT=$case;$env:D2_OUTPUT_FAULT=$mode;$env:WORKFLOWY_LOG_DIR=$directory
+        $descriptor=$null
+        try {
+            $descriptor=[WorkflowyNexus.Native.NexusNativeLauncher]::Start($Base,[string[]]@($Python,'-I','-m','windows_launch_file_fixture'),$Root,$directory)
+            Await-ExitFile (Join-Path $case 'target.ready.json')
+            $early=Get-Content -LiteralPath (Join-Path $case 'target.ready.json') -Raw|ConvertFrom-Json
+            $record=Get-ChildItem -LiteralPath (Join-Path $Scratch 'process-records') -Filter "$($early.pid)-*.json" -File|
+                ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json}|Select-Object -First 1
+            Assert ($record.executable -ieq $Base -and $early.console_oracles.no_console -and ($record.uoi_flags -band 1) -eq 0) 'fault target lacks native identity/placement'
+            Assert ($descriptor.Id -eq $record.pid) 'fault descriptor observes a different process'
+            [IO.File]::WriteAllText((Join-Path $case 'target.go'),'actual interpreter identity and file observations retained')
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while(-not $descriptor.HasExited){Assert ($timer.Elapsed.TotalSeconds -lt 120) 'fault target exceeded fixture exit observation budget';Start-Sleep -Milliseconds 20}
+            $row=@{mode=$mode;pid=$descriptor.Id;creation_filetime=$record.creation_filetime;image=$record.executable;
+                exit_code=$descriptor.ExitCode;actual_handle_observation=$true;path=$descriptor.LogPath;logging_error=$descriptor.LoggingError;
+                binding='exact current C# source, fixture program argv, not public HTTP workload';post_exit_file_released=$false}
+            [IO.File]::WriteAllText((Join-Path $case 'observed-exit.json'),($row|ConvertTo-Json))
+            Assert ($descriptor.ExitCode -eq 0) 'managed fault target did not exit normally'
+            $temporary=$descriptor.LogPath+'.release-check'
+            [IO.File]::Move($descriptor.LogPath,$temporary);[IO.File]::Move($temporary,$descriptor.LogPath)
+            Copy-Item -LiteralPath $descriptor.LogPath -Destination (Join-Path $case 'canonical.bin')
+            $row.post_exit_file_released=$true
+            $rows.Add($row)
+            [IO.File]::WriteAllText((Join-Path $Root 'fault-results.json'),(ConvertTo-Json -InputObject @($rows.ToArray()) -Depth 12))
+        } finally {if($descriptor){$descriptor.Dispose()}}
+    }
+}

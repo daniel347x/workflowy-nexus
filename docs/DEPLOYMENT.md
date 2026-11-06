@@ -369,6 +369,11 @@ native handle tables, parent-output exclusions and child venv parameters. These
 instrumented binding cells are labelled separately from unchanged public Start
 and shim workload evidence; NUL fallback is best-effort output, not recovered
 diagnostic bytes or a no-log start refusal.
+`test_windows_native_managed_append_fault_liveness` separately checks handled
+failed appends, FIFO fences, worker retirement and later raw output through
+actual interpreter exit. Its read-only-handle case is a real OS write failure;
+ENOSPC and EIO are labelled injected writer dependencies, not proof of a full
+volume or a nonblocking disk. Failed payloads are not called recovered bytes.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

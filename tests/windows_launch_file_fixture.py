@@ -372,6 +372,96 @@ def python_cases():
                 descriptor.close()
 
 
+# @beacon[
+#   id=windows-launch-file@managed-fault-target,
+#   role=output_fault_target: native managed-fence and retirement liveness,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Exercises actual Windows worker fences and retirement with two labelled injected errno dependencies and a real read-only append-handle failure; each failed buffer is handled once before later raw bytes and normal interpreter exit with no product timeout retry or sink change.,
+# ]
+def output_fault_target():
+    """A native facade fault fixture, not actual full-volume disk exhaustion."""
+    import errno
+    from workflowy_mcp.daemon_output import install_daemon_output, _write_all
+    from windows_fixture_runtime import native_console_placement
+    from windows_output_qualification import file_graph
+    case = Path(os.environ['D2_FILE_CASE_ROOT'])
+    mode = os.environ['D2_OUTPUT_FAULT']
+    write_json(case / 'target.ready.json', {'pid': os.getpid(), **native_console_placement(), **file_graph()})
+    wait_file(case / 'target.go')
+    owner = install_daemon_output()
+    atexit.register(late, case, owner)
+    atexit.unregister(owner.finalize)
+    atexit.register(owner.finalize)
+    attempted = []
+    native_fd = os.open(owner.path, os.O_RDONLY | os.O_BINARY) if mode == 'read-only' else None
+
+    def failed(fd, data):
+        attempted.append({'hex': data.hex(), 'bytes': len(data)})
+        if mode == 'read-only':
+            return _write_all(native_fd, data)
+        raise OSError(errno.ENOSPC if mode == 'disk-full-injected' else errno.EIO, 'owned injected append failure')
+
+    owner._write = failed
+    for data in (b'U02-FAILED-FIRST\n', b'U02-FAILED-SECOND\n'):
+        owner.submit(data, source_id='fixture.fault', template_id='failed')
+    owner.drain()
+    drained = {'attempts': len(attempted), 'write_failures': owner.write_failures, 'error': owner.file_error}
+    owner._write = _write_all
+    owner.submit(b'U02-AFTER-FAILED-FENCE\n', source_id='fixture.fault', template_id='recovered')
+    owner.drain()
+    owner._write = failed
+    owner.submit(b'U02-FAILED-RETIRE\n', source_id='fixture.fault', template_id='retire')
+    owner.finalize()
+    retired = {'attempts': len(attempted), 'write_failures': owner.write_failures,
+        'finalized': owner._finalized, 'worker_alive': owner.file_thread.is_alive(), 'error': owner.file_error}
+    owner._write = _write_all
+    os.write(2, b'U02-RAW-AFTER-FAILED-RETIRE\n')
+    if native_fd is not None:
+        os.close(native_fd)
+    write_json(case / 'fault-result.json', {'mode': mode, 'drained': drained, 'retired': retired,
+        'attempted': attempted, 'managed': owner._managed, 'capture_errors': owner.capture_errors,
+        'condition': 'actual read-only OS handle' if mode == 'read-only' else 'injected writer dependency, not a full disk',
+        **native_console_placement()})
+
+
+def verify_fault_cases(root):
+    """Exact attempted/failed/appended facts, never a no-loss storage claim."""
+    rows = json.loads((root / 'fault-results.json').read_text(encoding='utf-8-sig'))
+    assert {row['mode'] for row in rows} == {'disk-full-injected', 'io-injected', 'read-only'} and len(rows) == 3
+    totals = []
+    expected_failed = (b'U02-FAILED-FIRST\n', b'U02-FAILED-SECOND\n', b'U02-FAILED-RETIRE\n')
+    for row in rows:
+        case = root / ('fault-' + row['mode'])
+        result = json.loads((case / 'fault-result.json').read_text())
+        early = json.loads((case / 'target.ready.json').read_text())
+        late_row = json.loads((case / 'late.json').read_text())
+        assert row['exit_code'] == 0 and row['actual_handle_observation'] and row['post_exit_file_released'] and not row['logging_error']
+        assert result['mode'] == row['mode'] and row['pid'] == early['pid']
+        assert result['drained']['attempts'] == result['drained']['write_failures'] == 2
+        assert result['retired']['attempts'] == result['retired']['write_failures'] == 3
+        assert result['retired']['finalized'] and not result['retired']['worker_alive']
+        assert result['drained']['error'] and result['retired']['error'] and not result['capture_errors']
+        assert [item['hex'] for item in result['attempted']] == [data.hex() for data in expected_failed]
+        for record in (early, result, late_row):
+            oracle = record['console_oracles']
+            assert oracle['get_console_process_list_count'] == 0 and oracle['get_console_process_list_error'] == 6
+            assert not oracle['fresh_conout_opened'] and oracle['fresh_conout_error'] in {2, 6}
+        assert late_row['entered'] and late_row['managed_retired'] and not late_row['worker_alive']
+        source = result['managed']['sources']['fixture.fault']
+        assert source['failed']['write_failures'] == 2 and source['retire']['write_failures'] == 1
+        data = (case / 'canonical.bin').read_bytes()
+        assert all(data.count(marker) == 0 for marker in expected_failed)
+        kept = (b'U02-AFTER-FAILED-FENCE\n', b'U02-RAW-AFTER-FAILED-RETIRE\n', LATE)
+        assert all(data.count(marker) == 1 for marker in kept)
+        assert data.index(kept[0]) < data.index(kept[1]) < data.index(kept[2])
+        totals.append({'mode': row['mode'], 'pid': row['pid'], 'bytes': len(data), 'physical_lfs': data.count(b'\n'),
+            'sha256': hashlib.sha256(data).hexdigest(), 'failed_attempts': result['attempted'],
+            'failed_buffers_expected': 3, 'failed_buffers_handled': 3, 'failed_payload_occurrences': [0, 0, 0],
+            'condition': result['condition'], 'retired_before_later_raw_bytes': True})
+    return {'cases': totals}
+
+
 def verify_file_cases(root):
     """Saved-record byte and handle oracle, independent of native collection."""
     parity = json.loads((root / 'binding-observation-parity.json').read_text(encoding='utf-8-sig'))
@@ -463,5 +553,7 @@ if __name__ == '__main__':
             import traceback
             (Path(os.environ['D2_FILE_CASE_ROOT']) / 'child-failure.txt').write_text(traceback.format_exc())
             raise
+    elif os.environ.get('D2_OUTPUT_FAULT'):
+        output_fault_target()
     else:
         target()
