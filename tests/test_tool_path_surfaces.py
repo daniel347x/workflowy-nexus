@@ -539,7 +539,7 @@ def test_scry_summary_record_echoes_and_real_companions(monkeypatch, host, tmp_p
         "requested": str(out), "resolved": str(out),
         "translated": False, "host": "linux",
     }
-    # The four files + keystone all landed, companions derived from resolved.
+    # Only the four requested files land, companions derived from resolved.
     assert (tmp_path / "scry_out.md").exists()
     assert (tmp_path / "scry_out.original.json").exists()
     assert (tmp_path / "scry_out.original.md").exists()
@@ -579,7 +579,7 @@ def test_scry_companions_derive_from_resolved_under_translation(monkeypatch, hos
     assert "E:\\exports\\scry.md" in paths
     assert "E:\\exports\\scry.original.md" in paths
     assert not any(p.startswith("/mnt/") for p in paths)           # never the raw form
-    assert copied and copied[0][0] == "E:\\exports\\scry.json"     # keystone source
+    assert copied == []
 
 
 def test_scry_refusal_propagates_before_the_fetch(monkeypatch, host, tmp_path):
