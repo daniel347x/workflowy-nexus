@@ -375,6 +375,30 @@ actual interpreter exit. Its read-only-handle case is a real OS write failure;
 ENOSPC and EIO are labelled injected writer dependencies, not proof of a full
 volume or a nonblocking disk. Failed payloads are not called recovered bytes.
 
+`tests/test_windows_launch_graph.py::test_windows_native_caller_holds_and_console_plants`
+selects separate public Start, native-shim and console-sensitivity cells. The
+first two fill both caller-original pipes only after the real daemon exists,
+pause an independent file viewer, then require independent HTTP/file progress,
+accepted fixture-child completion and the interpreter's natural exit before
+releasing either original channel. Actual native object comparisons witness
+event, mutex, guard and pipe inheritance in the creator and exclusion at the
+target's earliest checkpoint; this is not suspended pre-resume target evidence.
+The fixture also records separate root, retained-handler, lastResort, Rich,
+warning, asyncio, thread and unraisable diagnostics plus silent policy counts.
+The sensitivity cells have healthy output files but real invisible/default-flag
+console associations, so both console oracles must reject them. All remain on
+the owned non-visible station. A test-only C# helper creates the packaged
+PowerShell caller from its existing controller with retained handle custody;
+it does not replace public Start or either product daemon binding. These cells
+are Windows-loopback/source-overlay proof, not real installed-revision, whole
+WSL-workload, continuous descendant or cold-readiness qualification.
+Its separate `crt` selection calls the real UCRT and already-loaded legacy
+MSVCRT `_write` on both descriptors, retaining invalid-byte partial buffers and
+same-file identities without changing either CRT's mode or table. This is not
+a static-CRT exclusion or native DLL finalizer witness. The loaded-image import
+inventory discloses available console APIs and dynamic lookup; it cannot by
+itself prove that no extension executes them.
+
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
 `%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console

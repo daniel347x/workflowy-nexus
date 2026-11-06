@@ -37,6 +37,18 @@ def synthetic_graph(root, case='hold-start'):
         'expected_occurrences': {name: 1 for name in DIAGNOSTICS}, 'sample': {'debug_enabled': False, 'file_observation': {},
         'sources': {'fixture.graph.policy': {name: {'seen': 1, decision: 1}
             for name, decision in [('cut', 'cut'), ('debug', 'debug_muted'), ('keep', 'emitted')]}}}}))
+    if case == 'crt':
+        rows = []
+        path = root / 'canonical-10.bin'
+        with path.open('ab') as output:
+            for library in ('ucrtbase', 'msvcrt'):
+                for fd in (1, 2):
+                    payload = f'U02-GRAPH-CRT-{library}-{fd}'.encode() + b'\xfe'
+                    output.write(payload)
+                    rows.append({'library': library, 'fd': fd, 'payload_hex': payload.hex(),
+                        'expected_bytes': len(payload), 'actual_bytes': len(payload), 'mode_and_table_unchanged': True,
+                        'physical_lfs': 0, 'file': {'file_id_hex': 'file'}})
+        (root / 'crt-10.json').write_text(json.dumps(rows))
 
 
 @pytest.mark.parametrize('case', ['hold-start', 'hold-shim'])
@@ -137,14 +149,33 @@ def test_parsed_tool_result_keeps_dataclass_content_and_metadata():
         'meta': {'identity': 'fixture'}, 'content': [{'type': 'text', 'text': 'real reply'}]}
 
 
+@pytest.mark.parametrize('fault', [None, 'lost-byte', 'wrong-file', 'wrong-crt', 'changed-mode', 'short-write'])
+def test_second_crt_oracle_distinguishes_actual_tables_and_exact_bytes(tmp_path, fault):
+    synthetic_graph(tmp_path, 'crt')
+    if fault:
+        path = tmp_path / 'crt-10.json'; rows = json.loads(path.read_text())
+        if fault == 'lost-byte':
+            raw_path = tmp_path / 'canonical-10.bin'
+            raw_path.write_bytes(raw_path.read_bytes().replace(bytes.fromhex(rows[0]['payload_hex']), b''))
+        elif fault == 'wrong-file': rows[0]['file']['file_id_hex'] = 'other'
+        elif fault == 'wrong-crt': rows[0]['library'] = 'fake'
+        elif fault == 'changed-mode': rows[0]['mode_and_table_unchanged'] = False
+        else: rows[0]['actual_bytes'] -= 1
+        path.write_text(json.dumps(rows))
+        with pytest.raises(AssertionError):
+            verify_graph(tmp_path)
+    else:
+        assert len(verify_graph(tmp_path)['crt_rows']) == 4
+
+
 # @beacon[
 #   id=windows-launch-graph@native-caller-progress,
 #   role=test_windows_native_caller_holds_and_console_plants: independent public-path and sensitive native proofs,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects unchanged public Start native-shim stopped-original graphs or contained invisible/default-flag console plants; retains real object comparisons both primitive console oracles exact bytes accepted fixture drain and actual interpreter exit without replaying older delivered cells.,
+#   comment=Separately selects unchanged public Start native-shim stopped-original graphs contained console plants or an affected two-CRT extension; retains real object comparisons primitive console oracles exact diagnostics and native bytes accepted fixture drain and actual interpreter exit without replaying older delivered cells.,
 # ]
-@pytest.mark.parametrize('case', ['hold-start', 'hold-shim', 'plants'])
+@pytest.mark.parametrize('case', ['hold-start', 'hold-shim', 'plants', 'crt'])
 def test_windows_native_caller_holds_and_console_plants(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')

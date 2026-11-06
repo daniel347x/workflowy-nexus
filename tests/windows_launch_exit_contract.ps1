@@ -3,7 +3,7 @@
    No real-WMI construction or product launch behavior changes in this cell. #>
 param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph')][string]$Mode,
     [string]$EarlyCases='help,arguments,daemon-import,server-import',
-    [ValidateSet('hold-start','hold-shim','plants')][string]$GraphCase='hold-start')
+    [ValidateSet('hold-start','hold-shim','plants','crt')][string]$GraphCase='hold-start')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')

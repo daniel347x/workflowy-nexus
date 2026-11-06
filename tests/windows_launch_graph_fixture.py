@@ -232,11 +232,49 @@ def target_record(pid):
 
 
 # @beacon[
+#   id=windows-launch-graph@second-crt,
+#   role=crt_writes: real UCRT and loaded legacy CRT descriptor writes,
+#   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
+#   kind=ast,
+#   comment=Calls each real CRT write on fd 1 and 2 without changing its mode or table; retains exact invalid-byte partial buffers descriptor file identities actual module paths and returned byte counts separately from managed policy attribution and native DLL finalization.,
+# ]
+def crt_writes():
+    from windows_launch_file_fixture import file_identity
+    kernel = api()
+    kernel.GetModuleFileNameW.argtypes = [w.HMODULE, w.LPWSTR, w.DWORD]
+    kernel.GetModuleFileNameW.restype = w.DWORD
+    rows = []
+    for library in ('ucrtbase', 'msvcrt'):
+        crt = ctypes.CDLL(library, use_errno=True)
+        crt._write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        crt._write.restype = ctypes.c_int
+        crt._get_osfhandle.argtypes = [ctypes.c_int]
+        crt._get_osfhandle.restype = ctypes.c_ssize_t
+        module = ctypes.create_unicode_buffer(32768)
+        assert kernel.GetModuleFileNameW(crt._handle, module, len(module))
+        for fd in (1, 2):
+            # No LF avoids changing or guessing either CRT's initial text mode.
+            payload = f'U02-GRAPH-CRT-{library}-{fd}'.encode() + b'\xfe'
+            buffer = ctypes.create_string_buffer(payload)
+            written = crt._write(fd, buffer, len(payload))
+            handle = crt._get_osfhandle(fd)
+            row = {'library': library, 'module_path': module.value, 'fd': fd, 'handle': handle,
+                'payload_hex': payload.hex(), 'expected_bytes': len(payload), 'actual_bytes': written,
+                'physical_lfs': 0, 'file': file_identity(kernel, handle),
+                'mode_and_table_unchanged': True, 'attribution': 'native bypass; no authored policy source inferred'}
+            rows.append(row)
+            assert written == len(payload), row
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    write_json(root / f'crt-{os.getpid()}.json', rows)
+    return rows
+
+
+# @beacon[
 #   id=windows-launch-graph@diagnostic-routes,
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; actual root lastResort Rich warning asyncio thread unraisable and source-policy routes retain distinct byte markers and copied counters while blocked callers and a stopped viewer remain independent.,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; actual diagnostic routes source-policy decisions and an explicitly selected two-CRT extension retain distinct bytes and counters while blocked callers and a stopped viewer remain independent.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -289,6 +327,8 @@ def install():
             record_event('U02-GRAPH-CUT', source_id='fixture.graph.policy', template_id='cut', disposition='cut')
             record_event('U02-GRAPH-DEBUG', source_id='fixture.graph.policy', template_id='debug', disposition='debug')
             record_event(messages['policy_keep'], source_id='fixture.graph.policy', template_id='keep', severity='WARNING')
+            if os.environ.get('D2_GRAPH_CASE') == 'crt':
+                crt_writes()
             await asyncio.to_thread(owner.drain)
             sample = output_snapshot()
             write_json(lane / f'diagnostics-{os.getpid()}.json', {'sample': sample,
@@ -600,7 +640,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim'}
+    assert case in {'hold-start', 'hold-shim', 'crt'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -633,6 +673,16 @@ def verify_graph(root):
                f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
     for marker in markers:
         assert data.count(marker) == 1
+    crt_rows = []
+    if case == 'crt':
+        crt_rows = json.loads((root / f"crt-{target['pid']}.json").read_text())
+        assert {(row['library'], row['fd']) for row in crt_rows} == {('ucrtbase', 1), ('ucrtbase', 2), ('msvcrt', 1), ('msvcrt', 2)}
+        for row in crt_rows:
+            payload = bytes.fromhex(row['payload_hex'])
+            assert row['expected_bytes'] == row['actual_bytes'] == len(payload)
+            assert row['mode_and_table_unchanged'] and payload.count(b'\n') == row['physical_lfs'] == 0
+            assert data.count(payload) == 1
+            assert row['file']['file_id_hex'] == early['channels']['stdout']['file_id_hex']
     diagnostics = json.loads((root / f"diagnostics-{target['pid']}.json").read_text())
     assert diagnostics['retained_handler_before_adoption']
     assert set(diagnostics['expected_occurrences']) == set(DIAGNOSTICS)
@@ -656,4 +706,5 @@ def verify_graph(root):
                      'expected': 1, 'actual': data.count(marker)} for marker in markers],
         'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
         'diagnostics': diagnostic_rows, 'policy': decisions, 'cached_prefix': sample['file_observation'],
+        'crt_rows': crt_rows,
         'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}
