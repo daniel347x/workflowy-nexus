@@ -3,7 +3,7 @@
    No real-WMI construction or product launch behavior changes in this cell. #>
 param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph','replacement','gui')][string]$Mode,
     [string]$EarlyCases='help,arguments,daemon-import,server-import',
-    [ValidateSet('hold-start','hold-shim','plants','crt')][string]$GraphCase='hold-start')
+    [ValidateSet('hold-start','hold-shim','plants','crt','dll')][string]$GraphCase='hold-start')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -99,7 +99,7 @@ try {
     $null=New-Item -ItemType Directory -Force -Path $dist
     [IO.File]::WriteAllText((Join-Path $dist 'METADATA'),"Metadata-Version: 2.1`nName: workflowy-nexus-mcp-tools`nVersion: 1.0.1`n")
     [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'),'{}')
-    foreach($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_launch_exit_fixture.py','windows_launch_file_fixture.py','windows_launch_graph_fixture.py','windows_launch_replacement_fixture.py','windows_launch_gui_fixture.py')) {
+    foreach($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_launch_exit_fixture.py','windows_launch_file_fixture.py','windows_launch_graph_fixture.py','windows_launch_replacement_fixture.py','windows_launch_gui_fixture.py','windows_native_finalizer.py')) {
         Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
     }
     $venvJson=$venv|ConvertTo-Json -Compress

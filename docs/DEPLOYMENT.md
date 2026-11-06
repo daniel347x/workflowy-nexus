@@ -399,6 +399,14 @@ a static-CRT exclusion or native DLL finalizer witness. The loaded-image import
 inventory discloses available console APIs and dynamic lookup; it cannot by
 itself prove that no extension executes them.
 
+`tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
+selects the existing contained native-shim graph with a private import-free x64
+DLL. Its direct Win32 execution, post-managed-retirement call and actual OS
+process-detach entry each append exact large binary buffers and record both
+console primitives and same-file identities. The native detach entry has no
+Python callback or CRT dependency. This is not private/static-CRT qualification,
+an installed release, a continuous descendant census or another real WSL run.
+
 `tests/test_windows_launch_replacement.py::test_windows_native_shim_replacement`
 uses the same contained custody rig for actual native shim negotiation and
 replacement from its own private venv while `selected.json` deliberately remains

@@ -44,6 +44,13 @@ function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$Gr
     $env:D2_GRAPH_VENV=$Venv
     $env:D2_GRAPH_DEPLOYMENTS=$DeploymentRoot
     $env:D2_GRAPH_PWSH=Join-Path $PSHOME 'pwsh.exe'
+    if($GraphCase -eq 'dll') {
+        # The existing Linux compiler constructs only a private test DLL. Pin
+        # its actual bytes before the contained interpreter can load it.
+        $binary=Join-Path (Split-Path $Scratch -Parent) ((Split-Path $Scratch -Leaf)+'-build\NativeFinalizer.dll')
+        Copy-Item -LiteralPath $binary -Destination (Join-Path $Scratch 'NativeFinalizer.dll')
+        Write-NexusFixtureArtifact (Join-Path $Scratch 'NativeFinalizer.dll') 'native-DLL-before-execution'
+    }
     if($GraphCase -eq 'hold-start') {
         $nativeSource=Join-Path $SourceRoot 'tests\windows_launch_graph_caller.cs'
         Write-NexusFixtureArtifact $nativeSource 'graph-caller-CSharp-before-compilation'
@@ -85,6 +92,9 @@ exit `$LASTEXITCODE
     Assert ((Read-ExitCode $handle) -eq 0) 'graph driver failed; retain its traceback and native evidence'
     foreach($target in $targets) {
         $target.exit_code=Read-ExitCode $target.handle
+        [long]$birth=0;[long]$exited=0;[long]$kernel=0;[long]$user=0
+        Assert ([NexusFixtureNative]::GetProcessTimes($target.handle,[ref]$birth,[ref]$exited,[ref]$kernel,[ref]$user)) 'actual target exit time unavailable'
+        $target.exit_filetime=$exited
         Assert ($target.exit_code -eq 0) 'graph target did not exit naturally'
         $log=Join-Path (Join-Path $Scratch 'logs') "workflowy-mcp-server-$($target.pid).log"
         $temporary=$log+'.release-check'

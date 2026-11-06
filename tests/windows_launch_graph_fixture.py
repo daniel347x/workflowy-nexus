@@ -274,7 +274,7 @@ def crt_writes():
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; actual diagnostic routes source-policy decisions and an explicitly selected two-CRT extension retain distinct bytes and counters while blocked callers and a stopped viewer remain independent.,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; separately selected two-CRT or private native DLL execution and OS-detach witnesses keep exact bytes and console facts independent of blocked callers and a stopped viewer.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -283,6 +283,12 @@ def install():
     install._done = True
     if 'http' not in sys.argv:
         return
+    if os.environ.get('D2_GRAPH_CASE') == 'dll':
+        import atexit
+        from windows_native_finalizer import late
+        # Registered before the product owner exists: its ordinary managed
+        # retirement runs first under atexit's LIFO ordering.
+        atexit.register(late)
     from windows_fixture_runtime import native_console_placement, native_output_inventory
     import logging
     retained = logging.StreamHandler(sys.stderr)
@@ -329,6 +335,9 @@ def install():
             record_event(messages['policy_keep'], source_id='fixture.graph.policy', template_id='keep', severity='WARNING')
             if os.environ.get('D2_GRAPH_CASE') == 'crt':
                 crt_writes()
+            if os.environ.get('D2_GRAPH_CASE') == 'dll':
+                from windows_native_finalizer import load
+                load()
             await asyncio.to_thread(owner.drain)
             sample = output_snapshot()
             write_json(lane / f'diagnostics-{os.getpid()}.json', {'sample': sample,
@@ -640,7 +649,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim', 'crt'}
+    assert case in {'hold-start', 'hold-shim', 'crt', 'dll'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -669,6 +678,10 @@ def verify_graph(root):
     assert early['channels']['stdout']['file_id_hex'] == early['channels']['stderr']['file_id_hex']
     assert early['read_lifetime_handles'] and early['delete_file_error'] == 32
     data = (root / f"canonical-{target['pid']}.bin").read_bytes()
+    dll = None
+    if case == 'dll':
+        from windows_native_finalizer import verify
+        dll = verify(root, row, early, data)
     markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),
                f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
     for marker in markers:
@@ -706,5 +719,5 @@ def verify_graph(root):
                      'expected': 1, 'actual': data.count(marker)} for marker in markers],
         'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
         'diagnostics': diagnostic_rows, 'policy': decisions, 'cached_prefix': sample['file_observation'],
-        'crt_rows': crt_rows,
+        'crt_rows': crt_rows, 'native_dll': dll,
         'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}
