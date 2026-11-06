@@ -183,7 +183,8 @@ def synthetic_early_case(root, names=None):
         ('server-import', 1, b'ImportError: U02-EARLY-FAULT-server-import', True),
         ('guard-unavailable', 74, b'FATAL: cannot acquire the Workflowy writer guard at ', True),
         ('lifespan', 1, b'RuntimeError: U02-EARLY-FAULT-lifespan', True),
-        ('run', 1, b'RuntimeError: U02-EARLY-FAULT-run', True)]
+        ('run', 1, b'RuntimeError: U02-EARLY-FAULT-run', True),
+        ('occupied-port', 3, b'error while attempting to bind on address', True)]
     names = names or ('help', 'arguments', 'daemon-import', 'server-import')
     cases = [row for row in cases if row[0] in names]
     targets, launches = [], []
@@ -206,6 +207,32 @@ def synthetic_early_case(root, names=None):
         (root / f'canonical-{pid}.bin').write_bytes(data)
     (root / 'early-results.json').write_text(json.dumps(launches))
     (root / 'result.json').write_text(json.dumps({'mode': 'early', 'caller_exit_code': 0, 'targets': targets}))
+    if 'occupied-port' in names:
+        (root / 'occupied-port-condition.json').write_text(json.dumps({'holder_pid': 99,
+            'address': ['127.0.0.1', 49152], 'exclusive': True, 'created_before_target': True}))
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-code', 'missing-bind-error', 'not-exclusive', 'production-port'])
+def test_occupied_port_oracle_requires_real_condition_and_actual_exit(tmp_path, fault):
+    synthetic_early_case(tmp_path, ('occupied-port',))
+    if fault == 'wrong-code':
+        path = tmp_path / 'result.json';value = json.loads(path.read_text())
+        value['targets'][0]['exit_code'] = 1;path.write_text(json.dumps(value))
+    elif fault == 'missing-bind-error':
+        path = tmp_path / 'canonical-10.bin'
+        path.write_bytes(path.read_bytes().replace(b'error while attempting to bind on address', b''))
+    elif fault:
+        path = tmp_path / 'occupied-port-condition.json';value = json.loads(path.read_text())
+        if fault == 'not-exclusive':
+            value['exclusive'] = False
+        else:
+            value['address'][1] = 8766
+        path.write_text(json.dumps(value))
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_early_case(tmp_path, ('occupied-port',))
+    else:
+        assert verify_early_case(tmp_path, ('occupied-port',))['cases'][0]['actual_exit'] == 3
 
 
 def test_early_exit_oracle_closes_only_the_four_named_cases(tmp_path):
@@ -426,3 +453,28 @@ def test_windows_native_startup_fault_exits():
     oracle = verify_early_case(scratch, STARTUP_FAULTS)
     (scratch / 'independent-early-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual startup/run fault exit evidence: {scratch}')
+
+
+# @beacon[
+#   id=windows-launch-exit@native-occupied-port,
+#   role=test_windows_native_occupied_port_exit: actual occupied-port failure,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Holds a real private exclusive Winsock listener while the actual detached package entry runs; requires actual interpreter exit 3 retained bind diagnostics late retirement both console oracles and file release with no injected bind error or protected source change.,
+# ]
+def test_windows_native_occupied_port_exit():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('occupied-port-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'early',
+         '-EarlyCases', 'occupied-port'], budget=300)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_early_case(scratch, ('occupied-port',))
+    (scratch / 'independent-early-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual occupied-port exit evidence: {scratch}')

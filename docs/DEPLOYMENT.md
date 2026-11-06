@@ -357,6 +357,10 @@ unavailable guard path plus injected failures of the existing logging setup and
 async runner dependencies. It verifies interpreter exit and retained diagnostics,
 without editing the protected lifespan body or claiming complete traceback-route
 multiplicity from an exit-only cell.
+`test_windows_native_occupied_port_exit` holds a real exclusive listener on an
+owned private port and verifies the actual entry interpreter's exit 3, retained
+bind error and late file release. It does not inject a bind exception or use a
+production endpoint.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

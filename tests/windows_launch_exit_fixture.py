@@ -202,7 +202,7 @@ def install():
 #   role=early_driver: native early-entry exit cases,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Uses the real binding and package entry with separate authoritative test-runtime roots for selected entry guard setup and run failures; a real owned writer.lock directory creates guard unavailability while injected dependencies leave protected source unchanged and actual handles codes diagnostics and finalization remain native facts.,
+#   comment=Uses the real binding and package entry with separate authoritative test-runtime roots; real owned guard-path and exclusive occupied-port conditions remain distinct from injected setup/run dependencies while actual handles codes diagnostics and finalization remain native facts.,
 # ]
 def early_driver():
     """Actual binding/entry exits; distinguish OS conditions from injected faults."""
@@ -212,7 +212,8 @@ def early_driver():
                   ('daemon-import', ['--transport', 'http'], 1),
                   ('server-import', ['--transport', 'http'], 1),
                   ('guard-unavailable', ['--transport', 'http'], 74),
-                  ('lifespan', ['--transport', 'http'], 1), ('run', ['--transport', 'http'], 1)]
+                  ('lifespan', ['--transport', 'http'], 1), ('run', ['--transport', 'http'], 1),
+                  ('occupied-port', ['--transport', 'http'], 3)]
     selected = os.environ.get('D2_EXIT_SELECTION', 'help,arguments,daemon-import,server-import').split(',')
     assert len(selected) == len(set(selected)) and set(selected) <= {row[0] for row in selections}
     selections = [row for row in selections if row[0] in selected]
@@ -252,6 +253,20 @@ def early_driver():
                 else:
                     os.environ['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] = previous_runtime
             environment['CARTOGRAPHER_JOBS_DIR'] = str(isolated_jobs)
+        occupied = None
+        if name == 'occupied-port':
+            import socket
+            occupied = socket.socket()
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind(('127.0.0.1', 0))
+            occupied.listen()
+            port = occupied.getsockname()[1]
+            assert port not in {8765, 8766}
+            environment['WORKFLOWY_MCP_HTTP_PORT'] = str(port)
+            write_json(case / 'occupied-port-condition.json', {
+                'holder_pid': os.getpid(), 'address': occupied.getsockname(),
+                'socket_handle': occupied.fileno(), 'exclusive': True,
+                'created_before_target': True, 'source': 'real owned Winsock listener'})
         child = launch_daemon(sys._base_executable, sys.executable, argv, env=environment)
         try:
             deadline = time.monotonic() + 120
@@ -266,6 +281,8 @@ def early_driver():
             assert code == expected, results[-1]
         finally:
             child.close()
+            if occupied is not None:
+                occupied.close()
 
 
 def guard_holder():
@@ -492,7 +509,8 @@ def verify_early_case(root, names=None):
         'server-import': (1, b'ImportError: U02-EARLY-FAULT-server-import', True),
         'guard-unavailable': (74, b'FATAL: cannot acquire the Workflowy writer guard at ', True),
         'lifespan': (1, b'RuntimeError: U02-EARLY-FAULT-lifespan', True),
-        'run': (1, b'RuntimeError: U02-EARLY-FAULT-run', True)}
+        'run': (1, b'RuntimeError: U02-EARLY-FAULT-run', True),
+        'occupied-port': (3, b'error while attempting to bind on address', True)}
     names = names or ('help', 'arguments', 'daemon-import', 'server-import')
     assert set(names) <= set(expected) and len(names) == len(set(names))
     expected = {name: value for name, value in expected.items() if name in names}
@@ -501,6 +519,11 @@ def verify_early_case(root, names=None):
     assert set(actual) == set(expected)
     launch_rows = json.loads((root / 'early-results.json').read_text())
     assert {row['case'] for row in launch_rows} == set(expected)
+    if 'occupied-port' in names:
+        condition = json.loads((root / 'occupied-port-condition.json').read_text())
+        assert condition['exclusive'] and condition['created_before_target']
+        assert condition['holder_pid'] not in {row['pid'] for row in result['targets']}
+        assert condition['address'][0] == '127.0.0.1' and condition['address'][1] not in {0, 8765, 8766}
     totals = []
     for name, (code, diagnostic, adopted) in expected.items():
         target = actual[name]
