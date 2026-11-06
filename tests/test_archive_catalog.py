@@ -920,3 +920,39 @@ def test_building_before_memory_publication_never_takes_foreground_writer_lock(e
         finally:
             cat._writer_lock.release()
     assert not cat._opened
+
+
+@pytest.mark.parametrize("recovery", ["reopen", "pass"])
+def test_completed_rebuild_cleanup_resumes_without_new_generation(env, monkeypatch, recovery):
+    folder, store, path = env
+    _write(folder)
+    cat = _build(store)
+    cat.close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE meta SET value='0' WHERE key='schema_version'")
+    cat.open()
+    aside = path.with_name("archive_catalog.previous.sqlite3")
+    companion = Path(str(aside) + "-wal")
+    companion.write_bytes(b"interrupted old aside companion")
+    unlink = Path.unlink
+    denied = True
+    def interrupted(self, *args, **kwargs):
+        if self == aside and denied:
+            raise PermissionError("injected post-commit cleanup interruption")
+        return unlink(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", interrupted)
+    assert cat.build_in_background() == "ready"
+    before = cat.status()
+    assert before["generation"] == 2
+    assert before["last_write_failed"]
+    assert aside.exists() and companion.exists()
+    denied = False
+    if recovery == "reopen":
+        cat.close()
+        assert cat.open() == "ready"
+    else:
+        store.sync_catalog()
+    assert cat.status()["catalog_id"] == before["catalog_id"]
+    assert cat.status()["generation"] == before["generation"]
+    assert not aside.exists() and not companion.exists()
+    assert cat.by_core("PLANV2")["reserved"]

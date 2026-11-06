@@ -145,7 +145,7 @@ class CatalogFailed(RuntimeError):
 #   role=ArchiveCatalog: derived archive facts and durable AP-core memory,
 #   slice_labels=nexus--archives,
 #   kind=ast,
-#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild; S1-S8 use WAL snapshots and explicit building availability while foreground passes never reopen or join a build.,
+#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild with resumable runtime-aside cleanup; S1-S8 use WAL snapshots and foreground building passes never reopen or join the writer.,
 # ]
 class ArchiveCatalog:
     """One store-owned catalog; construction performs no filesystem work.
@@ -176,6 +176,7 @@ class ArchiveCatalog:
         self._folder_state = {"folder": "", "reason": None}
         self._progress = {"done": 0, "total": 0}
         self._last_write_failed = None
+        self._cleanup_pending = False
         self._background_task = None
         self._build_loop = None
         self._logger = logging.getLogger(__name__)
@@ -273,10 +274,10 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.open: publish or reopen the catalog,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Opens a sound complete generation or publishes generation 1 with carried/salvaged memory before parsing; closes daemon handles before an aside rename and reports retryable publication or runtime failure.,
+    #   comment=Opens a sound complete generation and resumes its interrupted aside cleanup or publishes generation 1 with carried/salvaged memory before parsing; closes daemon handles before an aside rename and reports retryable publication or runtime failure.,
     # ]
     def open(self):
-        """Open once, retrying failed/deferred publication on the next pass."""
+        """Open once, resuming completed-rebuild cleanup or deferred publication."""
         if self._opened:
             return self._status
         with self._writer_lock:
@@ -304,6 +305,7 @@ class ArchiveCatalog:
                         self._opened = self._published = True
                         self._complete = True
                         self._status, self._reason = "ready", ""
+                        self._cleanup_asides("completed catalog reopened after rebuild")
                         return self._status
                 self._status = "building"
                 self._complete = False
@@ -476,13 +478,14 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.sync: one listing pass and commit,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Consumes the store's existing listing and same-call reductions; verifies outside the writer lock then restats and installs one generation. A building pass returns at entry even before memory publication without reopening verification or writer-lock acquisition.,
+    #   comment=Consumes the store's existing listing and same-call reductions; verifies outside the writer lock then restats and installs one generation, retrying only pending runtime-aside cleanup. Building returns at entry even before memory publication without reopening or writer-lock acquisition.,
     # ]
     def sync(self, listing, *, folder=None, reused=None, reason=None):
         """Apply a shared listing, or return at entry while building.
 
         ``reused`` contains only same-call facts. Even before generation 1 is
-        published, a foreground pass never opens or waits for the build.
+        published, a foreground pass never opens or waits for the build. A
+        ready pass retries a failed completed-rebuild aside deletion only.
         """
         folder = str(folder if folder is not None else self.store._folder_provider() or "").strip()
         self._folder_state = {"folder": folder, "reason": reason}
@@ -496,6 +499,9 @@ class ArchiveCatalog:
         if self._status != "ready":
             self._request_build()
             return self._status
+        if self._cleanup_pending:
+            with self._writer_lock:
+                self._cleanup_asides("retrying completed rebuild cleanup")
         if not folder or reason is not None:
             return self._status
         signature = listing_signature(listing)
@@ -608,10 +614,14 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.build_in_background: atomic memory-first rebuild,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Runs in the owner's empty-Context data worker after the resident load; one lock and one generation-2 transaction cover listing and one-file-at-a-time verification while readers retain memory-only generation 1.,
+    #   comment=Runs in the owner's empty-Context data worker after the resident load; one lock and one generation-2 transaction cover listing and one-file-at-a-time verification, then logged runtime-aside cleanup can resume after a crash without reversing the complete commit.,
     # ]
     def build_in_background(self):
-        """Worker body, not a thread spawner; no foreground caller joins it."""
+        """Build atomically in the worker, then clean only owned runtime asides.
+
+        A cleanup failure leaves the complete generation standing and is
+        reported for retry on a later pass or a completed-catalog reopen.
+        """
         if not self._opened:
             self.open()
         if self._status != "building" or not self._opened:
@@ -662,13 +672,30 @@ class ArchiveCatalog:
                 raise
             finally:
                 conn.close()
+            self._cleanup_asides(rebuild_reason or "rebuild completed")
+        return self._status
+
+    # @beacon[
+    #   id=archive-catalog@cleanup-asides,
+    #   role=ArchiveCatalog._cleanup_asides: completed-rebuild residue cleanup,
+    #   slice_labels=nexus--archives,
+    #   kind=ast,
+    #   comment=Under the existing writer lock, logs and removes only the completed rebuild's fixed runtime aside names and SQLite companions; a failure is reported and retried by open or the next ready pass, never a timer or archive-folder scrub.,
+    # ]
+    def _cleanup_asides(self, reason):
+        """Resume the same owned cleanup under the caller's writer lock."""
+        try:
             for name in ("archive_catalog.previous.sqlite3", "archive_catalog.damaged.sqlite3"):
                 aside = self.path.with_name(name)
-                if aside.exists():
-                    self._logger.warning("Removing rebuilt catalog aside %s (%s bytes): %s", aside, aside.stat().st_size, rebuild_reason or "rebuild completed")
-                    for suffix in ("", "-wal", "-shm"):
-                        Path(str(aside) + suffix).unlink(missing_ok=True)
-        return self._status
+                for suffix in ("", "-wal", "-shm"):
+                    part = Path(str(aside) + suffix)
+                    if part.exists():
+                        self._logger.warning("Removing rebuilt catalog aside %s (%s bytes): %s", part, part.stat().st_size, reason)
+                        part.unlink(missing_ok=True)
+            self._cleanup_pending = False
+        except OSError as exc:
+            self._cleanup_pending = True
+            self._failure(exc)
 
     # @beacon[
     #   id=archive-catalog@install_written_file,
