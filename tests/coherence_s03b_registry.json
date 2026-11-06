@@ -503,6 +503,12 @@
       "reason": "I5-P3 / CI-GLOBAL / INV-19: explicit dock.list discovery returns the whole account's Dock inventory in visual order; it is deliberately not an ordinary scoped peek or point header."
     },
     {
+      "file": "src/workflowy_mcp/server.py",
+      "function": "_archives_ap_duplicate_report",
+      "contract_site": "W1-U3b section 6.8 global AP duplicate report",
+      "reason": "W1-U3b requires every pinned live AP-core posting for the explicit global archives.list duplicate account. This iterates the existing identity index, not the whole node map or a reader-side index rebuild; holder output and source projection are capped."
+    },
+    {
       "file": "src/workflowy_mcp/coherence/operation_cache.py",
       "function": "publish_local_cache_view",
       "contract_site": "CI-GLOBAL",

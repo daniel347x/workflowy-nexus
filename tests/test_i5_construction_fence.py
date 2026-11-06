@@ -304,9 +304,10 @@ def test_i5_every_construction_permission_has_a_current_site():
     ("src/workflowy_mcp/node_child_counts.py", "build_direct_child_counts"),
     ("src/workflowy_mcp/server.py", "_maybe_create_ast_beacon_from_tags"),
     ("src/workflowy_mcp/beacon_batch.py", "project_sync_result"),
+    ("src/workflowy_mcp/server.py", "_archives_ap_duplicate_report"),
 ])
 def test_i5_ruled_permissions_do_not_clear_a_seeded_neighbor(rel, function):
-    """A1-A4 clear their exact identities, never a reader beside them.
+    """A1-A4 and U3b clear exact identities, never a reader beside them.
 
     Scan the real production file plus one injected function, without changing
     that file. The only construction finding must be the unallowed seed; the
