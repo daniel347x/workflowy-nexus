@@ -270,6 +270,10 @@ def verify_exit_case(root):
         assert mode == "shim" and result["caller_exit_code"] == 0 and len(targets) == 2
         assert targets[1]["exit_code"] == 0 and targets[1]["actual_handle_observation"]
         assert result["shim_observed_75"]
+        polls = [json.loads(path.read_text()) for path in root.glob('shim-poll-*.json')]
+        busy_polls = [row for row in polls if row['target_pid'] == first['pid'] and row['code'] == 75]
+        assert busy_polls and all(row['original_poll_called'] and row['actual_process_handle'] for row in busy_polls)
+        assert all(row['caller_pid'] != first['pid'] for row in busy_polls)
         protocol = json.loads((root / "protocol-result.json").read_text())
         output = (root / "shim.stdout.bin").read_bytes()
         assert len(output) == protocol["stdout_bytes"] and output.count(b"\n") == protocol["stdout_lfs"]

@@ -85,6 +85,15 @@ try {
     $null=New-Item -ItemType Directory -Force -Path $overlay
     Copy-Item -Recurse -LiteralPath (Join-Path $SourceRoot 'src\workflowy_mcp') -Destination $overlay
     foreach($module in Get-ChildItem -LiteralPath $SourceRoot -Filter '*.py' -File){Copy-Item -LiteralPath $module.FullName -Destination $overlay}
+    # This is a pinned source-overlay installation, not an installed revision.
+    # Do not borrow the dependency deployment's direct_url identity by accident.
+    $sourcePin=Get-Content -LiteralPath (Join-Path $Scratch 'source-manifest.json') -Raw|ConvertFrom-Json
+    [IO.File]::WriteAllText((Join-Path $overlay 'workflowy_mcp\_build_identity.py'),
+        "SOURCE_IDENTITY_SCHEMA=1`nSOURCE_COMMIT='$($sourcePin.commit)'`nSOURCE_COMMIT_TIME=$($sourcePin.commit_time)`nSOURCE_IDENTITY_KIND='git'`n")
+    $dist=Join-Path $overlay 'workflowy_nexus_mcp_tools-1.0.1.dist-info'
+    $null=New-Item -ItemType Directory -Force -Path $dist
+    [IO.File]::WriteAllText((Join-Path $dist 'METADATA'),"Metadata-Version: 2.1`nName: workflowy-nexus-mcp-tools`nVersion: 1.0.1`n")
+    [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'),'{}')
     foreach($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_launch_exit_fixture.py')) {
         Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
     }
@@ -96,7 +105,7 @@ try {
     Write-NexusFixtureArtifact $pth 'exit-private-bootstrap-before-execution'
     foreach($artifact in Get-ChildItem -LiteralPath $overlay -Recurse -File){Write-NexusFixtureArtifact $artifact.FullName 'exit-source-before-execution'}
     $python=Join-Path $venv 'Scripts\python.exe'
-    $record=@{schema_version=1;commit=('e'*40);environment_path=$venv;interpreter=$python;shim_executable=$python;
+    $record=@{schema_version=1;commit=$sourcePin.commit;environment_path=$venv;interpreter=$python;shim_executable=$python;
         python_runtime_path=$identity.base_prefix;python_version=$identity.python;requirements_lock='fixture';requirements_sha256=('0'*64)}
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($record|ConvertTo-Json))
     $env:D2_EXIT_CASE_ROOT=$Scratch;$env:D2_EXIT_MODE=$Mode
@@ -104,7 +113,22 @@ try {
     Await-ExitFile (Join-Path $Scratch 'guard-ready.json')
     if($Mode -eq 'start') {
         $wrapper=Join-Path $Scratch 'actual-start.ps1'
-        $body=(Get-NexusFixtureRegistrationCommand 'start-caller' -ConsoleWitness)+"& '$((Join-Path $SourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1').Replace("'","''"))' -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'"
+        # Registration deliberately clears inherited WORKFLOWY settings. Restore
+        # only this controller's already-isolated values before the public call.
+        $privateEnvironment=@{}
+        foreach($entry in Get-ChildItem Env:WORKFLOWY_*) {$privateEnvironment[$entry.Name]=$entry.Value}
+        $encoded=($privateEnvironment|ConvertTo-Json -Compress).Replace("'","''")
+        [IO.File]::WriteAllText((Join-Path $Scratch 'start-expected-environment.json'),($privateEnvironment|ConvertTo-Json))
+        $readback=(Join-Path $Scratch 'start-invocation-environment.json').Replace("'","''")
+        $body=(Get-NexusFixtureRegistrationCommand 'start-caller' -ConsoleWitness)+@"
+`$values='$encoded'|ConvertFrom-Json -AsHashtable
+foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
+`$observed=@{}
+foreach(`$name in `$values.Keys){`$observed[`$name]=[Environment]::GetEnvironmentVariable(`$name,'Process')}
+[IO.File]::WriteAllText('$readback',(`$observed|ConvertTo-Json))
+if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private fixture endpoint was not restored before public Start'}
+& '$((Join-Path $SourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1').Replace("'","''"))' -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'
+"@
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-Start-wrapper-before-execution'
         $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) -WorkingDirectory $venv -Scratch $Scratch -Phase 'start-caller'
     } else {

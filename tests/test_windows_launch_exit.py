@@ -21,6 +21,8 @@ def synthetic_case(root, mode="start"):
               "shim_observed_75": mode == "shim"}
     if mode == "shim":
         result["targets"].append({"pid": 11, "exit_code": 0, "actual_handle_observation": True, "post_exit_file_released": True})
+        (root / 'shim-poll-20-00000.json').write_text(json.dumps({'caller_pid': 20, 'target_pid': 10,
+            'code': 75, 'original_poll_called': True, 'actual_process_handle': 100}))
         output = b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
         (root / "shim.stdout.bin").write_bytes(output)
         (root / "protocol-result.json").write_text(json.dumps({"stdout_bytes": len(output),
@@ -55,9 +57,9 @@ def test_exit_oracle_accepts_only_its_complete_saved_scope(tmp_path, mode):
 
 @pytest.mark.parametrize("fault", ["wrapper-code", "wrong-code", "child-dead", "no-handle", "console",
     "fresh-conout", "one-file", "overwrite-right", "no-lifetime", "no-late", "missing-byte",
-    "duplicate-byte", "lost-diagnostic", "child-inherits-log", "shim-no-retry", "protocol-pollution"])
+    "duplicate-byte", "lost-diagnostic", "child-inherits-log", "shim-no-retry", "poll-not-actual", "protocol-pollution"])
 def test_exit_oracle_rejects_independent_corruptions(tmp_path, fault):
-    mode = "shim" if fault in {"shim-no-retry", "protocol-pollution"} else "start"
+    mode = "shim" if fault in {"shim-no-retry", "poll-not-actual", "protocol-pollution"} else "start"
     synthetic_case(tmp_path, mode)
     result = json.loads((tmp_path / "result.json").read_text())
     early = json.loads((tmp_path / "target-10.ready.json").read_text())
@@ -97,12 +99,29 @@ def test_exit_oracle_rejects_independent_corruptions(tmp_path, fault):
         path.write_text(json.dumps(held))
     elif fault == "shim-no-retry":
         result["shim_observed_75"] = False
+    elif fault == "poll-not-actual":
+        path = tmp_path / 'shim-poll-20-00000.json'
+        poll = json.loads(path.read_text());poll['original_poll_called'] = False
+        path.write_text(json.dumps(poll))
     elif fault == "protocol-pollution":
         (tmp_path / "shim.stdout.bin").write_bytes(b"daemon diagnostic\n")
     (tmp_path / "result.json").write_text(json.dumps(result))
     (tmp_path / "target-10.ready.json").write_text(json.dumps(early))
     with pytest.raises(AssertionError):
         verify_exit_case(tmp_path)
+
+
+def test_public_start_wrapper_restores_private_environment_after_registration():
+    """Source geometry control; actual readback is a separate native assertion."""
+    source = Path(__file__).with_name('windows_launch_exit_contract.ps1').read_text()
+    branch = source[source.index("if($Mode -eq 'start') {"):source.index("-Phase 'start-caller'", source.index("if($Mode -eq 'start') {"))]
+    assert 'foreach($entry in Get-ChildItem Env:WORKFLOWY_*)' in branch
+    registration = branch.index("Get-NexusFixtureRegistrationCommand 'start-caller' -ConsoleWitness")
+    restore = branch.index('[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name]')
+    readback = branch.index("[IO.File]::WriteAllText('$readback'")
+    public = branch.index("scripts\\Start-WorkflowyNexusDaemon.ps1", readback)
+    assert registration < restore < readback < public
+    assert '8765,8766' in branch[readback:public]
 
 
 # @beacon[
@@ -125,6 +144,16 @@ def test_windows_actual_start_and_shim_busy_exit(mode):
     out = (scratch / "controller.stdout.log").read_text(encoding="utf-8-sig", errors="replace")
     err = (scratch / "controller.stderr.log").read_text(encoding="utf-8-sig", errors="replace")
     assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)
+    if mode == 'start':
+        expected = json.loads((scratch / 'start-expected-environment.json').read_text(encoding='utf-8-sig'))
+        observed = json.loads((scratch / 'start-invocation-environment.json').read_text(encoding='utf-8-sig'))
+        assert expected == observed
+        assert int(observed['WORKFLOWY_MCP_HTTP_PORT']) not in (0, 8765, 8766)
+    else:
+        source_pin = json.loads((scratch / 'source-manifest.json').read_text())
+        protocol = json.loads((scratch / 'protocol-result.json').read_text())
+        peer = protocol['initialized']['result']['_meta']['workflowy-nexus/daemon']
+        assert peer['commit'] == source_pin['commit'] and peer['commit_time'] == source_pin['commit_time']
     oracle = verify_exit_case(scratch)
     (scratch / "independent-file-oracle.json").write_text(json.dumps(oracle, indent=2))
     print(f"Actual {mode} busy-exit/protocol evidence: {scratch}")

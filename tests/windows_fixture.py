@@ -60,7 +60,10 @@ def source_manifest(source: str, script: Path) -> dict:
     spec = importlib.util.spec_from_file_location("nexus_test_runner_pin", root / "scripts/run_tests.py")
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
-    return {"schema": 1, "source_root": source, "commit": runner.compute_commit(root),
+    commit = runner.compute_commit(root)
+    commit_time = int(subprocess.check_output(
+        ["git", "-C", str(root), "show", "-s", "--format=%ct", commit], text=True, timeout=10).strip())
+    return {"schema": 1, "source_root": source, "commit": commit, "commit_time": commit_time,
             "head_tree": runner.head_tree_hash(root), "tree_hash": runner.compute_tree_hash(root),
             "sha256": hashes, "controller_script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
 
