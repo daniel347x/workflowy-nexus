@@ -50,6 +50,16 @@ function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$Gr
         $binary=Join-Path (Split-Path $Scratch -Parent) ((Split-Path $Scratch -Leaf)+'-build\NativeFinalizer.dll')
         Copy-Item -LiteralPath $binary -Destination (Join-Path $Scratch 'NativeFinalizer.dll')
         Write-NexusFixtureArtifact (Join-Path $Scratch 'NativeFinalizer.dll') 'native-DLL-before-execution'
+        $probe=[Runtime.InteropServices.NativeLibrary]::Load((Join-Path $Scratch 'NativeFinalizer.dll'))
+        try {
+            $configure=[Runtime.InteropServices.NativeLibrary]::GetExport($probe,'Configure')
+            $execute=[Runtime.InteropServices.NativeLibrary]::GetExport($probe,'Execute')
+            Assert ($configure -ne [IntPtr]::Zero -and $execute -ne [IntPtr]::Zero) 'private DLL native exports unavailable'
+            [IO.File]::WriteAllText((Join-Path $Scratch 'dll-native-construction.json'),(@{
+                controller_pid=$PID;module_handle=$probe.ToInt64();configure=$configure.ToInt64();execute=$execute.ToInt64();
+                file_sha256=(Get-FileHash (Join-Path $Scratch 'NativeFinalizer.dll') -Algorithm SHA256).Hash.ToLowerInvariant();
+                scope='Actual loader and export lookup on contained controller; unconfigured DLL has no output or detach witness'}|ConvertTo-Json))
+        } finally {[Runtime.InteropServices.NativeLibrary]::Free($probe)}
     }
     if($GraphCase -eq 'hold-start') {
         $nativeSource=Join-Path $SourceRoot 'tests\windows_launch_graph_caller.cs'

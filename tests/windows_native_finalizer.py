@@ -193,6 +193,9 @@ def verify(root, target, early, data):
     no_console_oracle(loaded); no_console_oracle(late_row)
     binary = (root / 'NativeFinalizer.dll').read_bytes()
     assert hashlib.sha256(binary).hexdigest() == loaded['sha256']
+    construction = json.loads((root / 'dll-native-construction.json').read_text())
+    assert construction['file_sha256'] == loaded['sha256']
+    assert all(construction[key] for key in ('module_handle', 'configure', 'execute', 'controller_pid'))
     identity = early['channels']['stdout']['file_id_hex']
     assert all(item['file_id_hex'] == identity for item in loaded['retained_files'])
     rows = records(data)

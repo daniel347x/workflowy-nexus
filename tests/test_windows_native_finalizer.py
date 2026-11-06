@@ -31,6 +31,8 @@ def synthetic(root):
         'original_handles': [100, 101], 'retained_handles': [200, 201],
         'retained_files': [{'file_id_hex': '11' * 24}] * 2, **oracle}
     (root / 'dll-load-10.json').write_text(json.dumps(loaded))
+    (root / 'dll-native-construction.json').write_text(json.dumps({'file_sha256': loaded['sha256'],
+        'controller_pid': 1, 'module_handle': 2, 'configure': 3, 'execute': 4}))
     (root / 'dll-python-late-10.json').write_text(json.dumps({'pid': 10, 'managed_retired': True, 'worker_alive': False, **oracle}))
     data = bytearray()
     for phase in (1, 2, 3):
@@ -47,7 +49,7 @@ def synthetic(root):
 
 @pytest.mark.parametrize('fault', [None, 'missing-detach', 'dynamic-unload', 'termination-false', 'console-list',
     'fresh-conout', 'wrong-file', 'inherited-handle', 'short-write', 'missing-payload', 'duplicate-record',
-    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement'])
+    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement', 'construction-drift'])
 def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
     target, early, data = synthetic(tmp_path)
     row = records(data)[-1]
@@ -68,6 +70,9 @@ def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
     elif fault == 'missing-payload': data = data.replace(payload(3, 1), b'')
     elif fault == 'duplicate-record': data += bytes.fromhex(row['hex'])
     elif fault == 'binary-drift': (tmp_path / 'NativeFinalizer.dll').write_bytes(b'drift')
+    elif fault == 'construction-drift':
+        path = tmp_path / 'dll-native-construction.json';value = json.loads(path.read_text())
+        value['file_sha256'] = 'unrelated DLL';path.write_text(json.dumps(value))
     elif fault in {'late-worker', 'late-before-retirement'}:
         path = tmp_path / 'dll-python-late-10.json';value = json.loads(path.read_text())
         value['worker_alive' if fault == 'late-worker' else 'managed_retired'] = fault == 'late-worker'
