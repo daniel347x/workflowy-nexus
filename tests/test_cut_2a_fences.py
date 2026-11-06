@@ -541,6 +541,13 @@ LEDGER_FIXES_SERVER_EVOLUTION = {
     "_nodes_export_cache_refresh_worker", "_recover_nodes_export_refresh_task",
     "_promote_is_within", "_node_etch_sync_impl",
 }
+# W1-U1 catalog rev 4: only these startup/export/list definitions evolve or
+# are added. Each gets its own algorithm pin and source-copy damage cell;
+# the aggregate is independently re-derived from historical 481c27e bytes.
+ARCHIVE_CATALOG_SERVER_EVOLUTION = {
+    "lifespan", "_write_node_export_archive", "_system_archives_list_impl",
+    "_archives_missing_rows",
+}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -937,7 +944,7 @@ def _preservation_sites(path, source, governance_deletions, markers):
 
 
 def _preservation_parts(sources):
-    """Keep all BASE pins; reuse only unchanged per-file syntax-scan facts."""
+    """Keep BASE remainder pins and exact-name evolution pins, including U1."""
     parts = {"file:" + name: sources[PACKAGE + name] for name in UNCHANGED_FILES}
     # 2B-2 normalizes exactly the named mutation_locks/config definitions and
     # module constants from BASE: every other definition keeps its BASE bytes,
@@ -994,7 +1001,7 @@ def _preservation_parts(sources):
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
         | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
-        | LEDGER_FIXES_SERVER_EVOLUTION
+        | LEDGER_FIXES_SERVER_EVOLUTION | ARCHIVE_CATALOG_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1009,6 +1016,8 @@ def _preservation_parts(sources):
     for name in sorted(CARRIED_INDEX_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(LEDGER_FIXES_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(ARCHIVE_CATALOG_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1234,7 +1243,13 @@ BASE_PINS = {
     # definitions; the same historical blob yields this new remainder.
     # Ledger review items 1, 2, 3: re-derived from 481c27e with LEDGER_FIXES_SERVER_EVOLUTION also
     # excluded (the same historical blob reproduces the previous 31b927ca… exactly).
-    "server:other definitions": "f45d90ea8ecaa82985ca666965fd656079aaa65da4f14e36e1af20565a2c1851",
+    # W1-U1: historical 481c27e reproduces f45d90ea before the four exact
+    # admissions and d94fcfdf afterward; the candidate remainder agrees.
+    "server:other definitions": "d94fcfdf8a59079aa6eb21b400bca9514647e4cf4bae6ffac3ae65ca575755ff",
+    "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
+    "server:algorithm:_system_archives_list_impl": "9e16431f2f7368583abb6118e1cae77f24bd49ffc3b577c6f2f2375aab204fa6",
+    "server:algorithm:_write_node_export_archive": "7783331b3418951570caad3ab3d45286519f8ec7b6fa92a55b15d607abae7ccc",
+    "server:algorithm:lifespan": "f764fe2f519566e970cc24e424682bf92b4c617769d88ba6bc29c24dd059da52",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
@@ -1799,6 +1814,14 @@ def test_i0_algorithm_pins_reject_source_copy_damage(name):
 @pytest.mark.parametrize("name", sorted(LEDGER_FIXES_SERVER_EVOLUTION))
 def test_ledger_fixes_server_algorithm_pins_reject_source_copy_damage(name):
     """Each Ledger-fix server admission keeps its own content pin."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(ARCHIVE_CATALOG_SERVER_EVOLUTION))
+def test_archive_catalog_server_algorithm_pins_reject_source_copy_damage(name):
+    """U1 admissions are current content pins, never blanket exemptions."""
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)

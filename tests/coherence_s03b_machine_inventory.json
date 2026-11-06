@@ -44,7 +44,7 @@
     "archive_store.load_archive_facts": "I4: startup's joined empty-Context data worker loads the corpus and composes the archive family for the warm-started immutable view handed explicitly; no Context proof or task spawn",
     "client.api_client_nexus._archive_keys_of": "I4 M20: Ellipsis proves the exact map on the loop by is; a worker hands its view as data; the registered archive family's marked_ids carries E39 marker membership, while None and unproven maps retain their private marker kernel",
     "archive_context.is_exact_archived_id": "I4 M20 R8: the same ONE loop-proven or handed view supplies its case-sensitive marked_directory; None and unproven maps retain the private marker comparison; the existing exact_only store lookup and snapshot live view stay unchanged",
-    "server.lifespan": "I4: after client construction the existing welded capture seam supplies the warm-started view to one awaited empty-Context data worker before abandoned-task marking and task pumps; load errors log and leave ordinary on-demand reads available",
+    "server.lifespan": "W1-U1: after the lifetime writer guard, a joined catalog-only open/pass precedes I4's unchanged warm-view resident load; a needed catalog build is scheduled afterward through the retained empty-Context worker, before job pumps, without a foreground build wait",
     "server._apply_archive_footer": "I4: the synchronous finalizer reads the pinned live view's installed archive footprint, not a decorated overlay; generation changes compose through the same accessor and the footer still never raises",
     "server._archive_left_out_count": "I4: pure scoped count from handed footprint file states and planted-parent chains; no cache acquisition or decoration",
     "server._mcp_archive_operation_invoker": "I4: after existing validation the daemon loop proves its pinned live view and awaits heavy archive facts only for include or the sixteen fallback footer verbs; augmented views are explicitly handed data and synchronous miss-only consumers otherwise compose on demand",
@@ -187,6 +187,7 @@
     "markdown_generate_pipeline.run_markdown_generate_pipeline": "Daemon task boundary; phase 8 remains inline under the parent grant."
   },
   "task_spawns": {
+    "src/workflowy_mcp/archive_catalog.py::ArchiveCatalog._spawn_build": "new_operation_fresh_context (cache_free: W1-U1's retained catalog build runs through the existing empty-Context _data_worker after the resident startup load; explicit store/catalog operands only, no live view or cache acquisition)",
     "src/workflowy_mcp/server.py::_ensure_carto_final_delivery": "new_operation_fresh_context (cache_free: exact N07 final-delivery responsibility; admitted child while terminalizing job token is live; no-controller isolated seam only; N07 6LXJMA named-spawn pre-authorization)",
     "src/workflowy_mcp/server.py::_schedule_carto_job": "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0 (carto:<job_id>); lifecycle-active scheduling through N06's child seam; create_isolated_context_task only with no active lifecycle (N07, 6LXJMA)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.run_admitted": "same_operation_inherit (accepted handler pipeline retained independently of its transport waiter; same cache/region operation)",
@@ -289,6 +290,7 @@
     "src/workflowy_mcp/server.py::_resolve_enclosing_markdown_file_via_cache"
   ],
   "task_spawn_sites": [
+    "src/workflowy_mcp/archive_catalog.py::ArchiveCatalog._spawn_build [create_isolated_context_task]",
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory [create_isolated_context_task]",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write [create_task]",
     "src/workflowy_mcp/client/api_client_core.py::_read_back_committed_write [create_task]",

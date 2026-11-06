@@ -145,7 +145,7 @@ class CatalogFailed(RuntimeError):
 #   role=ArchiveCatalog: derived archive facts and durable AP-core memory,
 #   slice_labels=nexus--archives,
 #   kind=ast,
-#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild; S1-S8 are WAL snapshots with no archive opens and explicit building availability.,
+#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild; S1-S8 use WAL snapshots and explicit building availability while foreground passes never reopen or join a build.,
 # ]
 class ArchiveCatalog:
     """One store-owned catalog; construction performs no filesystem work.
@@ -153,6 +153,7 @@ class ArchiveCatalog:
     ``store`` supplies the ONE lister and verifier. ``open`` publishes memory
     generation 1 when rebuilding; the owner schedules ``build_in_background``
     through its empty-Context data-worker mechanism after the resident load.
+    Foreground building passes return even before memory publication.
     """
 
     def __init__(self, store, path=None):
@@ -475,12 +476,21 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.sync: one listing pass and commit,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Consumes the store's existing listing and same-call reduced parses; verifies outside the writer lock then restats and installs one generation while preserving core memory; building returns before verification or lock acquisition.,
+    #   comment=Consumes the store's existing listing and same-call reductions; verifies outside the writer lock then restats and installs one generation. A building pass returns at entry even before memory publication without reopening verification or writer-lock acquisition.,
     # ]
     def sync(self, listing, *, folder=None, reused=None, reason=None):
-        """Apply one shared listing; ``reused`` contains only same-call facts."""
+        """Apply a shared listing, or return at entry while building.
+
+        ``reused`` contains only same-call facts. Even before generation 1 is
+        published, a foreground pass never opens or waits for the build.
+        """
         folder = str(folder if folder is not None else self.store._folder_provider() or "").strip()
         self._folder_state = {"folder": folder, "reason": reason}
+        # This test is at entry, including the pre-publication window. Opening
+        # a building catalog here would wait on the background writer lock.
+        if self._status == "building":
+            self._request_build()
+            return self._status
         if not self._opened:
             self.open()
         if self._status != "ready":
@@ -665,10 +675,14 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.install_written_file: export and mount install,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Installs an admitted daemon-written file from its already verified document and read-back bytes without a parse or second listing; one restatted install commits once and failure never changes the export acknowledgment.,
+    #   comment=Installs an admitted daemon-written file from its verified document and read-back bytes without a parse or second listing; building declines before any reopen and one restatted install commits once. Failure never changes the export acknowledgment.,
     # ]
     def install_written_file(self, path, document, data, stat=None):
-        """Return whether installed; the caller logs a skipped/failed attempt."""
+        """Install without reparsing, or decline a building catalog at entry.
+
+        Return None outside the folder, False for a deferred/failed attempt,
+        and True after installation. The caller owns the unchanged ack/log.
+        """
         from .tool_path_resolution import resolve_tool_path
 
         folder = str(self.store._folder_provider() or "").strip()
@@ -678,6 +692,9 @@ class ArchiveCatalog:
         resolved = resolve_tool_path(folder, param="archive_folder", context="archive folder", direction="read").resolved
         if path.resolve().parent != Path(resolved).resolve():
             return None
+        if self._status == "building":
+            self._request_build()
+            return False
         if not self._opened:
             self.open()
         if self._status != "ready":

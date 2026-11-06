@@ -734,6 +734,16 @@ def _forge_schema_version(path: Path, value: str) -> None:
 
 
 def _peak_rss_bytes() -> "tuple[int | None, str]":
+    # Linux getrusage can carry the pre-exec parent's high-water RSS into a
+    # child. VmHWM belongs to this exec's address space, so the large K1
+    # resident-store comparison in the parent cannot flatten every file peak.
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024, "proc-self-status VmHWM kib->bytes"
+        except (OSError, ValueError):
+            pass
     if resource is not None:
         raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if sys.platform == "darwin":  # macOS reports bytes

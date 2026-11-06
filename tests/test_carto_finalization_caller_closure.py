@@ -96,6 +96,13 @@ RETIRED_DELETION_ARTIFACTS = frozenset(
 # snapshot GC, journal residue and unrelated beacon/trampoline rows only
 # (§9.7.8). A row is (module-qualified caller, deletion kind, normalized target).
 DELETION_CALLSITE_REGISTRY = {
+    # W1-U1 §6.3 deletes only the derived catalog's logged runtime aside and
+    # SQLite sidecars after its complete rebuild, never an archive payload.
+    (
+        "workflowy_mcp.archive_catalog:ArchiveCatalog.build_in_background",
+        "attribute.unlink",
+        "Path(str(aside) + suffix)",
+    ): ("catalog_rebuild_aside", 1),
     ("workflowy_mcp.server:_delete_carto_temp_source", "attribute.unlink", "Path(path)"): ("temporary_file", 1),
     ("workflowy_mcp.broker_protocol:gc_logs", "os.remove", "path"): (
         "expired_auxiliary_state",

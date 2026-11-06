@@ -881,3 +881,42 @@ def test_all_read_surfaces_answer_with_archive_opens_forbidden_k8(env, monkeypat
         return real_open(file, *args, **kwargs)
     monkeypatch.setattr(builtins, "open", forbidden)
     assert [call() for call in calls] == before
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux address-space high-water witness")
+def test_measurement_rss_uses_exec_address_space_not_parent_high_water(monkeypatch):
+    import importlib.util
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "measure_archive_catalog.py"
+    spec = importlib.util.spec_from_file_location("catalog_measurement_rss_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    read_text = Path.read_text
+    def proc_status(self, *args, **kwargs):
+        if str(self) == "/proc/self/status":
+            return "Name: child\nVmHWM:\t256 kB\n"
+        return read_text(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", proc_status)
+    monkeypatch.setattr(module.resource, "getrusage", lambda _: SimpleNamespace(ru_maxrss=999999999))
+    value, basis = module._peak_rss_bytes()
+    assert value == 256 * 1024
+    assert "VmHWM" in basis
+
+
+@pytest.mark.parametrize("operation", ["sync", "install"])
+def test_building_before_memory_publication_never_takes_foreground_writer_lock(env, operation):
+    folder, store, _ = env
+    file = _write(folder)
+    cat = store.catalog
+    assert cat.status()["status"] == "building"
+    assert cat.status()["generation"] is None
+    document, data, stat = _document(), file.read_bytes(), file.stat()
+    cat._writer_lock.acquire()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cat.sync, store._list_folder(str(folder)), folder=str(folder)) if operation == "sync" else pool.submit(cat.install_written_file, file, document, data, stat)
+        try:
+            assert future.result(timeout=1) == ("building" if operation == "sync" else False)
+        finally:
+            cat._writer_lock.release()
+    assert not cat._opened
