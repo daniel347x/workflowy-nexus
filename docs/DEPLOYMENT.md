@@ -343,6 +343,10 @@ changing its result; after ordinary guard-holder exit, the retry serves native
 stdio initialize, catalog and ping traffic. Exact canonical bytes, both console
 oracles, descendant handle exclusion and normal post-drain exit are checked
 separately. This focused fixture is not the real WSL workload or a full exit table.
+`test_windows_full_stdio_protocol_isolation` uses the same contained fixture to
+drive the explicit full-stdio entry, checking protocol-only stdout, no HTTP
+output adoption and the actual interpreter's normal EOF exit. Existing standalone
+stderr/file logging remains distinct from HTTP canonical capture.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

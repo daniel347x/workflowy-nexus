@@ -43,6 +43,16 @@ def late_output(case):
     })
 
 
+def stdio_final(case):
+    """Observe ordinary full-stdio finalization without emitting protocol bytes."""
+    from windows_fixture_runtime import native_console_placement
+    from workflowy_mcp.daemon_output import current_output_owner
+    write_json(case / f"stdio-final-{os.getpid()}.json", {
+        "pid": os.getpid(), "entered": True, "http_owner_absent": current_output_owner() is None,
+        **native_console_placement(),
+    })
+
+
 def observe_poll():
     """Observe the actual Windows descriptor without replacing its result."""
     from workflowy_mcp.daemon_launch import LaunchDescriptor
@@ -70,16 +80,19 @@ def observe_poll():
 #   role=install: private actual-interpreter exit and protocol fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Records inherited append files and both console oracles before imports then awaits exact-handle custody; real guard contention creates exit 75 while an independently owned detached descendant stays alive; only external upstream hooks and a result-preserving poll observer are installed.,
+#   comment=Records inherited HTTP append files or unchanged full-stdio protocol pipes and both console oracles before imports then awaits exact-handle custody; real guard contention yields exit 75 beside a held unrelated descendant while full stdio never adopts an HTTP owner; external upstream hooks and poll observations do not replace product results.,
 # ]
 def install():
+    """Observe HTTP exit custody or full-stdio isolation before app imports."""
     global _installed_pid
     if _installed_pid == os.getpid():
         return
     _installed_pid = os.getpid()
     if os.environ.get("D2_EXIT_MODE") == "shim":
         observe_poll()
-    if "http" not in sys.argv:
+    http = "http" in sys.argv
+    full_stdio = "stdio" in sys.argv
+    if not http and not full_stdio:
         return
     import importlib.abc
     import importlib.machinery
@@ -93,13 +106,23 @@ def install():
            "prefix": sys.prefix, "cwd": os.getcwd(), "python": sys.version,
            "server_imported": "workflowy_mcp.server" in sys.modules,
            "output_imported": "workflowy_mcp.daemon_output" in sys.modules,
-           **native_console_placement(), **file_graph()}
+           "transport": "http" if http else "stdio", **native_console_placement()}
+    if http:
+        row.update(file_graph())
+    else:
+        from windows_fixture_runtime import native_output_inventory
+        inventory_name = native_output_inventory('early-full-stdio')
+        inventory = json.loads((Path(os.environ['NEXUS_FIXTURE_SCRATCH']) / inventory_name).read_text())
+        row.update(std_handles=inventory['std_handles'], streams=inventory['streams'], inventory=inventory_name)
     write_json(case / f"target-{os.getpid()}.ready.json", row)
     await_file(case / f"target-{os.getpid()}.go")
-    os.write(1, f"U02-EXIT-FIRST-OUT:{os.getpid()}\n".encode())
-    os.write(2, f"U02-EXIT-FIRST-ERR:{os.getpid()}\n".encode())
-    atexit.register(late_output, case)
-    if not (case / "release-guard").exists():
+    if http:
+        os.write(1, f"U02-EXIT-FIRST-OUT:{os.getpid()}\n".encode())
+        os.write(2, f"U02-EXIT-FIRST-ERR:{os.getpid()}\n".encode())
+        atexit.register(late_output, case)
+    else:
+        atexit.register(stdio_final, case)
+    if http and not (case / "release-guard").exists():
         # This is an unrelated fixture child, not accepted product work. It
         # remains alive past the actual failing interpreter's exit. The real
         # base is detached; explicit NUL slots and close_fds exclude daemon logs.
@@ -190,19 +213,30 @@ def held_child():
 
 # @beacon[
 #   id=windows-launch-exit@shim-protocol-driver,
-#   role=shim_driver: actual native stdio shim client,
+#   role=shim_driver: actual native shim or full-stdio protocol client,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Runs the actual own-venv module shim with private MCP pipes inside containment; preserves every stdout byte and requires real initialize catalog and ping replies with no diagnostic pollution; EOF ends only the shim and the daemon is separately drained through its actual handle.,
+#   comment=Runs the actual own-venv shim or explicit full-stdio entry with private MCP pipes inside containment; preserves every stdout byte and requires initialize catalog and ping replies with no diagnostics; EOF ends full stdio normally while the shim's daemon is separately drained through its actual handle.,
 # ]
-def shim_driver():
+def shim_driver(transport="shim"):
+    """A native protocol client, not an HTTP output capture or product starter."""
     import subprocess
     case = Path(os.environ["D2_EXIT_CASE_ROOT"])
     command = [sys.executable, "-B", "-m", "workflowy_mcp"]
-    write_json(case / "shim-command.json", {"argv": command, "cwd": os.getcwd(), "venv": sys.prefix})
-    with (case / "shim.stderr.log").open("wb") as err:
+    extra = {}
+    if transport == 'stdio':
+        command += ['--transport', 'stdio']
+        # Test-only direct manual full-stdio entry. This does not alter any
+        # product HTTP flags or claim the venv stub as an actual interpreter.
+        extra = {'executable': sys._base_executable,
+                 'env': {**os.environ, '__PYVENV_LAUNCHER__': sys.executable}}
+    prefix = 'shim' if transport == 'shim' else 'stdio'
+    write_json(case / f"{prefix}-command.json", {"argv": command, "cwd": os.getcwd(), "venv": sys.prefix,
+        "fixture_application_path": extra.get('executable'), "transport": transport})
+    with (case / f"{prefix}.stderr.log").open("wb") as err:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-            close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+            close_fds=True, creationflags=(subprocess.CREATE_NO_WINDOW if transport == 'shim' else subprocess.DETACHED_PROCESS)
+                | subprocess.CREATE_NEW_PROCESS_GROUP, **extra)
         raw = []
 
         def request(value):
@@ -213,7 +247,7 @@ def shim_driver():
             while True:
                 line = child.stdout.readline()
                 raw.append(line)
-                (case / "shim.stdout.bin").write_bytes(b"".join(raw))
+                (case / f"{prefix}.stdout.bin").write_bytes(b"".join(raw))
                 if not line:
                     raise AssertionError("actual native shim ended before a protocol reply")
                 value = json.loads(line)
@@ -240,13 +274,14 @@ def shim_driver():
         remainder = child.stdout.read()
         raw.append(remainder)
         output = b"".join(raw)
-        (case / "shim.stdout.bin").write_bytes(output)
+        (case / f"{prefix}.stdout.bin").write_bytes(output)
         code = child.wait(timeout=60)
         assert code == 0, code
         messages = [json.loads(line) for line in output.splitlines()]
         assert messages and all(row.get("jsonrpc") == "2.0" for row in messages)
         write_json(case / "protocol-result.json", {
-            "shim_launcher_pid": child.pid, "shim_exit_code": code,
+            "shim_launcher_pid": child.pid if transport == 'shim' else None, "shim_exit_code": code,
+            "protocol_target_pid": child.pid, "transport": transport,
             "initialized": initialized, "catalog_size": len(catalog["result"]["tools"]), "ping": ping,
             "stdout_bytes": len(output), "stdout_lfs": output.count(b"\n"),
             "stdout_sha256": hashlib.sha256(output).hexdigest(), "messages": len(messages),
@@ -319,6 +354,38 @@ def verify_exit_case(root):
     assert early["channels"]["stderr"]["file_id_hex"] not in held["file_ids"]
     assert held["console_oracles"]["no_console"] and result["held_exit_code"] == 0
     return {"mode": mode, "canonical_files": totals}
+
+
+def verify_stdio_case(root):
+    """Independent full-stdio stdout/actual-exit oracle, not HTTP capture proof."""
+    result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
+    assert result['mode'] == 'stdio' and result['caller_exit_code'] == 0
+    assert len(result['targets']) == 1
+    target = result['targets'][0]
+    assert target['exit_code'] == 0 and target['actual_handle_observation']
+    early = json.loads((root / f"target-{target['pid']}.ready.json").read_text())
+    assert early['transport'] == 'stdio' and not early['server_imported'] and not early['output_imported']
+    assert early['console_oracles']['no_console'] and early['std_handles']['stdout']['file_type'] == 3
+    final = json.loads((root / f"stdio-final-{target['pid']}.json").read_text())
+    assert final['entered'] and final['http_owner_absent'] and final['console_oracles']['no_console']
+    assert not list(root.glob('adopted-*.json'))
+    protocol = json.loads((root / 'protocol-result.json').read_text())
+    assert protocol['protocol_target_pid'] == target['pid'] and protocol['transport'] == 'stdio'
+    assert protocol['shim_exit_code'] == 0 and protocol['catalog_size'] > 0
+    output = (root / 'stdio.stdout.bin').read_bytes()
+    assert len(output) == protocol['stdout_bytes'] and output.count(b'\n') == protocol['stdout_lfs']
+    assert hashlib.sha256(output).hexdigest() == protocol['stdout_sha256']
+    messages = [json.loads(line) for line in output.splitlines()]
+    assert len(messages) == protocol['messages'] and all(row.get('jsonrpc') == '2.0' for row in messages)
+    assert {row.get('id') for row in messages} >= {1, 2, 3}
+    stderr = (root / 'stdio.stderr.log').read_bytes()
+    return {'pid': target['pid'], 'exit_code': target['exit_code'], 'stdout_bytes': len(output),
+        'stdout_lfs': output.count(b'\n'), 'stdout_sha256': hashlib.sha256(output).hexdigest(),
+        'stderr_bytes': len(stderr), 'stderr_lfs': stderr.count(b'\n'), 'stderr_sha256': hashlib.sha256(stderr).hexdigest(),
+        'messages': len(messages), 'catalog_size': protocol['catalog_size'], 'http_owner_absent': True,
+        'legacy_file_routes_unchanged': [{'path': path.name, 'bytes': len(path.read_bytes()),
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            for path in sorted((root / 'logs').glob('workflowy-mcp-server-*.log'))]}
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_exit_fixture import verify_exit_case
+from windows_launch_exit_fixture import verify_exit_case, verify_stdio_case
 
 
 def synthetic_case(root, mode="start"):
@@ -125,6 +125,57 @@ def test_public_start_wrapper_restores_private_environment_after_registration():
     assert 'exit `$LASTEXITCODE' in branch[public:]
 
 
+def synthetic_stdio_case(root):
+    result = {'mode': 'stdio', 'caller_exit_code': 0, 'targets': [
+        {'pid': 10, 'exit_code': 0, 'actual_handle_observation': True}]}
+    (root / 'result.json').write_text(json.dumps(result))
+    (root / 'target-10.ready.json').write_text(json.dumps({'transport': 'stdio',
+        'server_imported': False, 'output_imported': False, 'console_oracles': {'no_console': True},
+        'std_handles': {'stdout': {'file_type': 3}}}))
+    (root / 'stdio-final-10.json').write_text(json.dumps({'entered': True,
+        'http_owner_absent': True, 'console_oracles': {'no_console': True}}))
+    output = b''.join(json.dumps({'jsonrpc': '2.0', 'id': number, 'result': {}}).encode() + b'\n'
+                      for number in (1, 2, 3))
+    (root / 'stdio.stdout.bin').write_bytes(output)
+    (root / 'stdio.stderr.log').write_bytes(b'standalone diagnostic\n')
+    (root / 'protocol-result.json').write_text(json.dumps({'protocol_target_pid': 10, 'transport': 'stdio',
+        'shim_exit_code': 0, 'catalog_size': 2, 'messages': 3, 'stdout_bytes': len(output),
+        'stdout_lfs': output.count(b'\n'), 'stdout_sha256': hashlib.sha256(output).hexdigest()}))
+    (root / 'logs').mkdir()
+    (root / 'logs/workflowy-mcp-server-10.log').write_text('legacy standalone file route remains valid\n')
+
+
+def test_full_stdio_oracle_preserves_legacy_routes_but_has_no_http_owner(tmp_path):
+    synthetic_stdio_case(tmp_path)
+    row = verify_stdio_case(tmp_path)
+    assert row['messages'] == 3 and row['legacy_file_routes_unchanged']
+
+
+@pytest.mark.parametrize('fault', ['adopted', 'owner-present', 'wrong-exit', 'wrapper-pid', 'diagnostic-stdout', 'missing-reply'])
+def test_full_stdio_oracle_rejects_protocol_and_exit_corruptions(tmp_path, fault):
+    synthetic_stdio_case(tmp_path)
+    if fault == 'adopted':
+        (tmp_path / 'adopted-10.json').write_text('{}')
+    elif fault == 'owner-present':
+        path = tmp_path / 'stdio-final-10.json';value = json.loads(path.read_text())
+        value['http_owner_absent'] = False;path.write_text(json.dumps(value))
+    elif fault == 'wrong-exit':
+        path = tmp_path / 'result.json';value = json.loads(path.read_text())
+        value['targets'][0]['exit_code'] = 1;path.write_text(json.dumps(value))
+    else:
+        path = tmp_path / 'protocol-result.json';value = json.loads(path.read_text())
+        if fault == 'wrapper-pid':
+            value['protocol_target_pid'] = 20
+        else:
+            raw_path = tmp_path / 'stdio.stdout.bin';raw = raw_path.read_bytes()
+            raw = b'diagnostic pollution\n' + raw if fault == 'diagnostic-stdout' else raw.replace(b'"id": 3', b'"id": 4')
+            raw_path.write_bytes(raw)
+            value.update(stdout_bytes=len(raw), stdout_lfs=raw.count(b'\n'), stdout_sha256=hashlib.sha256(raw).hexdigest())
+        path.write_text(json.dumps(value))
+    with pytest.raises((AssertionError, ValueError)):
+        verify_stdio_case(tmp_path)
+
+
 # @beacon[
 #   id=windows-launch-exit@native-busy-proof,
 #   role=test_windows_actual_start_and_shim_busy_exit: actual own-process exit and protocol proof,
@@ -158,3 +209,27 @@ def test_windows_actual_start_and_shim_busy_exit(mode):
     oracle = verify_exit_case(scratch)
     (scratch / "independent-file-oracle.json").write_text(json.dumps(oracle, indent=2))
     print(f"Actual {mode} busy-exit/protocol evidence: {scratch}")
+
+
+# @beacon[
+#   id=windows-launch-exit@native-full-stdio,
+#   role=test_windows_full_stdio_protocol_isolation: actual explicit stdio branch,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Drives real initialize catalog and ping through explicit full stdio in an owned detached base interpreter; retains exact stdout and stderr bytes original pipe slots no HTTP adoption and actual normal interpreter exit on EOF while keeping legacy standalone file behavior unchanged.,
+# ]
+def test_windows_full_stdio_protocol_isolation():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('full-stdio-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'stdio'], budget=300)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_stdio_case(scratch)
+    (scratch / 'independent-stdio-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual full-stdio protocol evidence: {scratch}')
