@@ -78,6 +78,132 @@ def _cores(catalog):
         return {row[0] for row in read.conn.execute("SELECT core FROM core_memory")}
 
 
+def _legacy_unit_conversion(read, row):
+    """Test-only bf2d76b conversion oracle, not another production provider."""
+    unit = dict(row)
+    for key in ("root_ids", "ap_cores", "block", "superseded_by"):
+        unit[key] = json.loads(unit[key]) if unit[key] else ([] if key == "superseded_by" else None)
+    locations = [dict(r) for r in read.conn.execute(
+        "SELECT * FROM location WHERE unit_id=? ORDER BY file, byte_offset", (unit["unit_id"],))]
+    for loc in locations:
+        loc.pop("unit_id")
+        loc["file_row"] = dict(read.conn.execute("SELECT * FROM file WHERE name=?", (loc["file"],)).fetchone())
+    primary = next((loc for loc in locations if loc["state"] == "verified"), None)
+    unit["stored_state"] = "superseded" if unit["superseded_by"] else ("current" if primary else "unreadable")
+    unit["effective_parent"] = primary["mount_parent_id"] if primary and primary["mount_parent_id"] else unit["source_parent_id"]
+    unit["primary_file"] = primary["file"] if primary else None
+    unit["locations"] = locations
+    unit.pop("unit_id")
+    return unit
+
+
+def _legacy_summary_conversion(read, row):
+    unit = _legacy_unit_conversion(read, row)
+    return {key: unit[key] for key in (
+        "unit_key", "stored_state", "structural_kind", "caller_label", "logical_root_id",
+        "exported_at", "root_ids", "effective_parent", "primary_file")}
+
+
+def _legacy_record_conversion(read, sql, params):
+    result = []
+    for row in read.conn.execute(sql, params):
+        record = dict(row)
+        uid = record.pop("unit_id")
+        record.pop("id_norm", None)
+        record.pop("payload_ordinal", None)
+        record["unit"] = _legacy_summary_conversion(read, read.conn.execute("SELECT * FROM unit WHERE unit_id=?", (uid,)).fetchone())
+        result.append(record)
+    return result
+
+
+@pytest.mark.parametrize("state,superseded,empty_roots", [
+    ("verified", None, False), ("unreadable", "[]", False),
+    ("missing", '["newer-unit"]', False), ("retired", None, True),
+    ("verified", '["newer-unit"]', False),
+])
+def test_summary_factoring_s1_s5_equivalence_to_bf2d76b(env, monkeypatch, state, superseded, empty_roots):
+    """Exact logical answers against original conversions, including ordering/nulls."""
+    folder, store, path = env
+    a = _write(folder)
+    (folder / "z.json").write_bytes(a.read_bytes())
+    _write(folder, "vault.json", _document([_record(SECOND)], root=None))
+    cat = _build(store)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE location SET state=?, reason='location reason' WHERE file='a.json'", (state,))
+        conn.execute("UPDATE location SET mount_parent_id=? WHERE file='z.json'", (SECOND,))
+        conn.execute("UPDATE unit SET superseded_by=?", (superseded,))
+        if empty_roots:
+            conn.execute("UPDATE unit SET root_ids=''")
+    with cat.read_decision() as read:
+        unit_rows = read.conn.execute("SELECT * FROM unit ORDER BY unit_key").fetchall()
+        for row in unit_rows:
+            assert read._unit(row) == _legacy_unit_conversion(read, row)
+            assert read._summary(row) == _legacy_summary_conversion(read, row)
+        def answers():
+            return [read.status(), read.by_id(ROOT), read.by_prefix("f", 10),
+                    read.by_core("PLANV2"), read.by_core("ABSENT"),
+                    *[read.unit(row["unit_key"]) for row in unit_rows],
+                    *[read.holder_source(row["unit_key"]) for row in unit_rows]]
+        delivered = answers()
+        with monkeypatch.context() as patch:
+            patch.setattr(read, "_unit", lambda row: _legacy_unit_conversion(read, row))
+            patch.setattr(read, "_summary", lambda row: _legacy_summary_conversion(read, row))
+            patch.setattr(read, "_rows", lambda sql, params: _legacy_record_conversion(read, sql, params))
+            assert answers() == delivered
+
+
+def test_summary_does_not_decode_or_fetch_discarded_fields(env, monkeypatch):
+    """Discriminating mechanism witness: same answers without wide JSON/file reads."""
+    import workflowy_mcp.archive_catalog as module
+
+    folder, store, path = env
+    _write(folder)
+    cat = _build(store)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE unit SET block=?", (json.dumps({"unused": "large field " * 10000}),))
+    with cat.read_decision() as read:
+        row = read.conn.execute("SELECT * FROM unit").fetchone()
+        expected = _legacy_summary_conversion(read, row)
+        unused = {row["block"], row["ap_cores"]}
+        loads = module.json.loads
+        decoded, statements = [], []
+        def counted(text, *args, **kwargs):
+            decoded.append(text)
+            return loads(text, *args, **kwargs)
+        monkeypatch.setattr(module.json, "loads", counted)
+        read.conn.set_trace_callback(statements.append)
+        try:
+            assert read.by_id(ROOT)["rows"][0]["unit"] == expected
+            assert not unused.intersection(decoded)
+            assert not any("SELECT * FROM unit WHERE unit_id=" in sql or "SELECT * FROM file" in sql for sql in statements)
+            decoded.clear()
+            assert read.holder_source(row["unit_key"])["source"]["file"] == "a.json"
+            assert decoded == []
+            # Full unit/S5 still decodes and exposes the exact stored JSON.
+            assert read.unit(row["unit_key"])["unit"]["block"] == loads(row["block"])
+            assert unused.issubset(decoded)
+        finally:
+            read.conn.set_trace_callback(None)
+
+
+def test_summary_factoring_keeps_unavailable_and_failed_semantics(env, monkeypatch):
+    folder, store, _ = env
+    _write(folder)
+    cat = store.sync_catalog()
+    with cat.read_decision() as read:
+        assert read.status()["status"] == "building"
+        assert read.by_core("PLANV2")["holders"] is None
+        for call in (lambda: read.by_id(ROOT), lambda: read.by_prefix("f", 2),
+                     lambda: read.unit("missing"), lambda: read.holder_source(None)):
+            with pytest.raises(CatalogNotReady):
+                call()
+    cat._failure(OSError("isolated runtime failure"))
+    assert cat.status()["status"] == "failed"
+    with pytest.raises(CatalogFailed):
+        with cat.read_decision():
+            pytest.fail("failed catalog supplied a reader")
+
+
 def test_schema_payload_order_reopen_and_zero_archive_opens_k2_k8_k15(env, monkeypatch):
     folder, store, path = env
     # Root first, then siblings by priority: the opposite of normalized UUIDs.

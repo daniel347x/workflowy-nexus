@@ -908,7 +908,8 @@ class ArchiveCatalog:
 class CatalogRead:
     """S1-S8 and holder-source facts on one snapshot, without archive opens.
 
-    Holder explanations reuse location/file conversion, never S5 records.
+    Summaries decode only their own fields, not discarded full unit JSON.
+    Holder explanations share location/file conversion, never S5 records.
     """
 
     def __init__(self, owner, conn, meta):
@@ -925,37 +926,65 @@ class CatalogRead:
     def _answer(self, **values):
         return {**self.envelope, **values}
 
+    def _locations(self, unit_id, *, with_file_rows=True):
+        """One ordered location conversion; summaries need no file payloads."""
+        locations = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM location WHERE unit_id=? ORDER BY file, byte_offset", (unit_id,))]
+        for loc in locations:
+            loc.pop("unit_id")
+            if with_file_rows:
+                loc["file_row"] = dict(self.conn.execute("SELECT * FROM file WHERE name=?", (loc["file"],)).fetchone())
+        return locations
+
+    def _placement(self, unit, locations):
+        """Shared stored state and primary/effective-parent selection, no I/O."""
+        primary = next((loc for loc in locations if loc["state"] == "verified"), None)
+        return {
+            "stored_state": "superseded" if unit["superseded_by"] else ("current" if primary else "unreadable"),
+            "effective_parent": (primary["mount_parent_id"] if primary and primary["mount_parent_id"] else unit["source_parent_id"]),
+            "primary_file": primary["file"] if primary else None,
+        }
+
     def _unit(self, row):
+        """Full S5 conversion, preserving all JSON and ordered file facts."""
         unit = dict(row)
         for key in ("root_ids", "ap_cores", "block", "superseded_by"):
             unit[key] = json.loads(unit[key]) if unit[key] else ([] if key == "superseded_by" else None)
-        locations = [dict(r) for r in self.conn.execute(
-            "SELECT * FROM location WHERE unit_id=? ORDER BY file, byte_offset", (unit["unit_id"],))]
-        for loc in locations:
-            loc.pop("unit_id")
-            loc["file_row"] = dict(self.conn.execute("SELECT * FROM file WHERE name=?", (loc["file"],)).fetchone())
-        primary = next((loc for loc in locations if loc["state"] == "verified"), None)
-        unit["stored_state"] = "superseded" if unit["superseded_by"] else ("current" if primary else "unreadable")
-        unit["effective_parent"] = (primary["mount_parent_id"] if primary and primary["mount_parent_id"] else unit["source_parent_id"])
-        unit["primary_file"] = primary["file"] if primary else None
+        locations = self._locations(unit["unit_id"])
+        unit.update(self._placement(unit, locations))
         unit["locations"] = locations
         unit.pop("unit_id")
         return unit
 
+    # @beacon[
+    #   id=archive-catalog@unit-summary,
+    #   slice_labels=nexus--archives,
+    #   kind=ast,
+    #   comment=Projects the existing unit summary without decoding discarded block/AP-core JSON or fetching unused file rows. Shares ordered location and placement conversion with S5 in the held generation; eager S4 facts and logical answers are unchanged.,
+    # ]
     def _summary(self, row):
-        unit = self._unit(row)
+        """Convert only summary fields, not a full unit that is then discarded."""
+        unit = {key: row[key] for key in (
+            "unit_key", "structural_kind", "caller_label", "logical_root_id", "exported_at",
+            "root_ids", "source_parent_id", "superseded_by")}
+        for key in ("root_ids", "superseded_by"):
+            unit[key] = json.loads(unit[key]) if unit[key] else ([] if key == "superseded_by" else None)
+        unit.update(self._placement(unit, self._locations(row["unit_id"], with_file_rows=False)))
         return {key: unit[key] for key in (
             "unit_key", "stored_state", "structural_kind", "caller_label", "logical_root_id",
             "exported_at", "root_ids", "effective_parent", "primary_file")}
 
     def _rows(self, sql, params):
+        """Preserve record order/shape while selecting only needed unit columns."""
         result = []
         for row in self.conn.execute(sql, params):
             record = dict(row)
             uid = record.pop("unit_id")
             record.pop("id_norm", None)
             record.pop("payload_ordinal", None)
-            record["unit"] = self._summary(self.conn.execute("SELECT * FROM unit WHERE unit_id=?", (uid,)).fetchone())
+            record["unit"] = self._summary(self.conn.execute(
+                "SELECT unit_id, unit_key, structural_kind, caller_label, logical_root_id, "
+                "exported_at, root_ids, source_parent_id, superseded_by FROM unit WHERE unit_id=?", (uid,)).fetchone())
             result.append(record)
         return result
 
@@ -1011,17 +1040,18 @@ class CatalogRead:
     #   id=archive-catalog@holder-source,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Projects one holder's existing file and location facts in the held generation: verified-first then file/offset order or first-seen file fallback. Complete facts only; no S5 records or archive read.,
+    #   comment=Projects one holder's existing file and location facts through shared ordered location conversion without full unit JSON. Verified-first then file/offset order or first-seen file fallback in the held generation; complete facts only with no S5 records or archive read.,
     # ]
     def holder_source(self, unit_key: str | None, *, first_seen_file: str | None = None) -> dict:
         """Explain a selected holder, not a read plan or proof of readability.
 
-        File and location states remain distinct. A lost unit/location can
+        File and location states remain distinct; full unit JSON is not decoded.
+        A lost unit/location can
         explain only its first-seen file row, or no source when that is gone.
         """
         self._ready()
-        row = self.conn.execute("SELECT * FROM unit WHERE unit_key=?", (unit_key,)).fetchone() if unit_key else None
-        locations = self._unit(row)["locations"] if row else []
+        row = self.conn.execute("SELECT unit_id FROM unit WHERE unit_key=?", (unit_key,)).fetchone() if unit_key else None
+        locations = self._locations(row["unit_id"]) if row else []
         location = next((loc for loc in locations if loc["state"] == "verified"), None)
         if location is None and locations:
             location = locations[0]
