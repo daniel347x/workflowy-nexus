@@ -65,6 +65,27 @@ def test_restart_receipt_gap_uses_native_monotonic_not_cross_os_wall_clocks():
         clients.receipt_gap_bounds(1040, 1000, 0.1)
 
 
+def test_cold_call_cannot_bind_the_catalog_client_to_an_old_endpoint(monkeypatch, tmp_path):
+    calls = []
+    class Peer:
+        def __init__(self, *args):
+            calls.append("private peer before SDK import")
+        def close(self):
+            calls.append("private peer collected")
+    async def cold(*args, **kwargs):
+        calls.append("cold SDK call")
+        raise RuntimeError("controlled cold failure")
+    monkeypatch.setattr(clients, 'client_manifest', lambda _root: {'sha256': {}})
+    monkeypatch.setattr(clients, 'IsolatedOpenCode', Peer)
+    monkeypatch.setattr(clients, 'client_read', cold)
+    monkeypatch.setitem(sys.modules, 'oc_common', types.SimpleNamespace(WorkflowyHTTP=object))
+    (tmp_path / 'wsl-old.json').write_text(json.dumps({'identity': {'instance_id': 'old'}}))
+    (tmp_path / 'cold-launch-start.json').write_text('{}')
+    with pytest.raises(RuntimeError, match='controlled cold failure'):
+        asyncio.run(clients.run_scenario('python', tmp_path, 'http://192.0.2.1:19876/mcp', tmp_path, 'never executed'))
+    assert calls == ['private peer before SDK import', 'cold SDK call', 'private peer collected']
+
+
 def test_isolated_opencode_constructor_cannot_target_the_live_service(monkeypatch, tmp_path):
     seen = {}
     binary = tmp_path / "opencode-fixture"
@@ -216,7 +237,7 @@ def test_windows_daemon_fixes_real_wsl():
         assert observer is not None, f"native fixture never exposed its WSL peer: {scratch}"
         assert select.select([observer_fd], [], [], 30)[0], f"WSL observer did not finish: {scratch}"
         assert (scratch / "exit-code.txt").read_text().strip() == "0", f"native restart failed: {scratch}"
-        assert (scratch / "wsl-result.json").exists(), f"real WSL observer failed; native console preserved: {scratch}"
+        assert (scratch / "wsl-result.json").exists(), f"real WSL observer failed; canonical files preserved: {scratch}"
         result = json.loads((scratch / "wsl-result.json").read_text())
         native_result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
         assert native_result["old_exited"] and native_result["old_launchers_exited"]

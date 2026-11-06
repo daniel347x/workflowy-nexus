@@ -31,24 +31,7 @@ def test_native_output_inventory_reports_owned_images_streams_and_handles():
     assert any(item["pid"] == row["pid"] and item["before_server_import"] for item in owners if "before_server_import" in item)
 
 
-def test_native_console_readback_uses_returned_count_not_null_termination():
-    source = os.environ["NEXUS_RESTART_SOURCE_ROOT"]
-    native = os.environ["NEXUS_RESTART_NATIVE_PYTHON"]
-    scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("readback-count-" + uuid4().hex)
-    run_controller(Path(__file__).with_name("windows_output_readback_probe.ps1"), scratch,
-                   ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch)], budget=90)
-    assert (scratch / "exit-code.txt").read_text().strip() == "0", str(scratch)
-    row = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
-    assert row["counted_characters"] == row["native_requested_cells"] == row["width"] * row["height"]
-    assert row["canary"] == "READXY", "Win32 does not append NUL; the two canary characters must remain untouched"
-    assert row["retained_before_first_byte_through_child_launcher_exit"]
-    assert not row["visible"] and row["cursor_y"] < row["height"] - 1 and row["exit_code"] == 0
-    content = (scratch / "console-after.txt").read_text()
-    assert content.count("READBACK_SENTINEL") == 1
-    assert "".join(content.split()) == "READBACK_SENTINEL"
-
-
-# The old two accepting-console/mirror-owner cells are retired, not weakened
+# The old counted-console and two mirror-owner cells are retired, not weakened
 # into hidden-HWND passes. Actual launch/adoption/late file evidence now belongs
 # to test_windows_restart_real::test_windows_production_start_restart_real_daemon;
 # emitted producer/WSL evidence belongs to the separately selected realistic lane.

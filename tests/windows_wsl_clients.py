@@ -443,25 +443,16 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Mixes equal real-adapter batches catalogs and seal calls beside retained SSE with optional direct-file producers and 130000 explicitly emitted records; a fresh real WSL ping follows returned large faulthandler dumps before load whole drain and actual interpreter replacement with native QPC bounds.,
+#   comment=Sets the isolated OpenCode endpoint before SDK imports and retains cold first-call native QPC evidence; mixes real-adapter batches catalogs seal retained SSE direct-file producers and 130000 explicit records with a fresh WSL ping after real faulthandler returns before whole drain and actual replacement.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
     manifest = client_manifest(companion)
+    # oc_common imports oc_client, whose private base/auth bind at import.
+    # Establish the isolated peer before even the first cold SDK call.
+    opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
     sys.path.insert(0, str(companion / "scripts"))
     from oc_common import WorkflowyHTTP
-    # The one native QPC clock starts before actual Start's binding/compilation,
-    # file/PID/resume and startup. No Windows-minus-WSL wall-clock subtraction.
-    cold_start = json.loads((scratch / "cold-launch-start.json").read_text(encoding="utf-8-sig"))
-    cold_first = await client_read("http", companion, phase_tag="cold-first")
-    cold_metrics = await fixture_metrics(companion)
-    cold_sent = max(row["monotonic"] for row in cold_metrics["tagged_post_replies"] if row["tag"] == "cold-first")
-    cold = {"native_start": cold_start, "first_wsl_tool_call": cold_first, "metrics": cold_metrics,
-            "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
-                cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
-            "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
-            "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
-    opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
     samples, batches, successors, catalogs, seals = [], [], [], [], []
     old = json.loads((scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))
     old_instance = old["identity"]["instance_id"]
@@ -480,6 +471,18 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
         return sample
     raw = None
     try:
+      # The native QPC starts before actual binding/compilation/file/PID/resume.
+      # Persist this response even if a later catalog or workload row fails.
+      cold_start = json.loads((scratch / "cold-launch-start.json").read_text(encoding="utf-8-sig"))
+      cold_first = await client_read("http", companion, phase_tag="cold-first")
+      cold_metrics = await fixture_metrics(companion)
+      cold_sent = max(row["monotonic"] for row in cold_metrics["tagged_post_replies"] if row["tag"] == "cold-first")
+      cold = {"native_start": cold_start, "first_wsl_tool_call": cold_first, "metrics": cold_metrics,
+              "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
+                  cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
+              "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
+              "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
+      write_json(scratch / "cold-result.json", cold)
       catalogs.append(await opencode.catalog("old"))
       async with WorkflowyHTTP() as long_client:
         first = decode_call(await long_client.call("system", "ping", {}))
@@ -488,6 +491,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             output_samples.append(await output_call())
             after_faulthandler = await client_read("http", companion)
             assert after_faulthandler["value"]["daemon"]["instance_id"] == old_instance
+            write_json(scratch / "after-faulthandler-wsl.json", after_faulthandler)
             await counters("before-load")
         parsed = urlsplit(url)
         raw = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
