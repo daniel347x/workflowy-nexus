@@ -10872,7 +10872,7 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Shared-head GC retains terminal/current-lock and durable-evidence policy. Its startup-only legacy diagnostic arm ages exact retired logs, orphan traces, historical/configured F12 shapes and retired explorer files; periodic callers leave that arm off. No sidecar hydration or new sweeper.,
+#   comment=Shared-head GC retains terminal/current-lock and durable-evidence policy. Startup-only legacy diagnostics cover exact retired logs, orphan traces, historical/configured F12 shapes and explorer files; fresh unknown heads pin shared traces and one unreadable root cannot abort unrelated folders. Periodic callers leave this arm off; no sidecar hydration or new sweeper.,
 # ]
 def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None, startup_legacy_diagnostics: bool = False) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
@@ -10909,6 +10909,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
     shapes, configured/default standalone and orphan job-folder diagnostics.
     Shared destinations with active/protected/unreadable/unknown owners stay;
     failed/warning source/journal evidence stays. No broad output-folder sweep.
+    Heads arriving after enumeration pin shared paths under the current lock;
+    an unreadable sibling root does not abort unrelated orphan diagnostics.
     Periodic callers keep their existing policy and cadence.
 
     Failures during GC are silently ignored; this helper is best-effort and
@@ -10936,9 +10938,12 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                 startup_errors = list(candidates["errors"])
                 for other_base in roots["jobs"]:
                     if os.path.abspath(other_base) != os.path.abspath(str(base_path)):
-                        other = _read_carto_history_candidates(other_base)
-                        startup_rows.extend(other["rows"])
-                        startup_errors.extend(other["errors"])
+                        try:
+                            other = _read_carto_history_candidates(other_base)
+                            startup_rows.extend(other["rows"])
+                            startup_errors.extend(other["errors"])
+                        except OSError as exc:
+                            startup_errors.append(f"{other_base}: unreadable ({exc})")
 
                 def protected_path(path):
                     key = os.path.normcase(os.path.abspath(str(path)))
@@ -10988,8 +10993,17 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                             shared_busy = keep_sources = True
                             job_folders[job_path.with_suffix("")] = True
                     # Any unreadable record remains an owner, not an orphan.
-                    for job_path in base_path.glob("*.json"):
-                        job_folders.setdefault(job_path.with_suffix(""), True)
+                    for current_base in dict.fromkeys((*roots["jobs"], str(base_path))):
+                        try:
+                            for job_path in Path(current_base).glob("*.json"):
+                                folder = job_path.with_suffix("")
+                                if folder not in job_folders:
+                                    # A new/unreadable head since enumeration is
+                                    # current unknown work, not an orphan grant.
+                                    shared_busy = keep_sources = True
+                                    job_folders[folder] = True
+                        except OSError:
+                            shared_busy = keep_sources = True
                     try:
                         folders = list(base_path.iterdir())
                     except OSError:

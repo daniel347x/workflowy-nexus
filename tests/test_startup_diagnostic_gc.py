@@ -240,3 +240,33 @@ def test_root_precedence_relative_override_and_test_seam(roots, monkeypatch, tmp
     assert result["logs"][0] == str(tmp_path / "relative-logs")
     assert result["refresh"][0] == roots["refresh"][0]
     assert not (tmp_path / "isolation").exists()
+
+
+def test_new_current_record_after_enumeration_pins_shared_diagnostics(roots, monkeypatch):
+    base = roots["jobs"][0]
+    shared = seed(Path(base) / "file_refresh/reconcile_debug.log")
+    read = srv._read_carto_history_candidates
+    inserted = False
+    def enumerate_then_start(directory):
+        nonlocal inserted
+        result = read(directory)
+        if str(directory) == base and not inserted:
+            inserted = True
+            job(base, "future_active_status", jid="new-current")
+        return result
+    monkeypatch.setattr(srv, "_read_carto_history_candidates", enumerate_then_start)
+    bp.gc_logs()
+    assert inserted and shared.exists()
+
+
+def test_unreadable_other_job_root_does_not_abort_unrelated_orphan_diagnostics(roots, monkeypatch):
+    trace = seed(Path(roots["jobs"][0]) / "orphan/file_refresh/run.reconcile_debug.log")
+    central = seed(Path(roots["logs"][0]) / "workflowy-mcp-server-111.log")
+    read = srv._read_carto_history_candidates
+    def unreadable(directory):
+        if str(directory) == roots["jobs"][1]:
+            raise PermissionError("unreadable historical job root")
+        return read(directory)
+    monkeypatch.setattr(srv, "_read_carto_history_candidates", unreadable)
+    bp.gc_logs()
+    assert not trace.exists() and not central.exists()

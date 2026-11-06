@@ -1331,7 +1331,7 @@ BASE_PINS = {
     "server:algorithm:_delete_carto_job_json_if_unclaimed_locked": "48f2f0a2cb57abff448b5da979bd6812f134543e9bcb6026daa60a43e5766836",
     "server:algorithm:_finalize_carto_task": "8385bcf2cff6a4484f3af6b801153c133679b3fcfae07f27748f26685f691859",
     "server:algorithm:_find_carto_job_on_disk": "86bb6053fcd7b299a220b540bb6335d51e1a5e17809d4c658a100151584d623c",
-    "server:algorithm:_gc_carto_jobs": "d5bb9cda6c5abddb5794d45b1123c8c5014072fd23c3512edeb0330a47e39745",
+    "server:algorithm:_gc_carto_jobs": "3f68960f188633d6c1b6bc9a63a6851ba8eddefc9c62c684444689b231d53629",
     "server:algorithm:_handle_carto_job_detail": "8b4df1a059939f2829cd8b86fbd67900e1c56b191164e5b2c02dcb8d76d45610",
     "server:algorithm:_read_and_mark_abandoned_carto_tasks": "aad32c28536ebc5ffc9268aec9d9bec5646e89ffe6b40ca76a507f2354efe6da",
     "server:algorithm:_read_carto_history_candidates": "d02e69f1e9c19c3fb63275209c0f3c7d7393467991265f092f03bbc4d90156fa",
