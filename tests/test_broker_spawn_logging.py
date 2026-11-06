@@ -179,12 +179,14 @@ def test_repeat_install_reconfigure_debug_and_format_failure(capture):
 
 def test_resolved_config_debug_and_configuration_output_is_captured(capture, monkeypatch):
     from workflowy_mcp import config
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
 
     def resolved():
         print("Configuration diagnostic marker")
-        return SimpleNamespace(log_level="DEBUG")
+        return {"LOG_LEVEL": "DEBUG"}, {}
 
-    monkeypatch.setattr(config, "get_server_config", resolved)
+    monkeypatch.setattr(config, "_CONFIG_CACHE", None)
+    monkeypatch.setattr(config, "_discover_raw_config", resolved)
     owner = capture.start()
     logging.debug("Resolved DEBUG marker")
     owner.activate(winner=True)
@@ -200,6 +202,39 @@ def test_unknown_custom_logging_level_reaches_policy_without_a_threshold(capture
     assert capture.canonical.read_text().count("Unknown custom level marker") == 1
     assert policy.output_snapshot()["totals"] == {
         "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
+
+
+@pytest.mark.parametrize("values,environment,debug", [
+    ({}, None, False), ({"log_level": " debug "}, None, True),
+    ({"LOG_LEVEL": "DEBUG"}, "INFO", False)])
+def test_broker_level_resolution_does_not_require_server_credentials(
+        capture, monkeypatch, tmp_path, values, environment, debug):
+    from workflowy_mcp import config
+
+    monkeypatch.setattr(config, "_CONFIG_CACHE", None)
+    monkeypatch.delenv("WORKFLOWY_API_KEY", raising=False)
+    path = tmp_path / "broker-level.json"
+    path.write_text(json.dumps(values))
+    monkeypatch.setenv("WORKFLOWY_NEXUS_CONFIG", str(path))
+    if environment is None:
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("LOG_LEVEL", environment)
+    owner = capture.start()
+    assert owner.snapshot()["write_failures"] == 0, (
+        "Resolving the broker's existing log level must not validate daemon API credentials")
+    assert policy.output_snapshot()["debug_enabled"] is debug
+
+
+def test_broker_reuses_cached_resolved_level_without_reloading(capture, monkeypatch):
+    from workflowy_mcp import config
+
+    monkeypatch.setattr(config, "_CONFIG_CACHE", SimpleNamespace(log_level="DEBUG"))
+    monkeypatch.setattr(config, "_discover_raw_config",
+                        lambda: pytest.fail("An already resolved level was reloaded"))
+    owner = capture.start()
+    assert owner.snapshot()["write_failures"] == 0
+    assert policy.output_snapshot()["debug_enabled"] is True
 
 
 @pytest.mark.parametrize("fault", ["disabled", "directory", "open", "write", "bind", "config", "handler"])
@@ -233,7 +268,8 @@ def test_faults_never_restore_console_or_block_output_owner(capture, monkeypatch
     elif fault == "handler":
         monkeypatch.setattr(output, "BrokerLogHandler", failed)
     else:
-        monkeypatch.setattr(config, "get_server_config", failed)
+        monkeypatch.setattr(config, "_CONFIG_CACHE", None)
+        monkeypatch.setattr(config, "_discover_raw_config", failed)
     owner = capture.start() if fault == "config" else capture.start(log_level="INFO")
     broker._log("Fault-path operational marker")
     print("Fault-path raw marker")

@@ -365,10 +365,10 @@ def emit_broker_event(message, frame):
 #   role=explicit broker Python diagnostic initialization,
 #   slice_labels=ra-logging,nexus--broker,
 #   kind=ast,
-#   comment=Binds the real shared policy once and adopts Python streams and logging into the same startup owner without a severity threshold; resolved DEBUG is reused and unknown records stay visible while faults never gate the listener or restore a console sink.,
+#   comment=Binds the real shared policy once and adopts Python diagnostics without a severity threshold; reuses existing config discovery precedence and level normalization without demanding daemon credentials while faults never gate the listener or restore a console sink.,
 # ]
 def install_broker_output(*, log_level=None):
-    """Bind after WSL refusal; policy alone gates DEBUG, not logger thresholds."""
+    """Bind after WSL refusal; resolve DEBUG without full daemon validation."""
     global _owner
     with _install_lock:
         if _owner is not None:
@@ -398,9 +398,15 @@ def install_broker_output(*, log_level=None):
             owner.initialization_fault(error)
         try:
             if log_level is None:
-                from .config import get_server_config
+                from . import config
 
-                log_level = get_server_config().log_level
+                if config._CONFIG_CACHE is not None:
+                    log_level = config._CONFIG_CACHE.log_level
+                else:
+                    raw, _metadata = config._discover_raw_config()
+                    resolved = config._merge_env_overrides(raw)
+                    log_level = config.ServerConfig.validate_log_level(
+                        resolved.get("LOG_LEVEL", resolved.get("log_level", "INFO")))
             policy._set_debug_from_log_level(log_level)
         except Exception as error:
             owner.initialization_fault(error)
