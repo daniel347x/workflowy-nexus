@@ -399,6 +399,15 @@ a static-CRT exclusion or native DLL finalizer witness. The loaded-image import
 inventory discloses available console APIs and dynamic lookup; it cannot by
 itself prove that no extension executes them.
 
+`tests/test_windows_launch_replacement.py::test_windows_native_shim_replacement`
+uses the same contained custody rig for actual native shim negotiation and
+replacement from its own private venv while `selected.json` deliberately remains
+older. Accepted fixture child, finalizer and delivery holds precede natural old
+interpreter exit, successor refresh and protocol replies. Both file-byte and
+console oracles remain separate. Its two pinned source overlays and borrowed
+dependencies are not a real installed-release proof, semantic Cartographer
+workload, real WSL client run or integrated cold/GC measurement.
+
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
 `%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console

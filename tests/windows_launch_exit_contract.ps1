@@ -1,7 +1,7 @@
 <# TEST ONLY. Actual Start/shim exit handles with a live unrelated descendant.
    All helpers inherit the shared unlimited custody job/non-visible station.
    No real-WMI construction or product launch behavior changes in this cell. #>
-param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph')][string]$Mode,
+param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph','replacement')][string]$Mode,
     [string]$EarlyCases='help,arguments,daemon-import,server-import',
     [ValidateSet('hold-start','hold-shim','plants','crt')][string]$GraphCase='hold-start')
 $ErrorActionPreference='Stop'
@@ -99,7 +99,7 @@ try {
     $null=New-Item -ItemType Directory -Force -Path $dist
     [IO.File]::WriteAllText((Join-Path $dist 'METADATA'),"Metadata-Version: 2.1`nName: workflowy-nexus-mcp-tools`nVersion: 1.0.1`n")
     [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'),'{}')
-    foreach($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_launch_exit_fixture.py','windows_launch_file_fixture.py','windows_launch_graph_fixture.py')) {
+    foreach($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_launch_exit_fixture.py','windows_launch_file_fixture.py','windows_launch_graph_fixture.py','windows_launch_replacement_fixture.py')) {
         Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
     }
     $venvJson=$venv|ConvertTo-Json -Compress
@@ -114,6 +114,14 @@ try {
         python_runtime_path=$identity.base_prefix;python_version=$identity.python;requirements_lock='fixture';requirements_sha256=('0'*64)}
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($record|ConvertTo-Json))
     $env:D2_EXIT_CASE_ROOT=$Scratch;$env:D2_EXIT_MODE=$Mode
+    if($Mode -eq 'replacement') {
+        $helper=Join-Path $SourceRoot 'tests\windows_launch_replacement_contract.ps1'
+        Write-NexusFixtureArtifact $helper 'replacement-controller-before-execution'
+        . $helper
+        Invoke-NexusLaunchReplacement $python $venv $overlay $deploymentRoot $dependencySite
+        $exitCode=0
+        return
+    }
     if($Mode -eq 'graph') {
         $helper=Join-Path $SourceRoot 'tests\windows_launch_graph_contract.ps1'
         Write-NexusFixtureArtifact $helper 'graph-controller-before-execution'
