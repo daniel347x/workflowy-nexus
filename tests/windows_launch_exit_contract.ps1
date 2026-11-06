@@ -1,7 +1,7 @@
 <# TEST ONLY. Actual Start/shim exit handles with a live unrelated descendant.
    All helpers inherit the shared unlimited custody job/non-visible station.
    No real-WMI construction or product launch behavior changes in this cell. #>
-param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio')][string]$Mode)
+param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early')][string]$Mode)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -38,6 +38,7 @@ function Update-ExitTargets {
         Assert (($record.uoi_flags -band 1) -eq 0) 'actual target station is visible'
         $row=@{pid=[int]$early.pid;handle=$handle;creation_filetime=$record.creation_filetime;image=$record.executable;
             actual_handle_observation=$true;exit_code=$null;post_exit_file_released=$false}
+        if($Mode -eq 'early'){$row.early_case=$early.early_case}
         $targets.Add($row)
         Write-NexusFixtureRecord (Join-Path $Scratch 'target-custody.jsonl') @{
             pid=$row.pid;creation_filetime=$row.creation_filetime;image=$row.image;before_server_import=$true;
@@ -109,7 +110,7 @@ try {
         python_runtime_path=$identity.base_prefix;python_version=$identity.python;requirements_lock='fixture';requirements_sha256=('0'*64)}
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($record|ConvertTo-Json))
     $env:D2_EXIT_CASE_ROOT=$Scratch;$env:D2_EXIT_MODE=$Mode
-    if($Mode -ne 'stdio') {
+    if($Mode -notin @('stdio','early')) {
         $holder=Start-NexusHiddenFixtureProcess -Executable $python -Arguments @('-I','-c','from windows_launch_exit_fixture import guard_holder; guard_holder()') -WorkingDirectory $venv -Scratch $Scratch -Phase 'guard-holder'
         Await-ExitFile (Join-Path $Scratch 'guard-ready.json')
     } else {[IO.File]::WriteAllText((Join-Path $Scratch 'release-guard'),'full stdio has no competing guard holder')}
@@ -136,15 +137,17 @@ exit `$LASTEXITCODE
         $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) -WorkingDirectory $venv -Scratch $Scratch -Phase 'start-caller'
     } elseif($Mode -eq 'shim') {
         $caller=Start-NexusHiddenFixtureProcess -Executable $python -Arguments @('-I','-c','from windows_launch_exit_fixture import shim_driver; shim_driver()') -WorkingDirectory $venv -Scratch $Scratch -Phase 'shim-driver'
-    } else {
+    } elseif($Mode -eq 'stdio') {
         $caller=Start-NexusHiddenFixtureProcess -Executable $python -Arguments @('-I','-c',"from windows_launch_exit_fixture import shim_driver; shim_driver('stdio')") -WorkingDirectory $venv -Scratch $Scratch -Phase 'stdio-driver'
+    } else {
+        $caller=Start-NexusHiddenFixtureProcess -Executable $python -Arguments @('-I','-c','from windows_launch_exit_fixture import early_driver; early_driver()') -WorkingDirectory $venv -Scratch $Scratch -Phase 'early-driver'
     }
     $callerHandle=$global:NexusFixtureOwnedHandles[[int]$caller.pid]
     $holderHandle=if($holder){$global:NexusFixtureOwnedHandles[[int]$holder.pid]}else{[IntPtr]::Zero}
     $timer=[Diagnostics.Stopwatch]::StartNew();$firstChecked=$false
     while($true) {
         Update-ExitTargets
-        if($Mode -ne 'stdio' -and $targets.Count -gt 0 -and -not $firstChecked -and [NexusFixtureNative]::WaitForSingleObject($targets[0].handle,0) -eq 0) {
+        if($Mode -notin @('stdio','early') -and $targets.Count -gt 0 -and -not $firstChecked -and [NexusFixtureNative]::WaitForSingleObject($targets[0].handle,0) -eq 0) {
             $first=$targets[0];$first.exit_code=Read-ExitCode $first.handle
             Assert ($first.exit_code -eq 75) 'real guard-busy target did not exit 75'
             $heldFile=Get-ChildItem -LiteralPath $Scratch -Filter 'held-*.json' -File|Select-Object -First 1
@@ -168,7 +171,7 @@ exit `$LASTEXITCODE
     }
     # A fast public Start can finish between loop turns. Retain its already-open
     # target handle and perform the same observation before releasing anything.
-    if($Mode -ne 'stdio' -and -not $firstChecked) {throw 'caller completed before the actual busy-exit/held-descendant witness'}
+    if($Mode -notin @('stdio','early') -and -not $firstChecked) {throw 'caller completed before the actual busy-exit/held-descendant witness'}
     $callerCode=Read-ExitCode $callerHandle
     [IO.File]::WriteAllText((Join-Path $Scratch 'caller-exit.json'),(@{
         pid=$caller.pid;creation_filetime=$caller.creation_filetime;image=$caller.executable;
@@ -193,6 +196,9 @@ exit `$LASTEXITCODE
         Assert ($targets.Count -eq 1) 'full stdio did not retain exactly one actual interpreter'
         $targets[0].exit_code=Read-ExitCode $targets[0].handle
         Assert ($targets[0].exit_code -eq 0) 'full stdio did not exit naturally on protocol EOF'
+    } elseif($Mode -eq 'early') {
+        Assert ($targets.Count -eq 4) 'early-entry table is incomplete'
+        foreach($target in $targets){$target.exit_code=Read-ExitCode $target.handle}
     }
     foreach($target in $targets) {
         if($Mode -eq 'stdio'){continue}
@@ -204,7 +210,7 @@ exit `$LASTEXITCODE
     }
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-guard'),'ordinary fixture holder exit')
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-held'),'actual exit and protocol observations complete')
-    if($Mode -ne 'stdio') {
+    if($Mode -notin @('stdio','early')) {
         Assert ([NexusFixtureNative]::WaitForSingleObject($held,10000) -eq 0) 'held descendant failed ordinary release'
         Assert ([NexusFixtureNative]::WaitForSingleObject($holderHandle,10000) -eq 0) 'guard holder failed ordinary release'
     }
@@ -214,7 +220,7 @@ exit `$LASTEXITCODE
     [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'),(@{
         schema=1;mode=$Mode;identity_kind='private-source-overlay-not-installed-revision';targets=$rows;
         caller_pid=$caller.pid;caller_exit_code=$callerCode;shim_observed_75=$shimObserved;
-        held_exit_code=$(if($Mode -ne 'stdio'){Read-ExitCode $held}else{$null});guard_holder_exit_code=$(if($Mode -ne 'stdio'){Read-ExitCode $holderHandle}else{$null});
+        held_exit_code=$(if($Mode -notin @('stdio','early')){Read-ExitCode $held}else{$null});guard_holder_exit_code=$(if($Mode -notin @('stdio','early')){Read-ExitCode $holderHandle}else{$null});
         dependency_identity=$identity;windows=$windows;includes_invisible_windows=$true;
         product_launch_unchanged=$true;protected_source_unchanged=$true}|ConvertTo-Json -Depth 20))
     $exitCode=0

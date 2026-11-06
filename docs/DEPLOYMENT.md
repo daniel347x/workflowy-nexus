@@ -347,6 +347,11 @@ separately. This focused fixture is not the real WSL workload or a full exit tab
 drive the explicit full-stdio entry, checking protocol-only stdout, no HTTP
 output adoption and the actual interpreter's normal EOF exit. Existing standalone
 stderr/file logging remains distinct from HTTP canonical capture.
+`test_windows_native_early_entry_exits` separately observes native help, malformed
+arguments and injected daemon/server import failures on the real package entry.
+It distinguishes pre-adoption output from post-adoption failure and records the
+actual interpreter's code and file tail; it does not substitute for the remaining
+lifespan, storage-fault, occupied-port or full workload exit cases.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

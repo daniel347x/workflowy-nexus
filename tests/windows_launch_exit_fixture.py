@@ -38,6 +38,7 @@ def late_output(case):
     os.write(2, f"U02-EXIT-LATE:{os.getpid()}\n".encode())
     write_json(case / f"late-{os.getpid()}.json", {
         "pid": os.getpid(), "entered": True,
+        "http_owner_present": _owner is not None,
         "managed_retired": _owner is not None and _owner._finalized and not _owner.file_thread.is_alive(),
         **native_console_placement(),
     })
@@ -80,10 +81,10 @@ def observe_poll():
 #   role=install: private actual-interpreter exit and protocol fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Records inherited HTTP append files or unchanged full-stdio protocol pipes and both console oracles before imports then awaits exact-handle custody; real guard contention yields exit 75 beside a held unrelated descendant while full stdio never adopts an HTTP owner; external upstream hooks and poll observations do not replace product results.,
+#   comment=Records inherited append files for HTTP and early entry failures or unchanged full-stdio protocol pipes plus both console oracles before imports and exact-handle custody; real contention yields exit 75 beside a held descendant while early and protocol cases retain their actual adoption boundaries; test observations never replace product results.,
 # ]
 def install():
-    """Observe HTTP exit custody or full-stdio isolation before app imports."""
+    """Observe HTTP, early-entry or full-stdio custody before app imports."""
     global _installed_pid
     if _installed_pid == os.getpid():
         return
@@ -92,7 +93,8 @@ def install():
         observe_poll()
     http = "http" in sys.argv
     full_stdio = "stdio" in sys.argv
-    if not http and not full_stdio:
+    early_entry = os.environ.get('D2_EXIT_MODE') == 'early' and sys.argv[0] == '-m'
+    if not http and not full_stdio and not early_entry:
         return
     import importlib.abc
     import importlib.machinery
@@ -106,8 +108,9 @@ def install():
            "prefix": sys.prefix, "cwd": os.getcwd(), "python": sys.version,
            "server_imported": "workflowy_mcp.server" in sys.modules,
            "output_imported": "workflowy_mcp.daemon_output" in sys.modules,
-           "transport": "http" if http else "stdio", **native_console_placement()}
-    if http:
+           "transport": "entry" if early_entry else "http" if http else "stdio",
+           "early_case": os.environ.get('D2_EARLY_CASE'), **native_console_placement()}
+    if http or early_entry:
         row.update(file_graph())
     else:
         from windows_fixture_runtime import native_output_inventory
@@ -116,13 +119,13 @@ def install():
         row.update(std_handles=inventory['std_handles'], streams=inventory['streams'], inventory=inventory_name)
     write_json(case / f"target-{os.getpid()}.ready.json", row)
     await_file(case / f"target-{os.getpid()}.go")
-    if http:
+    if http or early_entry:
         os.write(1, f"U02-EXIT-FIRST-OUT:{os.getpid()}\n".encode())
         os.write(2, f"U02-EXIT-FIRST-ERR:{os.getpid()}\n".encode())
         atexit.register(late_output, case)
     else:
         atexit.register(stdio_final, case)
-    if http and not (case / "release-guard").exists():
+    if http and not early_entry and not (case / "release-guard").exists():
         # This is an unrelated fixture child, not accepted product work. It
         # remains alive past the actual failing interpreter's exit. The real
         # base is detached; explicit NUL slots and close_fds exclude daemon logs.
@@ -142,6 +145,10 @@ def install():
             return self.wrapped.create_module(spec)
 
         def exec_module(self, module):
+            fault = os.environ.get('D2_EARLY_CASE') if early_entry else None
+            if (fault == 'daemon-import' and self.fullname == 'workflowy_mcp.daemon') or (
+                    fault == 'server-import' and self.fullname == 'workflowy_mcp.server'):
+                raise ImportError('U02-EARLY-FAULT-' + fault)
             self.wrapped.exec_module(module)
             if self.fullname == "workflowy_mcp.daemon_output":
                 original = module.install_daemon_output
@@ -163,7 +170,10 @@ def install():
 
     class Finder:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname not in {"workflowy_mcp.daemon_output", "workflowy_mcp.server"}:
+            names = {"workflowy_mcp.daemon_output", "workflowy_mcp.server"}
+            if early_entry and os.environ.get('D2_EARLY_CASE') == 'daemon-import':
+                names.add('workflowy_mcp.daemon')
+            if fullname not in names:
                 return None
             spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
             spec.loader = Loader(spec.loader, fullname)
@@ -172,6 +182,40 @@ def install():
             return spec
 
     sys.meta_path.insert(0, Finder())
+
+
+# @beacon[
+#   id=windows-launch-exit@early-driver,
+#   role=early_driver: native early-entry exit cases,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Uses the actual ctypes binding and real package entry for help argument failure and pre/post-adoption import faults; only the named import failures are injected while exact interpreter handles codes files and entered finalization remain native facts.,
+# ]
+def early_driver():
+    """Real binding/entry/OS exits; only named import failures are injected."""
+    from workflowy_mcp.daemon_launch import launch_daemon
+    case = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    selections = [('help', ['--help'], 0), ('arguments', ['--u02-invalid-argument'], 2),
+                  ('daemon-import', ['--transport', 'http'], 1),
+                  ('server-import', ['--transport', 'http'], 1)]
+    results = []
+    for name, arguments, expected in selections:
+        argv = [sys.executable, '-m', 'workflowy_mcp', *arguments]
+        child = launch_daemon(sys._base_executable, sys.executable, argv,
+            env={**os.environ, 'D2_EARLY_CASE': name})
+        try:
+            deadline = time.monotonic() + 120
+            while (code := child.poll()) is None:
+                if time.monotonic() >= deadline:
+                    raise AssertionError('early-entry fixture observation budget exceeded')
+                time.sleep(.02)
+            results.append({'case': name, 'pid': child.pid, 'argv': argv, 'expected_exit': expected,
+                'actual_exit': code, 'actual_process_handle': child._process,
+                'path': child.log_path, 'logging_error': child.logging_error})
+            write_json(case / 'early-results.json', results)
+            assert code == expected, results[-1]
+        finally:
+            child.close()
 
 
 def guard_holder():
@@ -386,6 +430,48 @@ def verify_stdio_case(root):
         'legacy_file_routes_unchanged': [{'path': path.name, 'bytes': len(path.read_bytes()),
             'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
             for path in sorted((root / 'logs').glob('workflowy-mcp-server-*.log'))]}
+
+
+def verify_early_case(root):
+    """Exact current early-exit dispositions, not a complete exit table."""
+    result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
+    assert result['mode'] == 'early' and result['caller_exit_code'] == 0
+    expected = {'help': (0, b'usage: workflowy-mcp', False),
+        'arguments': (2, b'error: unrecognized arguments: --u02-invalid-argument', False),
+        'daemon-import': (1, b'ImportError: U02-EARLY-FAULT-daemon-import', False),
+        'server-import': (1, b'ImportError: U02-EARLY-FAULT-server-import', True)}
+    assert len(result['targets']) == len(expected)
+    actual = {row['early_case']: row for row in result['targets']}
+    assert set(actual) == set(expected)
+    launch_rows = json.loads((root / 'early-results.json').read_text())
+    assert {row['case'] for row in launch_rows} == set(expected)
+    totals = []
+    for name, (code, diagnostic, adopted) in expected.items():
+        target = actual[name]
+        pid = target['pid']
+        assert target['exit_code'] == code and target['actual_handle_observation']
+        launch = next(row for row in launch_rows if row['case'] == name)
+        assert launch['pid'] == pid and launch['actual_exit'] == code and launch['actual_process_handle']
+        assert not launch['logging_error'] and target['post_exit_file_released']
+        early = json.loads((root / f'target-{pid}.ready.json').read_text())
+        assert early['console_oracles']['no_console'] and not early['server_imported'] and not early['output_imported']
+        channels = early['channels']
+        assert channels['stdout']['file_id_hex'] == channels['stderr']['file_id_hex']
+        assert all(row['granted_access'] & 4 and not row['granted_access'] & 2 for row in channels.values())
+        assert early['read_lifetime_handles'] and early['delete_file_error'] == 32
+        late = json.loads((root / f'late-{pid}.json').read_text())
+        assert late['entered'] and late['console_oracles']['no_console']
+        assert late['http_owner_present'] == adopted and late['managed_retired'] == adopted
+        assert (root / f'adopted-{pid}.json').exists() == adopted
+        data = (root / f'canonical-{pid}.bin').read_bytes()
+        assert data.count(diagnostic) == 1, (name, diagnostic, data)
+        for marker in (f'U02-EXIT-FIRST-OUT:{pid}\n', f'U02-EXIT-FIRST-ERR:{pid}\n', f'U02-EXIT-LATE:{pid}\n'):
+            assert data.count(marker.encode()) == 1
+        totals.append({'case': name, 'pid': pid, 'expected_exit': code, 'actual_exit': target['exit_code'],
+            'bytes': len(data), 'physical_lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
+            'diagnostic': diagnostic.decode(), 'diagnostic_expected': 1, 'diagnostic_actual': data.count(diagnostic),
+            'http_adopted': adopted})
+    return {'cases': totals}
 
 
 if __name__ == "__main__":

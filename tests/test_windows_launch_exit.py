@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_exit_fixture import verify_exit_case, verify_stdio_case
+from windows_launch_exit_fixture import verify_exit_case, verify_stdio_case, verify_early_case
 
 
 def synthetic_case(root, mode="start"):
@@ -176,6 +176,67 @@ def test_full_stdio_oracle_rejects_protocol_and_exit_corruptions(tmp_path, fault
         verify_stdio_case(tmp_path)
 
 
+def synthetic_early_case(root):
+    cases = [('help', 0, b'usage: workflowy-mcp', False),
+        ('arguments', 2, b'error: unrecognized arguments: --u02-invalid-argument', False),
+        ('daemon-import', 1, b'ImportError: U02-EARLY-FAULT-daemon-import', False),
+        ('server-import', 1, b'ImportError: U02-EARLY-FAULT-server-import', True)]
+    targets, launches = [], []
+    for pid, (name, code, diagnostic, adopted) in enumerate(cases, 10):
+        targets.append({'pid': pid, 'early_case': name, 'exit_code': code,
+            'actual_handle_observation': True, 'post_exit_file_released': True})
+        launches.append({'case': name, 'pid': pid, 'actual_exit': code,
+            'actual_process_handle': 100 + pid, 'logging_error': None})
+        (root / f'target-{pid}.ready.json').write_text(json.dumps({'console_oracles': {'no_console': True},
+            'server_imported': False, 'output_imported': False, 'read_lifetime_handles': [3], 'delete_file_error': 32,
+            'channels': {'stdout': {'file_id_hex': 'file', 'granted_access': 4},
+                         'stderr': {'file_id_hex': 'file', 'granted_access': 4}}}))
+        (root / f'late-{pid}.json').write_text(json.dumps({'entered': True, 'console_oracles': {'no_console': True},
+            'http_owner_present': adopted, 'managed_retired': adopted}))
+        if adopted:
+            (root / f'adopted-{pid}.json').write_text('{}')
+        data = f'U02-EXIT-FIRST-OUT:{pid}\nU02-EXIT-FIRST-ERR:{pid}\nU02-EXIT-LATE:{pid}\n'.encode() + diagnostic + b'\n'
+        (root / f'canonical-{pid}.bin').write_bytes(data)
+    (root / 'early-results.json').write_text(json.dumps(launches))
+    (root / 'result.json').write_text(json.dumps({'mode': 'early', 'caller_exit_code': 0, 'targets': targets}))
+
+
+def test_early_exit_oracle_closes_only_the_four_named_cases(tmp_path):
+    synthetic_early_case(tmp_path)
+    rows = verify_early_case(tmp_path)['cases']
+    assert [row['actual_exit'] for row in rows] == [0, 2, 1, 1]
+
+
+@pytest.mark.parametrize('fault', ['wrong-code', 'missing-diagnostic', 'duplicate-diagnostic',
+    'pre-adopted', 'post-not-retired', 'lost-case', 'fake-handle', 'overwrite-right'])
+def test_early_exit_oracle_rejects_independent_corruptions(tmp_path, fault):
+    synthetic_early_case(tmp_path)
+    if fault == 'wrong-code' or fault == 'lost-case':
+        path = tmp_path / 'result.json';value = json.loads(path.read_text())
+        if fault == 'wrong-code':
+            value['targets'][0]['exit_code'] = 2
+        else:
+            value['targets'].pop()
+        path.write_text(json.dumps(value))
+    elif fault in {'missing-diagnostic', 'duplicate-diagnostic'}:
+        path = tmp_path / 'canonical-12.bin';raw = path.read_bytes()
+        marker = b'ImportError: U02-EARLY-FAULT-daemon-import'
+        path.write_bytes(raw.replace(marker, b'' if fault == 'missing-diagnostic' else marker * 2))
+    elif fault in {'pre-adopted', 'post-not-retired'}:
+        path = tmp_path / ('late-10.json' if fault == 'pre-adopted' else 'late-13.json')
+        value = json.loads(path.read_text())
+        value['http_owner_present' if fault == 'pre-adopted' else 'managed_retired'] = fault == 'pre-adopted'
+        path.write_text(json.dumps(value))
+    elif fault == 'fake-handle':
+        path = tmp_path / 'early-results.json';value = json.loads(path.read_text())
+        value[0]['actual_process_handle'] = None;path.write_text(json.dumps(value))
+    else:
+        path = tmp_path / 'target-10.ready.json';value = json.loads(path.read_text())
+        value['channels']['stdout']['granted_access'] |= 2;path.write_text(json.dumps(value))
+    with pytest.raises(AssertionError):
+        verify_early_case(tmp_path)
+
+
 # @beacon[
 #   id=windows-launch-exit@native-busy-proof,
 #   role=test_windows_actual_start_and_shim_busy_exit: actual own-process exit and protocol proof,
@@ -233,3 +294,27 @@ def test_windows_full_stdio_protocol_isolation():
     oracle = verify_stdio_case(scratch)
     (scratch / 'independent-stdio-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual full-stdio protocol evidence: {scratch}')
+
+
+# @beacon[
+#   id=windows-launch-exit@native-early-exits,
+#   role=test_windows_native_early_entry_exits: actual pre-run exit rows,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs the real binding and package entry through native help bad arguments and injected pre/post-adoption import failures; retains actual interpreter handles exit codes canonical bytes two console oracles entered late callbacks and post-exit file release without changing protected source or normal product flags.,
+# ]
+def test_windows_native_early_entry_exits():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('early-entry-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'early'], budget=300)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_early_case(scratch)
+    (scratch / 'independent-early-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual early-entry exit evidence: {scratch}')
