@@ -14,9 +14,9 @@ function Invoke-NexusLaunchFileCases([object]$Module,[string]$Python,[string]$Ba
         @('ownedHandles.Add(threadHandle);',
           'ownedHandles.Add(threadHandle); NexusLaunchFileProbe.Report("created", processInfo.dwProcessId, processHandle, threadHandle, logPath);'),
         @('IntPtr lifetime = NativeMethods.CreateFileW(logPath,',
-          'NexusLaunchFileProbe.Report("lifetime", processInfo.dwProcessId, processHandle, threadHandle, logPath);'+"`n"+'                    IntPtr lifetime = NativeMethods.CreateFileW(logPath,'),
+          'NexusLaunchFileProbe.Report("lifetime", processInfo.dwProcessId, processHandle, threadHandle, logPath); IntPtr lifetime = NativeMethods.CreateFileW(logPath,'),
         @('uint resumeResult = NativeMethods.ResumeThread(threadHandle);',
-          'NexusLaunchFileProbe.Report("resume", processInfo.dwProcessId, processHandle, threadHandle, logPath);'+"`n"+'                uint resumeResult = NativeMethods.ResumeThread(threadHandle);'))
+          'NexusLaunchFileProbe.Report("resume", processInfo.dwProcessId, processHandle, threadHandle, logPath); uint resumeResult = NativeMethods.ResumeThread(threadHandle);'))
     foreach($seam in $seams) {
         Assert ([regex]::Matches($observed,[regex]::Escape($seam[0])).Count -eq 1) ('exact native observation seam is unavailable: '+$seam[0])
         $observed=$observed.Replace($seam[0],$seam[1])
