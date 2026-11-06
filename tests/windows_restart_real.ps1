@@ -3,7 +3,7 @@
    config, process and listener belongs to this isolated test directory. #>
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
-    [switch]$ProductionLaunch)
+    [switch]$ProductionLaunch, [switch]$SemanticQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -90,6 +90,7 @@ try {
     $env:PYTHONDONTWRITEBYTECODE = '1'
     if($OutputCensus){$env:D2_OUTPUT_CENSUS='1'}else{$env:D2_OUTPUT_CENSUS=$null}
     $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
+    $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
     }
@@ -153,14 +154,14 @@ try {
         $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
         # pywin32's own .pth must run as well; a raw sys.path entry misses its
         # DLL/import setup. Disable bytecode writes before borrowing packages.
-        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py')) {
+        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py')) {
             Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
         }
         $overlayJson = $overlay | ConvertTo-Json -Compress
         [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth'),
             "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$overlayJson); import windows_fixture_runtime; windows_fixture_runtime.install()`nimport site; site.addsitedir($dependencySite)`n")
         Write-NexusFixtureArtifact (Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth') "bootstrap-$letter"
-        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','workflowy_mcp\_build_identity.py')) {
+        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py','workflowy_mcp\_build_identity.py')) {
             Write-NexusFixtureArtifact (Join-Path $overlay $artifact) "overlay-$letter"
         }
         # The runner tree cannot by itself pin a generated native overlay.
@@ -204,6 +205,7 @@ try {
         $prepared=Invoke-NexusHiddenFixturePython -Executable $records['a'].interpreter -Arguments @('-I','-c',
             "import json,windows_fixture_cache; print(json.dumps(windows_fixture_cache.prepare($snapshotJson)))") -Scratch $Scratch -Phase 'cache-prepare'
         [IO.File]::WriteAllText((Join-Path $Scratch 'cache-preparation.json'),$prepared)
+        if($SemanticQualification){Write-NexusFixtureArtifact (Join-Path $Scratch 'semantic-input.py') 'semantic-parser-input-before-execution'}
     }
     $oldStarted=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
     Write-FixtureState 'cold-launch-start.json' @{qpc=[Diagnostics.Stopwatch]::GetTimestamp();frequency=[Diagnostics.Stopwatch]::Frequency;wall=$oldStarted;includes_binding_compile_file_pid_resume=$ProductionLaunch}
@@ -316,6 +318,7 @@ try {
     Write-Output $_.ScriptStackTrace
 } finally {
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'), 'release')
+    if($SemanticQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'semantic-release-finalizer'),'ordinary failed-test cleanup release')}
     # Fixture cleanup only. Ask the exact observed daemon to drain, then wait
     # on its OS handle. On a test fault, stop only our observed/owned PIDs.
     try {
@@ -358,6 +361,7 @@ try {
             Write-NexusFixtureRecord (Join-Path $Scratch 'actual-interpreter-exits.jsonl') @{
                 pid=$process.Id;exited=$process.HasExited;exit_code=$(if($process.HasExited){$process.ExitCode}else{$null});
                 creation_filetime=$(if($identity){$identity.creation_filetime}else{$null});image=$(if($identity){$identity.image}else{$null});
+                exit_filetime=$(if($process.HasExited){$process.ExitTime.ToUniversalTime().ToFileTimeUtc()}else{$null});
                 post_exit_delete_sharing_released=$released;release_error=$releaseError;
                 process_handle_observation=$true;observed_before_forced_fixture_cleanup=$true}
             $process.Dispose()

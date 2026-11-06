@@ -51,6 +51,11 @@ def fixture_payload(snapshot: Path, *, with_metadata=False):
     reserved = {core.upper() for node in payload["nodes"]
                 for core in re.findall(r"\[ap:([a-z0-9]+)\]", re.sub(r"<[^>]+>", "", html.unescape(str(node.get("name", "")))), re.I)}
     live, archives, descriptor = fixture_records(reserved)
+    if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+        from windows_semantic_qualification import corpus
+        semantic, descriptor['semantic'] = corpus()
+        assert not {node['id'] for node in payload['nodes']}.intersection(node['id'] for node in semantic)
+        live += semantic
     payload["nodes"] += live
     payload["_total_fetched_from_api"] = len(payload["nodes"])
     return (payload, live, archives, descriptor, wrapper.get("snapshot_timestamp")) if with_metadata else payload
@@ -61,7 +66,7 @@ def fixture_payload(snapshot: Path, *, with_metadata=False):
 #   role=prepare: private full-size saved-data fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Bootstraps the untouched saved node values plus synthetic live/archive program fixtures into private account lineage with the normal reader and archive format authority; emits source hashes counts and timing without real node content.,
+#   comment=Bootstraps unchanged saved nodes and synthetic live/archive programs plus optional nonempty semantic render fixtures into private lineage; pins the private parser input before execution and reports only source hashes counts and timing rather than real node content.,
 # ]
 def prepare(snapshot: str) -> dict:
     source = Path(snapshot)
@@ -94,6 +99,9 @@ def prepare(snapshot: str) -> dict:
         archive_bytes += len(data)
     remember_archive_folder_from_reply({"archive_folder": str(folder)})
     (Path(os.environ["D2_NATIVE_LANE"]) / "fixture-programs.json").write_text(json.dumps(descriptor, indent=2))
+    if descriptor.get('semantic'):
+        from windows_semantic_qualification import SOURCE
+        (Path(os.environ['D2_NATIVE_LANE']) / 'semantic-input.py').write_bytes(SOURCE.encode())
     return {"source_sha256": digest, "source_bytes": source.stat().st_size, "node_count": count,
             "private_snapshot": str(target), "lineage_rebound_via_legacy_bootstrap": True,
             "private_live_node_count": len(payload["nodes"]), "synthetic_live_nodes": len(live),

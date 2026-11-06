@@ -45,7 +45,7 @@ def native_sample() -> dict:
 #   role=install: test-only native socket and saved-cache witnesses,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Observes the real installed factory cleanup/detach and ASGI/QPC replies; retains tagged SSE transports and optionally pins native loaded images and output handles before server import during real WSL traffic and at drained exit while the unchanged refresh owner consumes saved private fixtures.,
+#   comment=Observes the actual loop factory cleanup ASGI/QPC replies startup gc_logs call and unchanged saved-data refresh; retains tagged SSE transports and optional native output inventories plus a native-clock held-finalizer response without changing product lifecycle or GC work.,
 # ]
 def install(server, lane: Path, snapshot: Path | None):
     """Observe private native traffic and optional output reachability inventories."""
@@ -56,10 +56,25 @@ def install(server, lane: Path, snapshot: Path | None):
     servers = weakref.WeakSet()
     started = time.time()
     refreshes = []
+    startup_gc = []
     drain_posts = []
     tagged_replies = []
     long_stream_peers = set()
     held_long_transports = []
+    from workflowy_mcp import broker_protocol
+    original_gc = broker_protocol.gc_logs
+
+    def measured_gc(*args, **kwargs):
+        record = {'started_qpc': time.perf_counter(), 'started': time.time(),
+                  'owner': original_gc.__module__ + '.' + original_gc.__qualname__}
+        startup_gc.append(record)
+        try:
+            return original_gc(*args, **kwargs)
+        finally:
+            record['completed_qpc'] = time.perf_counter()
+            record['duration_s'] = record['completed_qpc'] - record['started_qpc']
+
+    broker_protocol.gc_logs = measured_gc
     # The existing startup entry also exists at frozen fa1d372. Instrument
     # AFTER it, so a before proof measures stock cleanup rather than failing
     # merely because the new cleanup-installer symbol is absent.
@@ -169,11 +184,15 @@ def install(server, lane: Path, snapshot: Path | None):
                 if scope["method"] == "POST" and scope["path"].endswith("/_nexus/drain"):
                     drain_posts.append({"wall": time.time(), "monotonic": time.monotonic()})
                 tag = headers.get(b"x-d2-fresh-read")
+                semantic_hold = headers.get(b'x-d2-semantic-hold') == b'1'
 
                 async def measured_send(message):
                     await send(message)
                     if tag and scope["method"] == "POST" and message["type"] == "http.response.body" and not message.get("more_body"):
                         tagged_replies.append({"tag": tag.decode(), "wall": time.time(), "monotonic": time.monotonic()})
+                    if semantic_hold and message['type'] == 'http.response.body' and not message.get('more_body'):
+                        from windows_semantic_qualification import event
+                        event(lane, 'held-response', lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
 
                 return await self.app(scope, receive, measured_send)
             return await self.app(scope, receive, send)
@@ -193,7 +212,7 @@ def install(server, lane: Path, snapshot: Path | None):
         api_client_etch.fetch_nodes_export_uncached = saved_fetch
 
         async def measured_refresh(client, *args, **kwargs):
-            event = {"started": time.time()}
+            event = {"started": time.time(), 'started_qpc': time.perf_counter()}
             refreshes.append(event)
             try:
                 result = await original_refresh(client, *args, **kwargs)
@@ -202,6 +221,8 @@ def install(server, lane: Path, snapshot: Path | None):
                 return result
             finally:
                 event["completed"] = time.time()
+                event['completed_qpc'] = time.perf_counter()
+                event['duration_s'] = event['completed_qpc'] - event['started_qpc']
 
         server.WorkFlowyClient.refresh_nodes_export_cache = measured_refresh
 
@@ -215,7 +236,8 @@ def install(server, lane: Path, snapshot: Path | None):
                 "pending_dead_transports": sum(item.is_closing() and not item._called_connection_lost for item in rows),
                 "attached_transport_count": sum(len(owner._clients) for owner in servers),
                 "cache_node_count": len(cache.get("nodes", [])) if cache else 0,
-                "refreshes": refreshes, "drain_posts": drain_posts, "tagged_post_replies": tagged_replies,
+                "refreshes": refreshes, 'startup_gc': startup_gc,
+                "drain_posts": drain_posts, "tagged_post_replies": tagged_replies,
                 **native_sample()}
 
     @server.mcp.tool(name="d2_native_metrics")
@@ -234,6 +256,7 @@ def install(server, lane: Path, snapshot: Path | None):
         # No server/cache dependency during interpreter finalization.
         (lane / f"native-final-{os.getpid()}.json").write_text(json.dumps({
             "pid": os.getpid(), "sampled": time.time(), "counts": dict(counts), "refreshes": refreshes,
+            'startup_gc': startup_gc,
             "drain_posts": drain_posts, "tagged_post_replies": tagged_replies}))
 
     atexit.register(final_witness)

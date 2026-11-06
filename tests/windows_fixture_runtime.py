@@ -295,6 +295,9 @@ def _install():
     if os.environ.get("D2_OUTPUT_QUALIFICATION") and "http" in sys.argv:
         from windows_output_qualification import bootstrap
         bootstrap(scratch)
+    if os.environ.get('D2_SEMANTIC_QUALIFICATION') and 'http' in sys.argv:
+        from windows_semantic_qualification import bootstrap
+        bootstrap(scratch)
     if os.environ.get("D2_NATIVE_LANE") and "http" in sys.argv:
         # Install AFTER the normal server import finishes, never pre-import it.
         # U02 must see the actual production __main__ startup/capture ordering.

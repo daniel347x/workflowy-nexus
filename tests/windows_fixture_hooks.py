@@ -24,6 +24,9 @@ def configure(server, lane):
     if os.environ.get("D2_OUTPUT_QUALIFICATION"):
         from windows_output_qualification import configure as configure_output
         configure_output(server, lane)
+    if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+        from windows_semantic_qualification import configure as configure_semantic
+        configure_semantic(server, lane)
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:
@@ -35,6 +38,9 @@ def configure(server, lane):
                 if ctl.snapshot()["phase"] == "draining":
                     (lane / "drain-observed").write_text("draining")
                 await asyncio.sleep(0.02)
+            if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+                from windows_semantic_qualification import accepted_work
+                await accepted_work(server, lane, ctl)
             (lane / "job-completed").write_text("completed")
 
         task = ctl.spawn_admitted_child("D2-native-long-job", body())

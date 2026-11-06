@@ -172,7 +172,7 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained ownership and actual no-host Start/CIM/Restart with real WSL adapters catalogs seal and saved data; optional emitted-byte qualification proves retained file writers large real faulthandler stress source silence counters and natural interpreter exit without a console observer or substituted starter.,
+#   comment=Reuses contained actual Start/CIM/Restart and full-size saved data with real WSL adapters catalogs seal and reset SSE; optional output or nonempty semantic render/parse/finalizer modes retain separate file/console/actual-exit proofs and startup-GC/refresh timings without a substituted starter.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
@@ -215,12 +215,14 @@ def test_windows_daemon_fixes_real_wsl():
             observer_identity = clients.pid_identity(observer.pid)
             clients.write_json(path / "wsl-observer-owner.json", observer_identity)
         if observer is not None and clients.process_exited(observer_fd) and not (path / "wsl-result.json").exists():
-            if os.environ.get("D2_OUTPUT_QUALIFICATION"):
+            if os.environ.get("D2_OUTPUT_QUALIFICATION") or os.environ.get('D2_SEMANTIC_QUALIFICATION'):
                 # Preserve canonical files and let the existing coordinator
                 # drain owned work before reporting the observer's red. A
                 # failed-observer release is not a passed workload.
                 for name in ("wsl-start-restart", "release-job", "wsl-same-checked", "wsl-complete"):
                     (path / name).write_text("failed observer: ordinary owned cleanup")
+                if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+                    (path / 'semantic-release-finalizer').write_text('failed observer: ordinary owned finalizer cleanup')
             else:
                 raise AssertionError(f"real WSL observer failed: {path}")
 
@@ -231,6 +233,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append("-OutputCensus")
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             arguments.append("-OutputQualification")
+        if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+            arguments.append('-SemanticQualification')
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
                         budget=1200, on_tick=tick)
@@ -255,6 +259,10 @@ def test_windows_daemon_fixes_real_wsl():
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
         assert result["deliberate_reset_witness"]["counts"]["long_sse_actual_detach"] == 1
         assert len(result["opencode_catalogs"]) == 3 and len(result["seal_commands"]) == 3
+        if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+            from windows_semantic_qualification import verify
+            oracle = verify(scratch)
+            (scratch / 'independent-semantic-oracle.json').write_text(json.dumps(oracle, ensure_ascii=False, indent=2))
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             from windows_output_qualification import verify_file
             pid = native_result["old"]["pid"]

@@ -438,12 +438,63 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
         err.close()
 
 
+async def semantic_calls(companion: Path, scratch: Path, stage: str) -> dict:
+    """Real public WSL calls; only the parser is a read-only fixture tool."""
+    from windows_semantic_qualification import check_renders
+    sys.path.insert(0, str(companion / 'scripts'))
+    from oc_common import WorkflowyHTTP
+    descriptor = json.loads((scratch / 'fixture-programs.json').read_text())['semantic']
+    async with WorkflowyHTTP() as client:
+        ping = decode_call(await client.call('system', 'ping', {}))
+        glimpse = decode_call(await client.call('glimpse', 'run', {
+            'root_handle': descriptor['ids']['root'], 'include_rows': True, 'headings_only': False}))
+        dock = decode_call(await client.call('anchor', 'dock.render', {
+            'dock_handle': descriptor['ids']['dock'], 'include_rows': True, 'headings_only': False}))
+        parsed = rpc_value(await client._rpc('tools/call', {'name': 'd2_semantic_parse', 'arguments': {}}))
+    result = {'stage': stage, 'pid': ping['pid'], 'instance_id': ping['daemon']['instance_id'],
+              'glimpse': glimpse, 'dock': dock, 'parse': parsed['parse'],
+              'oracle': check_renders(glimpse, dock), 'inventory': parsed['inventory'],
+              'real_wsl_adapter': 'oc_common.WorkflowyHTTP', 'context_exit_completed': True}
+    assert parsed['pid'] == ping['pid']
+    write_json(scratch / f'semantic-wsl-{stage}.json', result)
+    return result
+
+
+async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict:
+    """Use native ASGI QPC, never subtract Windows and WSL monotonic clocks."""
+    await await_file(scratch / f"semantic-finalizer-entered-{old['pid']}.json", 60)
+    parsed = urlsplit(url)
+
+    def request():
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+        try:
+            connection.request('GET', parsed.path + '/_nexus/drain', headers={
+                'Authorization': 'Bearer ' + TOKEN, 'X-D2-Semantic-Hold': '1'})
+            response = connection.getresponse()
+            assert response.status == 200
+            return json.loads(response.read())
+        finally:
+            connection.close()
+
+    identity = await asyncio.to_thread(request)
+    assert identity['pid'] == old['pid'] and identity['instance_id'] == old['instance_id']
+    assert identity['phase'] == 'draining'
+    assert not (scratch / 'semantic-delivery.json').exists() and not (scratch / 'job-completed').exists()
+    witness = await await_file(scratch / f"semantic-held-response-{old['pid']}.json", 10)
+    native = json.loads(witness.read_text())
+    result = {'identity': identity, 'response_qpc': native['qpc'], 'native_response': native,
+              'delivery_unavailable_while_held': True}
+    write_json(scratch / 'semantic-finalizer-hold.json', result)
+    (scratch / 'semantic-release-finalizer').write_text('actual old identity still draining; ordinary finalizer release')
+    return result
+
+
 # @beacon[
 #   id=windows-wsl-fixture@drain-scenario,
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets the isolated OpenCode endpoint before SDK imports and retains cold first-call native QPC evidence; mixes real-adapter batches catalogs seal retained SSE direct-file producers and 130000 explicit records with a fresh WSL ping after real faulthandler returns before whole drain and actual replacement.,
+#   comment=Sets private client endpoints before imports and measures real-size cold/startup-GC/refresh/first-call costs; mixes equal real-adapter batches catalogs seal and reset SSE with optional delivered output producers or nonempty GLIMPSE Dock parse work and an independently held accepted finalizer before exact successors.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
@@ -457,6 +508,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     old = json.loads((scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))
     old_instance = old["identity"]["instance_id"]
     output_qualification = (scratch / "output-qualification.json").exists()
+    semantic_qualification = bool(json.loads((scratch / 'fixture-programs.json').read_text()).get('semantic')) if (scratch / 'fixture-programs.json').exists() else False
+    semantic_samples, semantic_hold = [], None
     counter_samples, output_samples = [], []
     after_faulthandler = None
 
@@ -484,6 +537,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
               "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
       write_json(scratch / "cold-result.json", cold)
       catalogs.append(await opencode.catalog("old"))
+      if semantic_qualification:
+          semantic_samples.append(await semantic_calls(companion, scratch, 'old'))
       async with WorkflowyHTTP() as long_client:
         first = decode_call(await long_client.call("system", "ping", {}))
         assert first["daemon"]["instance_id"] == old_instance
@@ -545,6 +600,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 typed = await during._send_tool("node", {"verb": "read", "params": {"node_handle": "00000000-0000-0000-0000-000000000000"}})
                 assert "restarting" in json.dumps(typed), "new work was not typed restarting during the held drain"
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
+            if semantic_qualification:
+                semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
             previous = old["identity"]
             for stage, checked in (("same", "wsl-same-checked"), ("successor", "wsl-complete")):
                 observed_running = await await_running(url, previous["instance_id"])
@@ -573,6 +630,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
                     "answer": answer, "metrics": metrics})
                 catalogs.append(await opencode.catalog(stage))
+                if semantic_qualification:
+                    semantic_samples.append(await semantic_calls(companion, scratch, stage))
                 previous = ready["identity"]
                 (scratch / checked).write_text("fresh WSL identity checked")
         finally:
@@ -592,6 +651,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "output_qualification": output_samples, "counter_samples": counter_samples,
             "after_faulthandler": after_faulthandler,
             "cold": cold,
+            'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
 

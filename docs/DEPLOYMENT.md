@@ -435,6 +435,18 @@ bytes; independent post-exit readback establishes the final totals. Shim and
 explicit stdio protocol stdout remain uncaptured. Output
 changes activate only in a new daemon process, never by editing a running one.
 
+The same real-WSL cell accepts `D2_SEMANTIC_QUALIFICATION=1` for nonempty public
+GLIMPSE and Dock renders, an actual nested Cartographer parse, and an admitted
+fixture child whose render/parse body, finalizer and private delivery finish
+during drain. It retains the real-size saved cache, resets, exact interpreter
+exits and fresh successor calls, with startup `gc_logs` and refresh durations
+reported separately inside the existing cold/replacement stopwatches. Only
+extension vocabulary and upstream data are inert; no live tab, account write,
+mutating map job or installed release is exercised. Leave
+`D2_OUTPUT_QUALIFICATION` unset to avoid repeating its unchanged dump/stress
+workload. These sampled process/window and file facts are not a continuous
+whole-descendant census or an integrated U03/U08 startup qualification.
+
 ## Start when no daemon is running
 
 After the old daemon process has exited, or on first start:
