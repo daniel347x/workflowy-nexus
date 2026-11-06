@@ -94,16 +94,18 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
     requests.mkdir()
     request = requests / "one.json"
     request.write_text(json.dumps({"command_line": "cmd /d /s /c synthetic", "phase": "cim-one"}))
+    (tmp_path / "wmi-custody.json").write_text("{}")
     commands = []
 
     def bootstrap(scratch, command, *, phase):
         commands.append(command)
         assert phase == "cim-one-issuer"
-        assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in command
-        assert "ShowWindow=[uint16]0" in command and "CreateFlags=" not in command
-        assert "WinstationDesktop=$placement.record.qualified" in command
-        assert command.index("Write-NexusFixtureStationPrecheck") < command.index("Invoke-CimMethod")
-        assert "CurrentDirectory=" in command
+        assert "[NexusFixtureWmiSupport.Owner]::CreateInCallerContext(" in command
+        assert "[uint32]0x08000004" in command
+        assert "WinstationDesktop" not in command
+        assert "BorrowToken" not in command and "CreateCustody" not in command
+        assert command.index("Resume-NexusFixtureSuspendedCim") < command.index("Register-NexusFixtureCimProcess")
+        assert command.index("Write-NexusFixtureStationPrecheck") < command.index("::CreateInCallerContext(")
         assert "Register-NexusFixtureCimProcess" in command
         return subprocess.CompletedProcess([], 0, '{"ReturnValue":0,"ProcessId":123}', "")
 
@@ -112,7 +114,79 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
     fixture.service_cim_requests(tmp_path)
     fixture.service_cim_requests(tmp_path)
     assert len(commands) == 1
+    assert (tmp_path / "request-wmi-custody").exists()
     assert json.loads(request.with_suffix(".response").read_text()) == {"ReturnValue": 0, "ProcessId": 123}
+
+
+def test_wmi_suspended_custody_does_not_bless_requested_or_later_placement():
+    source = Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
+    start = source[source.index("function Resume-NexusFixtureSuspendedCim"):source.index("function Register-NexusFixtureCimProcess")]
+    assert "$actual.CommandLine -cne $CommandLine" in start
+    assert "Created($handle)" in start and "Image($handle)" in start
+    assert start.index("Write-NexusFixtureRecord") < start.index("::AssignJob") < start.index("::NtResumeProcess")
+    assert "placement_status='not-yet-proved'" in start
+    assert start.index("::CheckThreadDesktop") < start.index("::NtResumeProcess")
+    assert "::ProcessAuthenticationId($handle)" in start
+    assert start.index("::AssignJob") < start.index("InitialDesktop]::Install") < start.index("::NtResumeProcess")
+    assert "already connected USER thread; not relocating it" in start
+    assert "CompareObjectHandles(desktop,known)" in source
+    register = source[source.index("function Register-NexusFixtureCimProcess"):source.index("function Invoke-NexusFixtureCimCreate")]
+    assert "$w.station -ceq $placement.record.station" in register
+    assert "$w.desktop -ceq $placement.record.desktop" in register
+    assert "-not ($w.uoi_flags -band 1)" in register
+
+
+def test_wmi_caller_context_and_real_provider_binding_have_no_native_creator_substitute():
+    source = Path(fixture.__file__).with_name("windows_wmi_fixture.cs").read_text()
+    assert 'public static object CreateInCallerContext(' in source
+    assert 'using(var identity=WindowsIdentity.GetCurrent())' in source
+    initial = source[source.index('public static class InitialDesktop'):]
+    assert 'actual_placement_proved=false' in initial
+    assert 'SetProcessWindowStation(' not in initial and 'SetThreadDesktop(' not in initial
+    assert 'CoSetProxyBlanket(service,10,0,IntPtr.Zero,6,3,IntPtr.Zero,64)' in source
+    assert 'Method<ExecMethod>(service,24)(service,"Win32_Process","Create"' in source
+    assert 'Value(startup,"ShowWindow",0,IntPtr.Zero)' in source
+    assert 'Value(startup,"CreateFlags",unchecked((int)flags),IntPtr.Zero)' in source
+    assert 'Marshal.QueryInterface(unknown,in iid,out owned)' in source and 'VariantClear(variant)' in source
+    assert 'CreateProcess(' not in source and 'CreateProcessWithLogon' not in source
+    assert 'LOGON_WITH_PROFILE' not in source and 'SetTokenInformation' not in source
+    assert 'AcquireCredentialsHandle' not in source and 'CreateCustody' not in source
+    assert 'InitialHandles' not in source
+
+
+def test_wmi_initial_desktop_changes_only_unstarted_fixture_parameters():
+    source = Path(fixture.__file__).with_name("windows_wmi_fixture.cs").read_text()
+    initial = source[source.index("public static class InitialDesktop"):]
+    assert 'initial desktop candidate will not relocate a USER-connected target' in initial
+    assert 'Unicode(process,prefix,0x70)!=command' in initial
+    assert 'Write(process,IntPtr.Add(peb,0x20),BitConverter.GetBytes(allocation.ToInt64()))' in initial
+    assert 'Write(process,allocation,expected)' in initial
+    assert 'before[i]!=after[i]' in initial and 'command_and_standard_handles_unchanged=true' in initial
+    assert 'complete initial-parameter copy readback mismatch' in initial
+    assert 'initial environment pointer changed' in initial
+    assert 'actual_placement_proved=false' in initial
+    assert 'CreateRemoteThread' not in initial and 'SetThreadContext' not in initial
+    fixture_source = Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
+    assert "primary_wait_reason -cne 'Suspended'" in fixture_source
+    assert "primary_user_time_ticks -ne 0" in fixture_source
+
+
+def test_wmi_first_wrapper_uses_pinned_local_support_before_creation():
+    source = Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
+    registration = source[source.index("function Get-NexusFixtureRegistrationCommand"):source.index("function Wait-NexusHiddenFixtureProcess")]
+    assert "'wmi-support'" in registration
+    assert "@('windows_hidden_fixture.ps1','windows_wmi_fixture.cs')" in registration
+    assert "local WMI support changed within one frozen run" in registration
+    assert registration.index("Write-NexusFixtureArtifact $destination") < registration.index("$command += \". '\"")
+    assert '$command += ". \'" + $PSCommandPath' not in registration
+
+
+def test_fixture_artifacts_retain_actual_payload_bytes_before_execution():
+    source = Path(fixture.__file__).with_name("windows_hidden_fixture.ps1").read_text()
+    artifact = source[source.index("function Write-NexusFixtureArtifact"):source.index("function Get-NexusFixtureJobName")]
+    assert artifact.index("ReadAllBytes($Path)") < artifact.index("WriteAllBytes($retained,$bytes)") < artifact.index("Write-NexusFixtureRecord")
+    assert "SHA256]::HashData($bytes)" in artifact
+    assert "retained_path=$retained;retained_before_execution=$true" in artifact
 
 
 def test_station_desktop_intent_and_fresh_flags_precede_every_fixture_resume():

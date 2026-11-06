@@ -277,7 +277,11 @@ def _install():
         os.fsync(stream.fileno())
     temporary.replace(target)
     expected_path = scratch / "contained-desktop.json"
-    expected = json.loads(expected_path.read_text(encoding="utf-8-sig"))
+    if os.environ.get("NEXUS_FIXTURE_CIM_CHAIN") == "1":
+        expected_path = scratch / "wmi-custody.json"
+        expected = json.loads(expected_path.read_text(encoding="utf-8-sig"))["placement"]
+    else:
+        expected = json.loads(expected_path.read_text(encoding="utf-8-sig"))
     if (record["station"] != expected["station"] or record["desktop"] != expected["desktop"]
             or record["uoi_flags"] & 1):
         raise AssertionError("owned interpreter is outside the recorded non-visible station/desktop")

@@ -1,9 +1,10 @@
 """Shared WSL controller for hidden, exact-owned native test processes.
 
 The short owned WSL interop bootstrap initializes the existing rig with file/
-piped handles and Hidden. Every created controller/tree uses its record-first
-desktop on the admitted existing non-visible per-logon station. Native creator
-resumes persist fresh station flags; real CIM requests specify that desktop.
+piped handles and Hidden. Native controllers use the admitted non-visible
+station and record-first desktop. WMI isolation candidates retain the real
+provider, suspended cmd custody, and actual first-wrapper placement; a requested
+desktop or a no-window creation flag is never a placement pass.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ def scratch_root(variable: str) -> Path:
 
 def source_manifest(source: str, script: Path) -> dict:
     root = Path(source) if os.name == "nt" else Path(subprocess.check_output(["wslpath", "-u", source], text=True, timeout=10).strip())
-    support = ["windows_hidden_fixture.ps1", "windows_fixture.py", "windows_fixture_runtime.py",
+    support = ["windows_hidden_fixture.ps1", "windows_wmi_fixture.cs", "windows_fixture.py", "windows_fixture_runtime.py",
                "windows_fixture_hooks.py", "windows_fixture_cache.py", "windows_wsl_instrumentation.py",
                "windows_wsl_clients.py", "windows_output_qualification.py", "windows_output_console_fixture.ps1", script.name]
     paths = sorted((root / "src/workflowy_mcp").rglob("*.py"))
@@ -98,7 +99,9 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
         "schema": 1, "phase": phase,
         "command_sha256": hashlib.sha256((prefix + command).encode()).hexdigest(),
         "helper_sha256": hashlib.sha256(Path(__file__).with_name("windows_hidden_fixture.ps1").read_bytes()).hexdigest(),
+        "wmi_binding_sha256": hashlib.sha256(Path(__file__).with_name("windows_wmi_fixture.cs").read_bytes()).hexdigest(),
     }, indent=2))
+    (scratch / f"{phase}-command.ps1.txt").write_text(prefix + command, encoding="utf-8")
     argv = [pwsh, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", prefix + command]
     if persistent:
         # Keep the named job's OS handle alive outside its creators. Files,
@@ -118,14 +121,16 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source/support bytes and retains a custodian for the admitted per-logon station's fresh record-first desktop plus job custody; all controller/native/CIM trees use that containment and every exit sweeps exact birth/image identities before releasing only owned handles; reusable by later units and C6.,
+#   comment=Pins source/support/actual commands and retains the admitted station's own desktop plus job custody; WMI candidates must independently prove first placement and every exit sweeps exact birth/image identities before releasing only owned handles.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
                    on_tick=None) -> None:
     scratch.mkdir(parents=True, exist_ok=False)
     manifest = None
-    if "-SourceRoot" in arguments:
-        manifest = source_manifest(arguments[arguments.index("-SourceRoot") + 1], script)
+    native_source = (arguments[arguments.index("-SourceRoot") + 1] if "-SourceRoot" in arguments
+                     else os.environ.get("NEXUS_RESTART_SOURCE_ROOT"))
+    if native_source:
+        manifest = source_manifest(native_source, script)
         (scratch / "source-manifest.json").write_text(json.dumps(manifest, indent=2))
     source = windows_path(script)
     target = windows_path(scratch)
@@ -136,7 +141,13 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
         f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(target)} -Create; "
         "try { "
         f"[IO.File]::WriteAllText({ps_quote(target + '/custody-ready.json')},(@{{pid=$PID;job_name=$job;placement=$placement.record}}|ConvertTo-Json -Depth 8)); "
-        f"while(-not (Test-Path -LiteralPath {ps_quote(target + '/release-custody')})) {{Start-Sleep -Milliseconds 100}} "
+        f"while(-not (Test-Path -LiteralPath {ps_quote(target + '/release-custody')})) {{ "
+        f"if((Test-Path -LiteralPath {ps_quote(target + '/request-wmi-custody')}) -and "
+        f"-not (Test-Path -LiteralPath {ps_quote(target + '/wmi-custody.json')}) -and "
+        f"-not (Test-Path -LiteralPath {ps_quote(target + '/wmi-custody-failure.txt')})) {{ "
+        f"try {{$null=Open-NexusFixtureWmiCustody {ps_quote(target)}}} catch {{"
+        f"[IO.File]::WriteAllText({ps_quote(target + '/wmi-custody-failure.txt')},($_|Out-String)) }} }}; "
+        "Start-Sleep -Milliseconds 100} "
         "} finally {Close-NexusFixtureContainedDesktop}"
     )
     command = (
@@ -211,31 +222,52 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
 #   role=service_cim_requests: real detached CIM qualification boundary,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Services a real short WSL-to-CIM request on the recorded owned desktop after a persisted non-visible station precheck; exact first-wrapper birth/image plus inherited placement establish cmd custody and the real creation result is not replayed.,
+#   comment=Uses real local WMI with unchanged caller identity and suspended cmd custody; a fully read-back initial parameter copy changes only desktop placement semantics before execution and actual first-wrapper placement is required before risky descendants.,
 # ]
 def service_cim_requests(scratch: Path) -> None:
-    """Issue real WMI creation from the short WSL form, outside the native job.
+    """Initialize lazy USER placement on the real provider's suspended cmd.
 
-    Exercise the actual documented boundary: a short WSL-side CIM launcher,
-    not a native-creator replay, with explicit hidden startup/ownership.
+    The caller token and product launchers are unchanged. Only the test cmd's
+    initial parameter block changes before the first instruction, with exact
+    command/environment/standard-handle parity and only desktop semantics changed;
+    this is not a running-process move. Actual first-wrapper placement is
+    mandatory before descendant work.
     """
     for request in (scratch / "cim-requests").glob("*.json"):
         response = request.with_suffix(".response")
         if response.exists():
             continue
         row = json.loads(request.read_text(encoding="utf-8-sig"))
+        (scratch / "request-wmi-custody").write_text("retain existing owned station and desktop for initial descriptor experiment")
+        deadline = time.monotonic() + 15
+        while not (scratch / "wmi-custody.json").exists():
+            failure = scratch / "wmi-custody-failure.txt"
+            if failure.exists():
+                raise AssertionError(f"test-only WMI containment construction failed: {failure.read_text()}")
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"WMI custody creation observation budget exceeded: {scratch}")
+            time.sleep(0.05)
         command = (
-            f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(windows_path(scratch))}; "
+            f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(windows_path(scratch))} -Wmi; "
+            "$foreignRejected=$false;try {$null=[NexusFixtureNative]::CheckThreadDesktop([NexusFixtureNative]::GetCurrentThreadId(),$placement.station_handle,$placement.record.desktop)} "
+            "catch {if($_.Exception.Message -notlike '*WMI_DESKTOP_OBJECT_MISMATCH:*'){throw};$foreignRejected=$true;$foreignError=$_.Exception.Message}; "
+            "if(-not $foreignRejected) {throw 'target-desktop oracle accepted the foreign same-name bootstrap desktop'}; "
+            f"Write-NexusFixtureRecord {ps_quote(windows_path(scratch / 'wmi-desktop-sensitivity.jsonl'))} "
+            "@{foreign_same_name_desktop_rejected=$foreignRejected;error=$foreignError;target_not_relocated=$true}; "
             f"$null=Write-NexusFixtureStationPrecheck -Scratch {ps_quote(windows_path(scratch))} "
-            f"-Phase {ps_quote(row['phase'] + '-pre-CIM')} -BeforeCreation; "
-            "$startup=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
-            "-Property @{ShowWindow=[uint16]0;WinstationDesktop=$placement.record.qualified}; "
-            "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-            f"-Arguments @{{CommandLine={ps_quote(row['command_line'])};CurrentDirectory={ps_quote(windows_path(scratch))};ProcessStartupInformation=$startup}}; "
+            f"-Phase {ps_quote(row['phase'] + '-pre-CIM')} -BeforeCreation -Wmi; "
+            "$before=[DateTime]::UtcNow.ToFileTimeUtc(); "
+            f"$r=[NexusFixtureWmiSupport.Owner]::CreateInCallerContext({ps_quote(row['command_line'])},{ps_quote(windows_path(scratch))},[uint32]0x08000004,"
+            f"{ps_quote(windows_path(scratch / (row['phase'] + '-native-wmi.txt')))}); "
+            f"Write-NexusFixtureRecord {ps_quote(windows_path(scratch / 'cim-method-results.jsonl'))} "
+            "@{creator='real-Win32_Process.Create';pid=$r.ProcessId;return_value=$r.ReturnValue;not_before=$before;"
+            f"returned_at=[DateTime]::UtcNow.ToFileTimeUtc();phase={ps_quote(row['phase'])}}}; "
             "if($r.ReturnValue -eq 0) {"
+            f"$null=Resume-NexusFixtureSuspendedCim -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
+            f"-Phase {ps_quote(row['phase'])} -CommandLine {ps_quote(row['command_line'])} -NotBefore $before; "
             f"$null=Register-NexusFixtureCimProcess -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
             f"-Phase {ps_quote(row['phase'])}" + "}; "
-            "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress"
+            "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress "
         )
         result = bootstrap(scratch, command, phase=row["phase"] + "-issuer")
         (scratch / (row["phase"] + "-issuer.stdout.log")).write_text(result.stdout)

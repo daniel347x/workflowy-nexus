@@ -240,8 +240,13 @@ The custodian opens the existing non-visible per-logon station by NULL name,
 records its actual name and creates one fresh record-first owned desktop.
 Controllers start there suspended with hidden console attributes and file-only
 output by default; fresh station flags with WSF_VISIBLE clear are persisted
-before every resume. The real CIM creator explicitly requests that same
-desktop and records the first wrapper's actual inherited placement. Only owned
+before every resume. The real CIM provider creates its test cmd suspended and
+without a console. Because it ignores the desktop property, the rig installs a
+fully read-back initial parameter copy before the first instruction, preserving
+command, environment and standard handles while selecting the owned desktop.
+The first wrapper must report that actual non-visible station and the same
+owned desktop object before proceeding. This is test-only initialization, not
+relocation of a running process or evidence of placement at WMI Create birth. Only owned
 desktop/handle/process custody is released, never another desktop or station.
 Containment is not the daemon no-console oracle: the runtime separately records
 GetConsoleProcessList and a fresh CONOUT$ open, and window inventories include
@@ -260,9 +265,11 @@ not process-exit evidence. The detached-notice contract retains real hidden CIM
 starts through the actual short WSL-side CIM issuer, outside the controller
 job: explicit scratch injection and first-statement wrapper/reader records
 cover those out-of-parent-tree processes, with a final exact-identity audit.
-That record-first CIM path retains a short creation-to-first-record race; unlike
-the native creator, WMI cannot atomically join this job at creation.
-Each run retains source/support SHA-256s, `result.json`,
+WMI returns a PID rather than atomically joining the job. The rig verifies its
+unique command, birth and image, persists custody and joins the unlimited job
+while the cmd is still suspended/no-window; no instruction or descendant runs
+during that creation-to-adoption interval.
+Each run retains source/support SHA-256s and the generated payload bytes, `result.json`,
 `owned-processes.jsonl`, interpreter `process-records/`, console/window witnesses
 and `cleanup.jsonl`, job cleanup summaries and a final read-only identity audit
 under its scratch. Synthetic `a…` / `b…` deployment identities

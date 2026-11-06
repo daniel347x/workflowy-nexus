@@ -24,9 +24,11 @@ def _run_native_contract(harness_name, marker):
         pytest.skip("This deployment contract is Windows-specific")
     harness = Path(__file__).with_name(harness_name)
     base = scratch_root("NEXUS_DEPLOYMENT_TEST_SCRATCH")
-    result = run_contract(harness, base / (harness.stem + "-" + uuid4().hex), budget=180)
+    scratch = base / (harness.stem + "-" + uuid4().hex)
+    result = run_contract(harness, scratch, budget=180)
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     assert marker in result.stdout
+    return scratch
 
 
 # @beacon[

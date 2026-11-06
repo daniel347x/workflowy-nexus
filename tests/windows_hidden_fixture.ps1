@@ -1,13 +1,16 @@
 <# Shared TEST-ONLY Windows process owner. Never dot-source from production.
    CREATE_SUSPENDED lets the parent persist identity before the first child
    instruction; STARTF_USESHOWWINDOW/SW_HIDE applies before console creation.
-   Default standard handles are files, never WSL pipes. Every created tree uses
-   the admitted existing non-visible per-logon station and one record-first own
-   desktop. Product launch flags/desktop parameters are never replaced. #>
+   Default standard handles are files, never WSL pipes. Native trees retain the
+   admitted existing non-visible station/own desktop. Real-WMI candidates set
+   initial desktop semantics through a read-back normalized parameter copy of
+   an uninitialized suspended cmd before any execution; first-wrapper placement
+   is required, not presumed. Command/environment/standard handles are preserved.
+   No running/USER-connected target is relocated; product flags stay intact. #>
 $global:NexusFixtureOwnedHandles = @{}
 if(-not (Get-Variable NexusFixturePlacement -Scope Script -ErrorAction SilentlyContinue)) {$script:NexusFixturePlacement = $null}
 if (-not ('NexusFixtureNative' -as [type])) {
-    Add-Type -TypeDefinition @'
+    $nativeSource=@'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -43,6 +46,7 @@ public static class NexusFixtureNative {
         uint disposition, uint attrs, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)] public static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("KernelBase.dll",SetLastError=true)] static extern bool CompareObjectHandles(IntPtr first,IntPtr second);
     [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -73,7 +77,7 @@ public static class NexusFixtureNative {
     [DllImport("user32.dll",SetLastError=true)] public static extern bool SetProcessWindowStation(IntPtr station);
     [DllImport("user32.dll")] public static extern IntPtr GetProcessWindowStation();
     [DllImport("user32.dll")] public static extern bool CloseWindowStation(IntPtr station);
-    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint tid);
+    [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr GetThreadDesktop(uint tid);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern IntPtr OpenDesktop(string name,uint flags,bool inherit,uint access);
@@ -120,6 +124,46 @@ public static class NexusFixtureNative {
         IntPtr desktop=OpenDesktop(name,0,false,0xF01FF);
         if(desktop==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         return desktop;
+    }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    public static extern IntPtr OpenWindowStation(string name,bool inherit,uint access);
+    public static object CheckThreadDesktop(int tid,IntPtr station,string expected,bool allowUninitialized=false) {
+        // GetThreadDesktop reads the ACTUAL target thread, not STARTUPINFO.
+        // SetThreadDesktop on our fresh witness thread can only succeed if the
+        // returned target desktop belongs to the expected process station.
+        IntPtr desktop=GetThreadDesktop((uint)tid);
+        if(desktop==IntPtr.Zero) {
+            int error=Marshal.GetLastWin32Error();
+            // USER station/desktop connection is lazy. A suspended console
+            // process can have no USER desktop yet (NULL/error 0). Record the
+            // unavailable fact, NEVER call it actual placement. Its exact
+            // token/owned station are checked before resume; the first wrapper
+            // must supply the actual object/location witness before work.
+            if(allowUninitialized && error==0) return new {available=false,target_tid=tid,error=error,
+                reason="no USER desktop connection on sampled thread",target_not_relocated=true};
+            throw new Win32Exception(error);
+        }
+        IntPtr previous=GetProcessWindowStation();object sample=null;Exception failure=null;
+        if(!SetProcessWindowStation(station)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr known=OpenOwnedDesktop(expected);
+            try {
+                if(!CompareObjectHandles(known,known)) throw new Exception("desktop-object comparison API unavailable for own handle");
+                if(!CompareObjectHandles(desktop,known)) throw new Win32Exception(Marshal.GetLastWin32Error(),"WMI_DESKTOP_OBJECT_MISMATCH: actual target desktop is not the owned desktop object");
+            } finally {CloseDesktop(known);}
+            var thread=new System.Threading.Thread(()=>{
+                try {
+                    if(!SetThreadDesktop(desktop)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    string actual=ObjectName(GetThreadDesktop(GetCurrentThreadId()));
+                    if(actual!=expected) throw new Exception("actual target desktop name mismatch");
+                    sample=new {available=true,target_tid=tid,actual_desktop=actual,station=ObjectName(station),
+                        uoi_flags=StationFlags(station),same_owned_desktop_object=true,station_membership_verified=true,target_not_relocated=true};
+                } catch(Exception error) {failure=error;}
+            });
+            thread.Name="nexus-fixture-target-desktop-witness";thread.Start();thread.Join();
+            if(failure!=null) throw failure;
+            return sample;
+        } finally {if(!SetProcessWindowStation(previous)) throw new Win32Exception(Marshal.GetLastWin32Error());}
     }
     public static object AllDesktopWindows(IntPtr desktop,IntPtr station) {
         // EnumDesktopWindows returned FALSE/error 0 on the now-empty owned
@@ -287,6 +331,7 @@ public static class NexusFixtureNative {
     }
 }
 '@
+    Add-Type -TypeDefinition ($nativeSource+[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_wmi_fixture.cs')))
 }
 
 function Get-NexusFixtureRegistrationCommand([string]$Phase, [switch]$RecordParent, [switch]$ConsoleWitness) {
@@ -297,6 +342,7 @@ function Get-NexusFixtureRegistrationCommand([string]$Phase, [switch]$RecordPare
 `$p=[Diagnostics.Process]::GetCurrentProcess(); `$d=Join-Path `$env:NEXUS_FIXTURE_SCRATCH 'process-records'; [IO.Directory]::CreateDirectory(`$d)|Out-Null; `$r=@{schema=1;lane_id=(Split-Path `$env:NEXUS_FIXTURE_SCRATCH -Leaf);phase='$phaseText';pid=`$PID;parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId;creation_filetime=`$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$p.MainModule.FileName;base_executable=`$null;spawn_kind='hidden-inherited-native-child';port=0}; [IO.File]::WriteAllText((Join-Path `$d "`$PID-`$(`$r.creation_filetime).json"),(`$r|ConvertTo-Json));
 "@
     if($RecordParent) {
+        $command = "`$env:NEXUS_FIXTURE_CIM_CHAIN='1';`n"+$command
         $command += @'
 $p=[Diagnostics.Process]::GetProcessById($r.parent_pid); $r=@{schema=1;lane_id=(Split-Path $env:NEXUS_FIXTURE_SCRATCH -Leaf);phase='CIM-cmd-parent';pid=$p.Id;parent_pid=$null;creation_filetime=$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=$p.MainModule.FileName;base_executable=$null;spawn_kind='CIM-hidden-cmd-recorded-by-first-wrapper-statement';port=0}; [IO.File]::WriteAllText((Join-Path $d "$($r.pid)-$($r.creation_filetime).json"),($r|ConvertTo-Json));
 '@
@@ -309,7 +355,20 @@ foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_CONFIG_HOM
 $env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp';$env:TMP=$env:TEMP;$null=[IO.Directory]::CreateDirectory($env:TEMP)
 '@
         $command += "`n"
-        $command += ". '" + $PSCommandPath.Replace("'","''") + "'`n"
+        # Pin exact local helper/binding bytes before creation. Earlier token
+        # experiments could not use the runner's WSL UNC reliably; keep first
+        # wrapper dependencies local for the current initial-handle candidate.
+        $support=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'wmi-support'
+        $null=[IO.Directory]::CreateDirectory($support)
+        foreach($name in @('windows_hidden_fixture.ps1','windows_wmi_fixture.cs')) {
+            $source=Join-Path $PSScriptRoot $name;$destination=Join-Path $support $name
+            $bytes=[IO.File]::ReadAllBytes($source)
+            if(Test-Path -LiteralPath $destination) {
+                if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash) {throw 'local WMI support changed within one frozen run'}
+            } else {[IO.File]::WriteAllBytes($destination,$bytes)}
+            Write-NexusFixtureArtifact $destination 'local-WMI-support-before-creation'
+        }
+        $command += ". '" + (Join-Path $support 'windows_hidden_fixture.ps1').Replace("'","''") + "'`n"
     }
     return $command
 }
@@ -326,6 +385,75 @@ function Wait-NexusHiddenFixtureProcess($Record,[string]$Scratch,[int]$BudgetMs=
     return @{ ExitCode=[long]$code; ExitCodeValidated=$true;
         Output=[IO.File]::ReadAllText((Join-Path $Scratch "$($Record.phase).stdout.log"));
         Error=[IO.File]::ReadAllText((Join-Path $Scratch "$($Record.phase).stderr.log")) }
+}
+
+function Resume-NexusFixtureSuspendedCim([int]$ProcessId,[string]$Scratch,[string]$Phase,[string]$CommandLine,[long]$NotBefore) {
+    # WMI supplies only a PID. Before ANY execution, corroborate its unique
+    # scratch command and birth via WMI and the opened OS handle. No requested
+    # desktop is credited; the first wrapper must still prove actual placement.
+    $handle=[NexusFixtureNative]::OpenProcess(0x101D79,$false,$ProcessId)
+    if($handle -eq [IntPtr]::Zero) {throw 'cannot open own suspended WMI cmd'}
+    $verified=$false
+    try {
+        $created=[NexusFixtureNative]::Created($handle)
+        $image=[NexusFixtureNative]::Image($handle)
+        $actual=Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId"
+        Write-NexusFixtureRecord (Join-Path $Scratch 'cim-create-observations.jsonl') @{
+            pid=$ProcessId;creation_filetime=$created;image=$image;not_before=$NotBefore;
+            cim_command_line=$actual.CommandLine;expected_command_line=$CommandLine;
+            cim_creation_filetime=$actual.CreationDate.ToUniversalTime().ToFileTimeUtc();
+            cim_image=$actual.ExecutablePath;expected_image=$env:ComSpec;before_resume=$true}
+        if($created -lt $NotBefore -or $actual.CommandLine -cne $CommandLine -or
+           $actual.CreationDate.ToUniversalTime().ToFileTimeUtc() -ne ($created - ($created % 10)) -or
+           $image -ine $env:ComSpec) {
+            throw 'suspended WMI cmd birth/image/unique-command mismatch; not adopted or resumed'
+        }
+        $verified=$true
+        $record=@{schema=1;lane_id=(Split-Path $Scratch -Leaf);phase=$Phase;pid=$ProcessId;
+            parent_pid=$actual.ParentProcessId;spawn_owner_pid=$PID;creation_filetime=$created;
+            executable=$image;base_executable=$null;port=0;before_resume=$true;
+            spawn_kind='real-WMI-suspended-command-birth-image-verified';create_flags=0x08000004;
+            command_line=$CommandLine;placement_status='not-yet-proved';job_name=(Get-NexusFixtureJobName $Scratch)}
+        Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+        [NexusFixtureNative]::AssignJob($handle,$record.job_name)
+        $global:NexusFixtureOwnedHandles[$ProcessId]=$handle
+        $placement=Open-NexusFixtureContainedDesktop $Scratch -Wmi
+        $custody=Get-Content -LiteralPath (Join-Path $Scratch 'wmi-custody.json') -Raw|ConvertFrom-Json
+        $record.authentication_id=[NexusFixtureWmiSupport.Owner]::ProcessAuthenticationId($handle)
+        if($record.authentication_id -cne $custody.placement.authentication_id) {throw 'real WMI cmd token differs from unchanged test caller'}
+        $threads=@([Diagnostics.Process]::GetProcessById($ProcessId).Threads)
+        if($threads.Count -ne 1) {throw 'suspended WMI cmd lacks one unstarted primary thread'}
+        $record.primary_tid=$threads[0].Id
+        $record.actual_placement=[NexusFixtureNative]::CheckThreadDesktop($threads[0].Id,$placement.station_handle,$placement.record.desktop,$true)
+        if($record.actual_placement.available) {throw 'initial handle candidate found an already connected USER thread; not relocating it'}
+        $record.primary_thread_state=[string]$threads[0].ThreadState
+        $record.primary_wait_reason=[string]$threads[0].WaitReason
+        $record.primary_user_time_ticks=$threads[0].UserProcessorTime.Ticks
+        if($record.primary_thread_state -cne 'Wait' -or $record.primary_wait_reason -cne 'Suspended' -or $record.primary_user_time_ticks -ne 0) {throw 'WMI cmd initial thread is not observed unexecuted and suspended'}
+        Write-NexusFixtureRecord (Join-Path $Scratch 'wmi-initial-desktop-intent.jsonl') $record
+        $record.initial_desktop=[NexusFixtureWmiSupport.InitialDesktop]::Install($handle,$threads[0].Id,$CommandLine,$placement.record.qualified,(Join-Path $Scratch 'wmi-initial-desktop-native.txt'))
+        Write-NexusFixtureRecord (Join-Path $Scratch 'wmi-initial-desktop.jsonl') $record
+        Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+        $null=Write-NexusFixtureStationPrecheck $Scratch ($Phase+'-before-WMI-resume') $ProcessId $created $image -Wmi
+        $status=[NexusFixtureNative]::NtResumeProcess($handle)
+        if($status -ne 0) {throw "NtResumeProcess failed for own suspended WMI cmd: $status"}
+        Write-NexusFixtureRecord (Join-Path $Scratch 'cim-resume.jsonl') $record
+    } catch {
+        $wait=[NexusFixtureNative]::WaitForSingleObject($handle,0)
+        [uint32]$exitCode=0
+        $exitKnown=($wait -eq 0 -and [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$exitCode))
+        Write-NexusFixtureRecord (Join-Path $Scratch 'cim-initialization-failure.jsonl') @{
+            pid=$ProcessId;creation_filetime=$created;image=$image;wait_result=$wait;
+            actual_process_exit_known=$exitKnown;exit_code=$(if($exitKnown){$exitCode}else{$null});
+            error=($_|Out-String);not_product_exit_proof=$true}
+        if($verified) {
+            $null=[NexusFixtureNative]::TerminateProcess($handle,1)
+            $null=[NexusFixtureNative]::WaitForSingleObject($handle,10000)
+        }
+        throw
+    } finally {
+        if(-not $global:NexusFixtureOwnedHandles.ContainsKey($ProcessId)) {$null=[NexusFixtureNative]::CloseHandle($handle)}
+    }
 }
 
 function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[string]$Phase,[int]$ParentRecordBudgetMs=10000) {
@@ -347,14 +475,16 @@ function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[strin
                         [int]$parent.pid -eq $ProcessId -and [long]$parent.creation_filetime -eq $created -and
                         [string]$parent.executable -ieq $image)
                     if($verified) {
-                        $placement=Open-NexusFixtureContainedDesktop $Scratch
+                        $placement=Open-NexusFixtureContainedDesktop $Scratch -Wmi
                         $witnesses=Join-Path $Scratch 'placement-witnesses.jsonl'
                         $verified=$false
                         if(Test-Path -LiteralPath $witnesses) {
                             foreach($line in Get-Content -LiteralPath $witnesses) {
                                 $w=$line|ConvertFrom-Json
                                 if($w.parent_pid -eq $ProcessId -and $w.station -ceq $placement.record.station -and
-                                   $w.desktop -ceq $placement.record.desktop -and -not ($w.uoi_flags -band 1)) {$verified=$true;break}
+                                   $w.desktop -ceq $placement.record.desktop -and -not ($w.uoi_flags -band 1) -and
+                                   'desktop_object_witness' -in $w.PSObject.Properties.Name -and
+                                   $w.desktop_object_witness.available -and $w.desktop_object_witness.same_owned_desktop_object) {$verified=$true;break}
                             }
                         }
                     }
@@ -369,14 +499,40 @@ function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[strin
             parent_pid=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").ParentProcessId;spawn_owner_pid=$PID;
             creation_filetime=$created;executable=$image;base_executable=$null;
             spawn_kind='CIM-hidden-startup-parent-record-verified';port=0;before_resume=$false}
+        $initial=Get-Content -LiteralPath (Join-Path $Scratch 'cim-resume.jsonl')|ForEach-Object {$_|ConvertFrom-Json}|
+            Where-Object {$_.pid -eq $ProcessId -and $_.creation_filetime -eq $created}|Select-Object -Last 1
+        if(-not $initial) {throw 'original WMI cmd primary-thread custody record unavailable after first wrapper'}
+        $record.primary_tid=$initial.primary_tid
+        if([NexusFixtureNative]::WaitForSingleObject($handle,0) -eq 0) {
+            [uint32]$cmdCode=0
+            if(-not [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$cmdCode)) {throw 'completed WMI cmd exit code unavailable'}
+            $record.cmd_process_exit_known=$true;$record.cmd_exit_code=$cmdCode
+            $record.cmd_thread_placement=@{available=$false;reason='actual cmd already exited before optional USER sample';not_placement_evidence=$true}
+            $record.cmd_threads=@()
+        } else {
+            $threads=@([Diagnostics.Process]::GetProcessById($ProcessId).Threads)
+            $record.cmd_thread_placement=if($initial.primary_tid -in @($threads.Id)) {
+                [NexusFixtureNative]::CheckThreadDesktop($initial.primary_tid,$placement.station_handle,$placement.record.desktop,$true)
+            } else {@{available=$false;reason='recorded primary thread ended before optional USER sample';not_placement_evidence=$true}}
+            $record.cmd_threads=@($threads|ForEach-Object {@{tid=$_.Id;placement=[NexusFixtureNative]::CheckThreadDesktop($_.Id,$placement.station_handle,$placement.record.desktop,$true)}})
+        }
+        Write-NexusFixtureRecord (Join-Path $Scratch 'cim-post-wrapper-placement.jsonl') $record
         Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
         $job=Get-NexusFixtureJobName $Scratch
         [NexusFixtureNative]::AssignJob($handle,$job)
         $record.job_name=$job
         Write-NexusFixtureRecord (Join-Path $Scratch 'owned-processes.jsonl') $record
+        if($global:NexusFixtureOwnedHandles.ContainsKey($ProcessId)) {$null=[NexusFixtureNative]::CloseHandle($global:NexusFixtureOwnedHandles[$ProcessId])}
         $global:NexusFixtureOwnedHandles[$ProcessId]=$handle
         return $record
     } catch {
+        $wait=[NexusFixtureNative]::WaitForSingleObject($handle,0)
+        [uint32]$exitCode=0
+        $exitKnown=($wait -eq 0 -and [NexusFixtureNative]::GetExitCodeProcess($handle,[ref]$exitCode))
+        Write-NexusFixtureRecord (Join-Path $Scratch 'cim-registration-failure.jsonl') @{
+            pid=$ProcessId;creation_filetime=$created;image=$image;wait_result=$wait;
+            actual_process_exit_known=$exitKnown;exit_code=$(if($exitKnown){$exitCode}else{$null});
+            error=($_|Out-String);not_product_exit_proof=$true}
         if($verified) {
             $null=[NexusFixtureNative]::TerminateProcess($handle,1)
             $null=[NexusFixtureNative]::WaitForSingleObject($handle,10000)
@@ -416,8 +572,16 @@ function Write-NexusFixtureRecord([string]$Ledger, $Record) {
 }
 
 function Write-NexusFixtureArtifact([string]$Path,[string]$Phase,[string]$Scratch=$env:NEXUS_FIXTURE_SCRATCH) {
+    # Preserve the actual generated bytes before execution, including on a
+    # later contract failure/deletion. A pathname/hash alone is not that source.
+    $bytes=[IO.File]::ReadAllBytes($Path)
+    $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $directory=Join-Path $Scratch 'fixture-payloads'
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $retained=Join-Path $directory ([Guid]::NewGuid().ToString('N')+'-'+[IO.Path]::GetFileName($Path))
+    [IO.File]::WriteAllBytes($retained,$bytes)
     Write-NexusFixtureRecord (Join-Path $Scratch 'fixture-artifacts.jsonl') @{
-        phase=$Phase;path=$Path;sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        phase=$Phase;path=$Path;sha256=$hash;bytes=$bytes.Length;retained_path=$retained;retained_before_execution=$true }
 }
 
 function Get-NexusFixtureJobName([string]$Scratch) {
@@ -430,7 +594,11 @@ function Get-NexusFixtureJobName([string]$Scratch) {
     return [IO.File]::ReadAllText($file)
 }
 
-function Open-NexusFixtureContainedDesktop([string]$Scratch,[switch]$Create) {
+function Open-NexusFixtureContainedDesktop([string]$Scratch,[switch]$Create,[switch]$Wmi) {
+    if($Wmi -or $env:NEXUS_FIXTURE_CIM_CHAIN -eq '1') {
+        if($Create) {throw 'WMI placement reuses the existing desktop custodian only'}
+        return Open-NexusFixtureWmiDesktop $Scratch
+    }
     # This is CNPKO6's admitted construction, not a new named station or an
     # engine/token/elevation probe. NULL opens the existing per-logon station;
     # only a fresh owned desktop and our own handles are created/closed.
@@ -474,6 +642,42 @@ function Open-NexusFixtureContainedDesktop([string]$Scratch,[switch]$Create) {
     }
 }
 
+function Open-NexusFixtureWmiCustody([string]$Scratch) {
+    $file=Join-Path $Scratch 'wmi-custody.json'
+    if(Test-Path -LiteralPath $file) {throw 'WMI custody already published; not replacing'}
+    $owned=Open-NexusFixtureContainedDesktop $Scratch
+    $self=[Diagnostics.Process]::GetCurrentProcess()
+    $placement=@{station=$owned.record.station;desktop=$owned.record.desktop;qualified=$owned.record.qualified;
+        uoi_flags=[NexusFixtureNative]::StationFlags($owned.station_handle);
+        authentication_id=[NexusFixtureWmiSupport.Owner]::ProcessAuthenticationId($self.Handle);
+        construction='initial-normalized-parameters-before-first-execution';actual_placement_proved=$false}
+    $record=@{owner=@{pid=$PID;creation_filetime=$self.StartTime.ToUniversalTime().ToFileTimeUtc();image=$self.MainModule.FileName};placement=$placement}
+    $temporary=$file+'.tmp';[IO.File]::WriteAllText($temporary,($record|ConvertTo-Json -Depth 8));[IO.File]::Move($temporary,$file)
+    return $record
+}
+
+function Open-NexusFixtureWmiDesktop([string]$Scratch) {
+    if(Get-Variable NexusFixtureWmiPlacement -Scope Script -ErrorAction SilentlyContinue) {return $script:NexusFixtureWmiPlacement}
+    $saved=(Get-Content -LiteralPath (Join-Path $Scratch 'wmi-custody.json') -Raw|ConvertFrom-Json).placement
+    $station=[NexusFixtureNative]::OpenWindowStation($saved.station,$false,0xF037F)
+    if($station -eq [IntPtr]::Zero) {throw 'cannot open owned WMI containment station'}
+    $desktop=[IntPtr]::Zero
+    try {
+        if([NexusFixtureNative]::ObjectName($station) -cne $saved.station -or ([NexusFixtureNative]::StationFlags($station) -band 1)) {throw 'actual WMI station identity/flags mismatch'}
+        $previous=[NexusFixtureNative]::GetProcessWindowStation()
+        try {
+            if(-not [NexusFixtureNative]::SetProcessWindowStation($station)) {throw 'cannot select own WMI station'}
+            $desktop=[NexusFixtureNative]::OpenOwnedDesktop($saved.desktop)
+        } finally {if(-not [NexusFixtureNative]::SetProcessWindowStation($previous)){throw 'cannot restore own process station'}}
+        if([NexusFixtureNative]::ObjectName($desktop) -cne $saved.desktop) {throw 'actual WMI desktop identity mismatch'}
+        $script:NexusFixtureWmiPlacement=@{station_handle=$station;desktop_handle=$desktop;record=$saved}
+        return $script:NexusFixtureWmiPlacement
+    } catch {
+        if($desktop -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseDesktop($desktop)}
+        $null=[NexusFixtureNative]::CloseWindowStation($station);throw
+    }
+}
+
 function Close-NexusFixtureContainedDesktop {
     if($script:NexusFixturePlacement) {
         # Close only the handles THIS process opened, never another desktop or
@@ -483,15 +687,20 @@ function Close-NexusFixtureContainedDesktop {
         $null=[NexusFixtureNative]::CloseWindowStation($script:NexusFixturePlacement.station_handle)
         $script:NexusFixturePlacement=$null
     }
+    if(Get-Variable NexusFixtureWmiPlacement -Scope Script -ErrorAction SilentlyContinue) {
+        $null=[NexusFixtureNative]::CloseDesktop($script:NexusFixtureWmiPlacement.desktop_handle)
+        $null=[NexusFixtureNative]::CloseWindowStation($script:NexusFixtureWmiPlacement.station_handle)
+        Remove-Variable NexusFixtureWmiPlacement -Scope Script
+    }
 }
 
-function Write-NexusFixtureStationPrecheck([string]$Scratch,[string]$Phase,[int]$ProcessId=0,[long]$Created=0,[string]$Image='',[switch]$BeforeCreation) {
-    $placement=Open-NexusFixtureContainedDesktop $Scratch
+function Write-NexusFixtureStationPrecheck([string]$Scratch,[string]$Phase,[int]$ProcessId=0,[long]$Created=0,[string]$Image='',[switch]$BeforeCreation,[switch]$Wmi) {
+    $placement=Open-NexusFixtureContainedDesktop $Scratch -Wmi:$Wmi
     $flags=[NexusFixtureNative]::StationFlags($placement.station_handle)
     $name=[NexusFixtureNative]::ObjectName($placement.station_handle)
     if(($flags -band 1) -or $name -cne $placement.record.station) {throw 'contained pre-resume station precheck failed'}
     $record=@{station=$name;uoi_flags=$flags;wsf_visible=($flags -band 1);desktop=$placement.record.qualified;
-        station_origin='per-logon-existing (CNPKO6)';phase=$Phase;pid=$ProcessId;creation_filetime=$Created;image=$Image;
+        station_origin=$(if($Wmi -or $env:NEXUS_FIXTURE_CIM_CHAIN -eq '1'){'initial-owned-desktop-descriptor experiment in existing per-logon station (U2UAS7)'}else{'per-logon-existing (CNPKO6)'});phase=$Phase;pid=$ProcessId;creation_filetime=$Created;image=$Image;
         before_resume=(-not $BeforeCreation);before_creation=[bool]$BeforeCreation}
     Write-NexusFixtureRecord (Join-Path $Scratch 'station-prechecks.jsonl') $record
     return $record
@@ -509,9 +718,15 @@ function Write-NexusFixtureCurrentPlacement([string]$Scratch) {
     # The short file/piped bootstrap initializes the existing rig. Actual
     # controllers/children must demonstrate the owned station, never WinSta0.
     if($env:NEXUS_FIXTURE_PHASE -notmatch '(?:bootstrap|issuer)$') {
-        $expected=Get-Content -LiteralPath (Join-Path $Scratch 'contained-desktop.json') -Raw|ConvertFrom-Json
+        $expected=if($env:NEXUS_FIXTURE_CIM_CHAIN -eq '1') {(Get-Content -LiteralPath (Join-Path $Scratch 'wmi-custody.json') -Raw|ConvertFrom-Json).placement}
+            else {Get-Content -LiteralPath (Join-Path $Scratch 'contained-desktop.json') -Raw|ConvertFrom-Json}
         if($record.station -cne $expected.station -or $record.desktop -cne $expected.desktop -or ($record.uoi_flags -band 1)) {
             throw 'actual fixture controller station/desktop placement mismatch'
+        }
+        if($env:NEXUS_FIXTURE_CIM_CHAIN -eq '1') {
+            $placement=Open-NexusFixtureContainedDesktop $Scratch -Wmi
+            $record.desktop_object_witness=[NexusFixtureNative]::CheckThreadDesktop([NexusFixtureNative]::GetCurrentThreadId(),$placement.station_handle,$placement.record.desktop)
+            Write-NexusFixtureRecord (Join-Path $Scratch 'placement-witnesses.jsonl') $record
         }
     }
 }
@@ -735,13 +950,16 @@ function Complete-NexusFixtureOwnedProcesses([string]$Scratch, [int[]]$Exclude=@
     $rows += @(Get-NexusFixtureRecordedProcesses $Scratch)
     if($stoppedCreator) { & $requestDrain $rows }
     $visible = @([NexusFixtureNative]::VisibleWindows([int[]]@($rows.pid)))
-    $placement=Open-NexusFixtureContainedDesktop $Scratch
+    $placements=@(Open-NexusFixtureContainedDesktop $Scratch)
+    if((Test-Path -LiteralPath (Join-Path $Scratch 'wmi-custody.json')) -and $env:NEXUS_FIXTURE_CIM_CHAIN -ne '1') {$placements+=Open-NexusFixtureContainedDesktop $Scratch -Wmi}
+    foreach($placement in $placements) {
     $windowSample=[NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle,$placement.station_handle)
     Write-NexusFixtureRecord (Join-Path $Scratch 'contained-window-inventory.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o');desktop=$placement.record.qualified;
         windows=$windowSample.windows;includes_invisible=$true;sensitivity=$windowSample;
         sentinel_disposition='private invisible fixture sensitivity window; included then destroyed by its own thread';
         ownership_classification='fixture/product disposition required by focused lane'}
+    }
     Write-NexusFixtureRecord (Join-Path $Scratch 'window-witnesses.jsonl') @{
         observed_utc=[DateTimeOffset]::UtcNow.ToString('o'); owned_pids=@($rows.pid); visible_owned_pids=$visible }
     $cleanupBudget=[Diagnostics.Stopwatch]::StartNew()
