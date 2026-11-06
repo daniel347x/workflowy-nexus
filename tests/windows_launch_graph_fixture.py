@@ -79,7 +79,7 @@ def process_handles(process):
         status = query(process, 51, buffer, size, ctypes.byref(required))
         if status >= 0:
             break
-        assert status & 0xffffffff in {0xc0000004, 0x80000005}
+        assert status & 0xffffffff in {0xc0000004, 0x80000005}, hex(status & 0xffffffff)
         size = max(size * 2, required.value)
     count = ctypes.c_size_t.from_buffer(buffer).value
     offset = 2 * ctypes.sizeof(ctypes.c_size_t)
@@ -97,7 +97,7 @@ def process_handles(process):
 # ]
 def compare_objects(record, sentinels):
     kernel = api()
-    process = kernel.OpenProcess(0x1040, False, record['pid'])
+    process = kernel.OpenProcess(0x1440, False, record['pid'])
     assert process, ctypes.get_last_error()
     try:
         actual = identity(process, record['pid'])
@@ -132,25 +132,44 @@ def compare_objects(record, sentinels):
 #   comment=Creates only test callers viewers and plants suspended in the inherited contained station; retains original thread exact birth/image complete command/environment bytes zero pre-execution CPU and fresh station facts before resume without replacing product Start/shim children.,
 # ]
 def owned_process(command, *, environment, handles, stdin, stdout, stderr, flags, label, cwd=None):
-    import _winapi
     import subprocess
     from windows_fixture_runtime import native_console_placement
+    from workflowy_mcp.daemon_launch import _WindowsAPI, _StartupInfoEx, _ProcessInformation
     root = Path(os.environ['D2_EXIT_CASE_ROOT'])
     kernel = api()
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-    startup.hStdInput, startup.hStdOutput, startup.hStdError = stdin, stdout, stderr
-    startup.lpAttributeList = {'handle_list': list(dict.fromkeys([stdin, stdout, stderr, *handles]))}
-    for handle in startup.lpAttributeList['handle_list']:
+    inherited = list(dict.fromkeys([stdin, stdout, stderr, *handles]))
+    for handle in inherited:
         assert kernel.SetHandleInformation(handle, 1, 1)
     command_line = subprocess.list2cmdline(command)
     write_json(root / (label + '-command.json'), {'argv': command, 'command_line': command_line,
         'cwd': cwd or os.getcwd(), 'environment': environment, 'flags': flags | 4,
-        'handles': startup.lpAttributeList['handle_list'], 'product_target': False})
+        'handles': inherited, 'product_target': False})
     precheck = native_console_placement()
     assert not precheck['uoi_flags'] & 1
-    hp, ht, pid, tid = _winapi.CreateProcess(command[0], command_line, None, None, True,
-        flags | 4, environment, cwd, startup)
+    # Explicit desktop belongs only to these fixture callers/plants. Product
+    # Start/shim still creates its target without a desktop parameter.
+    native = _WindowsAPI()
+    size = ctypes.c_size_t()
+    native.dll.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    assert native.dll.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size))
+    try:
+        values = (w.HANDLE * len(inherited))(*inherited)
+        assert native.dll.UpdateProcThreadAttribute(attributes, 0, 0x20002, values, ctypes.sizeof(values), None, None)
+        startup = _StartupInfoEx()
+        startup.startup.cb = ctypes.sizeof(startup)
+        startup.startup.flags = 0x100
+        startup.startup.desktop = precheck['station'] + '\\' + precheck['desktop']
+        startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = stdin, stdout, stderr
+        startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
+        block_text = '\0'.join(f'{key}={value}' for key, value in sorted(environment.items(), key=lambda item: item[0].upper())) + '\0\0'
+        block = ctypes.create_unicode_buffer(block_text)
+        info = _ProcessInformation()
+        assert native.dll.CreateProcessW(command[0], ctypes.create_unicode_buffer(command_line), None, None,
+            True, flags | 4 | 0x400 | 0x80000, block, cwd, ctypes.byref(startup), ctypes.byref(info)), ctypes.WinError(ctypes.get_last_error())
+        hp, ht, pid, tid = info.process, info.thread, info.pid, info.tid
+    finally:
+        native.dll.DeleteProcThreadAttributeList(attributes)
     record = {**identity(hp, pid), 'parent_pid': os.getpid(), 'phase': label,
         'job_name': os.environ['NEXUS_FIXTURE_JOB_NAME'], 'source_root': os.environ['NEXUS_RESTART_SOURCE_ROOT'],
         'spawn_kind': 'test-only suspended caller/viewer/plant', 'before_resume': True,
@@ -158,6 +177,10 @@ def owned_process(command, *, environment, handles, stdin, stdout, stderr, flags
     write_json(root / (label + '-created.json'), record)
     write_json(root / 'process-records' / f"{pid}-{record['creation_filetime']}.json", record)
     assert record['user_cpu_100ns'] == 0
+    from windows_launch_file_fixture import snapshot
+    observed = snapshot(pid, record['creation_filetime'], record['executable'], root / (label + '-initial.json'))
+    assert observed['command'] == command_line and observed['std_slots'] == {'stdin': stdin, 'stdout': stdout, 'stderr': stderr}
+    assert observed['environment_sha256'] == hashlib.sha256(block_text.encode('utf-16-le')).hexdigest()
     assert kernel.ResumeThread(ht) != 0xffffffff
     kernel.CloseHandle(ht)
     return hp, record
@@ -300,9 +323,6 @@ def hold_case(kind):
         caller_handle, caller_record = owned_process(command, environment=environment, handles=list(sentinels.values()),
             stdin=msvcrt.get_osfhandle(null), stdout=sentinels['caller_stdout'], stderr=sentinels['caller_stderr'],
             flags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-caller')
-        inherited = compare_objects(caller_record, sentinels)
-        write_json(root / 'caller-inherited-objects.json', inherited)
-        assert all(inherited['matches'].values()), inherited
         deadline = time.monotonic() + 120
         while not list(root.glob('target-*.ready.json')):
             assert time.monotonic() < deadline
@@ -310,6 +330,10 @@ def hold_case(kind):
         ready_path = next(root.glob('target-*.ready.json'))
         early = json.loads(ready_path.read_text())
         target = target_record(early['pid'])
+        creator = target_record(target['parent_pid'])
+        inherited = compare_objects(creator, sentinels)
+        write_json(root / 'caller-inherited-objects.json', inherited)
+        assert all(inherited['matches'].values()), inherited
         exclusion = compare_objects(target, sentinels)
         write_json(root / 'target-excluded-objects.json', exclusion)
         assert not exclusion['errors'] and not any(exclusion['matches'].values()), exclusion
@@ -346,8 +370,8 @@ def hold_case(kind):
         snapshot = wait_ready()
         assert snapshot['pid'] == target['pid']
         log = root / 'logs' / f"workflowy-mcp-server-{target['pid']}.log"
-        viewer_environment = {**environment, 'D2_GRAPH_VIEW_FILE': str(log)}
-        viewer_handle, viewer_record = owned_process([sys.executable, '-B', '-I', '-c',
+        viewer_environment = {**environment, 'D2_GRAPH_VIEW_FILE': str(log), '__PYVENV_LAUNCHER__': sys.executable}
+        viewer_handle, viewer_record = owned_process([sys._base_executable, '-B', '-I', '-c',
             'from windows_launch_graph_fixture import viewer; viewer()'], environment=viewer_environment,
             handles=[], stdin=msvcrt.get_osfhandle(null), stdout=msvcrt.get_osfhandle(null), stderr=msvcrt.get_osfhandle(null),
             flags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-viewer')
@@ -360,7 +384,7 @@ def hold_case(kind):
         assert all(thread.is_alive() for thread in threads)
         assert all('returned_qpc' not in row for row in fill_results)
         assert kernel.WaitForSingleObject(viewer_handle, 0) == 258
-        write_json(root / 'graph-outcome.json', {'case': kind, 'target': target, 'caller': caller_record,
+        write_json(root / 'graph-outcome.json', {'case': kind, 'target': target, 'caller': caller_record, 'actual_creator': creator,
             'snapshot': snapshot, 'responses': responses, 'outcome': outcome,
             'initial_bytes': initial_bytes, 'progress_bytes': progress_bytes,
             'both_original_writes_still_pending_at_actual_target_exit': True,
@@ -424,8 +448,8 @@ def plants():
     with open(os.devnull, 'rb') as null:
         for name, flags in [('invisible-console', subprocess.CREATE_NO_WINDOW), ('default-flag-child', 0)]:
             with (root / (name + '.bin')).open('ab', buffering=0) as output:
-                environment = {**private_environment(), 'D2_GRAPH_PLANT': name}
-                handle, record = owned_process([sys.executable, '-B', '-I', '-c',
+                environment = {**private_environment(), 'D2_GRAPH_PLANT': name, '__PYVENV_LAUNCHER__': sys.executable}
+                handle, record = owned_process([sys._base_executable, '-B', '-I', '-c',
                     'from windows_launch_graph_fixture import plant; plant()'], environment=environment, handles=[],
                     stdin=msvcrt.get_osfhandle(null.fileno()), stdout=msvcrt.get_osfhandle(output.fileno()),
                     stderr=msvcrt.get_osfhandle(output.fileno()), flags=flags, label=name)
