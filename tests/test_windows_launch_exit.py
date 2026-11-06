@@ -1,0 +1,130 @@
+"""Portable oracle sensitivity and separate actual contained Start/shim cells."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+import pytest
+
+from windows_launch_exit_fixture import verify_exit_case
+
+
+def synthetic_case(root, mode="start"):
+    """Saved-evidence model only; never a Windows/process qualification."""
+    target = {"pid": 10, "exit_code": 75, "actual_handle_observation": True,
+              "held_descendant_alive_at_exit": True, "guard_holder_alive_at_exit": True,
+              "post_exit_file_released": True}
+    result = {"mode": mode, "targets": [target], "caller_pid": 20,
+              "caller_exit_code": 1 if mode == "start" else 0, "held_exit_code": 0,
+              "shim_observed_75": mode == "shim"}
+    if mode == "shim":
+        result["targets"].append({"pid": 11, "exit_code": 0, "actual_handle_observation": True, "post_exit_file_released": True})
+        output = b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
+        (root / "shim.stdout.bin").write_bytes(output)
+        (root / "protocol-result.json").write_text(json.dumps({"stdout_bytes": len(output),
+            "stdout_lfs": 1, "stdout_sha256": hashlib.sha256(output).hexdigest(), "catalog_size": 3, "shim_exit_code": 0}))
+    (root / "result.json").write_text(json.dumps(result))
+    (root / "start-caller.stderr.log").write_text("NEXUS eeee exited 75 before listening on private port")
+    oracle = {"no_console": True, "get_console_process_list_count": 0, "get_console_process_list_error": 6,
+              "fresh_conout_opened": False, "fresh_conout_error": 6}
+    for index, item in enumerate(result["targets"]):
+        pid = item["pid"]
+        early = {"pid": pid, "console_oracles": oracle, "server_imported": False, "output_imported": False,
+            "channels": {"stdout": {"handle": 1, "file_id_hex": "file", "granted_access": 4},
+                         "stderr": {"handle": 2, "file_id_hex": "file", "granted_access": 4}},
+            "read_lifetime_handles": [3], "delete_file_error": 32}
+        (root / f"target-{pid}.ready.json").write_text(json.dumps(early))
+        (root / f"late-{pid}.json").write_text(json.dumps({"entered": True, "managed_retired": True, "console_oracles": oracle}))
+        (root / f"adopted-{pid}.json").write_text(json.dumps({"capture_errors": [], "server_imported": False}))
+        data = f"U02-EXIT-FIRST-OUT:{pid}\nU02-EXIT-FIRST-ERR:{pid}\nU02-EXIT-LATE:{pid}\n".encode()
+        if index == 0:
+            data += b"FATAL: another Workflowy full server already holds 'private'\n"
+        (root / f"canonical-{pid}.bin").write_bytes(data)
+    (root / "held-30.json").write_text(json.dumps({"pid": 30, "parent_pid": 10, "target_pid": 10,
+        "file_ids": [], "console_oracles": oracle}))
+
+
+@pytest.mark.parametrize("mode", ["start", "shim"])
+def test_exit_oracle_accepts_only_its_complete_saved_scope(tmp_path, mode):
+    synthetic_case(tmp_path, mode)
+    result = verify_exit_case(tmp_path)
+    assert len(result["canonical_files"]) == (1 if mode == "start" else 2)
+
+
+@pytest.mark.parametrize("fault", ["wrapper-code", "wrong-code", "child-dead", "no-handle", "console",
+    "fresh-conout", "one-file", "overwrite-right", "no-lifetime", "no-late", "missing-byte",
+    "duplicate-byte", "lost-diagnostic", "child-inherits-log", "shim-no-retry", "protocol-pollution"])
+def test_exit_oracle_rejects_independent_corruptions(tmp_path, fault):
+    mode = "shim" if fault in {"shim-no-retry", "protocol-pollution"} else "start"
+    synthetic_case(tmp_path, mode)
+    result = json.loads((tmp_path / "result.json").read_text())
+    early = json.loads((tmp_path / "target-10.ready.json").read_text())
+    first = result["targets"][0]
+    if fault == "wrapper-code":
+        first["pid"] = result["caller_pid"] = 10
+    elif fault == "wrong-code":
+        first["exit_code"] = 1
+    elif fault == "child-dead":
+        first["held_descendant_alive_at_exit"] = False
+    elif fault == "no-handle":
+        first["actual_handle_observation"] = False
+    elif fault == "console":
+        early["console_oracles"]["get_console_process_list_count"] = 1
+    elif fault == "fresh-conout":
+        early["console_oracles"]["fresh_conout_opened"] = True
+    elif fault == "one-file":
+        early["channels"]["stderr"]["file_id_hex"] = "different"
+    elif fault == "overwrite-right":
+        early["channels"]["stdout"]["granted_access"] |= 2
+    elif fault == "no-lifetime":
+        early["read_lifetime_handles"] = []
+    elif fault == "no-late":
+        (tmp_path / "late-10.json").write_text(json.dumps({"entered": False}))
+    elif fault in {"missing-byte", "duplicate-byte", "lost-diagnostic"}:
+        path = tmp_path / "canonical-10.bin"
+        data = path.read_bytes()
+        marker = b"U02-EXIT-FIRST-OUT:10\n"
+        if fault == "lost-diagnostic":
+            data = data.replace(b"FATAL: another Workflowy full server already holds '", b"muted")
+        else:
+            data = data.replace(marker, b"" if fault == "missing-byte" else marker * 2)
+        path.write_bytes(data)
+    elif fault == "child-inherits-log":
+        path = tmp_path / "held-30.json"
+        held = json.loads(path.read_text());held["file_ids"] = ["file"]
+        path.write_text(json.dumps(held))
+    elif fault == "shim-no-retry":
+        result["shim_observed_75"] = False
+    elif fault == "protocol-pollution":
+        (tmp_path / "shim.stdout.bin").write_bytes(b"daemon diagnostic\n")
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    (tmp_path / "target-10.ready.json").write_text(json.dumps(early))
+    with pytest.raises(AssertionError):
+        verify_exit_case(tmp_path)
+
+
+# @beacon[
+#   id=windows-launch-exit@native-busy-proof,
+#   role=test_windows_actual_start_and_shim_busy_exit: actual own-process exit and protocol proof,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Separately runs unchanged public Start or actual native stdio shim under shared containment; real OS guard contention yields interpreter exit 75 while an unrelated descendant stays alive and the shim retries then serves real protocol calls before ordinary daemon drain and natural exit.,
+# ]
+@pytest.mark.parametrize("mode", ["start", "shim"])
+def test_windows_actual_start_and_shim_busy_exit(mode):
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
+    source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
+    if not (native and source and shutil.which("pwsh.exe")):
+        pytest.skip("explicit native Windows dependency/source inputs unavailable")
+    scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("exit-" + mode + "-" + uuid4().hex)
+    run_controller(Path(__file__).with_name("windows_launch_exit_contract.ps1"), scratch,
+        ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch), "-Mode", mode], budget=300)
+    out = (scratch / "controller.stdout.log").read_text(encoding="utf-8-sig", errors="replace")
+    err = (scratch / "controller.stderr.log").read_text(encoding="utf-8-sig", errors="replace")
+    assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)
+    oracle = verify_exit_case(scratch)
+    (scratch / "independent-file-oracle.json").write_text(json.dumps(oracle, indent=2))
+    print(f"Actual {mode} busy-exit/protocol evidence: {scratch}")

@@ -42,7 +42,7 @@ def source_manifest(source: str, script: Path) -> dict:
     root = Path(source) if os.name == "nt" else Path(subprocess.check_output(["wslpath", "-u", source], text=True, timeout=10).strip())
     support = ["windows_hidden_fixture.ps1", "windows_wmi_fixture.cs", "windows_fixture.py", "windows_fixture_runtime.py",
                "windows_fixture_hooks.py", "windows_fixture_cache.py", "windows_wsl_instrumentation.py",
-               "windows_wsl_clients.py", "windows_output_qualification.py", script.name]
+                "windows_wsl_clients.py", "windows_output_qualification.py", "windows_launch_exit_fixture.py", script.name]
     paths = sorted((root / "src/workflowy_mcp").rglob("*.py"))
     paths += sorted(root.glob("*.py"))
     paths += [root / "tests" / name for name in support]
