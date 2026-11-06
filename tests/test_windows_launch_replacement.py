@@ -106,6 +106,27 @@ def test_replacement_constructor_keeps_own_install_and_stale_selection_distinct(
     assert 'AttachState.restart_or_join =' not in driver and 'AttachState.replacement_ready =' not in driver
 
 
+def test_replacement_bootstrap_adds_dependencies_before_shim_observation():
+    controller = Path(__file__).with_name('windows_launch_replacement_contract.ps1').read_text()
+    assert controller.index('site.addsitedir($DependencySite)') < controller.index('import windows_launch_replacement_fixture;')
+
+
+def test_exited_identity_uses_retained_times_and_previously_observed_image(monkeypatch):
+    from windows_launch_replacement_fixture import exited_identity
+    import windows_launch_graph_fixture as graph
+    class NativeTimes:
+        def GetProcessTimes(self, handle, birth, exited, kernel, user):
+            assert handle == 42
+            birth._obj.value, exited._obj.value = 100, 200
+            return True
+    monkeypatch.setattr(graph, 'api', lambda: NativeTimes())
+    monkeypatch.setattr(graph, 'identity', lambda *args: pytest.fail('no image query after actual exit'))
+    record = {'pid': 10, 'creation_filetime': 100, 'executable': 'owned-python.exe'}
+    assert exited_identity(42, record) == {**record, 'exit_filetime': 200}
+    with pytest.raises(AssertionError):
+        exited_identity(42, {**record, 'creation_filetime': 101})
+
+
 # @beacon[
 #   id=windows-launch-replacement@native,
 #   role=test_windows_native_shim_replacement: contained own-venv negotiation,

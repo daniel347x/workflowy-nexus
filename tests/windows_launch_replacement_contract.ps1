@@ -18,7 +18,7 @@ function Invoke-NexusLaunchReplacement($Python,$Venv,$Overlay,$DeploymentRoot,$D
     foreach($pair in @(@($Venv,$Overlay),@($oldVenv,$oldOverlay))) {
         $path=Join-Path $pair[0] 'Lib\site-packages\00-d2-exit.pth'
         $quoted=$pair[1]|ConvertTo-Json -Compress
-        [IO.File]::WriteAllText($path,"import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$quoted); import windows_fixture_runtime; windows_fixture_runtime.install(); import windows_launch_exit_fixture; windows_launch_exit_fixture.install(); import windows_launch_replacement_fixture; windows_launch_replacement_fixture.install()`nimport site; site.addsitedir($DependencySite)`n")
+        [IO.File]::WriteAllText($path,"import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$quoted); import windows_fixture_runtime; windows_fixture_runtime.install(); import windows_launch_exit_fixture; windows_launch_exit_fixture.install()`nimport site; site.addsitedir($DependencySite)`nimport windows_launch_replacement_fixture; windows_launch_replacement_fixture.install()`n")
         Write-NexusFixtureArtifact $path 'replacement-bootstrap-before-execution'
     }
     foreach($artifact in Get-ChildItem -LiteralPath $oldOverlay -Recurse -File) {

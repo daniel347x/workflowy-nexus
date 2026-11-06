@@ -137,14 +137,15 @@ def protocol(python):
     shim_driver()
 
 
-def exited_identity(handle, pid):
-    """Actual FILETIME birth and exit from the retained OS process handle."""
+def exited_identity(handle, recorded):
+    """Join retained-handle FILETIMEs to the already observed live image/birth."""
     import ctypes
-    from windows_launch_graph_fixture import api, identity
+    from windows_launch_graph_fixture import api
     times = [ctypes.c_uint64() for _ in range(4)]
     assert api().GetProcessTimes(handle, *(ctypes.byref(value) for value in times))
+    assert times[0].value == recorded['creation_filetime']
     assert times[1].value > times[0].value
-    return {**identity(handle, pid), 'exit_filetime': times[1].value}
+    return {**recorded, 'exit_filetime': times[1].value}
 
 
 # @beacon[
@@ -173,6 +174,7 @@ def driver():
     try:
         old_ready = wait_ready()
         assert old_ready['pid'] == old.pid
+        old_live = identity(old._process, old.pid)
         initial = asyncio.run(call_tools('d2_replacement_identity', 'd2_replacement_work'))
         await_file(root / f'replacement-body-start-{old.pid}.json')
         worker = threading.Thread(target=invoke_shim, name='fixture-native-shim-client')
@@ -186,7 +188,7 @@ def driver():
         event('finalizer-held', old_pid=old.pid, old_alive=True, protocol_unreturned=True)
         (root / 'replacement-release-finalizer').write_text('finalizer witness retained; finish delivery')
         assert wait_exit(old._process) == 0
-        old_exited = exited_identity(old._process, old.pid)
+        old_exited = exited_identity(old._process, old_live)
         event('old-exit', old=old_exited, actual_handle=old._process, exit_code=0)
         worker.join(timeout=120)
         assert not worker.is_alive() and not errors, errors
@@ -195,12 +197,13 @@ def driver():
         successor = target_record(ready['pid'])
         successor_handle = api().OpenProcess(0x101000, False, ready['pid'])
         assert successor_handle
-        assert identity(successor_handle, ready['pid'])['creation_filetime'] == successor['creation_filetime']
+        new_live = identity(successor_handle, ready['pid'])
+        assert new_live['creation_filetime'] == successor['creation_filetime']
         current = asyncio.run(call_tools('d2_replacement_identity'))[0]
         selected = json.loads(Path(os.environ['D2_REPLACEMENT_SELECTION']).read_text(encoding='utf-8-sig'))
         request = control('POST', {'protocol': 1, 'expected_instance_id': ready['instance_id']})
         assert wait_exit(successor_handle) == 0
-        new_exited = exited_identity(successor_handle, ready['pid'])
+        new_exited = exited_identity(successor_handle, new_live)
         write_json(root / 'replacement-outcome.json', {'old_snapshot': old_ready, 'new_snapshot': ready,
             'old_identity_tool': initial[0], 'work_reply': initial[1], 'new_identity_tool': current,
             'selection_after': selected, 'old_exit': 0, 'new_exit': 0,
