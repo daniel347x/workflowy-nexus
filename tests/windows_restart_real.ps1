@@ -341,8 +341,24 @@ try {
     foreach ($process in @($oldProcess,$sameProcess,$successorProcess)) {
         if ($null -ne $process) {
             $process.Refresh()
+            $released=$null;$releaseError=$null
+            if($ProductionLaunch -and $process.HasExited) {
+                # A reversible same-object rename exercises DELETE sharing
+                # after natural exit without deleting the diagnostic evidence.
+                $log=Join-Path (Join-Path $Scratch 'logs') "workflowy-mcp-server-$($process.Id).log"
+                $temporary=$log+'.fixture-release-'+[Guid]::NewGuid().ToString('N')
+                try {
+                    $beforeHash=(Get-FileHash -LiteralPath $log -Algorithm SHA256).Hash
+                    [IO.File]::Move($log,$temporary)
+                    [IO.File]::Move($temporary,$log)
+                    $released=((Get-FileHash -LiteralPath $log -Algorithm SHA256).Hash -ceq $beforeHash)
+                } catch {$released=$false;$releaseError=($_|Out-String);$exitCode=1}
+            }
+            $identity=@($actualLaunches|Where-Object {$_.pid -eq $process.Id})|Select-Object -First 1
             Write-NexusFixtureRecord (Join-Path $Scratch 'actual-interpreter-exits.jsonl') @{
                 pid=$process.Id;exited=$process.HasExited;exit_code=$(if($process.HasExited){$process.ExitCode}else{$null});
+                creation_filetime=$(if($identity){$identity.creation_filetime}else{$null});image=$(if($identity){$identity.image}else{$null});
+                post_exit_delete_sharing_released=$released;release_error=$releaseError;
                 process_handle_observation=$true;observed_before_forced_fixture_cleanup=$true}
             $process.Dispose()
         }

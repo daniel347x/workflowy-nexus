@@ -226,6 +226,9 @@ def test_windows_daemon_fixes_real_wsl():
         assert native_result["old_exit_code"] == native_result["same_version_exit_code"] == 0
         assert result["cold"]["first_wsl_tool_call"]["value"]["pid"] == native_result["old"]["pid"]
         assert result["cold"]["launch_to_first_wsl_call_s_bounds"][0] > 0
+        exits = [json.loads(line) for line in (scratch / "actual-interpreter-exits.jsonl").read_text().splitlines()]
+        assert len(exits) == 3 and all(row["exited"] and row["exit_code"] == 0
+            and row["post_exit_delete_sharing_released"] and row["creation_filetime"] for row in exits)
         assert len(result["batches"]) == 3 and all(batch["fresh_processes"] == 32 for batch in result["batches"])
         assert all(sample["pending_dead_transports"] == 0 for sample in result["samples"])
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
