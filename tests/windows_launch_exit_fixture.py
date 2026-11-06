@@ -202,7 +202,7 @@ def install():
 #   role=early_driver: native early-entry exit cases,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Uses the real binding and package entry for selected help argument import guard-unavailable lifespan-dependency and run failures; guard unavailability is a real isolated path fault while injected exceptions stay on permitted dependencies and exact interpreter handles codes files and finalization remain native facts.,
+#   comment=Uses the real binding and package entry with separate authoritative test-runtime roots for selected entry guard setup and run failures; a real owned writer.lock directory creates guard unavailability while injected dependencies leave protected source unchanged and actual handles codes diagnostics and finalization remain native facts.,
 # ]
 def early_driver():
     """Actual binding/entry exits; distinguish OS conditions from injected faults."""
@@ -219,14 +219,20 @@ def early_driver():
     results = []
     for name, arguments, expected in selections:
         argv = [sys.executable, '-m', 'workflowy_mcp', *arguments]
-        environment = {**os.environ, 'D2_EARLY_CASE': name}
+        # The test-runtime override outranks ordinary job-root configuration.
+        # Each selected target gets its own root so a deliberate guard-path
+        # fault cannot contaminate a later, unrelated failure scenario.
+        environment = {**os.environ, 'D2_EARLY_CASE': name,
+                       'WORKFLOWY_MCP_TEST_RUNTIME_DIR': str(case / ('runtime-' + name))}
         if name == 'guard-unavailable':
             from workflowy_mcp import carto_job_governance as gov
             from workflowy_mcp.config import get_server_config
             from workflowy_mcp.coherence.paths import writer_lock_path
             isolated_jobs = case / 'unavailable-jobs'
             previous = os.environ.get('CARTOGRAPHER_JOBS_DIR')
+            previous_runtime = os.environ.get('WORKFLOWY_MCP_TEST_RUNTIME_DIR')
             os.environ['CARTOGRAPHER_JOBS_DIR'] = str(isolated_jobs)
+            os.environ['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] = environment['WORKFLOWY_MCP_TEST_RUNTIME_DIR']
             try:
                 api = get_server_config(reload=True).get_api_config()
                 scope = gov.derive_account_scope_id(api.base_url, api.api_key.get_secret_value())
@@ -241,6 +247,10 @@ def early_driver():
                     os.environ.pop('CARTOGRAPHER_JOBS_DIR', None)
                 else:
                     os.environ['CARTOGRAPHER_JOBS_DIR'] = previous
+                if previous_runtime is None:
+                    os.environ.pop('WORKFLOWY_MCP_TEST_RUNTIME_DIR', None)
+                else:
+                    os.environ['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] = previous_runtime
             environment['CARTOGRAPHER_JOBS_DIR'] = str(isolated_jobs)
         child = launch_daemon(sys._base_executable, sys.executable, argv, env=environment)
         try:

@@ -274,6 +274,52 @@ def test_startup_fault_oracle_rejects_corruptions(tmp_path, fault):
         verify_early_case(tmp_path, STARTUP_FAULTS)
 
 
+def test_early_driver_isolates_the_authoritative_test_runtime_per_case(monkeypatch, tmp_path):
+    """Model only: detect real test-runtime precedence, not a native guard pass."""
+    from types import SimpleNamespace
+    import windows_launch_exit_fixture as fixture
+    from workflowy_mcp import daemon_launch, carto_job_governance as gov, config
+    from workflowy_mcp.coherence import paths
+    monkeypatch.setenv('D2_EXIT_CASE_ROOT', str(tmp_path))
+    monkeypatch.setenv('D2_EXIT_SELECTION', ','.join(STARTUP_FAULTS))
+    monkeypatch.setenv('WORKFLOWY_MCP_TEST_RUNTIME_DIR', str(tmp_path / 'original-runtime'))
+    monkeypatch.setenv('CARTOGRAPHER_JOBS_DIR', str(tmp_path / 'original-jobs'))
+    api = SimpleNamespace(base_url='https://127.0.0.1:9', api_key=SimpleNamespace(get_secret_value=lambda: 'fake'))
+    monkeypatch.setattr(config, 'get_server_config', lambda **kw: SimpleNamespace(get_api_config=lambda: api))
+    monkeypatch.setattr(gov, 'derive_account_scope_id', lambda *args: 'a' * 32)
+    monkeypatch.setattr(paths, 'writer_lock_path', lambda scope: Path(os.environ['WORKFLOWY_MCP_TEST_RUNTIME_DIR']) / scope / 'writer.lock')
+    observed = []
+
+    class Child:
+        logging_error = None
+        _process = 123
+        def __init__(self, case):
+            self.pid = 100 + len(observed)
+            self.log_path = str(tmp_path / (case + '.log'))
+            self.case = case
+        def poll(self):
+            return 74 if self.case == 'guard-unavailable' else 1
+        def close(self):
+            pass
+
+    def launch(base, venv, argv, *, env):
+        name = env['D2_EARLY_CASE']
+        expected = tmp_path / ('runtime-' + name)
+        assert env['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] == str(expected)
+        if name == 'guard-unavailable':
+            assert (expected / ('a' * 32) / 'writer.lock').is_dir()
+        else:
+            assert not (expected / ('a' * 32) / 'writer.lock').exists()
+        observed.append(dict(env))
+        return Child(name)
+
+    monkeypatch.setattr(daemon_launch, 'launch_daemon', launch)
+    fixture.early_driver()
+    assert len(observed) == 3 and len({row['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] for row in observed}) == 3
+    assert os.environ['WORKFLOWY_MCP_TEST_RUNTIME_DIR'] == str(tmp_path / 'original-runtime')
+    assert os.environ['CARTOGRAPHER_JOBS_DIR'] == str(tmp_path / 'original-jobs')
+
+
 # @beacon[
 #   id=windows-launch-exit@native-busy-proof,
 #   role=test_windows_actual_start_and_shim_busy_exit: actual own-process exit and protocol proof,
