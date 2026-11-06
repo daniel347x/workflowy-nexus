@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_graph_fixture import DIAGNOSTICS, MANAGED, PLANT, PROGRESS, no_console_oracle, verify_graph
+from windows_launch_graph_fixture import DIAGNOSTICS, MANAGED, PLANT, PROGRESS, no_console_oracle, tool_result, verify_graph
 
 
 def synthetic_graph(root, case='hold-start'):
@@ -119,6 +119,22 @@ def test_graph_diagnostic_oracle_rejects_missing_and_extra_routes(tmp_path, faul
         path.write_bytes(data)
     with pytest.raises(AssertionError):
         verify_graph(tmp_path)
+
+
+def test_parsed_tool_result_keeps_dataclass_content_and_metadata():
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    @dataclass
+    class Reply:
+        is_error: bool
+        structured_content: dict
+        meta: dict
+        content: list
+    block = SimpleNamespace(model_dump=lambda **kwargs: {'type': 'text', 'text': 'real reply'})
+    value = Reply(False, {'pid': 10}, {'identity': 'fixture'}, [block])
+    assert not hasattr(value, 'model_dump')
+    assert tool_result(value) == {'is_error': False, 'structured_content': {'pid': 10},
+        'meta': {'identity': 'fixture'}, 'content': [{'type': 'text', 'text': 'real reply'}]}
 
 
 # @beacon[

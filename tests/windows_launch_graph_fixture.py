@@ -310,6 +310,12 @@ def control(method='GET', body=None):
         return json.load(reply)
 
 
+def tool_result(value):
+    """The pinned FastMCP parsed result is a dataclass, not a Pydantic model."""
+    return {'is_error': value.is_error, 'structured_content': value.structured_content,
+            'meta': value.meta, 'content': [block.model_dump(mode='json') for block in value.content]}
+
+
 async def calls():
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
@@ -319,8 +325,7 @@ async def calls():
         progress = await client.call_tool('d2_graph_progress', {})
         job = await client.call_tool('d2_native_job', {})
         assert not any(item.is_error for item in (ping, progress, job))
-        return {'ping': ping.model_dump(mode='json'), 'progress': progress.model_dump(mode='json'),
-                'job': job.model_dump(mode='json')}
+        return {'ping': tool_result(ping), 'progress': tool_result(progress), 'job': tool_result(job)}
 
 
 def wait_ready():
@@ -389,7 +394,7 @@ def hold_case(kind):
         command = [str(Path(os.environ['D2_GRAPH_PWSH'])), '-NoProfile', '-NonInteractive', '-File', str(wrapper)]
     else:
         command = [sys.executable, '-B', '-m', 'workflowy_mcp']
-    threads, readers, caller_handle, viewer_handle = [], [], None, None
+    threads, readers, caller_handle, viewer_handle, target_handle = [], [], None, None, None
     fill_results = [{}, {}]
     try:
         if kind == 'hold-start':
@@ -467,9 +472,24 @@ def hold_case(kind):
             'viewer_still_paused_at_actual_target_exit': True, 'viewer': viewer_record,
             'evidence_scope': 'native Windows loopback; accepted fixture child; not real WSL workload'})
         kernel.CloseHandle(target_handle)
+        target_handle = None
     finally:
         (root / 'release-viewer').write_text('ordinary viewer release')
         (root / 'release-job').write_text('ordinary fixture child release')
+        if target_handle and not (root / 'graph-outcome.json').exists():
+            # A failed fixture earns no exit credit. Still give its exact owned
+            # target the ordinary drain opportunity before shared cleanup.
+            cleanup = {'failed_fixture_only': True}
+            try:
+                current = control()
+                assert current['pid'] == target['pid']
+                cleanup['reply'] = control('POST', {'protocol': 1, 'expected_instance_id': current['instance_id']})
+                cleanup['exit_code'] = wait_exit(target_handle, 30)
+            except Exception as error:
+                cleanup['unqualified_cleanup_error'] = repr(error)
+            write_json(root / 'graph-failed-cleanup.json', cleanup)
+        if target_handle:
+            kernel.CloseHandle(target_handle)
         # Only now read the original channels. This cleanup is independent of
         # daemon output; it cannot turn an earlier blocked target into success.
         def read_original(index):
