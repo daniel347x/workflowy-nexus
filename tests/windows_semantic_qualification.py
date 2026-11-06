@@ -282,7 +282,11 @@ def verify(lane):
         metrics = successor['metrics']
         assert len(metrics['startup_gc']) == 1 and len(metrics['refreshes']) == 1
         refresh = metrics['refreshes'][0]
-        assert refresh['status'] == 'published' and refresh['node_count'] >= 50000
+        # RefreshOutcome.to_result_dict preserves the legacy success shape;
+        # it does not export RefreshOutcome.status. The observer's None is not
+        # a failed refresh. Require the returned full-size count and the whole
+        # unchanged completion/counter line below, not an invented status key.
+        assert refresh['node_count'] >= 50000
         assert refresh['completed_qpc'] >= refresh['started_qpc']
         assert refresh['duration_s'] == refresh['completed_qpc'] - refresh['started_qpc']
     totals = []
@@ -304,6 +308,14 @@ def verify(lane):
             assert channel['granted_access'] & 4 and not channel['granted_access'] & 2
             assert channel['path'].endswith(f'workflowy-mcp-server-{pid}.log')
         data = (lane / 'logs' / f'workflowy-mcp-server-{pid}.log').read_bytes()
+        refresh_lines = [part + b'\n' for part in data.split(b'\n')[:-1]
+                         if b'Refreshed /nodes-export cache (' in part]
+        assert len(refresh_lines) == int(pid != old)
+        if refresh_lines:
+            metrics = next(row['metrics'] for row in wsl['successors'] if row['metrics']['pid'] == pid)
+            count = metrics['refreshes'][0]['node_count']
+            assert f'{count} nodes, base '.encode() in refresh_lines[0]
+            assert b' index[' in refresh_lines[0] and refresh_lines[0].endswith(b']\n')
         rows = []
         for label, marker, expected in [('early', EARLY, 1), ('late', LATE, 1),
                 ('body', BODY, int(pid == old)), ('finalizer', FINALIZER, int(pid == old)),
@@ -317,7 +329,9 @@ def verify(lane):
         if pid == old:
             assert data.index(BODY) < data.index(FINALIZER) < data.index(DELIVERY) < data.index(LATE)
         totals.append({'pid': pid, 'bytes': len(data), 'physical_lfs': data.count(b'\n'),
-                       'sha256': hashlib.sha256(data).hexdigest(), 'markers': rows})
+                       'sha256': hashlib.sha256(data).hexdigest(), 'markers': rows,
+                       'complete_refresh_lines': [{'hex': line.hex(), 'bytes': len(line), 'physical_lfs': 1,
+                           'sha256': hashlib.sha256(line).hexdigest()} for line in refresh_lines]})
     for record in (read(f'semantic-body-entered-{old}.json'), finalizer, finished):
         assert record['lifecycle']['phase'] == 'draining'
         no_console(record)

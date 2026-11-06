@@ -6,6 +6,7 @@ existing serial Windows/WSL lane with its explicit semantic selector.
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import types
 
@@ -85,12 +86,12 @@ def synthetic(root):
     delivery = json.dumps({'parse': parsed}).encode()
     gc_row = {'started_qpc': 2., 'completed_qpc': 3., 'duration_s': 1., 'owner': 'workflowy_mcp.broker_protocol.gc_logs'}
     metrics = {'startup_gc': [gc_row], 'tagged_post_replies': [{'monotonic': 5.}],
-        'refreshes': [{'started_qpc': 4., 'completed_qpc': 5., 'duration_s': 1., 'status': 'published', 'node_count': 50000}]}
+        'refreshes': [{'started_qpc': 4., 'completed_qpc': 5., 'duration_s': 1., 'status': None, 'node_count': 50000}]}
     wsl = {'semantic_samples': [{'stage': stage, **identity, 'glimpse': raw, 'dock': dock, 'parse': parsed, 'oracle': oracle}
         for stage, identity in zip(('old', 'same', 'successor'), instances)],
         'semantic_finalizer_hold': {'identity': {**instances[0], 'phase': 'draining'}, 'response_qpc': 3},
         'cold': {'native_start': {'qpc': 1., 'frequency': 1.}, 'metrics': metrics},
-        'successors': [{'metrics': metrics}, {'metrics': metrics}]}
+        'successors': [{'metrics': {**metrics, 'pid': 101}}, {'metrics': {**metrics, 'pid': 102}}]}
     records = {'result.json': dict(zip(('old', 'same_version', 'successor'), instances)), 'wsl-result.json': wsl,
         'semantic-body-completed-100.json': body,
         'semantic-body-entered-100.json': {**no_console, 'lifecycle': lifecycle},
@@ -111,6 +112,8 @@ def synthetic(root):
         data = semantic.EARLY
         if pid == 100:
             data += semantic.BODY + b'U02-SEMANTIC-MANAGED\n' + semantic.FINALIZER + semantic.DELIVERY
+        else:
+            data += b'Refreshed /nodes-export cache (recovery): adopted epoch 1, 50000 nodes, base C:\\own in 1.0s index[counts:views_indexed=2]\n'
         (root / 'logs' / f'workflowy-mcp-server-{pid}.log').write_bytes(data + semantic.LATE)
         exits.append({'pid': pid, 'exited': True, 'exit_code': 0, 'process_handle_observation': True,
             'post_exit_delete_sharing_released': True, 'creation_filetime': 1, 'exit_filetime': 116444736000000020})
@@ -122,7 +125,8 @@ def synthetic(root):
 @pytest.mark.parametrize('fault', [None, 'empty', 'missing-note', 'dock-leak', 'wrong-pid', 'wrong-instance',
     'wrong-parse', 'wrong-source', 'premature-delivery', 'finalizer-not-draining', 'wrong-exit', 'too-early-exit',
     'missing-gc', 'gc-before-stopwatch', 'missing-refresh', 'wrong-file', 'overwrite', 'no-lifetime',
-    'console-list', 'fresh-conout', 'live-worker', 'lost-body', 'duplicate-late', 'silent-output', 'lost-cut'])
+    'console-list', 'fresh-conout', 'live-worker', 'lost-body', 'duplicate-late', 'silent-output', 'lost-cut',
+    'missing-refresh-line', 'missing-refresh-count'])
 def test_semantic_oracle_rejects_independent_corruptions(tmp_path, fault):
     synthetic(tmp_path)
 
@@ -133,7 +137,7 @@ def test_semantic_oracle_rejects_independent_corruptions(tmp_path, fault):
         path.write_text(json.dumps(value))
 
     if fault in ('empty', 'missing-note', 'dock-leak', 'wrong-pid', 'wrong-instance', 'wrong-parse', 'wrong-source',
-                 'premature-delivery', 'missing-gc', 'gc-before-stopwatch', 'missing-refresh'):
+                 'premature-delivery', 'missing-gc', 'gc-before-stopwatch', 'missing-refresh', 'missing-refresh-count'):
         def corrupt(value):
             sample = value['semantic_samples'][0]
             if fault == 'empty': sample['glimpse']['markdown'] = '(empty)'
@@ -146,6 +150,7 @@ def test_semantic_oracle_rejects_independent_corruptions(tmp_path, fault):
             elif fault == 'premature-delivery': value['semantic_finalizer_hold']['response_qpc'] = 10
             elif fault == 'missing-gc': value['cold']['metrics']['startup_gc'] = []
             elif fault == 'gc-before-stopwatch': value['cold']['native_start']['qpc'] = 3
+            elif fault == 'missing-refresh-count': value['successors'][0]['metrics']['refreshes'][0]['node_count'] = 1
             else: value['successors'][0]['metrics']['refreshes'] = []
         change('wsl-result.json', corrupt)
     elif fault == 'finalizer-not-draining':
@@ -172,8 +177,25 @@ def test_semantic_oracle_rejects_independent_corruptions(tmp_path, fault):
         data = path.read_bytes()
         path.write_bytes(data.replace(semantic.BODY, b'') if fault == 'lost-body' else
                          data + (semantic.LATE if fault == 'duplicate-late' else b'U02-SEMANTIC-SILENT'))
+    elif fault == 'missing-refresh-line':
+        path = tmp_path / 'logs/workflowy-mcp-server-101.log'
+        path.write_bytes(semantic.EARLY + semantic.LATE)
     if fault:
         with pytest.raises(AssertionError):
             semantic.verify(tmp_path)
     else:
         assert len(semantic.verify(tmp_path)['files']) == 3
+
+
+def test_saved_semantic_native_evidence():
+    """Verifier-only recheck of the exact executed source, never a native rerun."""
+    value = os.environ.get('NEXUS_SEMANTIC_SAVED_RECORD')
+    if not value:
+        pytest.skip('explicit saved semantic native record unavailable')
+    lane = Path(value)
+    source = json.loads((lane / 'source-manifest.json').read_text())
+    assert source['commit'] == '3833ec512bd9840b3fee9ddafd9b575a2bcc1aab'
+    assert source['head_tree'] == source['tree_hash'] == '7fcbfb839fea3e9d0069c4943f25a06f4a5f95be'
+    result = semantic.verify(lane)
+    (lane / 'independent-semantic-oracle.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    assert len(result['files']) == len(result['semantic_samples']) == 3
