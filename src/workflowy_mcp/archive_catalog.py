@@ -145,7 +145,7 @@ class CatalogFailed(RuntimeError):
 #   role=ArchiveCatalog: derived archive facts and durable AP-core memory,
 #   slice_labels=nexus--archives,
 #   kind=ast,
-#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild with resumable runtime-aside cleanup; S1-S8 use WAL snapshots and foreground building passes never reopen or join the writer.,
+#   comment=Owns ArchiveStore's one derived SQLite catalog: atomic listing/install generations and a memory-first background rebuild with resumable runtime-aside cleanup; S1-S8 use WAL snapshots, unopened catalogs attempt discovery and foreground passes never join an active build writer.,
 # ]
 class ArchiveCatalog:
     """One store-owned catalog; construction performs no filesystem work.
@@ -168,6 +168,7 @@ class ArchiveCatalog:
         self._status = "building"
         self._reason = "catalog has not been opened"
         self._opened = False
+        self._opening = False
         self._published = False
         self._complete = False
         self._needs_rebuild = False
@@ -274,13 +275,22 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.open: publish or reopen the catalog,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Opens a sound complete generation and resumes its interrupted aside cleanup or publishes generation 1 with carried/salvaged memory before parsing; closes daemon handles before an aside rename and reports retryable publication or runtime failure.,
+    #   comment=Attempts initial or failed open and reports runtime failure; nonblocking admission to the one writer lock lets foreground calls return during background publication. Reopens complete facts or publishes carried/salvaged generation 1 with daemon handles closed before rename.,
     # ]
     def open(self):
-        """Open once, resuming completed-rebuild cleanup or deferred publication."""
-        if self._opened:
+        """Attempt open without joining an in-progress publication or build.
+
+        An unopened catalog's descriptive ``building`` status is not evidence
+        that a worker is running: its first caller must still try the runtime
+        path and report failure. The existing writer lock arbitrates that try;
+        a foreground caller never waits for another owner's publication.
+        """
+        if self._opened or self._opening:
             return self._status
-        with self._writer_lock:
+        if not self._writer_lock.acquire(blocking=False):
+            return self._status
+        self._opening = True
+        try:
             if self._opened:
                 return self._status
             try:
@@ -374,6 +384,9 @@ class ArchiveCatalog:
             except (sqlite3.DatabaseError, OSError) as exc:
                 self._failure(exc)
             return self._status
+        finally:
+            self._writer_lock.release()
+            self._opening = False
 
     def _verify(self, path, entry):
         name, mtime, size = entry
@@ -478,20 +491,23 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.sync: one listing pass and commit,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Consumes the store's existing listing and same-call reductions; verifies outside the writer lock then restats and installs one generation, retrying only pending runtime-aside cleanup. Building returns at entry even before memory publication without reopening or writer-lock acquisition.,
+    #   comment=Consumes the store's existing listing and same-call reductions; attempts unopened catalogs without waiting on publication, then returns if building. Ready verification stays outside the writer lock and one restatted generation installs inside it; retries pending runtime-aside cleanup.,
     # ]
     def sync(self, listing, *, folder=None, reused=None, reason=None):
-        """Apply a shared listing, or return at entry while building.
+        """Attempt lazy open, then apply a listing only to a ready catalog.
 
-        ``reused`` contains only same-call facts. Even before generation 1 is
-        published, a foreground pass never opens or waits for the build. A
-        ready pass retries a failed completed-rebuild aside deletion only.
+        ``reused`` contains only same-call facts. An unopened catalog must try
+        its runtime path; open's nonblocking admission preserves foreground
+        availability even before generation 1 is published. A building pass
+        never verifies or waits for the build. A ready pass retries pending
+        completed-rebuild aside deletion only.
         """
         folder = str(folder if folder is not None else self.store._folder_provider() or "").strip()
         self._folder_state = {"folder": folder, "reason": reason}
-        # This test is at entry, including the pre-publication window. Opening
-        # a building catalog here would wait on the background writer lock.
-        if self._status == "building":
+        # A descriptive initial status is not an active build. Once an open
+        # owns publication, or memory has been published, return before even
+        # attempting the build's writer lock or verifying an archive.
+        if self._status == "building" and (self._opening or self._opened):
             self._request_build()
             return self._status
         if not self._opened:
@@ -702,13 +718,14 @@ class ArchiveCatalog:
     #   role=ArchiveCatalog.install_written_file: export and mount install,
     #   slice_labels=nexus--archives,
     #   kind=ast,
-    #   comment=Installs an admitted daemon-written file from its verified document and read-back bytes without a parse or second listing; building declines before any reopen and one restatted install commits once. Failure never changes the export acknowledgment.,
+    #   comment=Installs an admitted daemon-written file from its verified document and read-back bytes without a parse or second listing; attempts lazy open without waiting on publication and defers building. One restatted install commits once; failure never changes the export acknowledgment.,
     # ]
     def install_written_file(self, path, document, data, stat=None):
-        """Install without reparsing, or decline a building catalog at entry.
+        """Attempt lazy open, then install only if ready, without reparsing.
 
         Return None outside the folder, False for a deferred/failed attempt,
-        and True after installation. The caller owns the unchanged ack/log.
+        and True after installation. Open never waits for a background build,
+        including pre-publication. The caller owns the unchanged ack/log.
         """
         from .tool_path_resolution import resolve_tool_path
 
@@ -719,7 +736,7 @@ class ArchiveCatalog:
         resolved = resolve_tool_path(folder, param="archive_folder", context="archive folder", direction="read").resolved
         if path.resolve().parent != Path(resolved).resolve():
             return None
-        if self._status == "building":
+        if self._status == "building" and (self._opening or self._opened):
             self._request_build()
             return False
         if not self._opened:

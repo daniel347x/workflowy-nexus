@@ -686,18 +686,41 @@ def test_new_e6_report_during_verification_is_not_cleared_by_old_pass(env, monke
     assert cat.read_plan(key)["state"] == "verified"
 
 
-def test_runtime_directory_failure_does_not_change_resident_reads(env, monkeypatch):
+@pytest.mark.parametrize("operation", ["resident", "startup", "install"])
+def test_runtime_directory_failure_does_not_change_resident_reads(env, monkeypatch, operation):
     from workflowy_mcp import config
 
-    folder, _, _ = env
-    _write(folder)
+    folder, _, path = env
+    file = _write(folder)
+    attempts = []
     def failed():
+        attempts.append(True)
         raise PermissionError("injected runtime directory denial")
     monkeypatch.setattr(config, "get_runtime_base_dir", failed)
     store = ArchiveStore(folder_provider=lambda: str(folder))
-    assert "PLANV2" in store.all_ap_cores()
+    if operation == "resident":
+        assert "PLANV2" in store.all_ap_cores()
+    elif operation == "startup":
+        store.sync_catalog()
+    else:
+        assert store.catalog.install_written_file(file, _document(), file.read_bytes(), file.stat()) is False
+    assert attempts
     assert store.catalog.status()["status"] == "failed"
     assert "runtime directory denial" in store.catalog.status()["reason"]
+    with pytest.raises(CatalogFailed, match="runtime directory denial"):
+        store.catalog.by_core("PLANV2")
+    before = len(attempts)
+    # A later unchanged resident pass retries catalog open, but still serves
+    # its resident answer while the same runtime fault remains.
+    assert "PLANV2" in store.all_ap_cores()
+    assert len(attempts) == before + 1
+    assert store.catalog.status()["status"] == "failed"
+    monkeypatch.setattr(config, "get_runtime_base_dir", lambda: path.parent)
+    assert "PLANV2" in store.all_ap_cores()
+    assert store.catalog.status()["status"] == "building"
+    assert store.catalog.status()["generation"] == 1
+    assert store.catalog.build_in_background() == "ready"
+    assert store.catalog.by_core("PLANV2")["reserved"]
     store.catalog.close()
 
 
@@ -904,22 +927,51 @@ def test_measurement_rss_uses_exec_address_space_not_parent_high_water(monkeypat
     assert "VmHWM" in basis
 
 
-@pytest.mark.parametrize("operation", ["sync", "install"])
-def test_building_before_memory_publication_never_takes_foreground_writer_lock(env, operation):
+@pytest.mark.parametrize("operation", ["sync", "install", "startup", "resident", "open"])
+def test_building_before_memory_publication_never_takes_foreground_writer_lock(env, monkeypatch, operation):
     folder, store, _ = env
     file = _write(folder)
     cat = store.catalog
     assert cat.status()["status"] == "building"
     assert cat.status()["generation"] is None
     document, data, stat = _document(), file.read_bytes(), file.stat()
-    cat._writer_lock.acquire()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(cat.sync, store._list_folder(str(folder)), folder=str(folder)) if operation == "sync" else pool.submit(cat.install_written_file, file, document, data, stat)
+    entered, release = threading.Event(), threading.Event()
+    connect = cat._connect
+    def paused(*args, **kwargs):
+        assert cat._writer_lock.locked()
+        assert not cat._opened and not cat._published
+        entered.set()
+        assert release.wait(10)
+        return connect(*args, **kwargs)
+    monkeypatch.setattr(cat, "_connect", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # Pause an actual background build inside initial publication, not an
+        # artificial final state or an unrelated manually held lock.
+        build = pool.submit(cat.build_in_background)
         try:
-            assert future.result(timeout=1) == ("building" if operation == "sync" else False)
+            assert entered.wait(10)
+            if operation == "sync":
+                future = pool.submit(cat.sync, store._list_folder(str(folder)), folder=str(folder))
+                assert future.result(timeout=1) == "building"
+            elif operation == "install":
+                future = pool.submit(cat.install_written_file, file, document, data, stat)
+                assert future.result(timeout=1) is False
+            elif operation == "startup":
+                future = pool.submit(store.sync_catalog)
+                assert future.result(timeout=1) is cat
+            elif operation == "resident":
+                future = pool.submit(store.all_ap_cores)
+                assert "PLANV2" in future.result(timeout=1)
+            else:
+                future = pool.submit(cat.open)
+                assert future.result(timeout=1) == "building"
+            assert cat.status()["generation"] is None
         finally:
-            cat._writer_lock.release()
-    assert not cat._opened
+            monkeypatch.setattr(cat, "_connect", connect)
+            release.set()
+        assert build.result(timeout=10) == "ready"
+    assert cat.status()["generation"] == 2
+    assert cat.by_core("PLANV2")["reserved"]
 
 
 @pytest.mark.parametrize("recovery", ["reopen", "pass"])
