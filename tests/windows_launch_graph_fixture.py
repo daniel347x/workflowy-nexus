@@ -1,0 +1,517 @@
+"""TEST ONLY: unchanged public launch graphs, stopped callers and sensitive plants.
+
+The only pipes in this module are deliberately blocked caller originals or MCP
+protocol channels. They never capture daemon output. All processes are owned
+under the shared unlimited job and non-visible station; plants are test-only.
+"""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+from ctypes import wintypes as w
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+from windows_launch_exit_fixture import await_file, write_json
+
+PROGRESS = b'U02-GRAPH-NATIVE\x00\xff\n'
+MANAGED = b'U02-GRAPH-MANAGED\n'
+PLANT = b'U02-GRAPH-HEALTHY-FILE\n'
+
+
+def private_environment():
+    """Retain isolated fixture/OS inputs, never a provider credential in a payload."""
+    ordinary = {'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'TEMP', 'TMP',
+        'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+        'PROGRAMDATA', 'PUBLIC', 'ALLUSERSPROFILE', 'SYSTEMDRIVE', 'PROCESSOR_ARCHITECTURE',
+        'NUMBER_OF_PROCESSORS', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'PYTHONDONTWRITEBYTECODE'}
+    return {key: value for key, value in os.environ.items() if key.upper() in ordinary
+        or key.startswith(('WORKFLOWY_', 'NEXUS_FIXTURE_', 'D2_', 'XDG_'))
+        or key == 'NEXUS_RESTART_SOURCE_ROOT'}
+
+
+def api():
+    from windows_launch_file_fixture import native_api
+    kernel = native_api()
+    signatures = {
+        'CompareObjectHandles': (w.BOOL, [w.HANDLE, w.HANDLE]),
+        'CreateEventW': (w.HANDLE, [ctypes.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR]),
+        'CreateMutexW': (w.HANDLE, [ctypes.c_void_p, w.BOOL, w.LPCWSTR]),
+        'ResumeThread': (w.DWORD, [w.HANDLE]),
+        'WaitForSingleObject': (w.DWORD, [w.HANDLE, w.DWORD]),
+        'GetExitCodeProcess': (w.BOOL, [w.HANDLE, ctypes.POINTER(w.DWORD)]),
+        'PeekNamedPipe': (w.BOOL, [w.HANDLE, ctypes.c_void_p, w.DWORD, ctypes.c_void_p,
+                                   ctypes.POINTER(w.DWORD), ctypes.c_void_p]),
+    }
+    for name, (result, arguments) in signatures.items():
+        getattr(kernel, name).restype = result
+        getattr(kernel, name).argtypes = arguments
+    return kernel
+
+
+def identity(handle, pid):
+    kernel = api()
+    times = [ctypes.c_uint64() for _ in range(4)]
+    assert kernel.GetProcessTimes(handle, *(ctypes.byref(item) for item in times))
+    image, length = ctypes.create_unicode_buffer(32768), w.DWORD(32768)
+    assert kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length))
+    return {'pid': pid, 'creation_filetime': times[0].value, 'executable': image.value,
+            'user_cpu_100ns': times[3].value}
+
+
+def process_handles(process):
+    class Entry(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_size_t) for name in ('handle', 'handle_count', 'pointer_count')] + [
+            (name, w.ULONG) for name in ('granted_access', 'object_type_index', 'handle_attributes', 'reserved')]
+    query = ctypes.WinDLL('ntdll').NtQueryInformationProcess
+    query.argtypes = [w.HANDLE, w.ULONG, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+    query.restype = w.LONG
+    size = 65536
+    while True:
+        buffer, required = ctypes.create_string_buffer(size), w.ULONG()
+        status = query(process, 51, buffer, size, ctypes.byref(required))
+        if status >= 0:
+            break
+        assert status & 0xffffffff in {0xc0000004, 0x80000005}
+        size = max(size * 2, required.value)
+    count = ctypes.c_size_t.from_buffer(buffer).value
+    offset = 2 * ctypes.sizeof(ctypes.c_size_t)
+    assert offset + count * ctypes.sizeof(Entry) <= size
+    return [{name: getattr(item, name) for name, _ in Entry._fields_}
+            for item in (Entry.from_buffer_copy(buffer, offset + i * ctypes.sizeof(Entry)) for i in range(count))]
+
+
+# @beacon[
+#   id=windows-launch-graph@object-exclusion,
+#   role=compare_objects: exact-owned arbitrary native handle comparison,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Compares duplicated native objects rather than numeric handles or blocking pipe-name queries; validates exact birth/image and records errors separately while distinguishing positive caller inheritance from earliest target exclusion.,
+# ]
+def compare_objects(record, sentinels):
+    kernel = api()
+    process = kernel.OpenProcess(0x1040, False, record['pid'])
+    assert process, ctypes.get_last_error()
+    try:
+        actual = identity(process, record['pid'])
+        assert actual['creation_filetime'] == record['creation_filetime']
+        assert actual['executable'].casefold() == record['executable'].casefold()
+        rows = process_handles(process)
+        matches = {name: [] for name in sentinels}
+        errors = []
+        for row in rows:
+            duplicate = w.HANDLE()
+            if not kernel.DuplicateHandle(process, row['handle'], kernel.GetCurrentProcess(),
+                                          ctypes.byref(duplicate), 0, False, 2):
+                errors.append({'handle': row['handle'], 'error': ctypes.get_last_error()})
+                continue
+            try:
+                for name, original in sentinels.items():
+                    if kernel.CompareObjectHandles(duplicate, original):
+                        matches[name].append(row['handle'])
+            finally:
+                kernel.CloseHandle(duplicate)
+        return {'identity': actual, 'handles': rows, 'matches': matches, 'errors': errors,
+                'object_comparison': 'CompareObjectHandles; no pipe-name query', 'qpc': time.perf_counter()}
+    finally:
+        kernel.CloseHandle(process)
+
+
+# @beacon[
+#   id=windows-launch-graph@owned-test-create,
+#   role=owned_process: suspended fixture caller or sensitivity plant custody,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Creates only test callers viewers and plants suspended in the inherited contained station; retains original thread exact birth/image complete command/environment bytes zero pre-execution CPU and fresh station facts before resume without replacing product Start/shim children.,
+# ]
+def owned_process(command, *, environment, handles, stdin, stdout, stderr, flags, label, cwd=None):
+    import _winapi
+    import subprocess
+    from windows_fixture_runtime import native_console_placement
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    kernel = api()
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags = subprocess.STARTF_USESTDHANDLES
+    startup.hStdInput, startup.hStdOutput, startup.hStdError = stdin, stdout, stderr
+    startup.lpAttributeList = {'handle_list': list(dict.fromkeys([stdin, stdout, stderr, *handles]))}
+    for handle in startup.lpAttributeList['handle_list']:
+        assert kernel.SetHandleInformation(handle, 1, 1)
+    command_line = subprocess.list2cmdline(command)
+    write_json(root / (label + '-command.json'), {'argv': command, 'command_line': command_line,
+        'cwd': cwd or os.getcwd(), 'environment': environment, 'flags': flags | 4,
+        'handles': startup.lpAttributeList['handle_list'], 'product_target': False})
+    precheck = native_console_placement()
+    assert not precheck['uoi_flags'] & 1
+    hp, ht, pid, tid = _winapi.CreateProcess(command[0], command_line, None, None, True,
+        flags | 4, environment, cwd, startup)
+    record = {**identity(hp, pid), 'parent_pid': os.getpid(), 'phase': label,
+        'job_name': os.environ['NEXUS_FIXTURE_JOB_NAME'], 'source_root': os.environ['NEXUS_RESTART_SOURCE_ROOT'],
+        'spawn_kind': 'test-only suspended caller/viewer/plant', 'before_resume': True,
+        'primary_thread_id': tid, 'original_primary_thread_handle': ht, 'station_precheck': precheck}
+    write_json(root / (label + '-created.json'), record)
+    write_json(root / 'process-records' / f"{pid}-{record['creation_filetime']}.json", record)
+    assert record['user_cpu_100ns'] == 0
+    assert kernel.ResumeThread(ht) != 0xffffffff
+    kernel.CloseHandle(ht)
+    return hp, record
+
+
+def wait_exit(handle, budget=120):
+    kernel = api()
+    assert kernel.WaitForSingleObject(handle, int(budget * 1000)) == 0, 'fixture actual handle has not exited'
+    code = w.DWORD()
+    assert kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+    return code.value
+
+
+def target_record(pid):
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    paths = list((root / 'process-records').glob(f'{pid}-*.json'))
+    assert len(paths) == 1, paths
+    return json.loads(paths[0].read_text(encoding='utf-8-sig'))
+
+
+def install():
+    """Add the isolated diagnostic tool only after the ordinary server import."""
+    if os.environ.get('D2_EXIT_MODE') != 'graph' or getattr(install, '_done', False):
+        return
+    install._done = True
+    if 'http' not in sys.argv:
+        return
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    import windows_fixture_hooks
+    original = windows_fixture_hooks.configure
+
+    def configure(server, lane):
+        original(server, lane)
+
+        @server.mcp.tool(name='d2_graph_progress')
+        async def progress() -> dict:
+            from workflowy_mcp.daemon_output import current_output_owner
+            os.write(1, PROGRESS)
+            owner = current_output_owner()
+            owner.submit(MANAGED, source_id='fixture.graph', template_id='managed')
+            await asyncio.to_thread(owner.drain)
+            return {'pid': os.getpid(), 'placement': native_console_placement(),
+                    'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
+
+    windows_fixture_hooks.configure = configure
+
+
+def control(method='GET', body=None):
+    import urllib.request
+    url = f"http://127.0.0.1:{os.environ['WORKFLOWY_MCP_HTTP_PORT']}/mcp/_nexus/drain"
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, method=method,
+        headers={'Authorization': 'Bearer d2-native-fixture-bearer', 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=10) as reply:
+        return json.load(reply)
+
+
+async def calls():
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+    url = f"http://127.0.0.1:{os.environ['WORKFLOWY_MCP_HTTP_PORT']}/mcp"
+    async with Client(StreamableHttpTransport(url, headers={'Authorization': 'Bearer d2-native-fixture-bearer'})) as client:
+        ping = await client.call_tool('system', {'verb': 'ping', 'params': {}})
+        progress = await client.call_tool('d2_graph_progress', {})
+        job = await client.call_tool('d2_native_job', {})
+        assert not any(item.is_error for item in (ping, progress, job))
+        return {'ping': ping.model_dump(mode='json'), 'progress': progress.model_dump(mode='json'),
+                'job': job.model_dump(mode='json')}
+
+
+def wait_ready():
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            snapshot = control()
+            if snapshot['phase'] == 'running':
+                return snapshot
+        except (OSError, ValueError):
+            pass
+        assert time.monotonic() < deadline, 'fixture target did not become ready'
+        time.sleep(.05)
+
+
+def drain(handle, snapshot):
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    reply = control('POST', {'protocol': 1, 'expected_instance_id': snapshot['instance_id']})
+    await_file(root / 'drain-observed')
+    write_json(root / 'graph-drain-start.json', {'reply': reply, 'old': snapshot, 'qpc': time.perf_counter()})
+    (root / 'release-job').write_text('drain began; accepted fixture child may complete')
+    code = wait_exit(handle)
+    assert code == 0 and (root / 'job-completed').exists()
+    return {'actual_handle_exit': code, 'qpc': time.perf_counter(), 'accepted_fixture_child_completed': True}
+
+
+def viewer():
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    path = Path(os.environ['D2_GRAPH_VIEW_FILE'])
+    with path.open('rb') as source:
+        prefix = source.read()
+        write_json(root / 'viewer-paused.json', {'pid': os.getpid(), 'path': str(path),
+            'bytes_read': len(prefix), 'sha256': hashlib.sha256(prefix).hexdigest(),
+            'qpc': time.perf_counter(), 'file_open_while_paused': True})
+        await_file(root / 'release-viewer')
+
+
+# @beacon[
+#   id=windows-launch-graph@caller-holds,
+#   role=hold_case: both caller originals stopped after real daemon creation,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs unchanged public Start or native shim with actual inherited event mutex guard and pipe sentinels; fills both original pipes only after target creation then witnesses independent HTTP/file/accepted-child drain and actual target exit while an independent file viewer is paused before releasing caller pipes.,
+# ]
+def hold_case(kind):
+    import msvcrt
+    import subprocess
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    kernel = api()
+    pipes = [os.pipe(), os.pipe(), os.pipe()]
+    null = os.open(os.devnull, os.O_RDWR)
+    guard = os.open(root / 'inherited-guard.lock', os.O_CREAT | os.O_RDWR)
+    os.write(guard, b'guard')
+    os.lseek(guard, 0, os.SEEK_SET)
+    msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
+    event = kernel.CreateEventW(None, True, False, None)
+    mutex = kernel.CreateMutexW(None, False, None)
+    assert event and mutex
+    sentinels = {'event': event, 'mutex': mutex, 'guard': msvcrt.get_osfhandle(guard),
+        'extra_pipe': msvcrt.get_osfhandle(pipes[2][1]),
+        'caller_stdout': msvcrt.get_osfhandle(pipes[0][1]), 'caller_stderr': msvcrt.get_osfhandle(pipes[1][1])}
+    environment = private_environment()
+    if kind == 'hold-start':
+        wrapper = root / 'graph-public-start.ps1'
+        assert wrapper.exists()
+        command = [str(Path(os.environ['D2_GRAPH_PWSH'])), '-NoProfile', '-NonInteractive', '-File', str(wrapper)]
+    else:
+        command = [sys.executable, '-B', '-m', 'workflowy_mcp']
+    threads, readers, caller_handle, viewer_handle = [], [], None, None
+    fill_results = [{}, {}]
+    try:
+        caller_handle, caller_record = owned_process(command, environment=environment, handles=list(sentinels.values()),
+            stdin=msvcrt.get_osfhandle(null), stdout=sentinels['caller_stdout'], stderr=sentinels['caller_stderr'],
+            flags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-caller')
+        inherited = compare_objects(caller_record, sentinels)
+        write_json(root / 'caller-inherited-objects.json', inherited)
+        assert all(inherited['matches'].values()), inherited
+        deadline = time.monotonic() + 120
+        while not list(root.glob('target-*.ready.json')):
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        ready_path = next(root.glob('target-*.ready.json'))
+        early = json.loads(ready_path.read_text())
+        target = target_record(early['pid'])
+        exclusion = compare_objects(target, sentinels)
+        write_json(root / 'target-excluded-objects.json', exclusion)
+        assert not exclusion['errors'] and not any(exclusion['matches'].values()), exclusion
+        (root / f"target-{target['pid']}.inspected").write_text('earliest object inspection completed')
+        target_handle = kernel.OpenProcess(0x101000, False, target['pid'])
+        assert target_handle and identity(target_handle, target['pid'])['creation_filetime'] == target['creation_filetime']
+
+        def fill(index):
+            fill_results[index]['entered_qpc'] = time.perf_counter()
+            try:
+                fill_results[index]['written'] = os.write(pipes[index][1], b'F' * (2 * 1024 * 1024))
+            except OSError as error:
+                fill_results[index]['error'] = repr(error)
+            finally:
+                fill_results[index]['returned_qpc'] = time.perf_counter()
+
+        for index in (0, 1):
+            thread = threading.Thread(target=fill, args=(index,), daemon=True)
+            thread.start(); threads.append(thread)
+        deadline = time.monotonic() + 10
+        while True:
+            buffered = []
+            for read, _ in pipes[:2]:
+                count = w.DWORD()
+                assert kernel.PeekNamedPipe(msvcrt.get_osfhandle(read), None, 0, None, ctypes.byref(count), None)
+                buffered.append(count.value)
+            if all(buffered) and all(thread.is_alive() for thread in threads):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        held = {'trigger': str(ready_path), 'after_target_creation': True, 'target': target,
+                'buffered': buffered, 'fill_entered': [dict(row) for row in fill_results], 'qpc': time.perf_counter()}
+        write_json(root / 'caller-holds-started.json', held)
+        snapshot = wait_ready()
+        assert snapshot['pid'] == target['pid']
+        log = root / 'logs' / f"workflowy-mcp-server-{target['pid']}.log"
+        viewer_environment = {**environment, 'D2_GRAPH_VIEW_FILE': str(log)}
+        viewer_handle, viewer_record = owned_process([sys.executable, '-B', '-I', '-c',
+            'from windows_launch_graph_fixture import viewer; viewer()'], environment=viewer_environment,
+            handles=[], stdin=msvcrt.get_osfhandle(null), stdout=msvcrt.get_osfhandle(null), stderr=msvcrt.get_osfhandle(null),
+            flags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, label='graph-viewer')
+        await_file(root / 'viewer-paused.json')
+        initial_bytes = log.stat().st_size
+        responses = asyncio.run(calls())
+        progress_bytes = log.stat().st_size
+        assert progress_bytes > initial_bytes
+        outcome = drain(target_handle, snapshot)
+        assert all(thread.is_alive() for thread in threads)
+        assert all('returned_qpc' not in row for row in fill_results)
+        assert kernel.WaitForSingleObject(viewer_handle, 0) == 258
+        write_json(root / 'graph-outcome.json', {'case': kind, 'target': target, 'caller': caller_record,
+            'snapshot': snapshot, 'responses': responses, 'outcome': outcome,
+            'initial_bytes': initial_bytes, 'progress_bytes': progress_bytes,
+            'both_original_writes_still_pending_at_actual_target_exit': True,
+            'viewer_still_paused_at_actual_target_exit': True, 'viewer': viewer_record,
+            'evidence_scope': 'native Windows loopback; accepted fixture child; not real WSL workload'})
+        kernel.CloseHandle(target_handle)
+    finally:
+        (root / 'release-viewer').write_text('ordinary viewer release')
+        (root / 'release-job').write_text('ordinary fixture child release')
+        # Only now read the original channels. This cleanup is independent of
+        # daemon output; it cannot turn an earlier blocked target into success.
+        def read_original(index):
+            data = bytearray()
+            while True:
+                block = os.read(pipes[index][0], 65536)
+                if not block:
+                    break
+                data.extend(block)
+            (root / f'caller-original-{index}.bin').write_bytes(data)
+        for index in (0, 1):
+            reader = threading.Thread(target=read_original, args=(index,), daemon=True)
+            reader.start(); readers.append(reader)
+        for thread in threads:
+            thread.join(timeout=10)
+        for _, write in pipes[:2]:
+            os.close(write)
+        if caller_handle:
+            caller_exit = wait_exit(caller_handle, 60)
+            write_json(root / 'graph-caller-exit.json', {'code': caller_exit, 'actual_handle': True,
+                'pipe_fill': fill_results, 'after_target_exit_proof': (root / 'graph-outcome.json').exists()})
+            assert caller_exit == 0
+            kernel.CloseHandle(caller_handle)
+        if viewer_handle:
+            assert wait_exit(viewer_handle, 10) == 0
+            kernel.CloseHandle(viewer_handle)
+        for reader in readers:
+            reader.join(timeout=10)
+            assert not reader.is_alive()
+        for read, _ in pipes[:2]:
+            os.close(read)
+        for fd in pipes[2]:
+            os.close(fd)
+        os.close(null); os.close(guard)
+        kernel.CloseHandle(event); kernel.CloseHandle(mutex)
+
+
+def plant():
+    from windows_fixture_runtime import install as record_owner, native_console_placement
+    record_owner()
+    os.write(1, PLANT)
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    write_json(root / (os.environ['D2_GRAPH_PLANT'] + '-placement.json'), {
+        'pid': os.getpid(), 'qpc': time.perf_counter(), **native_console_placement()})
+
+
+def plants():
+    import msvcrt
+    import subprocess
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    rows = []
+    with open(os.devnull, 'rb') as null:
+        for name, flags in [('invisible-console', subprocess.CREATE_NO_WINDOW), ('default-flag-child', 0)]:
+            with (root / (name + '.bin')).open('ab', buffering=0) as output:
+                environment = {**private_environment(), 'D2_GRAPH_PLANT': name}
+                handle, record = owned_process([sys.executable, '-B', '-I', '-c',
+                    'from windows_launch_graph_fixture import plant; plant()'], environment=environment, handles=[],
+                    stdin=msvcrt.get_osfhandle(null.fileno()), stdout=msvcrt.get_osfhandle(output.fileno()),
+                    stderr=msvcrt.get_osfhandle(output.fileno()), flags=flags, label=name)
+                code = wait_exit(handle)
+                api().CloseHandle(handle)
+                assert code == 0
+                rows.append({'name': name, 'record': record, 'exit_code': code, 'normal_creation_flags': flags})
+    write_json(root / 'graph-plants.json', rows)
+
+
+def driver():
+    root = Path(os.environ['D2_EXIT_CASE_ROOT'])
+    try:
+        case = os.environ['D2_GRAPH_CASE']
+        if case == 'plants':
+            plants()
+        else:
+            hold_case(case)
+    except BaseException:
+        import traceback
+        (root / 'graph-driver-traceback.txt').write_text(traceback.format_exc())
+        raise
+
+
+def no_console_oracle(placement):
+    oracle = placement['console_oracles']
+    assert oracle['get_console_process_list_count'] == 0 and oracle['get_console_process_list_error'] == 6
+    assert not oracle['fresh_conout_opened'] and oracle['fresh_conout_error'] in {2, 6}
+    assert oracle['no_console']
+
+
+def verify_graph(root):
+    """Saved independent byte/progress/identity oracle, not a native observation."""
+    result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
+    case = result['graph_case']
+    if case == 'plants':
+        rows = json.loads((root / 'graph-plants.json').read_text())
+        assert {row['name'] for row in rows} == {'invisible-console', 'default-flag-child'}
+        for row in rows:
+            assert row['exit_code'] == 0 and row['record']['user_cpu_100ns'] == 0
+            assert not row['record']['station_precheck']['uoi_flags'] & 1
+            data = (root / (row['name'] + '.bin')).read_bytes()
+            assert data == PLANT
+            placement = json.loads((root / (row['name'] + '-placement.json')).read_text())
+            assert placement['pid'] == row['record']['pid']
+            oracle = placement['console_oracles']
+            assert oracle['get_console_process_list_count'] > 0 and oracle['fresh_conout_opened']
+            try:
+                no_console_oracle(placement)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError('native console plant escaped the independent oracle')
+        return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
+    assert case in {'hold-start', 'hold-shim'}
+    outcome = json.loads((root / 'graph-outcome.json').read_text())
+    assert outcome['case'] == case
+    assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
+    assert outcome['both_original_writes_still_pending_at_actual_target_exit']
+    assert outcome['viewer_still_paused_at_actual_target_exit']
+    assert outcome['progress_bytes'] > outcome['initial_bytes']
+    holds = json.loads((root / 'caller-holds-started.json').read_text())
+    assert holds['after_target_creation'] and all(holds['buffered'])
+    assert len(holds['fill_entered']) == 2 and all('returned_qpc' not in row for row in holds['fill_entered'])
+    assert holds['qpc'] < outcome['outcome']['qpc']
+    inherited = json.loads((root / 'caller-inherited-objects.json').read_text())
+    excluded = json.loads((root / 'target-excluded-objects.json').read_text())
+    expected = {'event', 'mutex', 'guard', 'extra_pipe', 'caller_stdout', 'caller_stderr'}
+    assert set(inherited['matches']) == set(excluded['matches']) == expected
+    assert all(inherited['matches'].values()) and not any(excluded['matches'].values()) and not excluded['errors']
+    target = outcome['target']
+    assert excluded['identity']['creation_filetime'] == target['creation_filetime']
+    row = next(row for row in result['targets'] if row['pid'] == target['pid'])
+    assert len(result['targets']) == 1 and row['actual_handle_observation'] and row['exit_code'] == 0 and row['post_exit_file_released']
+    early = json.loads((root / f"target-{target['pid']}.ready.json").read_text())
+    late = json.loads((root / f"late-{target['pid']}.json").read_text())
+    no_console_oracle(early); no_console_oracle(late)
+    assert late['entered'] and late['managed_retired']
+    assert early['channels']['stdout']['file_id_hex'] == early['channels']['stderr']['file_id_hex']
+    assert early['read_lifetime_handles'] and early['delete_file_error'] == 32
+    data = (root / f"canonical-{target['pid']}.bin").read_bytes()
+    markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),
+               f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
+    for marker in markers:
+        assert data.count(marker) == 1
+    return {'case': case, 'pid': target['pid'], 'actual_exit': 0, 'bytes': len(data),
+        'lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
+        'markers': [{'hex': marker.hex(), 'bytes': len(marker), 'lfs': marker.count(b'\n'),
+                     'expected': 1, 'actual': data.count(marker)} for marker in markers],
+        'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
+        'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}

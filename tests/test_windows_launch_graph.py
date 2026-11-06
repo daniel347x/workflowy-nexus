@@ -1,0 +1,124 @@
+"""Portable sensitivity controls and separately selected contained native graphs."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+import pytest
+
+from windows_launch_graph_fixture import MANAGED, PLANT, PROGRESS, no_console_oracle, verify_graph
+
+
+def synthetic_graph(root, case='hold-start'):
+    oracle = {'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+              'fresh_conout_opened': False, 'fresh_conout_error': 6, 'no_console': True}
+    target = {'pid': 10, 'creation_filetime': 100, 'executable': 'owned-python.exe'}
+    (root / 'result.json').write_text(json.dumps({'graph_case': case, 'targets': [{'pid': 10,
+        'actual_handle_observation': True, 'exit_code': 0, 'post_exit_file_released': True}]}))
+    (root / 'graph-outcome.json').write_text(json.dumps({'case': case, 'target': target,
+        'outcome': {'actual_handle_exit': 0, 'accepted_fixture_child_completed': True, 'qpc': 4},
+        'both_original_writes_still_pending_at_actual_target_exit': True,
+        'viewer_still_paused_at_actual_target_exit': True, 'initial_bytes': 10, 'progress_bytes': 20}))
+    (root / 'caller-holds-started.json').write_text(json.dumps({'after_target_creation': True,
+        'buffered': [4096, 4096], 'fill_entered': [{'entered_qpc': 1}, {'entered_qpc': 1}], 'qpc': 2}))
+    names = ('event', 'mutex', 'guard', 'extra_pipe', 'caller_stdout', 'caller_stderr')
+    for name, included in [('caller-inherited-objects', True), ('target-excluded-objects', False)]:
+        (root / (name + '.json')).write_text(json.dumps({'identity': target, 'errors': [],
+            'matches': {name: [20] if included else [] for name in names}}))
+    (root / 'target-10.ready.json').write_text(json.dumps({'console_oracles': oracle,
+        'channels': {'stdout': {'file_id_hex': 'file'}, 'stderr': {'file_id_hex': 'file'}},
+        'read_lifetime_handles': [3], 'delete_file_error': 32}))
+    (root / 'late-10.json').write_text(json.dumps({'console_oracles': oracle, 'entered': True, 'managed_retired': True}))
+    (root / 'canonical-10.bin').write_bytes(PROGRESS + MANAGED + b'U02-EXIT-FIRST-OUT:10\nU02-EXIT-FIRST-ERR:10\nU02-EXIT-LATE:10\n')
+
+
+@pytest.mark.parametrize('case', ['hold-start', 'hold-shim'])
+def test_graph_oracle_accepts_only_its_saved_scope(tmp_path, case):
+    synthetic_graph(tmp_path, case)
+    assert verify_graph(tmp_path)['actual_exit'] == 0
+
+
+@pytest.mark.parametrize('fault', ['early-hold', 'one-channel', 'not-blocked', 'caller-not-inherited',
+    'target-inherits-event', 'target-inherits-pipe', 'incomplete-handle-scan', 'wrong-birth',
+    'wrapper-exit', 'unfinished-child', 'viewer-running', 'released-pipes', 'lost-native-byte',
+    'duplicate-managed', 'console', 'fresh-conout', 'no-late', 'no-release'])
+def test_graph_oracle_rejects_independent_corruptions(tmp_path, fault):
+    synthetic_graph(tmp_path)
+    file, field, value = {
+        'early-hold': ('caller-holds-started', 'after_target_creation', False),
+        'one-channel': ('caller-holds-started', 'buffered', [4096, 0]),
+        'not-blocked': ('caller-holds-started', 'fill_entered', [{'returned_qpc': 1}, {}]),
+        'viewer-running': ('graph-outcome', 'viewer_still_paused_at_actual_target_exit', False),
+        'released-pipes': ('graph-outcome', 'both_original_writes_still_pending_at_actual_target_exit', False),
+        'no-late': ('late-10', 'entered', False),
+    }.get(fault, ('graph-outcome', 'unchanged', True))
+    path = tmp_path / (file + '.json'); row = json.loads(path.read_text()); row[field] = value
+    path.write_text(json.dumps(row))
+    if fault in {'caller-not-inherited', 'target-inherits-event', 'target-inherits-pipe', 'incomplete-handle-scan', 'wrong-birth'}:
+        path = tmp_path / ('caller-inherited-objects.json' if fault == 'caller-not-inherited' else 'target-excluded-objects.json')
+        row = json.loads(path.read_text())
+        if fault == 'caller-not-inherited': row['matches']['guard'] = []
+        elif fault == 'incomplete-handle-scan': row['errors'] = [{'handle': 42, 'error': 6}]
+        elif fault == 'wrong-birth': row['identity']['creation_filetime'] += 1
+        else: row['matches']['event' if fault.endswith('event') else 'extra_pipe'] = [99]
+        path.write_text(json.dumps(row))
+    elif fault in {'wrapper-exit', 'unfinished-child'}:
+        path = tmp_path / 'graph-outcome.json';row = json.loads(path.read_text())
+        row['outcome']['actual_handle_exit' if fault == 'wrapper-exit' else 'accepted_fixture_child_completed'] = 1 if fault == 'wrapper-exit' else False
+        path.write_text(json.dumps(row))
+    elif fault in {'lost-native-byte', 'duplicate-managed'}:
+        path = tmp_path / 'canonical-10.bin'; data = path.read_bytes()
+        path.write_bytes(data.replace(PROGRESS, b'') if fault == 'lost-native-byte' else data + MANAGED)
+    elif fault in {'console', 'fresh-conout'}:
+        path = tmp_path / 'target-10.ready.json';row = json.loads(path.read_text())
+        row['console_oracles']['get_console_process_list_count' if fault == 'console' else 'fresh_conout_opened'] = 1
+        path.write_text(json.dumps(row))
+    elif fault == 'no-release':
+        path = tmp_path / 'result.json';row = json.loads(path.read_text())
+        row['targets'][0]['post_exit_file_released'] = False;path.write_text(json.dumps(row))
+    with pytest.raises(AssertionError):
+        verify_graph(tmp_path)
+
+
+@pytest.mark.parametrize('count,fresh', [(1, False), (0, True), (1, True)])
+def test_no_console_oracle_rejects_each_independent_positive(count, fresh):
+    with pytest.raises(AssertionError):
+        no_console_oracle({'console_oracles': {'get_console_process_list_count': count,
+            'get_console_process_list_error': 6, 'fresh_conout_opened': fresh, 'fresh_conout_error': 6, 'no_console': True}})
+
+
+def test_graph_bootstrap_restores_private_environment_and_waits_for_inspection():
+    source = Path(__file__).with_name('windows_launch_graph_contract.ps1').read_text()
+    registration = source.index("Get-NexusFixtureRegistrationCommand 'graph-public-start' -ConsoleWitness")
+    restore = source.index('[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name]')
+    public = source.index('scripts\\Start-WorkflowyNexusDaemon.ps1', restore)
+    assert registration < restore < public
+    assert '8765,8766' in source[restore:public]
+    assert '.inspected' in source and '.go' in source
+
+
+# @beacon[
+#   id=windows-launch-graph@native-caller-progress,
+#   role=test_windows_native_caller_holds_and_console_plants: independent public-path and sensitive native proofs,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Separately selects unchanged public Start native-shim stopped-original graphs or contained invisible/default-flag console plants; retains real object comparisons both primitive console oracles exact bytes accepted fixture drain and actual interpreter exit without replaying older delivered cells.,
+# ]
+@pytest.mark.parametrize('case', ['hold-start', 'hold-shim', 'plants'])
+def test_windows_native_caller_holds_and_console_plants(case):
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('graph-' + case + '-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'graph', '-GraphCase', case], budget=360)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_graph(scratch)
+    (scratch / 'independent-graph-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual native graph evidence: {scratch}')
