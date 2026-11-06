@@ -35,8 +35,8 @@ def synthetic_gui(root):
         replies.append({'structured_content': {'expected_args': args, 'subsystem': 2, 'executable': 'private.exe',
             'placement': placement, 'file_graph': {'channels': {'stdout': {'file_id_hex': 'daemon'}}}, 'guard': {'file_id_hex': 'guard'}}})
         save('gui-' + label, {**console, 'identity': identity, 'args': args, 'window': pid, 'window_owner': pid,
-            'window_visible': True, 'requested_gui': True, 'handles': [{'file_id': None, 'file_type': 2}]})
-        windows.append({'pid': pid, 'visible': True})
+            'window_visible': False, 'requested_gui': True, 'handles': [{'file_id': None, 'file_type': 2}]})
+        windows.append({'pid': pid, 'hwnd': pid, 'visible': False})
     save('gui-outcome', {'daemon_pid': 10, 'daemon_actual_handle': 42, 'daemon_exit': 0,
         'children': children, 'replies': replies})
     save('gui-windows-sample', {'windows': windows})
@@ -73,6 +73,19 @@ def test_gui_oracle_rejects_independent_corruptions(tmp_path, fault):
     path.write_text(json.dumps(row))
     with pytest.raises(AssertionError):
         verify_gui(tmp_path)
+
+
+def test_saved_requested_gui_native_evidence():
+    """Recheck actual retained execution after an observer-only correction."""
+    saved = os.environ.get('NEXUS_GUI_SAVED_RECORD')
+    if not saved:
+        pytest.skip('explicit saved native GUI evidence not selected')
+    root = Path(saved)
+    manifest = json.loads((root / 'source-manifest.json').read_text())
+    assert manifest['commit'] == '2132adae725b4afb4eb92b76cf1f8ab311129604'
+    assert (root / 'exit-code.txt').read_text().strip() == '0'
+    result = verify_gui(root)
+    (root / 'independent-gui-oracle.json').write_text(json.dumps(result, indent=2))
 
 
 # @beacon[

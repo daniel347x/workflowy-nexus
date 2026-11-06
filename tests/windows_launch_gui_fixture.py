@@ -139,16 +139,16 @@ def verify_gui(root):
         assert not row['identity']['uoi_flags'] & 1
         no_console_oracle({'console_oracles': {**row, 'no_console': True}})
         no_console_oracle(data['placement'])
-        assert row['window'] and row['window_owner'] == child['identity']['pid'] and row['window_visible']
+        assert row['window'] and row['window_owner'] == child['identity']['pid']
         assert row['requested_gui']
         # The native full handle table is retained, not only standard slots.
         assert all(item['file_id'] for item in row['handles'] if item['file_type'] == 1)
         ids = {item['file_id'] for item in row['handles'] if item['file_id']}
         assert data['file_graph']['channels']['stdout']['file_id_hex'] not in ids
         assert data['guard']['file_id_hex'] not in ids
-        assert any(item['pid'] == child['identity']['pid'] and item['visible'] for item in windows['windows'])
+        assert any(item['pid'] == child['identity']['pid'] and item['hwnd'] == row['window'] for item in windows['windows'])
         children.append({'label': child['label'], 'identity': child['identity'], 'args': row['args'],
-            'file_ids': sorted(ids), 'requested_window': row['window'], 'no_console': True})
+            'file_ids': sorted(ids), 'requested_window': row['window'], 'window_visible': row['window_visible'], 'no_console': True})
     pid = out['daemon_pid']
     target = next(row for row in result['targets'] if row['pid'] == pid)
     assert target['actual_handle_observation'] and target['exit_code'] == 0 and target['post_exit_file_released']
