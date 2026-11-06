@@ -352,6 +352,11 @@ arguments and injected daemon/server import failures on the real package entry.
 It distinguishes pre-adoption output from post-adoption failure and records the
 actual interpreter's code and file tail; it does not substitute for the remaining
 lifespan, storage-fault, occupied-port or full workload exit cases.
+The separate `test_windows_native_startup_fault_exits` selects a real isolated
+unavailable guard path plus injected failures of the existing logging setup and
+async runner dependencies. It verifies interpreter exit and retained diagnostics,
+without editing the protected lifespan body or claiming complete traceback-route
+multiplicity from an exit-only cell.
 
 The HTTP daemon's canonical output is one
 `workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default

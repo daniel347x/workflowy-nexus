@@ -81,7 +81,7 @@ def observe_poll():
 #   role=install: private actual-interpreter exit and protocol fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Records inherited append files for HTTP and early entry failures or unchanged full-stdio protocol pipes plus both console oracles before imports and exact-handle custody; real contention yields exit 75 beside a held descendant while early and protocol cases retain their actual adoption boundaries; test observations never replace product results.,
+#   comment=Records inherited append files or unchanged full-stdio pipes and both console oracles before exact-handle custody; real contention retains a live unrelated descendant while named import/setup/run faults retain their actual adoption and exit boundaries without editing protected source or replacing observed poll results.,
 # ]
 def install():
     """Observe HTTP, early-entry or full-stdio custody before app imports."""
@@ -167,6 +167,19 @@ def install():
             else:
                 from windows_fixture_hooks import configure
                 configure(module, Path(os.environ["NEXUS_FIXTURE_SCRATCH"]))
+                if fault == 'lifespan':
+                    def failed_setup(config):
+                        os.write(2, b'U02-FAULT-ENTERED-lifespan\n')
+                        raise RuntimeError('U02-EARLY-FAULT-lifespan')
+                    # The protected lifespan body is unchanged. Its existing
+                    # permitted setup_logging dependency raises in this fixture.
+                    module.setup_logging = failed_setup
+                elif fault == 'run':
+                    from workflowy_mcp import daemon
+                    async def failed_run(*args, **kwargs):
+                        os.write(2, b'U02-FAULT-ENTERED-run\n')
+                        raise RuntimeError('U02-EARLY-FAULT-run')
+                    daemon.run_http_daemon_async = failed_run
 
     class Finder:
         def find_spec(self, fullname, path=None, target=None):
@@ -189,20 +202,47 @@ def install():
 #   role=early_driver: native early-entry exit cases,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Uses the actual ctypes binding and real package entry for help argument failure and pre/post-adoption import faults; only the named import failures are injected while exact interpreter handles codes files and entered finalization remain native facts.,
+#   comment=Uses the real binding and package entry for selected help argument import guard-unavailable lifespan-dependency and run failures; guard unavailability is a real isolated path fault while injected exceptions stay on permitted dependencies and exact interpreter handles codes files and finalization remain native facts.,
 # ]
 def early_driver():
-    """Real binding/entry/OS exits; only named import failures are injected."""
+    """Actual binding/entry exits; distinguish OS conditions from injected faults."""
     from workflowy_mcp.daemon_launch import launch_daemon
     case = Path(os.environ['D2_EXIT_CASE_ROOT'])
     selections = [('help', ['--help'], 0), ('arguments', ['--u02-invalid-argument'], 2),
                   ('daemon-import', ['--transport', 'http'], 1),
-                  ('server-import', ['--transport', 'http'], 1)]
+                  ('server-import', ['--transport', 'http'], 1),
+                  ('guard-unavailable', ['--transport', 'http'], 74),
+                  ('lifespan', ['--transport', 'http'], 1), ('run', ['--transport', 'http'], 1)]
+    selected = os.environ.get('D2_EXIT_SELECTION', 'help,arguments,daemon-import,server-import').split(',')
+    assert len(selected) == len(set(selected)) and set(selected) <= {row[0] for row in selections}
+    selections = [row for row in selections if row[0] in selected]
     results = []
     for name, arguments, expected in selections:
         argv = [sys.executable, '-m', 'workflowy_mcp', *arguments]
-        child = launch_daemon(sys._base_executable, sys.executable, argv,
-            env={**os.environ, 'D2_EARLY_CASE': name})
+        environment = {**os.environ, 'D2_EARLY_CASE': name}
+        if name == 'guard-unavailable':
+            from workflowy_mcp import carto_job_governance as gov
+            from workflowy_mcp.config import get_server_config
+            from workflowy_mcp.coherence.paths import writer_lock_path
+            isolated_jobs = case / 'unavailable-jobs'
+            previous = os.environ.get('CARTOGRAPHER_JOBS_DIR')
+            os.environ['CARTOGRAPHER_JOBS_DIR'] = str(isolated_jobs)
+            try:
+                api = get_server_config(reload=True).get_api_config()
+                scope = gov.derive_account_scope_id(api.base_url, api.api_key.get_secret_value())
+                blocked = writer_lock_path(scope)
+                assert blocked.is_relative_to(case), blocked
+                blocked.mkdir(parents=True, exist_ok=False)
+                write_json(case / 'guard-unavailable-condition.json', {
+                    'path': str(blocked), 'is_directory': blocked.is_dir(), 'created_before_target': True,
+                    'condition': 'real writer.lock open cannot open an owned directory as a file'})
+            finally:
+                if previous is None:
+                    os.environ.pop('CARTOGRAPHER_JOBS_DIR', None)
+                else:
+                    os.environ['CARTOGRAPHER_JOBS_DIR'] = previous
+            environment['CARTOGRAPHER_JOBS_DIR'] = str(isolated_jobs)
+        child = launch_daemon(sys._base_executable, sys.executable, argv, env=environment)
         try:
             deadline = time.monotonic() + 120
             while (code := child.poll()) is None:
@@ -432,14 +472,20 @@ def verify_stdio_case(root):
             for path in sorted((root / 'logs').glob('workflowy-mcp-server-*.log'))]}
 
 
-def verify_early_case(root):
-    """Exact current early-exit dispositions, not a complete exit table."""
+def verify_early_case(root, names=None):
+    """Exact selected exit dispositions, not a complete exit table."""
     result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
     assert result['mode'] == 'early' and result['caller_exit_code'] == 0
     expected = {'help': (0, b'usage: workflowy-mcp', False),
         'arguments': (2, b'error: unrecognized arguments: --u02-invalid-argument', False),
         'daemon-import': (1, b'ImportError: U02-EARLY-FAULT-daemon-import', False),
-        'server-import': (1, b'ImportError: U02-EARLY-FAULT-server-import', True)}
+        'server-import': (1, b'ImportError: U02-EARLY-FAULT-server-import', True),
+        'guard-unavailable': (74, b'FATAL: cannot acquire the Workflowy writer guard at ', True),
+        'lifespan': (1, b'RuntimeError: U02-EARLY-FAULT-lifespan', True),
+        'run': (1, b'RuntimeError: U02-EARLY-FAULT-run', True)}
+    names = names or ('help', 'arguments', 'daemon-import', 'server-import')
+    assert set(names) <= set(expected) and len(names) == len(set(names))
+    expected = {name: value for name, value in expected.items() if name in names}
     assert len(result['targets']) == len(expected)
     actual = {row['early_case']: row for row in result['targets']}
     assert set(actual) == set(expected)
@@ -464,12 +510,23 @@ def verify_early_case(root):
         assert late['http_owner_present'] == adopted and late['managed_retired'] == adopted
         assert (root / f'adopted-{pid}.json').exists() == adopted
         data = (root / f'canonical-{pid}.bin').read_bytes()
-        assert data.count(diagnostic) == 1, (name, diagnostic, data)
+        injected_dependency = name in {'lifespan', 'run'}
+        if injected_dependency:
+            # Preserve every existing traceback route; this cell closes exit
+            # liveness, not its still-open A3 route-multiplicity expectation.
+            assert data.count(diagnostic) >= 1, (name, diagnostic, data)
+            assert data.count(f'U02-FAULT-ENTERED-{name}\n'.encode()) == 1
+        else:
+            assert data.count(diagnostic) == 1, (name, diagnostic, data)
         for marker in (f'U02-EXIT-FIRST-OUT:{pid}\n', f'U02-EXIT-FIRST-ERR:{pid}\n', f'U02-EXIT-LATE:{pid}\n'):
             assert data.count(marker.encode()) == 1
         totals.append({'case': name, 'pid': pid, 'expected_exit': code, 'actual_exit': target['exit_code'],
             'bytes': len(data), 'physical_lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
-            'diagnostic': diagnostic.decode(), 'diagnostic_expected': 1, 'diagnostic_actual': data.count(diagnostic),
+            'diagnostic': diagnostic.decode(), 'diagnostic_expected': None if injected_dependency else 1,
+            'diagnostic_actual': data.count(diagnostic),
+            'diagnostic_route_multiplicity': 'not closed by this exit cell' if injected_dependency else 'one',
+            'injected_dependency_entered_expected': 1 if injected_dependency else None,
+            'injected_dependency_entered_actual': data.count(f'U02-FAULT-ENTERED-{name}\n'.encode()) if injected_dependency else None,
             'http_adopted': adopted})
     return {'cases': totals}
 

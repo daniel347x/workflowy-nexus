@@ -1,7 +1,8 @@
 <# TEST ONLY. Actual Start/shim exit handles with a live unrelated descendant.
    All helpers inherit the shared unlimited custody job/non-visible station.
    No real-WMI construction or product launch behavior changes in this cell. #>
-param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early')][string]$Mode)
+param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early')][string]$Mode,
+    [string]$EarlyCases='help,arguments,daemon-import,server-import')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -110,6 +111,7 @@ try {
         python_runtime_path=$identity.base_prefix;python_version=$identity.python;requirements_lock='fixture';requirements_sha256=('0'*64)}
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($record|ConvertTo-Json))
     $env:D2_EXIT_CASE_ROOT=$Scratch;$env:D2_EXIT_MODE=$Mode
+    if($Mode -eq 'early'){$env:D2_EXIT_SELECTION=$EarlyCases}
     if($Mode -notin @('stdio','early')) {
         $holder=Start-NexusHiddenFixtureProcess -Executable $python -Arguments @('-I','-c','from windows_launch_exit_fixture import guard_holder; guard_holder()') -WorkingDirectory $venv -Scratch $Scratch -Phase 'guard-holder'
         Await-ExitFile (Join-Path $Scratch 'guard-ready.json')
@@ -197,7 +199,7 @@ exit `$LASTEXITCODE
         $targets[0].exit_code=Read-ExitCode $targets[0].handle
         Assert ($targets[0].exit_code -eq 0) 'full stdio did not exit naturally on protocol EOF'
     } elseif($Mode -eq 'early') {
-        Assert ($targets.Count -eq 4) 'early-entry table is incomplete'
+        Assert ($targets.Count -eq $EarlyCases.Split(',').Count) 'selected entry-exit table is incomplete'
         foreach($target in $targets){$target.exit_code=Read-ExitCode $target.handle}
     }
     foreach($target in $targets) {

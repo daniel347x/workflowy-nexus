@@ -176,11 +176,16 @@ def test_full_stdio_oracle_rejects_protocol_and_exit_corruptions(tmp_path, fault
         verify_stdio_case(tmp_path)
 
 
-def synthetic_early_case(root):
+def synthetic_early_case(root, names=None):
     cases = [('help', 0, b'usage: workflowy-mcp', False),
         ('arguments', 2, b'error: unrecognized arguments: --u02-invalid-argument', False),
         ('daemon-import', 1, b'ImportError: U02-EARLY-FAULT-daemon-import', False),
-        ('server-import', 1, b'ImportError: U02-EARLY-FAULT-server-import', True)]
+        ('server-import', 1, b'ImportError: U02-EARLY-FAULT-server-import', True),
+        ('guard-unavailable', 74, b'FATAL: cannot acquire the Workflowy writer guard at ', True),
+        ('lifespan', 1, b'RuntimeError: U02-EARLY-FAULT-lifespan', True),
+        ('run', 1, b'RuntimeError: U02-EARLY-FAULT-run', True)]
+    names = names or ('help', 'arguments', 'daemon-import', 'server-import')
+    cases = [row for row in cases if row[0] in names]
     targets, launches = [], []
     for pid, (name, code, diagnostic, adopted) in enumerate(cases, 10):
         targets.append({'pid': pid, 'early_case': name, 'exit_code': code,
@@ -196,6 +201,8 @@ def synthetic_early_case(root):
         if adopted:
             (root / f'adopted-{pid}.json').write_text('{}')
         data = f'U02-EXIT-FIRST-OUT:{pid}\nU02-EXIT-FIRST-ERR:{pid}\nU02-EXIT-LATE:{pid}\n'.encode() + diagnostic + b'\n'
+        if name in {'lifespan', 'run'}:
+            data += f'U02-FAULT-ENTERED-{name}\n'.encode()
         (root / f'canonical-{pid}.bin').write_bytes(data)
     (root / 'early-results.json').write_text(json.dumps(launches))
     (root / 'result.json').write_text(json.dumps({'mode': 'early', 'caller_exit_code': 0, 'targets': targets}))
@@ -235,6 +242,36 @@ def test_early_exit_oracle_rejects_independent_corruptions(tmp_path, fault):
         value['channels']['stdout']['granted_access'] |= 2;path.write_text(json.dumps(value))
     with pytest.raises(AssertionError):
         verify_early_case(tmp_path)
+
+
+STARTUP_FAULTS = ('guard-unavailable', 'lifespan', 'run')
+
+
+def test_startup_fault_oracle_distinguishes_real_path_and_injected_dependencies(tmp_path):
+    synthetic_early_case(tmp_path, STARTUP_FAULTS)
+    rows = verify_early_case(tmp_path, STARTUP_FAULTS)['cases']
+    assert [row['actual_exit'] for row in rows] == [74, 1, 1]
+    assert rows[0]['diagnostic_expected'] == 1
+    assert all(row['diagnostic_expected'] is None and row['injected_dependency_entered_actual'] == 1 for row in rows[1:])
+
+
+@pytest.mark.parametrize('fault', ['wrong-74', 'missing-diagnostic', 'owner-missing', 'duplicate-entry'])
+def test_startup_fault_oracle_rejects_corruptions(tmp_path, fault):
+    synthetic_early_case(tmp_path, STARTUP_FAULTS)
+    if fault == 'wrong-74':
+        path = tmp_path / 'result.json';value = json.loads(path.read_text())
+        value['targets'][0]['exit_code'] = 1;path.write_text(json.dumps(value))
+    elif fault == 'missing-diagnostic':
+        path = tmp_path / 'canonical-11.bin'
+        path.write_bytes(path.read_bytes().replace(b'RuntimeError: U02-EARLY-FAULT-lifespan', b''))
+    elif fault == 'owner-missing':
+        path = tmp_path / 'late-10.json';value = json.loads(path.read_text())
+        value['http_owner_present'] = False;path.write_text(json.dumps(value))
+    else:
+        path = tmp_path / 'canonical-12.bin';raw = path.read_bytes()
+        marker = b'U02-FAULT-ENTERED-run\n';path.write_bytes(raw.replace(marker, marker * 2))
+    with pytest.raises(AssertionError):
+        verify_early_case(tmp_path, STARTUP_FAULTS)
 
 
 # @beacon[
@@ -318,3 +355,28 @@ def test_windows_native_early_entry_exits():
     oracle = verify_early_case(scratch)
     (scratch / 'independent-early-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual early-entry exit evidence: {scratch}')
+
+
+# @beacon[
+#   id=windows-launch-exit@native-startup-faults,
+#   role=test_windows_native_startup_fault_exits: actual startup and run failure exits,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs only the three new affected cells: a real isolated unavailable guard path and injected permitted setup_logging/async-run dependencies; witnesses actual codes canonical diagnostics entered finalization and file release without editing the protected lifespan guard or core bodies.,
+# ]
+def test_windows_native_startup_fault_exits():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('startup-faults-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'early',
+         '-EarlyCases', ','.join(STARTUP_FAULTS)], budget=300)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_early_case(scratch, STARTUP_FAULTS)
+    (scratch / 'independent-early-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual startup/run fault exit evidence: {scratch}')
