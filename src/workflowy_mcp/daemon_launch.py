@@ -176,8 +176,12 @@ class _WindowsAPI:
                 raise self._error()
 
     def rename(self, handle, path):
+        """Count UTF-16 bytes, with a separate NUL for Win32 path conversion."""
         encoded = path.encode("utf-16-le", "surrogatepass")
-        buffer = ctypes.create_string_buffer(_FileRenameInfo.name.offset + len(encoded))
+        # FileNameLength excludes the terminator. SetFileInformationByHandle's
+        # DOS-to-NT conversion also consumes FileName as a NUL-terminated path;
+        # leaving it at the allocation boundary made real CIM Start intermittent.
+        buffer = ctypes.create_string_buffer(_FileRenameInfo.name.offset + len(encoded) + ctypes.sizeof(WORD))
         info = ctypes.cast(buffer, ctypes.POINTER(_FileRenameInfo)).contents
         info.flags, info.root, info.name_bytes = 0, None, len(encoded)
         ctypes.memmove(ctypes.addressof(buffer) + _FileRenameInfo.name.offset, encoded, len(encoded))

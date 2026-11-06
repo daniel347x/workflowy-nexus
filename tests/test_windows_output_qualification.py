@@ -15,7 +15,8 @@ WSL_TEST_PATH = QUALIFICATION_PATH.with_name("test_windows_daemon_fixes_real.py"
 def checkpoint():
     channel = {"handle": 11, "crt_handle": 11, "granted_access": 0x100084,
                "file_id_hex": "one-file", "path": r"C:\private\workflowy-mcp-server-123.log"}
-    return {"pid": 123, "console_oracles": {"no_console": True}, "server_imported": False,
+    return {"pid": 123, "console_oracles": {"no_console": True, "get_console_process_list_count": 0,
+                "get_console_process_list_error": 6, "fresh_conout_opened": False, "fresh_conout_error": 6}, "server_imported": False,
             "output_imported": False, "dont_write_bytecode": True,
             "channels": {"stdout": channel, "stderr": {**channel, "handle": 12, "crt_handle": 12}},
             "read_lifetime_handles": [{"handle": 13, "granted_access": 0x100081, "inheritable": False}],
@@ -24,7 +25,8 @@ def checkpoint():
 
 
 @pytest.mark.parametrize("fault", ["none", "console", "overwriting", "same-slot", "different-file",
-    "wrong-pid", "crt", "lifetime", "delete", "consoleio", "early-server", "early-output", "bytecode"])
+    "wrong-pid", "crt", "lifetime", "delete", "consoleio", "early-server", "early-output", "bytecode",
+    "stale-list-claim", "stale-conout-claim"])
 def test_checkpoint_requires_actual_file_and_both_console_facts(tmp_path, fault):
     row = checkpoint()
     if fault == "console":
@@ -51,6 +53,10 @@ def test_checkpoint_requires_actual_file_and_both_console_facts(tmp_path, fault)
         row["output_imported"] = True
     elif fault == "bytecode":
         row["dont_write_bytecode"] = False
+    elif fault == "stale-list-claim":
+        row["console_oracles"]["get_console_process_list_count"] = 1
+    elif fault == "stale-conout-claim":
+        row["console_oracles"]["fresh_conout_opened"] = True
     ready = tmp_path / "output-bootstrap-123.ready"
     ready.write_text(json.dumps(row))
     if fault != "none":

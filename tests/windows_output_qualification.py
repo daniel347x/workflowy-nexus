@@ -73,7 +73,8 @@ def file_graph():
 
     # native_output_inventory returns a basename within the owned lane.
     lane = Path(os.environ["NEXUS_FIXTURE_SCRATCH"])
-    inventory = json.loads((lane / native_output_inventory("earliest-file-graph")).read_text())
+    inventory_name = native_output_inventory("earliest-file-graph")
+    inventory = json.loads((lane / inventory_name).read_text())
     handles = {item["handle"]: item for item in inventory["process_handles"]}
     channels = {}
     for number, name in ((1, "stdout"), (2, "stderr")):
@@ -103,7 +104,7 @@ def file_graph():
     return {"channels": channels, "read_lifetime_handles": lifetime,
             "ordinary_live_read_bytes": live_read_bytes,
             "delete_file_succeeded": deleted, "delete_file_error": delete_error,
-            "inventory": f"output-census-{os.getpid()}-000-earliest-file-graph.json",
+            "inventory": inventory_name,
             "initial_streams": {name: {
                 "type": type(stream).__name__, "encoding": getattr(stream, "encoding", None),
                 "errors": getattr(stream, "errors", None),
@@ -149,6 +150,9 @@ def service_checkpoints(lane):
             continue
         row = json.loads(path.read_text())
         assert row["console_oracles"]["no_console"], f"actual interpreter has a console: {path}"
+        oracle = row["console_oracles"]
+        assert oracle["get_console_process_list_count"] == 0 and oracle["get_console_process_list_error"] == 6
+        assert not oracle["fresh_conout_opened"] and oracle["fresh_conout_error"] in (2, 6)
         assert not row["server_imported"] and not row["output_imported"]
         assert row["dont_write_bytecode"]
         channels = row["channels"]

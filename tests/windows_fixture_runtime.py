@@ -2,6 +2,7 @@
 
 Imported by the private venv's first .pth line. Each process writes a separate
 record atomically; no concurrent append or launcher-parent lifetime is assumed.
+Repeated site-directory processing installs the fixture only once per process.
 """
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import sys
+
+_installed_pid = None
 
 
 def _census_stream(stream):
@@ -225,8 +228,12 @@ def native_output_inventory(stage, *, lifecycle=None, traffic=None):
 
 
 def install():
+    global _installed_pid
+    if _installed_pid == os.getpid():
+        return
     try:
         _install()
+        _installed_pid = os.getpid()
     except Exception as error:
         # site.addpackage catches Exception and otherwise continues startup.
         # A fixture must not serve unowned if its first ownership write fails.

@@ -81,6 +81,7 @@ def test_windows_production_start_restart_real_daemon():
     assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)
     result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
     assert result["production_launch"] and not result["substituted_start_step"]
+    assert result["framework_versions"]["frameworks"]["uvicorn"] == "0.54.0"
     assert result["old_exited"] and result["same_version_exited"] and result["accepted_work_completed"]
     assert result["old_exit_code"] == result["same_version_exit_code"] == 0
     exits = [json.loads(line) for line in (scratch / "actual-interpreter-exits.jsonl").read_text().splitlines()]

@@ -9,6 +9,8 @@ import pytest
 
 import windows_fixture as fixture
 
+RUNTIME_SOURCE = Path(fixture.__file__).with_name('windows_fixture_runtime.py')
+
 
 @pytest.mark.parametrize("fault", ["none", "launch", "observer", "callback", "cleanup"])
 def test_controller_sweeps_on_success_and_every_observer_exit(monkeypatch, tmp_path, fault):
@@ -87,6 +89,24 @@ def test_ownership_write_failure_cannot_continue_into_server_import(monkeypatch)
     monkeypatch.setattr(runtime, "_install", fail)
     with pytest.raises(SystemExit, match="ownership/bootstrap failed"):
         runtime.install()
+
+
+def test_runtime_repeated_pth_processing_installs_once_per_actual_process():
+    import ast
+    import types
+    tree = ast.parse(RUNTIME_SOURCE.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'install')
+    calls = []
+    current = [123]
+    namespace = {'os': types.SimpleNamespace(getpid=lambda: current[0]), '_installed_pid': None,
+                 '_install': lambda: calls.append(current[0])}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(RUNTIME_SOURCE), 'exec'), namespace)
+    namespace['install']()
+    namespace['install']()
+    assert calls == [123]
+    current[0] = 124
+    namespace['install']()
+    assert calls == [123, 124]
 
 
 def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, tmp_path):

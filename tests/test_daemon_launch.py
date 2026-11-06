@@ -12,6 +12,8 @@ import pytest
 
 from workflowy_mcp import daemon_launch as launch
 
+RENAME_MODULE_PATH = Path(__file__).resolve().parents[1] / 'scripts/WorkflowyNexusDeployment.psm1'
+
 
 class Kernel:
     def __init__(self, fail=None):
@@ -247,14 +249,39 @@ def test_windows_struct_geometry_and_same_open_file_rename_bytes():
     seen = []
     def rename(handle, kind, buffer, size):
         info = ctypes.cast(buffer, ctypes.POINTER(launch._FileRenameInfo)).contents
-        encoded = bytes(buffer)[launch._FileRenameInfo.name.offset:size]
-        seen.append((handle, kind, info.flags, info.root, info.name_bytes, encoded))
+        end = launch._FileRenameInfo.name.offset + info.name_bytes
+        encoded = bytes(buffer)[launch._FileRenameInfo.name.offset:end]
+        seen.append((handle, kind, info.flags, info.root, info.name_bytes, encoded, bytes(buffer)[end:size]))
         return True
     kernel.dll = SimpleNamespace(SetFileInformationByHandle=rename)
     path = 'C:\\δ\\🗡️-\udcff.log'
     kernel.rename(987, path)
     assert seen == [(987, 3, 0, None, len(path.encode('utf-16-le', 'surrogatepass')),
-                     path.encode('utf-16-le', 'surrogatepass'))]
+                     path.encode('utf-16-le', 'surrogatepass'), b'\0\0')]
+
+
+def test_powershell_rename_keeps_a_terminator_outside_the_counted_name():
+    source = RENAME_MODULE_PATH.read_text()
+    rename = source[source.index('private static bool RenameFileHandle('):source.index('private static void CloseTracked(')]
+    assert 'nameOffset + nameByteCount + sizeof(char)' in rename
+    assert 'Marshal.WriteInt32(buffer, 16, nameByteCount)' in rename
+    assert 'Marshal.Copy(new byte[bufferSize], 0, buffer, bufferSize)' in rename
+
+
+def test_windows_native_rename_path_terminator():
+    """Actual API and poisoned-tail sensitivity, not an interpreter launch."""
+    from windows_fixture import run_controller, scratch_root, windows_path
+    from uuid import uuid4
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native source/PowerShell unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('rename-terminator-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_rename_contract.ps1'), scratch,
+                   ['-SourceRoot', source, '-Scratch', windows_path(scratch)], budget=120)
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', str(scratch)
+    result = json.loads((scratch / 'result.json').read_text(encoding='utf-8-sig'))
+    assert result['missing_terminator']['renamed'] is False and result['missing_terminator']['error'] == 123
+    assert result['terminated']['renamed'] is True and result['terminated']['exact_bytes']
 
 
 def test_powershell_binding_compiles_and_matches_contract_shape_without_launch():

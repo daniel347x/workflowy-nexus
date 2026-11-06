@@ -688,7 +688,10 @@ namespace WorkflowyNexus.Native
             int nameByteCount = checked(nameChars.Length * 2);
             int nameOffset = IntPtr.Size == 8 ? 20 : 4 + IntPtr.Size + 4;
             int structSize = IntPtr.Size == 8 ? 24 : 16;
-            int bufferSize = Math.Max(structSize, nameOffset + nameByteCount);
+            // The counted length excludes NUL, but Win32's DOS-to-NT path
+            // conversion consumes a terminated string. Keep that WCHAR inside
+            // the allocation rather than depending on the following heap bytes.
+            int bufferSize = Math.Max(structSize, nameOffset + nameByteCount + sizeof(char));
             IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
             try
             {
