@@ -58,7 +58,7 @@ def synthetic(root):
 
 @pytest.mark.parametrize('fault', [None, 'missing-detach', 'dynamic-unload', 'termination-false', 'console-list',
     'fresh-conout', 'wrong-file', 'inherited-handle', 'short-write', 'missing-payload', 'duplicate-record',
-    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement', 'construction-drift', 'config-pointer'])
+    'wrong-pid', 'after-exit', 'late-worker', 'binary-drift', 'late-before-retirement', 'construction-drift', 'config-pointer', 'reordered-payloads'])
 def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
     target, early, data = synthetic(tmp_path)
     row = records(data)[-1]
@@ -77,6 +77,12 @@ def test_native_dll_oracle_rejects_independent_corruptions(tmp_path, fault):
         data = data[:row['offset']] + RECORD.pack(*values) + data[row['offset'] + RECORD.size:]
     elif fault == 'missing-detach': data = data[:row['offset']]
     elif fault == 'missing-payload': data = data.replace(payload(3, 1), b'')
+    elif fault == 'reordered-payloads':
+        # Both are complete and before the footer, but this one native producer
+        # called stdout before retained stderr. No global inter-route order is promised.
+        first, second = payload(1, 1), payload(1, 2)
+        left, right = data.index(first), data.index(second)
+        data = data[:left] + second + data[left + len(first):right] + first + data[right + len(second):]
     elif fault == 'duplicate-record': data += bytes.fromhex(row['hex'])
     elif fault == 'binary-drift': (tmp_path / 'NativeFinalizer.dll').write_bytes(b'drift')
     elif fault == 'construction-drift':

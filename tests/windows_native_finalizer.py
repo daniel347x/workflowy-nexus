@@ -206,7 +206,7 @@ def records(data):
 #   id=windows-native-finalizer@verify,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Joins pre-configuration native parameter bytes and API provenance with exact execution post-retirement and OS process-detach bytes file identities both console primitives and actual interpreter exit; corruption controls cannot replace entered native finalization.,
+#   comment=Joins native configuration and API provenance with exact execution retirement and OS-detach bytes their one-producer call order file identities both console primitives and actual interpreter exit; it promises no global native-managed order.,
 # ]
 def verify(root, target, early, data):
     from windows_launch_graph_fixture import no_console_oracle
@@ -236,7 +236,7 @@ def verify(root, target, early, data):
     rows = records(data)
     assert [row['phase'] for row in rows] == [1, 2, 3]
     assert config['qpc_ticks'] < rows[0]['qpc']
-    markers = []
+    markers, previous_payload_end = [], 0
     for row in rows:
         assert row['version'] == 1 and row['pid'] == target['pid']
         assert row['reason'] == (0 if row['phase'] == 3 else 0xffffffff)
@@ -254,9 +254,12 @@ def verify(root, target, early, data):
         for channel in (1, 2):
             raw = payload(row['phase'], channel)
             assert data.count(raw) == 1
-            assert data.index(raw) < row['offset']
+            position = data.index(raw)
+            assert previous_payload_end <= position < row['offset']
+            previous_payload_end = position + len(raw)
             markers.append({'phase': row['phase'], 'channel': channel, 'bytes': len(raw),
-                'physical_lfs': raw.count(b'\n'), 'sha256': hashlib.sha256(raw).hexdigest(), 'expected': 1, 'actual': 1})
+                'physical_lfs': raw.count(b'\n'), 'sha256': hashlib.sha256(raw).hexdigest(),
+                'offset': position, 'expected': 1, 'actual': 1})
     assert rows[0]['qpc'] < rows[1]['qpc'] < rows[2]['qpc']
     assert data.index(f"U02-EXIT-LATE:{target['pid']}\n".encode()) < data.index(payload(3, 1))
     return {'records': rows, 'payloads': markers, 'native_dll_finalizer_entered': True,
