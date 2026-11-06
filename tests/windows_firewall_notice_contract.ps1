@@ -215,10 +215,24 @@ $env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp'; $env:TMP=$env:TEMP
         $identities=@(Get-NexusFixtureRecordedProcesses $env:NEXUS_FIXTURE_SCRATCH -WithoutJob)
         Assert (@($identities|Where-Object {$_.phase -eq "firewall-wrapper-$scenario"}).Count -eq 1) 'CIM wrapper first-statement identity missing'
         Assert (@($identities|Where-Object {$_.phase -eq "firewall-reader-$scenario"}).Count -eq 1) 'CIM reader first-statement identity missing'
-        Assert (@($identities|Where-Object {$_.pid -eq $launched.ProcessId}).Count -eq 1) 'CIM cmd parent identity missing'
+        # Windows can reuse a PID between these sequential cases. Join the
+        # exact case/birth/image and provider interval, never PID alone.
+        $cmdIdentities=@($identities|Where-Object {$_.pid -eq $launched.ProcessId -and $_.phase -ceq "firewall-cmd-$scenario"})
+        Assert ($cmdIdentities.Count -eq 1) 'CIM case-specific cmd identity missing or ambiguous'
+        $cmdIdentity=$cmdIdentities[0]
+        $methods=@(Get-Content -LiteralPath (Join-Path $ownerScratch 'cim-method-results.jsonl')|
+            ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.pid -eq $launched.ProcessId -and $_.phase -ceq "firewall-cmd-$scenario"})
+        Assert ($methods.Count -eq 1 -and $methods[0].return_value -eq 0) 'real WMI method result is not bound to this case'
+        Assert ($cmdIdentity.creation_filetime -ge $methods[0].not_before -and $cmdIdentity.creation_filetime -le $methods[0].returned_at) 'CIM cmd birth is outside the exact provider interval'
+        $parentRecord=Get-Content -LiteralPath (Join-Path $ownerScratch "process-records\$($cmdIdentity.pid)-$($cmdIdentity.creation_filetime).json") -Raw|ConvertFrom-Json
+        Assert ($parentRecord.spawn_kind -ceq 'CIM-hidden-cmd-recorded-by-first-wrapper-statement' -and
+            $parentRecord.pid -eq $cmdIdentity.pid -and $parentRecord.creation_filetime -eq $cmdIdentity.creation_filetime -and
+            $parentRecord.executable -ieq $cmdIdentity.executable) 'first-wrapper parent record differs from the exact owned cmd'
         Write-NexusFixtureRecord (Join-Path $env:NEXUS_FIXTURE_SCRATCH 'cim-coverage.jsonl') @{
             scenario=$scenario;creator='real-Win32_Process.Create';hidden_startup=$true;
-            explicit_scratch=$true;wrapper_recorded=$true;reader_recorded=$true;cmd_pid=$launched.ProcessId}
+            explicit_scratch=$true;wrapper_recorded=$true;reader_recorded=$true;cmd_pid=$launched.ProcessId;
+            cmd_creation_filetime=$cmdIdentity.creation_filetime;cmd_image=$cmdIdentity.executable;
+            provider_not_before=$methods[0].not_before;provider_returned_at=$methods[0].returned_at}
         if ($env:NEXUS_DEPLOYMENT_TEST_EVIDENCE) {
             $destination = Join-Path $env:NEXUS_DEPLOYMENT_TEST_EVIDENCE $scenario
             $null = New-Item -ItemType Directory -Force -Path $destination
@@ -229,7 +243,9 @@ $env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp'; $env:TMP=$env:TEMP
     $contractExit=0
 } finally {
     Remove-Variable -Name NexusFirewallNoticeFixture -Scope Global -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $scratch -Recurse -Force
+    # Keep this owned scenario tree, including failure stdout/stderr and exact
+    # generated sources. The program's cited-file manifest and C's last-reader
+    # release own its removal; finally must not erase an uncollected red.
     try { Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID) }
     catch { Write-Output $_; $contractExit=1 }
     [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
