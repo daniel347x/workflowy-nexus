@@ -38,6 +38,8 @@ def private_environment():
 def api():
     from windows_launch_file_fixture import native_api
     kernel = native_api()
+    # This API is exported by KernelBase, not kernel32 on the allowed host.
+    kernel.CompareObjectHandles = ctypes.WinDLL('kernelbase', use_last_error=True).CompareObjectHandles
     signatures = {
         'CompareObjectHandles': (w.BOOL, [w.HANDLE, w.HANDLE]),
         'CreateEventW': (w.HANDLE, [ctypes.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR]),
