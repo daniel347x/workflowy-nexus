@@ -121,11 +121,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import sys
 import time
-from datetime import datetime
 from typing import Any
 
 try:
@@ -147,11 +145,10 @@ from workflowy_mcp.broker_protocol import (
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
     broker_log_file,
-    ensure_log_dir,
     get_or_create_token,
-    log_dir,
     token_file_path,
 )
+from workflowy_mcp.broker_output import emit_broker_event, install_broker_output
 
 # How long a tracked (unanswered) request may live before an opportunistic
 # sweep purges it, so a browser that never replies can't leak routing entries.
@@ -197,25 +194,18 @@ def _wslive(msg: str) -> None:
         _log(f"[wslive] {msg}")
 
 
+# @beacon[
+#   id=broker@log,
+#   role=broker source diagnostic submission,
+#   slice_labels=ra-logging,nexus--broker,
+#   kind=ast,
+#   comment=Submits once to the shared policy and broker owner with exact source-site decisions; unknown diagnostics failures lifecycle and healing stay visible without a separate print or file writer.,
+# ]
 def _log(msg: str) -> None:
-    """Lightweight logger: stderr (when visible) + a per-user log file.
-
-    The auto-launched broker is spawned with stdout/stderr -> DEVNULL, so the
-    stderr line vanishes in that (common) case. To keep the broker observable
-    regardless of how it was launched, we ALSO append to a shared per-user log
-    file (broker_protocol.broker_log_file()), on by default. File logging is
-    best-effort and never raises — observability must not crash the router.
-    Disable the file sink with WORKFLOWY_FILE_LOGGING=0.
-    """
-    line = f"[glimpse-broker] {msg}"
-    print(line, file=sys.stderr, flush=True)
+    """Submit once; never append independently or let diagnostics break routing."""
     try:
-        if ensure_log_dir() is not None:
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with open(broker_log_file(), "a", encoding="utf-8") as f:
-                f.write(f"[{ts}] {line}\n")
+        emit_broker_event(msg, sys._getframe(1))
     except Exception:
-        # Never let logging failure affect routing.
         pass
 
 
@@ -2039,119 +2029,109 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 #   role=⚡ run_broker(): bind the singleton port and serve forever,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Refuses WSL before token or log work, then binds the configured broker listener and routes authenticated peers.,
+#   comment=Refuses WSL before capture then buffers Python diagnostics through singleton bind; broker-scoped GC precedes winner canonical activation and every losing or failed startup retains its per-PID diagnostics without changing authenticated routing.,
 # ]
 async def run_broker() -> None:
-    """Refuse WSL before startup, then route browser endpoints and MCP clients."""
+    """Capture after WSL refusal; only the listener winner owns canonical output."""
     from .server_bootstrap import refuse_wsl_server
 
     refuse_wsl_server("GLIMPSE broker")
-    if websockets is None:
-        _log("FATAL: 'websockets' library not installed. pip install websockets")
-        raise SystemExit(2)
+    output = install_broker_output()
+    try:
+        if websockets is None:
+            _log("FATAL: 'websockets' library not installed. pip install websockets")
+            raise SystemExit(2)
 
-    # Always require a shared secret: resolve from env / token file, or
-    # generate-and-persist one. There is NO open mode — this forces every
-    # client (MCP server now; browser extension once Stage B lands) to present
-    # the token, exactly as the open-source end state will behave.
-    token, source = get_or_create_token()
-    if source == "generated":
-        _log(
-            f"\U0001f511 Generated a new broker shared-secret token at "
-            f"{token_file_path()} (co-located clients reading this file with no "
-            f"WORKFLOWY_BROKER_TOKEN env override will auto-agree)."
-        )
-    else:
-        _log(f"\U0001f511 Using broker shared-secret token (source={source}).")
+        # Always require a shared secret: resolve from env / token file, or
+        # generate-and-persist one. There is NO open mode — this forces every
+        # client (MCP server now; browser extension once Stage B lands) to present
+        # the token, exactly as the open-source end state will behave.
+        token, source = get_or_create_token()
+        if source == "generated":
+            _log(
+                f"\U0001f511 Generated a new broker shared-secret token at "
+                f"{token_file_path()} (co-located clients reading this file with no "
+                f"WORKFLOWY_BROKER_TOKEN env override will auto-agree)."
+            )
+        else:
+            _log(f"\U0001f511 Using broker shared-secret token (source={source}).")
 
-    # Announce where file logs are going (or that they're disabled), so the
-    # user can find the broker's log even though the auto-launched process is
-    # detached with no visible console.
-    if ensure_log_dir() is not None:
-        _log(f"\U0001f4dd Broker log file: {broker_log_file()}")
-        # Best-effort log hygiene at startup: prune aged-out per-PID server
-        # logs and size-cap this broker log (the per-PID scheme leaks a file
-        # per MCP-server start; neither log had any GC before). Never raises.
+        # GC is broker-scoped and precedes canonical activation. Startup output
+        # remains buffered until the actual listener bind decides ownership.
         try:
             from workflowy_mcp.broker_protocol import gc_logs as _gc_logs
-            _gc_logs()
+
+            _gc_logs(scope="broker")
         except Exception:  # noqa: BLE001
             pass
-    else:
+        broker = Broker(required_token=token)
+
+        # Keep websockets errors, including malformed handshakes from raw TCP
+        # probes. Its old CRITICAL threshold hid real failures as well as noise.
+        # The shared owner handles explicit DEBUG without a broad INFO filter.
+        async def handler(ws: Any) -> None:
+            await _handle_connection(broker, ws)
+
+        # WebSocket protocol-level autoping is DISABLED on the broker's listener
+        # (ping_interval=None). This is deliberate and load-bearing.
+        #
+        # Why: the broker accepts Chrome MV3 extension service-worker connections.
+        # The websockets library's built-in autoping sends a control-frame PING
+        # every ping_interval and FORCE-CLOSES the connection if no PONG arrives
+        # within ping_timeout. That turns a browser connection that is merely
+        # BUSY or briefly THROTTLED (not dead) into a hard disconnect — which then
+        # drops EVERY tab endpoint multiplexed behind that one service-worker
+        # socket. Observed symptom: with the live (unfrozen) docked Markdown modal
+        # open, heavy main-world DOM re-render delays the browser's PONGs, the
+        # broker reaps the connection, and the next F12 / set-default-tab / GLIMPSE
+        # reports "WebSocket unavailable" until the modal is closed. Raising
+        # ping_timeout (a prior attempt: 120s) only widens the window; a long live
+        # render still blows past it.
+        #
+        # Liveness is instead owned by the APPLICATION-LEVEL keepalive we already
+        # built and which is correct for this topology: the extension's
+        # chrome.alarms 30s keepalive wakes the suspendable MV3 service worker,
+        # reconnects a genuinely-dead socket, and otherwise sends {action:"ping"}
+        # which the broker answers directly with {action:"pong"} (see
+        # _handle_connection). That mechanism is wake-driven and does NOT punish a
+        # slow-but-alive tab. Genuinely-dead sockets still surface via send/recv
+        # errors and the SW's reconnect, so nothing relies on protocol autoping to
+        # reap browser peers.
+        #
+        # NOTE: PING_INTERVAL_SECONDS / PING_TIMEOUT_SECONDS are still used by the
+        # MCP-client leg in server.connect_to_broker() (plain Python clients, not
+        # subject to MV3 throttling, with their own bounded-backoff reconnect), so
+        # the shared constants remain meaningful there; we simply do not apply
+        # protocol autoping to the browser-facing listener here.
         _log(
-            "\U0001f4dd Broker file logging is DISABLED "
-            "(WORKFLOWY_FILE_LOGGING is off, or the log dir is unwritable)."
+            f"Starting GLIMPSE broker on ws://{BROKER_HOST}:{BROKER_PORT} "
+            f"(max_size={_MAX_SIZE_BYTES} bytes, "
+            f"protocol autoping DISABLED on listener — app-level SW keepalive owns "
+            f"browser liveness)"
         )
-
-    broker = Broker(required_token=token)
-
-    # Quiet the websockets server logger: raw TCP port-probes (used by the MCP
-    # server's _ensure_broker_running to detect whether a broker is already up)
-    # connect-and-close without an HTTP/WS handshake, which otherwise spams a
-    # noisy "did not receive a valid HTTP request" traceback at ERROR level.
-    # These are expected and harmless, so suppress sub-CRITICAL noise here.
-    logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
-
-    async def handler(ws: Any) -> None:
-        await _handle_connection(broker, ws)
-
-    # WebSocket protocol-level autoping is DISABLED on the broker's listener
-    # (ping_interval=None). This is deliberate and load-bearing.
-    #
-    # Why: the broker accepts Chrome MV3 extension service-worker connections.
-    # The websockets library's built-in autoping sends a control-frame PING
-    # every ping_interval and FORCE-CLOSES the connection if no PONG arrives
-    # within ping_timeout. That turns a browser connection that is merely
-    # BUSY or briefly THROTTLED (not dead) into a hard disconnect — which then
-    # drops EVERY tab endpoint multiplexed behind that one service-worker
-    # socket. Observed symptom: with the live (unfrozen) docked Markdown modal
-    # open, heavy main-world DOM re-render delays the browser's PONGs, the
-    # broker reaps the connection, and the next F12 / set-default-tab / GLIMPSE
-    # reports "WebSocket unavailable" until the modal is closed. Raising
-    # ping_timeout (a prior attempt: 120s) only widens the window; a long live
-    # render still blows past it.
-    #
-    # Liveness is instead owned by the APPLICATION-LEVEL keepalive we already
-    # built and which is correct for this topology: the extension's
-    # chrome.alarms 30s keepalive wakes the suspendable MV3 service worker,
-    # reconnects a genuinely-dead socket, and otherwise sends {action:"ping"}
-    # which the broker answers directly with {action:"pong"} (see
-    # _handle_connection). That mechanism is wake-driven and does NOT punish a
-    # slow-but-alive tab. Genuinely-dead sockets still surface via send/recv
-    # errors and the SW's reconnect, so nothing relies on protocol autoping to
-    # reap browser peers.
-    #
-    # NOTE: PING_INTERVAL_SECONDS / PING_TIMEOUT_SECONDS are still used by the
-    # MCP-client leg in server.connect_to_broker() (plain Python clients, not
-    # subject to MV3 throttling, with their own bounded-backoff reconnect), so
-    # the shared constants remain meaningful there; we simply do not apply
-    # protocol autoping to the browser-facing listener here.
-    _log(
-        f"Starting GLIMPSE broker on ws://{BROKER_HOST}:{BROKER_PORT} "
-        f"(max_size={_MAX_SIZE_BYTES} bytes, "
-        f"protocol autoping DISABLED on listener — app-level SW keepalive owns "
-        f"browser liveness)"
-    )
-    try:
-        async with websockets.serve(
-            handler,
-            BROKER_HOST,
-            BROKER_PORT,
-            max_size=_MAX_SIZE_BYTES,
-            ping_interval=None,
-            ping_timeout=None,
-        ):
-            _log(f"✅ GLIMPSE broker listening on {BROKER_HOST}:{BROKER_PORT}")
-            await asyncio.Event().wait()
-    except OSError as e:
-        # Almost always: port already in use (another broker already running).
-        # EXPECTED race when multiple MCP servers try to auto-launch the broker:
-        # the loser should simply connect to the winner instead.
-        _log(
-            f"Could not bind {BROKER_HOST}:{BROKER_PORT}: {e}. "
-            f"A broker is likely already running; clients should just connect to it."
-        )
-        raise SystemExit(3) from e
+        try:
+            async with websockets.serve(
+                handler,
+                BROKER_HOST,
+                BROKER_PORT,
+                max_size=_MAX_SIZE_BYTES,
+                ping_interval=None,
+                ping_timeout=None,
+            ):
+                output.activate(winner=True)
+                _log(f"\U0001f4dd Broker log file: {broker_log_file()}")
+                _log(f"✅ GLIMPSE broker listening on {BROKER_HOST}:{BROKER_PORT}")
+                await asyncio.Event().wait()
+        except OSError as e:
+            # Preserve the existing bind-loser outcome; its buffered prefix and
+            # this diagnostic go only to its per-PID failure file.
+            _log(
+                f"Could not bind {BROKER_HOST}:{BROKER_PORT}: {e}. "
+                f"A broker is likely already running; clients should just connect to it."
+            )
+            raise SystemExit(3) from e
+    finally:
+        output.retire()
 
 
 # @beacon[
@@ -2159,10 +2139,10 @@ async def run_broker() -> None:
 #   role=main(): console-script entry point for workflowy-glimpse-broker,
 #   slice_labels=nexus--broker,nexus-loading-flow,
 #   kind=ast,
-#   comment=Console and module entry use run_broker's shared early WSL refusal before starting the broker.,
+#   comment=Manual and module entry share run_broker capture and singleton ownership; uncaught Python tracebacks and late output retain its chosen route after retirement without a console mirror.,
 # ]
 def main() -> None:
-    """Run ``workflowy-glimpse-broker`` through its WSL-checked startup."""
+    """Use the shared WSL-checked owner, including manual entry and late output."""
     try:
         asyncio.run(run_broker())
     except KeyboardInterrupt:

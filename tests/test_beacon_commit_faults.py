@@ -262,7 +262,6 @@ OUT_OF_SCOPE_SERVER_WRITE_INVENTORY = {
     ("src/workflowy_mcp/debug_log_rotation.py", "reset_debug_log"): (2, "debug log reset, ordinary and rotation-locked branches (R-b)"),
     ("src/workflowy_mcp/server.py", "_set_cache_refresh_skip"): (1, "cache deadline file"),
     ("src/workflowy_mcp/server.py", "log_event"): (1, "server log append"),
-    ("src/workflowy_mcp/server.py", "_ensure_broker_running"): (1, "broker log append"),
     ("src/workflowy_mcp/server.py", "_append_carto_job_log"): (1, "job log append"),
     ("src/workflowy_mcp/server.py", "validate_secret_code"): (1, "secret file, not source"),
     ("src/workflowy_mcp/server.py", "_node_read_impl"): (1, "note-export artifact publication"),

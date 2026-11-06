@@ -9790,11 +9790,12 @@ async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
 #   role=websocket_handler,
 #   slice_labels=live-dom,nexus--broker,
 #   kind=ast,
-#   comment=Pumps handshake ping and Direction-A replies during drain; delegates known work once to the admitted dispatcher and keeps synchronous dirty notifications outside the work gate.,
+#   comment=Pumps handshake ping and Direction-A replies during drain with count-only routine narration; keeps lifecycle and failures visible while dispatching admitted work once and marking dirty nodes synchronously outside the work gate.,
 # ]
 async def websocket_handler(websocket):
-    """Keep reply/control traffic flowing; dispatch admitted work in one helper."""
+    """Keep control/work ordering; count routine traffic without success output."""
     global _ws_connection, _ws_message_queue
+    from workflowy_mcp.diagnostic_policy import record_event
 
     log_event(f"WebSocket client connected from {websocket.remote_address}", "WS_HANDLER")
     _ws_connection = websocket
@@ -9806,14 +9807,19 @@ async def websocket_handler(websocket):
                 data = json.loads(message)
                 action = data.get('action')
                 if action is not None and action != 'carto_list_jobs':
-                    log_event(f"WebSocket message received: {action}", "WS_HANDLER")
+                    record_event(f"WebSocket message received: {action}",
+                                 source_id="server.websocket_handler",
+                                 template_id="ws.message.received", disposition="cut",
+                                 component="WS_HANDLER")
 
                 if action == 'hello' or data.get('type') in ('hello', 'hello_ack'):
                     continue
 
                 if action == 'ping':
                     await websocket.send(json.dumps({"action": "pong"}))
-                    log_event("Sent pong response", "WS_HANDLER")
+                    record_event("Sent pong response", source_id="server.websocket_handler",
+                                 template_id="ws.pong.sent", disposition="cut",
+                                 component="WS_HANDLER")
                     continue
 
                 # Dirty notifications are synchronous bookkeeping, not work.
@@ -9842,10 +9848,12 @@ async def websocket_handler(websocket):
                     try:
                         client = get_client()
                         client._mark_nodes_export_dirty(node_ids)
-                        log_event(
+                        record_event(
                             "Marked mutated nodes as dirty in /nodes-export cache: "
                             + ", ".join(named_entries),
-                            "WS_HANDLER",
+                            source_id="server.websocket_handler",
+                            template_id="ws.dirty.marked", disposition="cut",
+                            component="WS_HANDLER",
                         )
                     except Exception as e:
                         log_event(
@@ -9860,7 +9868,10 @@ async def websocket_handler(websocket):
 
                 # Put all other messages in queue for workflowy_glimpse() to consume
                 await _ws_message_queue.put(data)
-                log_event(f"Message queued for processing: {action}", "WS_HANDLER")
+                record_event(f"Message queued for processing: {action}",
+                             source_id="server.websocket_handler",
+                             template_id="ws.message.queued", disposition="cut",
+                             component="WS_HANDLER")
 
             except json.JSONDecodeError as e:
                 log_event(f"Invalid JSON from WebSocket: {e}", "WS_HANDLER")
@@ -9905,9 +9916,10 @@ async def websocket_handler(websocket):
 #   role=⚡ _ensure_broker_running(),
 #   slice_labels=ra-carto-jobs,nexus--broker,
 #   kind=ast,
+#   comment=Reuses the current dial-host probe or starts the same independent broker interpreter with DEVNULL streams and Windows CREATE_NO_WINDOW; no parent broker or daemon log handle is inherited.,
 # ]
 async def _ensure_broker_running():
-    """Best-effort: launch the singleton GLIMPSE broker if it isn't up yet.
+    """Best-effort: reuse or independently launch the broker without parent logs.
 
     The broker owns ws://127.0.0.1:8765. Every MCP server is a CLIENT of it
     (so multiple MCP servers no longer fight over the port). On startup we
@@ -9933,52 +9945,27 @@ async def _ensure_broker_running():
     except OSError:
         pass
 
-    # Nothing listening — spawn the broker as a detached child process. We
+    # Nothing listening — spawn the broker as an independent child process. We
     # launch the same Python interpreter running this server with `-m
     # workflowy_mcp.broker` so it works regardless of console-script PATH.
     try:
         import subprocess
         creationflags = 0
         if sys.platform == "win32":
-            # Detach so the broker outlives this MCP server process and so a
-            # console window isn't spawned.
+            # No console, rather than DETACHED_PROCESS's launcher ambiguity.
+            # No parent stream/log lifetime is needed for broker survival.
             creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
+                subprocess, "CREATE_NO_WINDOW", 0
             )
-        # Observability: send the detached broker's stdout+stderr to its log
-        # file instead of DEVNULL, so an uncaught crash / traceback / any raw
-        # print is captured even though the broker has no visible console.
-        # (The broker's own _log() also appends to this same file for normal
-        # operational lines.) Fall back to DEVNULL if the log dir is disabled
-        # or unwritable, or if opening the file fails for any reason.
-        _broker_out = subprocess.DEVNULL
-        _broker_log_handle = None
-        try:
-            from workflowy_mcp.broker_protocol import (
-                broker_log_file,
-                ensure_log_dir,
-            )
-            if ensure_log_dir() is not None:
-                _broker_log_handle = open(broker_log_file(), "a", encoding="utf-8")
-                _broker_out = _broker_log_handle
-        except Exception:
-            _broker_out = subprocess.DEVNULL
-        try:
-            subprocess.Popen(
-                [sys.executable, "-m", "workflowy_mcp.broker"],
-                stdin=subprocess.DEVNULL,
-                stdout=_broker_out,
-                stderr=subprocess.STDOUT if _broker_out is not subprocess.DEVNULL else subprocess.DEVNULL,
-                creationflags=creationflags,
-                close_fds=True,
-            )
-        finally:
-            # The child has inherited the fd; this parent handle can be closed.
-            if _broker_log_handle is not None:
-                try:
-                    _broker_log_handle.close()
-                except Exception:
-                    pass
+        # Python diagnostics belong to the broker's own bind-aware owner.
+        subprocess.Popen(
+            [sys.executable, "-m", "workflowy_mcp.broker"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
         log_event("Launched GLIMPSE broker subprocess (none was listening).", "WS_INIT")
     except Exception as e:
         log_event(f"Could not auto-launch GLIMPSE broker: {e}", "WS_INIT")

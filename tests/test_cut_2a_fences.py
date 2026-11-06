@@ -541,6 +541,9 @@ LEDGER_FIXES_SERVER_EVOLUTION = {
     "_nodes_export_cache_refresh_worker", "_recover_nodes_export_refresh_task",
     "_promote_is_within", "_node_etch_sync_impl",
 }
+# U03: only the broker spawn and WS diagnostic branches evolve here. Each
+# admission has an independent algorithm pin and source-copy damage cell.
+DAEMON_FIXES_SERVER_EVOLUTION = {"_ensure_broker_running", "websocket_handler"}
 # JR2 G2 (WaveSpec §3.1, contract [ap:C367PW]): the one-job detail surface, the
 # shared record cache behind every list/startup/cancel reader, the coalesced
 # list poll (protocol 2 adds its request payload), the configured GC age with
@@ -994,7 +997,7 @@ def _preservation_parts(sources):
         | JOB_LIST_EVOLUTION | RAIL_SERVER_EVOLUTION | JR1_DETAIL_EVOLUTION
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
         | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
-        | LEDGER_FIXES_SERVER_EVOLUTION
+        | LEDGER_FIXES_SERVER_EVOLUTION | DAEMON_FIXES_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1009,6 +1012,8 @@ def _preservation_parts(sources):
     for name in sorted(CARRIED_INDEX_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(LEDGER_FIXES_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(DAEMON_FIXES_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1191,7 +1196,7 @@ BASE_PINS = {
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "66d60edb21b1c39f2cd4653fe1dd118649f3c4fc56b8be82e9ef1268decc512c",
-    "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
+    "file:broker.py": "94d28a0a3c127e64d4b5eabbcd939e901da37b9fa42058d470bc5ff362ea17bd",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
@@ -1234,7 +1239,11 @@ BASE_PINS = {
     # definitions; the same historical blob yields this new remainder.
     # Ledger review items 1, 2, 3: re-derived from 481c27e with LEDGER_FIXES_SERVER_EVOLUTION also
     # excluded (the same historical blob reproduces the previous 31b927ca… exactly).
-    "server:other definitions": "f45d90ea8ecaa82985ca666965fd656079aaa65da4f14e36e1af20565a2c1851",
+    # U03: independently derived from 481c27e using the complete merged
+    # exclusion union, now also the two exact DAEMON_FIXES admissions.
+    "server:other definitions": "c7ea4c80769ac9a59b51ccb11c2104f91dd1698f49063ef82a300887c352e7a9",
+    "server:algorithm:_ensure_broker_running": "5e4edc66381f2ca651da9566b8f86dcb7f022ae9566b164ca4929cc8dc3ab151",
+    "server:algorithm:websocket_handler": "97461d1b348b5948814425d5916d1ad369f7759c231441373950fe366a781049",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
@@ -1802,6 +1811,25 @@ def test_ledger_fixes_server_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(DAEMON_FIXES_SERVER_EVOLUTION))
+def test_daemon_fixes_server_algorithm_pins_reject_source_copy_damage(name):
+    """An admitted diagnostic/spawn owner still rejects independent body damage."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+def test_daemon_fixes_server_admissions_are_closed_and_pinned():
+    assert DAEMON_FIXES_SERVER_EVOLUTION == {"_ensure_broker_running", "websocket_handler"}
+    parts = _preservation_parts(_sources())
+    keys = {"server:algorithm:" + name for name in DAEMON_FIXES_SERVER_EVOLUTION}
+    assert not keys - parts.keys()
+    assert not keys - BASE_PINS.keys()
+    # The production checker itself compares both directions, including a
+    # declared pin whose current enumeration was accidentally dropped.
+    assert not (parts.keys() ^ BASE_PINS.keys())
 
 
 @pytest.mark.parametrize("method", sorted(LEDGER_FIXES_CLIENT_EVOLUTION))
