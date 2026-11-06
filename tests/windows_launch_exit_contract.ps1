@@ -3,6 +3,7 @@
    No real-WMI construction or product launch behavior changes in this cell. #>
 param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph','replacement','gui')][string]$Mode,
     [string]$EarlyCases='help,arguments,daemon-import,server-import',
+    [string]$FileCases='normal,collision,rename-handle,locked-collision,lifetime,open',
     [ValidateSet('hold-start','hold-shim','plants','crt','dll')][string]$GraphCase='hold-start')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -143,7 +144,7 @@ try {
         Write-NexusFixtureArtifact $helper 'file-controller-before-execution'
         . $helper
         $module=Import-Module (Join-Path $SourceRoot 'scripts\WorkflowyNexusDeployment.psm1') -Force -PassThru
-        if($Mode -eq 'file'){Invoke-NexusLaunchFileCases $module $python $allowedBase $Scratch}
+        if($Mode -eq 'file'){Invoke-NexusLaunchFileCases $module $python $allowedBase $Scratch ($FileCases.Split(','))}
         else {Invoke-NexusOutputFaultCases $module $python $allowedBase $Scratch}
         $exitCode=0
         return

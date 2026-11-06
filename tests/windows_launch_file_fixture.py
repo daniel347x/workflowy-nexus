@@ -45,6 +45,7 @@ def native_api():
         'GetCurrentProcess': (w.HANDLE, []),
         'GetCurrentProcessId': (w.DWORD, []),
         'GetProcessId': (w.DWORD, [w.HANDLE]),
+        'GetThreadId': (w.DWORD, [w.HANDLE]),
         'GetProcessTimes': (w.BOOL, [w.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4),
         'QueryFullProcessImageNameW': (w.BOOL, [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]),
         'ReadProcessMemory': (w.BOOL, [w.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
@@ -81,7 +82,7 @@ def file_identity(kernel, handle):
 #   role=snapshot: exact-owned suspended native handle and parameter observation,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Validates exact owned birth/image before read-only remote handle/initial-parameter reads; records zero user CPU actual standard slots file rights inheritance command and venv environment before resume with no process relocation or changed product flags.,
+#   comment=Validates exact owned birth/image before read-only remote handle and complete initial-parameter reads; retains full environment bytes plus zero user CPU standard slots file rights inheritance command and venv identity before resume without relocation or changed product flags.,
 # ]
 def snapshot(pid, birth, image, destination):
     """Read only a recorded owned process; this observer never changes it."""
@@ -167,11 +168,46 @@ def snapshot(pid, birth, image, destination):
             'user_cpu_100ns': times[3].value, 'kernel_cpu_100ns': times[2].value,
             'std_slots': slots, 'handles': handles, 'command': unicode(0x70),
             'image_path_parameter': unicode(0x60), 'cwd': unicode(0x38), 'child_venv_hook': hook,
-            'environment_sha256': hashlib.sha256(environment).hexdigest(),
-            'read_only_initial_parameters': True, 'before_resume': True}
+             'environment_sha256': hashlib.sha256(environment).hexdigest(),
+            'environment_utf16_hex': environment.hex(), 'environment_entries': env_entries,
+             'read_only_initial_parameters': True, 'before_resume': True}
         write_json(Path(destination), result)
         return result
     finally:
+        kernel.CloseHandle(process)
+
+
+# @beacon[
+#   id=windows-launch-file@object-snapshot,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Duplicates only exact birth/image-validated parent sentinels and uses the existing native object-comparison owner for positive parent and still-suspended target scans; no pipe-name query relocation or product flag change.,
+# ]
+def object_snapshot(pid, birth, image, specification, destination):
+    """Read exact-parent objects and compare them with a still-suspended child."""
+    from windows_launch_graph_fixture import api, compare_objects, identity
+    spec = json.loads(Path(specification).read_text(encoding='utf-8-sig'))
+    kernel = api()
+    parent = spec['parent']
+    process = kernel.OpenProcess(0x1440, False, parent['pid'])
+    copied = {}
+    try:
+        actual = identity(process, parent['pid'])
+        assert actual['creation_filetime'] == parent['creation_filetime']
+        assert actual['executable'].casefold() == parent['executable'].casefold()
+        for name, original in spec['sentinels'].items():
+            handle = w.HANDLE()
+            assert kernel.DuplicateHandle(process, original, kernel.GetCurrentProcess(), ctypes.byref(handle), 0, False, 2)
+            copied[name] = handle.value
+        positive = compare_objects(parent, copied)
+        target = compare_objects({'pid': pid, 'creation_filetime': birth, 'executable': image}, copied)
+        assert all(positive['matches'].values()) and not positive['errors']
+        assert target['identity']['user_cpu_100ns'] == 0 and not target['errors']
+        write_json(Path(destination), {'parent_positive': positive, 'target': target,
+            'before_original_resume': True, 'names': sorted(copied)})
+    finally:
+        for handle in copied.values():
+            kernel.CloseHandle(handle)
         kernel.CloseHandle(process)
 
 
@@ -266,22 +302,23 @@ def child():
 #   role=python_cases: observed actual ctypes binding cases,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Uses thin native-method observers to retain exact suspended file identities and real owned path/lock failures while preserving the current ctypes launch implementation parent outputs environment and actual process-handle exits; neither wrapper stdout nor file EOF is an exit witness.,
+#   comment=Uses thin native-method observers for selected path faults or a separate suspended arbitrary-object and complete-environment cell while preserving the current ctypes launch flags handles parent outputs and actual process-handle exits; object comparisons include positive exact-parent witnesses.,
 # ]
-def python_cases():
+def python_cases(scenarios=SCENARIOS):
     """The actual ctypes implementation with only ordered native observers."""
     from workflowy_mcp import daemon_launch as launch
     kernel = native_api()
     root = Path(os.environ['D2_FILE_ROOT'])
     parent_hook = os.environ.get('__PYVENV_LAUNCHER__')
     results = []
-    for scenario in SCENARIOS:
+    for scenario in scenarios:
         case = root / ('python-' + scenario)
         case.mkdir()
         directory = case / 'logs'
         if scenario == 'open':
             directory.write_bytes(b'owned path is a file, not a directory')
         sentinels, originals, locks = [], {}, []
+        object_handles, object_fds = {}, []
         probe = launch._WindowsAPI()
         for name, number in (('stdout', -11), ('stderr', -12), ('extra', None)):
             path = case / ('parent-' + name + '.bin')
@@ -291,6 +328,23 @@ def python_cases():
                 originals[number] = kernel.GetStdHandle(number & 0xffffffff)
                 assert kernel.SetStdHandle(number & 0xffffffff, value)
         process_info = {}
+        if scenario == 'objects':
+            import msvcrt
+            from windows_launch_graph_fixture import api, identity
+            object_api = api()
+            object_handles['event'] = object_api.CreateEventW(None, True, False, None)
+            object_handles['mutex'] = object_api.CreateMutexW(None, False, None)
+            pipe = os.pipe();object_fds.extend(pipe)
+            object_handles.update(pipe_read=msvcrt.get_osfhandle(pipe[0]), pipe_write=msvcrt.get_osfhandle(pipe[1]))
+            guard = os.open(case / 'sentinel-guard.lock', os.O_CREAT | os.O_RDWR)
+            object_fds.append(guard);os.write(guard, b'G');os.lseek(guard, 0, os.SEEK_SET)
+            msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
+            object_handles['guard'] = msvcrt.get_osfhandle(guard)
+            assert all(object_handles.values())
+            for handle in object_handles.values():
+                assert kernel.SetHandleInformation(handle, 1, 1)
+            spec = {'parent': identity(kernel.GetCurrentProcess(), os.getpid()), 'sentinels': object_handles}
+            write_json(case / 'objects.json', spec)
 
         class Observed(launch._WindowsAPI):
             def open_file(self, path, access, share, **kwargs):
@@ -310,9 +364,13 @@ def python_cases():
                 # The unlimited inherited fixture job owns this child before any
                 # observer can fail; persist the exact creation handle immediately.
                 write_json(case / 'created.json', {'pid': pid, 'creation_filetime': times[0].value,
-                    'image': base, 'actual_process_handle': process, 'primary_thread_handle': thread,
+                 'image': base, 'actual_process_handle': process, 'primary_thread_handle': thread,
+                    'primary_thread_id': kernel.GetThreadId(thread),
                     'before_resume': True, 'creation_flags_unchanged': True})
                 snapshot(pid, times[0].value, base, case / 'created-snapshot.json')
+                if scenario == 'objects':
+                    write_json(case / 'create-request.json', {'base': base, 'argv': argv, 'cwd': cwd, 'environment': env})
+                    object_snapshot(pid, times[0].value, base, case / 'objects.json', case / 'created-objects.json')
                 if scenario in {'collision', 'locked-collision'}:
                     old = directory / f'workflowy-mcp-server-{pid}.log'
                     old.write_bytes(OLD)
@@ -322,14 +380,21 @@ def python_cases():
 
             def resume(self, thread):
                 snapshot(process_info['pid'], process_info['birth'], sys._base_executable, case / 'suspended.json')
+                if scenario == 'objects':
+                    object_snapshot(process_info['pid'], process_info['birth'], sys._base_executable,
+                        case / 'objects.json', case / 'suspended-objects.json')
                 return super().resume(thread)
 
         environment = {**os.environ, 'D2_FILE_CASE_ROOT': str(case), 'D2_FILE_SCENARIO': scenario,
-            'WORKFLOWY_LOG_DIR': str(directory)}
+             'WORKFLOWY_LOG_DIR': str(directory)}
+        argv = [sys.executable, '-m', 'windows_launch_file_fixture']
+        if scenario == 'objects':
+            environment['D2_NATIVE_OBJECT_PROBE'] = 'Ω 🗡️ = value with spaces'
+            argv.append('argument Ω 🗡️ with spaces')
         descriptor = None
         try:
             descriptor = launch.launch_daemon(sys._base_executable, sys.executable,
-                [sys.executable, '-m', 'windows_launch_file_fixture'], cwd=str(root), env=environment,
+                argv, cwd=str(root), env=environment,
                 log_directory=str(directory), _kernel=Observed())
             write_json(case / 'descriptor.json', {'pid': descriptor.pid, 'path': descriptor.log_path,
                 'logging_error': descriptor.logging_error, 'actual_process_handle': descriptor._process,
@@ -368,6 +433,11 @@ def python_cases():
                 probe.close(item['handle'])
             for handle in locks:
                 probe.close(handle)
+            for name in ('event', 'mutex'):
+                if name in object_handles:
+                    kernel.CloseHandle(object_handles[name])
+            for fd in object_fds:
+                os.close(fd)
             if descriptor:
                 descriptor.close()
 
@@ -462,14 +532,14 @@ def verify_fault_cases(root):
     return {'cases': totals}
 
 
-def verify_file_cases(root):
+def verify_file_cases(root, scenarios=SCENARIOS):
     """Saved-record byte and handle oracle, independent of native collection."""
     parity = json.loads((root / 'binding-observation-parity.json').read_text(encoding='utf-8-sig'))
     assert parity['reconstructed_exact'] and parity['observation_calls'] == 4
     assert parity['product_flags_unchanged'] and parity['product_api_calls_unchanged']
     rows = json.loads((root / 'file-results.json').read_text(encoding='utf-8-sig'))
     assert {(row['binding'], row['scenario']) for row in rows} == {
-        (binding, scenario) for binding in ('python', 'powershell') for scenario in SCENARIOS}
+        (binding, scenario) for binding in ('python', 'powershell') for scenario in scenarios}
     totals = []
     for row in rows:
         case = root / (row['binding'] + '-' + row['scenario'])
@@ -497,7 +567,7 @@ def verify_file_cases(root):
         assert suspended['child_venv_hook'] == ['__PYVENV_LAUNCHER__=' + early['executable']]
         file_ids = {item['file_id_hex'] for item in suspended['handles'] if 'file_id_hex' in item}
         assert not file_ids.intersection(row['sentinel_ids'])
-        assert row['logging_error'] if row['scenario'] not in {'normal', 'collision'} else row['logging_error'] is None
+        assert row['logging_error'] if row['scenario'] not in {'normal', 'collision', 'objects'} else row['logging_error'] is None
         if row['scenario'] == 'open':
             assert row['path'] is None and not early['regular_file']
             assert early['std_file_types'] == {'stdout': 2, 'stderr': 2}
@@ -525,7 +595,8 @@ def verify_file_cases(root):
             lifetime = [item for item in suspended['handles'] if item.get('file_id_hex') == identity
                 and item['granted_access'] & 1 and not item['handle_attributes'] & 2]
             assert lifetime and early['read_lifetime_handles'] and early['delete_file_error'] == 32
-        assert row['path'].endswith(f"workflowy-mcp-server-{row['pid']}.log") if row['scenario'] in {'normal', 'collision', 'lifetime'} else 'pending-' in row['path']
+        assert row['path'].endswith(f"workflowy-mcp-server-{row['pid']}.log") if row['scenario'] in {'normal', 'collision', 'lifetime', 'objects'} else 'pending-' in row['path']
+        object_graph = verify_objects(case, row, created, suspended) if row['scenario'] == 'objects' else None
         data = (case / 'canonical.bin').read_bytes()
         marker_rows = []
         for marker in (OUT, ERR, MANAGED, LATE):
@@ -538,8 +609,54 @@ def verify_file_cases(root):
             assert len(old_files) == 1 and old_files[0].read_bytes() == OLD
         totals.append({'binding': row['binding'], 'scenario': row['scenario'], 'pid': row['pid'],
             'bytes': len(data), 'physical_lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
-            'markers': marker_rows, 'observation_kind': row['observation_kind']})
+            'markers': marker_rows, 'observation_kind': row['observation_kind'], 'suspended_objects': object_graph})
     return {'cases': totals}
+
+
+# @beacon[
+#   id=windows-launch-file@verify-objects,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Requires complete expected-versus-readback Unicode environment command and cwd at both suspended checkpoints plus positive exact-parent event mutex guard and pipe objects and zero-CPU child exclusions; named binding evidence is not arbitrary public-path or installed-release proof.,
+# ]
+def verify_objects(case, row, created, suspended):
+    """Complete saved parameter bytes and named native object exclusions only."""
+    import subprocess
+    expected = json.loads((case / 'create-request.json').read_text(encoding='utf-8-sig'))
+    specification = json.loads((case / 'objects.json').read_text(encoding='utf-8-sig'))
+    names = {'event', 'mutex', 'guard', 'pipe_read', 'pipe_write'}
+    assert set(specification['sentinels']) == names
+    assert expected['environment']['D2_NATIVE_OBJECT_PROBE'] == 'Ω 🗡️ = value with spaces'
+    assert expected['argv'][-1] == 'argument Ω 🗡️ with spaces'
+    custody = json.loads((case / 'created.json').read_text(encoding='utf-8-sig'))
+    assert custody['primary_thread_handle'] and custody['primary_thread_id'] and custody['before_resume']
+    for snapshot, filename in ((created, 'created-objects.json'), (suspended, 'suspended-objects.json')):
+        raw = bytes.fromhex(snapshot['environment_utf16_hex'])
+        assert hashlib.sha256(raw).hexdigest() == snapshot['environment_sha256']
+        assert raw.endswith(b'\0\0\0\0')
+        entries = raw.decode('utf-16-le').rstrip('\0').split('\0')
+        environment = {entry[:entry.index('=', 1)]: entry[entry.index('=', 1) + 1:] for entry in entries}
+        assert environment == expected['environment']
+        assert snapshot['command'] == subprocess.list2cmdline(expected['argv'])
+        assert snapshot['cwd'].rstrip('\\/').casefold() == expected['cwd'].rstrip('\\/').casefold()
+        objects = json.loads((case / filename).read_text(encoding='utf-8-sig'))
+        assert objects['before_original_resume'] and set(objects['names']) == names
+        parent, target = objects['parent_positive'], objects['target']
+        assert set(parent['matches']) == set(target['matches']) == names
+        assert all(parent['matches'].values()) and not parent['errors']
+        assert not any(target['matches'].values()) and not target['errors']
+        assert target['identity']['pid'] == row['pid'] and target['identity']['creation_filetime'] == row['creation_filetime']
+        assert target['identity']['user_cpu_100ns'] == 0
+        assert parent['identity']['creation_filetime'] == specification['parent']['creation_filetime']
+        assert parent['identity']['pid'] == specification['parent']['pid']
+        assert parent['identity']['executable'].casefold() == specification['parent']['executable'].casefold()
+        assert target['identity']['executable'].casefold() == row['image'].casefold()
+        assert parent['sentinel_types'] == target['sentinel_types']
+    return {'names': sorted(names), 'primary_thread_id': custody['primary_thread_id'],
+        'environment_sha256': suspended['environment_sha256'],
+        'environment_bytes': len(bytes.fromhex(suspended['environment_utf16_hex'])),
+        'complete_parameter_readback': True, 'created_and_pre_resume_exclusions': True,
+        'scope': 'named arbitrary objects in observed current bindings, not every public creator or object class'}
 
 
 if __name__ == '__main__':

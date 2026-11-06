@@ -3,7 +3,8 @@
    and an observer delegate. Removing those calls/delegate and the namespace
    alias reconstructs the original bytes. No product flag or API is replaced. #>
 
-function Invoke-NexusLaunchFileCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
+function Invoke-NexusLaunchFileCases([object]$Module,[string]$Python,[string]$Base,[string]$Root,
+    [string[]]$Scenarios=@('normal','collision','rename-handle','locked-collision','lifetime','open')) {
     $source=& $Module {$script:NexusNativeLaunchSource}
     $originalPath=Join-Path $Root 'original-current-binding.cs'
     [IO.File]::WriteAllText($originalPath,$source);Write-NexusFixtureArtifact $originalPath 'original-binding-before-observation'
@@ -38,6 +39,8 @@ public static class NexusLaunchFileProbe {
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern bool SetHandleInformation(System.IntPtr handle,uint mask,uint flags);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern uint GetThreadId(System.IntPtr handle);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(System.IntPtr handle,int kind,System.IntPtr buffer,uint size);
     public static string FileId(System.IntPtr handle) {
         System.IntPtr buffer=System.Runtime.InteropServices.Marshal.AllocHGlobal(24);
@@ -58,7 +61,7 @@ public static class NexusLaunchFileProbe {
         qualification_scope='observed current-source binding, not installed revision or an uninstrumented pre-resume observation'}|ConvertTo-Json))
     Add-Type -TypeDefinition ($observed+"`n"+$bridge) -Language CSharp
     $rows=[Collections.Generic.List[object]]::new()
-    foreach($scenario in @('normal','collision','rename-handle','locked-collision','lifetime','open')) {
+    foreach($scenario in $Scenarios) {
         $case=Join-Path $Root ('powershell-'+$scenario);$null=New-Item -ItemType Directory -Path $case
         $directory=Join-Path $case 'logs'
         if($scenario -eq 'open'){[IO.File]::WriteAllText($directory,'owned path is a file, not a directory')}
@@ -66,6 +69,7 @@ public static class NexusLaunchFileProbe {
         $sentinels=[Collections.Generic.List[object]]::new();$originals=@{};$locks=[Collections.Generic.List[object]]::new()
         $parentHook=$env:__PYVENV_LAUNCHER__
         $state=@{}
+        $objectOwners=[Collections.Generic.List[IDisposable]]::new();$objectSpec=''
         $descriptor=$null
         try {
             foreach($entry in @(@('stdout',-11),@('stderr',-12),@('extra',0))) {
@@ -77,6 +81,27 @@ public static class NexusLaunchFileProbe {
                     $originals[$entry[1]]=[NexusLaunchFileProbe]::GetStdHandle($entry[1])
                     Assert ([NexusLaunchFileProbe]::SetStdHandle($entry[1],$handle)) 'cannot install owned caller-original sentinel'
                 }
+            }
+            if($scenario -eq 'objects') {
+                $event=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset)
+                $mutex=[Threading.Mutex]::new($false)
+                $pipe=[IO.Pipes.AnonymousPipeServerStream]::new([IO.Pipes.PipeDirection]::Out,[IO.HandleInheritability]::Inheritable)
+                $guard=[IO.File]::Open((Join-Path $case 'sentinel-guard.lock'),[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
+                $guard.WriteByte(71);$guard.Position=0;$guard.Lock(0,1)
+                foreach($owner in @($event,$mutex,$pipe,$guard)){$objectOwners.Add($owner)}
+                $objects=@{event=$event.SafeWaitHandle.DangerousGetHandle();mutex=$mutex.SafeWaitHandle.DangerousGetHandle();
+                    pipe_read=$pipe.ClientSafePipeHandle.DangerousGetHandle();pipe_write=$pipe.SafePipeHandle.DangerousGetHandle();
+                    guard=$guard.SafeFileHandle.DangerousGetHandle()}
+                $numeric=@{}
+                foreach($name in $objects.Keys) {
+                    Assert ([NexusLaunchFileProbe]::SetHandleInformation($objects[$name],1,1)) 'cannot mark actual object sentinel inheritable'
+                    $numeric[$name]=$objects[$name].ToInt64()
+                }
+                $parent=[Diagnostics.Process]::GetCurrentProcess()
+                $objectSpec=Join-Path $case 'objects.json'
+                [IO.File]::WriteAllText($objectSpec,(@{parent=@{pid=$PID;creation_filetime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc();
+                    executable=$parent.MainModule.FileName};sentinels=$numeric}|ConvertTo-Json -Depth 8))
+                $env:D2_NATIVE_OBJECT_PROBE='Ω 🗡️ = value with spaces'
             }
             [NexusLaunchFileProbe]::Observer={param($Stage,$TargetId,$ProcessHandle,$ThreadHandle,$FilePath)
                 if($Stage -eq 'opened' -and $scenario -eq 'rename-handle') {
@@ -93,8 +118,9 @@ public static class NexusLaunchFileProbe {
                         spawn_kind='observed-current-native-binding';before_resume=$true;job_name=(Get-NexusFixtureJobName $Scratch)}
                     $null=Write-NexusFixtureStationPrecheck $Scratch ('file-'+$scenario) $TargetId $birth $image
                     [IO.File]::WriteAllText((Join-Path $case 'created.json'),(@{pid=[int]$TargetId;creation_filetime=$birth;
-                        image=$image;actual_process_handle=$ProcessHandle.ToInt64();primary_thread_handle=$ThreadHandle.ToInt64();before_resume=$true}|ConvertTo-Json))
-                    Invoke-NexusLaunchFileSnapshot $Python $Base $TargetId $birth (Join-Path $case 'created-snapshot.json') ('file-created-'+$scenario)
+                        image=$image;actual_process_handle=$ProcessHandle.ToInt64();primary_thread_handle=$ThreadHandle.ToInt64();
+                        primary_thread_id=[NexusLaunchFileProbe]::GetThreadId($ThreadHandle);before_resume=$true}|ConvertTo-Json))
+                    Invoke-NexusLaunchFileSnapshot $Python $Base $TargetId $birth (Join-Path $case 'created-snapshot.json') ('file-created-'+$scenario) $objectSpec (Join-Path $case 'created-objects.json')
                     if($scenario -in @('collision','locked-collision')) {
                         $old=Join-Path $directory "workflowy-mcp-server-$TargetId.log"
                         [IO.File]::WriteAllBytes($old,[byte[]](85,48,50,45,67,79,76,76,73,68,69,68,45,79,76,68,0,255,10))
@@ -105,10 +131,20 @@ public static class NexusLaunchFileProbe {
                     $locks.Add([IO.File]::Open($FilePath,[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::Write))
                 }
                 if($Stage -eq 'resume') {
-                    Invoke-NexusLaunchFileSnapshot $Python $Base $TargetId $state.birth (Join-Path $case 'suspended.json') ('file-resume-'+$scenario)
+                    Invoke-NexusLaunchFileSnapshot $Python $Base $TargetId $state.birth (Join-Path $case 'suspended.json') ('file-resume-'+$scenario) $objectSpec (Join-Path $case 'suspended-objects.json')
                 }
             }
-            $descriptor=[WorkflowyNexus.FileObserved.NexusNativeLauncher]::Start($Base,[string[]]@($Python,'-I','-m','windows_launch_file_fixture'),$Root,$directory)
+            [string[]]$argv=@($Python,'-I','-m','windows_launch_file_fixture')
+            if($scenario -eq 'objects') {
+                $argv+=@('argument Ω 🗡️ with spaces')
+                $expected=@{}
+                foreach($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+                    if($entry.Key -ine '__PYVENV_LAUNCHER__'){$expected[[string]$entry.Key]=[string]$entry.Value}
+                }
+                $expected['__PYVENV_LAUNCHER__']=$Python
+                [IO.File]::WriteAllText((Join-Path $case 'create-request.json'),(@{base=$Base;argv=$argv;cwd=$Root;environment=$expected}|ConvertTo-Json -Depth 8))
+            }
+            $descriptor=[WorkflowyNexus.FileObserved.NexusNativeLauncher]::Start($Base,$argv,$Root,$directory)
             Await-ExitFile (Join-Path $case 'target.ready.json')
             [IO.File]::WriteAllText((Join-Path $case 'target.go'),'exact owned pre-resume and earliest facts retained')
             $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -137,12 +173,14 @@ public static class NexusLaunchFileProbe {
             foreach($number in $originals.Keys){$null=[NexusLaunchFileProbe]::SetStdHandle($number,$originals[$number])}
             foreach($item in $sentinels){$item.stream.Dispose()}
             foreach($lock in $locks){$lock.Dispose()}
+            foreach($owner in $objectOwners){$owner.Dispose()}
             if($descriptor){$descriptor.Dispose()}
             [NexusLaunchFileProbe]::Observer=$null
         }
     }
     $env:D2_FILE_ROOT=$Root
-    $pythonDriver=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c','from windows_launch_file_fixture import python_cases; python_cases()') -WorkingDirectory $Root -Scratch $Scratch -Phase 'file-python-driver'
+    $selection=ConvertTo-Json -InputObject @($Scenarios) -Compress
+    $pythonDriver=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',("from windows_launch_file_fixture import python_cases; python_cases($selection)")) -WorkingDirectory $Root -Scratch $Scratch -Phase 'file-python-driver'
     $driverHandle=$global:NexusFixtureOwnedHandles[[int]$pythonDriver.pid]
     Assert ([NexusFixtureNative]::WaitForSingleObject($driverHandle,180000) -eq 0) 'Python file cases exceeded fixture observation budget'
     Assert ((Read-ExitCode $driverHandle) -eq 0) 'Python file cases failed; see retained driver output'
@@ -150,10 +188,15 @@ public static class NexusLaunchFileProbe {
     [IO.File]::WriteAllText((Join-Path $Root 'file-results.json'),(ConvertTo-Json -InputObject $all -Depth 15))
 }
 
-function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$TargetId,[long]$Birth,[string]$Destination,[string]$Phase) {
+function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$TargetId,[long]$Birth,[string]$Destination,[string]$Phase,
+    [string]$ObjectSpec='',[string]$ObjectDestination='') {
     $output=$Destination|ConvertTo-Json -Compress
     $image=$Base|ConvertTo-Json -Compress
     $command="from windows_launch_file_fixture import snapshot; snapshot($TargetId,$Birth,$image,$output)"
+    if($ObjectSpec) {
+        $spec=$ObjectSpec|ConvertTo-Json -Compress;$objects=$ObjectDestination|ConvertTo-Json -Compress
+        $command+="; from windows_launch_file_fixture import object_snapshot; object_snapshot($TargetId,$Birth,$image,$spec,$objects)"
+    }
     $script=$Destination+'.command.py';[IO.File]::WriteAllText($script,$command)
     Write-NexusFixtureArtifact $script 'read-only-owned-snapshot-before-execution'
     $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I',$script) -Scratch $Scratch -Phase $Phase
