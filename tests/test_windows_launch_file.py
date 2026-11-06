@@ -1,5 +1,6 @@
 """Portable saved-record sensitivity beside contained, observed native bindings."""
 import json
+import ast
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,24 @@ from uuid import uuid4
 import pytest
 
 from windows_launch_file_fixture import SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases
+
+
+def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
+    """Execute the real entry branch with a model child, not a Windows process."""
+    from types import SimpleNamespace
+    path = Path(__file__).with_name('windows_launch_file_fixture.py')
+    source = ast.parse(path.read_text())
+    entry = source.body[-1]
+    isolated = SimpleNamespace(argv=[str(path), 'child'], path=[])
+    observed = []
+
+    def child():
+        assert isolated.path == [str(path.parent)]
+        observed.append('own fixture directory installed before child imports')
+
+    namespace = {'__name__': '__main__', '__file__': str(path), 'sys': isolated, 'Path': Path, 'child': child}
+    exec(compile(ast.Module(body=[entry], type_ignores=[]), str(path), 'exec'), namespace)
+    assert observed
 
 
 def synthetic_files(root):

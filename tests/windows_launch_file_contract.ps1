@@ -113,6 +113,9 @@ public static class NexusLaunchFileProbe {
             [IO.File]::WriteAllText((Join-Path $case 'target.go'),'exact owned pre-resume and earliest facts retained')
             $timer=[Diagnostics.Stopwatch]::StartNew()
             while(-not $descriptor.HasExited){Assert ($timer.Elapsed.TotalSeconds -lt 120) 'file case exceeded fixture exit observation budget';Start-Sleep -Milliseconds 20}
+            [IO.File]::WriteAllText((Join-Path $case 'observed-exit.json'),(@{
+                pid=$descriptor.Id;creation_filetime=$state.birth;image=$Base;exit_code=$descriptor.ExitCode;
+                actual_handle_observation=$true;path=$descriptor.LogPath;logging_error=$descriptor.LoggingError}|ConvertTo-Json))
             Assert ($descriptor.ExitCode -eq 0) 'actual file target did not exit normally'
             foreach($lock in $locks){$lock.Dispose()};$locks.Clear()
             $released=$false

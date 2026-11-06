@@ -261,6 +261,13 @@ def child():
         'station': inventory['station'], 'desktop': inventory['desktop'], 'uoi_flags': inventory['uoi_flags']})
 
 
+# @beacon[
+#   id=windows-launch-file@python-cases,
+#   role=python_cases: observed actual ctypes binding cases,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Uses thin native-method observers to retain exact suspended file identities and real owned path/lock failures while preserving the current ctypes launch implementation parent outputs environment and actual process-handle exits; neither wrapper stdout nor file EOF is an exit witness.,
+# ]
 def python_cases():
     """The actual ctypes implementation with only ordered native observers."""
     from workflowy_mcp import daemon_launch as launch
@@ -447,6 +454,14 @@ def verify_file_cases(root):
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'child':
-        child()
+        # -I deliberately excludes the script directory. Add only this pinned
+        # fixture's own support directory before record-first child imports.
+        sys.path.insert(0, str(Path(__file__).parent))
+        try:
+            child()
+        except BaseException:
+            import traceback
+            (Path(os.environ['D2_FILE_CASE_ROOT']) / 'child-failure.txt').write_text(traceback.format_exc())
+            raise
     else:
         target()
