@@ -126,8 +126,11 @@ try {
     $env:NEXUS_RESTART_SOURCE_ROOT = $SourceRoot
     $runtime = (Join-Path $SourceRoot 'tests\windows_fixture_runtime.py') | ConvertTo-Json -Compress
     $register = "import runpy; runpy.run_path($runtime)['install'](); "
-    $dependencies = (Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
-        ($register + 'import sys; print(sys.prefix)')) -Scratch $Scratch -Phase 'dependency-probe').Trim()
+    $dependencyIdentity = (Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
+        ($register + 'import sys,json; print(json.dumps({"prefix":sys.prefix,"base_prefix":sys.base_prefix,"base_executable":sys._base_executable,"python":sys.version}))')) -Scratch $Scratch -Phase 'dependency-probe') | ConvertFrom-Json
+    $dependencies = $dependencyIdentity.prefix
+    Assert ($dependencyIdentity.base_executable -ieq 'C:\Users\danie\AppData\Local\workflowy-nexus\python\3.13.7\python.exe') 'fixture dependency interpreter does not use the allowed base image'
+    Write-FixtureState 'dependency-identity.json' $dependencyIdentity
     $deploymentRoot = Join-Path $Scratch 'deployments'
     $records = @{}
     foreach ($letter in @('a','b')) {
@@ -169,7 +172,7 @@ try {
         $lock = Join-Path $install 'requirements.lock'
         [IO.File]::WriteAllText($lock, 'fixture dependencies borrowed read-only')
         $record = [ordered]@{ schema_version=1; commit=$commit; environment_path=$venv; interpreter=$python;
-            shim_executable=$python; python_runtime_path=$dependencies; python_version='fixture';
+            shim_executable=$python; python_runtime_path=$dependencyIdentity.base_prefix; python_version=$dependencyIdentity.python;
             requirements_lock=$lock; requirements_sha256=(Get-FileHash $lock -Algorithm SHA256).Hash.ToLowerInvariant() }
         [IO.File]::WriteAllText((Join-Path $install 'deployment.json'), ($record | ConvertTo-Json))
         $records[$letter] = $record
