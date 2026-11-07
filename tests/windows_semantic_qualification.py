@@ -232,7 +232,7 @@ def no_console(record):
 #   id=windows-semantic-qualification@verify,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently joins real WSL nonempty replies parsed source complete accepted body finalizer delivery and retained actual exits to same-file bytes and separate console facts; final raw totals never become cached attribution installed-release or whole-descendant claims.,
+#   comment=Joins actual WSL semantic work finalization file bytes and natural exits to independent console facts; complete refresh lines must match every successful measured protected refresh including optional real Cartographer work rather than assuming zero old-process refreshes.,
 # ]
 def verify(lane):
     read = lambda name: json.loads((lane / name).read_text(encoding='utf-8-sig'))
@@ -310,12 +310,13 @@ def verify(lane):
         data = (lane / 'logs' / f'workflowy-mcp-server-{pid}.log').read_bytes()
         refresh_lines = [part + b'\n' for part in data.split(b'\n')[:-1]
                          if b'Refreshed /nodes-export cache (' in part]
-        assert len(refresh_lines) == int(pid != old)
-        if refresh_lines:
-            metrics = next(row['metrics'] for row in wsl['successors'] if row['metrics']['pid'] == pid)
-            count = metrics['refreshes'][0]['node_count']
-            assert f'{count} nodes, base '.encode() in refresh_lines[0]
-            assert b' index[' in refresh_lines[0] and refresh_lines[0].endswith(b']\n')
+        final_metrics = read(f'native-final-{pid}.json')
+        completed_refreshes = [row for row in final_metrics['refreshes'] if row.get('node_count') is not None]
+        assert len(refresh_lines) == len(completed_refreshes)
+        for line, measured in zip(refresh_lines, completed_refreshes):
+            assert measured['node_count'] >= 50000
+            assert f'{measured["node_count"]} nodes, base '.encode() in line
+            assert b' index[' in line and line.endswith(b']\n')
         rows = []
         for label, marker, expected in [('early', EARLY, 1), ('late', LATE, 1),
                 ('body', BODY, int(pid == old)), ('finalizer', FINALIZER, int(pid == old)),

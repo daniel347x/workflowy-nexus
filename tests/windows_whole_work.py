@@ -57,7 +57,7 @@ async def gate(lane, name):
 
 def upstream_nodes(lane):
     path = lane / 'whole-upstream.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
 # @beacon[
@@ -116,7 +116,7 @@ def configure(server, lane):
         held = [dict(kind=r.kind, key=r.key) for r in held_mutation_lock_regions()]
         assert held, 'real mutation reached the upstream without its graph grant'
         write(lane / 'whole-upstream.json', stored)
-        fact = event(lane, 'effect-' + str(len(effects_path.read_text().splitlines()) if effects_path.exists() else 0),
+        fact = event(lane, 'effect-' + str(len(effects_path.read_text(encoding='utf-8').splitlines()) if effects_path.exists() else 0),
                      label=label, method=request.method, path=request.url.path, body=body, result=result,
                      held=held, lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
         with effects_path.open('a', encoding='utf-8') as stream:
@@ -145,17 +145,17 @@ def configure(server, lane):
                 await gate(lane, 'persistence')
         await original_retain(store, invocation, result)
         event(lane, 'receipt-' + invocation.invocation_id, path=str(store.path(invocation.invocation_id)),
-              record=json.loads(store.path(invocation.invocation_id).read_text()))
+              record=json.loads(store.path(invocation.invocation_id).read_text(encoding='utf-8')))
     invocations.InvocationStore.retain = retain
 
     original_write = generic_jobs.GenericJobStore.write
     async def persist(store, job):
-        if job['status'] == 'completed':
+        if job['status'] in ('completed', 'failed', 'cancelled'):
             event(lane, 'generic-terminal-entered', job_id=job['job_id'], result=job['result'],
                   lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
             await gate(lane, 'persistence')
         await original_write(store, job)
-        event(lane, 'generic-' + job['status'], record=json.loads(store.path(job['job_id']).read_text()))
+        event(lane, 'generic-' + job['status'], record=json.loads(store.path(job['job_id']).read_text(encoding='utf-8')))
     generic_jobs.GenericJobStore.write = persist
 
     original_finalize = server._finalize_carto_task
@@ -249,26 +249,34 @@ async def finish(companion, lane, state, old):
     from windows_wsl_clients import await_file, rpc_value
     async with WorkflowyHTTP() as client:
         joined = asyncio.create_task(recover(client, 'node', arguments(state['params']['sync'], state['keys']['sync'], 'recover')))
-        # Use another real framing stream while the first is joining.
-        async with WorkflowyHTTP() as other:
-            conflict = await other._send_tool('node', arguments({**state['params']['sync'], 'nodes': [{'name': 'conflict must not land'}]}, state['keys']['sync']))
-            unknown = await other._send_tool('node', arguments(state['params']['sync'], state['keys']['unknown'], 'recover'))
-            refused = await other._send_tool('node', arguments(state['params']['sync'], state['keys']['refused']))
-            launch = await other._send_tool('node', arguments(state['params']['async'], state['keys']['async'], 'recover'))
-            state.update(conflict=conflict, unknown=unknown, refused=refused, async_launch=launch,
-                         joined_pending_before_release=not joined.done())
-            write(lane / 'whole-draining.json', state)
-            (lane / 'whole-release-body').write_text('new admission refused; release actual accepted upstream replies')
-            for name in ('receipt-entered', 'generic-terminal-entered', 'carto-finalizer-entered'):
-                await await_file(lane / f'whole-{name}-{old["pid"]}.json', 120)
-            state['persistence_hold_events'] = [json.loads((lane / f'whole-{name}-{old["pid"]}.json').read_text())
-                for name in ('receipt-entered', 'generic-terminal-entered', 'carto-finalizer-entered')]
-            (lane / 'whole-release-persistence').write_text('actual terminal persistence and finalizer release')
-            await await_file(lane / f'whole-fetch-held-{old["pid"]}.json', 120)
-            # The actual task pointers are already clear; delivery responsibility remains.
-            state['refresh_hold'] = json.loads((lane / f'whole-fetch-held-{old["pid"]}.json').read_text())
-            (lane / 'whole-release-refresh').write_text('actual final refresh fetch and publication release')
-        state['sync_answer'] = await joined
+        try:
+            # Use another real framing stream while the first is joining.
+            async with WorkflowyHTTP() as other:
+                conflict = await other._send_tool('node', arguments({**state['params']['sync'], 'nodes': [{'name': 'conflict must not land'}]}, state['keys']['sync']))
+                unknown = await other._send_tool('node', arguments(state['params']['sync'], state['keys']['unknown'], 'recover'))
+                refused = await other._send_tool('node', arguments(state['params']['sync'], state['keys']['refused']))
+                launch = await other._send_tool('node', arguments(state['params']['async'], state['keys']['async'], 'recover'))
+                state.update(conflict=conflict, unknown=unknown, refused=refused, async_launch=launch,
+                             joined_pending_before_release=not joined.done())
+                write(lane / 'whole-draining.json', state)
+                (lane / 'whole-release-body').write_text('new admission refused; release actual accepted upstream replies')
+                for name in ('receipt-entered', 'generic-terminal-entered', 'carto-finalizer-entered'):
+                    await await_file(lane / f'whole-{name}-{old["pid"]}.json', 120)
+                state['persistence_hold_events'] = [json.loads((lane / f'whole-{name}-{old["pid"]}.json').read_text(encoding='utf-8'))
+                    for name in ('receipt-entered', 'generic-terminal-entered', 'carto-finalizer-entered')]
+                (lane / 'whole-release-persistence').write_text('actual terminal persistence and finalizer release')
+                await await_file(lane / f'whole-fetch-held-{old["pid"]}.json', 120)
+                # The actual task pointers are already clear; delivery responsibility remains.
+                state['refresh_hold'] = json.loads((lane / f'whole-fetch-held-{old["pid"]}.json').read_text(encoding='utf-8'))
+                (lane / 'whole-release-refresh').write_text('actual final refresh fetch and publication release')
+            state['sync_answer'] = await joined
+        except BaseException:
+            # Release fixture gates BEFORE WorkflowyHTTP joins its still-owned
+            # framing transaction on context exit. No cancellation of real work.
+            for name in ('body', 'persistence', 'refresh'):
+                (lane / ('whole-release-' + name)).write_text('failed whole-work observer: ordinary work release')
+            await asyncio.gather(joined, return_exceptions=True)
+            raise
     write(lane / 'whole-completed.json', state)
     return state
 
@@ -328,6 +336,7 @@ def verify(record):
     assert generic['status'] == 'completed' and generic['result']['success'] and generic['result']['nodes_created'] == 2
     assert generic['invocation_id'] == state['keys']['async'] and 'payload' not in generic
     assert events['carto-finalizer-completed']['terminal']['status'] in ('completed', 'completed_with_warnings')
+    assert all(row['lifecycle']['phase'] == 'draining' for row in state['persistence_hold_events'])
     assert not events['fetch-held']['tasks'] and events['fetch-held']['drain_snapshot']['carto_final_delivery']
     assert any(row['state'] == 'published' and row['receipt']['adopted'] and row['receipt']['new_fetch']
                for row in events['carto-publication']['records'])
@@ -356,11 +365,11 @@ def collect(lane):
     native = json.loads((lane / 'result.json').read_text(encoding='utf-8-sig'))
     old = native['old']
     events = {row['event']: row for path in lane.glob(f'whole-*-{old["pid"]}.json')
-              for row in [json.loads(path.read_text())]}
-    record = dict(old=old, state=json.loads((lane / 'whole-completed.json').read_text()), events=events,
-                  effects=[json.loads(line) for line in (lane / 'whole-effects.jsonl').read_text().splitlines()],
-                  successors=[json.loads((lane / f'whole-successor-{stage}.json').read_text()) for stage in ('same', 'successor')],
-                  exits=[json.loads(line) for line in (lane / 'actual-interpreter-exits.jsonl').read_text().splitlines()])
+              for row in [json.loads(path.read_text(encoding='utf-8'))]}
+    record = dict(old=old, state=json.loads((lane / 'whole-completed.json').read_text(encoding='utf-8')), events=events,
+                  effects=[json.loads(line) for line in (lane / 'whole-effects.jsonl').read_text(encoding='utf-8').splitlines()],
+                  successors=[json.loads((lane / f'whole-successor-{stage}.json').read_text(encoding='utf-8')) for stage in ('same', 'successor')],
+                  exits=[json.loads(line) for line in (lane / 'actual-interpreter-exits.jsonl').read_text(encoding='utf-8').splitlines()])
     verify(record)
     write(lane / 'independent-whole-work-oracle.json', record)
     return record

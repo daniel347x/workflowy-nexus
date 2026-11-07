@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ def model():
     """Construction input only; never reported as actual native work evidence."""
     state = {'keys': {name: name for name in ('sync', 'async', 'carto')},
              'joined_pending_before_release': True,
+             'persistence_hold_events': [{'lifecycle': {'phase': 'draining'}}] * 3,
              'lost_observers': [{'reply_read': False, 'SO_LINGER_reset': True}] * 3}
     wire = lambda value: {'structuredContent': value}
     state.update({field: wire({'error': {'code': code, 'outcome': outcome}})
@@ -86,6 +88,47 @@ def test_whole_work_corpus_is_private_and_path_bound(tmp_path):
     assert len(nodes) == len(ids) == 4
     assert next(row for row in nodes if row['id'] == ids['folder'])['note'] == f'Root: {tmp_path}'
     assert next(row for row in nodes if row['id'] == ids['file'])['parent_id'] == ids['folder']
+
+
+def test_private_upstream_reads_explicit_utf8_not_the_windows_codec(tmp_path, monkeypatch):
+    value = {'one': {'name': '🐍 whole-source.py', 'note': '雪'}}
+    whole.write(tmp_path / 'whole-upstream.json', value)
+    original = Path.read_text
+    def windows_default(path, *args, **kwargs):
+        kwargs.setdefault('encoding', 'cp1252')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', windows_default)
+    assert whole.upstream_nodes(tmp_path) == value
+
+
+def test_failed_whole_observer_releases_before_client_transaction_join(tmp_path, monkeypatch):
+    import sys
+    import types
+    import windows_wsl_clients
+    class Peer:
+        count = 0
+        def __init__(self):
+            self.index = Peer.count
+            Peer.count += 1
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            if self.index == 0:
+                assert (tmp_path / 'whole-release-persistence').exists(), 'context exit reached a held transaction'
+        async def _send_tool(self, *args):
+            return {}
+    async def joined(*args):
+        await whole.gate(tmp_path, 'persistence')
+        return {'original': 'completed without cancellation'}
+    async def missing(*args):
+        raise AssertionError('controlled missing terminal observation')
+    monkeypatch.setitem(sys.modules, 'oc_common', types.SimpleNamespace(WorkflowyHTTP=Peer))
+    monkeypatch.setattr(whole, 'recover', joined)
+    monkeypatch.setattr(windows_wsl_clients, 'await_file', missing)
+    state = {'params': {'sync': {}, 'async': {}}, 'keys': dict(sync='s', async='a', unknown='u', refused='r')}
+    with pytest.raises(AssertionError, match='controlled missing terminal'):
+        asyncio.run(whole.finish(tmp_path, tmp_path, state, {'pid': 1}))
+    assert all((tmp_path / ('whole-release-' + name)).exists() for name in ('body', 'persistence', 'refresh'))
 
 
 def test_saved_whole_work_matches_explicit_native_source():

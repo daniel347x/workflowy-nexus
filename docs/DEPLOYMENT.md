@@ -300,6 +300,19 @@ The native setup selector is
 the real WSL lane accepts the same explicit wheel inputs. Saved-inventory
 verification is not another native execution.
 
+`D2_WHOLE_WORK_QUALIFICATION=1`, alongside the semantic installed lane, adds
+public keyed synchronous and asynchronous recursive ETCH plus an actual private
+file Cartographer job. Only the upstream HTTP peer is replaced by private data;
+family classification, retained wire receipts, GenericJobStore, governor,
+Cartographer admission/body/finalizer, final delivery retry and full-size cache
+publication remain real. Original reply sockets are deliberately reset. Separate
+fixture holds cover body replies, terminal persistence and final publication;
+same-key recovery, conflict, UNKNOWN, new-work refusal and exact-successor job
+readback are retained. These fixture holds are not product deadlines. The old
+process can perform additional real protected refreshes, all measured and checked
+against complete canonical refresh lines. This option does not qualify a live
+account refresh, every Cartographer job family or native-model reissue.
+
 `tests/test_windows_daemon_fixes_real.py::test_windows_daemon_fixes_real_wsl`
 reuses that same native controller with a WSL-reachable bind, real companion
 HTTP/SDK/FastMCP/SealClient/probe processes, actual production launch bindings,
