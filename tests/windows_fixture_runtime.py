@@ -3,6 +3,8 @@
 Imported by the private venv's first .pth line. Each process writes a separate
 record atomically; no concurrent append or launcher-parent lifetime is assumed.
 Repeated site-directory processing installs the fixture only once per process.
+The selected broker lane adds early chain/handle/output observers without
+changing the product's argv, creation flags or inherited standard handles.
 """
 from __future__ import annotations
 
@@ -292,6 +294,10 @@ def _install():
     if (record["station"] != expected["station"] or record["desktop"] != expected["desktop"]
             or record["uoi_flags"] & 1):
         raise AssertionError("owned interpreter is outside the recorded non-visible station/desktop")
+    if os.environ.get('D2_BROKER_QUALIFICATION'):
+        from windows_broker_qualification import bootstrap, is_broker_command
+        if is_broker_command():
+            bootstrap(scratch, record)
     if os.environ.get("D2_OUTPUT_QUALIFICATION") and "http" in sys.argv:
         from windows_output_qualification import bootstrap
         bootstrap(scratch)

@@ -356,7 +356,7 @@ def test_saved_installed_startup_receipts():
     assert all(verify(json.loads(path.read_text())) for path in records)
 
 
-@pytest.mark.parametrize('suite', ['provider', 'exceptions'])
+@pytest.mark.parametrize('suite', ['provider', 'exceptions', 'faults'])
 def test_startup_precedence_suite_keeps_the_lifecycle_root(monkeypatch, tmp_path, suite):
     from windows_startup_qualification import configure
     chosen = []

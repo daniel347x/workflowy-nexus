@@ -46,7 +46,7 @@ def native_sample() -> dict:
 #   role=install: test-only native socket and saved-cache witnesses,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Observes actual loop cleanup ASGI/QPC replies startup GC and full saved-data refresh; optional startup seeds wrap the unchanged lifespan call and whole-work fetch gates retain real protected publication and delivery responsibility.,
+#   comment=Observes actual loop cleanup ASGI/QPC replies startup GC and full saved-data refresh; optional startup seeds or a real broker append race delegate unchanged lifespan GC while whole-work gates retain protected publication and delivery responsibility.,
 # ]
 def install(server, lane: Path, snapshot: Path | None):
     """Observe native traffic, real startup GC and optional whole-work inventories."""
@@ -76,6 +76,9 @@ def install(server, lane: Path, snapshot: Path | None):
         try:
             if startup_probe is not None:
                 return startup_probe.run(original_gc, args, kwargs)
+            if os.environ.get('D2_BROKER_QUALIFICATION'):
+                from windows_broker_qualification import startup_race
+                return startup_race(lane, original_gc, args, kwargs)
             return original_gc(*args, **kwargs)
         finally:
             record['completed_qpc'] = time.perf_counter()

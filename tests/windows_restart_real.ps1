@@ -5,7 +5,8 @@ param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
-    [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification)
+    [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification,
+    [switch]$BrokerQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -95,6 +96,7 @@ try {
     $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
     $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
     $env:D2_STARTUP_QUALIFICATION=$StartupQualification
+    $env:D2_BROKER_QUALIFICATION=if($BrokerQualification){'1'}else{$null}
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
     }
@@ -121,6 +123,11 @@ try {
     $env:WORKFLOWY_MCP_HTTP_PATH = '/mcp'
     $env:WORKFLOWY_MCP_HTTP_STATELESS = '0'
     $env:WORKFLOWY_BROKER_PORT = [string](Free-Port)
+    if($BrokerQualification) {
+        $env:WORKFLOWY_BROKER_HOST='0.0.0.0'
+        $env:WORKFLOWY_BROKER_DIAL_HOST='127.0.0.1'
+        Write-FixtureState 'broker-control.json' @{url="ws://${WslAddress}:$($env:WORKFLOWY_BROKER_PORT)";private=$true}
+    }
     $env:WORKFLOWY_FILE_LOGGING = if($ProductionLaunch){'1'}else{'0'}
     $env:WORKFLOWY_NEXUS_CONFIG = Join-Path $Scratch 'fixture-config.json'
     [IO.File]::WriteAllText($env:WORKFLOWY_NEXUS_CONFIG, '{"schemaVersion":1}')
@@ -395,6 +402,29 @@ try {
             }
         }
     } catch { }
+    if($BrokerQualification) {
+        # The real broker's fixture-scoped wait returns normally. No signal or
+        # product stop API is introduced; failed cleanup remains a test failure.
+        $brokerWaits=@()
+        foreach($ready in Get-ChildItem -LiteralPath $Scratch -Filter 'broker-ready-*.json' -File) {
+            $state=Get-Content -LiteralPath $ready.FullName -Raw|ConvertFrom-Json
+            $owned=Open-NexusFixtureOwnedHandle $state.early
+            if($owned -ne [IntPtr]::Zero){$brokerWaits+=@{handle=$owned;state=$state}}
+        }
+        [IO.File]::WriteAllText((Join-Path $Scratch 'broker-stop-all'),'ordinary fixture wait completion')
+        foreach($item in $brokerWaits) {
+            try {
+                $exited=[NexusFixtureNative]::WaitForSingleObject($item.handle,15000) -eq 0
+                [uint32]$code=0
+                if($exited){$null=[NexusFixtureNative]::GetExitCodeProcess($item.handle,[ref]$code)}
+                Write-NexusFixtureRecord (Join-Path $Scratch 'broker-native-exits.jsonl') @{
+                    pid=$item.state.pid;creation_filetime=$item.state.early.creation_filetime;
+                    image=$item.state.early.executable;exited=$exited;exit_code=$(if($exited){$code}else{$null});
+                    kind=$item.state.kind;process_handle_observation=$true;ordinary_fixture_stop=$true}
+                if(-not $exited -or $code -ne 0){$exitCode=1}
+            } finally {$null=[NexusFixtureNative]::CloseHandle($item.handle)}
+        }
+    }
     if ($idle) { $idle.Dispose() }
     if ($http) { $http.Dispose() }
     foreach ($process in @($oldProcess,$sameProcess,$successorProcess)) {

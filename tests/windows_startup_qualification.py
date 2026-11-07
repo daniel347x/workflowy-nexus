@@ -19,6 +19,7 @@ import time
 MODES = {
     'provider': {'old': 'configured-clean', 'same-version': 'configured-durable', 'successor': 'configured-busy'},
     'exceptions': {'old': 'missing-central', 'same-version': 'flag-zero', 'successor': 'unreadable-root'},
+    'faults': {'old': 'unreadable-root', 'same-version': 'configured-clean', 'successor': 'configured-durable'},
 }
 
 
@@ -43,7 +44,7 @@ def configure(lane):
     # Switching that root between interpreters would strand the real drained
     # marker and omit the successor's protected refresh. Different precedence
     # cases therefore belong to different actual native chains.
-    if suite == 'provider':
+    if suite in {'provider', 'faults'}:
         os.environ.pop('WORKFLOWY_MCP_TEST_RUNTIME_DIR', None)
     if mode == 'missing-central':
         # Capture has already adopted its real launcher file. This *separate*
@@ -83,12 +84,12 @@ def unreadable_directory(path):
     info = win32security.DACL_SECURITY_INFORMATION
     descriptor = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT, info)
     original = descriptor.GetSecurityDescriptorDacl()
-    denied = win32security.ACL()
-    denied.AddAccessDeniedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_LIST_DIRECTORY,
-                             win32security.CreateWellKnownSid(win32security.WinWorldSid, None))
-    if original is not None:
-        for index in range(original.GetAceCount()):
-            denied.AddAce(win32security.ACL_REVISION, index + 1, original.GetAce(index))
+    original_sddl = win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+        descriptor, win32security.SDDL_REVISION_1, info)
+    first_ace = original_sddl.index('(')
+    denied_sddl = original_sddl[:first_ace] + '(D;;0x1;;;WD)' + original_sddl[first_ace:]
+    denied = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        denied_sddl, win32security.SDDL_REVISION_1).GetSecurityDescriptorDacl()
     win32security.SetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT, info, None, None, denied, None)
 
     def restore():
@@ -101,8 +102,7 @@ def unreadable_directory(path):
         except PermissionError as error:
             return restore, {'path': str(path), 'list_winerror': error.winerror,
                 'denied_access': ntsecuritycon.FILE_LIST_DIRECTORY,
-                'original_dacl_sddl': win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
-                    descriptor, win32security.SDDL_REVISION_1, info)}
+                'original_dacl_sddl': original_sddl, 'fixture_dacl_sddl': denied_sddl}
         raise AssertionError('native directory ACL fault did not deny enumeration')
     except BaseException:
         restore()
@@ -216,7 +216,7 @@ class StartupProbe:
             if durable:
                 for status in ('failed', 'completed_with_warnings'):
                     self.job(base, 'u08-' + status, status, keep=True)
-            if busy:
+            if busy and self.mode != 'unreadable-root':
                 for status in ('running', 'cancelling', 'future', ''):
                     self.job(base, 'u08-busy-' + (status or 'blank'), status, keep=True)
                 self.job(base, 'u08-corrupt', 'corrupt', keep=True, corrupt=True)

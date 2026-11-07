@@ -596,3 +596,86 @@ def test_manual_entry_uncaught_traceback_and_two_real_bind_contenders(tmp_path):
     from broker_output_fixture import contenders_and_crash
 
     contenders_and_crash(tmp_path)
+
+
+def test_selected_native_hook_keeps_the_real_broker_connection(monkeypatch, tmp_path):
+    import types
+    from windows_fixture_hooks import configure
+    original = object()
+    called = []
+    for name in ('D2_NATIVE_WSL', 'D2_OUTPUT_QUALIFICATION', 'D2_SEMANTIC_QUALIFICATION', 'D2_WHOLE_WORK_QUALIFICATION'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('D2_BROKER_QUALIFICATION', '1')
+    monkeypatch.setitem(sys.modules, 'windows_broker_qualification', types.SimpleNamespace(
+        configure=lambda server, lane: called.append((server, lane))))
+    server = types.SimpleNamespace(connect_to_broker=original,
+        WorkFlowyClient=type('PrivateClient', (), {}), mcp=types.SimpleNamespace(tool=lambda **kw: lambda fn: fn))
+    configure(server, tmp_path)
+    assert server.connect_to_broker is original and called == [(server, tmp_path)]
+
+
+def native_broker_model():
+    """Detector model only; neither a Windows run nor real process/file evidence."""
+    from windows_broker_qualification import PREFILL, PREFILL_COUNT, RACE, NEXT
+    launches, finals, failures = [], [], {}
+    canonical = b'U03-STARTUP-PREFIX-100\nU03-UNIQUE-WARNING-100\n' + PREFILL * PREFILL_COUNT + RACE + NEXT
+    for index, pid in enumerate((100, 101, 102, 103)):
+        early = {'pid': pid, 'parent_pid': pid + 100, 'console_oracles': {'no_console': True},
+            'std_handles': {name: {'file_type': 2} for name in ('stdin', 'stdout', 'stderr')}}
+        launches.append({'argv': ['private-python', '-m', 'workflowy_mcp.broker'],
+            'creationflags': 0x08000200, 'close_fds': True,
+            'stdio': {name: -3 for name in ('stdin', 'stdout', 'stderr')},
+            'parent_positive': {'matches': {'append': [1], 'lifetime': [2]}, 'errors': []},
+            'launcher_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
+            'interpreter_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
+            'interpreter': early, 'launcher': {'pid': pid + 100}})
+        finals.append({'pid': pid, 'owner': {'route': 'canonical' if index == 0 else 'failure', 'write_failures': 0},
+            'gc_calls': [{'scope': 'broker', 'server_imported': False}],
+            'console_oracles': {'no_console': True}, 'policy': {'sources': {
+                'workflowy_mcp.broker._handle_connection': {'broker.endpoint.registered': {'seen': 2, 'cut': 2, 'emitted': 0}}}}})
+        if index:
+            failures[str(pid)] = f'U03-STARTUP-PREFIX-{pid}\nU03-UNIQUE-WARNING-{pid}\n'.encode()
+    return {'launches': launches, 'finals': finals, 'canonical_bytes': canonical, 'current_bytes': NEXT,
+        'failure_bytes': failures,
+        'reuse': [{'actual_probe_reused': True, 'websocket_connected': True} for _ in range(3)],
+        'manual_starters': [{'manual_fixture_starter': mode, 'exit_code': code}
+                            for mode, code in (('loser', 3), ('crash', 1), ('debug-loser', 3))],
+        'winner_exit': [{'pid': 100, 'exited': True, 'exit_code': 0}],
+        'race': {'opened': {'actual_native_open': True, 'access': 4, 'share': 7},
+                 'completed': {'backend_calls': [{'short_native_request_injection': True,
+                     'success': True, 'written': 17, 'native_requested': 17} for _ in range(2)]},
+                 'caller': [{'function': 'lifespan'}]}}
+
+
+def test_native_broker_detector_construction():
+    from windows_broker_qualification import verify
+    assert verify(native_broker_model())['winner_pid'] == 100
+
+
+@pytest.mark.parametrize('fault', ['console', 'daemon handle', 'bind ownership', 'module policy',
+    'lost byte', 'stale next append', 'reuse', 'forced exit', 'short write', 'helper GC'])
+def test_native_broker_detector_rejects_missing_real_facts(fault):
+    from windows_broker_qualification import verify, NEXT
+    record = native_broker_model()
+    if fault == 'console':
+        record['launches'][0]['interpreter']['console_oracles']['no_console'] = False
+    elif fault == 'daemon handle':
+        record['launches'][0]['interpreter_exclusion']['matches']['lifetime'] = [99]
+    elif fault == 'bind ownership':
+        record['finals'][1]['owner']['route'] = 'canonical'
+    elif fault == 'module policy':
+        record['finals'][0]['policy']['sources']['workflowy_mcp.broker._handle_connection']['broker.endpoint.registered']['emitted'] = 1
+    elif fault == 'lost byte':
+        record['canonical_bytes'] = record['canonical_bytes'].replace(NEXT, b'')
+    elif fault == 'stale next append':
+        record['current_bytes'] = b''
+    elif fault == 'reuse':
+        record['reuse'][1]['actual_probe_reused'] = False
+    elif fault == 'forced exit':
+        record['winner_exit'][0]['exit_code'] = 1
+    elif fault == 'short write':
+        record['race']['completed']['backend_calls'][0]['written'] = 0
+    elif fault == 'helper GC':
+        record['race']['caller'][0]['function'] = 'test_helper'
+    with pytest.raises((AssertionError, KeyError)):
+        verify(record)

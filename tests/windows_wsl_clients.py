@@ -506,10 +506,10 @@ async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets private endpoints before imports and measures complete real-size service costs; optional actual keyed ETCH generic and Cartographer work loses original replies crosses drain and joins retained answers terminal persistence final delivery and publication before exact-successor WSL recovery.,
+#   comment=Sets private endpoints before imports and measures complete real-size service costs; selected private broker peers witness actual spawn reuse traffic and native rollover while optional keyed whole work retains complete bodies finalizers delivery publication and exact-successor recovery.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Run the real clients, optionally qualifying output without a model turn."""
+    """Run real clients and selected private broker/output work without a model turn."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -525,6 +525,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     whole_work = (json.loads((scratch / 'fixture-programs.json').read_text()).get('whole_work')
                   if (scratch / 'fixture-programs.json').exists() else None)
     whole_state, whole_successors = None, []
+    broker_samples = []
+    broker_qualification = (scratch / 'broker-control.json').exists()
     counter_samples, output_samples = [], []
     after_faulthandler = None
 
@@ -555,6 +557,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                    if (scratch / "installed-preparation.json").exists()
                    else "actual source-overlay candidate; no inferred every-path startup matrix")}
       write_json(scratch / "cold-result.json", cold)
+      if broker_qualification:
+          from windows_broker_qualification import exercise
+          broker_samples.append(await exercise(companion, scratch, 'old', old['identity']['pid']))
       catalogs.append(await opencode.catalog("old"))
       if semantic_qualification:
           semantic_samples.append(await semantic_calls(companion, scratch, 'old'))
@@ -654,7 +659,10 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "first_call_after_wsl_running_s": completed_monotonic - observed_running["wsl_monotonic"],
                     "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
                     "answer": answer, "metrics": metrics})
-                catalogs.append(await opencode.catalog(stage))
+                 catalogs.append(await opencode.catalog(stage))
+                 if broker_qualification:
+                     from windows_broker_qualification import exercise
+                     broker_samples.append(await exercise(companion, scratch, stage, ready['identity']['pid']))
                 if semantic_qualification:
                     semantic_samples.append(await semantic_calls(companion, scratch, stage))
                 if whole_work:
@@ -680,7 +688,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "after_faulthandler": after_faulthandler,
             "cold": cold,
              'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
-             'whole_work': whole_state, 'whole_successors': whole_successors,
+              'whole_work': whole_state, 'whole_successors': whole_successors,
+             'broker_samples': broker_samples,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
 

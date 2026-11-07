@@ -1,4 +1,4 @@
-"""Deferred inert upstream/admitted-job hooks for the shared native fixture."""
+"""Deferred private upstream/job hooks, with an explicitly selected real broker."""
 import asyncio
 import os
 
@@ -7,7 +7,8 @@ def configure(server, lane):
     async def idle_broker():
         await asyncio.Event().wait()
 
-    server.connect_to_broker = idle_broker
+    if not os.environ.get('D2_BROKER_QUALIFICATION'):
+        server.connect_to_broker = idle_broker
 
     async def export_fixture(self, **kwargs):
         await asyncio.sleep(0.05)
@@ -30,6 +31,9 @@ def configure(server, lane):
     if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
         from windows_whole_work import configure as configure_whole
         configure_whole(server, lane)
+    if os.environ.get('D2_BROKER_QUALIFICATION'):
+        from windows_broker_qualification import configure as configure_broker
+        configure_broker(server, lane)
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:

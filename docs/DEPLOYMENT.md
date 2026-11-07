@@ -323,6 +323,25 @@ adoption, so it proves root absence independently of the real launcher's existin
 canonical capture directory. All fixture and scan costs remain inside the normal
 full-size launch-to-first-useful-call stopwatch. Flag zero is an explicit GC
 exception, not a claim that HTTP capture is disabled or all files are bounded.
+The `faults` selection keeps configured roots throughout and isolates native
+unreadable-root startup before ordinary clean and durable-terminal cases.
+
+`D2_BROKER_QUALIFICATION=1` removes the inert broker substitution only in this
+selected installed lane. The real daemon connection and unchanged Popen create
+the actual venv-launcher/base-interpreter chain. Early private support observes
+native console primitives, NUL standard slots, exact process identities and
+kernel-object exclusion of the daemon's append/read-lifetime handles. Losing,
+uncaught-failure and resolved-DEBUG starters are explicitly manual fixture
+neighbors, not additional successful daemon auto-spawns. Private WSL browser/MCP
+peers exercise the authenticated broker; all three actual daemon generations
+must reuse it. A real append handle is held across the unchanged successor
+lifespan GC rename, followed by short, real native writes and a next canonical
+append. Short WriteFile request sizes are a labelled test injection, not a claim
+that the filesystem spontaneously returned a partial write. The broker's
+infinite wait has an isolated file-driven fixture stop for exact-owned cleanup;
+there is no product stop API, signal-success rule or alternative output sink.
+Saved detectors keep console, handle, binding, policy and file evidence distinct;
+a module-entry or native failure remains a failure, not portable-test transfer.
 
 `D2_WHOLE_WORK_QUALIFICATION=1`, alongside the semantic installed lane, adds
 public keyed synchronous and asynchronous recursive ETCH plus an actual private

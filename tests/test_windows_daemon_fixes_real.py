@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional seeded startup receipts qualify the unchanged lifespan GC call while keyed whole work and genuine release pairs retain their separately selected lifetimes identities and exact exits.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected startup or real-broker consumers retain exact native GC append ownership reuse and exit evidence while whole work and genuine release pairs remain separately selected.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic with optional startup, whole work and release pair."""
+    """Exercise real WSL traffic with selected startup, broker, work and release cells."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -248,6 +248,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append('-WholeWorkQualification')
         if os.environ.get('D2_STARTUP_QUALIFICATION'):
             arguments += ['-StartupQualification', os.environ['D2_STARTUP_QUALIFICATION']]
+        if os.environ.get('D2_BROKER_QUALIFICATION'):
+            arguments.append('-BrokerQualification')
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
                         budget=1200, on_tick=tick)
@@ -289,6 +291,9 @@ def test_windows_daemon_fixes_real_wsl():
             collect(scratch)
         if os.environ.get('D2_STARTUP_QUALIFICATION'):
             from windows_startup_qualification import collect
+            collect(scratch)
+        if os.environ.get('D2_BROKER_QUALIFICATION'):
+            from windows_broker_qualification import collect
             collect(scratch)
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             from windows_output_qualification import verify_file
