@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -294,11 +293,18 @@ def inventory_fault(monkeypatch, directory, *, boundary, enabled=lambda: True, b
         with scandir(path) as entries:
             first = min(entries, key=lambda entry: entry.name)
 
-        def partial():
-            yield first
-            raise error_type("interrupted inventory iteration")
+        class PartialScan:
+            def __enter__(self):
+                return self
 
-        return nullcontext(partial())
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                yield first
+                raise error_type("interrupted inventory iteration")
+
+        return PartialScan()
 
     monkeypatch.setattr(os, "scandir", scan)
     return calls
@@ -377,6 +383,9 @@ def test_inventory_fault_pins_dependent_diagnostics_but_independent_work_progres
     known = job(denied, "completed", jid="a-known")
     clean = job(readable, "completed", jid="clean")
     clean_log = seed(clean.with_suffix(".log"))
+    payload = json.loads(clean.read_text())
+    payload["logs_path"] = str(clean_log)
+    clean.write_text(json.dumps(payload))
     independent = seed(readable / "orphan/file_refresh/run.reconcile_debug.log")
     uncertain_orphan = seed(denied / "orphan/file_refresh/run.reconcile_debug.log")
     shared = [seed(Path(root) / "etch_debug.log") for root in roots["logs"]]
