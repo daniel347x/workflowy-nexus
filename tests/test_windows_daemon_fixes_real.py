@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained actual installed Start CIM Restart and full-size WSL traffic; optional actual keyed ETCH generic and Cartographer work preserves whole bodies stores final delivery retry publication recovery and natural interpreter exits with separate product and support pins.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional actual keyed ETCH and Cartographer work proves retained whole lifetimes while genuine prior/current wheels separately prove answering-release SameVersion reselection and forward handover with exact exits and source pins.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic and optional independent direct-file proof."""
+    """Exercise real WSL traffic with optional whole work and genuine release pair."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
