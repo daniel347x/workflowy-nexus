@@ -897,7 +897,9 @@ def native_broker_model():
     launches, finals, failures = [], [], {}
     canonical = b'U03-STARTUP-PREFIX-100\nU03-UNIQUE-WARNING-100\n' + PREFILL * PREFILL_COUNT + RACE + NEXT
     for index, pid in enumerate((100, 101, 102, 103)):
-        early = {'pid': pid, 'parent_pid': pid + 100, 'console_oracles': {'no_console': True},
+        early = {'pid': pid, 'parent_pid': pid + 100, 'console_oracles': {'no_console': False,
+                'get_console_process_list_count': 2, 'fresh_conout_opened': True},
+            'station': 'Service-fixture', 'desktop': 'owned-fixture', 'uoi_flags': 0, 'console_visible': False,
             'std_handles': {name: {'file_type': 2} for name in ('stdin', 'stdout', 'stderr')}}
         launches.append({'argv': ['private-python', '-m', 'workflowy_mcp.broker'],
             'creationflags': 0x08000200, 'close_fds': True,
@@ -905,16 +907,21 @@ def native_broker_model():
             'parent_positive': {'matches': {'append': [1], 'lifetime': [2]}, 'errors': []},
             'launcher_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
             'interpreter_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
-            'console_host_observations': [{'ntstatus': 0, 'console_host_raw': 0} for _ in range(2)],
+            'console_host_observations': [{'ntstatus': 0, 'console_host_raw': 123} for _ in range(2)],
             'interpreter': early, 'launcher': {'pid': pid + 100}})
         finals.append({'pid': pid, 'owner': {'route': 'canonical' if index == 0 else 'failure', 'write_failures': 0},
             'gc_calls': [{'scope': 'broker', 'server_imported': False}],
-            'console_oracles': {'no_console': True}, 'policy': {'sources': {
+            'console_oracles': dict(early['console_oracles']), 'console_visible': False, 'policy': {'sources': {
                 'workflowy_mcp.broker._handle_connection': {'broker.endpoint.registered': {'seen': 2, 'cut': 2, 'emitted': 0}}}}})
         if index:
             failures[str(pid)] = f'U03-STARTUP-PREFIX-{pid}\nU03-UNIQUE-WARNING-{pid}\n'.encode()
     return {'launches': launches, 'finals': finals, 'canonical_bytes': canonical, 'current_bytes': NEXT,
         'failure_bytes': failures,
+        'placement': {'station': 'Service-fixture', 'desktop': 'owned-fixture', 'uoi_flags': 0},
+        'console_witnesses': [{'visible': False}], 'window_witnesses': [{'visible_owned_pids': []}],
+        'contained_windows': [{'includes_invisible': True,
+            'sensitivity': {'enum_api_succeeded': True, 'sentinel_seen': True},
+            'windows': [{'pid': 999, 'visible': False, 'fixture_sentinel': True}]}],
         'reuse': [{'actual_probe_reused': True, 'websocket_connected': True} for _ in range(3)],
         'manual_starters': [{'manual_fixture_starter': mode, 'exit_code': code}
                             for mode, code in (('loser', 3), ('crash', 1), ('debug-loser', 3))],
@@ -927,18 +934,24 @@ def native_broker_model():
 
 def test_native_broker_detector_construction():
     from windows_broker_qualification import verify
-    assert verify(native_broker_model())['winner_pid'] == 100
+    result = verify(native_broker_model())
+    assert result['winner_pid'] == 100 and result['association_is_not_visibility']
+    for row in result['console_association_observations']:
+        assert not row['oracles']['no_console'] and row['oracles']['fresh_conout_opened']
+        assert row['oracles']['get_console_process_list_count'] == 2
+        assert all(host['console_host_raw'] == 123 for host in row['hosts'])
 
 
-@pytest.mark.parametrize('fault', ['console', 'launcher console', 'daemon handle', 'bind ownership', 'module policy',
-    'lost byte', 'stale next append', 'reuse', 'forced exit', 'short write', 'helper GC'])
+@pytest.mark.parametrize('fault', ['visible console', 'visible window', 'daemon handle', 'bind ownership', 'module policy',
+    'lost byte', 'stale next append', 'reuse', 'forced exit', 'short write', 'helper GC',
+    'missing visibility', 'visible station', 'foreign desktop', 'missing invisible sensitivity'])
 def test_native_broker_detector_rejects_missing_real_facts(fault):
     from windows_broker_qualification import verify, NEXT
     record = native_broker_model()
-    if fault == 'console':
-        record['launches'][0]['interpreter']['console_oracles']['no_console'] = False
-    elif fault == 'launcher console':
-        record['launches'][0]['console_host_observations'][0]['console_host_raw'] = 123
+    if fault == 'visible console':
+        record['launches'][0]['interpreter']['console_visible'] = True
+    elif fault == 'visible window':
+        record['contained_windows'][0]['windows'][0]['visible'] = True
     elif fault == 'daemon handle':
         record['launches'][0]['interpreter_exclusion']['matches']['lifetime'] = [99]
     elif fault == 'bind ownership':
@@ -957,5 +970,13 @@ def test_native_broker_detector_rejects_missing_real_facts(fault):
         record['race']['completed']['backend_calls'][0]['written'] = 0
     elif fault == 'helper GC':
         record['race']['caller'][0]['function'] = 'test_helper'
+    elif fault == 'missing visibility':
+        record['window_witnesses'] = []
+    elif fault == 'visible station':
+        record['launches'][0]['interpreter']['uoi_flags'] = 1
+    elif fault == 'foreign desktop':
+        record['launches'][0]['interpreter']['desktop'] = 'foreign'
+    elif fault == 'missing invisible sensitivity':
+        record['contained_windows'][0]['sensitivity']['sentinel_seen'] = False
     with pytest.raises((AssertionError, KeyError)):
         verify(record)

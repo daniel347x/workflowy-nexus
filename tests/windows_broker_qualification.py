@@ -402,11 +402,25 @@ async def exercise(companion, lane, stage, daemon_pid):
 #   id=windows-broker-qualification@verify,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Requires actual chain and native console/handle exclusion sole canonical ownership exact markers native partial-write rollover next append reuse and original process exits; a module-entry policy failure stays red rather than borrowing imported-module evidence.,
+#   comment=Requires actual chain non-visible containment and window witnesses while retaining positive console association separately; handle exclusion sole canonical ownership exact native rollover next append reuse policy and original exits remain independent requirements.,
 # ]
 def verify(record):
-    """Independent saved detector; native gaps and module-name policy failures stay red."""
+    """Check no visible broker window, not console absence; keep raw association facts.
+
+    RZUWAY withdraws only the added zero-console-association requirement. Daemon
+    no-console oracles are unchanged. This prospective detector does not rewrite
+    or transfer the original native red, including its module-entry policy red.
+    """
     assert len(record['launches']) == 4, 'actual spawn plus three labelled manual starter controls required'
+    placement = record['placement']
+    assert placement['station'].casefold() != 'winsta0' and not placement['uoi_flags'] & 1
+    assert record['console_witnesses'] and all(not row['visible'] for row in record['console_witnesses'])
+    assert record['window_witnesses'] and all(not row['visible_owned_pids'] for row in record['window_witnesses'])
+    assert record['contained_windows'], 'missing contained-desktop window observations'
+    for sample in record['contained_windows']:
+        assert sample['includes_invisible'] and sample['sensitivity']['enum_api_succeeded']
+        assert sample['sensitivity']['sentinel_seen']
+        assert sample['windows'] and all(not row['visible'] for row in sample['windows']), 'visible contained window'
     for launch in record['launches']:
         assert launch['argv'][-2:] == ['-m', 'workflowy_mcp.broker']
         assert launch['creationflags'] == 0x08000200 and launch['close_fds']
@@ -416,16 +430,16 @@ def verify(record):
             assert not any(launch[name]['matches'].values()) and not launch[name]['errors'], 'daemon file handle inherited by broker'
         early = launch['interpreter']
         assert early['parent_pid'] == launch['launcher']['pid']
-        assert early['console_oracles']['no_console'], 'real broker interpreter has a console'
+        assert not early['console_visible'], 'real broker interpreter has a visible console'
+        assert (early['station'], early['desktop']) == (placement['station'], placement['desktop'])
+        assert not early['uoi_flags'] & 1
         assert len(launch['console_host_observations']) == 2
-        assert all(row['ntstatus'] >= 0 and row['console_host_raw'] == 0
-                   for row in launch['console_host_observations']), 'broker chain console association is present or unproven'
         assert all(row['file_type'] == 2 for row in early['std_handles'].values()), 'broker stdio is not NUL'
     winners = [row for row in record['finals'] if row['owner']['route'] == 'canonical']
     assert len(winners) == 1 and all(row['scope'] == 'broker' and not row['server_imported'] for final in record['finals'] for row in final['gc_calls'])
     winner = winners[0]
     assert all(row['owner']['write_failures'] == 0 for row in record['finals'])
-    assert winner['console_oracles']['no_console']
+    assert not winner['console_visible'], 'broker final checkpoint has a visible console'
     assert len(record['reuse']) == 3 and all(row['actual_probe_reused'] and row['websocket_connected'] for row in record['reuse'])
     assert {row['exit_code'] for row in record['manual_starters']} == {1, 3}
     assert all(row['exit_code'] == (1 if row['manual_fixture_starter'] == 'crash' else 3) for row in record['manual_starters'])
@@ -453,7 +467,11 @@ def verify(record):
     sources = winner['policy']['sources']
     traffic = sources['workflowy_mcp.broker._handle_connection']['broker.endpoint.registered']
     assert traffic['seen'] == traffic['cut'] == 2 and traffic['emitted'] == 0
-    return {'winner_pid': winner['pid'], 'launches': len(record['launches']), 'short_real_writes': len(short)}
+    return {'winner_pid': winner['pid'], 'launches': len(record['launches']), 'short_real_writes': len(short),
+        'console_association_observations': [{'pid': row['interpreter']['pid'],
+            'oracles': row['interpreter']['console_oracles'], 'hosts': row['console_host_observations']}
+            for row in record['launches']],
+        'association_is_not_visibility': True}
 
 
 def load(lane):
@@ -463,6 +481,10 @@ def load(lane):
     current = lane / 'logs/glimpse-broker.log'
     finals = reads('broker-final-*.json')
     record = {'launches': reads('broker-launch-*.json'), 'finals': finals,
+        'placement': json.loads((lane / 'contained-desktop.json').read_text(encoding='utf-8-sig')),
+        'console_witnesses': [json.loads(line) for line in (lane / 'console-witnesses.jsonl').read_text().splitlines()],
+        'window_witnesses': [json.loads(line) for line in (lane / 'window-witnesses.jsonl').read_text().splitlines()],
+        'contained_windows': [json.loads(line) for line in (lane / 'contained-window-inventory.jsonl').read_text().splitlines()],
         'reuse': reads('broker-reuse-*.json'), 'manual_starters': reads('broker-manual-*.json'),
         'winner_exit': [json.loads(line) for line in (lane / 'broker-native-exits.jsonl').read_text().splitlines()
                         if json.loads(line)['kind'] == 'actual-auto-spawn'],

@@ -40,10 +40,10 @@ def _census_stream(stream):
 #   role=native_console_placement: independent owned-process console/location facts,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Reads actual station/desktop/flags and separately calls GetConsoleProcessList plus a fresh CONOUT$ open with exact error evidence; does not allocate attach hide or write a console and never calls an unknown failure no-console.,
+#   comment=Reads actual station/desktop/flags console-window visibility and independent GetConsoleProcessList plus fresh CONOUT$ facts; does not allocate attach hide or write a console and never calls an unknown failure no-console.,
 # ]
 def native_console_placement():
-    """Two real no-console oracles and actual placement, not HWND/flags alone."""
+    """Independent association, visibility and placement facts, not HWND/flags alone."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel.GetCurrentThreadId.restype = wintypes.DWORD
@@ -81,7 +81,12 @@ def native_console_placement():
     fresh_error = None if opened else ctypes.get_last_error()
     if opened and not kernel.CloseHandle(fresh):
         raise ctypes.WinError(ctypes.get_last_error())
+    kernel.GetConsoleWindow.restype = wintypes.HWND
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsWindowVisible.restype = wintypes.BOOL
+    console = kernel.GetConsoleWindow()
     return {"station": object_name(station), "desktop": object_name(desktop), "uoi_flags": flags[2],
+            "console_hwnd": console or 0, "console_visible": bool(console and user.IsWindowVisible(console)),
             "console_oracles": {"get_console_process_list_count": count, "get_console_process_list_error": list_error,
                 "console_process_ids": list(process_ids[:min(count, len(process_ids))]),
                 "console_process_ids_complete": count <= len(process_ids),

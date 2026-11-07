@@ -340,7 +340,10 @@ append. Short WriteFile request sizes are a labelled test injection, not a claim
 that the filesystem spontaneously returned a partial write. The broker's
 infinite wait has an isolated file-driven fixture stop for exact-owned cleanup;
 there is no product stop API, signal-success rule or alternative output sink.
-Saved detectors keep console, handle, binding, policy and file evidence distinct;
+The broker may have a console association on its contained non-visible station;
+that is recorded, not called absent or confused with a visible window. Saved
+detectors require no visible window and keep association, handle, binding, policy
+and file evidence distinct; daemon no-console requirements are unchanged, and
 a module-entry or native failure remains a failure, not portable-test transfer.
 After a recorded public artifact outage, the explicit
 `NEXUS_QUALIFICATION_INSTALL_CACHE_SEED` input can materialize a completed owned
