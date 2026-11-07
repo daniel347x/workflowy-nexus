@@ -1258,9 +1258,9 @@ async def fetch_nodes_export_uncached(
 
 # @beacon[
 #   id=auto-beacon@export_nodes_impl-bweo,
-#   slice_labels=ra-workflowy-cache,mci-cache-seams,
+#   slice_labels=ra-workflowy-cache,mci-cache-seams,node-ops,
 #   kind=ast,
-#   comment=Keeps S03 dirty checks and the explicit S02 refresh authority on-loop then hands the proven pinned view to the joined data worker for scoped OR RAW export facts. Row aliases shallow wrappers parent-key traversal and loud boundary/unpopulated errors are unchanged; no worker ContextVar proof or client transfer.,
+#   comment=Keeps S03 dirty checks and S02 refresh authority on-loop before the scoped OR RAW export worker. Cached and dirty-cache uses are counter-only; only D1's live-cache-miss notice is deferred for the archive invoker's outcome. Aliases traversal refresh errors and result bytes are unchanged.,
 # ]
 async def export_nodes_impl(
     client: WorkFlowyClientCore,
@@ -1284,6 +1284,10 @@ async def export_nodes_impl(
     download/retry body and no eager pre-publication cache assignment
     remains here.
 
+    Cached/dirty-cache use is counted without output. Only the identified D1
+    live-cache-miss notice is deferred; without an archive-notice scope it
+    remains an immediate warning, and no read/refresh decision changes.
+
     S03 §9 (alias + one-generation contract): on a ``use_cache`` hit this
     consumes the current task-local :class:`OperationCacheSnapshot` — the
     operation's PINNED immutable view payload plus its welded dirty
@@ -1294,7 +1298,7 @@ async def export_nodes_impl(
     is retired); an unpopulated cache keeps the actionable ``NetworkError``
     refresh-required dialect.
     """
-    logger = _ClientLogger()
+    from ..diagnostic_policy import defer_archive_notice, record_event
 
     from ..coherence.cache_view import is_unpopulated_view
     from ..coherence.errors import CacheViewError
@@ -1335,9 +1339,11 @@ async def export_nodes_impl(
             if node_id not in nodes_by_id:
                 # In manual mode, this indicates a stale snapshot; surface a
                 # clear error instead of silently triggering a fresh export.
-                logger.warning(
-                    "export_nodes_impl: node %s not present in cached /nodes-export; "
-                    "automatic refresh is disabled", node_id,
+                defer_archive_notice(
+                    "WARNING: export_nodes_impl: node %s not present in cached /nodes-export; "
+                    "automatic refresh is disabled",
+                    source_id="client.export", template_id="client.export.live_cache_miss",
+                    component="CLIENT", args=(node_id,),
                 )
                 raise NetworkError(
                     "nodes-export cache does not include requested node; run "
@@ -1361,14 +1367,25 @@ async def export_nodes_impl(
                     cur = parent_id
 
                 if path_hits_dirty:
-                    # Honor Dan's preference: do NOT trigger API refresh here; just log.
-                    logger.info(
+                    # Honor Dan's preference: no API refresh; count this use silently.
+                    record_event(
                         "export_nodes_impl: path from %s hits dirty; using existing "
                         "nodes-export cache (automatic refresh disabled)",
-                        node_id,
+                        source_id="client.export", template_id="client.export.dirty_cache",
+                        component="CLIENT", disposition="cut", args=(node_id,),
                     )
                 else:
-                    logger.info(f"Using cached export for {node_id}")
+                    record_event(
+                        "Using cached export for %s",
+                        source_id="client.export", template_id="client.export.cached",
+                        component="CLIENT", disposition="cut", args=(node_id,),
+                    )
+        else:
+            record_event(
+                "Using cached export for %s",
+                source_id="client.export", template_id="client.export.cached",
+                component="CLIENT", disposition="cut", args=(node_id,),
+            )
     else:
         # S03 closure (CF-S03CR-01): a POPULATED publisher with no valid
         # same-authority operation snapshot is a migration bug — fail LOUDLY,

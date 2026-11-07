@@ -15566,7 +15566,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY borrows the loop-proved map for its lookup prelude and reads the requested subtree through the scoped export. Nonexact handles prepare heavy identity before the shared resolver; private raw-id exports keep their own computation. Root note size-reserved descendant prefix preview-before-depth behavior node_count sink/archive errors and output bytes stay unchanged.,
+    #   comment=SCRY borrows the loop-proved map and shared resolver before scoped export. Normal exact AP and clean-prefix resolutions are counted without output; actual UUID corrections stay diagnostic. Identity demand root note limits previews sink/archive errors and result bytes are unchanged.,
     # ]
     async def workflowy_scry(
         self,
@@ -15584,17 +15584,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         retaining the root note separately via the shared bulk exporter.
         The read prelude borrows the pinned map; only a directory-consuming
         nonexact handle needs an identity demand before the scoped export.
+        Normal resolutions are counter-only; actual UUID corrections remain
+        diagnostic without calling an AP or clean-prefix lookup a cache miss.
         """
-        logger = _ClientLogger()
+        from ..diagnostic_policy import record_event
 
         # UUID hallucination tolerance (shared with the snippet resolver and the
         # anchor tools): agents routinely hand SCRY a mistyped/hallucinated UUID
         # (real first segment, fabricated tail). Without this, an inexact node_id
         # silently yields an empty {root: null, children: []} (cache filter finds
         # nothing) or a 404 on the API paths -- the exact failure this guard fixes.
-        # On an exact /nodes-export cache MISS we run the SAME progressive
-        # prefix-fallback used everywhere else: a UNIQUE prefix match is adopted
-        # silently; a MULTI match raises the shared 'did you mean?' disambiguation
+        # A non-key handle uses the SAME UUID-or-AP resolver as other fronts:
+        # normal AP/prefix success is silent; an actual UUID correction is kept;
+        # a MULTI match raises the shared 'did you mean?' disambiguation
         # error (never auto-picked); no match falls through to the existing
         # behavior (the API/cache paths emit their own not-found/empty result, so
         # we do not pre-empt genuine staleness here).
@@ -15612,7 +15614,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:  # noqa: BLE001
             _scry_nodes_by_id = {}
         if _scry_nodes_by_id and node_id not in _scry_nodes_by_id:
-            # Exact miss on a non-empty cache: resolve via the shared UUID-OR-
+            # Non-key handle on a non-empty cache: resolve via the shared UUID-OR-
             # AP-ID helper -- a SCRY target is a GENERIC Workflowy node, so it
             # accepts a UUID (exact/prefix) OR an [ap:CORE] anchor-point handle
             # (never a source-code symbol). The outer guard already excludes
@@ -15623,10 +15625,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             _scry_handle = resolve_uuid_or_anchor_point_handle(node_id, _scry_nodes_by_id)
             _scry_resolved = _scry_handle.get("resolved_uuid")
             if _scry_resolved:
-                logger.info(
-                    f"workflowy_scry: UUID {node_id!r} missed the cache; "
-                    f"uniquely resolved via prefix fallback to {_scry_resolved}"
+                _scry_via = _scry_handle.get("resolved_via")
+                # The narrow resolver echoes the domain, not the shave length.
+                # Compare only its adopted UUID with the already-normalized
+                # input: no second resolution or correction-state read/drain.
+                _scry_normal = _scry_via == "anchor_point" or (
+                    _scry_via == "uuid"
+                    and str(_scry_resolved).replace("-", "").startswith(
+                        str(unwrap_bracketed_uuid_handle(node_id)).replace("-", "")
+                    )
                 )
+                if _scry_normal:
+                    record_event(
+                        "workflowy_scry: handle %r resolved via %s to %s",
+                        source_id="client.scry", template_id="client.scry.resolved",
+                        component="CLIENT", disposition="cut",
+                        args=(node_id, _scry_via, _scry_resolved),
+                    )
+                else:
+                    record_event(
+                        "workflowy_scry: corrected UUID handle %r to %s (via %s)",
+                        source_id="client.scry", template_id="client.scry.corrected",
+                        component="CLIENT", args=(node_id, _scry_resolved, _scry_via),
+                    )
                 node_id = _scry_resolved
             elif _scry_handle.get("candidates"):
                 raise NetworkError(
@@ -15658,6 +15679,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # no prefix match at all -> fall through (the regular path
                 # surfaces its own empty/not-found result; could be genuine
                 # staleness).
+        elif _scry_nodes_by_id and node_id in _scry_nodes_by_id:
+            record_event(
+                "workflowy_scry: exact UUID %r resolved from cache",
+                source_id="client.scry", template_id="client.scry.resolved",
+                component="CLIENT", disposition="cut", args=(node_id,),
+            )
 
         # Delegate to bulk_export if output_file requested
         if output_file is not None:
