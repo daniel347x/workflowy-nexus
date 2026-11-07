@@ -48,6 +48,12 @@ def is_broker_command():
     return ' -m workflowy_mcp.broker' in kernel.GetCommandLineW()
 
 
+# @beacon[
+#   id=windows-broker-qualification@native-backend,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Delegates the real append/share-delete/open/write/close APIs while a selected race thread holds its actual handle across startup rename and asks for short real writes; records the injection separately from spontaneous filesystem behavior.,
+# ]
 class NativeBackend:
     """Delegate every native operation; select short real writes only in the race."""
     def __init__(self, kernel, lane):
@@ -82,6 +88,29 @@ class NativeBackend:
         self.calls.append({'operation': 'close', 'handle': handle, 'success': bool(result),
                            'thread': threading.get_ident()})
         return result
+
+
+def console_host(record):
+    """Read an exact-owned process's native console-host field without attaching."""
+    from windows_launch_graph_fixture import api, identity
+    kernel = api()
+    process = kernel.OpenProcess(0x1400, False, record['pid'])
+    assert process
+    try:
+        actual = identity(process, record['pid'])
+        assert actual['creation_filetime'] == record['creation_filetime']
+        assert actual['executable'].casefold() == record['executable'].casefold()
+        query = ctypes.WinDLL('ntdll').NtQueryInformationProcess
+        query.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+                          ctypes.POINTER(wintypes.ULONG)]
+        query.restype = wintypes.LONG
+        value, required = ctypes.c_size_t(), wintypes.ULONG()
+        status = query(process, 49, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(required))
+        return {'pid': record['pid'], 'information_class': 49, 'ntstatus': status,
+            'console_host_raw': value.value if status >= 0 else None,
+            'unavailable_is_not_absence': True, 'required_bytes': required.value}
+    finally:
+        kernel.CloseHandle(process)
 
 
 # @beacon[
@@ -247,6 +276,7 @@ def configure(server, lane):
                 'parent_positive': compare_objects(parent, sentinels),
                 'launcher_exclusion': compare_objects(launcher, sentinels),
                 'interpreter_exclusion': compare_objects(early, sentinels),
+                'console_host_observations': [console_host(launcher), console_host(early)],
                 'caller': inspect.currentframe().f_back.f_code.co_name,
                 'phase': os.environ['NEXUS_FIXTURE_PHASE']}
             launches.append(record)
@@ -285,6 +315,12 @@ def configure(server, lane):
                 'actual_probe_reused': len(launches) == before, 'websocket_connected': server._ws_connection is not None}
 
 
+# @beacon[
+#   id=windows-broker-qualification@startup-race,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Arms the existing broker's real append only after old daemon exit and wraps unchanged successor lifespan GC; releases the actual open handle after rename and retains complete partial/next-append evidence inside the startup stopwatch.,
+# ]
 def startup_race(lane, original, args, kwargs):
     """Run the real U08 lifespan collector while the real broker append is open."""
     phase = os.environ['NEXUS_FIXTURE_PHASE']
@@ -308,6 +344,12 @@ def startup_race(lane, original, args, kwargs):
     return result
 
 
+# @beacon[
+#   id=windows-broker-qualification@wsl-peers,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Uses actual private WSL WebSocket browser/MCP peers and the real daemon tools to observe registry traffic manual losing/failing starters prefill and exact broker reuse across three daemon identities without a browser window model turn or live endpoint.,
+# ]
 async def exercise(companion, lane, stage, daemon_pid):
     """Real WSL software and private WebSocket peers; no browser or model turn."""
     from windows_wsl_clients import rpc_value
@@ -356,6 +398,12 @@ async def exercise(companion, lane, stage, daemon_pid):
     return {'stage': stage, 'daemon_pid': daemon_pid, 'broker_pid': snapshot['pid'], 'reuse': reuse}
 
 
+# @beacon[
+#   id=windows-broker-qualification@verify,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Requires actual chain and native console/handle exclusion sole canonical ownership exact markers native partial-write rollover next append reuse and original process exits; a module-entry policy failure stays red rather than borrowing imported-module evidence.,
+# ]
 def verify(record):
     """Independent saved detector; native gaps and module-name policy failures stay red."""
     assert len(record['launches']) == 4, 'actual spawn plus three labelled manual starter controls required'
@@ -369,6 +417,9 @@ def verify(record):
         early = launch['interpreter']
         assert early['parent_pid'] == launch['launcher']['pid']
         assert early['console_oracles']['no_console'], 'real broker interpreter has a console'
+        assert len(launch['console_host_observations']) == 2
+        assert all(row['ntstatus'] >= 0 and row['console_host_raw'] == 0
+                   for row in launch['console_host_observations']), 'broker chain console association is present or unproven'
         assert all(row['file_type'] == 2 for row in early['std_handles'].values()), 'broker stdio is not NUL'
     winners = [row for row in record['finals'] if row['owner']['route'] == 'canonical']
     assert len(winners) == 1 and all(row['scope'] == 'broker' and not row['server_imported'] for final in record['finals'] for row in final['gc_calls'])

@@ -628,6 +628,7 @@ def native_broker_model():
             'parent_positive': {'matches': {'append': [1], 'lifetime': [2]}, 'errors': []},
             'launcher_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
             'interpreter_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
+            'console_host_observations': [{'ntstatus': 0, 'console_host_raw': 0} for _ in range(2)],
             'interpreter': early, 'launcher': {'pid': pid + 100}})
         finals.append({'pid': pid, 'owner': {'route': 'canonical' if index == 0 else 'failure', 'write_failures': 0},
             'gc_calls': [{'scope': 'broker', 'server_imported': False}],
@@ -652,13 +653,15 @@ def test_native_broker_detector_construction():
     assert verify(native_broker_model())['winner_pid'] == 100
 
 
-@pytest.mark.parametrize('fault', ['console', 'daemon handle', 'bind ownership', 'module policy',
+@pytest.mark.parametrize('fault', ['console', 'launcher console', 'daemon handle', 'bind ownership', 'module policy',
     'lost byte', 'stale next append', 'reuse', 'forced exit', 'short write', 'helper GC'])
 def test_native_broker_detector_rejects_missing_real_facts(fault):
     from windows_broker_qualification import verify, NEXT
     record = native_broker_model()
     if fault == 'console':
         record['launches'][0]['interpreter']['console_oracles']['no_console'] = False
+    elif fault == 'launcher console':
+        record['launches'][0]['console_host_observations'][0]['console_host_raw'] = 123
     elif fault == 'daemon handle':
         record['launches'][0]['interpreter_exclusion']['matches']['lifetime'] = [99]
     elif fault == 'bind ownership':

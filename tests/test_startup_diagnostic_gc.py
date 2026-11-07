@@ -348,12 +348,35 @@ def test_saved_installed_startup_receipts():
     # Read only: collection writes only in an actual native run, not old evidence.
     records = sorted((Path(lane) / 'startup-evidence').glob('*/result.json'))
     from windows_startup_qualification import verify
-    assert len(records) == 3
+    modes = os.environ.get('NEXUS_SAVED_STARTUP_MODES')
+    expected = set(modes.split(',')) if modes else None
+    if expected is None:
+        assert len(records) == 3
+    else:
+        assert {json.loads(path.read_text())['mode'] for path in records} == expected
+        assert len(records) == len(expected), 'saved subset must name every executed startup record'
     assert os.environ['NEXUS_SAVED_STARTUP_COMMIT']
     source = json.loads((Path(lane) / 'source-manifest.json').read_text())
     assert source['commit'] == os.environ['NEXUS_SAVED_STARTUP_COMMIT']
     assert source['tree_hash'] == os.environ['NEXUS_SAVED_STARTUP_TREE']
     assert all(verify(json.loads(path.read_text())) for path in records)
+
+
+def test_saved_native_unreadable_root_failure_remains_visible():
+    """A passing detector-negative control does not turn the native red green."""
+    from windows_startup_qualification import verify
+    lane = os.environ.get('NEXUS_SAVED_STARTUP_FAULT_LANE')
+    if not lane:
+        pytest.skip('saved native unreadable-root red not selected')
+    source = json.loads((Path(lane) / 'source-manifest.json').read_text())
+    assert source['commit'] == os.environ['NEXUS_SAVED_STARTUP_FAULT_COMMIT']
+    assert source['tree_hash'] == os.environ['NEXUS_SAVED_STARTUP_FAULT_TREE']
+    rows = [json.loads(path.read_text()) for path in (Path(lane) / 'startup-evidence').glob('*/result.json')]
+    record = next(row for row in rows if row['mode'] == 'unreadable-root')
+    assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults'])
+    assert any(row['expected_exists'] and not row['actual_exists'] for row in record['rows'])
+    with pytest.raises(AssertionError, match='startup path disposition'):
+        verify(record)
 
 
 @pytest.mark.parametrize('suite', ['provider', 'exceptions', 'faults'])
