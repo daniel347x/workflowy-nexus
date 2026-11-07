@@ -659,10 +659,10 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "first_call_after_wsl_running_s": completed_monotonic - observed_running["wsl_monotonic"],
                     "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
                     "answer": answer, "metrics": metrics})
-                 catalogs.append(await opencode.catalog(stage))
-                 if broker_qualification:
-                     from windows_broker_qualification import exercise
-                     broker_samples.append(await exercise(companion, scratch, stage, ready['identity']['pid']))
+                catalogs.append(await opencode.catalog(stage))
+                if broker_qualification:
+                    from windows_broker_qualification import exercise
+                    broker_samples.append(await exercise(companion, scratch, stage, ready['identity']['pid']))
                 if semantic_qualification:
                     semantic_samples.append(await semantic_calls(companion, scratch, stage))
                 if whole_work:
