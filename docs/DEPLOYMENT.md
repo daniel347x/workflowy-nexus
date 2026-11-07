@@ -308,10 +308,12 @@ the real WSL lane accepts the same explicit wheel inputs. Saved-inventory
 verification is not another native execution.
 
 For seeded startup qualification, `D2_STARTUP_QUALIFICATION=provider` selects
-configured clean-terminal roots, jobs-override durable failures/warnings and
+configured clean-terminal roots, durable failures/warnings and
 busy/protected/current-head states on the three actual interpreters. The
 `exceptions` selection instead covers an absent central discovery directory,
-the explicit file-logging-zero early return, and native directory ACL failures.
+the jobs-only test override, explicit file-logging-zero early return, and native
+directory ACL failures. Each chain retains the same lifecycle/jobs root across
+replacement so the actual drained marker still requires the protected refresh.
 Each installed interpreter still reaches the unchanged lifespan call. Only
 private seeds, native sharing/ACL faults and labelled memory/current-head inputs
 are added; the collector delegates unchanged. Exact before copies, hashes,

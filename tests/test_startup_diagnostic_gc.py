@@ -299,7 +299,7 @@ def startup_model(mode='configured-clean'):
         'races': [{'current_status': 'running'}]}
 
 
-@pytest.mark.parametrize('mode', ['configured-clean', 'override-durable', 'override-busy',
+@pytest.mark.parametrize('mode', ['configured-clean', 'configured-durable', 'configured-busy', 'override-durable', 'override-busy',
                                  'missing-central', 'flag-zero', 'unreadable-root'])
 def test_installed_startup_detector_construction(mode):
     from windows_startup_qualification import verify
@@ -354,3 +354,16 @@ def test_saved_installed_startup_receipts():
     assert source['commit'] == os.environ['NEXUS_SAVED_STARTUP_COMMIT']
     assert source['tree_hash'] == os.environ['NEXUS_SAVED_STARTUP_TREE']
     assert all(verify(json.loads(path.read_text())) for path in records)
+
+
+@pytest.mark.parametrize('suite', ['provider', 'exceptions'])
+def test_startup_precedence_suite_keeps_the_lifecycle_root(monkeypatch, tmp_path, suite):
+    from windows_startup_qualification import configure
+    chosen = []
+    for phase in ('old', 'same-version', 'successor'):
+        monkeypatch.setenv('D2_STARTUP_QUALIFICATION', suite)
+        monkeypatch.setenv('NEXUS_FIXTURE_PHASE', phase)
+        monkeypatch.setenv('WORKFLOWY_MCP_TEST_RUNTIME_DIR', str(tmp_path / 'runtime'))
+        configure(tmp_path)
+        chosen.append(os.environ.get('WORKFLOWY_MCP_TEST_RUNTIME_DIR'))
+    assert len(set(chosen)) == 1, 'a precedence test must not strand the drained marker'

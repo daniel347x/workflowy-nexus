@@ -17,7 +17,7 @@ import time
 
 
 MODES = {
-    'provider': {'old': 'configured-clean', 'same-version': 'override-durable', 'successor': 'override-busy'},
+    'provider': {'old': 'configured-clean', 'same-version': 'configured-durable', 'successor': 'configured-busy'},
     'exceptions': {'old': 'missing-central', 'same-version': 'flag-zero', 'successor': 'unreadable-root'},
 }
 
@@ -39,7 +39,11 @@ def configure(lane):
     suite = os.environ['D2_STARTUP_QUALIFICATION']
     phase = os.environ['NEXUS_FIXTURE_PHASE']
     mode = MODES[suite][phase]
-    if mode in {'configured-clean', 'missing-central', 'unreadable-root'}:
+    # A suite keeps one lifecycle/jobs root for its entire restart chain.
+    # Switching that root between interpreters would strand the real drained
+    # marker and omit the successor's protected refresh. Different precedence
+    # cases therefore belong to different actual native chains.
+    if suite == 'provider':
         os.environ.pop('WORKFLOWY_MCP_TEST_RUNTIME_DIR', None)
     if mode == 'missing-central':
         # Capture has already adopted its real launcher file. This *separate*
@@ -160,8 +164,8 @@ class StartupProbe:
     def prepare(self):
         from workflowy_mcp import broker_protocol as bp, config
         roots = self.roots = bp._diagnostic_path_roots()
-        busy = self.mode in {'override-busy', 'unreadable-root'}
-        durable = self.mode == 'override-durable'
+        busy = self.mode in {'override-busy', 'configured-busy', 'unreadable-root'}
+        durable = self.mode in {'override-durable', 'configured-durable'}
         self.home.mkdir(parents=True, exist_ok=True)
         self.settings = {'jobs_override': os.environ.get('WORKFLOWY_MCP_TEST_RUNTIME_DIR'),
             'configured_jobs': config.get_server_config().paths.cartographer_jobs_dir,
@@ -245,7 +249,7 @@ class StartupProbe:
         if self.settings['jobs_override']:
             self.seed(configured / 'file_refresh/reconcile_debug.log', keep=True,
                       policy='jobs-only test override excludes configured jobs root')
-        if self.mode == 'override-busy':
+        if self.mode in {'override-busy', 'configured-busy'}:
             from workflowy_mcp.carto_job_runtime import CartoFinalObligation
             protected, _, _ = self.job(Path(roots['jobs'][0]), 'u08-protected', 'completed', keep=True)
             # This is a labelled memory-state injection, not a real job claim.
@@ -293,7 +297,7 @@ class StartupProbe:
 
     def observe_candidates(self, original, base):
         result = original(base)
-        if self.mode == 'override-busy' and not self.races and str(base) == self.roots['jobs'][0]:
+        if self.mode in {'override-busy', 'configured-busy'} and not self.races and str(base) == self.roots['jobs'][0]:
             path, body, row = self.current_head
             body['status'] = 'running'
             path.write_text(json.dumps(body), encoding='utf-8')
@@ -413,7 +417,7 @@ def verify(record):
         assert record['settings']['absent_central_before'] and record['absent_central_after'], 'missing central root was created'
     if mode == 'unreadable-root':
         assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults'])
-    if mode == 'override-busy':
+    if mode in {'override-busy', 'configured-busy'}:
         assert record['races'] and any('u08-protected' in row['protected_ids'] and row['protected_paths'] for row in record['collector_calls'])
     return {'mode': mode, 'removed': sum(not row['actual_exists'] for row in record['rows']),
             'kept': sum(row['actual_exists'] for row in record['rows']), 'gc_duration_s': record['gc_duration_s']}
