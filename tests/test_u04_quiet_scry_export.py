@@ -1,4 +1,4 @@
-"""U04 consumes the real P0 without a facade or the U02 invoker hook.
+"""U04 consumes the real P0 and the integrated U02 archive completion hook.
 
 Real pinned export, shared UUID/AP resolution and archive rerun/finalization;
 no live API, replacement reader, logger shim or production reset API.
@@ -143,7 +143,7 @@ def test_d1_is_formatted_once_immediate_and_still_raises_without_a_scope(consume
 @pytest.mark.parametrize("outcome", ["success", "returned_error", "raised", "disappeared", "unresolved"])
 @pytest.mark.parametrize("debug", [False, True])
 def test_only_d1_obeys_theoretical_scope_completion(consumer_policy, capsys, outcome, debug):
-    """Consumer/P0 theory, NOT proof of U02's as-yet-absent invoker hook."""
+    """Consumer/P0 theory only; the real invoker is exercised separately below."""
     policy = consumer_policy
     policy._set_debug_from_log_level("DEBUG" if debug else "INFO")
     records = []
@@ -187,12 +187,13 @@ def test_real_archive_scry_keeps_provenance_and_d1_at_this_base(
     assert result["archive_warning"].startswith("⚠️⚠️⚠️ ARCHIVED NODE:")
     assert result["archived"] and all(r["handle"] == handle for r in result["archived"])
     assert all(r["archive_file"] == str(archive_env["tmp_path"] / "arch.json") for r in result["archived"])
-    # Source-only P0 has no invoker hook: a mode/fallback outcome alone must
-    # not suppress the warning. Integration must add U02's completion scope.
+    # The integrated U02 scope confirms archive service and the final success
+    # before demoting D1 to DEBUG; fallback mode alone never quiets a warning.
     stderr = capsys.readouterr().err
-    assert stderr.count("WARNING: export_nodes_impl:") == 1 and "%s" not in stderr
+    assert stderr.count("WARNING: export_nodes_impl:") == 0 and "%s" not in stderr
     assert "missed the cache" not in stderr and "Using cached export" not in stderr
-    assert row(consumer_policy, "client.export", "client.export.live_cache_miss")["emitted"] == 1
+    assert row(consumer_policy, "client.export", "client.export.live_cache_miss") == {
+        "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}
 
 
 @pytest.mark.parametrize("handle,extra", [
