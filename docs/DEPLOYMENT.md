@@ -427,6 +427,10 @@ for session-limit warnings, an explicitly injected stored-principal mismatch,
 recovery ping and real idle expiry with a fixture-only one-second idle setting.
 Original fields and prior owners are restored. This is not proof of two
 independently issued valid credentials, production idle timing or shorter work.
+The `asyncio-errors` selection separately runs an actually failing scheduled
+callback and an unretrieved Task through the unchanged default loop handler,
+checking complete handle/task and exception-object reference bodies rather
+than directly calling the handler with a constructed context.
 
 `tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
 selects the existing contained native-shim graph with a private import-free x64

@@ -396,10 +396,64 @@ def test_session_edge_oracle_keeps_warnings_idle_recovery_and_restoration(tmp_pa
         verify(tmp_path, {"pid": 19}, data)
 
 
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges"])
+@pytest.mark.parametrize("fault", [None, "body", "duplicate", "changed-handler", "counter"])
+def test_asyncio_error_oracle_requires_whole_bodies_and_unchanged_default_handler(tmp_path, fault):
+    evidence, unused = synthetic_hooks(tmp_path)
+    data = bytearray()
+    evidence["selection"] = "asyncio-errors"
+    evidence["rows"] = evidence["rows"][:2]
+    source = "asyncio.base_events.BaseEventLoop.default_exception_handler"
+    for row, name in zip(evidence["rows"], ("asyncio.callback", "asyncio.task"), strict=True):
+        body = row["body"]
+        row.update(name=name, start=len(data), end=len(data) + len(bytes.fromhex(body)),
+                   default_handler_unchanged=True, source=source, template="unattributed",
+                   before={"sources": {}}, after={"sources": {source: {"unattributed": {
+                       "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}}}})
+        data.extend(bytes.fromhex(body))
+    if fault == "body": data[0] ^= 1
+    elif fault == "duplicate": data.extend(bytes.fromhex(evidence["rows"][0]["body"]))
+    elif fault == "changed-handler": evidence["rows"][0]["default_handler_unchanged"] = False
+    elif fault == "counter": evidence["rows"][0]["after"]["sources"][source]["unattributed"]["emitted"] = 0
+    (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    if fault:
+        with pytest.raises(AssertionError):
+            verify(tmp_path, {"pid": 19}, bytes(data))
+    else:
+        assert len(verify(tmp_path, {"pid": 19}, bytes(data))["logger_rows"]) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Actual Windows subprocesses belong only to the contained rig")
+def test_actual_asyncio_callback_and_unretrieved_task_references_on_linux(tmp_path):
+    from test_daemon_output_capture import run_child
+    code = f'''
+import asyncio,json,sys
+from pathlib import Path
+sys.path.insert(0,{str(Path(__file__).parent)!r})
+from workflowy_mcp.daemon_output import install_daemon_output
+from windows_diagnostic_qualification import _asyncio_error_rows
+from workflowy_mcp.config import setup_logging
+from types import SimpleNamespace
+owner=install_daemon_output()
+setup_logging(SimpleNamespace(log_level="INFO"))
+rows=asyncio.run(_asyncio_error_rows(owner))
+Path({str(tmp_path / 'asyncio-rows.json')!r}).write_text(json.dumps(rows))
+owner.finalize()
+'''
+    result = run_child(tmp_path, code)
+    assert result.returncode == 0, result.stderr
+    data = result.log_path.read_bytes()
+    rows = json.loads((tmp_path / "asyncio-rows.json").read_text())
+    assert len(rows) == 2
+    for row in rows:
+        expected = (row["body"] + "\n").encode()
+        assert _managed_body(data[row["start"]:row["end"]], "asyncio") == expected
+        assert data.count(expected) == 1 and row["default_handler_unchanged"]
+
+
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors"])
 def test_saved_native_diagnostic_evidence(case):
     from windows_launch_graph_fixture import verify_graph
-    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI", "session-edges": "NEXUS_SESSION"}[case]
+    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI", "session-edges": "NEXUS_SESSION", "asyncio-errors": "NEXUS_ASYNCIO"}[case]
     saved = os.environ.get(prefix + "_SAVED_RECORD")
     if not saved:
         pytest.skip("exact saved native diagnostic binding not selected")
@@ -412,6 +466,8 @@ def test_saved_native_diagnostic_evidence(case):
         assert len(result["asgi_validation_rows"]) == 10
     elif case == "session-edges":
         assert len(result["session_rows"]) == 9
+    elif case == "asyncio-errors":
+        assert len(result["logger_rows"]) == 2
     else:
         assert len(result["http_rows"]) == (13 if case == "diagnostics" else 0)
 
@@ -421,9 +477,9 @@ def test_saved_native_diagnostic_evidence(case):
 #   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects logger/HTTP default-hook/emergency ASGI/validation or actual-manager session-edge workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
+#   comment=Separately selects logger/HTTP default-hook/emergency actual callback/Task ASGI/validation or manager session-edge workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
 # ]
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges"])
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors"])
 def test_windows_native_diagnostic_matrix(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     from windows_launch_graph_fixture import verify_graph

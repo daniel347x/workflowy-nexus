@@ -264,7 +264,7 @@ def _request(method, path, body=None, headers=None):
 
 
 def configure(server, lane):
-    """Register inert status and raised ASGI responses on the existing instance."""
+    """Register inert status/ASGI responses and observe the actual manager."""
     from starlette.responses import JSONResponse, Response
 
     @server.mcp.custom_route("/_u02_diagnostic_status/{status}", methods=["GET"])
@@ -738,6 +738,76 @@ async def exercise_error_hooks(lane):
         raise
 
 
+async def _asyncio_error_rows(owner):
+    """Actual callback and unobserved Task errors; never call the hook directly."""
+    from asyncio import format_helpers
+    import inspect
+    from workflowy_mcp.diagnostic_policy import output_snapshot
+    loop = asyncio.get_running_loop()
+    assert loop.get_exception_handler() is None
+    errors, rows = {}, []
+    source = "asyncio.base_events.BaseEventLoop.default_exception_handler"
+    for kind in ("callback", "task"):
+        await asyncio.to_thread(owner.drain)
+        before, start = output_snapshot(), os.path.getsize(owner.path)
+        if kind == "callback":
+            def fail_callback():
+                try:
+                    raise RuntimeError("U02-ASYNCIO callback 雪 100%")
+                except RuntimeError as error:
+                    errors[kind] = error
+                    raise
+            handle = loop.call_soon(fail_callback)
+            await asyncio.sleep(0)
+            options = {"debug": loop.get_debug()} if "debug" in inspect.signature(format_helpers._format_callback_source).parameters else {}
+            message = "Exception in callback " + format_helpers._format_callback_source(
+                fail_callback, (), **options) + "\nhandle: " + repr(handle)
+            if handle._source_traceback:
+                # Fixture defaults are non-debug; preserve an honest explicit
+                # scope rather than silently changing the loop's debug setting.
+                raise AssertionError("Debug creation traces need their own reference shape")
+        else:
+            async def fail_task():
+                try:
+                    raise RuntimeError("U02-ASYNCIO task 雪 100%")
+                except RuntimeError as error:
+                    errors[kind] = error
+                    raise
+            task = asyncio.create_task(fail_task(), name="u02-unretrieved-task")
+            while not task.done():
+                await asyncio.sleep(0)
+            assert task._log_traceback
+            message = "Task exception was never retrieved\nfuture: " + repr(task)
+            del task  # The actual Task destructor invokes the unchanged hook.
+        await asyncio.to_thread(owner.drain)
+        expected = message + "\n" + "".join(traceback.format_exception(errors.pop(kind))).rstrip("\n")
+        rows.append({"name": "asyncio." + kind, "token": "U02-ASYNCIO " + kind,
+            "body": expected, "render": "managed timestamp", "component": "asyncio",
+            "source": source, "template": "unattributed", "decision": "emitted",
+            "default_handler_unchanged": loop.get_exception_handler() is None,
+            "start": start, "end": os.path.getsize(owner.path), "before": before, "after": output_snapshot()})
+    return rows
+
+
+# @beacon[
+#   id=windows-diagnostics@asyncio-errors,
+#   role=exercise_asyncio: actual callback and unobserved Task exception entry,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs an actually failing scheduled callback and unobserved Task through the unchanged default asyncio handler; derives complete reference bodies from the actual handle/task and exception objects with no direct hook invocation or logging interception.,
+# ]
+async def exercise_asyncio(lane):
+    from workflowy_mcp import daemon_output, diagnostic_policy
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    rows = await _asyncio_error_rows(daemon_output.current_output_owner())
+    evidence = {"selection": "asyncio-errors", "pid": os.getpid(), "rows": rows, "http_rows": [],
+        "libraries": {}, "library_origins": {}, "placement": native_console_placement(),
+        "inventory": native_output_inventory("asyncio-errors"), "final": diagnostic_policy.output_snapshot(),
+        "scope": "Actual Windows callback/Task errors on the ordinary non-debug loop; not every asyncio or WSL route"}
+    write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", evidence)
+    return {"pid": os.getpid(), "asyncio_error_rows": len(rows)}
+
+
 def _managed_body(data, component):
     prefix = rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] " + "🗡️".encode() + rb" \[" + re.escape(component.encode()) + rb"\] "
     match = re.match(prefix, data)
@@ -750,7 +820,7 @@ def _managed_body(data, component):
 #   role=verify: independent exact diagnostic window and decision oracle,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks whole authored logger default-hook/emergency ASGI/validation or actual-manager session-edge bodies raw LFs silent decisions restoration and HTTP provenance without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
+#   comment=Checks whole authored logger default-hook/emergency callback/Task ASGI/validation or manager session-edge bodies raw LFs silent decisions restoration and HTTP provenance without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
 # ]
 def verify(root, target, data):
     from windows_launch_graph_fixture import no_console_oracle
@@ -762,12 +832,13 @@ def verify(root, target, data):
         return verify_session_edges(evidence, data)
     no_console_oracle(evidence["placement"])
     hooks = evidence.get("selection") == "error-hooks"
-    names = ({"hooks." + kind for kind in ERROR_HOOK_KINDS} if hooks else
+    asynchronous = evidence.get("selection") == "asyncio-errors"
+    names = ({"asyncio.callback", "asyncio.task"} if asynchronous else {"hooks." + kind for kind in ERROR_HOOK_KINDS} if hooks else
         {label + "." + kind + "." + mode for label in ("server", "client")
          for kind in LOGGER_KINDS for mode in ("info", "debug")} |
         {"library." + kind for kind in LIBRARY_KINDS})
     assert len(evidence["rows"]) == len(names) and {row["name"] for row in evidence["rows"]} == names
-    required_origins = {} if hooks else REQUIRED_ORIGINS
+    required_origins = {} if hooks or asynchronous else REQUIRED_ORIGINS
     assert set(evidence["libraries"]) == set(evidence["library_origins"]) == set(required_origins)
     for name, digest in required_origins.items():
         assert evidence["libraries"][name]["sha256"] == digest
@@ -798,10 +869,12 @@ def verify(root, target, data):
         if hooks:
             assert row["default_hooks_unchanged"] and row["worker_alive"]
             assert row["worker_ident_before"] == row["worker_ident_after"]
+        if asynchronous:
+            assert row["default_handler_unchanged"]
         rows.append({"name": row["name"], "decision": row["decision"], "source": row["source"],
                      "template": row["template"], "expected_body": byte_facts(expected), "actual_whole": byte_facts(raw),
                      "expected_occurrences": int(bool(expected)), "actual_occurrences": occurrences})
-    assert len(rows) == (3 if hooks else 57)
+    assert len(rows) == (2 if asynchronous else 3 if hooks else 57)
     http_rows = []
     for row in evidence["http_rows"]:
         status = row["expected_status"]
@@ -843,7 +916,7 @@ def verify(root, target, data):
         http_rows.append({"name": row["name"], "status": status, "method": row["method"],
                           "decision": decision, "access_occurrences": len(access),
                           "canonical_window": byte_facts(raw), "response": row["response"]["body"]})
-    assert len(http_rows) == (0 if hooks else 13)
+    assert len(http_rows) == (0 if hooks or asynchronous else 13)
     return {"pid": target["pid"], "logger_rows": rows, "http_rows": http_rows,
             "libraries": evidence["libraries"], "library_origins": evidence["library_origins"],
             "cached_prefix": evidence["final"]["file_observation"], "scope": evidence["scope"]}
